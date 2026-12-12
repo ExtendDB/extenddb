@@ -22,7 +22,7 @@ use crate::request_parse::{
     UNAUTHENTICATED_PARSE_DEPTH, check_before_authentication, check_request_value, nesting_depth,
     parse_request_value,
 };
-use crate::request_parse_memory_tests::{NoCaller, server_with};
+use crate::request_parse_memory_tests::{NoCaller, raw_wrapped, server_with};
 
 /// The key `serde_json` reserves for a raw value, as a JSON string.
 const RAW: &str = r#""$serde_json::private::RawValue""#;
@@ -50,9 +50,12 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
         format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#),
         format!(r#"{{{RAW}:"[1] x"}}"#),
         format!(r#"{{{RAW}:"\ud800"}}"#),
+        format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"x"}},{{{RAW}:"{{}}"}}]"#),
+        format!(r#"[{{{RAW}:"[1]"}},{{"a":{{{RAW}:"{{}}"}}}}]"#),
     ]
     .into_iter()
     .map(String::into_bytes)
+    .chain([raw_wrapped(3, b"[1,\"a\\n\"]"), raw_wrapped(3, b"[1,01]")])
     .collect();
     let mut seeds: Vec<&[u8]> = vec![
         br#"{"TableName":"t","Item":{"pk":{"S":"a\u00e9\n"},"n":{"N":"12"},"l":{"L":[{"BOOL":true},{"NULL":true}]}}}"#,
@@ -117,6 +120,20 @@ fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
         (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#), true),
         (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"x\"}}"}}"#), false),
     ];
+    let mut rows = rows;
+    rows.extend([
+        (
+            String::from_utf8(raw_wrapped(5, b"[1,\"a\\n\"]")).unwrap(),
+            true,
+        ),
+        (String::from_utf8(raw_wrapped(5, b"[1,01]")).unwrap(), false),
+        (
+            String::from_utf8(raw_wrapped(5, b"[1,\"\\ud800\"]")).unwrap(),
+            false,
+        ),
+        (format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"x"}}]"#), false),
+        (format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"{{}}"}}]"#), true),
+    ]);
     for (body, accepted) in &rows {
         let body = body.as_bytes();
         let depth = nesting_depth(body);

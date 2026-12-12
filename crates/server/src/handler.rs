@@ -109,8 +109,9 @@ pub(crate) async fn handle_request(
     // after authentication. Any other body within serde_json's default depth
     // is read here with the parser's own rules, as it always was, but builds no
     // tree. A deeper one only has its syntax checked, by a walk that does not
-    // recurse. Neither builds a tree; each holds at most about one copy of
-    // the body (see request_parse), and the body is parsed once the caller is
+    // recurse. Neither builds a tree; the first holds at most about four
+    // copies of the body besides the caller's, the second only a
+    // stack of the open containers (see request_parse), and the body is parsed once the caller is
     // authenticated (#1416). No check before authentication reads a member of
     // the body: the operation comes from the X-Amz-Target header, and the
     // table name, ARN and limit checks run in `authorize_request`.

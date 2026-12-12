@@ -25,12 +25,20 @@
 //! unless the body is empty, and a deeper body with [`check_request_syntax`],
 //! which does not recurse. It builds the tree with [`parse_request_value`]
 //! once the caller is authenticated. So an unauthenticated request builds no
-//! tree and holds at most about one copy of its body: the retry on a body whose numbers
-//! [`rewrite_numbers`] rewrites copies the body ([`read_json`]), and a string with escapes fills the
-//! parser's scratch buffer up to the length of the string (#1416). None
-//! recurses past `serde_json`'s default depth.
+//! tree. Besides the body, which the caller holds, it holds at most about four
+//! copies of it, however many raw values are nested in each other. The retry
+//! on a body whose numbers [`rewrite_numbers`] rewrites copies the body
+//! ([`read_json`]), a string with escapes fills the parser's scratch buffer
+//! up to the length of the string, and the text of a raw value key is copied
+//! out of that buffer. That text is read after the text that holds it has been
+//! read and dropped, so a raw value inside a raw value adds no copy for each
+//! level (#1416). None recurses
+//! past `serde_json`'s default depth.
+
+use std::cell::RefCell;
 
 use serde::Deserialize;
+use serde::de::DeserializeSeed;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
@@ -188,10 +196,14 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
 /// past the ceiling, the retry of a body whose numbers [`rewrite_numbers`] rewrites and an object
 /// whose first key is [`RAW_VALUE_KEY`] included. The handler calls it for a
 /// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It
-/// builds no tree and holds at most about one copy of the body: the retry for
-/// a body whose numbers [`rewrite_numbers`] rewrites copies the body, and a string with escapes fills the scratch
-/// buffer up to its length. A 16 MiB array of numbers builds a tree of about
-/// 300 MB in [`parse_request_value`] (release build, #1416).
+/// builds no tree. Besides the body, which the caller holds, it holds at most
+/// about four copies of it, however many raw values are nested in each other:
+/// the retry for a body whose numbers [`rewrite_numbers`] rewrites copies the
+/// body, a string with escapes fills the scratch buffer up to its length, and
+/// the text of a raw value key is copied out of that buffer. That text is read
+/// after the text that holds it has been read and dropped. A 16 MiB array of
+/// numbers builds a tree of about 300 MB in [`parse_request_value`] (release
+/// build, #1416).
 ///
 /// It drives the same deserializer through `deserialize_any`, as
 /// `Value::deserialize` does, so every syntax fault, string check and number
@@ -204,77 +216,97 @@ pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), Dynam
         return Err(serialization_refusal());
     }
     read_json(body, |body| {
+        let texts = RefCell::new(Vec::new());
         let mut de = serde_json::Deserializer::from_slice(body);
         de.disable_recursion_limit();
-        Skip::deserialize(&mut de)?;
-        de.end()
+        Skip(&texts).deserialize(&mut de)?;
+        de.end()?;
+        // `de` is dropped here, with its scratch buffer. Each raw text found
+        // is read after the text that holds it has been read and dropped, so
+        // nesting raw values adds no copy of the body per level.
+        drop(de);
+        loop {
+            let Some(text) = texts.borrow_mut().pop() else {
+                return Ok(());
+            };
+            let mut de = serde_json::Deserializer::from_str(&text);
+            Skip(&texts).deserialize(&mut de)?;
+            de.end()?;
+        }
     })
 }
 
-/// A JSON value read and dropped, element by element.
-struct Skip;
+/// The raw value texts found while a JSON text is read, each still to be read
+/// as a JSON text of its own.
+type RawTexts = RefCell<Vec<String>>;
 
-impl<'de> Deserialize<'de> for Skip {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(SkipVisitor)
+/// A JSON value read and dropped, element by element. The text of a raw value
+/// is not read here: it goes to the list for the caller to read.
+struct Skip<'a>(&'a RawTexts);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Skip<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(SkipVisitor(self.0))
     }
 }
 
-struct SkipVisitor;
+struct SkipVisitor<'a>(&'a RawTexts);
 
-impl<'de> serde::de::Visitor<'de> for SkipVisitor {
-    type Value = Skip;
+impl<'de> serde::de::Visitor<'de> for SkipVisitor<'_> {
+    type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("any valid JSON value")
     }
 
-    fn visit_bool<E>(self, _: bool) -> Result<Skip, E> {
-        Ok(Skip)
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_i64<E>(self, _: i64) -> Result<Skip, E> {
-        Ok(Skip)
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_u64<E>(self, _: u64) -> Result<Skip, E> {
-        Ok(Skip)
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_f64<E>(self, _: f64) -> Result<Skip, E> {
-        Ok(Skip)
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_str<E>(self, _: &str) -> Result<Skip, E> {
-        Ok(Skip)
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_unit<E>(self) -> Result<Skip, E> {
-        Ok(Skip)
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Skip, A::Error> {
-        while seq.next_element::<Skip>()?.is_some() {}
-        Ok(Skip)
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(Skip(self.0))?.is_some() {}
+        Ok(())
     }
 
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Skip, A::Error> {
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         // `Value::deserialize` classifies the first key of an object, and
         // this does the same: see [`RAW_VALUE_KEY`].
         match map.next_key_seed(FirstKey)? {
             None => {}
             Some(KeyClass::RawValue) => {
                 let text = map.next_value_seed(RawText)?;
-                serde_json::from_str::<Skip>(&text).map_err(serde::de::Error::custom)?;
+                self.0.borrow_mut().push(text);
             }
             Some(KeyClass::Member) => {
-                map.next_value::<Skip>()?;
-                while map.next_key::<Skip>()?.is_some() {
-                    map.next_value::<Skip>()?;
+                map.next_value_seed(Skip(self.0))?;
+                while map.next_key_seed(Skip(self.0))?.is_some() {
+                    map.next_value_seed(Skip(self.0))?;
                 }
             }
         }
-        Ok(Skip)
+        Ok(())
     }
 }
 

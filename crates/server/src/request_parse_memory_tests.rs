@@ -102,6 +102,31 @@ fn wide_object(bytes: usize) -> Vec<u8> {
     body
 }
 
+/// `leaf` as the text of `levels` raw values, one inside the other:
+/// `{"$serde_json::private::RawValue":"<text>"}`, where `<text>` is the level
+/// below as a JSON string. Each level escapes the quotes and backslashes of
+/// every level below it, so the wrappers double in size at each level and the
+/// leaf is written once, as it is.
+pub(crate) fn raw_wrapped(levels: usize, leaf: &[u8]) -> Vec<u8> {
+    let mut text = leaf.to_vec();
+    for _ in 0..levels {
+        let mut escaped = Vec::with_capacity(text.len() + 64);
+        for &b in &text {
+            if b == b'"' || b == b'\\' {
+                escaped.push(b'\\');
+            }
+            escaped.push(b);
+        }
+        text = [
+            br#"{"$serde_json::private::RawValue":""#.as_slice(),
+            &escaped,
+            br#""}"#,
+        ]
+        .concat();
+    }
+    text
+}
+
 /// The check holds under 1% of the body. Measured: 0 bytes for both bodies
 /// below.
 const CHECK_BOUND_DIVISOR: usize = 100;
@@ -148,6 +173,65 @@ fn a_wide_array_costs_no_tree_before_authentication() {
 #[test]
 fn a_wide_object_costs_no_tree_before_authentication() {
     assert_no_tree_before_authentication("wide object", &wide_object(2 * 1024 * 1024));
+}
+
+/// The most the check holds for a body that has raw values, as a multiple of
+/// the body. The caller holds the body and it is not counted. A string with
+/// escapes fills the parser's scratch buffer, which grows by doubling and so
+/// can hold up to twice the string, and the text of a raw value is copied out
+/// of the buffer. That is about three copies, and the factor leaves room for
+/// the buffer's spare room. It does not grow with the levels of raw values.
+const RAW_TEXT_FACTOR: usize = 4;
+
+/// Check that the check holds at most [`RAW_TEXT_FACTOR`] copies of `body`.
+fn assert_bounded_copies(label: &str, body: &[u8]) {
+    let depth = nesting_depth(body);
+    let (answer, peak) = peak_of(|| check_before_authentication(body, depth));
+    answer.expect("a valid body passes");
+    println!(
+        "{label}, {} bytes: check peak {peak} bytes ({:.2} times the body)",
+        body.len(),
+        peak as f64 / body.len() as f64
+    );
+    assert!(
+        peak <= RAW_TEXT_FACTOR * body.len(),
+        "the check held {peak} bytes for a {} byte body",
+        body.len()
+    );
+}
+
+#[test]
+fn an_escaped_raw_value_text_costs_no_tree() {
+    // One level: a 2 MiB string with escapes as the text of a raw value. The
+    // scratch buffer holds the text once and the owned text is a second copy.
+    let mut leaf = b"\"".to_vec();
+    while leaf.len() < 2 * 1024 * 1024 {
+        leaf.extend_from_slice(br#"a\""#);
+    }
+    leaf.push(b'"');
+    let body = raw_wrapped(1, &leaf);
+    assert_bounded_copies("one raw value", &body);
+}
+
+#[test]
+fn raw_values_inside_raw_values_cost_no_copy_for_each_level() {
+    // 16 levels around a 1 MiB array. The wrappers double in size at each
+    // level, so the body is about 3.4 MiB. Each level used to hold the text
+    // of the level below while it read it, so the peak grew with the levels.
+    let body = raw_wrapped(16, &wide_array(1024 * 1024));
+    assert_bounded_copies("16 raw values in each other", &body);
+}
+
+#[test]
+fn many_raw_values_in_one_array_cost_no_more_than_the_body() {
+    // The texts wait for their turn, so 1 MiB of small raw values holds the
+    // texts and the list that holds them, each a small allocation.
+    let mut body = b"[".to_vec();
+    while body.len() < 1024 * 1024 {
+        body.extend_from_slice(br#"{"$serde_json::private::RawValue":"1"},"#);
+    }
+    body.extend_from_slice(b"1]");
+    assert_bounded_copies("a raw value in an array, many times", &body);
 }
 
 /// An authentication provider that knows no caller.
