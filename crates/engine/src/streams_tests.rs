@@ -353,3 +353,50 @@ fn a_token_without_a_stream_arn_gets_the_answer_the_authorization_layer_gives() 
         );
     }
 }
+
+/// `ListStreams` lists every failed member constraint in one message, `limit`
+/// first (measured 2026-11-21 for `Limit` 0 beside a start ARN under 37
+/// characters), and refuses a start ARN over 1024 characters with the maximum
+/// sentence, `limit` first beside `Limit` 0 (demohan's review of 2026-12-12 in
+/// us-east-1, with the members sent in either order).
+#[test]
+fn list_streams_member_clauses_join_in_one_message() {
+    use extenddb_core::types::ListStreamsInput;
+    const LIMIT: &str = "Value at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
+    const MIN: &str = "Value at 'exclusiveStartStreamArn' failed to satisfy constraint: Member must have length greater than or equal to 37";
+    const MAX: &str = "Value at 'exclusiveStartStreamArn' failed to satisfy constraint: Member must have length less than or equal to 1024";
+    let input = |limit: Option<i64>, start: Option<String>| ListStreamsInput {
+        table_name: None,
+        limit,
+        exclusive_start_stream_arn: start,
+    };
+    let clauses = |limit, start| super::list_streams_member_clauses(&input(limit, start));
+    let x = |n: usize| Some("x".repeat(n));
+    assert!(clauses(None, None).is_empty());
+    assert!(clauses(Some(1), x(37)).is_empty());
+    assert!(clauses(Some(100), x(1024)).is_empty());
+    assert_eq!(clauses(Some(0), None), [LIMIT]);
+    assert_eq!(clauses(None, x(36)), [MIN]);
+    assert_eq!(clauses(None, Some(String::new())), [MIN]);
+    assert_eq!(clauses(Some(0), x(3)), [LIMIT, MIN]);
+    assert_eq!(clauses(Some(-5), x(3)), [LIMIT, MIN]);
+    assert_eq!(clauses(None, x(1025)), [MAX]);
+    assert_eq!(clauses(Some(2), x(5000)), [MAX]);
+    assert_eq!(clauses(Some(0), x(1025)), [LIMIT, MAX]);
+    // Characters are counted, not bytes.
+    assert!(clauses(None, Some("\u{e9}".repeat(1024))).is_empty());
+    assert_eq!(clauses(None, Some("\u{e9}".repeat(1025))), [MAX]);
+    // A character above U+FFFF counts as two UTF-16 code units. Nobody has
+    // sent these four counts to DynamoDB Streams, so they pin the rule this
+    // code base follows for its other length constraints, not a measurement.
+    let emoji = |n: usize| Some("\u{1F600}".repeat(n));
+    assert_eq!(clauses(None, emoji(18)), [MIN]);
+    assert!(clauses(None, emoji(19)).is_empty());
+    assert!(clauses(None, emoji(512)).is_empty());
+    assert_eq!(clauses(None, emoji(513)), [MAX]);
+    assert_eq!(clauses(Some(0), emoji(513)), [LIMIT, MAX]);
+    assert_eq!(
+        extenddb_core::error::validation_errors_detected(&clauses(Some(0), x(3))),
+        format!("2 validation errors detected: {LIMIT}; {MIN}")
+    );
+}

@@ -87,7 +87,90 @@ fn with_creation_request_date_time(mut desc: StreamDescription) -> StreamDescrip
     desc
 }
 
+/// Shortest `ExclusiveStartStreamArn` of `ListStreams` the service accepts
+/// (measured 2026-10-24 and 2026-11-21 in us-east-1). The bounds count UTF-16
+/// code units, the rule of the other length constraints of the service that
+/// this code base measured with characters above U+FFFF (`import_export.rs`,
+/// `validation/tag.rs`, `backup_requests/pitr.rs`). Nobody has sent 18, 19,
+/// 512 or 513 U+1F600 as a start ARN to DynamoDB Streams, so for such a value
+/// the count is not measured. Every row measured so far uses ASCII or `é`,
+/// one code unit each, so the two counts agree on them.
+pub const LIST_STREAMS_START_ARN_MIN_LEN: usize = 37;
+
+/// Longest `ExclusiveStartStreamArn` of `ListStreams` the service accepts,
+/// counted as the minimum is. A value of 1025 characters is refused
+/// (measured 2026-11-21 in us-east-1). A value of exactly 1024 passes the
+/// length check and gets `Invalid StreamArn` when it is not a stream ARN
+/// (measured 2026-11-20 in us-east-1 for a stream ARN padded with `0`, #1888,
+/// and 2026-12-12 for `x` repeated 1024 times and `é` repeated 1024 times).
+pub const LIST_STREAMS_START_ARN_MAX_LEN: usize = 1024;
+
+/// The length of a `ListStreams` start ARN as the two bounds count it.
+fn start_arn_len(start: &str) -> usize {
+    start.encode_utf16().count()
+}
+
+/// Whether a `ListStreams` start ARN is within the length bounds. The server
+/// gate and [`list_streams_member_error`] both use it, so the range is stated
+/// once.
+#[must_use]
+pub fn list_streams_start_arn_in_bounds(start: &str) -> bool {
+    (LIST_STREAMS_START_ARN_MIN_LEN..=LIST_STREAMS_START_ARN_MAX_LEN)
+        .contains(&start_arn_len(start))
+}
+
+/// The member constraint faults of a `ListStreams` request, `limit` first.
+/// The service lists every one under one `N validation errors detected`
+/// (measured 2026-11-21 in us-east-1 for `Limit` 0 beside a start ARN under
+/// 37 characters, and on 2026-12-12 for `Limit` 0 beside 1025 characters,
+/// with the members sent in either order). `Limit` above 100 is clamped to
+/// 100 later. The service refuses it with `One or more parameter values were
+/// invalid: Limit cannot be greater than the maximum allowed size: 100` (#621,
+/// measured 2026-10-27).
+fn list_streams_member_clauses(input: &ListStreamsInput) -> Vec<String> {
+    member_clauses(input.limit, input.exclusive_start_stream_arn.as_deref())
+}
+
+fn member_clauses(limit: Option<i64>, start: Option<&str>) -> Vec<String> {
+    let mut clauses = Vec::new();
+    if limit.is_some_and(|l| l < 1) {
+        clauses.push(clause("limit", "have value greater than or equal to 1"));
+    }
+    if let Some(start) = start {
+        let len = start_arn_len(start);
+        if len < LIST_STREAMS_START_ARN_MIN_LEN {
+            clauses.push(clause(
+                "exclusiveStartStreamArn",
+                "have length greater than or equal to 37",
+            ));
+        } else if len > LIST_STREAMS_START_ARN_MAX_LEN {
+            clauses.push(clause(
+                "exclusiveStartStreamArn",
+                "have length less than or equal to 1024",
+            ));
+        }
+    }
+    clauses
+}
+
+/// The `ListStreams` member constraint error for a request's `Limit` and
+/// start ARN, or `None` when both pass. The server gate calls this for a
+/// start ARN outside the length bounds that it refuses before the IAM
+/// decision, so the answer is the one the handler gives.
+#[must_use]
+pub fn list_streams_member_error(limit: Option<i64>, start: Option<&str>) -> Option<DynamoDbError> {
+    let clauses = member_clauses(limit, start);
+    (!clauses.is_empty()).then(|| {
+        DynamoDbError::ValidationException(extenddb_core::error::validation_errors_detected(
+            &clauses,
+        ))
+    })
+}
+
 /// Handle `ListStreams`.
+///
+/// `Limit` below 1 and a start ARN under 37 or over 1024 characters are
+/// refused together, before any lookup.
 ///
 /// # Errors
 ///
@@ -98,22 +181,11 @@ pub async fn handle_list_streams(
 ) -> Result<Value, DynamoDbError> {
     let input: ListStreamsInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
-    // Measured 2026-10-24: Limit=0 and a start ARN under 37 characters are
-    // refused with the model's constraint sentences (no value quoted). The
-    // upper bound of Limit is not measured; it is clamped to 100.
-    if input.limit.is_some_and(|l| l < 1) {
-        return Err(DynamoDbError::ValidationException(constraint(
-            "limit",
-            "have value greater than or equal to 1",
-        )));
-    }
-    if let Some(start) = &input.exclusive_start_stream_arn
-        && start.chars().count() < 37
-    {
-        return Err(DynamoDbError::ValidationException(constraint(
-            "exclusiveStartStreamArn",
-            "have length greater than or equal to 37",
-        )));
+    let clauses = list_streams_member_clauses(&input);
+    if !clauses.is_empty() {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::error::validation_errors_detected(&clauses),
+        ));
     }
 
     let limit = input.limit.unwrap_or(100).min(100);
