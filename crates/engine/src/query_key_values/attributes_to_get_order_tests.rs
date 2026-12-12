@@ -207,7 +207,10 @@ fn a_body_main_refused_ahead_of_the_iam_decision_is_still_refused_there_with_the
         // Main refuses the body with a list of good names: no name check
         // runs ahead of the IAM decision on main.
         body["AttributesToGet"] = json!(["a", "b"]);
-        assert!(before_iam(&body).is_some(), "main refuses this body: {label}");
+        assert!(
+            before_iam(&body).is_some(),
+            "main refuses this body: {label}"
+        );
         body["AttributesToGet"] = json!(["a", "a"]);
         assert_eq!(before_iam(&body).as_deref(), Some(DUPLICATE), "{label}");
         body["AttributesToGet"] = json!(["a", "", "a"]);
