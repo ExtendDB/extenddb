@@ -58,6 +58,7 @@ mod item_authorizer;
 mod java_hash_order;
 mod legacy_filter;
 mod list_tables;
+mod nested_enums;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
@@ -356,15 +357,20 @@ pub(crate) fn enum_clauses(body: &serde_json::Value, fields: &[EnumField<'_>]) -
         {
             errors.push(match field.clause {
                 EnumClause::Named(api_name) => format!(
-                    "Value '{s}' at '{api_name}' failed to satisfy constraint: \
-                         Member must satisfy enum value set: [{}]",
-                    field.valid.join(", ")
+                    "Value '{s}' at '{api_name}' failed to satisfy constraint: {}",
+                    enum_constraint(field.valid)
                 ),
                 EnumClause::Bare(clause) => clause.to_owned(),
             });
         }
     }
     errors
+}
+
+/// The constraint a value outside the enum `valid` fails, as the service
+/// words it.
+pub(crate) fn enum_constraint(valid: &[&str]) -> String {
+    format!("Member must satisfy enum value set: [{}]", valid.join(", "))
 }
 
 /// Validate the `ReturnValues` field for `PutItem` / `DeleteItem`, which accept
