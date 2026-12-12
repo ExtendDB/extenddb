@@ -17,7 +17,7 @@ use std::cell::Cell;
 use bson::Document;
 use extenddb_core::types::{AttributeValue, Item};
 
-use super::tests::{BATCH, engine, finish, table};
+use super::tests::{BATCH, catalog_index, engine, finish, table};
 use crate::MongoEngine;
 use crate::data::{data_collection_name, item_to_document};
 use crate::data_engine::{GsiBackfillContext, GsiBackfillMode};
@@ -138,6 +138,7 @@ async fn live_restore_backfill_batch_of_many_small_maps_holds_about_its_encoded_
     assert!(encoded < super::BATCH_BYTES, "one batch: {encoded} bytes");
     // The index projects `a`, so each row carries the item's maps.
     let (info, idx_key_schema, projection) = table();
+    catalog_index(&engine, &info, "restore-backfill-maps", "CREATING").await;
     let context = GsiBackfillContext {
         key_info: &info,
         index_id: "restore-backfill-maps",

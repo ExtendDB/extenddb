@@ -1,11 +1,12 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Live MongoDB tests of a restore backfill batch whose insert meets more
-//! than duplicate keys: a write concern error, alone or with duplicates, and
-//! a duplicate beside another write error each fail the batch, so the worker
-//! keeps its cursor and runs the batch again. A base document that does not
-//! decode fails the batch on the restore and the live path alike.
+//! Live MongoDB tests of a restore backfill batch whose write fails: a write
+//! concern error, on rows to insert or on a batch whose rows are all
+//! present, and a refused row beside present rows each fail the batch, so
+//! the worker keeps its cursor and runs the batch again. A base document
+//! that does not decode fails the batch on the restore and the live path
+//! alike.
 //!
 //! The write concern error is the server's own: a `w` of one more than the
 //! replica set's member count applies the write and answers
@@ -18,7 +19,8 @@ use bson::{Document, RawDocumentBuf, doc};
 use extenddb_storage::error::StorageError;
 
 use super::tests::{
-    BATCH, engine, finish, indexed_items, load_base, rows, run_batch, table, writes_to,
+    BATCH, catalog_index, engine, finish, indexed_items, load_base, rows, run_batch, table,
+    writes_to,
 };
 use crate::MongoEngine;
 use crate::data::data_collection_name;
@@ -27,6 +29,7 @@ use crate::data_engine::{GsiBackfillContext, GsiBackfillMode};
 /// One restore batch over the whole base collection into `index_id`.
 async fn restore_batch(engine: &MongoEngine, index_id: &str) -> Result<(), StorageError> {
     let (info, idx_key_schema, projection) = table();
+    catalog_index(engine, &info, index_id, "CREATING").await;
     let context = GsiBackfillContext {
         key_info: &info,
         index_id,
@@ -98,9 +101,8 @@ async fn live_restore_backfill_write_concern_error_fails_the_batch() {
         "a write concern error alone fails the batch: {error:?}"
     );
 
-    // A second run: every row present, so the server answers duplicates and
-    // the write concern error together; the duplicates alone would count as
-    // written.
+    // A second run: every row present, so the batch inserts nothing, and
+    // the commit of its fenced transaction answers the write concern error.
     let index = "restore-backfill-wce-again";
     let first = restore_rows_of(&engine, index).await;
     assert_eq!(first.len(), indexed_items());
@@ -108,17 +110,18 @@ async fn live_restore_backfill_write_concern_error_fails_the_batch() {
     let error = restore_batch(&unsatisfiable, index).await;
     assert!(
         matches!(error, Err(StorageError::Internal(ref m)) if m.contains("Not enough data-bearing nodes")),
-        "duplicates with a write concern error fail the batch: {error:?}"
+        "a batch of present rows with a write concern error fails: {error:?}"
     );
     assert_eq!(
         writes_to(&writes, &data_collection_name(index)),
-        vec!["insert".to_owned()]
+        Vec::<String>::new(),
+        "present rows are not inserted again"
     );
     finish(engine).await;
 }
 
 #[tokio::test]
-async fn live_restore_backfill_duplicate_beside_another_write_error_fails_the_batch() {
+async fn live_restore_backfill_refused_row_beside_present_rows_fails_the_batch() {
     let Some((engine, _)) = engine().await else {
         return;
     };
@@ -129,8 +132,8 @@ async fn live_restore_backfill_duplicate_beside_another_write_error_fails_the_ba
     let first = restore_rows_of(&engine, index).await;
 
     // Remove the rows of index key `g1` and refuse them from now on: a second
-    // run then meets duplicates for the other rows and a validation error
-    // for these.
+    // run then finds the other rows present, inserts only these, and meets a
+    // validation error.
     let coll = engine.data_db.collection::<Document>(&coll_name);
     let removed = coll
         .delete_many(doc! { "pk": "g1" })
@@ -147,7 +150,7 @@ async fn live_restore_backfill_duplicate_beside_another_write_error_fails_the_ba
     let error = restore_batch(&engine, index).await;
     assert!(
         matches!(error, Err(StorageError::Internal(ref m)) if m.contains("121") || m.contains("validation")),
-        "a duplicate beside a validation error fails the batch: {error:?}"
+        "a refused row beside present rows fails the batch: {error:?}"
     );
     let left = rows(&engine, index).await;
     assert_eq!(left.len() as u64, first.len() as u64 - removed);
