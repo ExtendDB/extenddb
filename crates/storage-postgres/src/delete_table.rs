@@ -97,12 +97,21 @@ impl PostgresEngine {
         // with an index being created, the service answers this text, not the
         // protection ValidationException (measured 2026-10-30, twice before
         // and twice after `Backfilling` turned true).
-        if index_rows.iter().any(|idx| idx.index_status == "CREATING") {
-            return Err(StorageError::IndexesInUse(
-                "Attempt to change a resource which is still in use: Cannot delete table \
-                 while indexes are being created, updated, or deleted."
-                    .to_owned(),
-            ));
+        //
+        // A vector index that an UpdateTable is still building gets the same
+        // answer (measured 2026-12-12). Its row carries a non-null
+        // `backfilling` from the UpdateTable insert until the build's ACTIVE
+        // flip, the build's last write; the CreateTable and restore paths
+        // never set it. UpdateTable inserts the row under the same table row
+        // lock, and a flip that has not committed still reads as in flight
+        // here, so a table is never dropped under a running build. A build
+        // whose process died, or that never started, keeps the row in flight
+        // until recovery rebuilds it: the stuck-build sweep of a peer (about
+        // six minutes) or the startup reconcile.
+        if index_rows.iter().any(|idx| idx.index_status == "CREATING")
+            || vector_index_build_in_flight(&mut tx, &row.table_id).await?
+        {
+            return Err(extenddb_storage::util::delete_table_index_build_in_flight());
         }
 
         // REQ: DeletionProtectionEnabled check — real DynamoDB returns ValidationException
@@ -396,6 +405,22 @@ impl PostgresEngine {
             ..desc
         })
     }
+}
+
+/// Whether an UpdateTable-created vector index build is in flight on the
+/// table: a `vector_indexes` row with a non-null `backfilling`.
+async fn vector_index_build_in_flight(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: &str,
+) -> Result<bool, StorageError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM vector_indexes \
+         WHERE table_id = $1 AND backfilling IS NOT NULL)",
+    )
+    .bind(table_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| StorageError::Internal(e.to_string()))
 }
 
 /// The budget of the synchronous `DROP TABLE`s of one `DeleteTable`, and of

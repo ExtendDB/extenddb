@@ -54,6 +54,18 @@ impl SqliteEngine {
             // 2026-10-25, 2026-10-30 and 2026-11-30).
             return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
+        // A vector index with `backfilling` set is an UpdateTable build in
+        // flight (the with-table path never sets the column), and the service
+        // refuses to delete the table underneath one, before it looks at
+        // deletion protection (measured in us-east-1 on 2026-12-12). The
+        // refusal clears when the index flips ACTIVE or its create is
+        // cancelled; a build whose process died keeps it until recovery
+        // rebuilds the index. Checked inside the immediate transaction that
+        // also does the delete or the DELETING flip below, so a build whose
+        // catalog row commits while this call waits on the write lock is
+        // still caught: the check and the writes are atomic against a
+        // concurrent UpdateTable.
+        Self::refuse_if_index_build_in_flight(&mut tx, &row.table_id).await?;
         if row.deletion_protection_enabled {
             return Err(StorageError::DeletionProtected(row.table_arn.clone()));
         }
@@ -103,15 +115,6 @@ impl SqliteEngine {
         let table_arn = row.table_arn.clone();
 
         if delay_secs < 1.0 {
-            // A vector index with `backfilling` set is an UpdateTable build in
-            // flight (the with-table path never sets the column), and the
-            // service refuses to delete the table underneath one; the refusal
-            // clears when the index flips ACTIVE or its create is cancelled.
-            // Checked INSIDE the immediate transaction rather than before it,
-            // so a build whose catalog row commits while this call is waiting
-            // on the write lock is still caught: the check and the cascade
-            // delete are atomic against a concurrent UpdateTable.
-            Self::refuse_if_index_build_in_flight(&mut tx, &row.table_id).await?;
             sqlx::query("DELETE FROM tags WHERE resource_arn = ?")
                 .bind(&table_arn)
                 .execute(&mut *tx)
@@ -142,11 +145,6 @@ impl SqliteEngine {
             let transition = format_timestamp(
                 time::OffsetDateTime::now_utc() + time::Duration::seconds_f64(delay_secs),
             );
-            // Same in-flight-build refusal as the immediate branch, and inside
-            // the transaction that flips the table to DELETING for the same
-            // reason: without it, a build committing between an earlier check
-            // and this flip would have its table deleted underneath it.
-            Self::refuse_if_index_build_in_flight(&mut tx, &row.table_id).await?;
             sqlx::query(
                 "UPDATE tables SET table_status = 'DELETING', status_transition_at = ? \
                  WHERE account_id = ? AND table_name = ?",
@@ -186,16 +184,9 @@ impl SqliteEngine {
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
         if in_flight.is_some() {
-            // The sentence AWS documents for this refusal, quoted in the vector
-            // search tutorial's readiness callout and pinned by the ground-truth
-            // runs of 2026-08-24 (us-east-1 and eu-west-2). Composed here rather
-            // than in the engine map because the variant carries the whole
-            // client-facing message: only the backend knows which in-use state
-            // it refused for.
-            return Err(StorageError::IndexesInUse(
-                "Cannot delete table while indexes are being created, updated, or deleted."
-                    .to_owned(),
-            ));
+            // The service's text for this refusal, shared with the PostgreSQL
+            // backend (measured in us-east-1 on 2026-12-12).
+            return Err(extenddb_storage::util::delete_table_index_build_in_flight());
         }
         Ok(())
     }
@@ -456,6 +447,149 @@ mod tests {
                 matches!(r, extenddb_storage::error::StorageError::TableNotFound(_)),
                 "{r:?}"
             );
+        }
+    }
+
+    /// The service's DeleteTable answer while an UpdateTable builds a vector
+    /// index (measured in us-east-1 on 2026-12-12).
+    const BUILD_IN_FLIGHT: &str = "Attempt to change a resource which is still in use: Cannot \
+                                   delete table while indexes are being created, updated, or \
+                                   deleted.";
+
+    /// Give table `t` a vector index in the given build state, as UpdateTable
+    /// and its build leave the catalog row.
+    async fn add_vector_index(engine: &SqliteEngine, status: &str, backfilling: Option<i64>) {
+        add_vector_index_to(engine, "t", status, backfilling).await;
+    }
+
+    async fn add_vector_index_to(
+        engine: &SqliteEngine,
+        table: &str,
+        status: &str,
+        backfilling: Option<i64>,
+    ) {
+        sqlx::query(
+            "INSERT INTO vector_indexes \
+             (table_id, index_id, index_name, dimensions, distance_function, vector_attribute, \
+              projection, index_status, backfilling) \
+             SELECT table_id, 'vix-' || table_name, 'vix', 3, 'COSINE', ?, ?, ?, ? \
+             FROM tables WHERE table_name = ?",
+        )
+        .bind(json!({"AttributeName": "embedding"}).to_string())
+        .bind(json!({"ProjectionType": "ALL"}).to_string())
+        .bind(status)
+        .bind(backfilling)
+        .bind(table)
+        .execute(&engine.pool)
+        .await
+        .expect("insert the vector index row");
+    }
+
+    async fn delete_t(
+        engine: &SqliteEngine,
+    ) -> Result<extenddb_core::types::TableDescription, StorageError> {
+        engine
+            .delete_table(
+                ACCOUNT,
+                DeleteTableInput {
+                    table_name: "t".to_owned(),
+                },
+            )
+            .await
+    }
+
+    /// While the build is allocating (`backfilling` 0) or backfilling (1),
+    /// DeleteTable is refused with the service's text on both the immediate
+    /// and the deferred path, and the table stays ACTIVE. Once the build
+    /// flips the index ACTIVE, the same request deletes the table.
+    #[tokio::test]
+    async fn delete_table_during_a_vector_index_build_is_refused_with_the_service_text() {
+        for delay in ["0", "5"] {
+            for backfilling in [0, 1] {
+                let engine = engine_with_table(delay).await;
+                add_vector_index(&engine, "CREATING", Some(backfilling)).await;
+                let case = format!("delay {delay}, backfilling {backfilling}");
+                match delete_t(&engine).await {
+                    Err(StorageError::IndexesInUse(message)) => {
+                        assert_eq!(message, BUILD_IN_FLIGHT, "{case}");
+                    }
+                    other => panic!("{case}: expected IndexesInUse, got {other:?}"),
+                }
+                let status: String =
+                    sqlx::query_scalar("SELECT table_status FROM tables WHERE table_name = 't'")
+                        .fetch_one(&engine.pool)
+                        .await
+                        .expect("the refused table is still there");
+                assert_eq!(status, "ACTIVE", "{case}");
+
+                sqlx::query(
+                    "UPDATE vector_indexes SET index_status = 'ACTIVE', backfilling = NULL",
+                )
+                .execute(&engine.pool)
+                .await
+                .expect("flip the index ACTIVE");
+                delete_t(&engine)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: delete after the build: {e:?}"));
+            }
+        }
+    }
+
+    /// Deletion protection does not change the answer during a build: the
+    /// service refuses with the in-use text, not the protection
+    /// ValidationException (measured in us-east-1 on 2026-12-12). Once the
+    /// index is ACTIVE, the protection refusal applies.
+    #[tokio::test]
+    async fn a_protected_table_with_a_vector_build_gets_the_in_use_text() {
+        for delay in ["0", "5"] {
+            for backfilling in [0, 1] {
+                let engine = engine_with_table(delay).await;
+                sqlx::query("UPDATE tables SET deletion_protection_enabled = 1")
+                    .execute(&engine.pool)
+                    .await
+                    .expect("protect the table");
+                add_vector_index(&engine, "CREATING", Some(backfilling)).await;
+                let case = format!("delay {delay}, backfilling {backfilling}");
+                match delete_t(&engine).await {
+                    Err(StorageError::IndexesInUse(message)) => {
+                        assert_eq!(message, BUILD_IN_FLIGHT, "{case}");
+                    }
+                    other => panic!("{case}: expected IndexesInUse, got {other:?}"),
+                }
+                sqlx::query(
+                    "UPDATE vector_indexes SET index_status = 'ACTIVE', backfilling = NULL",
+                )
+                .execute(&engine.pool)
+                .await
+                .expect("flip the index ACTIVE");
+                match delete_t(&engine).await {
+                    Err(StorageError::DeletionProtected(_)) => {}
+                    other => panic!("{case}: expected DeletionProtected, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// A build on another table does not hold this table's delete up.
+    #[tokio::test]
+    async fn a_build_on_another_table_does_not_refuse_the_delete() {
+        for delay in ["0", "5"] {
+            let engine = engine_with_table(delay).await;
+            let input = serde_json::from_value(json!({
+                "TableName": "u",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }))
+            .expect("input");
+            engine
+                .create_table_impl(ACCOUNT, input, false)
+                .await
+                .expect("create u");
+            add_vector_index_to(&engine, "u", "CREATING", Some(1)).await;
+            delete_t(&engine)
+                .await
+                .unwrap_or_else(|e| panic!("delay {delay}: delete of t: {e:?}"));
         }
     }
 }

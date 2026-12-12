@@ -101,8 +101,9 @@ to crates.io.
       build's does not. Its `DescribeTable` and `UpdateTable` answers list the
       index with `IndexStatus` `CREATING` for at least 1 s (the default of the
       `vector_index_min_creating_ms` setting) and while it is built; until then
-      it answers `DeleteTable` with `ResourceInUseException` "Cannot delete
-      table while indexes are being created, updated, or deleted."; and, as for
+      it answers `DeleteTable` with `ResourceInUseException` "Attempt to change
+      a resource which is still in use: Cannot delete table while indexes are
+      being created, updated, or deleted."; and, as for
       any table with a vector index, it answers an `UpdateTable` that switches
       the table to provisioned billing with `ValidationException` "One or more
       parameter values were invalid: Vector indexes are only supported for

@@ -11,7 +11,9 @@
 //! `ValidationException`. All messages were measured against the live service on
 //! 2026-08-13 (us-east-1) and are asserted in full so wording cannot drift.
 
-use crate::vector_index_search::{wait_for_active, wait_for_vector_index_active};
+use crate::vector_index_search::{
+    set_vector_setting, wait_for_active, wait_for_vector_index_active,
+};
 use crate::vector_index_unsupported::{call, table_name, vectors_supported};
 
 async fn skip_unless_supported() -> bool {
@@ -74,8 +76,10 @@ async fn create_table_with_indexes(name: &str, n: usize) {
     }
 }
 
+/// Best-effort cleanup that outlasts an index build: DeleteTable is refused
+/// while a vector index is CREATING, so a refusal is retried for up to 60 s.
 async fn delete_table(name: &str) {
-    let (_s, _t) = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+    crate::vector_index_search::delete_table_after_builds(name).await;
 }
 
 fn create_update_body(table: &str, index_name: &str, attr: &str) -> String {
@@ -348,4 +352,143 @@ async fn adding_a_vector_index_to_a_provisioned_table_is_rejected() {
     // Wait the index out before deleting, so the table is not left mid-build.
     wait_for_vector_index_active(&name, "vidx").await;
     delete_table(&name).await;
+}
+
+/// DeleteTable while UpdateTable is building a vector index is a
+/// `ResourceInUseException`, and the table stays; once the index is ACTIVE the
+/// delete goes through. Measured 2026-12-12 in us-east-1: a five-item table,
+/// this UpdateTable, then DeleteTable while DescribeTable reported the table
+/// ACTIVE and the index CREATING with `Backfilling` true, twice on each of two
+/// tables. Here the table holds more items than one backfill batch, and the
+/// batch delay holds the build between batches with `Backfilling` true. The
+/// lever is server-wide and the suite runs serially (`devtools/run-tests`
+/// passes `--test-threads=1`); the setting goes back to 0, its default, right
+/// after the UpdateTable reads it.
+#[tokio::test]
+async fn delete_table_during_a_vector_index_build_is_resource_in_use() {
+    delete_table_during_a_build(false).await;
+}
+
+/// The same with deletion protection on: the service answers the in-use
+/// text, not the protection refusal, until the index is ACTIVE (measured
+/// 2026-12-12 in us-east-1, twice on each of two tables).
+#[tokio::test]
+async fn delete_table_of_a_protected_table_during_a_vector_index_build_is_resource_in_use() {
+    delete_table_during_a_build(true).await;
+}
+
+async fn delete_table_during_a_build(protected: bool) {
+    if skip_unless_supported().await {
+        return;
+    }
+    if std::env::var("EXTENDDB_ADMIN_PASSWORD").is_err() {
+        // Without the lever the build may finish before the DeleteTable. The
+        // setter fails the run here when it expects vector support.
+        set_vector_setting("vector_backfill_batch_delay_ms", 0).await;
+        eprintln!("SKIP: EXTENDDB_ADMIN_PASSWORD unset; the build cannot be held CREATING");
+        return;
+    }
+    let name = table_name(if protected {
+        "vupd-delbuild-prot"
+    } else {
+        "vupd-delbuild"
+    });
+    let (status, text) = call(
+        "CreateTable",
+        &format!(
+            r#"{{"TableName": "{name}",
+                "AttributeDefinitions": [{{"AttributeName": "pk", "AttributeType": "S"}}],
+                "KeySchema": [{{"AttributeName": "pk", "KeyType": "HASH"}}],
+                "BillingMode": "PAY_PER_REQUEST", "DeletionProtectionEnabled": {protected}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "CreateTable failed: {text}");
+    wait_for_active(&name).await;
+    // The body runs as a task, so a panic in it cannot skip the cleanup below,
+    // which a protected table would otherwise survive.
+    let outcome = tokio::spawn(delete_during_build_body(name.clone(), protected)).await;
+    if protected {
+        let _ = call(
+            "UpdateTable",
+            &format!(r#"{{"TableName": "{name}", "DeletionProtectionEnabled": false}}"#),
+        )
+        .await;
+    }
+    delete_table(&name).await;
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+async fn delete_during_build_body(name: String, protected: bool) {
+    for i in 0..600 {
+        let (status, text) = call(
+            "PutItem",
+            &format!(
+                r#"{{"TableName": "{name}", "Item": {{"pk": {{"S": "item-{i}"}},
+                    "embedding": {{"L": [{{"N": "{i}"}}, {{"N": "1"}}, {{"N": "0"}}]}}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "PutItem failed: {text}");
+    }
+    // A 5 s pause after the first batch of 500. UpdateTable reads the setting
+    // before it answers, so it is reset at once.
+    set_vector_setting("vector_backfill_batch_delay_ms", 5000).await;
+    let update = format!(
+        r#"{{"TableName": "{name}", "VectorIndexUpdates": [{{"Create": {{
+            "IndexName": "vix", "VectorAttribute": {{"AttributeName": "embedding"}},
+            "Dimensions": 3, "DistanceFunction": "COSINE",
+            "Projection": {{"ProjectionType": "ALL"}}}}}}]}}"#
+    );
+    let (status, text) = call("UpdateTable", &update).await;
+    set_vector_setting("vector_backfill_batch_delay_ms", 0).await;
+    assert_eq!(status, 200, "UpdateTable failed: {text}");
+
+    // The state the service was measured in: table ACTIVE, index CREATING
+    // with `Backfilling` true. The deadline covers an allocation phase held
+    // by the allocation lever.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (status, text) = call("DescribeTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+        assert_eq!(status, 200, "DescribeTable failed: {text}");
+        let desc: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(desc["Table"]["TableStatus"], "ACTIVE", "{text}");
+        let index = &desc["Table"]["VectorIndexes"][0];
+        assert_eq!(index["IndexStatus"], "CREATING", "{text}");
+        if index["Backfilling"] == true {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the index did not report Backfilling true within 30 s: {text}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    for attempt in 1..=2 {
+        let (status, text) = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+        assert_error(
+            status,
+            &text,
+            "ResourceInUseException",
+            "Attempt to change a resource which is still in use: Cannot delete table while \
+             indexes are being created, updated, or deleted.",
+        );
+        let (status, text) = call("DescribeTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+        assert_eq!(
+            status, 200,
+            "attempt {attempt}: the table must remain: {text}"
+        );
+    }
+
+    wait_for_vector_index_active(&name, "vix").await;
+    let (status, text) = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+    if protected {
+        assert_eq!(status, 400, "a protected table must stay protected: {text}");
+        assert!(text.contains("ValidationException"), "{text}");
+    } else {
+        assert_eq!(status, 200, "DeleteTable after the build failed: {text}");
+    }
 }
