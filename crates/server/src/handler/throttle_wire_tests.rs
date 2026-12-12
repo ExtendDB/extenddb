@@ -111,6 +111,7 @@ async fn build_state() -> (Arc<AppState>, String) {
         tls_enabled: false,
         request_timeout: std::time::Duration::from_secs(30),
         dev_mode: true,
+        dev_allowed_hosts: Arc::from(Vec::new()),
         import_paths: empty_paths.clone(),
         export_paths: empty_paths,
         auth_cache: extenddb_auth::AuthCacheRegistry::empty(),
