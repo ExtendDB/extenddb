@@ -119,11 +119,11 @@ struct Parts<'a> {
     hosts: &'a str,
     /// The options after the first `?`, `None` when there is no `?`.
     query: Option<&'a str>,
-    /// Where a password with an unencoded `?` starts in `hosts`: the first
-    /// `:` of hosts that hold no `@` when the query holds one and does not
-    /// start with a shown option. The driver reads the text before the `?`
-    /// as a host and its port.
-    stray_colon: Option<usize>,
+    /// The user information read to the last `@` of the string, when the
+    /// text before the first `?` holds no `@` and the text after it holds
+    /// one: a password with an unencoded `?`. The driver reads the text
+    /// before that `?` as hosts and the text after it as options.
+    stray: Option<&'a str>,
 }
 
 fn split(s: &str) -> Option<Parts<'_>> {
@@ -142,29 +142,43 @@ fn split(s: &str) -> Option<Parts<'_>> {
         Some((pre, query)) => (pre, Some(query)),
         None => (rest, None),
     };
-    let (user, password, hosts) = match pre.rfind('@') {
-        Some(at) => {
-            let userinfo = &pre[..at];
-            let (user, password) = match userinfo.split_once(':') {
-                Some((user, password)) => (user, Some(password)),
-                None => (userinfo, None),
-            };
-            (Some(user), password, &pre[at..])
-        }
-        None => (None, None, pre),
-    };
-    let stray_colon = match query {
-        // A real string whose first option is a shown one has a decimal
-        // port, if any, and a `/` before its `?`; otherwise the `?` may stand
-        // inside the password.
-        Some(query)
-            if user.is_none()
-                && query.contains('@')
-                && (!starts_with_shown(query) || !hosts.contains('/') || !decimal_port(hosts)) =>
-        {
-            hosts.find(':')
-        }
+    // An `@` after the `?` with none before it may end a password that
+    // holds the `?`: the user information is then read to the last `@`.
+    // A shown option value with an `@` is hidden by this as well.
+    let stray = match (pre.contains('@'), query) {
+        (false, Some(query)) if query.contains('@') => rest.rfind('@').map(|at| &rest[..at]),
         _ => None,
+    };
+    let (pre, query) = match stray {
+        Some(userinfo) => {
+            let after = &rest[userinfo.len()..];
+            match after.split_once('?') {
+                Some((pre, query)) => (pre, Some(query)),
+                None => (after, None),
+            }
+        }
+        None => (pre, query),
+    };
+    let (user, password, hosts) = match stray {
+        // The user name ends at the first `:`, when that `:` stands before
+        // any `/` or `?`; otherwise the user information is hidden whole.
+        Some(userinfo) => match userinfo.split_once(':') {
+            Some((user, password)) if !user.contains(['/', '?']) => {
+                (Some(user), Some(password), pre)
+            }
+            _ => (Some(""), Some(userinfo), pre),
+        },
+        None => match pre.rfind('@') {
+            Some(at) => {
+                let userinfo = &pre[..at];
+                let (user, password) = match userinfo.split_once(':') {
+                    Some((user, password)) => (user, Some(password)),
+                    None => (userinfo, None),
+                };
+                (Some(user), password, &pre[at..])
+            }
+            None => (None, None, pre),
+        },
     };
     Some(Parts {
         scheme: &s[..scheme_end],
@@ -172,31 +186,8 @@ fn split(s: &str) -> Option<Parts<'_>> {
         password,
         hosts,
         query,
-        stray_colon,
+        stray,
     })
-}
-
-/// Whether the first host of `hosts` has no port or a decimal one: the text
-/// after the `:` that follows the host (after `]` for an IPv6 literal), up
-/// to `,` or `/`.
-fn decimal_port(hosts: &str) -> bool {
-    let host = hosts.split([',', '/']).next().unwrap_or(hosts);
-    let after_literal = match host.strip_prefix('[') {
-        Some(inner) => inner.split_once(']').map_or("", |(_, rest)| rest),
-        None => host,
-    };
-    match after_literal.split_once(':') {
-        Some((_, port)) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
-        None => true,
-    }
-}
-
-/// Whether the first pair of `query` is an option in [`SHOWN_OPTIONS`].
-fn starts_with_shown(query: &str) -> bool {
-    let first = query.split('&').next().unwrap_or(query);
-    first
-        .split_once('=')
-        .is_some_and(|(key, _)| SHOWN_OPTIONS.contains(&key.to_lowercase().as_str()))
 }
 
 /// Where the hidden part of `query` starts: the `=` of the first option in
@@ -272,6 +263,11 @@ pub(crate) fn redact(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     out.push_str(parts.scheme);
     match (parts.user, parts.password) {
+        // User information read to the last `@` with no user name before a
+        // `:` is hidden whole.
+        (Some(""), Some(password)) if parts.stray == Some(password) => {
+            out.push_str(HIDDEN);
+        }
         (Some(user), Some(_)) => {
             out.push_str(user);
             out.push(':');
@@ -280,23 +276,10 @@ pub(crate) fn redact(s: &str) -> String {
         (Some(user), None) => out.push_str(user),
         (None, _) => {}
     }
-    match parts.stray_colon {
-        Some(colon) => {
-            out.push_str(&parts.hosts[..=colon]);
-            out.push_str(HIDDEN);
-        }
-        None => out.push_str(parts.hosts),
-    }
+    out.push_str(parts.hosts);
     if let Some(query) = parts.query {
         out.push('?');
-        // After a password with an unencoded `?`, the query starts with the
-        // rest of that password.
-        let hidden = if parts.stray_colon.is_some() {
-            Some((0, false))
-        } else {
-            hidden_from(query)
-        };
-        match hidden {
+        match hidden_from(query) {
             Some((at, _)) => {
                 out.push_str(&query[..at]);
                 out.push_str(HIDDEN);
@@ -364,6 +347,16 @@ fn replace_ignoring_ascii_case(message: &str, form: &str) -> String {
     out
 }
 
+/// `error` with [`hide_secrets_in`] applied to its message.
+pub(crate) fn hide_secrets_in_error(error: StorageError, connection_string: &str) -> StorageError {
+    match error {
+        StorageError::Connection(message) => {
+            StorageError::Connection(hide_secrets_in(&message, connection_string))
+        }
+        other => other,
+    }
+}
+
 /// `c` as written, lowercased, and inside the quotes of the `{:?}` form of
 /// each.
 fn quoted_forms(c: &str) -> [String; 4] {
@@ -426,12 +419,19 @@ fn secret_candidates(s: &str) -> Vec<String> {
         out.push(password.to_owned());
         out.push(percent_decode(password));
     }
-    // The driver quotes the host and its port (`invalid server address
-    // <host>: ... got <port>`).
-    if let Some(colon) = parts.stray_colon {
-        let stray = &parts.hosts[colon + 1..];
-        out.push(stray.to_owned());
-        out.extend(stray.split([',', ':', '/']).map(str::to_owned));
+    // The driver reads user information that holds a `?` as hosts before
+    // the `?` and options after it, and quotes them (`invalid server
+    // address <host>: ... got <port>`, the option messages below).
+    if let Some(userinfo) = parts.stray {
+        let (hosts, options) = userinfo.split_once('?').unwrap_or((userinfo, ""));
+        let after_user = hosts.split_once(':').map_or(hosts, |(_, rest)| rest);
+        out.push(after_user.to_owned());
+        out.extend(
+            after_user
+                .split([',', ':', '/', '[', ']'])
+                .map(str::to_owned),
+        );
+        push_pair_candidates(&mut out, options, false);
     }
     let Some(query) = parts.query else {
         return out;
@@ -439,7 +439,18 @@ fn secret_candidates(s: &str) -> Vec<String> {
     let Some((at, keyed)) = hidden_from(query) else {
         return out;
     };
-    for (i, pair) in query[at..].split('&').enumerate() {
+    push_pair_candidates(&mut out, &query[at..], keyed);
+    out
+}
+
+/// The candidates of the `&`-separated `pairs` the driver reads as options
+/// (see [`secret_candidates`]); with `keyed`, the first pair is the value of
+/// a secret key that stands before it.
+fn push_pair_candidates(out: &mut Vec<String>, pairs: &str, keyed: bool) {
+    if pairs.is_empty() {
+        return;
+    }
+    for (i, pair) in pairs.split('&').enumerate() {
         let value = if i == 0 && keyed {
             // The secret key stands before `at`; the pair is its value.
             pair
@@ -472,7 +483,6 @@ fn secret_candidates(s: &str) -> Vec<String> {
         }
         out.push(decoded);
     }
-    out
 }
 
 /// `s` percent-decoded as the driver decodes an option value: a `%` not

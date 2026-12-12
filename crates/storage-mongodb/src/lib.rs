@@ -490,7 +490,9 @@ pub(crate) async fn guarded_client_options(
         }
     }
 
-    check_write_concern(options.write_concern.as_ref())?;
+    // The refusal quotes a `w` tag, which may be part of a hidden value.
+    check_write_concern(options.write_concern.as_ref())
+        .map_err(|e| operations::uri_redact::hide_secrets_in_error(e, connection_string))?;
 
     if warn_on_no_tls && !matches!(options.tls, Some(mongodb::options::Tls::Enabled(_))) {
         tracing::warn!(

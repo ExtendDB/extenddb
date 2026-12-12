@@ -92,7 +92,7 @@ fn an_unknown_option_or_a_pair_with_no_equals_sign_is_hidden_whole() {
 fn shown_options_are_kept_as_written() {
     for uri in [
         "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true",
-        "mongodb://h/db?ReadPreference=primary&W=majority&wtimeoutMS=2500&appName=x:y@z",
+        "mongodb://h/db?ReadPreference=primary&W=majority&wtimeoutMS=2500&appName=x",
         "mongodb://h/?tls=true&tlsCAFile=/etc/ca.pem&authSource=admin&authMechanism=SCRAM-SHA-256",
         "mongodb://h/?replicaSet=rs0&readPreference=secondary&readPreferenceTags=dc:ny,rack:1",
         "mongodb://h/?",
@@ -133,10 +133,6 @@ fn the_user_information_is_read_as_before() {
             "mongodb://alice:***@host/?appName=x:y@z",
         ),
         ("mongodb://alice@host:27017/", "mongodb://alice@host:27017/"),
-        (
-            "mongodb://127.0.0.1/?appName=x:y@z",
-            "mongodb://127.0.0.1/?appName=x:y@z",
-        ),
         ("mongodb://:secret@host/", "mongodb://:***@host/"),
         // Nothing tells which part of a string with no scheme is secret.
         ("not a uri", "***"),
@@ -149,46 +145,88 @@ fn the_user_information_is_read_as_before() {
 }
 
 /// A password with an unencoded `?`: the driver ends the hosts there and
-/// reads the text before it as a host and a port.
+/// reads the text before it as hosts and the text after it as options.
+/// With an `@` after the first `?` and none before it, the user information
+/// is read to the last `@`.
 #[test]
 fn a_password_with_an_unencoded_question_mark_is_hidden() {
     for (uri, shown) in [
         (
             "mongodb://u:Zq7?Wx9VbKp3@127.0.0.1:27099/",
-            "mongodb://u:***?***",
+            "mongodb://u:***@127.0.0.1:27099/",
         ),
         (
             "mongodb://u:Zq7?Wx9V=Kp3@127.0.0.1:27099/?replicaSet=rs0",
-            "mongodb://u:***?***",
+            "mongodb://u:***@127.0.0.1:27099/?replicaSet=rs0",
         ),
-        // With no `/` before the `?`, a shown option after it may be the rest
-        // of the password.
+        // The text after the `?` reads as a shown option.
         (
             "mongodb://u:Zq7?appName=Wx9VbKp3@127.0.0.1:27099/",
-            "mongodb://u:***?***",
+            "mongodb://u:***@127.0.0.1:27099/",
         ),
-        // The text after the `?` reads as a shown option, and the text after
-        // the `:` is no decimal port.
-        ("mongodb://u:Zq7?w=Wx9VbKp3@host/", "mongodb://u:***?***"),
-        ("mongodb://u:Zq7?tls=Wx9VbKp3@host/", "mongodb://u:***?***"),
+        ("mongodb://u:Zq7?w=Wx9VbKp3@host/", "mongodb://u:***@host/"),
+        (
+            "mongodb://u:Zq7?tls=Wx9VbKp3@host/",
+            "mongodb://u:***@host/",
+        ),
         (
             "mongodb://u:Zq7/x?ssl=Wx9VbKp3@host/",
-            "mongodb://u:***?***",
+            "mongodb://u:***@host/",
         ),
-        // A decimal port, an IPv6 literal and a `/` before the `?`: a real
-        // string, whose `@` stands in a shown option.
+        // A password of digits: the text before the `?` reads as a host
+        // with a decimal port, with or without a `/` and a database.
         (
-            "mongodb://[::1]:27017/?appName=x:y@z",
-            "mongodb://[::1]:27017/?appName=x:y@z",
+            "mongodb://u:27017?appName=Wx9VbKp3@127.0.0.1:27099/",
+            "mongodb://u:***@127.0.0.1:27099/",
+        ),
+        (
+            "mongodb://u:27017/db?appName=Wx9VbKp3@host/",
+            "mongodb://u:***@host/",
+        ),
+        (
+            "mongodb://u:2024/x?w=Wx9VbKp3@127.0.0.1:27099/",
+            "mongodb://u:***@127.0.0.1:27099/",
+        ),
+        ("mongodb://u:1/?tls=Wx9VbKp3@host/", "mongodb://u:***@host/"),
+        (
+            "mongodb://u:443/a?replicaSet=Wx9VbKp3@h1,h2/?replicaSet=rs0",
+            "mongodb://u:***@h1,h2/?replicaSet=rs0",
+        ),
+        (
+            "mongodb://u:27017,v:27018/db?ssl=Wx9VbKp3@host/",
+            "mongodb://u:***@host/",
+        ),
+        // A user name that starts with `[`, which no IPv6 literal follows.
+        (
+            "mongodb://[u:Zq7Wx9]/?appName=Wx9VbKp3@host/",
+            "mongodb://[u:***@host/",
+        ),
+        // A user name with a `/` or `?` before the `:` is hidden too.
+        ("mongodb://h/db?w=majority&appName=x:y@z", "mongodb://***@z"),
+        ("mongodb://h/?appName=Wx9VbKp3@host/", "mongodb://***@host/"),
+    ] {
+        assert_eq!(redact(uri), shown, "{uri}");
+    }
+}
+
+/// A shown option value with an `@` and no `@` before the first `?` is read
+/// the same way, so it is hidden with the hosts before it.
+#[test]
+fn a_shown_value_with_an_at_sign_hides_the_hosts_before_it() {
+    for (uri, shown) in [
+        (
+            "mongodb://127.0.0.1:27017/?appName=x:y@z",
+            "mongodb://127.0.0.1:***@z",
         ),
         (
             "mongodb://h1:27017,h2:27018/db?appName=x:y@z",
-            "mongodb://h1:27017,h2:27018/db?appName=x:y@z",
+            "mongodb://h1:***@z",
         ),
-        // An `@` in a shown option is not a password.
+        ("mongodb://127.0.0.1/?appName=x:y@z", "mongodb://***@z"),
+        // An `@` before the `?` ends the user information as before.
         (
-            "mongodb://127.0.0.1:27017/?appName=x:y@z",
-            "mongodb://127.0.0.1:27017/?appName=x:y@z",
+            "mongodb://alice:secret@host/?appName=x:y@z",
+            "mongodb://alice:***@host/?appName=x:y@z",
         ),
     ] {
         assert_eq!(redact(uri), shown, "{uri}");
@@ -294,6 +332,22 @@ async fn the_refusal_names_the_option_and_no_value() {
     }
 }
 
+/// The guarded client's refusal of a weak write concern quotes the `w` tag
+/// the driver read from the rest of a password with an unencoded `?`.
+#[tokio::test]
+async fn the_write_concern_refusal_quotes_no_hidden_value() {
+    let uri = "mongodb://u:2024/x?w=Wx9VbKp3@127.0.0.1:27099/";
+    let message = match crate::guarded_client_options(uri, None, false).await {
+        Ok(_) => panic!("the guard accepted {uri}"),
+        Err(e) => e.to_string(),
+    };
+    assert!(!message.contains("Wx9VbKp3"), "{message}");
+    assert!(
+        message.contains("(found w=***@127.0.0.1:27099/)"),
+        "{message}"
+    );
+}
+
 /// The driver's own messages for the strings above, as `verify` and the
 /// other commands print them.
 async fn driver_message(uri: &str) -> String {
@@ -391,6 +445,10 @@ async fn the_driver_message_quotes_no_hidden_value() {
         (
             format!("u:{TOKEN}@127.0.0.1:27099/?x=mongodb://"),
             "unsupported connection string scheme: ***,",
+        ),
+        (
+            "mongodb://[u:Zq7Wx9]/?appName=Wx9VbKp3@host/".to_owned(),
+            "invalid server address [u:***]",
         ),
         // The driver prints the number it parsed, without leading zeros.
         (
