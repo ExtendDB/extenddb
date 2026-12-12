@@ -370,6 +370,10 @@ async fn the_driver_message_quotes_no_hidden_value() {
             format!("mongodb://h/?directConnection=true;authMechanismProperties=KEY:{TOKEN}"),
             "option `directConnection` holds a `;` or `&` followed by `=`",
         ),
+        (
+            format!("u:{TOKEN}@127.0.0.1:27099/?x=mongodb://"),
+            "unsupported connection string scheme: ***,",
+        ),
         // The driver prints the number it parsed, without leading zeros.
         (
             "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&\

@@ -378,7 +378,13 @@ fn still_quoted(message: &str, form: &str) -> bool {
 ///   environment for MONGODB-OIDC authentication: <value>`).
 fn secret_candidates(s: &str) -> Vec<String> {
     let Some(parts) = split(s) else {
-        return Vec::new();
+        // A string that does not start with a scheme is not shown; the
+        // driver quotes the text before its first `://` as the scheme
+        // (`unsupported connection string scheme: <text>`).
+        return s
+            .split_once("://")
+            .map(|(scheme, _)| vec![scheme.to_owned()])
+            .unwrap_or_default();
     };
     let mut out = Vec::new();
     if let Some(password) = parts.password {
