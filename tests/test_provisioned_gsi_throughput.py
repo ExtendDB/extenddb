@@ -7,7 +7,7 @@ DynamoDB refuses it with ``ValidationException`` ``One or more parameter
 values were invalid: ProvisionedThroughput is not specified for index:
 <name>``, naming the first such index in request order, whether
 ``BillingMode`` is ``PROVISIONED`` or absent. Every row was measured twice in
-us-east-1 on 2026-12-09.
+us-east-1 on 2026-12-09, except the ``REPEAT_ORDER`` rows.
 
 The ``FIRST`` rows pair the missing throughput with a fault the service
 reports after it: a fault of the same index (key schema, undefined key,
@@ -17,6 +17,11 @@ fault the service reports first: a throughput below 1, a tag key prefixed
 ``aws:``, an index name, the table's undefined key, a fault of a local
 secondary index, and a fault of a GSI listed before the one without
 throughput.
+
+The ``REPEAT_ORDER`` rows pair a key schema that names an attribute twice
+with a GSI without throughput: the repeat in a GSI listed before it, in a GSI
+listed after it, and in a local secondary index. They were measured twice each
+in us-east-1 on 2026-12-10.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 import raw_signed_request
+from conftest import REPEATED_NAME, refused_create
 
 PT = {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
 INVALID = "One or more parameter values were invalid: "
@@ -88,22 +94,6 @@ def with_range(**over):
     """``table`` keyed on ``pk`` and ``sk``, for the LSI rows."""
     over.setdefault("AttributeDefinitions", defs("pk", "sk", "g", "l"))
     return table(KeySchema=[hash_("pk"), range_("sk")], **over)
-
-
-def refused_create(client, name, body):
-    """CreateTable that must be refused; a table created by mistake is
-    deleted (the test then fails on the missing error)."""
-    try:
-        with pytest.raises(ClientError) as ei:
-            client.create_table(TableName=name, **body)
-        err = ei.value.response["Error"]
-        assert err["Code"] == "ValidationException", err
-        return err["Message"]
-    finally:
-        try:
-            client.delete_table(TableName=name)
-        except ClientError:
-            pass
 
 
 FIRST = [
@@ -197,7 +187,7 @@ FIRST = [
 def test_a_provisioned_gsi_without_throughput_is_refused(
     dynamodb_client_no_validation, unique_table_name, label, body, index
 ):
-    assert refused_create(dynamodb_client_no_validation, unique_table_name, body) == missing(index)
+    assert refused_create(dynamodb_client_no_validation, unique_table_name, **body) == missing(index)
 
 
 INCLUDE = {"ProjectionType": "INCLUDE"}
@@ -420,7 +410,7 @@ BEFORE = [
 def test_checks_the_service_makes_before_the_gsi_throughput(
     dynamodb_client_no_validation, unique_table_name, label, body, expected
 ):
-    message = refused_create(dynamodb_client_no_validation, unique_table_name, body)
+    message = refused_create(dynamodb_client_no_validation, unique_table_name, **body)
     assert "ProvisionedThroughput is not specified" not in message
     if isinstance(expected, tuple):
         folded = message.lower().replace(" ", "")
@@ -434,10 +424,54 @@ def test_checks_the_service_makes_before_the_gsi_throughput(
         assert expected in message, message
 
 
+# A key schema that names an attribute twice, against a GSI without throughput.
+# The order was measured on DynamoDB in us-east-1 on 2026-12-10, twice each.
+REPEAT_ORDER = [
+    (
+        "repeat_in_an_earlier_gsi",
+        table(
+            AttributeDefinitions=defs("pk", "g", "h"),
+            GlobalSecondaryIndexes=[
+                gsi("gsi1", [hash_("g"), hash_("g")], pt=dict(PT)),
+                gsi("gsi2", [hash_("h")]),
+            ],
+        ),
+        REPEATED_NAME,
+    ),
+    (
+        "repeat_in_a_later_gsi",
+        table(
+            AttributeDefinitions=defs("pk", "g", "h"),
+            GlobalSecondaryIndexes=[
+                gsi("gsi1"),
+                gsi("gsi2", [hash_("h"), hash_("h")], pt=dict(PT)),
+            ],
+        ),
+        missing("gsi1"),
+    ),
+    (
+        "repeat_in_an_lsi",
+        table(
+            KeySchema=[hash_("pk"), range_("h")],
+            AttributeDefinitions=defs("pk", "g", "h"),
+            LocalSecondaryIndexes=[lsi(keys=[hash_("pk"), hash_("pk")])],
+        ),
+        REPEATED_NAME,
+    ),
+]
+
+
+@pytest.mark.parametrize("label,body,expected", REPEAT_ORDER, ids=[r[0] for r in REPEAT_ORDER])
+def test_a_repeated_name_is_answered_by_its_place_in_the_order(
+    dynamodb_client_no_validation, unique_table_name, label, body, expected
+):
+    assert refused_create(dynamodb_client_no_validation, unique_table_name, **body) == expected
+
+
 def test_the_table_throughput_is_checked_first(dynamodb_client, unique_table_name):
     """The table's own missing throughput answers first. Its sentence is
     not asserted here: ExtendDB words it its own way."""
-    message = refused_create(dynamodb_client, unique_table_name, table(ProvisionedThroughput=None))
+    message = refused_create(dynamodb_client, unique_table_name, **table(ProvisionedThroughput=None))
     assert "ProvisionedThroughput is not specified for index" not in message
 
 

@@ -38,11 +38,9 @@ row with one table key and one definition is exact.
 from __future__ import annotations
 
 import pytest
-from botocore.exceptions import ClientError
 
-from conftest import wait_for_active
+from conftest import REPEATED_NAME, refused, refused_create
 
-SENTENCE = "The KeySchema contains multiple key attributes with the same name"
 COUNT = "Invalid KeySchema: Some index key attribute have no definition"
 
 
@@ -64,29 +62,6 @@ def gsi(keys):
         "KeySchema": keys,
         "Projection": {"ProjectionType": "KEYS_ONLY"},
     }
-
-
-def refused(call):
-    with pytest.raises(ClientError) as ei:
-        call()
-    err = ei.value.response["Error"]
-    assert err["Code"] == "ValidationException"
-    return err["Message"]
-
-
-def refused_create(client, table_name, **kwargs):
-    """CreateTable that must be refused; a regression that creates the table
-    must not leave it behind (the test then fails on the missing error)."""
-    try:
-        return refused(lambda: client.create_table(TableName=table_name, **kwargs))
-    finally:
-        try:
-            # A table is CREATING right after CreateTable, and DeleteTable
-            # refuses a CREATING table.
-            wait_for_active(client, table_name)
-            client.delete_table(TableName=table_name)
-        except ClientError:
-            pass
 
 
 CREATE_TABLE = [
@@ -121,7 +96,7 @@ def test_create_table_refuses_a_key_schema_naming_an_attribute_twice(
     }
     if gsi_keys is not None:
         kwargs["GlobalSecondaryIndexes"] = [gsi(gsi_keys)]
-    assert refused_create(dynamodb_client, unique_table_name, **kwargs) == SENTENCE
+    assert refused_create(dynamodb_client, unique_table_name, **kwargs) == REPEATED_NAME
 
 
 UPDATE_TABLE = [
@@ -146,7 +121,7 @@ def test_update_table_gsi_create_refuses_a_key_schema_naming_an_attribute_twice(
             GlobalSecondaryIndexUpdates=[{"Create": gsi(keys)}],
         )
     )
-    assert message == SENTENCE
+    assert message == REPEATED_NAME
 
 
 BILLING = (
@@ -234,7 +209,7 @@ ORDER = [
         [("gsi1509", [hash_("g"), hash_("g")]), ("gsi1509b", [hash_("h")])],
         [],
         ["pk", "g"],
-        SENTENCE,
+        REPEATED_NAME,
     ),
     # The table's key definitions come before an LSI's rule too.
     (
@@ -252,7 +227,7 @@ ORDER = [
         [],
         [("lsi1509", [hash_("pk"), hash_("pk")])],
         ["pk", "sk"],
-        SENTENCE,
+        REPEATED_NAME,
     ),
     (
         "lsi_s_twice",
@@ -260,7 +235,7 @@ ORDER = [
         [],
         [("lsi1509", [hash_("s"), hash_("s")])],
         ["pk", "sk", "s"],
-        SENTENCE,
+        REPEATED_NAME,
     ),
     # A GSI that repeats a name answers the rule before its own shape checks.
     (
@@ -269,7 +244,7 @@ ORDER = [
         [("gsi1509", [range_("g"), range_("g")])],
         [],
         ["pk", "g"],
-        SENTENCE,
+        REPEATED_NAME,
     ),
     (
         "gsi_range_hash_hash",
@@ -277,7 +252,7 @@ ORDER = [
         [("gsi1509", [range_("a"), hash_("b"), hash_("a")])],
         [],
         ["pk", "a", "b"],
-        SENTENCE,
+        REPEATED_NAME,
     ),
     (
         "gsi_hash_range_hash",
@@ -285,7 +260,7 @@ ORDER = [
         [("gsi1509", [hash_("a"), range_("b"), hash_("a")])],
         [],
         ["pk", "a", "b"],
-        SENTENCE,
+        REPEATED_NAME,
     ),
     (
         "gsi_five_hash_one_repeated",
@@ -293,7 +268,7 @@ ORDER = [
         [("gsi1509", [hash_("a"), hash_("b"), hash_("c"), hash_("d"), hash_("a")])],
         [],
         ["pk", "a", "b", "c", "d"],
-        SENTENCE,
+        REPEATED_NAME,
     ),
     # The order runs index by index.
     (
@@ -302,7 +277,7 @@ ORDER = [
         [("gsi1509", [hash_("g"), hash_("g")]), ("gsi1509b", [range_("h")])],
         [],
         ["pk", "g", "h"],
-        SENTENCE,
+        REPEATED_NAME,
     ),
     (
         "shape_fault_gsi_then_repeated_gsi",
