@@ -488,6 +488,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 
     tracing_subscriber::registry()
         .with(filter_layer)
+        .with(crate::log_filter::driver_parameter_filter())
         .with(fmt_layer)
         .try_init()
         .map_err(|e| anyhow::anyhow!("Failed to initialize tracing: {e}"))?;
