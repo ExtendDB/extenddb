@@ -375,8 +375,8 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
 /// UPDATING tables). The other is an index `Create` naming an index the table
 /// holds. The backend makes its own checks again when it applies the change.
 ///
-/// - A CREATING or DELETING table gets `TableNotActive`, the backend's answer
-///   to a stored status other than `ACTIVE`.
+/// - A CREATING table gets `TableNotActive` and a DELETING table gets
+///   `TableBeingDeleted`, the backend's answers to those stored statuses.
 /// - An UPDATING table is inside the window of an earlier change, and storage
 ///   keeps it `ACTIVE`. An index `Create` with no table `ProvisionedThroughput`
 ///   or `BillingMode` beside it gets the text that the service gave it while
@@ -416,9 +416,8 @@ fn refuse_ahead_of_the_maxima(
             )))
         }
         TableStatus::Updating => Some(extenddb_storage::util::capacity_change_in_window(table)),
-        TableStatus::Creating | TableStatus::Deleting => {
-            Some(StorageError::TableNotActive(table.clone()))
-        }
+        TableStatus::Creating => Some(StorageError::TableNotActive(table.clone())),
+        TableStatus::Deleting => Some(StorageError::TableBeingDeleted(table.clone())),
     };
     if let Some(refusal) = refusal {
         return Err(update_table_err_to_dynamo(refusal, table));

@@ -362,6 +362,10 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
     let mut on_demand_and_creating = creating("new");
     on_demand_and_creating.billing_mode = Some(BillingMode::PayPerRequest);
     let in_use = Some(("ResourceInUseException", "Table t is not in ACTIVE state"));
+    let being_deleted = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Table is being deleted: t",
+    ));
     let iops = Some((
         "ResourceInUseException",
         "Attempt to change a resource which is still in use: Table IOPS are currently being \
@@ -375,7 +379,7 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
     ));
     for (status, input, want) in [
         (TableStatus::Creating, creating("new"), in_use),
-        (TableStatus::Deleting, creating("new"), in_use),
+        (TableStatus::Deleting, creating("new"), being_deleted),
         (TableStatus::Updating, raising, iops),
         (TableStatus::Updating, creating("new"), index_in_use),
         (TableStatus::Updating, raising_and_creating, iops),
