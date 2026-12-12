@@ -723,6 +723,18 @@ mod tests {
                 "Invalid Backup ARN"
             );
         }
+        // Whitespace before a backup ARN is answered before a bad
+        // TargetTableName (measured on 2026-12-08).
+        let padded =
+            " arn:aws:dynamodb:us-east-1:123456789012:table/t/backup/01700000000000-abcdef12";
+        assert_eq!(
+            message(
+                "RestoreTableFromBackup",
+                json!({ "BackupArn": padded, "TargetTableName": "bad name!" })
+            )
+            .unwrap(),
+            "Invalid Backup ARN"
+        );
         for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
             assert_eq!(
                 message(op, json!({ "ResourceArn": ARN })).unwrap(),

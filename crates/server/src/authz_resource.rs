@@ -256,12 +256,12 @@ fn canonical_resource(arn: &str, region: &str, account_id: &str) -> String {
     }
 }
 
-/// A `BackupArn` with the surrounding ASCII whitespace the engine trims
-/// before it resolves the backup (`check_backup_arn`) trimmed here too, so
-/// authorization evaluates the backup the engine acts on. Without this, a Deny
-/// on a backup ARN would be bypassed by sending the ARN with a trailing
-/// newline: authorization would evaluate `.../backup/<id>\n` and the engine
-/// act on `.../backup/<id>`.
+/// A `BackupArn` with the one trailing line terminator that the engine
+/// strips before it resolves the backup (`trim_backup_arn`) stripped here
+/// too, so authorization evaluates the backup the engine acts on. Without
+/// this, a Deny on a backup ARN would be bypassed by sending the ARN with a
+/// trailing newline: authorization would evaluate `.../backup/<id>\n` and the
+/// engine act on `.../backup/<id>`.
 fn backup_arn_field(input: &Value) -> String {
     str_field(input, "BackupArn")
         .map(|arn| extenddb_core::backup_format::trim_backup_arn(&arn).to_owned())
@@ -334,7 +334,10 @@ fn arn_is_backup(arn: &str) -> bool {
 ///   (DescribeBackup, DeleteBackup) are validated strictly: a value that is not
 ///   a well-formed stream (resp. backup) ARN of the correct kind, including a
 ///   table ARN, an `xrn:` ARN, or an empty partition, is refused before
-///   authorization with `Invalid StreamArn` (resp. `Invalid Backup ARN`). A
+///   authorization with `Invalid StreamArn` (resp. `Invalid Backup ARN`). So
+///   is a backup ARN whose backup id is one or two whitespace characters
+///   ([`extenddb_core::backup_format::has_blank_backup_id`]), which the engine
+///   refuses with the same text after authorization. A
 ///   stream ARN is checked by [`check_stream_arn_scope`]: first its kind and
 ///   its non-empty partition, service and account fields (the check that
 ///   [`validate_stream_arn_kind`] also runs before the cross-account
@@ -377,7 +380,8 @@ pub(crate) fn validate_operation_arns(
         }
         "DescribeBackup" | "DeleteBackup" => {
             if let Some(arn) = present("BackupArn")
-                && !arn_is_backup(extenddb_core::backup_format::trim_backup_arn(arn))
+                && (!arn_is_backup(extenddb_core::backup_format::trim_backup_arn(arn))
+                    || extenddb_core::backup_format::has_blank_backup_id(arn))
             {
                 return Err(DynamoDbError::ValidationException(
                     INVALID_BACKUP_ARN_MESSAGE.to_owned(),
@@ -867,16 +871,16 @@ mod tests {
         t[0].resource.clone()
     }
 
-    /// The engine trims surrounding ASCII whitespace from a `BackupArn`
-    /// before it resolves the backup, so authorization evaluates the trimmed
+    /// The engine strips one trailing line terminator from a `BackupArn`
+    /// before it resolves the backup, so authorization evaluates the stripped
     /// backup and a Deny on it cannot be bypassed with a trailing newline.
     #[test]
-    fn backup_arn_with_surrounding_whitespace_authorizes_the_trimmed_backup() {
+    fn backup_arn_with_a_trailing_line_terminator_authorizes_the_stripped_backup() {
         let arn = format!("arn:aws:dynamodb:{R}:{A}:table/T/backup/01791976431438-73d8d5bc");
         for spelled in [
             format!("{arn}\n"),
-            format!(" {arn}"),
-            format!("\t{arn}\r\n"),
+            format!("{arn}\r\n"),
+            format!("{arn}\u{2028}"),
         ] {
             for op in ["DescribeBackup", "DeleteBackup"] {
                 assert!(validate_operation_arns(op, &json!({ "BackupArn": spelled }), R).is_ok());
@@ -894,7 +898,8 @@ mod tests {
             );
             assert_eq!(
                 (restore[0].action.as_str(), restore[0].resource.as_str()),
-                ("RestoreTableFromBackup", arn.as_str())
+                ("RestoreTableFromBackup", arn.as_str()),
+                "{spelled:?}"
             );
         }
     }
@@ -1434,6 +1439,28 @@ mod tests {
             ),
             None
         );
+        // A backup id of one or two whitespace characters, once one line
+        // terminator is stripped, is refused here, so a caller with no Allow
+        // gets "Invalid Backup ARN" too. An id of three spaces and a backup id
+        // go on to the IAM decision, which denies such a caller (measured on
+        // 2026-12-08).
+        for (id, refused) in [
+            (" ", true),
+            ("  ", true),
+            ("\t", true),
+            ("\n\n", true),
+            ("   ", false),
+            ("01791976431438-73d8d5bc", false),
+        ] {
+            let arn = format!("arn:aws:dynamodb:us-east-1:1:table/t/backup/{id}");
+            for op in ["DescribeBackup", "DeleteBackup"] {
+                assert_eq!(
+                    err_msg(op, json!({ "BackupArn": arn })).as_deref(),
+                    refused.then_some(INVALID_BACKUP_ARN_MESSAGE),
+                    "{op} {id:?}"
+                );
+            }
+        }
 
         // An absent or empty field is left to the normal path.
         assert_eq!(err_msg("ExportTableToPointInTime", json!({})), None);
