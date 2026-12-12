@@ -302,6 +302,7 @@ fn a_shown_value_that_holds_another_option_is_refused() {
             Some("replicaSet"),
         ),
         (format!("mongodb://h/?replicaSet=rs0%2526{TOKEN}"), Some("replicaSet")),
+        (format!("mongodb://h/?replicaSet=rs0%253B{TOKEN}"), Some("replicaSet")),
         (format!("mongodb://h/?appName=x%253d{TOKEN}"), Some("appName")),
         ("mongodb://h/?replicaSet=rs;0".to_owned(), Some("replicaSet")),
         ("mongodb://h/?appName=a=b".to_owned(), Some("appName")),
