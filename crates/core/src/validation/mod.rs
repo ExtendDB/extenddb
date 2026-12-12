@@ -201,7 +201,9 @@ fn validate_create_table_with(
 /// The `CreateTable` checks the service makes before a tag key that reads
 /// `aws:` once U+017F is read as `s`: each index name, the table's throughput
 /// against its billing mode, and the throughput minimum of a provisioned
-/// table's GSIs (measured 2026-11-24).
+/// table's GSIs (measured 2026-11-24). Then the table's capacity bound,
+/// which the service checks after the minimum (measured 2026-11-18). Its order
+/// against that tag key is not measured.
 ///
 /// # Errors
 ///
@@ -219,7 +221,11 @@ pub fn validate_create_table_constraints(input: &CreateTableInput) -> Result<(),
             &format!("localSecondaryIndexes.{}.member.indexName", position + 1),
         )?;
     }
-    validate_provisioned_throughput(input)
+    validate_provisioned_throughput(input)?;
+    if let Some(pt) = &input.provisioned_throughput {
+        provisioned_limits::check_table_capacity_bounds(pt)?;
+    }
+    Ok(())
 }
 
 /// The rest of the `CreateTable` checks, which the service makes after that
@@ -280,9 +286,6 @@ fn validate_create_table_definition_with(
     validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
     validate_gsi_provisioned_throughput(input)?;
     validate_attribute_definitions(input)?;
-    if let Some(pt) = &input.provisioned_throughput {
-        provisioned_limits::check_table_capacity_bounds(pt)?;
-    }
     validate_gsi_count(input, limits)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
