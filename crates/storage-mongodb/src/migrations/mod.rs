@@ -47,6 +47,9 @@ mod m0010_account_metrics;
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
 mod m0012_unique_access_key_ids;
+#[rustfmt::skip]
+#[allow(clippy::all, deprecated)]
+mod m0014_deleted_table_streams;
 mod postcheck;
 
 use std::time::Duration;
@@ -331,6 +334,17 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
              when one holds U+0000, which no earlier release could store, so every document an \
              earlier release wrote reads back as written",
         ),
+        // Breaking: a binary without it removes a deleted table's stream
+        // and never sweeps the collection.
+        MigrationId::DeletedTableStreams => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![StoreBody::code(
+                StoreKind::Catalog,
+                &m0014_deleted_table_streams::DeletedTableStreams,
+                m0014_deleted_table_streams::SOURCE,
+            )],
+        },
     }
 }
 

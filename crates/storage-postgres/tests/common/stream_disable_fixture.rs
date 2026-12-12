@@ -205,12 +205,6 @@ pub async fn scratch() -> Scratch {
             .await
             .expect("apply a shipped migration");
     }
-    // One scratch database stands in for both the catalog and the data
-    // database; drop the foreign key that cannot exist across the two.
-    sqlx::query("ALTER TABLE stream_shards DROP CONSTRAINT IF EXISTS stream_shards_table_id_fkey")
-        .execute(&db)
-        .await
-        .expect("match the two-database layout");
     sqlx::query(
         "INSERT INTO settings (key, value) VALUES ('control_plane_delay_seconds', '0') \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",

@@ -207,6 +207,11 @@ impl CassandraEngine {
             .await
             .map_err(|e| StorageError::Internal(format!("Delete tags: {e}")))?;
 
+        // The stream's shards and records stay in the account keyspace for
+        // the retention window.
+        self.keep_deleted_table_stream(account_id, &input.table_name, &table_id)
+            .await?;
+
         // Delete table catalog entry — LWT to avoid mixing plain/LWT writes on
         // a row created with IF NOT EXISTS. See ADR-0021.
         let delete_table_query = format!(

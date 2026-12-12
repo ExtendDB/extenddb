@@ -66,9 +66,38 @@ pub(crate) const DELETE_EXPIRED_STREAM_RECORDS_BATCH: &str = "DELETE FROM stream
      WHERE rowid IN (SELECT rowid FROM stream_records WHERE created_at < ?1 \
      ORDER BY created_at LIMIT ?2)";
 
+/// Remove the streams of tables deleted before `cutoff`, then every shard
+/// whose table is neither live nor a deleted table that kept its stream and
+/// that has no record left. A table's shards are inserted in the transaction
+/// that writes its row, so a shard with neither row has no table to come
+/// back to. Its records expire through the batched sweep first, so deleting
+/// the shard cascades none.
+async fn delete_deleted_table_streams_before(
+    pool: &sqlx::SqlitePool,
+    cutoff: &str,
+) -> Result<(), StorageError> {
+    let internal = |e: sqlx::Error| StorageError::Internal(e.to_string());
+    sqlx::query("DELETE FROM deleted_table_streams WHERE deleted_at < ?")
+        .bind(cutoff)
+        .execute(pool)
+        .await
+        .map_err(internal)?;
+    sqlx::query(
+        "DELETE FROM stream_shards \
+         WHERE table_id NOT IN (SELECT table_id FROM tables) \
+           AND table_id NOT IN (SELECT table_id FROM deleted_table_streams) \
+           AND NOT EXISTS (SELECT 1 FROM stream_records r WHERE r.shard_id = stream_shards.shard_id)",
+    )
+    .execute(pool)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
+
 impl SqliteEngine {
     /// The retention sweep with the clock passed in: renders the cutoff from
-    /// `now`, deletes the rows before it in batches and returns the count. The
+    /// `now`, deletes the rows before it in batches, then the streams of
+    /// tables deleted before it, and returns the count of rows. The
     /// trait method calls this with the wall clock; tests call it with a fixed
     /// `now` so the production path is what runs. The trait method reads the
     /// clock before the first batch takes the lock, so a record written while
@@ -84,6 +113,11 @@ impl SqliteEngine {
         let (deleted, _) = self
             .delete_stream_records_before(&cutoff, STREAM_CLEANUP_BATCH_ROWS)
             .await?;
+        {
+            // D1: every writer holds the engine write lock.
+            let _writer = self.write_lock.lock().await;
+            delete_deleted_table_streams_before(&self.pool, &cutoff).await?;
+        }
         Ok(deleted)
     }
 
@@ -223,7 +257,7 @@ impl StreamEngine for SqliteEngine {
             // with a second query for a legacy id only: whether the table has
             // a labelled shard.
             let rows: Vec<(String, Option<String>, String, Option<String>)> =
-                if let Some(after) = after {
+                if let Some(after) = &after {
                     sqlx::query_as(
                         "SELECT t.table_id, t.stream_label, s.shard_id, r.record_data \
                          FROM stream_shards s \
@@ -233,7 +267,7 @@ impl StreamEngine for SqliteEngine {
                          WHERE s.shard_id = ? AND t.account_id = ? AND t.table_name = ? \
                          ORDER BY r.sequence_number LIMIT ?",
                     )
-                    .bind(&after)
+                    .bind(after)
                     .bind(&shard_id)
                     .bind(&account_id)
                     .bind(&table_name)
@@ -258,7 +292,16 @@ impl StreamEngine for SqliteEngine {
                 }
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             let Some((table_id, table_label, row_shard_id, _)) = rows.first() else {
-                return Err(extenddb_storage::util::stream_does_not_exist());
+                return self
+                    .deleted_stream_records(
+                        &account_id,
+                        &table_name,
+                        &stream_label,
+                        &shard_id,
+                        after.as_deref(),
+                        limit,
+                    )
+                    .await;
             };
             if !shard_in_stream(
                 table_id,
@@ -295,18 +338,17 @@ impl StreamEngine for SqliteEngine {
         let start = input.exclusive_start_shard_id.clone();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn)?;
-            let (table, ks_json) = self
-                .stream_table_row(&account_id, &table_name)
-                .await?
-                .ok_or_else(|| extenddb_storage::util::stream_not_found(&stream_arn))?;
-            let key_schema = serde_json::from_str(&ks_json)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let shards = self
-                .stream_shard_rows(&account_id, Some(&table.table_id))
+            let (candidates, shards) = self
+                .stream_candidates(&account_id, &table_name, &stream_label)
                 .await?;
+            let (table, ks_json) =
+                stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
+                    .ok_or_else(|| extenddb_storage::util::stream_not_found(&stream_arn))?;
+            let key_schema =
+                serde_json::from_str(ks_json).map_err(|e| StorageError::Internal(e.to_string()))?;
             stream_lineage::describe_stream(
                 stream_arn,
-                &table,
+                table,
                 key_schema,
                 stream_label,
                 &shards,
@@ -328,7 +370,13 @@ impl StreamEngine for SqliteEngine {
         let start_arn = exclusive_start_stream_arn.map(str::to_owned);
         Box::pin(async move {
             let start = start_arn.as_deref().map(parse_stream_arn).transpose()?;
-            let tables = self.stream_table_rows(&account_id).await?;
+            let mut tables = self.stream_table_rows(&account_id).await?;
+            tables.extend(
+                self.deleted_stream_rows(&account_id, None)
+                    .await?
+                    .into_iter()
+                    .map(|(t, _)| t),
+            );
             let shards = self.stream_shard_rows(&account_id, None).await?;
             stream_lineage::list_streams(
                 &tables,
@@ -425,16 +473,12 @@ impl StreamEngine for SqliteEngine {
         let shard_id = shard_id.to_owned();
         Box::pin(async move {
             let (table_name, stream_label) = parse_stream_arn(&stream_arn)?;
-            let table = self.stream_table_row(&account_id, &table_name).await?;
-            let shards = match &table {
-                Some((t, _)) => {
-                    self.stream_shard_rows(&account_id, Some(&t.table_id))
-                        .await?
-                }
-                None => Vec::new(),
-            };
+            let (candidates, shards) = self
+                .stream_candidates(&account_id, &table_name, &stream_label)
+                .await?;
             stream_lineage::validate_shard(
-                table.as_ref().map(|(t, _)| t),
+                stream_lineage::table_with_stream(&candidates, &shards, &stream_label)
+                    .map(|(t, _)| t),
                 &stream_label,
                 &shards,
                 &shard_id,
@@ -474,6 +518,51 @@ impl StreamEngine for SqliteEngine {
 }
 
 impl SqliteEngine {
+    /// `GetRecords` on a stream of a deleted table: the shard must be one of
+    /// the stream `label`'s shards, among the deleted tables named
+    /// `table_name`.
+    async fn deleted_stream_records(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        label: &str,
+        shard_id: &str,
+        after: Option<&str>,
+        limit: i64,
+    ) -> StreamRecordsResult {
+        let candidates = self
+            .deleted_stream_rows(account_id, Some(table_name))
+            .await?;
+        let mut shards = Vec::new();
+        for (t, _) in &candidates {
+            shards.extend(
+                self.stream_shard_rows(account_id, Some(&t.table_id))
+                    .await?,
+            );
+        }
+        let table = stream_lineage::table_with_stream(&candidates, &shards, label).map(|(t, _)| t);
+        stream_lineage::validate_shard(table, label, &shards, shard_id)
+            .map_err(|_| extenddb_storage::util::stream_does_not_exist())?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT record_data FROM stream_records \
+             WHERE shard_id = ? AND (? IS NULL OR sequence_number > ?) \
+             ORDER BY sequence_number LIMIT ?",
+        )
+        .bind(shard_id)
+        .bind(after)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let records: Vec<StreamRecord> = rows
+            .into_iter()
+            .map(|(d,)| serde_json::from_str(&d).map_err(|e| StorageError::Internal(e.to_string())))
+            .collect::<Result<_, _>>()?;
+        let last = records.last().map(|r| r.dynamodb.sequence_number.clone());
+        Ok((records, last))
+    }
+
     /// Whether table `table_id` has a labelled shard row
     /// (`stream_lineage::labelled_shard_id_range`), which makes its legacy
     /// rows an earlier, closed stream (`util::shard_in_stream`).
