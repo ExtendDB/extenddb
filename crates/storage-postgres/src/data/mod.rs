@@ -3,28 +3,35 @@
 
 //! Per-DynamoDB-table DDL and item CRUD for the `PostgreSQL` backend.
 //!
-//! Each Virtual `DynamoDB` table maps to a `PostgreSQL` table named `_ddb_<TableName>`.
+//! Each Virtual `DynamoDB` table maps to a `PostgreSQL` table named `_ddb_<table_id>`.
 //! Partition keys are stored as TEXT. Sort keys use typed columns (`sk_s`, `sk_n`, `sk_b`)
 //! for correct ordering. The full item is stored as JSONB in `item_data`.
 
 use extenddb_core::types::{AttributeDefinition, Item, KeySchemaElement, ScalarAttributeType};
 use extenddb_storage::error::StorageError;
 
+use crate::catalog_json::{from_catalog_json, to_catalog_json};
+
+/// Prefix of every data relation this backend creates for a table: the base
+/// table, its secondary indexes and its vector indexes. It keeps them apart
+/// from the catalog's tables and the data database's queue tables, and it is
+/// how `extenddb catalog-check` finds them.
+pub(crate) const STORAGE_RELATION_PREFIX: &str = "_ddb_";
+
 /// SQL table name for a Virtual `DynamoDB` table.
 ///
-/// Uses `_ddb_` prefix to avoid collisions with catalog metadata tables.
-/// Includes `account_id` for multi-account isolation (Phase 12a).
-/// Table names are validated at the engine layer (alphanumeric + `_.-`),
-/// so this is safe for identifier construction.
+/// Uses the `_ddb_` prefix to avoid collisions with catalog metadata tables.
+/// Named from the catalog's `table_id`, a server-generated UUID, so no client
+/// input reaches this identifier.
 #[must_use]
 pub fn data_table_name(table_id: &str) -> String {
-    format!("\"_ddb_{table_id}\"")
+    format!("\"{STORAGE_RELATION_PREFIX}{table_id}\"")
 }
 
 /// SQL table name for a GSI/LSI data table.
 #[must_use]
 pub fn index_table_name(index_id: &str) -> String {
-    format!("\"_ddb_{index_id}\"")
+    format!("\"{STORAGE_RELATION_PREFIX}{index_id}\"")
 }
 
 /// SQL table name for a vector index's data table.
@@ -42,7 +49,7 @@ pub fn index_table_name(index_id: &str) -> String {
 /// The id is a server-generated UUID, so no client input reaches this identifier.
 #[must_use]
 pub fn vector_table_name(index_id: &str) -> String {
-    format!("\"_ddb_vec_{index_id}\"")
+    format!("\"{STORAGE_RELATION_PREFIX}vec_{index_id}\"")
 }
 
 /// Look up all RANGE key attribute definitions from the key schema (preserving order).
@@ -63,8 +70,22 @@ pub(crate) fn all_sort_key_info<'a>(
 }
 
 /// Deserialize an `item_data` JSONB value into an `Item`.
+///
+/// Reverses [`item_to_json`]: every string in the stored tree is unescaped
+/// before deserialization, so an item written with U+0000 anywhere in it comes
+/// back byte-identical.
 pub(crate) fn json_to_item(v: serde_json::Value) -> Result<Item, StorageError> {
-    serde_json::from_value(v).map_err(|e| StorageError::Internal(e.to_string()))
+    from_catalog_json(v)
+}
+
+/// Serialize an `Item` for an `item_data` JSONB column.
+///
+/// PostgreSQL `jsonb` rejects the `\u0000` escape, so every string in the tree
+/// (attribute names, map keys, string values) goes through the order-preserving
+/// escape from `extenddb_storage::util` before it reaches the column. Items
+/// without U+0000 or U+0001 serialize to exactly what they did before.
+pub(crate) fn item_to_json(item: &Item) -> Result<serde_json::Value, StorageError> {
+    to_catalog_json(item)
 }
 
 /// Bind a `SortKeyValue` to a positional parameter in a sqlx query and execute it.
@@ -132,11 +153,13 @@ macro_rules! bind_sk_execute {
 }
 
 // Submodules declared after macros so they can use bind_sk_fetch_optional/bind_sk_execute.
+pub(crate) mod catalog_check;
 mod data_engine;
 mod ddl;
 mod delete_item;
 pub(crate) mod gsi_build;
 pub(crate) mod index;
+pub(crate) mod key_text;
 mod put_item;
 mod query;
 mod query_scan;
@@ -147,6 +170,7 @@ pub mod vector_index;
 
 pub(crate) use ddl::{
     LockHolders, SQLSTATE_LOCK_NOT_AVAILABLE, delete_pending_queue_rows, drop_table_relations,
-    lock_not_available, lock_wait_failed, storage_in_use, table_storage_relations,
+    lock_not_available, lock_wait_failed, set_lock_timeout, storage_holders,
+    table_storage_relations, undefined_table,
 };
 pub(crate) use index::{insert_index_rows_multi, item_has_index_keys, project_item_for_index};

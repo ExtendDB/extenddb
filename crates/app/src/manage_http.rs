@@ -65,7 +65,18 @@ pub fn resolve_endpoint(
     } else {
         None
     };
-    Ok((format!("{addr}:{}", app_config.server.port), use_tls, cert))
+    Ok((host_port(addr, app_config.server.port), use_tls, cert))
+}
+
+/// `addr:port` for the TCP connect and the `Host` header. An IPv6 literal goes
+/// in brackets, which the `Host` header requires; a developer-mode server
+/// refuses a management request whose `Host` is not a valid host.
+fn host_port(addr: &str, port: u16) -> String {
+    if addr.contains(':') && !addr.starts_with('[') {
+        format!("[{addr}]:{port}")
+    } else {
+        format!("{addr}:{port}")
+    }
 }
 
 /// Build a Basic auth header value.
@@ -277,7 +288,7 @@ pub fn dispatch(
             c.req("DELETE", &format!("/management/accounts/{account_id}"), None),
         M::CreateUser { account_id, user_name, user_password } => {
             if user_password.is_none() {
-                eprintln!("Warning: No console password set — this user cannot log into the management console.");
+                eprintln!("Warning: No console password set, so this user cannot log in to the management console.");
             }
             let mut b = serde_json::json!({ "user_name": user_name });
             if let Some(pw) = user_password { b["password"] = serde_json::Value::String(pw); }
@@ -479,4 +490,17 @@ fn dispatch_cache(c: &Ctx<'_>, action: CacheAction) -> anyhow::Result<(u16, Stri
         }),
     };
     c.req("POST", "/management/cache/invalidate", Some(&body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_port;
+
+    #[test]
+    fn host_port_brackets_an_ipv6_bind_address() {
+        assert_eq!(host_port("127.0.0.1", 18443), "127.0.0.1:18443");
+        assert_eq!(host_port("localhost", 18443), "localhost:18443");
+        assert_eq!(host_port("::1", 18443), "[::1]:18443");
+        assert_eq!(host_port("[::1]", 18443), "[::1]:18443");
+    }
 }

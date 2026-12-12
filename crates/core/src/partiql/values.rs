@@ -4,7 +4,7 @@
 //! The checks of a statement's literal values and of the calls in its SET
 //! values, made once the statement parses.
 //!
-//! [`check_condition_values`] reads the literals of the WHERE condition and
+//! [`check_condition_values_in`] reads the literals of the WHERE condition and
 //! [`check_written_values`] the values an INSERT or an UPDATE writes. Each
 //! walk reports the first problem it meets in the order the statement is
 //! written: a number literal that breaks an item number rule, an empty bag,
@@ -33,16 +33,18 @@
 //! number). The translation of the statement checks it.
 //!
 //! A map literal holds its members in name order, not in the order they are
-//! written, and a number set its members in text order, so where two
-//! members of one map both have a problem the one reported can differ from
-//! the service's, and the members a number set refusal lists can come in
-//! another order.
+//! written, so where two members of one map both have a problem the one
+//! reported can differ from the service's. A number set holds its members in
+//! text order, so a refusal lists them in the order the parser read them in
+//! the first set of the same clause (WHERE, or the written values) that has
+//! those members.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::ast::{Operand, SetAction, SetMembersAction, Statement, UpdateStatement, WhereExpr};
 use super::lexer::{Token, TokenKind, lex};
 use super::number::literal_number_refusal;
+use super::parser::written_number_sets;
 use crate::types::AttributeValue;
 use crate::validation::number::validate_and_normalize_number;
 
@@ -69,13 +71,25 @@ const AGGREGATES: [&str; 5] = ["avg", "count", "max", "min", "sum"];
 /// The path a value's own refusals name for the value itself.
 const ROOT: &str = "root";
 
-/// Check the literals of the statement's WHERE condition (see the module
-/// documentation).
+/// [`check_condition_values_in`] for a statement whose text is not at hand,
+/// as in the stack depth tests: a refused number set lists its members in
+/// text order.
 ///
 /// # Errors
 ///
 /// Returns the service's message for the first problem.
 pub fn check_condition_values(stmt: &Statement) -> Result<(), String> {
+    check_condition_values_in(stmt, "")
+}
+
+/// Check the literals of the statement's WHERE condition (see the module
+/// documentation). `source` is the statement's text, which gives the order
+/// the members of a number set are written in.
+///
+/// # Errors
+///
+/// Returns the service's message for the first problem.
+pub fn check_condition_values_in(stmt: &Statement, source: &str) -> Result<(), String> {
     let where_clause = match stmt {
         Statement::Select(select) | Statement::Exists(select) => select.where_clause.as_ref(),
         Statement::Update(update) => update.where_clause.as_ref(),
@@ -83,7 +97,13 @@ pub fn check_condition_values(stmt: &Statement) -> Result<(), String> {
         Statement::Insert(_) => None,
     };
     match where_clause {
-        Some(expr) => condition(expr),
+        Some(expr) => condition(
+            expr,
+            Written {
+                source,
+                in_where: true,
+            },
+        ),
         None => Ok(()),
     }
 }
@@ -98,20 +118,31 @@ pub fn check_condition_values(stmt: &Statement) -> Result<(), String> {
 pub fn check_written_values(stmt: &Statement, source: &str) -> Result<(), String> {
     match stmt {
         // A call as an INSERT value is refused by the parser.
-        Statement::Insert(insert) => insert
-            .value
-            .iter()
-            .try_for_each(|(_, value)| literals(value)),
+        Statement::Insert(insert) => {
+            let sets = Written {
+                source,
+                in_where: false,
+            };
+            insert
+                .value
+                .iter()
+                .try_for_each(|(_, value)| literals(value, sets))
+        }
         Statement::Update(update) => {
             let tokens = SetTokens::read(source);
+            let sets = Written {
+                source,
+                in_where: false,
+            };
             let mut walk = SetWalk {
                 tokens: &tokens,
+                sets,
                 seen: HashMap::new(),
             };
             for assignment in assignments(update, &tokens.members) {
                 match assignment {
                     Assignment::Set(action) => walk.operand(&action.value)?,
-                    Assignment::Members(action) => literals(&action.members)?,
+                    Assignment::Members(action) => literals(&action.members, sets)?,
                 }
             }
             Ok(())
@@ -120,64 +151,72 @@ pub fn check_written_values(stmt: &Statement, source: &str) -> Result<(), String
     }
 }
 
-fn condition(expr: &WhereExpr) -> Result<(), String> {
+fn condition(expr: &WhereExpr, sets: Written) -> Result<(), String> {
     match expr {
         WhereExpr::Compare(left, _, right)
         | WhereExpr::BeginsWith(left, right)
         | WhereExpr::Contains(left, right)
         | WhereExpr::AttributeType(left, right) => {
-            literals(left)?;
-            literals(right)
+            literals(left, sets)?;
+            literals(right, sets)
         }
         WhereExpr::Between(value, low, high) => {
-            literals(value)?;
-            literals(low)?;
-            literals(high)
+            literals(value, sets)?;
+            literals(low, sets)?;
+            literals(high, sets)
         }
         WhereExpr::In(value, items) => {
-            literals(value)?;
-            items.iter().try_for_each(literals)
+            literals(value, sets)?;
+            items.iter().try_for_each(|item| literals(item, sets))
         }
-        WhereExpr::Function(_, args) => args.iter().try_for_each(literals),
+        WhereExpr::Function(_, args) => args.iter().try_for_each(|arg| literals(arg, sets)),
         WhereExpr::IsMissing(..) => Ok(()),
-        WhereExpr::IsType(operand, ..) => literals(operand),
+        WhereExpr::IsType(operand, ..) => literals(operand, sets),
         WhereExpr::And(left, right) | WhereExpr::Or(left, right) => {
-            condition(left)?;
-            condition(right)
+            condition(left, sets)?;
+            condition(right, sets)
         }
-        WhereExpr::Not(inner) | WhereExpr::ComparedWithBoolean(inner, _) => condition(inner),
+        WhereExpr::Not(inner) | WhereExpr::ComparedWithBoolean(inner, _) => condition(inner, sets),
     }
+}
+
+/// Where a refused number set is read from: the statement's text, and whether
+/// the literal is in its WHERE condition.
+#[derive(Clone, Copy)]
+struct Written<'a> {
+    source: &'a str,
+    in_where: bool,
 }
 
 /// The literals of an operand outside a SET value, where the parser has
 /// checked every call.
-fn literals(operand: &Operand) -> Result<(), String> {
+fn literals(operand: &Operand, sets: Written) -> Result<(), String> {
     match operand {
-        Operand::Literal(value) => literal(value, &mut ROOT.to_owned()),
+        Operand::Literal(value) => literal(value, &mut ROOT.to_owned(), sets),
         Operand::Arith(left, _, right) => {
-            literals(left)?;
-            literals(right)
+            literals(left, sets)?;
+            literals(right, sets)
         }
-        Operand::Function(_, args) => args.iter().try_for_each(literals),
+        Operand::Function(_, args) => args.iter().try_for_each(|arg| literals(arg, sets)),
         Operand::Parameter(_) | Operand::Path(_) => Ok(()),
     }
 }
 
 /// One literal value at `path` inside the value it is part of (`root`,
 /// `root.k`, `root[0]`): its numbers, its bags, and the values inside it.
-fn literal(value: &AttributeValue, path: &mut String) -> Result<(), String> {
+fn literal(value: &AttributeValue, path: &mut String, sets: Written) -> Result<(), String> {
     match value {
         AttributeValue::N(text) => number(text, path),
         AttributeValue::NS(members) => {
             members.iter().try_for_each(|text| number(text, path))?;
-            number_set(members, path)
+            number_set(members, path, sets)
         }
         AttributeValue::SS(members) if members.is_empty() => Err(EMPTY_BAG.to_owned()),
         AttributeValue::L(items) => {
             for (index, item) in items.iter().enumerate() {
                 let len = path.len();
                 path.push_str(&format!("[{index}]"));
-                literal(item, path)?;
+                literal(item, path, sets)?;
                 path.truncate(len);
             }
             Ok(())
@@ -187,7 +226,7 @@ fn literal(value: &AttributeValue, path: &mut String) -> Result<(), String> {
                 let len = path.len();
                 path.push('.');
                 path.push_str(name);
-                literal(member, path)?;
+                literal(member, path, sets)?;
                 path.truncate(len);
             }
             Ok(())
@@ -206,12 +245,13 @@ fn number(text: &str, path: &str) -> Result<(), String> {
 }
 
 /// Refuse a number set two of whose members have one value, listing the
-/// members as decimals (see [`decimal_text`]) and naming the set's path
+/// members as decimals (see [`decimal_text`]) in the order they are written
+/// (see [`written_number_sets`]) and naming the set's path
 /// (measured 2026-11-06: `<<1, 1.0>>` is "One or more parameter values were
 /// invalid: Input collection [1, 1.0] contains duplicates! under root", in
 /// a map member `root.x`, in a list `root[0]`, also in a set_add, in an IN
 /// list and in a call's argument).
-fn number_set(members: &BTreeSet<String>, path: &str) -> Result<(), String> {
+fn number_set(members: &BTreeSet<String>, path: &str, sets: Written) -> Result<(), String> {
     let mut values = HashSet::with_capacity(members.len());
     let repeated = members.iter().any(|text| {
         !values.insert(validate_and_normalize_number(text).unwrap_or_else(|_| text.clone()))
@@ -219,7 +259,31 @@ fn number_set(members: &BTreeSet<String>, path: &str) -> Result<(), String> {
     if !repeated {
         return Ok(());
     }
-    let listed: Vec<String> = members.iter().map(|text| decimal_text(text)).collect();
+    let mut listed: Vec<String> = members.iter().map(|text| decimal_text(text)).collect();
+    let mut sorted = listed.clone();
+    sorted.sort();
+    // The first number set of the clause with these members is the one
+    // refused, as the walk meets a clause's sets in the order written.
+    // shortcut: a map's members are met in name order, so two sets in one
+    // map with the same members in two orders can list the other's order;
+    // carry the written order in the literal if that is measured to matter.
+    if let Some(written) = written_number_sets(sets.source)
+        .into_iter()
+        .filter(|(in_where, _)| *in_where == sets.in_where)
+        .map(|(_, texts)| {
+            texts
+                .iter()
+                .map(|text| decimal_text(text))
+                .collect::<Vec<_>>()
+        })
+        .find(|set| {
+            let mut set = set.clone();
+            set.sort();
+            set == sorted
+        })
+    {
+        listed = written;
+    }
     Err(format!(
         "One or more parameter values were invalid: Input collection [{}] contains duplicates! \
          under {path}",
@@ -235,7 +299,7 @@ fn number_set(members: &BTreeSet<String>, path: &str) -> Result<(), String> {
 /// 2026-11-06: `1e2` is `1E+2`, `12e3` is `1.2E+4`, `1.0e1` is `10`,
 /// `0.001` and `1e-3` are `0.001`, `0.0000001` and `1e-7` are `1E-7`, `007`
 /// is `7`, `1.50` is `1.50`, `-1e2` is `-1E+2`).
-fn decimal_text(text: &str) -> String {
+pub(crate) fn decimal_text(text: &str) -> String {
     let (negative, unsigned) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
@@ -417,6 +481,8 @@ fn span(token: &Token) -> String {
 /// The walk of an UPDATE's SET values.
 struct SetWalk<'a> {
     tokens: &'a SetTokens,
+    /// The number sets of the statement's text (see [`written_number_sets`]).
+    sets: Written<'a>,
     /// How many calls of each name the walk has entered.
     seen: HashMap<String, usize>,
 }
@@ -424,7 +490,7 @@ struct SetWalk<'a> {
 impl SetWalk<'_> {
     fn operand(&mut self, operand: &Operand) -> Result<(), String> {
         match operand {
-            Operand::Literal(value) => literal(value, &mut ROOT.to_owned()),
+            Operand::Literal(value) => literal(value, &mut ROOT.to_owned(), self.sets),
             Operand::Arith(left, _, right) => {
                 self.operand(left)?;
                 self.operand(right)

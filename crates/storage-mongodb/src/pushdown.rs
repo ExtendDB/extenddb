@@ -48,6 +48,7 @@
 
 use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement};
 use extenddb_core::types::AttributeValue;
+use extenddb_storage::util::needs_escape;
 
 /// Outcome of the pushdown analyzer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +109,10 @@ fn logical_depth(expr: &Expr) -> usize {
 /// Return why an expression contains a literal DynamoDB attribute name that
 /// cannot safely be emitted as a MongoDB field path. A dot would mean nested
 /// document traversal in MongoDB, while a leading `$` would be interpreted as
-/// an operator or otherwise have special meaning in a MongoDB path.
+/// an operator or otherwise have special meaning in a MongoDB path. A name
+/// containing U+0000 or U+0001 is stored escaped in a document marked
+/// `names_escaped` (see `crate::data::json_to_item_data`) and as it is in
+/// another, so one field path cannot match both.
 fn unsafe_attribute_reason(expr: &Expr, maps: &ExpressionMaps) -> Option<&'static str> {
     match expr {
         Expr::Path(elements) => elements.iter().find_map(|element| match element {
@@ -122,6 +126,9 @@ fn unsafe_attribute_reason(expr: &Expr, maps: &ExpressionMaps) -> Option<&'stati
                     Some(name) if name.contains('.') => Some("literal attribute name contains '.'"),
                     Some(name) if name.starts_with('$') => {
                         Some("literal attribute name begins with '$'")
+                    }
+                    Some(name) if needs_escape(name) => {
+                        Some("literal attribute name contains U+0000 or U+0001")
                     }
                     Some(_) => None,
                     None => Some("attribute name alias is unresolved"),

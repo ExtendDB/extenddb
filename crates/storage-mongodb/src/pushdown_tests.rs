@@ -76,6 +76,42 @@ fn dollar_prefixed_attribute_in_condition_is_not_pushable() {
 }
 
 #[test]
+fn nul_attribute_name_is_not_pushable() {
+    // The stored field name is the escaped form in a marked document,
+    // so a raw path on a name containing U+0000 would not match; must
+    // fall back.
+    let expr = Expr::Compare {
+        left: Box::new(path("a\u{0}b")),
+        op: CompareOp::Eq,
+        right: Box::new(Expr::Placeholder(":value".into())),
+    };
+    let maps = maps_with(&[(":value", AttributeValue::S("value".into()))]);
+
+    assert_eq!(
+        is_pushable(&expr, &maps),
+        Pushable::No("literal attribute name contains U+0000 or U+0001")
+    );
+}
+
+#[test]
+fn control_character_attribute_alias_is_not_pushable() {
+    for resolved in ["a\u{0}b", "a\u{1}b"] {
+        let expr = Expr::Compare {
+            left: Box::new(path("#name")),
+            op: CompareOp::Eq,
+            right: Box::new(Expr::Placeholder(":value".into())),
+        };
+        let maps = aliased_maps(resolved, AttributeValue::S("value".into()));
+
+        assert_eq!(
+            is_pushable(&expr, &maps),
+            Pushable::No("literal attribute name contains U+0000 or U+0001"),
+            "{resolved:?}"
+        );
+    }
+}
+
+#[test]
 fn nested_document_path_without_literal_dot_remains_pushable() {
     let expr = Expr::Compare {
         left: Box::new(Expr::Path(vec![

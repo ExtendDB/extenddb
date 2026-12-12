@@ -1,14 +1,18 @@
-# Usage Guide
+---
+description: "Connecting an SDK and using tables, items, queries, batches, transactions, streams and vector search against ExtendDB, with examples."
+---
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+# Using ExtendDB
+
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
 ## Introduction
 
-extenddb implements the DynamoDB wire protocol. Any AWS SDK or tool that speaks DynamoDB can connect to extenddb by changing the endpoint URL. This guide covers all supported operations, SDK configuration, expression syntax, error handling, and feature support.
+ExtendDB implements the DynamoDB wire protocol. Any AWS SDK or tool that speaks DynamoDB can connect to ExtendDB by changing the endpoint URL. This guide covers all supported operations, SDK configuration, expression syntax, error handling, and feature support.
 
 ## SDK Configuration
 
-Point your SDK at extenddb by setting the endpoint URL. extenddb uses TLS with a self-signed certificate — set `AWS_CA_BUNDLE` to trust it. All requests must be signed with valid access keys created via the management API.
+Point your SDK at ExtendDB by setting the endpoint URL. ExtendDB uses TLS with a self-signed certificate; set `AWS_CA_BUNDLE` to trust it. All requests must be signed with valid access keys created via the management API.
 
 ### AWS CLI
 
@@ -108,7 +112,7 @@ aws dynamodb create-table \
     }]'
 ```
 
-Tables transition through `CREATING` → `ACTIVE` status. The transition delay is configurable via the `control_plane_delay_seconds` runtime setting (default: 5 seconds). Poll with DescribeTable until `TableStatus` is `ACTIVE` before performing operations on the table.
+Tables transition through `CREATING` → `ACTIVE` status. The transition delay is configurable via the `control_plane_delay_seconds` runtime setting (default: 0.25 seconds). Poll with DescribeTable until `TableStatus` is `ACTIVE` before performing operations on the table.
 
 ### DeleteTable
 
@@ -194,7 +198,7 @@ aws dynamodb update-item \
     --return-values ALL_NEW
 ```
 
-UpdateItem is an upsert — if the item does not exist, it is created with the key attributes plus the update expression result.
+UpdateItem is an upsert: if the item does not exist, it is created with the key attributes plus the update expression result.
 
 Supports `ReturnValues`: NONE, ALL_OLD, ALL_NEW, UPDATED_OLD, UPDATED_NEW.
 
@@ -371,7 +375,7 @@ aws dynamodb create-table \
 
 Stream view types: `KEYS_ONLY`, `NEW_IMAGE`, `OLD_IMAGE`, `NEW_AND_OLD_IMAGES`.
 
-**Important: SDK users need a separate `dynamodbstreams` client.** DynamoDB and DynamoDB Streams are separate services in every AWS SDK. Both clients must point at the same extenddb endpoint URL. See `getting-started.md` for Python examples and the polling pattern.
+**Important: SDK users need a separate `dynamodbstreams` client.** DynamoDB and DynamoDB Streams are separate services in every AWS SDK. Both clients must point at the same ExtendDB endpoint URL. See [First requests](../first-requests.md#dynamodb-streams) for Python examples and the polling pattern.
 
 Read stream records:
 
@@ -388,8 +392,17 @@ aws dynamodbstreams describe-stream \
 aws dynamodbstreams get-shard-iterator \
     --endpoint-url https://127.0.0.1:18443 \
     --stream-arn "<stream-arn>" \
-    --shard-id "shard-0" \
+    --shard-id "<shard-id>" \
     --shard-iterator-type TRIM_HORIZON
+
+# Get a shard iterator positioned at the first record created at or after a
+# point in time (epoch seconds, fractional milliseconds allowed)
+aws dynamodbstreams get-shard-iterator \
+    --endpoint-url https://127.0.0.1:18443 \
+    --stream-arn "<stream-arn>" \
+    --shard-id "<shard-id>" \
+    --shard-iterator-type AT_TIMESTAMP \
+    --timestamp 1792764248.050
 
 # Read records
 aws dynamodbstreams get-records \
@@ -397,7 +410,7 @@ aws dynamodbstreams get-records \
     --shard-iterator "<iterator>"
 ```
 
-Both DynamoDB and DynamoDB Streams endpoints use the same extenddb server URL. See `samples/stream_consumer.py` for a complete working example.
+Both DynamoDB and DynamoDB Streams endpoints use the same ExtendDB server URL. See `samples/stream_consumer.py` for a complete working example.
 
 ## Vector Search
 
@@ -425,7 +438,15 @@ the declared number of dimensions. An item that omits it is stored and simply do
 not appear in that index, the same way a GSI ignores an item missing its key.
 
 `SearchVectors` returns the nearest items with a `Score` per hit, ordered nearest
-first, and takes an optional `TopK` up to 100.
+first, and takes a `TopK` from 1 to 100. A `SearchConditionExpression` takes up
+to 50 conditions, one `=` on the index's HASH attribute among them. A condition on
+an inline filter attribute takes `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`,
+`attribute_exists` or `attribute_not_exists`, and conditions combine with `AND`,
+`OR`, `NOT` and parentheses. The
+`search_inequality_filters` runtime setting can limit this grammar to a list of
+accounts, or turn it off. Without it, a condition is an AND of at most 19
+equalities, one per attribute, each written as `attribute = :value`, and a Number
+compares exactly.
 
 Four things are worth knowing before building on it.
 
@@ -445,7 +466,7 @@ table.
 
 **Scores and ranking differ from the service in documented ways** at extreme
 component magnitudes, and tie ordering is deterministic here where the service's is
-measured unstable. Both are in `docs/differences-from-dynamodb.md`.
+measured unstable. Both are on the [Differences from DynamoDB](../differences-from-dynamodb.md) page.
 
 ## Other Operations
 
@@ -532,7 +553,7 @@ metadata.tags[2].name
 
 ## Error Reference
 
-extenddb reproduces DynamoDB error responses exactly. Common errors:
+ExtendDB returns the DynamoDB error types and, where measured against the service, the same messages; the exceptions are listed on the [Differences from DynamoDB](../differences-from-dynamodb.md) page. Common errors:
 
 | Error | HTTP Status | Cause |
 |-------|-------------|-------|
@@ -547,40 +568,18 @@ extenddb reproduces DynamoDB error responses exactly. Common errors:
 | `UnrecognizedClientException` | 403 | Invalid access key |
 | `InternalServerError` | 500 | Unexpected server error |
 
-## Supported Features Summary
+## Supported features
 
-| Feature | Status |
-|---------|--------|
-| CreateTable / DeleteTable / DescribeTable / ListTables / UpdateTable | ✓ |
-| PutItem / GetItem / UpdateItem / DeleteItem | ✓ |
-| Query / Scan (with filter, projection, pagination) | ✓ |
-| BatchWriteItem / BatchGetItem | ✓ |
-| TransactWriteItems / TransactGetItems | ✓ |
-| Global Secondary Indexes (GSI) | ✓ |
-| Vector indexes and SearchVectors | ✓ (PostgreSQL requires the pgvector extension) |
-| Local Secondary Indexes (LSI) | ✓ |
-| DynamoDB Streams | ✓ |
-| ConditionExpression / FilterExpression / UpdateExpression / ProjectionExpression | ✓ |
-| KeyConditionExpression | ✓ |
-| ReturnValues / ReturnConsumedCapacity | ✓ |
-| TTL (DescribeTimeToLive / UpdateTimeToLive) | ✓ |
-| Tagging (TagResource / UntagResource / ListTagsOfResource) | ✓ |
-| SigV4 Authentication | ✓ |
-| IAM Policy Evaluation | ✓ |
-| Legacy API (Expected, AttributeUpdates, AttributesToGet) | ✓ |
-| PartiQL | ✗ (not planned) |
-| DAX | ✗ (not applicable) |
-| Global Tables | ✗ (future) |
-| On-demand backups (CreateBackup / RestoreTableFromBackup) | ✓: CreateBackup to the configured filesystem or S3 backup store on PostgreSQL, SQLite and MongoDB (in-catalog without one and on Cassandra); RestoreTableFromBackup from the store into every backend (a filesystem or S3 store; a backup taken on one backend restores into another once the target's catalog has a row for it: copy its prefix under the target's root and run `extenddb backup sync`, or adopt the source's root with `extenddb backup sync --adopt-store`, which moves the root to the target's catalog: stop the source's servers first, and they then report the store owned by another catalog), and of in-catalog backups |
-| Point-in-time recovery | ✗ (`UpdateContinuousBackups` refuses to enable it; see differences-from-dynamodb.md) |
-| Import/Export (local filesystem) | ✓ (FileSource instead of S3) |
+The status of every feature area (implemented, not implemented, or implemented with a difference) is
+recorded in one place: the [Feature Status](../differences-from-dynamodb.md#feature-status) table on
+the Differences from DynamoDB page. That page also lists every measured behavioral difference by area.
 
 ---
 
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

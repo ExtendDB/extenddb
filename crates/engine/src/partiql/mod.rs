@@ -36,7 +36,7 @@ use extenddb_core::partiql::params::{
     check_parameter_types, check_parameter_values, modelled_value,
 };
 use extenddb_core::partiql::parser::{MAX_STATEMENT_LENGTH, parse_for_execute_statement};
-use extenddb_core::partiql::values::{check_condition_values, check_written_values};
+use extenddb_core::partiql::values::{check_condition_values_in, check_written_values};
 use extenddb_core::partiql::{Statement, table_name_refusal};
 use extenddb_core::types::AttributeValue;
 
@@ -48,16 +48,18 @@ mod authorize;
 mod base_join;
 mod batch;
 mod common;
+#[cfg(test)]
+mod exists_tests;
 mod expr_bridge;
 mod index_read;
 mod item_depth;
 mod next_token;
-mod request_checks;
+pub(crate) mod request_checks;
 mod returning;
 mod select;
 mod snapshot;
 #[cfg(test)]
-mod test_context;
+pub(crate) mod test_context;
 mod transaction;
 mod write;
 
@@ -89,9 +91,10 @@ impl PartiqlExecutor for OperationContext {
         request_checks::check_execute_statement(&body)?;
         check_parameters(body.get("Parameters")).map_err(DynamoDbError::ValidationException)?;
         let req = SingleRequest::from_body(&body)?;
-        // An EXISTS statement is refused by the parser, in its place among
-        // the refusals of a statement that parses (measured 2026-11-02).
-        let statement = parse_for_execute_statement(&req.statement, req.parameters.len())
+        // The parse refuses an EXISTS statement (see
+        // `parse_for_execute_statement`), after a parameter refused for its
+        // content (measured 2026-11-18).
+        let statement = parse_for_execute_statement(&req.statement, &req.parameters)
             .map_err(|e| DynamoDbError::ValidationException(e.message))?;
         match &statement {
             // A projected call (`COUNT(*)`) is reported once the target is
@@ -103,22 +106,20 @@ impl PartiqlExecutor for OperationContext {
             _ => check_statement(&statement, &req.parameters, &req.statement),
         }
         .map_err(DynamoDbError::ValidationException)?;
-        // The statement is authorized against one read of its table, at its
-        // place among the checks (see `authorize::gate`).
-        let (ctx, key_info) =
-            snapshot::pinned_context(ctx, common::statement_table(&statement)).await?;
-        let mut gate = Gate::new(
-            &ctx,
-            &statement,
-            key_info.as_ref(),
-            &req,
-            Surface::Statement,
-        );
-        let result = match &statement {
-            Statement::Select(s) => select::run(&ctx, s, &req, &mut gate).await,
-            other => write::run(&ctx, other, &req, &mut gate).await,
-        };
-        gate.settle(result).await?
+        // Key info held for a table since deleted and created again under the
+        // name misses the index, answers ResourceNotFoundException and drops
+        // the cache entry (see `index_helpers::unresolved_index_error`). The
+        // statement then runs once more on a new read of the table, so it is
+        // authorized and answered for the current table.
+        if let Some(answer) = run_statement(ctx, &statement, &req, true).await? {
+            return answer;
+        }
+        let mut snapshot = ctx.authorized_key_info.clone();
+        snapshot.remove(common::statement_table(&statement));
+        let ctx = snapshot::context_with_key_info(ctx, snapshot);
+        run_statement(&ctx, &statement, &req, false)
+            .await?
+            .expect("a statement run without a second run has an answer")
     }
 
     async fn batch_execute_statement(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
@@ -128,6 +129,34 @@ impl PartiqlExecutor for OperationContext {
     async fn execute_transaction(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
         transaction::run(&translation_context(self), &body).await
     }
+}
+
+/// Run `statement` of an `ExecuteStatement`, authorized against one read of
+/// its table at its place among the checks (see `authorize::gate`). `None`,
+/// when `may_run_again`, for a read of an index of a table that read found
+/// whose index lookup answered ResourceNotFoundException: the statement is
+/// then neither authorized nor answered, and runs once more.
+async fn run_statement(
+    ctx: &OperationContext,
+    statement: &Statement,
+    req: &SingleRequest,
+    may_run_again: bool,
+) -> Result<Option<Result<DispatchResult, DynamoDbError>>, DynamoDbError> {
+    let (ctx, key_info) = snapshot::pinned_context(ctx, common::statement_table(statement)).await?;
+    let mut gate = Gate::new(&ctx, statement, key_info.as_ref(), req, Surface::Statement);
+    let result = match statement {
+        Statement::Select(s) => select::run(&ctx, s, req, &mut gate).await,
+        other => write::run(&ctx, other, req, &mut gate).await,
+    };
+    let reads_index = matches!(statement, Statement::Select(s) if s.from.index.is_some());
+    if may_run_again
+        && reads_index
+        && key_info.is_some()
+        && matches!(result, Err(DynamoDbError::ResourceNotFoundException(_)))
+    {
+        return Ok(None);
+    }
+    Ok(Some(gate.settle(result).await?))
 }
 
 /// The size, in bytes and in tokens, an expression written for a statement
@@ -303,11 +332,7 @@ pub(crate) fn check_request_parameter_types<'a>(
 ) -> Result<(), DynamoDbError> {
     for list in lists {
         if let Some(Value::Array(parameters)) = list {
-            check_parameter_types(parameters).map_err(|detail| {
-                DynamoDbError::SerializationException(format!(
-                    "Start of structure or map found where not expected: {detail}"
-                ))
-            })?;
+            check_parameter_types(parameters).map_err(crate::serialization_exception)?;
         }
     }
     Ok(())
@@ -376,7 +401,7 @@ pub(crate) fn check_statement(
     {
         return Err(message.clone());
     }
-    check_condition_values(stmt)?;
+    check_condition_values_in(stmt, source)?;
     check_ordering_operands(stmt, params)?;
     check_written_values(stmt, source)?;
     match stmt {
@@ -405,7 +430,11 @@ pub(crate) fn check_table_name(stmt: &Statement) -> Result<(), String> {
 /// The messages the update evaluation raises ("The document path provided in
 /// the update expression is invalid for update", "An operand in the update
 /// expression has an incorrect data type") carry no prefix on either side, and
-/// no other prefixed message was measured.
+/// no other prefixed message was measured. The `1 validation error detected: `
+/// that PutItem, UpdateItem and DeleteItem put in front of their
+/// expression-stage messages goes first (see
+/// `expression_helpers::single_item_write_prefix`): a statement names no
+/// expression, and the dual-target PartiQL suites pin those messages bare.
 pub(crate) fn bare_expression_error(err: DynamoDbError) -> DynamoDbError {
     const PREFIXES: [&str; 5] = [
         "Invalid FilterExpression: ",
@@ -414,7 +443,7 @@ pub(crate) fn bare_expression_error(err: DynamoDbError) -> DynamoDbError {
         "Invalid UpdateExpression: ",
         "Invalid ProjectionExpression: ",
     ];
-    match err {
+    match crate::expression_helpers::strip_single_item_write_prefix(err) {
         DynamoDbError::ValidationException(message) => {
             let bare = PREFIXES
                 .iter()
@@ -486,6 +515,31 @@ mod tests {
             let err = DynamoDbError::ValidationException(format!("Invalid {kind}: {sentence}"));
             assert_eq!(message(bare_expression_error(err)), sentence, "{kind}");
         }
+    }
+
+    #[test]
+    fn the_single_item_write_wrapper_is_dropped_with_the_prefix() {
+        let sentence = "Two document paths overlap with each other; must remove or rewrite \
+                        one of these paths; path one: [a], path two: [a]";
+        let wrapped = crate::expression_helpers::single_item_write_prefix(
+            DynamoDbError::ValidationException(format!("Invalid UpdateExpression: {sentence}")),
+        );
+        assert_eq!(
+            message(wrapped.clone()),
+            format!("1 validation error detected: Invalid UpdateExpression: {sentence}")
+        );
+        assert_eq!(message(bare_expression_error(wrapped)), sentence);
+        // A message the wrapper did not add keeps its `1 validation error
+        // detected: `.
+        let enum_refusal = "1 validation error detected: Value 'X' at 'returnValues' failed to \
+                            satisfy constraint: Member must satisfy enum value set: [NONE, \
+                            ALL_OLD]";
+        assert_eq!(
+            message(bare_expression_error(DynamoDbError::ValidationException(
+                enum_refusal.to_owned()
+            ))),
+            enum_refusal
+        );
     }
 
     #[test]

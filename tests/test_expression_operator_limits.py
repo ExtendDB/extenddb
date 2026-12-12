@@ -36,18 +36,6 @@ from expression_fault_helpers import (
 
 TOO_MANY = "The expression contains too many operators; operator count: "
 
-# ExtendDB serves a KeyConditionExpression whose second clause names an
-# attribute outside the key schema, where the service refuses it. Its
-# one-condition-per-key check covers the key attributes only. This change does
-# not touch that check.
-# TODO: remove this marker once a non-key attribute in a key condition is refused.
-XFAIL_ON_EXTENDDB_NON_KEY_CONDITION = pytest.mark.xfail(
-    not _is_real_dynamodb(),
-    reason="ExtendDB serves a key condition on an attribute outside the key schema",
-    raises=pytest.fail.Exception,
-    strict=True,
-)
-
 
 class TestOperatorCount:
     """More than 300 operators is refused with the full count."""
@@ -198,7 +186,6 @@ class TestOperatorCount:
         msg = _validation(query(dynamodb_client, table, "pk = :v AND " + chain("#v = :v", 150, " AND ")))
         assert msg == f"Invalid KeyConditionExpression: {TOO_MANY}301"
 
-    @XFAIL_ON_EXTENDDB_NON_KEY_CONDITION
     def test_one_condition_per_key_under_the_cap(self, dynamodb_client, table):
         # [b05] `pk = :v AND` + 10 terms on one attribute, 21 operators
         # (measured 2026-11-23): under the cap, the service refuses the
@@ -505,13 +492,13 @@ class TestChecksAheadOfTheCount:
             assert _after_prefix(_validation(request)) == f"Invalid {kind}Expression: {want}", case
 
 
-# The range texts: the service's, then ExtendDB's. ExtendDB keeps its own
-# wording for the three Scan ranges.
+# The range texts: the service's, then ExtendDB's. ExtendDB sends the
+# service's Limit text and keeps its own wording for TotalSegments.
 RANGE_TEXTS = {
     "Limit": (
         "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
         "Member must have value greater than or equal to 1",
-        "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: "
+        "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
         "Member must have value greater than or equal to 1",
     ),
     "TotalSegments": (

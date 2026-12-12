@@ -5,12 +5,12 @@
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use extenddb_core::error::DynamoDbError;
+use extenddb_core::error::{DynamoDbError, SERIALIZATION_FAILURE_BODY, error_document};
 use serde_json::Value;
 
-/// Hardcoded fallback body for when response serialization itself fails.
-const SERIALIZATION_FAILURE_BODY: &[u8] =
-    br#"{"__type":"com.amazonaws.dynamodb.v20120810#InternalServerError","message":"Internal error"}"#;
+#[cfg(test)]
+#[path = "response_tests.rs"]
+mod message_key_tests;
 
 /// REQ-WIRE-010: `x-amzn-RequestId` on every response.
 /// REQ-WIRE-011: `x-amz-crc32` checksum.
@@ -33,32 +33,34 @@ pub(crate) fn success_response(body: &Value, request_id: &str) -> Response {
         .into_response()
 }
 
-/// REQ-ERR-001: `__type` with prefix. REQ-ERR-002: message field.
-/// REQ-ERR-003: Omit `message` when empty (real `DynamoDB` behavior, verified 2026-05-04).
+/// REQ-ERR-001: `__type` with prefix. REQ-ERR-002: message field, under the
+/// key `error_document` picks. REQ-ERR-003: Omit the message field when empty
+/// (real `DynamoDB` behavior, verified 2026-05-04).
 pub(crate) fn error_response(error: &DynamoDbError, request_id: &str) -> Response {
-    // Fix #14: Use full_error_type() which includes the prefix
-    let mut body = serde_json::json!({
-        "__type": error.full_error_type(),
-    });
-    // Only include message field when non-empty (real DynamoDB omits it for
-    // UnknownOperationException and other errors with no message).
-    let msg = error.message();
-    if !msg.is_empty() {
-        body["message"] = serde_json::Value::String(msg.to_owned());
-    }
-    // TransactionCanceledException includes per-item CancellationReasons
-    if let Some(reasons) = error.cancellation_reasons() {
-        body["CancellationReasons"] = serde_json::to_value(reasons).unwrap_or_default();
-    }
-    // ConditionalCheckFailedException includes the old item when requested
-    if let Some(item) = error.condition_check_item() {
-        body["Item"] = serde_json::to_value(item).unwrap_or_default();
-    }
-    let body_bytes =
-        serde_json::to_vec(&body).unwrap_or_else(|_| SERIALIZATION_FAILURE_BODY.to_vec());
-    let crc = crc32fast::hash(&body_bytes);
     let status =
         StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    error_response_with_status(error, request_id, status)
+}
+
+/// Build the same wire-format error body as [`error_response`] but with an
+/// explicit HTTP status instead of the error's own catalog status.
+///
+/// The dev-mode host guard refuses a browser request with HTTP 403 while still
+/// returning the JSON error body the `DynamoDB` API uses, so it sets the status
+/// itself. `AccessDeniedException` carries a 400 in the real `DynamoDB` catalog;
+/// here the guard pairs it with 403, which is why the status cannot come from
+/// the error.
+pub(crate) fn error_response_with_status(
+    error: &DynamoDbError,
+    request_id: &str,
+    status: StatusCode,
+) -> Response {
+    // The body (`__type`, then `CancellationReasons` or `Item`, then the
+    // message) is written by the shared `error_document` helper so the wire
+    // body and the in-process body come from the same code; this transport adds
+    // the HTTP status and headers.
+    let body_bytes = error_document(error);
+    let crc = crc32fast::hash(&body_bytes);
 
     (
         status,
@@ -109,6 +111,21 @@ pub(crate) fn record_error_metrics(
     }
 }
 
+/// Record a request refused before dispatch, in the point-in-time recovery
+/// check or the authorization step: its error as [`record_error_metrics`]
+/// records it, with no table name, and its request count. A storage fault of
+/// the authorization step's key info lookup counts in `SystemErrors`, and a
+/// refusal in `UserErrors`.
+pub(crate) fn record_refused_request(
+    metrics: &extenddb_core::metrics::MetricsCollector,
+    error: &DynamoDbError,
+    account_id: &str,
+    operation: &str,
+) {
+    record_error_metrics(metrics, error, account_id, None, operation);
+    metrics.record_request_count(account_id, operation);
+}
+
 #[cfg(test)]
 mod tests {
     use extenddb_core::metrics::{
@@ -136,6 +153,45 @@ mod tests {
         dimensions
             .iter()
             .any(|d| matches!(d, Dimension::TableName(_)))
+    }
+
+    /// How many times `metric` was recorded in `collector`.
+    fn count_of(collector: &MetricsCollector, metric: MetricName) -> u64 {
+        collector
+            .query(&MetricsQuery {
+                metric: Some(metric),
+                window: Some(TimeWindow::AllTime),
+                ..Default::default()
+            })
+            .iter()
+            .map(|s| s.count)
+            .sum()
+    }
+
+    /// A refused request counts once in `RequestCount`. A storage fault of
+    /// the key info lookup, which `authorize_request` answers 503 or 500,
+    /// counts in `SystemErrors` and not in `UserErrors`.
+    #[test]
+    fn a_refused_request_counts_a_storage_fault_as_a_system_error() {
+        let cases = [
+            (DynamoDbError::ServiceUnavailable(String::new()), 1, 0),
+            (DynamoDbError::InternalServerError(String::new()), 1, 0),
+            (DynamoDbError::ValidationException(String::new()), 0, 1),
+            (DynamoDbError::AccessDeniedException(String::new()), 0, 1),
+        ];
+        for (error, system, user) in cases {
+            let collector = MetricsCollector::new();
+            record_refused_request(&collector, &error, ACCOUNT, "GetItem");
+            assert_eq!(
+                (
+                    count_of(&collector, MetricName::SystemErrors),
+                    count_of(&collector, MetricName::UserErrors),
+                    count_of(&collector, MetricName::RequestCount),
+                ),
+                (system, user, 1),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

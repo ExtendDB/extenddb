@@ -184,14 +184,14 @@ fn prefix_projection_error(err: DynamoDbError) -> DynamoDbError {
 }
 
 /// A path element after `#name` resolution.
-#[derive(PartialEq, Eq)]
-enum ResolvedElement {
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolvedElement {
     Attr(String),
     Index(usize),
 }
 
 /// Resolve `#name` references in parsed paths, rejecting index-start paths.
-fn resolve_paths(
+pub(crate) fn resolve_paths(
     paths: &[Vec<PathElement>],
     maps: &ExpressionMaps,
 ) -> Result<Vec<Vec<ResolvedElement>>, DynamoDbError> {
@@ -230,10 +230,8 @@ fn check_overlap(resolved: &[Vec<ResolvedElement>]) -> Result<(), DynamoDbError>
         for j in (i + 1)..resolved.len() {
             if is_prefix(&resolved[i], &resolved[j]) || is_prefix(&resolved[j], &resolved[i]) {
                 return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid ProjectionExpression: Two document paths overlap with each other; \
-                     must remove or rewrite one of these paths; path one: {}, path two: {}",
-                    render_path(&resolved[i]),
-                    render_path(&resolved[j]),
+                    "Invalid ProjectionExpression: {}",
+                    paths_meet_message("overlap", &resolved[i], &resolved[j])
                 )));
             }
         }
@@ -246,8 +244,42 @@ fn is_prefix(a: &[ResolvedElement], b: &[ResolvedElement]) -> bool {
     a.len() <= b.len() && a == &b[..a.len()]
 }
 
+/// How two resolved paths meet, as the service's refusal words it:
+/// `"overlap"` when one is the other or leads into it, `"conflict"` when they
+/// part at one element that one names as a map member and the other as a list
+/// element, `None` otherwise.
+#[must_use]
+pub fn paths_meeting(a: &[ResolvedElement], b: &[ResolvedElement]) -> Option<&'static str> {
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            return match (x, y) {
+                (ResolvedElement::Attr(_), ResolvedElement::Index(_))
+                | (ResolvedElement::Index(_), ResolvedElement::Attr(_)) => Some("conflict"),
+                _ => None,
+            };
+        }
+    }
+    Some("overlap")
+}
+
+/// The service's refusal of two paths that meet, without an expression
+/// prefix.
+#[must_use]
+pub fn paths_meet_message(
+    meeting: &str,
+    one: &[ResolvedElement],
+    two: &[ResolvedElement],
+) -> String {
+    format!(
+        "Two document paths {meeting} with each other; must remove or rewrite one of these \
+         paths; path one: {}, path two: {}",
+        render_path(one),
+        render_path(two)
+    )
+}
+
 /// Render a resolved path as DynamoDB does: `[a, [0], b]`.
-fn render_path(path: &[ResolvedElement]) -> String {
+pub fn render_path(path: &[ResolvedElement]) -> String {
     let parts: Vec<String> = path
         .iter()
         .map(|el| match el {

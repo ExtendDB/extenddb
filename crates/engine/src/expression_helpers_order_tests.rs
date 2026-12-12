@@ -74,6 +74,49 @@ fn placeholder_and_operand_faults_beat_the_count() {
             format!("{} OR #v < :b", chain(150)),
             "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL",
         ),
+        // Under the cap, measured on Scan (2026-11-19; PutItem gives the same
+        // text for w10 as [w12]): the first fault in the order of the text,
+        // with the operands of a node before the node.
+        (
+            "s29",
+            "begins_with(#v, :n) OR #v < :b".to_owned(),
+            "Incorrect operand type for operator or function; operator or function: begins_with, operand type: N",
+        ),
+        (
+            "s30",
+            "#v < :b OR begins_with(#v, :n)".to_owned(),
+            "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL",
+        ),
+        (
+            "w02",
+            ":b < #x".to_owned(),
+            "An expression attribute name used in the document path is not defined; attribute name: #x",
+        ),
+        (
+            "w03",
+            "#v BETWEEN :b AND :zz".to_owned(),
+            "An expression attribute value used in expression is not defined; attribute value: :zz",
+        ),
+        (
+            "w05",
+            "begins_with(#x, :n)".to_owned(),
+            "An expression attribute name used in the document path is not defined; attribute name: #x",
+        ),
+        (
+            "w07",
+            "#x BETWEEN :b AND :v".to_owned(),
+            "An expression attribute name used in the document path is not defined; attribute name: #x",
+        ),
+        (
+            "w08",
+            "size(#x) < :b".to_owned(),
+            "An expression attribute name used in the document path is not defined; attribute name: #x",
+        ),
+        (
+            "w10",
+            ":b < :zz".to_owned(),
+            "An expression attribute value used in expression is not defined; attribute value: :zz",
+        ),
     ];
     for (case, expr, want) in rows {
         assert_eq!(

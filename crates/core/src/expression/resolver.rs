@@ -240,21 +240,22 @@ pub fn resolve_element_name<'a>(
 }
 
 /// Reject `ExpressionAttributeNames`/`Values` supplied with no expression that
-/// can reference them. Matches Amazon `DynamoDB`:
+/// can reference them:
 ///
 /// - names: `ExpressionAttributeNames can only be specified when using expressions`
 ///   (no suffix), for every API.
 /// - values: `ExpressionAttributeValues can only be specified when using
-///   expressions: <params> is/are null`, listing the value-capable expression
-///   parameter(s) of the API.
+///   expressions`, followed by `: <param> is null` or `: <a> and <b> are null`
+///   when `value_expr_params` is not empty.
 ///
 /// `name_expr_present` is true when any expression that can carry a `#name` is
 /// present (projection, condition, filter, key condition, update).
 /// `value_expr_present` is true when any expression that can carry a `:value` is
 /// present (condition, filter, key condition, update; not projection).
-/// `value_expr_params` is the API's static list of value-capable expression
-/// parameter kinds, used to build the values suffix. An empty list yields no
-/// suffix (matching Query).
+/// `value_expr_params` lists the expression parameters the values message names
+/// as null. Query and Scan pass an empty list, because the service's message for
+/// them has no suffix when the request's AttributeValues parse. GetItem and
+/// BatchGetItem, which take no values, also pass an empty list.
 ///
 /// # Errors
 ///
@@ -313,28 +314,90 @@ pub fn validate_unused_attributes(
         collect_action_refs(action, &mut used_names, &mut used_values);
     }
 
-    for key in names.keys() {
-        if !used_names.contains(key.strip_prefix('#').unwrap_or(key)) {
-            let display_key = if key.starts_with('#') {
+    // The service lists every unused key in one set (`keys: {:x, :y, :z}`).
+    // Its order is a hash artifact no client can depend on; the keys are
+    // sorted here so the message is the same on every backend and process.
+    let mut unused_names: Vec<String> = names
+        .keys()
+        .filter(|key| !used_names.contains(key.strip_prefix('#').unwrap_or(key)))
+        .map(|key| {
+            if key.starts_with('#') {
                 key.clone()
             } else {
                 format!("#{key}")
-            };
-            return Err(DynamoDbError::ValidationException(format!(
-                "Value provided in ExpressionAttributeNames unused in expressions: keys: {{{display_key}}}"
-            )));
-        }
+            }
+        })
+        .collect();
+    if !unused_names.is_empty() {
+        unused_names.sort();
+        return Err(DynamoDbError::ValidationException(format!(
+            "Value provided in ExpressionAttributeNames unused in expressions: keys: {{{}}}",
+            unused_names.join(", ")
+        )));
     }
-    for key in values.keys() {
-        if !used_values.contains(key.strip_prefix(':').unwrap_or(key)) {
-            let display_key = if key.starts_with(':') {
+    let mut unused_values: Vec<String> = values
+        .keys()
+        .filter(|key| !used_values.contains(key.strip_prefix(':').unwrap_or(key)))
+        .map(|key| {
+            if key.starts_with(':') {
                 key.clone()
             } else {
                 format!(":{key}")
-            };
-            return Err(DynamoDbError::ValidationException(format!(
-                "Value provided in ExpressionAttributeValues unused in expressions: keys: {{{display_key}}}"
-            )));
+            }
+        })
+        .collect();
+    if !unused_values.is_empty() {
+        unused_values.sort();
+        return Err(DynamoDbError::ValidationException(format!(
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {{{}}}",
+            unused_values.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse an `UpdateExpression` whose document paths overlap or conflict, as
+/// `DynamoDB` does ahead of the table lookup and the key checks (measured
+/// 2026-11-25 and 2026-12-09, us-east-1, on `UpdateItem` and
+/// `TransactWriteItems`).
+///
+/// Two paths, compared after `#name` resolution, meet when they share every
+/// step until one ends (they overlap) or until a step where one names a map
+/// member and the other a list index (they conflict). The paths are taken in
+/// expression order across all clauses. Path one is the last path that meets
+/// a later one, and path two is the earliest later path it meets.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the `Invalid
+/// UpdateExpression:` prefix for two paths that meet. Returns the errors of
+/// `resolve_paths` unchanged, without that prefix: an undefined `#name`, and a
+/// path that starts with an index. The semantic pass refuses an undefined
+/// `#name` ahead of this check.
+pub fn validate_update_paths(
+    actions: &[super::ast::UpdateAction],
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    use super::ast::UpdateAction;
+    use super::projection::{paths_meet_message, paths_meeting, resolve_paths};
+    let paths: Vec<Vec<PathElement>> = actions
+        .iter()
+        .map(|action| match action {
+            UpdateAction::Set { path, .. }
+            | UpdateAction::Remove { path }
+            | UpdateAction::Add { path, .. }
+            | UpdateAction::Delete { path, .. } => path.clone(),
+        })
+        .collect();
+    let resolved = resolve_paths(&paths, maps)?;
+    for one in (0..resolved.len()).rev() {
+        for two in one + 1..resolved.len() {
+            if let Some(meeting) = paths_meeting(&resolved[one], &resolved[two]) {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "Invalid UpdateExpression: {}",
+                    paths_meet_message(meeting, &resolved[one], &resolved[two])
+                )));
+            }
         }
     }
     Ok(())
@@ -446,53 +509,6 @@ fn collect_path_refs(elements: &[PathElement], names: &mut std::collections::Has
     }
 }
 
-/// Collect `#name` and `:value` references from a `KeyCondition`.
-///
-/// Returns `(used_names, used_values)` sets suitable for passing to
-/// `validate_unused_attributes`.
-#[must_use]
-pub fn collect_key_condition_refs(
-    kc: &super::key_condition::KeyCondition,
-) -> (
-    std::collections::HashSet<String>,
-    std::collections::HashSet<String>,
-) {
-    let mut names = std::collections::HashSet::new();
-    let mut values = std::collections::HashSet::new();
-
-    collect_path_refs(&kc.pk_path, &mut names);
-    collect_expr_refs(&kc.pk_value, &mut names, &mut values);
-
-    if let Some(ref sk) = kc.sk_condition {
-        match sk {
-            super::key_condition::SortKeyCondition::Compare { path, value, .. } => {
-                collect_path_refs(path, &mut names);
-                collect_expr_refs(value, &mut names, &mut values);
-            }
-            super::key_condition::SortKeyCondition::Between { path, low, high } => {
-                collect_path_refs(path, &mut names);
-                collect_expr_refs(low, &mut names, &mut values);
-                collect_expr_refs(high, &mut names, &mut values);
-            }
-            super::key_condition::SortKeyCondition::BeginsWith { path, prefix } => {
-                collect_path_refs(path, &mut names);
-                collect_expr_refs(prefix, &mut names, &mut values);
-            }
-        }
-    }
-
-    for (path, expr) in &kc.extra_pk_conditions {
-        collect_path_refs(path, &mut names);
-        collect_expr_refs(expr, &mut names, &mut values);
-    }
-    for (path, expr) in &kc.extra_sk_conditions {
-        collect_path_refs(path, &mut names);
-        collect_expr_refs(expr, &mut names, &mut values);
-    }
-
-    (names, values)
-}
-
 /// Validate `begins_with` operand types in a parsed expression.
 ///
 /// `DynamoDB` rejects `begins_with(path, value)` upfront when `value` is not
@@ -506,8 +522,8 @@ pub fn validate_begins_with_operands(
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
     match expr {
-        Expr::Function { name, args } if name == "begins_with" => {
-            super::operand_check::reject_begins_with_prefix(args, maps)
+        Expr::Function { name, args } if name == "begins_with" && args.len() == 2 => {
+            check_begins_with_operand(&args[1], maps, "")
         }
         Expr::And(left, right) | Expr::Or(left, right) => {
             validate_begins_with_operands(left, maps)?;
@@ -518,9 +534,28 @@ pub fn validate_begins_with_operands(
     }
 }
 
+/// Refuse a `begins_with` operand that is a `:value` other than a string or a
+/// binary value, with `prefix` ahead of the message.
+pub(crate) fn check_begins_with_operand(
+    operand: &Expr,
+    maps: &ExpressionMaps,
+    prefix: &str,
+) -> Result<(), DynamoDbError> {
+    if let Expr::Placeholder(placeholder) = operand
+        && let Some(val) = maps.values.get(placeholder)
+        && !matches!(val, AttributeValue::S(_) | AttributeValue::B(_))
+    {
+        let type_code = attribute_type_code(val);
+        return Err(DynamoDbError::ValidationException(format!(
+            "{prefix}Incorrect operand type for operator or function; operator or function: begins_with, operand type: {type_code}"
+        )));
+    }
+    Ok(())
+}
+
 /// Return the DynamoDB type code for an AttributeValue (S, N, B, BOOL, NULL,
 /// L, M, SS, NS, BS). Used in operand-type validation messages.
-pub(crate) fn attribute_type_code(val: &AttributeValue) -> &'static str {
+pub fn attribute_type_code(val: &AttributeValue) -> &'static str {
     match val {
         AttributeValue::S(_) => "S",
         AttributeValue::N(_) => "N",
@@ -577,7 +612,7 @@ pub fn validate_ordering_operand_types(
 
 /// The DynamoDB symbol for an ordering operator, or `None` for equality and
 /// inequality (which accept every operand type).
-pub(super) fn ordering_op_symbol(op: CompareOp) -> Option<&'static str> {
+fn ordering_op_symbol(op: CompareOp) -> Option<&'static str> {
     match op {
         CompareOp::Lt => Some("<"),
         CompareOp::Le => Some("<="),
@@ -589,7 +624,7 @@ pub(super) fn ordering_op_symbol(op: CompareOp) -> Option<&'static str> {
 
 /// Reject a literal (`:value`) operand whose resolved type is not orderable.
 /// Non-literal operands (document paths, function results) are left to runtime.
-pub(super) fn reject_non_orderable_literal(
+fn reject_non_orderable_literal(
     operand: &Expr,
     maps: &ExpressionMaps,
     op_label: &str,
@@ -877,5 +912,167 @@ mod tests {
         let mut out = Vec::new();
         collect_value_placeholders(&expr, &mut out);
         assert!(out.is_empty());
+    }
+
+    /// The refusal of `validate_update_paths` for an expression, with `:b`
+    /// and `:z` defined and `#x` and `#y` bound to `a`.
+    fn update_paths_err(expr: &str) -> String {
+        let names: HashMap<String, String> = [("x", "a"), ("y", "a")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into();
+        let values: HashMap<String, AttributeValue> = [("b", "1"), ("z", "2")]
+            .map(|(k, v)| (k.to_owned(), AttributeValue::N(v.to_owned())))
+            .into();
+        let maps = ExpressionMaps::new(names, values);
+        let actions = crate::expression::parse_update(&tokenize(expr).unwrap()).unwrap();
+        match validate_update_paths(&actions, &maps) {
+            Err(DynamoDbError::ValidationException(m)) => m,
+            other => panic!("{expr}: expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Each expression and the kind and paths DynamoDB names for it
+    /// (`UpdateItem`, us-east-1, 2026-11-25, each request sent twice).
+    #[test]
+    fn update_paths_answer_as_the_service() {
+        for (expr, kind, one, two) in [
+            ("SET a.b = :b, a[0] = :z", "conflict", "[a, b]", "[a, [0]]"),
+            ("SET a[0] = :z, a.b = :b", "conflict", "[a, [0]]", "[a, b]"),
+            (
+                "SET a.b.c = :b, a.b[0] = :z",
+                "conflict",
+                "[a, b, c]",
+                "[a, b, [0]]",
+            ),
+            ("SET a.b = :b REMOVE a[0]", "conflict", "[a, b]", "[a, [0]]"),
+            (
+                "SET #x.b = :b, #y[0] = :z",
+                "conflict",
+                "[a, b]",
+                "[a, [0]]",
+            ),
+            (
+                "SET a[0].b = :b, a[0][1] = :z",
+                "conflict",
+                "[a, [0], b]",
+                "[a, [0], [1]]",
+            ),
+            ("SET a = :b, a.b = :z", "overlap", "[a]", "[a, b]"),
+            (
+                "SET a.b = :b, a.c = :b, a[0] = :z",
+                "conflict",
+                "[a, c]",
+                "[a, [0]]",
+            ),
+            (
+                "SET a.b = :b, a[0] = :z, a = :b",
+                "overlap",
+                "[a, [0]]",
+                "[a]",
+            ),
+            (
+                "SET a = :b, a.b = :b, a[0] = :z",
+                "conflict",
+                "[a, b]",
+                "[a, [0]]",
+            ),
+            (
+                "SET a[0] = :b, a[0] = :z",
+                "overlap",
+                "[a, [0]]",
+                "[a, [0]]",
+            ),
+            ("SET a = :b, a.b = :b, a.c = :z", "overlap", "[a]", "[a, b]"),
+            ("SET a.b = :b, a.c = :z, a = :b", "overlap", "[a, c]", "[a]"),
+            (
+                "SET a.b = :b, a[1] = :z, a[0] = :z",
+                "conflict",
+                "[a, b]",
+                "[a, [1]]",
+            ),
+            (
+                "SET a.b = :b, a[0] = :z, x = :b, x = :z",
+                "overlap",
+                "[x]",
+                "[x]",
+            ),
+            (
+                "SET x = :b, x = :z, a.b = :b, a[0] = :z",
+                "conflict",
+                "[a, b]",
+                "[a, [0]]",
+            ),
+            (
+                "SET a[0] = :z, a.b = :b, a.c = :b",
+                "conflict",
+                "[a, [0]]",
+                "[a, b]",
+            ),
+        ] {
+            assert_eq!(
+                update_paths_err(expr),
+                format!(
+                    "Invalid UpdateExpression: Two document paths {kind} with each other; \
+                     must remove or rewrite one of these paths; path one: {one}, path two: {two}"
+                ),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_paths_accept_siblings() {
+        let values: HashMap<String, AttributeValue> = [("b", "1"), ("z", "2")]
+            .map(|(k, v)| (k.to_owned(), AttributeValue::N(v.to_owned())))
+            .into();
+        let names: HashMap<String, String> = [("d".to_owned(), "a.b".to_owned())].into();
+        let maps = ExpressionMaps::new(names, values);
+        // The last two the service accepts (us-east-1, 2026-12-01): a name
+        // that holds a dot is one attribute, and a path on the right side of
+        // SET is not compared.
+        for expr in [
+            "SET a.b = :b, a.c = :z",
+            "SET a[0] = :b, a[1] = :z",
+            "SET a = :b, b = :z",
+            "SET #d = :b, a.b = :z",
+            "SET a = :b, b = a",
+        ] {
+            let actions = crate::expression::parse_update(&tokenize(expr).unwrap()).unwrap();
+            assert!(validate_update_paths(&actions, &maps).is_ok(), "{expr}");
+        }
+    }
+
+    // The service lists every unused key in one set, in an order that is a hash
+    // artifact. ExtendDB sorts the keys so the message is the same on every
+    // backend and process; this is ExtendDB's own choice, not a measurement.
+    // Each round builds fresh maps, which iterate in a fresh random order, so a
+    // missing sort cannot pass by luck.
+    #[test]
+    fn unused_keys_are_listed_sorted() {
+        let none = std::collections::HashSet::new();
+        let unused = |names: &HashMap<String, String>, values: &HashMap<String, AttributeValue>| {
+            match validate_unused_attributes(names, values, &[], &[], &none, &none) {
+                Err(DynamoDbError::ValidationException(msg)) => msg,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        for _ in 0..20 {
+            let names: HashMap<String, String> = ["#z", "#a", "#m"]
+                .iter()
+                .map(|k| ((*k).to_owned(), "x".to_owned()))
+                .collect();
+            let values: HashMap<String, AttributeValue> = [":z", ":a", ":m"]
+                .iter()
+                .map(|k| ((*k).to_owned(), AttributeValue::N("1".to_owned())))
+                .collect();
+            assert_eq!(
+                unused(&HashMap::new(), &values),
+                "Value provided in ExpressionAttributeValues unused in expressions: keys: {:a, :m, :z}"
+            );
+            assert_eq!(
+                unused(&names, &HashMap::new()),
+                "Value provided in ExpressionAttributeNames unused in expressions: keys: {#a, #m, #z}"
+            );
+        }
     }
 }

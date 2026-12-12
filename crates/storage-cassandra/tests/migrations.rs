@@ -3,8 +3,9 @@
 
 //! The catalog migrations against a live node: migration 1's definitions,
 //! the status of keyspaces that are not catalogs, the ledger, the migration
-//! lock's lease, the serving registration and CreateAccount's account
-//! migrations. Each test uses keyspaces of its own prefix and drops them.
+//! lock's lease, the serving registration, CreateAccount's account
+//! migrations and the startup policy `serve` runs before it opens the
+//! catalog. Each test uses keyspaces of its own prefix and drops them.
 //! Skipped without a node unless `EXTENDDB_TEST_CASSANDRA=required`.
 //!
 //! With `EXTENDDB_BLESS_EXPECTED=1`,
@@ -14,9 +15,13 @@
 
 #[path = "common/mod.rs"]
 mod helpers;
+#[path = "migrations/index_table.rs"]
+mod index_table;
 #[path = "migrations/lock.rs"]
 mod lock;
 mod migrations_support;
+#[path = "migrations/startup.rs"]
+mod startup;
 
 use std::sync::Arc;
 
@@ -28,8 +33,8 @@ use extenddb_storage::migrations::{
 use extenddb_storage_cassandra::CassandraCatalogStore;
 use extenddb_storage_cassandra::cassandra_util::CassandraSession;
 use extenddb_storage_cassandra::migrations::{
-    CassandraCatalogMigrations, catalog_status, foreign_contents, migrate_account,
-    migrate_catalog_keyspace, postcheck, run_baseline_unrecorded,
+    CassandraCatalogMigrations, catalog_status, foreign_contents, migrate_catalog_keyspace,
+    postcheck, run_baseline_unrecorded,
 };
 use migrations_support::{TIMEOUT, cql, keyspace, new_prefix, pinned_session, session};
 
@@ -45,7 +50,7 @@ static ACCOUNT_RUNS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(()
 /// A catalog keyspace at the latest migration and one account keyspace.
 async fn deployment(session: &Arc<CassandraSession>, prefix: &str) -> String {
     keyspace(session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let account = format!("{prefix}_account_111111111111");
@@ -59,7 +64,7 @@ async fn deployment(session: &Arc<CassandraSession>, prefix: &str) -> String {
     )
     .await;
     let runs = ACCOUNT_RUNS.read().await;
-    migrate_account(session.clone(), prefix, &account, "test")
+    helpers::migrate_account(session.clone(), prefix, &account)
         .await
         .expect("migrate the account");
     drop(runs);
@@ -496,6 +501,99 @@ async fn init_refuses_a_foreign_keyspace_before_it_creates_its_role() {
     );
 }
 
+/// A keyspace prefix of 28 characters is too long for an account keyspace:
+/// Cassandra 4.1 refuses a keyspace name of more than 48 characters.
+/// `ensure_app_user`, `init`'s first step, refuses it and names the config
+/// file, before the role or the catalog exists. `destroy`, which reads the
+/// prefix from the config file, still drops the catalog that an older
+/// `init` left with such a prefix.
+#[tokio::test]
+async fn a_prefix_too_long_for_an_account_is_refused_by_init_and_dropped_by_destroy() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
+    use extenddb_storage::management_store::OpError;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let (short, _drops) = new_prefix("long");
+    let prefix = format!("{short:x<28}");
+    assert_eq!(prefix.len(), 28);
+    let catalog = format!("{prefix}_catalog");
+    let _cleanup = helpers::DropKeyspacesOnDrop(vec![catalog.clone()]);
+    let role = format!("{short}_app");
+
+    let refused = bootstrapper_as(&prefix, &role, "a-new-password")
+        .await
+        .ensure_app_user()
+        .await;
+    let roles = role_rows(&session, &role).await;
+    if roles > 0 {
+        cql(&session, &format!("DROP ROLE IF EXISTS {role}")).await;
+    }
+    match refused {
+        // The message alone, with no `Internal error: ` in front, as the
+        // flag's error prints.
+        Err(OpError::Validation(message)) => assert!(
+            message.starts_with("the keyspace prefix (keyspace_prefix in the config file)")
+                && message.contains("has 28 characters"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(roles, 0, "the refused init created the role {role}");
+    assert!(
+        keyspaces_starting_with(&session, &format!("{prefix}_"))
+            .await
+            .is_empty(),
+        "the refused init created a keyspace"
+    );
+
+    // `destroy` builds its bootstrapper with `from_config` from the config
+    // file, as `cmd_destroy` does, and drops the catalog.
+    keyspace(&session, &catalog).await;
+    let config = helpers::test_config();
+    let contact_point = helpers::test_contact_point();
+    let user = config.username.clone().unwrap_or_default();
+    let password = config.password.clone().unwrap_or_default();
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("extenddb.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[storage.cassandra]\n\
+             contact_points = [\"{contact_point}\"]\n\
+             keyspace_prefix = \"{prefix}\"\n\
+             replication_factor = {}\n\
+             datacenter = \"{}\"\n",
+            config.replication_factor, config.datacenter
+        ),
+    )
+    .expect("write the config file");
+    let args: Vec<String> = [
+        "--cassandra-user",
+        user.as_str(),
+        "--cassandra-pass",
+        password.as_str(),
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let destroy = extenddb_storage_cassandra::CassandraBootstrapper::from_config(
+        path.to_str().expect("utf-8"),
+        &args,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("from_config with a 28-character prefix: {e:?}"));
+    destroy.drop_databases("").await.expect("destroy");
+    assert!(
+        keyspaces_starting_with(&session, &format!("{prefix}_"))
+            .await
+            .is_empty(),
+        "destroy dropped {catalog}"
+    );
+}
+
 /// `migrate --yes` tells whether the keyspace is a catalog before it takes
 /// the lock from the ledgers and settings alone, so the status's reads for
 /// the pending migrations, which for migration 2 read every principal's
@@ -730,7 +828,7 @@ async fn create_account_runs_the_account_migrations_through_the_runner() {
     let session = session().await;
     let (prefix, _drops) = new_prefix("account");
     keyspace(&session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let store =
@@ -833,7 +931,7 @@ async fn a_create_account_stopped_before_its_row_leaves_a_current_catalog_a_retr
     let session = session().await;
     let (prefix, _drops) = new_prefix("stopacct");
     keyspace(&session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let account = format!("{prefix}_account_111111111111");
@@ -915,6 +1013,7 @@ async fn a_create_account_stopped_before_its_row_leaves_a_current_catalog_a_retr
         backup: "back up the keyspaces",
         config: None,
         assignment: None,
+        serving: false,
     };
     let message = status_message(&status, &advice);
     assert!(
@@ -1012,7 +1111,7 @@ async fn the_default_account_step_run_again_keeps_one_account_and_completes_its_
     let session = session().await;
     let (prefix, mut drops) = new_prefix("defacct");
     keyspace(&session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let bootstrapper = bootstrapper(&prefix).await;
@@ -1178,7 +1277,7 @@ async fn init_refuses_a_catalog_keyspace_with_another_replication_factor_or_data
     let (prefix, _drops) = new_prefix("rfdata");
     let catalog = format!("{prefix}_catalog");
     keyspace(&session, &catalog).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     cql(
@@ -1521,6 +1620,7 @@ async fn init_refuses_an_account_keyspace_at_simple_strategy_until_it_is_altered
     .await;
     let admin = resume().await.expect("init finishes after ALTER KEYSPACE");
     assert_eq!(admin.username, "admin");
+    assert!(!admin.already_existed && !admin.from_env && admin.generated_password.is_some());
     assert_eq!(store.list_all_accounts().await.expect("list"), accounts);
     drop(drops);
     helpers::flush_pending_drops(&session).await;
@@ -1532,7 +1632,8 @@ async fn init_refuses_an_account_keyspace_at_simple_strategy_until_it_is_altered
 /// `init`, a new process, takes the keyspace as `init` does, and its steps
 /// under the lock run no migration, keep the key, create no second account
 /// and write the admin user; the `init` after that is refused as
-/// initialized.
+/// initialized. The next `init` has an admin password from the environment
+/// and no user name, and gets no generated password back.
 #[tokio::test]
 async fn init_finishes_a_catalog_stopped_before_its_admin_user() {
     use extenddb_storage::bootstrapper::{
@@ -1606,13 +1707,22 @@ async fn init_finishes_a_catalog_stopped_before_its_admin_user() {
             .expect("decided")
     );
     next.hold(&lock);
-    let admin = write_bootstrap_rows(&next, None, None).await.expect("rows");
+    let admin = write_bootstrap_rows(&next, None, Some("Supplied-pw-1"))
+        .await
+        .expect("rows");
     next.record_data_connection()
         .await
         .expect("data connection");
     migrations.release(lock).await;
-    assert_eq!(admin.username, "admin");
-    assert!(!admin.already_existed && admin.generated_password.is_some());
+    assert_eq!(
+        (
+            admin.username.as_str(),
+            admin.already_existed,
+            admin.from_env,
+            admin.generated_password
+        ),
+        ("admin", false, true, None)
+    );
     assert_eq!(
         store.get_setting("encryption_key").await.expect("read"),
         key
@@ -1675,7 +1785,7 @@ async fn the_stores_under_the_migration_lock_check_its_lease() {
     let session = session().await;
     let (prefix, _drops) = new_prefix("locked");
     keyspace(&session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let migrations = CassandraCatalogMigrations;
@@ -1722,4 +1832,301 @@ async fn the_stores_under_the_migration_lock_check_its_lease() {
 
     migrations.release(lock).await;
     assert!(stores.settings().get_setting("catalog_id").await.is_err());
+}
+
+/// The keyspaces of the cluster that start with `start`, sorted.
+async fn keyspaces_starting_with(session: &CassandraSession, start: &str) -> Vec<String> {
+    use cdrs_tokio::types::IntoRustByName;
+
+    let mut found: Vec<String> = session
+        .query("SELECT keyspace_name FROM system_schema.keyspaces")
+        .await
+        .expect("list keyspaces")
+        .response_body()
+        .expect("body")
+        .into_rows()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| {
+            let name: Result<String, _> = row.get_r_by_name("keyspace_name");
+            name.ok()
+        })
+        .filter(|name| name.starts_with(start))
+        .collect();
+    found.sort();
+    found
+}
+
+/// #645: `destroy` dropped every keyspace that starts with `<prefix>_`,
+/// including those of a second deployment whose prefix begins with the
+/// first one's and a keyspace an operator made by hand. It drops the
+/// deployment's catalog and its account keyspaces (a 12-digit account id)
+/// and leaves the rest.
+#[tokio::test]
+async fn destroy_drops_only_the_keyspaces_of_the_deployment() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let (prefix, _drops) = new_prefix("destroy");
+    let own = [
+        format!("{prefix}_catalog"),
+        format!("{prefix}_account_111122223333"),
+    ];
+    // Another deployment (prefix `<prefix>_test`), and keyspaces that the
+    // deployment's `init` never creates.
+    let others = [
+        format!("{prefix}_reports"),
+        format!("{prefix}_test_account_123456789012"),
+        format!("{prefix}_test_catalog"),
+        format!("{prefix}_account_12345"),
+    ];
+    let _cleanup =
+        helpers::DropKeyspacesOnDrop(own.iter().chain(others.iter()).cloned().collect::<Vec<_>>());
+    for name in own.iter().chain(others.iter()) {
+        keyspace(&session, name).await;
+    }
+
+    bootstrapper(&prefix)
+        .await
+        .drop_databases("")
+        .await
+        .expect("destroy");
+
+    let mut left: Vec<String> = others.to_vec();
+    left.sort();
+    assert_eq!(
+        keyspaces_starting_with(&session, &format!("{prefix}_")).await,
+        left,
+        "destroy dropped {own:?} and left the other keyspaces"
+    );
+}
+
+/// #645: `destroy` cut every trailing `_catalog` off the catalog keyspace
+/// name to get the prefix, so a deployment whose prefix itself ends in
+/// `_catalog` had its prefix shortened and dropped the keyspaces of every
+/// deployment that starts with the shorter one. It uses the configured
+/// prefix.
+#[tokio::test]
+async fn destroy_uses_the_configured_prefix_when_it_ends_in_catalog() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let (short, _drops) = new_prefix("destroy2");
+    let prefix = format!("{short}_catalog");
+    let own = format!("{prefix}_catalog");
+    // Starts with `<short>_`, the prefix the old code worked out, and not
+    // with `<prefix>_`.
+    let other = format!("{short}_widgets");
+    let _cleanup = helpers::DropKeyspacesOnDrop(vec![own.clone(), other.clone()]);
+    keyspace(&session, &own).await;
+    keyspace(&session, &other).await;
+
+    bootstrapper(&prefix)
+        .await
+        .drop_databases("")
+        .await
+        .expect("destroy");
+
+    assert_eq!(
+        keyspaces_starting_with(&session, &format!("{short}_")).await,
+        vec![other],
+        "destroy dropped {own} and left the other keyspace"
+    );
+}
+
+/// Cassandra stores a keyspace name written without quotes in lower case, so
+/// a prefix with an upper-case letter must name the lower-case keyspaces.
+/// Before, `destroy` compared `P2M_..._catalog` with the stored
+/// `p2m_..._catalog`, found nothing, and dropped nothing. The prefix comes
+/// from `--keyspace-prefix` or from the config file, and the two are the
+/// same prefix whatever their case.
+#[tokio::test]
+async fn an_upper_case_prefix_names_the_lower_case_keyspaces() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
+    use extenddb_storage_cassandra::CassandraBootstrapper;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let config = helpers::test_config();
+    let contact_point = helpers::test_contact_point();
+    let user = config.username.clone().unwrap_or_default();
+    let password = config.password.clone().unwrap_or_default();
+    let dir = tempfile::tempdir().expect("a temporary directory");
+
+    let (prefix, _drops) = new_prefix("ucprefix");
+    let upper = prefix.to_ascii_uppercase();
+    assert_ne!(upper, prefix, "the test needs a prefix with letters");
+    let own = [
+        format!("{prefix}_catalog"),
+        format!("{prefix}_account_111122223333"),
+    ];
+    let other = format!("{prefix}_reports");
+    let _cleanup = helpers::DropKeyspacesOnDrop(
+        own.iter()
+            .cloned()
+            .chain(std::iter::once(other.clone()))
+            .collect(),
+    );
+    for name in own.iter().chain(std::iter::once(&other)) {
+        keyspace(&session, name).await;
+    }
+
+    // The flag: `init` and `destroy` with no config file.
+    let args: Vec<String> = [
+        "--cassandra-contact-points",
+        contact_point.as_str(),
+        "--cassandra-user",
+        user.as_str(),
+        "--cassandra-pass",
+        password.as_str(),
+        "--keyspace-prefix",
+        upper.as_str(),
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let missing = dir.path().join("no-such-file.toml");
+    let from_flag = CassandraBootstrapper::from_config(missing.to_str().expect("utf-8"), &args)
+        .await
+        .unwrap_or_else(|e| panic!("from_config with an upper-case flag: {e:?}"));
+    assert_eq!(from_flag.catalog_database_name(), own[0]);
+
+    // A config file with the upper-case prefix, and the flag with the
+    // lower-case one: the same prefix, so no conflict.
+    let path = dir.path().join("extenddb.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[storage.cassandra]\n\
+             contact_points = [\"{contact_point}\"]\n\
+             keyspace_prefix = \"{upper}\"\n\
+             replication_factor = 1\n\
+             datacenter = \"datacenter1\"\n"
+        ),
+    )
+    .expect("write the config file");
+    let args: Vec<String> = [
+        "--cassandra-user",
+        user.as_str(),
+        "--cassandra-pass",
+        password.as_str(),
+        "--keyspace-prefix",
+        prefix.as_str(),
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let from_file = CassandraBootstrapper::from_config(path.to_str().expect("utf-8"), &args)
+        .await
+        .unwrap_or_else(|e| panic!("from_config with an upper-case config file: {e:?}"));
+    assert_eq!(from_file.catalog_database_name(), own[0]);
+
+    from_file.drop_databases("").await.expect("destroy");
+    assert_eq!(
+        keyspaces_starting_with(&session, &format!("{prefix}_")).await,
+        vec![other],
+        "destroy dropped {own:?} and left the other keyspace"
+    );
+}
+
+/// #645: the workers (transaction recovery, GSI, TTL) run statements in each
+/// keyspace of `list_account_keyspaces`. It lists the account keyspaces of
+/// the deployment of the engine's prefix and not those of another deployment
+/// whose prefix continues with `_account_`: `acme_account` beside `acme`.
+#[tokio::test]
+async fn the_workers_list_only_the_account_keyspaces_of_their_deployment() {
+    use extenddb_storage_cassandra::engine::CassandraEngine;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let (prefix, _drops) = new_prefix("w");
+    let own = format!("{prefix}_account_111122223333");
+    let not_own = [
+        // The catalog of this deployment.
+        format!("{prefix}_catalog"),
+        // The keyspaces of the deployment whose prefix is `<prefix>_account`.
+        format!("{prefix}_account_catalog"),
+        format!("{prefix}_account_account_123456789012"),
+        // An account id that is not 12 digits.
+        format!("{prefix}_account_12345"),
+    ];
+    let _cleanup = helpers::DropKeyspacesOnDrop(
+        std::iter::once(own.clone())
+            .chain(not_own.iter().cloned())
+            .collect(),
+    );
+    for name in std::iter::once(&own).chain(not_own.iter()) {
+        keyspace(&session, name).await;
+    }
+
+    let mut config = helpers::test_config();
+    config.keyspace_prefix = prefix.clone();
+    config.rebuild_cached_connection_string();
+    let engine = CassandraEngine::new(&config, "us-east-1")
+        .await
+        .expect("an engine for the prefix");
+    let listed = extenddb_storage_cassandra::workers::list_account_keyspaces_for_tests(&engine)
+        .await
+        .expect("list the account keyspaces");
+    assert_eq!(listed, vec![own]);
+}
+
+/// `destroy` returns only when every node has applied its drops. `DROP
+/// KEYSPACE` returns once the node that took it has applied it, so without
+/// the wait a read of `system_schema` on another node can still list a keyspace
+/// that was dropped (the `cassandra-two-nodes` job saw this). The test reads
+/// `system_schema` through a session on each node, right after `destroy`.
+/// With one node both sessions reach the same node, and the test checks that
+/// `destroy` dropped the deployment's keyspaces and left the other.
+#[tokio::test]
+async fn destroy_is_applied_on_every_node_when_it_returns() {
+    use extenddb_storage::bootstrapper::Bootstrapper;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let (first_node, second_node) = migrator_sessions().await;
+    let (prefix, _drops) = new_prefix("onall");
+    let own = [
+        format!("{prefix}_catalog"),
+        format!("{prefix}_account_111122223333"),
+    ];
+    let other = format!("{prefix}_reports");
+    let _cleanup = helpers::DropKeyspacesOnDrop(
+        own.iter()
+            .cloned()
+            .chain(std::iter::once(other.clone()))
+            .collect(),
+    );
+    for name in own.iter().chain(std::iter::once(&other)) {
+        keyspace(&session, name).await;
+    }
+
+    bootstrapper(&prefix)
+        .await
+        .drop_databases("")
+        .await
+        .expect("destroy");
+
+    for (which, node) in [
+        ("the first node", &first_node),
+        ("the second node", &second_node),
+    ] {
+        assert_eq!(
+            keyspaces_starting_with(node, &format!("{prefix}_")).await,
+            vec![other.clone()],
+            "{which} still lists a keyspace that destroy dropped"
+        );
+    }
 }

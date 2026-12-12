@@ -69,12 +69,16 @@ jobs:
       # checking out a ref supplied at dispatch time. Two properties make that
       # unexploitable here, neither of which the query can see:
       #
-      #   1. The release caller's `gate` has already proved this SHA is an
-      #      ancestor of origin/main (`git merge-base --is-ancestor`), so the
-      #      code executed below is reviewed code already on main; the dry-run
-      #      caller builds pull-request code with pull-request permissions.
-      #      Poisoning either would require access that permits strictly worse
-      #      things directly.
+      #   1. The release caller's `gate` (devtools/release-commit, `resolve`)
+      #      has already proved this SHA is on origin/main, or, for a
+      #      rehearsal with dry_run, is the head of the release PR's branch,
+      #      which only the release App can push (the branch ruleset of
+      #      packaging/README.md, "The release PR", one-time setup). So the
+      #      code executed below is reviewed code on main, or release-please's
+      #      and push-release-pr's commits on it; the dry-run caller
+      #      npm-build-dryrun.yml builds pull-request code with pull-request
+      #      permissions. Poisoning any of them would require access that
+      #      permits strictly worse things directly.
       #   2. Nothing in this workflow reads or writes the Actions cache at all:
       #      there is no actions/cache step, no rust-cache, and no `cache:`
       #      input on setup-node. There is no cache entry to poison.
@@ -163,6 +167,7 @@ jobs:
           set -euo pipefail
           cd packaging/npm
           node test/launcher.test.js
+          node test/start.test.js
 
       - name: Portability gate - the binary must run on the oldest libc we support
         if: contains(matrix.target, 'musl')

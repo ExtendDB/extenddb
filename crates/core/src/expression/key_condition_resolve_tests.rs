@@ -148,7 +148,7 @@ fn resolve_multipart_multi_range() {
     );
 }
 
-fn key(name: &str, key_type: KeyType) -> KeySchemaElement {
+pub(super) fn key(name: &str, key_type: KeyType) -> KeySchemaElement {
     KeySchemaElement {
         attribute_name: name.to_owned(),
         key_type,
