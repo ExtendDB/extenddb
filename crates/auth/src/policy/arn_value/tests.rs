@@ -10,7 +10,8 @@ use extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES;
 
 /// Accepted by `CreatePolicy` (twice under each of `ArnEquals`, `ArnNotEquals`,
 /// `ArnLike`, `ArnNotLike`, `ForAnyValue:ArnLike`, `ArnNotLikeIfExists`) or
-/// by `PutRolePolicy`, 2026-10-30.
+/// by `PutRolePolicy`, 2026-10-30. The rows with 444455556666 and 4444 were
+/// sent with the account ID of the measured role (see `ROLE_ARN`).
 const IDENTITY_ACCEPTED: &[&str] = &[
     "*",
     "*:*",
@@ -35,11 +36,11 @@ const IDENTITY_ACCEPTED: &[&str] = &[
     "arn:aws:iam::123456789012:user/${aws:username}",
     "arn:aws:iam::123456789012:user/*",
     "arn:aws:iam::123456789012:user/alice",
-    "arn:aws:iam::9641",
-    "arn:aws:iam::964157134968",
-    "arn:aws:iam::964157134968:",
-    "arn:aws:iam::964157134968:role/*",
-    "arn:aws:iam::964157134968:role/extenddb-test-665-e1:x",
+    "arn:aws:iam::4444",
+    "arn:aws:iam::444455556666",
+    "arn:aws:iam::444455556666:",
+    "arn:aws:iam::444455556666:role/*",
+    "arn:aws:iam::444455556666:role/extenddb-test-665-e1:x",
 ];
 
 /// Rejected by `CreatePolicy` or `PutRolePolicy` with `MalformedPolicyDocument`
@@ -89,10 +90,13 @@ const TRUST_REJECTED: &[&str] = &[
     "arn:aws:iam:*",
 ];
 
-const ROLE_ARN: &str = "arn:aws:iam::964157134968:role/extenddb-test-665-e1";
+/// The measured role, with its account written as the example ID 444455556666.
+const ROLE_ARN: &str = "arn:aws:iam::444455556666:role/extenddb-test-665-e1";
 
 /// `ArnEquals` on `aws:PrincipalArn` for a session of `ROLE_ARN`, measured
-/// twice per pattern with `DescribeTable` on 2026-10-30.
+/// twice per pattern with `DescribeTable` on 2026-10-30. The requests named
+/// the account ID of the measured role. These rows write its 12 digits as
+/// 444455556666 and its first four digits as 4444.
 const MATCH_MEASURED: &[(&str, bool)] = &[
     ("*", false),
     ("*:*", false),
@@ -107,16 +111,16 @@ const MATCH_MEASURED: &[(&str, bool)] = &[
     ("arn:aws:iam:", true),
     ("arn:aws:iam:*", true),
     ("arn:aws:iam:us-east-1", false),
-    ("arn:aws:iam::9641", false),
-    ("arn:aws:iam::964157134968", true),
-    ("arn:aws:iam::964157134968:", false),
-    ("arn:aws:iam::964157134968:role/*", true),
-    ("arn:aws:iam::964157134968:role/extenddb-test-665-*", true),
+    ("arn:aws:iam::4444", false),
+    ("arn:aws:iam::444455556666", true),
+    ("arn:aws:iam::444455556666:", false),
+    ("arn:aws:iam::444455556666:role/*", true),
+    ("arn:aws:iam::444455556666:role/extenddb-test-665-*", true),
     (
-        "arn:aws:iam::964157134968:role/extenddb-test-665-e1:x",
+        "arn:aws:iam::444455556666:role/extenddb-test-665-e1:x",
         false,
     ),
-    ("arn:*:iam::964157134968:role/extenddb-test-665-e1", true),
+    ("arn:*:iam::444455556666:role/extenddb-test-665-e1", true),
     ("*:*:*:*:*:*", true),
 ];
 
@@ -272,7 +276,7 @@ fn matcher_needs_a_six_field_context_value() {
 fn matcher_compares_a_short_pattern_with_the_context_first_field() {
     assert!(!arn_condition_match(
         "arn:aws",
-        "foo:aws:iam::964157134968:role/r"
+        "foo:aws:iam::444455556666:role/r"
     ));
 }
 

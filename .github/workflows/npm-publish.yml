@@ -1,25 +1,52 @@
-# Publishes CANDIDATE npm packages for the ExtendDB dev launcher: the five
-# @extenddb/<os>-<arch> platform binary packages plus the `@extenddb/dev` launcher
-# that selects among them via optionalDependencies.
+# Publishes and promotes the npm packages for the ExtendDB dev launcher: the
+# five @extenddb/<os>-<arch> platform binary packages plus the `@extenddb/dev`
+# launcher that selects among them via optionalDependencies.
 #
-# This workflow deliberately stops at the candidate. Every package is published
-# under the `candidate` dist-tag, never `latest`, so nothing a user installs by
-# default can come from an unverified run. Promotion is a maintainer step
-# recorded in packaging/README.md:
+# Two dispatch actions, each a separately approved run, mirroring the container
+# release (release-image.yml publishes a candidate, promote-image.yml moves the
+# human tags):
 #
-#   npm dist-tag add @extenddb/dev@<version> latest   (and one per platform pkg)
+#   candidate  (default) Builds on five native runners and publishes every
+#              package under the `candidate` dist-tag, never `latest`, so
+#              nothing a user installs by default can come from an unverified
+#              run. Then installs the candidate back from the registry on all
+#              five platforms and proves it (see `verify`).
+#
+#   promote    For a candidate already on the registry: proves it again from
+#              the registry on all five platforms, then moves `latest` on all
+#              six packages with `npm dist-tag add`, authenticated by the same
+#              trusted-publishing OIDC credential the publish uses. No
+#              maintainer login, token or 2FA device is involved, so the step
+#              no longer depends on one person. Before `latest` moves, a
+#              transient tag is added and removed on every package: that is a
+#              write, so it proves the credential and the dist-tag permission
+#              on each entry. Re-running for the version `latest` already
+#              holds therefore exercises the whole path (`npm dist-tag add`
+#              alone would skip the write) and leaves every durable tag as
+#              it was.
 #
 # With the `dry_run` input the run ends after the build jobs: the gates and
 # the five native builds, smoke tests and launcher suites run as for a
 # release, and nothing is published; dry runs have a concurrency group of
-# their own (release-image.yml).
+# their own (release-image.yml). A `promote` dry run ends after the verify
+# legs: the gate and the five legs run, and no tag moves.
 #
 # Shape, and why (mirrors .github/workflows/release-image.yml):
+#
+#   approval  Runs first, always. For a run that a person dispatches, a
+#             second person approves it in release-approval (the job below).
 #
 #   gate      Runs once. Cheap checks that need no build: the dispatch input is
 #             validated as a strict `vX.Y.Z` tag, resolved to a full commit
 #             SHA, that SHA must be contained in origin/main, and the version
-#             must agree with the workspace version at the tagged commit.
+#             must agree with the workspace version at the tagged commit. A
+#             rehearsal of an untagged commit is checked as described below.
+#             For `candidate` it refuses a version already on the registry. For
+#             `promote` it requires every package of the release to be on
+#             the registry at exactly that version, each with a provenance
+#             attestation whose signed statement names this repository, this
+#             workflow file and `main`, and refuses to move `latest`
+#             backwards.
 #
 #             The launcher versions WITH the server, off the same `vX.Y.Z` tag
 #             the container release uses, because the five platform packages
@@ -40,23 +67,65 @@
 #             and uploads the binary as an artifact. These jobs hold NO
 #             registry credentials.
 #
-#   publish   Runs once, after all five platforms pass, in the `npm` protected
-#             environment. This is the only job with the npm token, so the
-#             token never exists in a job that is executing a freshly built
-#             binary, and never exists at all unless every platform passed.
-#             Publishes with --provenance, binding each package to this
-#             workflow run and commit.
+#   publish   Runs once, after all five platforms pass, in the `npm`
+#             environment. No job that executes a freshly built binary holds
+#             a credential: `build` and `verify` run binaries and have no
+#             id-token; `publish` and `promote` mint the OIDC credential and
+#             run no binary. The credential exists only once every platform
+#             passed. Publishes with --provenance, binding each package to
+#             this workflow run and commit.
 #
-# Trigger: manual workflow_dispatch only. There is intentionally no
-# `push: tags:` trigger: a tag-triggered run executes the workflow definition
+#   verify    One job per platform, each on its NATIVE runner, holding no
+#             credentials. Installs `@extenddb/dev@X.Y.Z` from the public
+#             registry into an empty directory, exactly as a user would, and
+#             requires: the launcher and its platform package both at X.Y.Z;
+#             `npm audit signatures` verifying registry signatures AND
+#             provenance attestations on both; the binary reporting X.Y.Z; the
+#             launcher resolving its platform package on its own (the build
+#             matrix cannot test that: no platform package is installed
+#             there); and the launcher suite from the tagged commit passing
+#             against the installed launcher and binary, in both storage
+#             modes. Runs after `publish` for a candidate, and before
+#             `promote`, so what is promoted is what was proved minutes
+#             earlier.
+#
+#   promote   Runs once, after all five verify legs pass, in the `npm`
+#             environment. Re-reads every `latest` seconds before writing (the
+#             gate's read is minutes old by then), proves the dist-tag write
+#             on every package with a transient tag, then moves `latest` to
+#             X.Y.Z on each platform package and then the launcher, reads
+#             every tag back from the registry, and fails if any did not move
+#             or a probe tag remains.
+#
+# Trigger: workflow_dispatch, or workflow_call from another workflow in
+# this repository (below). There is intentionally no `push: tags:`
+# trigger: a tag-triggered run executes the workflow definition
 # from the tagged revision, which may be older than the reviewed workflow on
 # protected main. Dispatching from main runs the current definition against an
 # existing, validated tag.
 #
+# Another workflow can call this one (workflow_call) with the same inputs.
+# release-publish.yml runs it twice for a release: with action candidate,
+# then, when the release moves `latest`, with action promote. Its packages
+# are attested by release-publish.yml, the workflow that started the run,
+# so the promote gate accepts that file as well as this one.
+# release-rehearsal.yml runs it with action candidate and dry_run on the
+# release PR's head commit, which has no tag yet, by passing the commit
+# input. The gate accepts a commit only with dry_run and action candidate,
+# and only if it is on main or is the head of the release PR's branch; it
+# then skips the tag checks, and the publish jobs never run. A called run
+# executes this file as it is in the caller's commit and runs in the
+# caller's repository. Any public repository can call this file, and the
+# provenance certificate of a package published there would name this
+# file, so the gate's first step refuses to run in any repository other
+# than ExtendDB/extenddb.
+#
 # One-time setup (Settings -> Environments -> npm):
 #   Deployment branches: Selected, rule `branch: main`. A dispatch from any
 #     other ref cannot read the token at all.
-#   Required reviewers: the candidate publish must be approved before it runs.
+#   Required reviewers: none. A dispatched run waits for the approval job's
+#     release-approval environment instead, once, before the gate
+#     (packaging/README.md, "Approvals").
 #   Secrets: none. Authentication is npm trusted publishing (OIDC), so there
 #     is no token to store, leak, or rotate. The environment gate is still
 #     load-bearing: npm matches the environment name as part of the trust
@@ -68,8 +137,16 @@
 #   Repository:           extenddb
 #   Workflow filename:    npm-publish.yml
 #   Environment:          npm
+#   Allowed actions:      npm publish, and "Allow npm dist-tag" (the promote
+#                         job needs it; without it the dist-tag step fails
+#                         naming that setting; needs npm CLI 11.21.0 or later
+#                         in the 11 line, or 12.2.0 or later)
 # Every field is matched exactly, the workflow filename included, so renaming
-# this file breaks publishing until the six entries are updated.
+# this file breaks publishing until the six entries are updated. When
+# release-publish.yml calls this workflow, npm matches the calling file
+# instead, so each package also has an entry with workflow filename
+# release-publish.yml, environment npm, and the allowed actions `npm publish`
+# and `npm dist-tag`.
 #
 # npm requires a package to exist before a trusted publisher can be configured,
 # so all six were first published as 0.0.0 placeholders under the `placeholder`
@@ -81,12 +158,43 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to publish npm candidates for, e.g. v0.1.4'
+        description: 'Existing release tag, e.g. v0.1.4'
         required: true
+      action:
+        description: 'candidate: build and publish under the candidate dist-tag, then verify. promote: verify the published candidate and move latest.'
+        required: true
+        type: choice
+        default: candidate
+        options:
+          - candidate
+          - promote
       dry_run:
-        description: 'Rehearse only: run the gates and the five platform builds with their smoke tests and launcher suites; publish nothing'
+        description: 'Rehearse only: run the gates and the five platform builds with their smoke tests and launcher suites; publish nothing. With promote: run the gate and the verify legs; move no tag.'
         type: boolean
         default: false
+      commit:
+        description: 'With candidate and dry_run only: rehearse this commit (full SHA) before it is tagged. It must be on main or be the head of the release PR. The tag is the one it will get.'
+        default: ''
+  # release-publish.yml and release-rehearsal.yml call this workflow with
+  # the same inputs.
+  workflow_call:
+    inputs:
+      called:
+        description: 'Set by release-publish.yml and release-rehearsal.yml. A dispatch cannot set it, so a dispatched run always takes the approval job.'
+        type: boolean
+        default: false
+      tag:
+        type: string
+        required: true
+      action:
+        type: string
+        default: candidate
+      dry_run:
+        type: boolean
+        default: false
+      commit:
+        type: string
+        default: ''
 
 # Nothing is committed, so no write scope on the repo is needed. The publish
 # job adds id-token at job level, which is what both authenticates to npm
@@ -96,21 +204,74 @@ permissions:
 
 # Two launcher releases must never race.
 concurrency:
-  group: npm-publish-extenddb${{ inputs.dry_run && '-dry' || '' }}
+  group: npm-publish-extenddb${{ inputs.dry_run && format('-dry-{0}', github.workflow) || '' }}
   cancel-in-progress: false
 
 jobs:
+  # One approval for a run that a person starts: a required reviewer of
+  # release-approval, other than the person who started it
+  # (packaging/README.md, "Approvals"). A run that release-publish or release-
+  # rehearsal calls, and a dry run, need none. The job always runs, in
+  # release-auto (no protection rules) when no approval is needed, because a
+  # skipped job would skip every job after it.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ (!inputs.called && !inputs.dry_run) && 'release-approval' || 'release-auto' }}
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: ./.github/actions/second-person-approval
+
   gate:
+    needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       version: ${{ steps.meta.outputs.version }}
       sha: ${{ steps.meta.outputs.sha }}
+      platforms: ${{ steps.meta.outputs.platforms }}
     steps:
+      # A called workflow runs in the caller's repository, and any public
+      # repository can call this one; refuse before any other step.
+      - name: Refuse to run outside ExtendDB/extenddb
+        run: |
+          [[ "$GITHUB_REPOSITORY" == "ExtendDB/extenddb" ]] \
+            || { echo "::error::this workflow publishes ExtendDB only; it does not run in ${GITHUB_REPOSITORY}"; exit 1; }
+
       - name: Check out main (the reviewed workflow's own ref)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0         # tag resolution and the ancestry gate need history
+
+      - name: The action is candidate or promote, and a commit comes only with candidate
+        env:
+          ACTION: ${{ inputs.action }}
+          RAW_COMMIT: ${{ inputs.commit }}
+        run: |
+          case "$ACTION" in candidate|promote) ;; *)
+            echo "::error::action must be candidate or promote, got '$ACTION'"; exit 1;;
+          esac
+          [[ -z "$RAW_COMMIT" || "$ACTION" == candidate ]] \
+            || { echo "::error::the commit input is accepted only with action candidate"; exit 1; }
+
+      - name: Resolve the commit to build
+        id: commit
+        uses: ./.github/actions/resolve-release-commit
+        with:
+          tag: ${{ inputs.tag }}
+          commit: ${{ inputs.commit }}
+          dry-run: ${{ inputs.dry_run }}
 
       - name: Gate - the tag must identify released launcher code
         id: meta
@@ -118,33 +279,21 @@ jobs:
           # Dispatch inputs are untrusted; they reach the shell only through the
           # environment, never by interpolation into the script source.
           RAW_TAG: ${{ inputs.tag }}
+          ACTION: ${{ inputs.action }}
+          RAW_COMMIT: ${{ inputs.commit }}
+          # resolve-release-commit has checked the tag's shape and resolved
+          # the commit; VERSION is the tag without its v.
+          RESOLVED_SHA: ${{ steps.commit.outputs.sha }}
+          VERSION: ${{ steps.commit.outputs.version }}
         run: |
           set -euo pipefail
 
-          # 1. Strict shape first: anything else cannot be a launcher release
-          #    tag and must not reach git commands as a ref expression.
-          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::input '$RAW_TAG' is not a strict release tag (vMAJOR.MINOR.PATCH)"
-            exit 1
-          fi
-          VERSION="${RAW_TAG#v}"
-
-          # 2. The tag must already exist; this workflow never creates tags.
-          git fetch --no-tags origin "refs/tags/${RAW_TAG}:refs/tags/${RAW_TAG}" \
-            || { echo "::error::tag ${RAW_TAG} does not exist on origin"; exit 1; }
-          SHA=$(git rev-list -n 1 "refs/tags/${RAW_TAG}")
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] \
-            || { echo "::error::could not resolve ${RAW_TAG} to a full commit SHA"; exit 1; }
-
-          # 3. The tagged commit must be on main, so a tag pushed on an
-          #    unmerged branch cannot publish unreviewed code publicly.
+          # The commit: the tag's, or a rehearsal commit
+          # (.github/actions/resolve-release-commit).
+          SHA="$RESOLVED_SHA"
           git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$SHA" origin/main; then
-            echo "::error::${RAW_TAG} (${SHA}) is not contained in origin/main"
-            exit 1
-          fi
 
-          # 4. The tag must agree with the workspace version, which is the
+          # 1. The tag must agree with the workspace version, which is the
           #    single source of truth for a release across every distribution
           #    channel (container, npm, and later pip).
           CARGO_VERSION=$(git show "${SHA}:Cargo.toml" \
@@ -154,7 +303,7 @@ jobs:
             exit 1
           fi
 
-          # 5. The launcher manifest must carry the same version, at the
+          # 2. The launcher manifest must carry the same version, at the
           #    tagged commit and on origin/main.
           #    At the tag: every build leg runs the tagged commit's launcher
           #    suite against the binary it built. The launcher runs only a
@@ -170,15 +319,101 @@ jobs:
             echo "::error::packaging/npm/package.json at ${RAW_TAG} (${SHA}) says ${TAG_PKG_VERSION}, expected ${VERSION}: the launcher suite on every build leg would refuse the ${VERSION} binary (bump the manifest in the same commit as the workspace version, before the tag)"
             exit 1
           fi
-          PKG_VERSION=$(git show "origin/main:packaging/npm/package.json" | jq -r .version)
-          if [[ "$VERSION" != "$PKG_VERSION" ]]; then
-            echo "::error::packaging/npm/package.json on origin/main says ${PKG_VERSION}, expected ${VERSION} (bump it with the workspace version)"
-            exit 1
+          # Candidate only: a promotion may run after main has moved to the
+          # next version, and it publishes nothing from the manifest.
+          if [[ "$ACTION" == "candidate" ]]; then
+            # A rehearsal of an untagged commit skips the origin/main half:
+            # main gets the version when the release PR merges.
+            PKG_VERSION=$(git show "origin/main:packaging/npm/package.json" | jq -r .version)
+            if [[ -z "$RAW_COMMIT" && "$VERSION" != "$PKG_VERSION" ]]; then
+              echo "::error::packaging/npm/package.json on origin/main says ${PKG_VERSION}, expected ${VERSION} (bump it with the workspace version)"
+              exit 1
+            fi
+            # The platform list is the launcher's optionalDependencies at the
+            # tagged commit, the manifest the publish job checks out (the
+            # working tree here is main); the publish loop and the verify
+            # legs both check themselves against it.
+            PLATFORMS=$(git show "${SHA}:packaging/npm/package.json" | jq -r '.optionalDependencies | keys[] | ltrimstr("@extenddb/")' | tr '\n' ' ')
+            # npm never accepts a version number twice, so a re-dispatch for a
+            # published version would build on five runners and spend an
+            # approval before failing at the publish. Refuse it here instead
+            # and name the step that is wanted.
+            if curl -fsSL "https://registry.npmjs.org/@extenddb%2fdev" | jq -e --arg v "$VERSION" '.versions[$v]' >/dev/null; then
+              echo "::error::@extenddb/dev@${VERSION} is already on the registry; dispatch with action: promote to move latest"
+              exit 1
+            fi
           fi
+
+          # 3. Promote only: the candidate must already be on the registry, in
+          #    full and from this workflow, and `latest` may only move forwards.
+          if [[ "$ACTION" == "promote" ]]; then
+            REGISTRY=https://registry.npmjs.org
+            # The launcher document at this version names the platform
+            # packages of THIS release (pinned to the same version), so the
+            # promotion cannot drift from what was published.
+            LAUNCHER=$(curl -fsSL "${REGISTRY}/@extenddb%2fdev")
+            jq -e --arg v "$VERSION" '.versions[$v]' <<<"$LAUNCHER" >/dev/null \
+              || { echo "::error::@extenddb/dev@${VERSION} is not on the registry; publish the candidate first"; exit 1; }
+            PLATFORMS=$(jq -r --arg v "$VERSION" '.versions[$v].optionalDependencies | to_entries[] | select(.value == $v) | .key | ltrimstr("@extenddb/")' <<<"$LAUNCHER" | tr '\n' ' ')
+            PINNED=$(jq -r --arg v "$VERSION" '.versions[$v].optionalDependencies | length' <<<"$LAUNCHER")
+            [[ "$(wc -w <<<"$PLATFORMS")" -eq "$PINNED" && "$PINNED" -gt 0 ]] \
+              || { echo "::error::@extenddb/dev@${VERSION} pins platform packages at another version; not a release this workflow produced"; exit 1; }
+
+            for pkg in $PLATFORMS dev; do
+              DOC=$(curl -fsSL "${REGISTRY}/@extenddb%2f${pkg}")
+              jq -e --arg v "$VERSION" '.versions[$v]' <<<"$DOC" >/dev/null \
+                || { echo "::error::@extenddb/${pkg}@${VERSION} is not on the registry"; exit 1; }
+              # A provenance attestation exists only for a publish from CI
+              # with provenance; its signed SLSA statement names the
+              # repository, workflow file and ref that ran the publish.
+              # Require the repository and ref to be this one on main, and
+              # the file to be this one or release-publish.yml, which calls
+              # this one and so names itself in the attestation of what it
+              # publishes. A version published by any other route (a
+              # maintainer machine, another repository's workflow, another
+              # branch) is not promoted by this path.
+              ATT_URL=$(jq -r --arg v "$VERSION" '.versions[$v].dist.attestations.url // empty' <<<"$DOC")
+              [[ -n "$ATT_URL" ]] \
+                || { echo "::error::@extenddb/${pkg}@${VERSION} carries no provenance attestation"; exit 1; }
+              WORKFLOW=$(curl -fsSL "$ATT_URL" \
+                | jq -r '.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle.dsseEnvelope.payload' \
+                | base64 -d \
+                | jq -c '.predicate.buildDefinition.externalParameters.workflow | {repository, path, ref}')
+              EXPECTED_CALLED='{"repository":"https://github.com/ExtendDB/extenddb","path":".github/workflows/release-publish.yml","ref":"refs/heads/main"}'
+              EXPECTED='{"repository":"https://github.com/ExtendDB/extenddb","path":".github/workflows/npm-publish.yml","ref":"refs/heads/main"}'
+              [[ "$WORKFLOW" == "$EXPECTED" || "$WORKFLOW" == "$EXPECTED_CALLED" ]] \
+                || { echo "::error::@extenddb/${pkg}@${VERSION} was attested by ${WORKFLOW}, not by this workflow"; exit 1; }
+              # Forwards only. `latest` already at this version is allowed
+              # (idempotent re-run); `latest` ahead of it is refused, because
+              # moving it back would downgrade every user who does not pin.
+              # The promote job repeats this read immediately before the
+              # write; here it fails the run early, before the verify legs.
+              LATEST=$(jq -r '.["dist-tags"].latest // "0.0.0"' <<<"$DOC")
+              NEWEST=$(printf '%s\n%s\n' "$LATEST" "$VERSION" | sort -V | tail -n 1)
+              if [[ "$NEWEST" != "$VERSION" ]]; then
+                echo "::error::@extenddb/${pkg} latest is ${LATEST}, ahead of ${VERSION}; latest only moves forwards"
+                exit 1
+              fi
+              echo "@extenddb/${pkg}@${VERSION}: attested by this workflow; latest is ${LATEST}"
+            done
+          fi
+
+          # 4. Every platform of the release must have a verify leg. The legs
+          #    in npm-verify-matrix.yml are written by hand (runner labels
+          #    differ per platform); each leg checks it is IN the list, and
+          #    this is the converse, so a platform package added to
+          #    optionalDependencies cannot be published and promoted
+          #    unverified. Update both when a platform is added.
+          VERIFY_LEGS="darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64"
+          for pkg in $PLATFORMS; do
+            [[ " ${VERIFY_LEGS} " == *" ${pkg} "* ]] \
+              || { echo "::error::${pkg} is a platform of this release but npm-verify-matrix.yml has no leg for it"; exit 1; }
+          done
 
           {
             echo "version=$VERSION"
             echo "sha=$SHA"
+            echo "platforms=${PLATFORMS% }"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check out the tagged commit for the migration gate
@@ -201,6 +436,7 @@ jobs:
           fi
 
   build:
+    if: inputs.action == 'candidate'
     needs: gate
     # The matrix lives in npm-build-matrix.yml, shared with the pull-request
     # dry run (npm-build-dryrun.yml) so the release path and the pre-merge
@@ -237,13 +473,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
+    # The gate refuses a commit without dry_run; the commit test is the
+    # second check.
+    if: ${{ inputs.action == 'candidate' && !inputs.dry_run && inputs.commit == '' }}
     needs: [gate, build]
-    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The protected environment requires reviewer approval, and its name is
-    # part of the npm trusted-publisher match, so it gates credential minting
-    # rather than merely gating a stored secret.
+    # The environment's name is part of the npm trusted-publisher match, and
+    # it admits only main, so it gates credential minting rather than merely
+    # gating a stored secret.
     environment: npm
     permissions:
       contents: read
@@ -255,32 +493,87 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
 
+      # No package-manager cache in a job that holds a publish credential,
+      # as npm's trusted publishing example sets it.
       - name: Set up node against the public registry
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
 
       # Trusted publishing needs npm >= 11.5.1 for the OIDC exchange, and the
       # Node 22 image bundles npm 10. Without this the publish falls back to
-      # looking for a token and fails with ENEEDAUTH.
-      - name: Upgrade npm to a trusted-publishing capable version
+      # looking for a token and fails with ENEEDAUTH. Pinned to the version
+      # the promote job uses; bump both together.
+      - name: Install the pinned npm that supports trusted publishing
         run: |
           set -euo pipefail
-          npm install -g npm@11
+          npm install -g npm@11.21.1
           npm --version
 
       - name: Download the built binaries
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           path: artifacts/
+          # Only this workflow's binaries: a caller's run can hold other
+          # workflows' artifacts, such as the image tarballs. Each lands in
+          # artifacts/bin-<platform>/.
+          pattern: bin-*
+
+      # "Re-run failed jobs" after a partial publish runs both loops below
+      # from the start. A version that is already on npm with the same
+      # tarball is skipped, and one with another tarball fails the job.
+      # npm pack makes the same tarball that npm publish uploads, with fixed
+      # file times, so the two integrity values compare. A new run builds
+      # the binaries again, so its tarballs need not match.
+      - name: Write the publish helper
+        run: |
+          cat > "$RUNNER_TEMP/publish-once.sh" <<'EOF'
+          # publish_once DIR NAME: publish DIR as NAME@VERSION under the
+          # candidate dist-tag, unless npm already has NAME@VERSION.
+          publish_once() {
+            local dir=$1 name=$2 packed want got i
+            packed=$(npm pack --dry-run --json "$dir")
+            [[ "$(jq -r '.[0].id' <<< "$packed")" == "${name}@${VERSION}" ]] \
+              || { echo "::error::${dir} packs as $(jq -r '.[0].id' <<< "$packed"), not ${name}@${VERSION}"; return 1; }
+            want=$(jq -r '.[0].integrity' <<< "$packed")
+            # E404 means npm has no such version. Any other failed read is
+            # retried.
+            for i in 1 2 3 4 5 6; do
+              if got=$(npm view --json "${name}@${VERSION}" dist.integrity); then
+                got=$(jq -r . <<< "$got")
+                [[ -n "$got" ]] || { echo "::error::npm has ${name}@${VERSION} without dist.integrity"; return 1; }
+                break
+              fi
+              if [[ "$(jq -r '.error.code? // empty' <<< "$got" 2>/dev/null)" == E404 ]]; then
+                got=""
+                break
+              fi
+              [[ $i == 6 ]] && { echo "::error::could not read ${name}@${VERSION} from npm"; return 1; }
+              echo "Reading ${name}@${VERSION} from npm failed; retrying in 20 seconds"
+              sleep 20
+            done
+            if [[ -z "$got" ]]; then
+              echo "Publishing ${name}@${VERSION} (candidate)"
+              npm publish --provenance --access public --tag candidate "$dir"
+            elif [[ "$got" == "$want" ]]; then
+              echo "::notice::${name}@${VERSION} is already on npm with the same contents; not published again"
+            else
+              echo "::error::${name}@${VERSION} is already on npm with other contents (npm has ${got}, this run packs ${want})"
+              return 1
+            fi
+          }
+          EOF
 
       - name: Publish the five platform packages (candidate dist-tag)
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
+          source "$RUNNER_TEMP/publish-once.sh"
 
           # The platform list is derived from the launcher's
           # optionalDependencies, the single source of truth, so the publish
@@ -300,7 +593,7 @@ jobs:
             # Stage the binary at the package root, where the launcher's
             # require.resolve contract expects it, plus the licence files
             # Apache-2.0 section 4 requires in every distribution. npm
-            # includes LICENSE and NOTICE regardless of the files whitelist.
+            # includes LICENSE and NOTICE regardless of the files allowlist.
             cp "artifacts/bin-${pkg}/${bin}" "${dir}/${bin}"
             chmod +x "${dir}/${bin}"
             cp LICENSE NOTICE "${dir}/"
@@ -308,8 +601,7 @@ jobs:
             jq --arg v "$VERSION" '.version = $v' "${dir}/package.json" > "${dir}/package.json.tmp"
             mv "${dir}/package.json.tmp" "${dir}/package.json"
 
-            echo "Publishing @extenddb/${pkg}@${VERSION} (candidate)"
-            npm publish --provenance --access public --tag candidate "${dir}"
+            publish_once "${dir}" "@extenddb/${pkg}"
           done
 
       - name: Publish the launcher package (candidate dist-tag)
@@ -317,6 +609,7 @@ jobs:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
+          source "$RUNNER_TEMP/publish-once.sh"
           cp LICENSE NOTICE packaging/npm/
           cd packaging/npm
 
@@ -329,5 +622,188 @@ jobs:
           ' package.json > package.json.tmp
           mv package.json.tmp package.json
 
-          echo "Publishing @extenddb/dev@${VERSION} (candidate)"
-          npm publish --provenance --access public --tag candidate
+          publish_once . @extenddb/dev
+
+  verify:
+    # Runs for both actions. After `publish` for a candidate (so a candidate
+    # that does not install or does not pass is known at once), and straight
+    # after the gate for a promotion. The publish job is skipped in promote
+    # mode, so the plain `needs` success rule would skip this job too; the
+    # condition below admits exactly the two intended shapes and nothing else
+    # (a failed or cancelled publish still stops it).
+    needs: [gate, publish]
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success'
+          && (needs.publish.result == 'success'
+              || (inputs.action == 'promote' && needs.publish.result == 'skipped')) }}
+    # The legs live in npm-verify-matrix.yml: one definition, called after a
+    # candidate publish and again before a promotion.
+    uses: ./.github/workflows/npm-verify-matrix.yml
+    with:
+      version: ${{ needs.gate.outputs.version }}
+      sha: ${{ needs.gate.outputs.sha }}
+      platforms: ${{ needs.gate.outputs.platforms }}
+
+  promote:
+    # `build` and `publish` are skipped on a promote dispatch, and a skip
+    # applies to every job after it in the needs chain unless the job's own
+    # condition names a status function. Without `!cancelled()` here the
+    # implicit `success()` is false and the promotion is skipped silently.
+    needs: [gate, verify]
+    if: >-
+      ${{ !cancelled() && inputs.action == 'promote' && !inputs.dry_run
+          && needs.gate.result == 'success' && needs.verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The same environment as the candidate publish, and the same
+    # trusted-publisher match (workflow filename plus environment name), so
+    # no new trust relationship is created for promotion; the six entries
+    # only need "Allow npm dist-tag" ticked.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write            # the OIDC identity npm exchanges for a
+                                 # short-lived credential; npm dist-tag uses
+                                 # it directly, no token is stored anywhere
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      PLATFORMS: ${{ needs.gate.outputs.platforms }}
+    steps:
+      # No package-manager cache in a job that holds a publish credential.
+      - name: Set up node against the public registry
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      # dist-tag over trusted publishing needs npm 11.21.0 or later in the 11
+      # line, or 12.2.0 or later (12.0 and 12.1 lack it); the Node 22 image
+      # bundles npm 10. An npm without it does no OIDC exchange, so the probe
+      # step below would fail with an exchange error that does not name the
+      # npm version. Pinned: this is the one tool that performs the
+      # credentialed write, and everything else in this file is pinned by
+      # SHA. Bump it on purpose; the floor check stays so a wrong bump fails
+      # by name.
+      - name: Install the pinned npm that can manage dist-tags over OIDC
+        run: |
+          set -euo pipefail
+          npm install -g npm@11.21.1
+          node -e '
+            const v = process.argv[1];
+            const [maj, min] = v.split(".").map(Number);
+            if (maj < 11 || (maj === 11 && min < 21) || (maj === 12 && min < 2)) { console.error("npm " + v + " cannot manage dist-tags over OIDC; that needs 11.21.0 or later in the 11 line, or 12.2.0 or later"); process.exit(1); }
+          ' "$(npm --version)"
+          npm --version
+
+      - name: latest must still be at or behind this version, seconds before the write
+        run: |
+          set -euo pipefail
+          # The gate made this check minutes ago, before the verify legs and
+          # an approval wait with no deadline. A maintainer with an npm login
+          # could have moved latest ahead in that window; repeat the read here
+          # so the check and the write are seconds apart.
+          for pkg in $PLATFORMS dev; do
+            LATEST=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -r '.latest // "0.0.0"' || echo unavailable)
+            [[ "$LATEST" != "unavailable" ]] \
+              || { echo "::error::@extenddb/${pkg}: could not read dist-tags from the registry; not writing blind"; exit 1; }
+            NEWEST=$(printf '%s\n%s\n' "$LATEST" "$VERSION" | sort -V | tail -n 1)
+            if [[ "$NEWEST" != "$VERSION" ]]; then
+              echo "::error::@extenddb/${pkg} latest is now ${LATEST}, ahead of ${VERSION}; refusing to move it back"
+              exit 1
+            fi
+          done
+
+      - name: Prove the dist-tag write permission on every package before latest moves
+        run: |
+          set -euo pipefail
+          # When the tag already holds the version, `npm dist-tag add` does
+          # the OIDC exchange and reads the tags, then skips the write, and a
+          # failed exchange does not fail it: npm's OIDC helper logs the
+          # failure and carries on without a credential. So a re-run for the
+          # version latest already holds exits 0 without proving the dist-tag
+          # permission. A transient tag is a write: adding it exercises the
+          # OIDC exchange and the "Allow npm dist-tag" setting on each of the
+          # six entries, and removing it leaves the registry as it was. If one
+          # entry lacks the permission this fails here, before `latest` has
+          # moved on any package.
+          PROBE="promote-probe-${GITHUB_RUN_ID}"
+          # npm matches the trusted publisher of the workflow that started
+          # the run: this file, or release-publish.yml when it calls this one.
+          WORKFLOW_FILE=${GITHUB_WORKFLOW_REF%@*}
+          WORKFLOW_FILE=${WORKFLOW_FILE##*/}
+          # A failed read-back or rm must not leave the probe tag on the
+          # registry: a new dispatch has another run id and would never
+          # remove it. A package whose tags cannot be read counts as
+          # carrying the probe tag.
+          remove_probe_tags() {
+            for pkg in $PLATFORMS dev; do
+              if ! curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -e --arg t "$PROBE" 'has($t) | not' >/dev/null; then
+                npm dist-tag rm "@extenddb/${pkg}" "$PROBE" \
+                  || echo "::warning::@extenddb/${pkg}: ${PROBE} may still be on the registry; remove it with: npm dist-tag rm @extenddb/${pkg} ${PROBE}"
+              fi
+            done
+          }
+          trap remove_probe_tags EXIT
+          for pkg in $PLATFORMS dev; do
+            # npm exits non-zero when the registry refuses the PUT, so the
+            # step keeps its status and reads the log before it fails: no
+            # success line in the log means the exchange failed, otherwise
+            # the dist-tag request failed.
+            STATUS=0
+            npm dist-tag add "@extenddb/${pkg}@${VERSION}" "$PROBE" --loglevel=verbose >probe.log 2>&1 || STATUS=$?
+            cat probe.log
+            grep -q 'oidc Successfully retrieved and set token' probe.log \
+              || { echo "::error::@extenddb/${pkg}: the OIDC exchange did not succeed (check the trusted publisher entry: workflow ${WORKFLOW_FILE}, environment npm)"; exit 1; }
+            [[ "$STATUS" -eq 0 ]] \
+              || { echo "::error::@extenddb/${pkg}: npm dist-tag add failed after the OIDC exchange (npm's error is above; on E401 or E403, enable \"Allow npm dist-tag\" on this entry)"; exit 1; }
+            READ=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -r --arg t "$PROBE" '.[$t] // empty' || echo unavailable)
+            [[ "$READ" == "$VERSION" ]] \
+              || { echo "::error::@extenddb/${pkg}: npm reported the probe tag written, and the registry reads '${READ}'"; exit 1; }
+            npm dist-tag rm "@extenddb/${pkg}" "$PROBE"
+            echo "@extenddb/${pkg}: OIDC exchange and dist-tag write proved"
+          done
+
+      - name: Move latest to this version on every package of the release
+        run: |
+          set -euo pipefail
+          # Platform packages first, launcher last, the same order the publish
+          # uses: a launcher at `latest` never points at platform packages
+          # that are not yet there. (Resolution is by exact version anyway;
+          # the order is for anyone reading the tags mid-run.) Re-tagging a
+          # version that `latest` already holds is a no-op for npm.
+          for pkg in $PLATFORMS dev; do
+            echo "@extenddb/${pkg}: latest -> ${VERSION}"
+            npm dist-tag add "@extenddb/${pkg}@${VERSION}" latest
+          done
+
+      - name: Every latest tag must now read back as this version, and no probe tag may remain
+        run: |
+          set -euo pipefail
+          # The registry is the oracle, not npm's exit code: read each tag
+          # back from the public endpoint and fail on any that did not move
+          # or any probe tag left behind.
+          PROBE="promote-probe-${GITHUB_RUN_ID}"
+          FAILED=0
+          for pkg in $PLATFORMS dev; do
+            for _ in $(seq 1 6); do
+              # A failed read (network, non-2xx) is a mismatch to retry, not a
+              # reason to end the step with a bare curl exit code after the
+              # tags have already moved.
+              TAGS=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" || echo '{}')
+              LATEST=$(jq -r '.latest // "unavailable"' <<<"$TAGS")
+              [[ "$LATEST" == "$VERSION" ]] && break
+              sleep 10
+            done
+            if [[ "$LATEST" == "$VERSION" ]]; then
+              echo "@extenddb/${pkg}: latest is ${VERSION}"
+            else
+              echo "::error::@extenddb/${pkg}: latest reads ${LATEST}, expected ${VERSION}"
+              FAILED=1
+            fi
+            if jq -e --arg t "$PROBE" 'has($t)' <<<"$TAGS" >/dev/null; then
+              echo "::error::@extenddb/${pkg}: probe tag ${PROBE} is still present"
+              FAILED=1
+            fi
+          done
+          exit "$FAILED"

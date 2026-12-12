@@ -9,15 +9,19 @@ PointInTimeRecoveryStatus DISABLED, UpdateContinuousBackups refuses to enable
 recovery with ContinuousBackupsUnavailableException, and
 RestoreTableToPointInTime refuses every request with
 PointInTimeRecoveryUnavailableException. Point-in-time recovery is not in this
-release, so the server gives both refusals before it authorizes the request or
+release, so the server refuses a restore before it authorizes the request or
 reads any table: every caller and every request shape gets the same answer.
-These tests pin that divergence, so they run only against ExtendDB.
+An enable is refused only once its table is found. These tests pin that
+divergence, so they run only against ExtendDB.
 
-The request validation of DescribeContinuousBackups and of a disable, and its
-order, are the service's: a missing table name member and the table name
-constraints, the missing recovery specification, and TableNotFoundException
-for a missing table. The expected texts were measured on DynamoDB, two samples
-each, with client-side parameter validation off.
+The request validation of DescribeContinuousBackups and of UpdateContinuousBackups,
+and its order, are the service's: a missing table name member and the table
+name constraints, the missing recovery specification, the RecoveryPeriodInDays
+range with the missing flag, a RecoveryPeriodInDays on a disable, and
+TableNotFoundException for a missing table, an enable included. The expected
+texts were measured on DynamoDB, two samples each, with client-side parameter
+validation off (the RecoveryPeriodInDays rows and the enable on a missing table
+in us-east-1 on 9 Dec 2026).
 """
 
 from __future__ import annotations
@@ -48,6 +52,19 @@ FLAG_REQUIRED = (
     "failed to satisfy constraint: Member must not be null"
 )
 NAME_PATTERN = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+PERIOD_AT = (
+    "at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy "
+    "constraint: Member must have value"
+)
+PERIOD_BELOW = f"1 validation error detected: Value '0' {PERIOD_AT} greater than or equal to 1"
+PERIOD_ABOVE = f"1 validation error detected: Value '36' {PERIOD_AT} less than or equal to 35"
+PERIOD_ON_DISABLE = (
+    "Invalid Request: Cannot specify RecoveryPeriodInDays when disabling point-in-time recovery."
+)
+SHORT_TABLE_NAME = (
+    "1 validation error detected: Value 'a' at 'tableName' failed to satisfy "
+    "constraint: Member must have length greater than or equal to 3"
+)
 EMPTY_TABLE_NAME = (
     "2 validation errors detected: Value '' at 'tableName' failed to satisfy "
     "constraint: Member must have length greater than or equal to 3; Value '' at "
@@ -127,8 +144,9 @@ def test_disable_point_in_time_recovery_reports_disabled(
 def test_a_missing_table_on_the_continuous_backups_operations(
     dynamodb_client,
 ):
-    """TableNotFoundException with the service's text on a describe and a
-    disable. An enable is refused before the table is looked up."""
+    """TableNotFoundException with the service's text on a describe, a
+    disable and an enable, with and without RecoveryPeriodInDays on the
+    enable: the table is looked up before an enable is refused."""
     missing = _missing_name()
     _assert_error(
         dynamodb_client.describe_continuous_backups,
@@ -141,12 +159,173 @@ def test_a_missing_table_on_the_continuous_backups_operations(
         TableName=missing,
         PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": False},
     )
-    _assert_error(
-        dynamodb_client.update_continuous_backups,
-        *ENABLE_REFUSED,
-        TableName=missing,
-        PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": True},
+    for spec in (
+        {"PointInTimeRecoveryEnabled": True},
+        {"PointInTimeRecoveryEnabled": True, "RecoveryPeriodInDays": 7},
+    ):
+        _assert_error(
+            dynamodb_client.update_continuous_backups,
+            *_table_not_found(missing),
+            TableName=missing,
+            PointInTimeRecoverySpecification=spec,
+        )
+
+
+def test_the_recovery_period_is_checked_before_the_table_is_looked_up(
+    dynamodb_client_no_validation, create_and_cleanup_table, unique_table_name
+):
+    """RecoveryPeriodInDays outside 1 to 35 fails its constraint, before a
+    missing flag and in one message with it, and a disable that gives it is
+    refused: on a missing table and on one that exists. An enable within the
+    range is refused on a table that exists."""
+    create_and_cleanup_table()
+    update = dynamodb_client_no_validation.update_continuous_backups
+    flag_null = FLAG_REQUIRED.removeprefix("1 validation error detected: ")
+    rows = [
+        ({"PointInTimeRecoveryEnabled": True, "RecoveryPeriodInDays": 0}, PERIOD_BELOW),
+        ({"PointInTimeRecoveryEnabled": True, "RecoveryPeriodInDays": 36}, PERIOD_ABOVE),
+        ({"PointInTimeRecoveryEnabled": False, "RecoveryPeriodInDays": 0}, PERIOD_BELOW),
+        ({"PointInTimeRecoveryEnabled": False, "RecoveryPeriodInDays": 36}, PERIOD_ABOVE),
+        ({"PointInTimeRecoveryEnabled": False, "RecoveryPeriodInDays": 7}, PERIOD_ON_DISABLE),
+        ({"RecoveryPeriodInDays": 7}, FLAG_REQUIRED),
+        (
+            {"RecoveryPeriodInDays": 0},
+            f"2 validation errors detected: Value '0' {PERIOD_AT} greater than or equal "
+            f"to 1; {flag_null}",
+        ),
+    ]
+    for name in (_missing_name(), unique_table_name):
+        for spec, message in rows:
+            _assert_error(
+                update,
+                "ValidationException",
+                message,
+                TableName=name,
+                PointInTimeRecoverySpecification=spec,
+            )
+    for days in (1, 35):
+        _assert_error(
+            update,
+            *ENABLE_REFUSED,
+            TableName=unique_table_name,
+            PointInTimeRecoverySpecification={
+                "PointInTimeRecoveryEnabled": True,
+                "RecoveryPeriodInDays": days,
+            },
+        )
+    # A null period is absent: a disable answers the description.
+    resp = update(
+        TableName=unique_table_name,
+        PointInTimeRecoverySpecification={
+            "PointInTimeRecoveryEnabled": False,
+            "RecoveryPeriodInDays": None,
+        },
     )
+    assert resp["ContinuousBackupsDescription"]["PointInTimeRecoveryDescription"] == {
+        "PointInTimeRecoveryStatus": "DISABLED"
+    }
+
+
+def test_a_numeric_period_is_read_as_a_32_bit_integer(
+    dynamodb_client_no_validation, create_and_cleanup_table, unique_table_name
+):
+    """A fractional RecoveryPeriodInDays is truncated toward zero and one
+    outside the 32-bit range saturates, then the 1 to 35 check names that
+    value; a value read as 1 to 35 is in range, so a disable gets the
+    disable refusal. On a missing table and on one that exists, enable and
+    disable alike (measured on DynamoDB in us-east-1 on 9 Dec 2026)."""
+    create_and_cleanup_table()
+    update = dynamodb_client_no_validation.update_continuous_backups
+    below = f"1 validation error detected: Value '{{}}' {PERIOD_AT} greater than or equal to 1"
+    above = f"1 validation error detected: Value '{{}}' {PERIOD_AT} less than or equal to 35"
+    rows = [
+        (0.5, below.format(0)),
+        (-0.0, below.format(0)),
+        (-1.5, below.format(-1)),
+        (-2147483649, below.format(-2147483648)),
+        (36.5, above.format(36)),
+        (1e20, above.format(2147483647)),
+        (2147483648, above.format(2147483647)),
+        (2**63, above.format(2147483647)),
+    ]
+    missing = _missing_name()
+    for name in (missing, unique_table_name):
+        for flag in (True, False):
+            for days, message in rows:
+                _assert_error(
+                    update,
+                    "ValidationException",
+                    message,
+                    TableName=name,
+                    PointInTimeRecoverySpecification={
+                        "PointInTimeRecoveryEnabled": flag,
+                        "RecoveryPeriodInDays": days,
+                    },
+                )
+            _assert_error(
+                update,
+                *(_table_not_found(name) if name == missing else ENABLE_REFUSED)
+                if flag
+                else ("ValidationException", PERIOD_ON_DISABLE),
+                TableName=name,
+                PointInTimeRecoverySpecification={
+                    "PointInTimeRecoveryEnabled": flag,
+                    "RecoveryPeriodInDays": 35.5,
+                },
+            )
+
+
+def test_a_period_that_is_not_a_number_is_a_serialization_error(
+    dynamodb_client_no_validation, create_and_cleanup_table, unique_table_name
+):
+    """A string, boolean, list or map RecoveryPeriodInDays is
+    SerializationException, before the TableName and flag checks and the
+    table lookup (measured on DynamoDB in us-east-1 on 9 Dec 2026)."""
+    create_and_cleanup_table()
+    update = dynamodb_client_no_validation.update_continuous_backups
+    rows = [
+        ("7", "STRING_VALUE cannot be converted to Integer"),
+        (True, "TRUE_VALUE cannot be converted to Integer"),
+        (False, "FALSE_VALUE cannot be converted to Integer"),
+        ({}, "Start of structure or map found where not expected"),
+    ]
+    for days, message in rows:
+        for name, flag in ((_missing_name(), True), (unique_table_name, False), ("a", True)):
+            err = _error(
+                update,
+                TableName=name,
+                PointInTimeRecoverySpecification={
+                    "PointInTimeRecoveryEnabled": flag,
+                    "RecoveryPeriodInDays": days,
+                },
+            )
+            assert (err["Code"], err.get("Message", "")) == ("SerializationException", message), (
+                name,
+                days,
+            )
+    err = _error(
+        update,
+        TableName=unique_table_name,
+        PointInTimeRecoverySpecification={"RecoveryPeriodInDays": [7]},
+    )
+    assert (err["Code"], err.get("Message", "")) == ("SerializationException", ""), err
+
+
+def test_the_table_name_is_checked_before_an_enable(dynamodb_client_no_validation):
+    """A TableName below the model's length fails its constraint on an
+    enable, with or without a bad RecoveryPeriodInDays: the name is checked
+    before the specification and the refusal."""
+    for spec in (
+        {"PointInTimeRecoveryEnabled": True},
+        {"PointInTimeRecoveryEnabled": True, "RecoveryPeriodInDays": 0},
+    ):
+        _assert_error(
+            dynamodb_client_no_validation.update_continuous_backups,
+            "ValidationException",
+            SHORT_TABLE_NAME,
+            TableName="a",
+            PointInTimeRecoverySpecification=spec,
+        )
 
 
 def test_the_recovery_specification_is_required_before_the_table_is_looked_up(

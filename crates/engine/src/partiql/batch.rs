@@ -103,8 +103,7 @@ pub(super) async fn run(
             Err(super::request_checks::EMPTY_BATCH_STATEMENT.to_owned())
         } else {
             parameters.and_then(|()| {
-                parse_for_execute_statement(&req.statement, req.parameters.len())
-                    .map_err(|e| e.message)
+                parse_for_execute_statement(&req.statement, &req.parameters).map_err(|e| e.message)
             })
         };
         let projected_call = match &statement {
@@ -305,14 +304,9 @@ async fn projected_call_error(
     };
     let schema = match &from.index {
         None => key_info.key_schema,
-        Some(index) => match ctx
-            .storage
-            .index_info_by_table_id(&key_info.table_id, index)
-            .await
-        {
-            Ok(info) => info.key_schema,
-            Err(StorageError::IndexNotFound(_)) => return Ok(message),
-            Err(e) => return Err(storage_err_to_dynamo(e)),
+        Some(index) => match common::statement_index(ctx, &key_info.table_id, index).await? {
+            Some(info) => info.key_schema,
+            None => return Ok(message),
         },
     };
     Ok(match common::ensure_single_attribute_keys(&schema) {
@@ -362,22 +356,28 @@ async fn check_read(
             .iter()
             .any(|v| &v.index_name == index_name);
         if !is_vector {
-            match ctx
-                .storage
-                .index_info_by_table_id(&key_info.table_id, index_name)
-                .await
-            {
-                Ok(info) => {
+            match common::statement_index(ctx, &key_info.table_id, index_name).await? {
+                Some(info) => {
                     if let Err(e) = common::ensure_single_attribute_keys(&info.key_schema) {
                         return untranslated(e);
                     }
                 }
-                Err(StorageError::IndexNotFound(_)) => {
-                    return untranslated(DynamoDbError::ValidationException(
-                        "The table does not have the specified index".to_owned(),
-                    ));
+                None => {
+                    let missing = StorageError::IndexNotFound(index_name.clone());
+                    return untranslated(
+                        match crate::index_helpers::unresolved_index_error(ctx, key_info, missing)
+                            .await
+                        {
+                            StorageError::IndexNotFound(_) => DynamoDbError::ValidationException(
+                                "The table does not have the specified index".to_owned(),
+                            ),
+                            StorageError::TableNotFound(_) => {
+                                DynamoDbError::ResourceNotFoundException(String::new())
+                            }
+                            e => return Err(storage_err_to_dynamo(e)),
+                        },
+                    );
                 }
-                Err(e) => return Err(storage_err_to_dynamo(e)),
             }
         }
         return primary_key_required();
@@ -787,13 +787,11 @@ mod tests {
 
     #[test]
     fn a_refusal_of_the_translated_request_is_the_statements_own() {
-        // The statement checks refuse a call in a SET value and an empty bag
-        // before the translation. Without them, `update_refusal` refuses the
-        // call when the classic parser reads the update expression, and the
-        // bag when it reads back the values of the request. `insert_refusal`
-        // refuses the bag when it reads back the item.
+        // The statement checks refuse an empty bag before the translation.
+        // Without them, `update_refusal` refuses the bag when it reads back
+        // the values of the request, and `insert_refusal` when it reads back
+        // the item.
         for sql in [
-            "UPDATE \"t\" SET a = size(m) WHERE pk = 'k'",
             "UPDATE \"t\" SET v = <<>> WHERE pk = 'k'",
             "INSERT INTO \"t\" VALUE {'pk': 'k', 'v': <<>>}",
         ] {
@@ -804,9 +802,19 @@ mod tests {
                 Err(error) => panic!("{sql}: the request failed with {error:?}"),
             }
         }
-        assert!(matches!(
-            translated("UPDATE \"t\" SET a = 1 WHERE pk = 'k'"),
-            Ok(Translation::Runs { key: Some(_) })
-        ));
+        // An update expression the classic grammar accepts translates, also
+        // when the semantic pass refuses it: UpdateItem refuses it when the
+        // statement runs, after the condition (see `write::update_refusal`).
+        // The statement checks refuse a call such as `size(m)` in a SET value
+        // before the translation.
+        for sql in [
+            "UPDATE \"t\" SET a = 1 WHERE pk = 'k'",
+            "UPDATE \"t\" SET a = list_append(l, 1) WHERE pk = 'k'",
+        ] {
+            assert!(
+                matches!(translated(sql), Ok(Translation::Runs { key: Some(_) })),
+                "{sql}"
+            );
+        }
     }
 }

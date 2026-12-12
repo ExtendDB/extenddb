@@ -1752,6 +1752,7 @@ dependencies = [
  "async-trait",
  "aws-credential-types",
  "aws-sigv4",
+ "base64 0.22.1",
  "extenddb-cache",
  "extenddb-core",
  "futures",
@@ -1843,6 +1844,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "time",
+ "unicode-general-category",
  "uuid",
  "wasm-bindgen-test",
  "web-time",
@@ -1872,6 +1874,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "web-time",
 ]
@@ -1935,6 +1938,7 @@ dependencies = [
  "rand 0.9.4",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2 0.10.9",
  "thiserror",
  "time",
@@ -1991,6 +1995,7 @@ dependencies = [
  "dashmap",
  "extenddb-auth",
  "extenddb-core",
+ "extenddb-engine",
  "extenddb-storage",
  "extenddb-storage-mongodb",
  "futures",
@@ -2035,6 +2040,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "url",
  "urlencoding",
  "uuid",
  "zeroize",
@@ -4975,6 +4981,12 @@ name = "unicode-bidi"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+
+[[package]]
+name = "unicode-general-category"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07547e3ee45e28326cc23faac56d44f58f16ab23e413db526debce3b0bfd2742"
 
 [[package]]
 name = "unicode-ident"

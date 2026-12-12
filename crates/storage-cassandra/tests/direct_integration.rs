@@ -34,6 +34,8 @@ mod consistency_levels;
 mod consistency_shape;
 #[path = "direct/delete_item.rs"]
 mod delete_item;
+#[path = "direct/deleting_window.rs"]
+mod deleting_window;
 #[path = "direct/groups.rs"]
 mod groups;
 #[path = "direct/gsi_worker_pass.rs"]
@@ -60,10 +62,22 @@ mod pool_size;
 mod put_get_item;
 #[path = "direct/query.rs"]
 mod query;
+#[path = "direct/query_rows_without_item.rs"]
+mod query_rows_without_item;
+#[path = "direct/restore_timing.rs"]
+mod restore_timing;
+#[path = "direct/restore_write.rs"]
+mod restore_write;
+#[path = "direct/restore_write_controls.rs"]
+mod restore_write_controls;
 #[path = "direct/roles.rs"]
 mod roles;
 #[path = "direct/scan.rs"]
 mod scan;
+#[path = "direct/scan_rows_without_item.rs"]
+mod scan_rows_without_item;
+#[path = "direct/scan_sort_key_types.rs"]
+mod scan_sort_key_types;
 #[path = "direct/secret_rows.rs"]
 mod secret_rows;
 #[path = "direct/settings_store.rs"]
@@ -84,10 +98,24 @@ mod streams;
 mod table_engine;
 #[path = "direct/transact_get_items.rs"]
 mod transact_get_items;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_commit_window.rs"]
+mod transact_write_commit_window;
 #[path = "direct/transact_write_items.rs"]
 mod transact_write_items;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_marked_reads.rs"]
+mod transact_write_marked_reads;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_planted_rows.rs"]
+mod transact_write_planted_rows;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_prepare_window.rs"]
+mod transact_write_prepare_window;
 #[path = "direct/transact_write_rollback_after_commit.rs"]
 mod transact_write_rollback_after_commit;
+#[path = "direct/transact_write_rollback_release.rs"]
+mod transact_write_rollback_release;
 #[path = "direct/transact_write_stream_batch_limit.rs"]
 mod transact_write_stream_batch_limit;
 #[path = "direct/transact_write_stream_images.rs"]
@@ -100,6 +128,9 @@ mod transact_write_stream_sequence;
 mod transact_write_stream_size_sweep;
 #[path = "direct/transact_write_stream_tables.rs"]
 mod transact_write_stream_tables;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_uncommitted_reads.rs"]
+mod transact_write_uncommitted_reads;
 #[path = "direct/transaction_ledger.rs"]
 mod transaction_ledger;
 #[cfg(feature = "test-hooks")]

@@ -75,12 +75,37 @@ impl CassandraEngine {
             .first()
             .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
 
-        let table_id: String = table_row
-            .get_r_by_name("table_id")
-            .map_err(|e| StorageError::Internal(format!("Parse table_id: {e}")))?;
+        let table_id: Option<String> = table_row.get_by_name("table_id").ok().flatten();
+        let Some(table_id) = table_id else {
+            // A row with no `table_id` is no table: `drop_ttl_index` wrote it
+            // for a deleted table before the fix for #912. Remove it, so that
+            // the name can be created again.
+            let delete_row_query = format!(
+                "DELETE FROM {catalog_keyspace}.tables WHERE account_id = ? AND table_name = ? IF table_id = null"
+            );
+            crate::cassandra_util::query_lwt(
+                &self.session,
+                &delete_row_query,
+                cdrs_tokio::query_values!(account_id, input.table_name.as_str()),
+            )
+            .await
+            .map_err(|e| StorageError::Internal(format!("Delete table: {e}")))?;
+            return Err(StorageError::TableNotFound(input.table_name));
+        };
 
         match caller {
             DeleteTableCaller::Client => {
+                // A DELETING row belongs to the deletion already under way
+                // (the removal of a restore target sets it on this backend). The
+                // service refuses a second DeleteTable in that window as a
+                // table still in use (measured 2026-10-24); checked before
+                // deletion protection, as the SQL backends order it.
+                let status: String =
+                    crate::cassandra_util::get_column(table_row, "table_status", "delete_table")?;
+                if status == "DELETING" {
+                    return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
+                }
+
                 // Check deletion protection
                 let deletion_protection: bool = table_row
                     .get_r_by_name("deletion_protection_enabled")
@@ -96,12 +121,11 @@ impl CassandraEngine {
                 // A restore target is owned by its copy until the copy
                 // activates it (or the reconciler removes it). Deleting it mid-copy
                 // would race the copy's writes into dropped tables.
-                let status: Option<String> = table_row.get_by_name("table_status").ok().flatten();
                 let restoring_from: Option<String> = table_row
                     .get_by_name("restore_source_backup_arn")
                     .ok()
                     .flatten();
-                if status.as_deref() == Some("CREATING") && restoring_from.is_some() {
+                if status == "CREATING" && restoring_from.is_some() {
                     return Err(table_being_restored(&input.table_name));
                 }
             }
