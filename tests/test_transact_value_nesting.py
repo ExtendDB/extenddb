@@ -6,13 +6,15 @@
 Measured against Amazon DynamoDB on 2026-10-27 (two samples, identical
 bytes). A value is counted in `M` or `L` wrappers around a leaf.
 
-  * an ExpressionAttributeValues value, used or not, may hold 32 wrappers and
+  * in an action with a ConditionExpression or an UpdateExpression, an
+    ExpressionAttributeValues value, used or not, may hold 32 wrappers and
     is refused at 33, as a top-level ValidationException worded
     "ExpressionAttributeValues contains invalid value: ... for key :v";
   * a Put or a Delete with no ConditionExpression has no expression, and the
     service does not check the nesting of its values: 33, 40 and 100
-    wrappers are served (measured 2026-12-12). With a ConditionExpression,
-    an empty one included, 33 wrappers are refused;
+    wrappers are served (measured 2026-12-12), and the request goes on to
+    the table lookup and the checks of the other actions. A
+    ConditionExpression that is empty or blank still gets the check;
   * a Put item attribute may hold 31 wrappers and is refused at 32, as a
     top-level ValidationException;
   * a value an Update stores with SET is an attribute of the item, so 32
@@ -124,6 +126,7 @@ UNUSED_VALUE_ROWS = [
     pytest.param("Put", None, 40, None, id="put-40"),
     pytest.param("Delete", "attribute_exists(pk)", 33, ITEM_NESTING, id="delete-condition-33"),
     pytest.param("Delete", "", 33, ITEM_NESTING, id="delete-empty-condition-33"),
+    pytest.param("Delete", "   ", 33, ITEM_NESTING, id="delete-blank-condition-33"),
     pytest.param("Put", "attribute_not_exists(pk)", 33, ITEM_NESTING, id="put-condition-33"),
 ]
 
@@ -181,6 +184,24 @@ class TestExpressionAttributeValues:
             ):
                 pytest.xfail("ExtendDB wraps the nesting text (#1851)")
             assert got == message
+
+    def test_a_delete_with_no_condition_reaches_the_table_lookup(self, dynamodb_client, missing_table):
+        delete = {"Delete": {"TableName": missing_table, "Key": GOOD_KEY,
+                             "ExpressionAttributeValues": {":deep": _deep(33)}}}
+        err = _fail(dynamodb_client, [delete], "ResourceNotFoundException")["Error"]
+        assert err["Message"] == "Requested resource not found"
+
+    def test_a_delete_with_no_condition_yields_to_a_later_condition_fault(self, dynamodb_client, table):
+        key = {"pk": {"S": "later-fault"}, "sk": {"S": "s"}}
+        dynamodb_client.put_item(TableName=table, Item=key)
+        delete = {"Delete": {"TableName": table, "Key": key,
+                             "ExpressionAttributeValues": {":deep": _deep(33)}}}
+        check = {"ConditionCheck": {"TableName": table, "Key": key,
+                                    "ConditionExpression": "attribute_exists(pk) AND :nope = :nope"}}
+        _top(dynamodb_client, [delete, check], "Invalid ConditionExpression: An expression attribute "
+             "value used in expression is not defined; attribute value: :nope")
+        item = dynamodb_client.get_item(TableName=table, Key=key, ConsistentRead=True).get("Item")
+        assert item == key
 
 
 class TestStoredValues:
