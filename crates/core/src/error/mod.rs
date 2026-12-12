@@ -115,6 +115,11 @@ pub enum DynamoDbError {
     UnknownOperationException(String),
     #[error("{0}")]
     InternalServerError(String),
+    /// HTTP 500, `com.amazon.coral.service#InternalFailure` with no message.
+    /// DescribeStream answers so a `ShardFilter` without `Type` (measured in
+    /// us-east-1 on 2026-12-12: `{"__type":"com.amazon.coral.service#InternalFailure"}`).
+    #[error("internal failure")]
+    InternalFailure,
     #[error("{0}")]
     AccessDeniedException(String),
     /// SP-ERR-002: HTTP 400.
@@ -248,6 +253,7 @@ impl DynamoDbError {
             // SP-ERR-002: body too large is 413
             Self::RequestEntityTooLargeException(_) => 413,
             Self::InternalServerError(_) => 500,
+            Self::InternalFailure => 500,
             Self::ServiceUnavailable(_) => 503,
         }
     }
@@ -272,6 +278,7 @@ impl DynamoDbError {
             Self::SerializationException(_) => "SerializationException",
             Self::UnknownOperationException(_) => "UnknownOperationException",
             Self::InternalServerError(_) => "InternalServerError",
+            Self::InternalFailure => "InternalFailure",
             Self::AccessDeniedException(_) => "AccessDeniedException",
             Self::MissingAuthenticationToken(_) => "MissingAuthenticationTokenException",
             Self::IncompleteSignature(_) => "IncompleteSignatureException",
@@ -332,6 +339,7 @@ impl DynamoDbError {
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
                 "com.amazonaws.dynamodb.streams.v20120810#"
             }
+            Self::InternalFailure => "com.amazon.coral.service#",
             _ => "com.amazonaws.dynamodb.v20120810#",
         };
         format!("{prefix}{}", self.error_type())
@@ -377,6 +385,7 @@ impl DynamoDbError {
             | Self::RequestTimeoutException(m)
             | Self::InvalidSignatureException(m) => m,
             Self::TransactionCanceledException { message, .. } => message,
+            Self::InternalFailure => "",
         }
     }
 
@@ -522,6 +531,7 @@ mod tests {
             ),
             (DynamoDbError::IncompleteSignature(String::new()), 400),
             (DynamoDbError::InternalServerError(String::new()), 500),
+            (DynamoDbError::InternalFailure, 500),
             (DynamoDbError::LimitExceededException(String::new()), 400),
             (
                 DynamoDbError::ItemCollectionSizeLimitExceededException(String::new()),
@@ -673,6 +683,10 @@ mod tests {
             (
                 DynamoDbError::UnknownOperationException(String::new()),
                 r#"{"__type":"com.amazon.coral.service#UnknownOperationException"}"#,
+            ),
+            (
+                DynamoDbError::InternalFailure,
+                r#"{"__type":"com.amazon.coral.service#InternalFailure"}"#,
             ),
             (
                 DynamoDbError::TransactionCanceledException {

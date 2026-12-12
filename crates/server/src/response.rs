@@ -98,6 +98,10 @@ pub(crate) fn record_error_metrics(
         DynamoDbError::InternalServerError(_) | DynamoDbError::ServiceUnavailable(_) => {
             metrics.record_system_error(account_id, table_name, operation);
         }
+        // HTTP 500 like InternalServerError (M-2 counts a 5xx as a system error).
+        DynamoDbError::InternalFailure => {
+            metrics.record_system_error(account_id, table_name, operation);
+        }
         DynamoDbError::ConditionalCheckFailedException(..) => {
             metrics.record_conditional_check_failure(account_id, table_name, operation);
         }
@@ -176,6 +180,7 @@ mod tests {
         let cases = [
             (DynamoDbError::ServiceUnavailable(String::new()), 1, 0),
             (DynamoDbError::InternalServerError(String::new()), 1, 0),
+            (DynamoDbError::InternalFailure, 1, 0),
             (DynamoDbError::ValidationException(String::new()), 0, 1),
             (DynamoDbError::AccessDeniedException(String::new()), 0, 1),
         ];

@@ -216,6 +216,8 @@ mod stream_at_timestamp;
 #[cfg(test)]
 mod stream_cleanup_tests;
 mod stream_lifecycle;
+#[cfg(any(test, feature = "test-hooks"))]
+mod stream_shard_rows;
 #[cfg(test)]
 mod stream_tests;
 mod table_engine;
