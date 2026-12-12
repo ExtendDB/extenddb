@@ -230,7 +230,7 @@ async fn policy_form(
     "Resource": "*"
   }}]
 }}</textarea>
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Save Policy</button>
 <a href="{back_url}" class="btn">Cancel</a>
 </div>
