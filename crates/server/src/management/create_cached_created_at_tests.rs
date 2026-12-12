@@ -75,7 +75,17 @@ impl Fixture {
             .migrate()
             .await
             .expect("migrate the catalog");
-        let catalog = Arc::new(SqliteCatalogStore::new(pool));
+        // The store writes the role session `role_session_may_get_item` needs
+        // only with a key holder.
+        let key = extenddb_storage::bootstrapper::helpers::generate_encryption_key()
+            .expect("a catalog key");
+        let keys =
+            extenddb_storage::secret_keys::SecretKeys::catalog_key(&key).expect("key holder");
+        let catalog = Arc::new(SqliteCatalogStore::with_secret_keys(
+            pool,
+            Some(Arc::new(keys)),
+            Arc::new(tokio::sync::Mutex::new(())),
+        ));
         let admin_hash = bcrypt::hash(PASSWORD, TEST_COST).expect("hash the password");
         catalog
             .create_admin(ADMIN, &admin_hash)
@@ -253,11 +263,29 @@ impl Fixture {
             .put_policy(ACCOUNT, "role", role, "by-userid", &doc)
             .await
             .expect("attach the policy");
+        // A request of a role session is authorized only while the session is
+        // stored, so store one for this role and name, under its own key.
+        let access_key_id = format!("ASIATEST{role}{session}");
+        let expires_at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        self.catalog
+            .store_session(
+                &format!("{access_key_id}-token"),
+                &access_key_id,
+                b"placeholder for an encrypted secret",
+                ACCOUNT,
+                role,
+                session,
+                &None,
+                &None,
+                expires_at.replace_nanosecond(0).unwrap_or(expires_at),
+            )
+            .await
+            .expect("store the session");
         let identity = AuthIdentity::RoleSession {
             account_id: ACCOUNT.to_owned(),
             role_name: role.to_owned(),
             session_name: session.to_owned(),
-            access_key_id: "ASIATESTSESSION".to_owned(),
+            access_key_id,
         };
         match check_authorization(
             &self.authz,
