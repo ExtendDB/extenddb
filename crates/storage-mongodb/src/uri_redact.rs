@@ -117,6 +117,11 @@ struct Parts<'a> {
     hosts: &'a str,
     /// The options after the first `?`, `None` when there is no `?`.
     query: Option<&'a str>,
+    /// Where a password with an unencoded `?` starts in `hosts`: the first
+    /// `:` of hosts that hold no `@` when the query holds one and does not
+    /// start with a shown option. The driver reads the text before the `?`
+    /// as a host and its port.
+    stray_colon: Option<usize>,
 }
 
 fn split(s: &str) -> Option<Parts<'_>> {
@@ -137,13 +142,28 @@ fn split(s: &str) -> Option<Parts<'_>> {
         }
         None => (None, None, pre),
     };
+    let stray_colon = match query {
+        Some(query) if user.is_none() && query.contains('@') && !starts_with_shown(query) => {
+            hosts.find(':')
+        }
+        _ => None,
+    };
     Some(Parts {
         scheme: &s[..scheme_end],
         user,
         password,
         hosts,
         query,
+        stray_colon,
     })
+}
+
+/// Whether the first pair of `query` is an option in [`SHOWN_OPTIONS`].
+fn starts_with_shown(query: &str) -> bool {
+    let first = query.split('&').next().unwrap_or(query);
+    first
+        .split_once('=')
+        .is_some_and(|(key, _)| SHOWN_OPTIONS.contains(&key.to_lowercase().as_str()))
 }
 
 /// Where the hidden part of `query` starts: the `=` of the first option in
@@ -157,7 +177,7 @@ fn hidden_from(query: &str) -> Option<(usize, bool)> {
     }
     let mut start = 0;
     for pair in query.split('&') {
-        let Some((key, _)) = pair.split_once('=') else {
+        let Some((key, value)) = pair.split_once('=') else {
             return Some((start, false));
         };
         // The driver lowercases a key with `to_lowercase`.
@@ -165,7 +185,11 @@ fn hidden_from(query: &str) -> Option<(usize, bool)> {
         if SECRET_OPTIONS.contains(&lower.as_str()) {
             return Some((start + key.len() + 1, true));
         }
-        if !SHOWN_OPTIONS.contains(&lower.as_str()) {
+        // A shown value that holds `;`, `=` or `&`, raw or encoded, may hold
+        // another option, which a reader of the string may take as one.
+        if !SHOWN_OPTIONS.contains(&lower.as_str())
+            || percent_decode(value).contains([';', '=', '&'])
+        {
             return Some((start, false));
         }
         start += pair.len() + 1;
@@ -174,10 +198,11 @@ fn hidden_from(query: &str) -> Option<(usize, bool)> {
 }
 
 /// `s` with its password and every option value that may hold a secret
-/// replaced by [`HIDDEN`]. A string with no `://` is returned unchanged.
+/// replaced by [`HIDDEN`]. A string with no `://` is not shown at all, as
+/// nothing tells which part of it is secret.
 pub(crate) fn redact(s: &str) -> String {
     let Some(parts) = split(s) else {
-        return s.to_owned();
+        return HIDDEN.to_owned();
     };
     let mut out = String::with_capacity(s.len());
     out.push_str(parts.scheme);
@@ -190,7 +215,13 @@ pub(crate) fn redact(s: &str) -> String {
         (Some(user), None) => out.push_str(user),
         (None, _) => {}
     }
-    out.push_str(parts.hosts);
+    match parts.stray_colon {
+        Some(colon) => {
+            out.push_str(&parts.hosts[..=colon]);
+            out.push_str(HIDDEN);
+        }
+        None => out.push_str(parts.hosts),
+    }
     if let Some(query) = parts.query {
         out.push('?');
         match hidden_from(query) {
@@ -297,6 +328,13 @@ fn secret_candidates(s: &str) -> Vec<String> {
     if let Some(password) = parts.password {
         out.push(password.to_owned());
         out.push(percent_decode(password));
+    }
+    // The driver quotes the host and its port (`invalid server address
+    // <host>: ... got <port>`).
+    if let Some(colon) = parts.stray_colon {
+        let stray = &parts.hosts[colon + 1..];
+        out.push(stray.to_owned());
+        out.extend(stray.split([',', ':', '/']).map(str::to_owned));
     }
     let Some(query) = parts.query else {
         return out;

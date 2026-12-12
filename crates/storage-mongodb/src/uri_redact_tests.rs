@@ -94,6 +94,7 @@ fn shown_options_are_kept_as_written() {
         "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true",
         "mongodb://h/db?ReadPreference=primary&W=majority&wtimeoutMS=2500&appName=x:y@z",
         "mongodb://h/?tls=true&tlsCAFile=/etc/ca.pem&authSource=admin&authMechanism=SCRAM-SHA-256",
+        "mongodb://h/?replicaSet=rs0&readPreference=secondary&readPreferenceTags=dc:ny,rack:1",
         "mongodb://h/?",
         "mongodb://h",
     ] {
@@ -137,9 +138,62 @@ fn the_user_information_is_read_as_before() {
             "mongodb://127.0.0.1/?appName=x:y@z",
         ),
         ("mongodb://:secret@host/", "mongodb://:***@host/"),
-        ("not a uri", "not a uri"),
+        // Nothing tells which part of a string with no scheme is secret.
+        ("not a uri", "***"),
+        ("u:Zq7Wx9VbKp3@127.0.0.1:27099/", "***"),
     ] {
         assert_eq!(redact(uri), shown, "{uri}");
+    }
+}
+
+/// A password with an unencoded `?`: the driver ends the hosts there and
+/// reads the text before it as a host and a port.
+#[test]
+fn a_password_with_an_unencoded_question_mark_is_hidden() {
+    for (uri, shown) in [
+        (
+            "mongodb://u:Zq7?Wx9VbKp3@127.0.0.1:27099/",
+            "mongodb://u:***?***",
+        ),
+        (
+            "mongodb://u:Zq7?Wx9V=Kp3@127.0.0.1:27099/?replicaSet=rs0",
+            "mongodb://u:***?***",
+        ),
+        // An `@` in a shown option is not a password.
+        (
+            "mongodb://127.0.0.1:27017/?appName=x:y@z",
+            "mongodb://127.0.0.1:27017/?appName=x:y@z",
+        ),
+    ] {
+        assert_eq!(redact(uri), shown, "{uri}");
+    }
+}
+
+/// A shown option whose value holds `;`, `=` or `&`, raw or encoded, may
+/// hold another option, so it is hidden whole with the rest.
+#[test]
+fn a_shown_value_that_holds_another_option_is_hidden() {
+    for (uri, shown) in [
+        (
+            format!("mongodb://h/?directConnection=true;authMechanismProperties=KEY:{TOKEN}"),
+            "mongodb://h/?***",
+        ),
+        (
+            format!("mongodb://h/?replicaSet=rs0&appName=x%26authMechanismProperties=KEY:{TOKEN}"),
+            "mongodb://h/?replicaSet=rs0&***",
+        ),
+        (
+            format!(
+                "mongodb://h/?replicaSet=rs0&appName=x%3BauthMechanismProperties%3DKEY:{TOKEN}"
+            ),
+            "mongodb://h/?replicaSet=rs0&***",
+        ),
+        (
+            format!("mongodb://h/?tls=true&appName=a=b:{TOKEN}"),
+            "mongodb://h/?tls=true&***",
+        ),
+    ] {
+        assert_eq!(redact(&uri), shown, "{uri}");
     }
 }
 
@@ -225,6 +279,18 @@ async fn the_driver_message_quotes_no_hidden_value() {
             ),
             "'***' is not a valid read preference tag",
         ),
+        (
+            format!("mongodb://u:{TOKEN}?rest@127.0.0.1:27099/"),
+            "invalid server address u:***: the port must be an integer between 1 and 65535, got ***",
+        ),
+        (
+            format!("mongodb://h/?readPreference=primary;authMechanismProperties=KEY:{TOKEN}"),
+            "'***' is not a valid read preference",
+        ),
+        (
+            format!("mongodb://h/?directConnection=true;authMechanismProperties=KEY:{TOKEN}"),
+            "connection string `directconnection` option must be a boolean",
+        ),
         // The driver prints the number it parsed, without leading zeros.
         (
             "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:Tok&\
@@ -256,6 +322,7 @@ async fn a_message_that_quotes_a_short_hidden_value_is_not_shown() {
         "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:xy&readPreference=Q7w",
         "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:xy&readPreference=secondary&\
          maxStalenessSeconds=-0042",
+        "mongodb://u:Zq7?Wx9VbKp3@127.0.0.1:27099/",
     ] {
         assert_eq!(
             driver_message(uri).await,
