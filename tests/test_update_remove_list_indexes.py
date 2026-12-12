@@ -14,6 +14,7 @@ us-east-1 on 2026-12-11, each request twice (issue #1908).
 
 from __future__ import annotations
 
+import re
 import uuid
 
 import pytest
@@ -150,8 +151,9 @@ def test_paths_resolve_against_the_old_item(dynamodb_client, table, case, return
 
 INVALID_PATH = "The document path provided in the update expression is invalid for update"
 
-# A parent that only a SET of the same update appended is absent from the
-# pre-update item, so a REMOVE, ADD or DELETE through it is refused.
+# An element that only a SET of the same update appended is absent from the
+# pre-update item, so a REMOVE, ADD or DELETE through it, at any depth below
+# it, is refused.
 REFUSED = {
     "remove_then_add": ({"l": L(M(n=N("1")))}, "SET l[2] = :m REMOVE l[0] ADD l[1].n :one"),
     "remove_then_add_past": ({"l": L(S("a"), M(n=N("1")))}, "SET l[5] = :m REMOVE l[0] ADD l[2].n :one"),
@@ -160,8 +162,13 @@ REFUSED = {
     "delete_only": ({"l": L(M(s=SS("p", "q")))}, "SET l[4] = :m DELETE l[1].s :d"),
     "remove_through_appended": ({"l": L(M(n=N("1")))}, "SET l[5] = :m REMOVE l[1].n"),
     "remove_list_in_appended": ({"l": L(S("a"), S("b"), S("c"))}, "SET l[5] = :m REMOVE l[3].n"),
+    "remove_two_below_appended": ({"l": L(M(n=N("1")))}, "SET l[5] = :m REMOVE l[1].a.b"),
+    "delete_two_below_appended": ({"l": L(M(n=N("1")))}, "SET l[5] = :m DELETE l[1].a.s :d"),
+    "add_two_below_appended": ({"l": L(M(n=N("1")))}, "SET l[5] = :m ADD l[1].a.c :one"),
+    "remove_three_below_appended": ({"l": L(M(n=N("1")))}, "SET l[5] = :ma REMOVE l[1].a.b.c"),
+    "remove_two_below_appended_nested": ({"l": L(M(k=L(S("x"))))}, "SET l[0].k[3] = :m REMOVE l[0].k[1].a.b"),
 }
-REFUSED_VALUES = {":m": M(n=N("5")), ":one": N("1"), ":d": SS("p")}
+REFUSED_VALUES = {":m": M(n=N("5")), ":ma": M(n=N("5"), a=M()), ":one": N("1"), ":d": SS("p")}
 
 
 def _new_key():
@@ -177,7 +184,7 @@ def test_add_or_delete_through_a_parent_a_set_appended(dynamodb_client, table, c
     item, expr = REFUSED[case]
     key = _new_key()
     dynamodb_client.put_item(TableName=table, Item={**key, **item})
-    values = {k: v for k, v in REFUSED_VALUES.items() if k in expr}
+    values = {k: v for k, v in REFUSED_VALUES.items() if re.search(re.escape(k) + r"\b", expr)}
     with pytest.raises(dynamodb_client.exceptions.ClientError) as err:
         dynamodb_client.update_item(
             TableName=table, Key=key, UpdateExpression=expr,
@@ -186,6 +193,55 @@ def test_add_or_delete_through_a_parent_a_set_appended(dynamodb_client, table, c
     assert err.value.response["Error"]["Code"] == "ValidationException"
     assert err.value.response["Error"]["Message"] == INVALID_PATH
     assert _stored(dynamodb_client, table, key) == _sets_sorted({**key, **item})
+
+
+# Every prefix of these paths existed before the update, so they apply.
+# (item, expression, values, stored item, UPDATED_OLD)
+APPLIED_DEEP = {
+    "remove_two_below_old": (
+        {"l": L(M(a=M(b=S("B"), c=S("C"))))},
+        "SET l[3] = :m REMOVE l[0].a.b",
+        {":m": M(n=N("5"))},
+        {"l": L(M(a=M(c=S("C"))), M(n=N("5")))},
+        {"l": L(M(a=M(b=S("B"))))},
+    ),
+    "add_two_below_old": (
+        {"l": L(M(a=M(b=S("B"))))},
+        "SET l[3] = :m ADD l[0].a.c :one",
+        {":m": M(n=N("5")), ":one": N("1")},
+        {"l": L(M(a=M(b=S("B"), c=N("1"))), M(n=N("5")))},
+        None,
+    ),
+    "delete_two_below_old": (
+        {"l": L(M(a=M(s=SS("x", "y"))))},
+        "SET l[3] = :m DELETE l[0].a.s :d",
+        {":m": M(n=N("5")), ":d": SS("x")},
+        {"l": L(M(a=M(s=SS("y"))), M(n=N("5")))},
+        {"l": L(M(a=M(s=SS("x", "y"))))},
+    ),
+    "remove_three_below_old": (
+        {"l": L(M(a=M(b=M(c=S("C"), d=S("D")))))},
+        "SET l[3] = :m REMOVE l[0].a.b.c",
+        {":m": M(n=N("5"))},
+        {"l": L(M(a=M(b=M(d=S("D")))), M(n=N("5")))},
+        {"l": L(M(a=M(b=M(c=S("C")))))},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(APPLIED_DEEP))
+@pytest.mark.parametrize("return_values", ["UPDATED_OLD", "ALL_NEW"])
+def test_paths_below_elements_that_existed(dynamodb_client, table, case, return_values):
+    item, expr, values, stored, updated_old = APPLIED_DEEP[case]
+    key = _new_key()
+    dynamodb_client.put_item(TableName=table, Item={**key, **item})
+    resp = dynamodb_client.update_item(
+        TableName=table, Key=key, UpdateExpression=expr,
+        ExpressionAttributeValues=values, ReturnValues=return_values,
+    )
+    expected = updated_old if return_values == "UPDATED_OLD" else {**key, **stored}
+    assert _sets_sorted(resp.get("Attributes")) == _sets_sorted(expected), resp
+    assert _stored(dynamodb_client, table, key) == _sets_sorted({**key, **stored})
 
 
 def test_name_placeholder_on_a_list_path(dynamodb_client, table):
@@ -236,6 +292,19 @@ def test_transact_write_items(dynamodb_client, table):
         }}])
     assert [r["Code"] for r in err.value.response["CancellationReasons"]] == ["ValidationError"]
     assert _stored(dynamodb_client, table, key) == {**key, **item}
+    for expr, values in [
+        ("SET l[5] = :m REMOVE l[1].a.b", {":m": M(n=N("5"))}),
+        ("SET l[5] = :m DELETE l[1].a.s :d", {":m": M(n=N("5")), ":d": SS("x")}),
+    ]:
+        key = _new_key()
+        dynamodb_client.put_item(TableName=table, Item={**key, **item})
+        with pytest.raises(dynamodb_client.exceptions.TransactionCanceledException) as err:
+            dynamodb_client.transact_write_items(TransactItems=[{"Update": {
+                "TableName": table, "Key": key, "UpdateExpression": expr,
+                "ExpressionAttributeValues": values,
+            }}])
+        assert [r["Code"] for r in err.value.response["CancellationReasons"]] == ["ValidationError"], expr
+        assert _stored(dynamodb_client, table, key) == {**key, **item}
 
 
 def test_partiql_update(dynamodb_client, table):
@@ -253,6 +322,16 @@ def test_partiql_update(dynamodb_client, table):
     with pytest.raises(dynamodb_client.exceptions.ClientError) as err:
         dynamodb_client.execute_statement(
             Statement=f"UPDATE \"{table}\" SET l[5] = {{'n': 5}} REMOVE l[1].n WHERE pk = '{pk}'"
+        )
+    assert err.value.response["Error"]["Code"] == "ValidationException"
+    assert err.value.response["Error"]["Message"] == INVALID_PATH
+    assert _stored(dynamodb_client, table, key) == {**key, **item}
+    key = _new_key()
+    dynamodb_client.put_item(TableName=table, Item={**key, **item})
+    pk = key["pk"]["S"]
+    with pytest.raises(dynamodb_client.exceptions.ClientError) as err:
+        dynamodb_client.execute_statement(
+            Statement=f"UPDATE \"{table}\" SET l[5] = {{'n': 5}} REMOVE l[1].a.b WHERE pk = '{pk}'"
         )
     assert err.value.response["Error"]["Code"] == "ValidationException"
     assert err.value.response["Error"]["Message"] == INVALID_PATH

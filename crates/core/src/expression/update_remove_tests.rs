@@ -48,7 +48,7 @@ fn strs(items: &[&str]) -> AttributeValue {
 }
 
 /// Apply `expr` to `item` with the values `:x`, `:y`, `:ten`, `:d`, `:m`
-/// (`{n: 5}`) and `:one`.
+/// (`{n: 5}`), `:ma` (`{n: 5, a: {}}`) and `:one`.
 fn update(expr: &str, item: &[(&str, AttributeValue)]) -> BTreeMap<String, AttributeValue> {
     try_update(expr, item).unwrap()
 }
@@ -68,6 +68,7 @@ fn try_update(
         ("ten".to_owned(), n("10")),
         ("d".to_owned(), ss(&["x", "z"])),
         ("m".to_owned(), m(&[("n", n("5"))])),
+        ("ma".to_owned(), m(&[("n", n("5")), ("a", m(&[]))])),
         ("one".to_owned(), n("1")),
     ]);
     let maps = ExpressionMaps::new(HashMap::from([("n".to_owned(), "l".to_owned())]), values);
@@ -239,4 +240,50 @@ fn remove_through_a_parent_that_existed_is_applied() {
     let ab = m(&[("a", m(&[("b", s("B"))]))]);
     let item = update("SET m.c = :x REMOVE m.a.b", &[("m", ab)]);
     assert_eq!(item["m"], m(&[("a", m(&[])), ("c", s("X"))]));
+}
+
+#[test]
+fn paths_below_an_element_a_set_appended_are_refused_at_any_depth() {
+    let invalid = "The document path provided in the update expression is invalid for update";
+    let one = || l(&[m(&[("n", n("1"))])]);
+    for (expr, item) in [
+        ("SET l[5] = :m REMOVE l[1].a.b", one()),
+        ("SET l[5] = :m DELETE l[1].a.s :d", one()),
+        ("SET l[5] = :m ADD l[1].a.c :one", one()),
+        ("SET l[5] = :m REMOVE l[1].a.b.c", one()),
+        ("SET l[5] = :ma REMOVE l[1].a.b.c", one()),
+        ("SET l[5] = :ma ADD l[1].a.b.c :one", one()),
+        (
+            "SET l[0].k[3] = :m REMOVE l[0].k[1].a.b",
+            l(&[m(&[("k", strs(&["x"]))])]),
+        ),
+    ] {
+        match try_update(expr, &[("l", item)]) {
+            Err(DynamoDbError::ValidationException(msg)) => assert_eq!(msg, invalid, "{expr}"),
+            other => panic!("{expr}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn paths_below_elements_that_existed_are_applied_at_any_depth() {
+    let five = || m(&[("n", n("5"))]);
+    let abc = l(&[m(&[("a", m(&[("b", s("B")), ("c", s("C"))]))])]);
+    let item = update("SET l[3] = :m REMOVE l[0].a.b", &[("l", abc)]);
+    assert_eq!(item["l"], l(&[m(&[("a", m(&[("c", s("C"))]))]), five()]));
+    let ab = l(&[m(&[("a", m(&[("b", s("B"))]))])]);
+    let item = update("SET l[3] = :m ADD l[0].a.c :one", &[("l", ab)]);
+    let added = m(&[("a", m(&[("b", s("B")), ("c", n("1"))]))]);
+    assert_eq!(item["l"], l(&[added, five()]));
+    let xy = l(&[m(&[("a", m(&[("s", ss(&["x", "y"]))]))])]);
+    let item = update("SET l[3] = :m DELETE l[0].a.s :d", &[("l", xy)]);
+    let deleted = m(&[("a", m(&[("s", ss(&["y"]))]))]);
+    assert_eq!(item["l"], l(&[deleted, five()]));
+    let cd = m(&[("b", m(&[("c", s("C")), ("d", s("D"))]))]);
+    let item = update(
+        "SET l[3] = :m REMOVE l[0].a.b.c",
+        &[("l", l(&[m(&[("a", cd)])]))],
+    );
+    let removed = m(&[("a", m(&[("b", m(&[("d", s("D"))]))]))]);
+    assert_eq!(item["l"], l(&[removed, five()]));
 }

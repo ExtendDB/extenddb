@@ -6,9 +6,11 @@
 //! `DynamoDB` resolves every REMOVE path against the item as it was before
 //! the update: `REMOVE l[0], l[1]` on a list of two empties it, and
 //! `SET l[5] = :x REMOVE l[3]` on a list of three keeps the appended element.
-//! It refuses a REMOVE, ADD or DELETE through a parent that only a SET of the
-//! same update appended: `SET l[3] = :m ADD l[1].n :one` and
-//! `SET l[5] = :m REMOVE l[1].n` on a list of one (measured 2026-12-11).
+//! It refuses a REMOVE, ADD or DELETE through an element that only a SET of
+//! the same update appended, at any depth below that element:
+//! `SET l[3] = :m ADD l[1].n :one`, `SET l[5] = :m REMOVE l[1].n` and
+//! `SET l[5] = :m REMOVE l[1].a.b` on a list of one (measured 2026-12-11 and
+//! 2026-12-12).
 
 use std::collections::BTreeMap;
 
@@ -19,22 +21,25 @@ use super::super::ast::{PathElement, UpdateAction};
 use super::super::resolver::ExpressionMaps;
 use super::{remove_path, resolve_attr_name, resolve_path_to_value};
 
-/// Refuse a REMOVE, ADD or DELETE whose parent is absent from `snapshot`, the
-/// pre-update item, but present in `item` because a SET appended it.
+/// Refuse a REMOVE, ADD or DELETE with a proper prefix that is absent from
+/// `snapshot`, the pre-update item, but present in `item` because a SET
+/// appended it. A prefix absent from both is left to the later steps.
 pub(super) fn refuse_parent_added_by_set(
     path: &[PathElement],
     snapshot: &BTreeMap<String, AttributeValue>,
     item: &BTreeMap<String, AttributeValue>,
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    let parent = &path[..path.len().saturating_sub(1)];
-    if !parent.is_empty()
-        && resolve_path_to_value(parent, snapshot, maps)?.is_none()
-        && resolve_path_to_value(parent, item, maps)?.is_some()
-    {
-        return Err(DynamoDbError::ValidationException(
-            "The document path provided in the update expression is invalid for update".to_owned(),
-        ));
+    for len in 1..path.len() {
+        let prefix = &path[..len];
+        if resolve_path_to_value(prefix, snapshot, maps)?.is_none()
+            && resolve_path_to_value(prefix, item, maps)?.is_some()
+        {
+            return Err(DynamoDbError::ValidationException(
+                "The document path provided in the update expression is invalid for update"
+                    .to_owned(),
+            ));
+        }
     }
     Ok(())
 }
@@ -50,7 +55,7 @@ enum Step {
 
 /// Apply the REMOVE actions of `actions` to `item`.
 ///
-/// A path through a parent that only a SET appended is refused. Another path
+/// A path through an element that only a SET appended is refused. Another path
 /// that does not exist in `snapshot`, the pre-update item, is a no-op.
 /// The other paths are removed in descending path order, so no removal
 /// shifts a list index that a later removal names. The earlier actions shift
