@@ -665,9 +665,10 @@ impl PostgresEngine {
         // leave the index CREATING for recovery rather than to publish it.
         // Wrapped so a failure anywhere in this block gives the holds back.
         //
-        // `take_hold` writes to the data database, a different database from the
-        // catalog, so it commits on its own and the catalog rollback cannot undo it.
-        // Any error between the first hold and the commit below would leave a hold
+        // With a separate data database, `take_hold` writes to a different database
+        // from the catalog, so it commits on its own and the catalog rollback cannot
+        // undo it; on one shared database it joins the catalog transaction and rolls
+        // back with it. Any error between the first hold and the commit below would leave a hold
         // with no catalog row to release it, and a hold stops the propagation queue
         // claiming anything for that table: an ordinary 400, such as one create
         // paired with a delete of an index that does not exist, would silently freeze
@@ -759,8 +760,19 @@ impl PostgresEngine {
                         // The hold goes in BEFORE the CREATING row commits, so there is
                         // no instant where a writer can enqueue against an index the
                         // propagation queue does not yet know to hold back.
-                        crate::data::vector_index::take_hold(&self.data_pool, &table_id, &index_id)
+                        // On one shared database the hold joins the catalog transaction,
+                        // which holds a connection already and commits it with the row.
+                        if self.shared_data_pool {
+                            crate::data::vector_index::take_hold(&mut *tx, &table_id, &index_id)
+                                .await?;
+                        } else {
+                            crate::data::vector_index::take_hold(
+                                &self.data_pool,
+                                &table_id,
+                                &index_id,
+                            )
                             .await?;
+                        }
                         taken_holds.push(index_id.clone());
 
                         // `backfilling` starts false rather than absent or true: the
@@ -842,7 +854,12 @@ impl PostgresEngine {
         }
         .await;
         if let Err(e) = vector_updates {
-            release_taken_holds(&self.data_pool, &table_id, &taken_holds, &input.table_name).await;
+            // On one shared database the holds are in the catalog transaction and
+            // roll back with it; a release here would wait for a second connection.
+            if !self.shared_data_pool {
+                release_taken_holds(&self.data_pool, &table_id, &taken_holds, &input.table_name)
+                    .await;
+            }
             return Err(e);
         }
 
@@ -899,41 +916,60 @@ impl PostgresEngine {
                         input.table_name,
                     );
                 }
-                let made = async {
-                    let mut data_tx = self
-                        .data_pool
-                        .begin()
-                        .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                let made = if self.shared_data_pool {
+                    // One database: the table is created in the catalog transaction,
+                    // which holds a connection already, and commits with the row.
                     Self::create_index_data_table(
-                        &mut data_tx,
+                        &mut tx,
                         index_id,
                         &create.key_schema,
                         &effective_attr_defs,
                         &base_key_schema,
                         &base_attr_defs,
                     )
-                    .await?;
-                    data_tx
-                        .commit()
-                        .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))
-                }
-                .await;
+                    .await
+                } else {
+                    async {
+                        let mut data_tx = self
+                            .data_pool
+                            .begin()
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))?;
+                        Self::create_index_data_table(
+                            &mut data_tx,
+                            index_id,
+                            &create.key_schema,
+                            &effective_attr_defs,
+                            &base_key_schema,
+                            &base_attr_defs,
+                        )
+                        .await?;
+                        data_tx
+                            .commit()
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))
+                    }
+                    .await
+                };
                 if let Err(e) = made {
                     tracing::error!(
                         "Failed to create data table for GSI '{}' on '{}': {e}",
                         create.index_name,
                         input.table_name,
                     );
-                    drop_gsi_tables(&self.data_pool, &gsi_builds).await;
-                    release_taken_holds(
-                        &self.data_pool,
-                        &table_id,
-                        &taken_holds,
-                        &input.table_name,
-                    )
-                    .await;
+                    // On one shared database the tables and holds roll back with the
+                    // catalog transaction; cleaning up here would wait for a second
+                    // connection.
+                    if !self.shared_data_pool {
+                        drop_gsi_tables(&self.data_pool, &gsi_builds).await;
+                        release_taken_holds(
+                            &self.data_pool,
+                            &table_id,
+                            &taken_holds,
+                            &input.table_name,
+                        )
+                        .await;
+                    }
                     return Err(e);
                 }
                 gsi_builds.push(GsiBuild {
@@ -962,8 +998,10 @@ impl PostgresEngine {
             // GSI's data table only if its catalog row really is absent: a CREATING
             // row with no table would fail every synchronous write to the table
             // until recovery re-created it.
+            // On one shared database the tables and holds were in the transaction
+            // that just failed to commit, so they are as present as the row is.
             let mut uncommitted = Vec::new();
-            for b in gsi_builds {
+            for b in gsi_builds.into_iter().filter(|_| !self.shared_data_pool) {
                 let present: Option<(i32,)> =
                     sqlx::query_as("SELECT 1 FROM indexes WHERE table_id = $1 AND index_id = $2")
                         .bind(&table_id)
@@ -976,7 +1014,10 @@ impl PostgresEngine {
                 }
             }
             drop_gsi_tables(&self.data_pool, &uncommitted).await;
-            release_taken_holds(&self.data_pool, &table_id, &taken_holds, &input.table_name).await;
+            if !self.shared_data_pool {
+                release_taken_holds(&self.data_pool, &table_id, &taken_holds, &input.table_name)
+                    .await;
+            }
             return Err(e);
         }
 

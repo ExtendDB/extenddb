@@ -891,9 +891,11 @@ async fn sweep_orphan_holds(
 /// Take the queue hold for a table whose vector index is about to build.
 ///
 /// Inserted BEFORE the catalog's CREATING row commits, so no writer can enqueue
-/// against an index the queue does not yet know to hold.
+/// against an index the queue does not yet know to hold. On a separate data
+/// database the hold commits on its own; on one shared database the caller passes
+/// the catalog transaction, so the hold commits or rolls back with the row.
 pub(crate) async fn take_hold(
-    data: &sqlx::PgPool,
+    data: impl sqlx::PgExecutor<'_>,
     table_id: &str,
     index_id: &str,
 ) -> Result<(), StorageError> {
