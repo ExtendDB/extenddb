@@ -42,25 +42,24 @@ async fn failures(store: &PostgresCatalogStore, principal: &str, source_ip: &str
 /// character, so the stores that read or write a name on the login path must
 /// not bind it as sent.
 async fn login_name_with_u0000(store: &PostgresCatalogStore, db: &sqlx::PgPool) {
-
     // Failures are recorded and counted under the name as sent, from the
     // source that sent them.
     let nul = "x\u{0}y";
     for _ in 0..3 {
         store.record_failed_login(nul, Some(SOURCE_IP)).await;
     }
-    assert_eq!(failures(&store, nul, SOURCE_IP).await, 3);
-    assert_eq!(failures(&store, nul, OTHER_IP).await, 0);
+    assert_eq!(failures(store, nul, SOURCE_IP).await, 3);
+    assert_eq!(failures(store, nul, OTHER_IP).await, 0);
 
     // Names that differ only in U+0000 or U+0001 are counted apart, and a
     // name without either is stored as itself.
-    assert_eq!(failures(&store, "xy", SOURCE_IP).await, 0);
-    assert_eq!(failures(&store, "x\u{1}y", SOURCE_IP).await, 0);
-    assert_eq!(failures(&store, "x\u{1}\u{1}y", SOURCE_IP).await, 0);
+    assert_eq!(failures(store, "xy", SOURCE_IP).await, 0);
+    assert_eq!(failures(store, "x\u{1}y", SOURCE_IP).await, 0);
+    assert_eq!(failures(store, "x\u{1}\u{1}y", SOURCE_IP).await, 0);
     store.record_failed_login("x\u{1}y", Some(SOURCE_IP)).await;
     store.record_failed_login("plain", Some(SOURCE_IP)).await;
-    assert_eq!(failures(&store, "x\u{1}y", SOURCE_IP).await, 1);
-    assert_eq!(failures(&store, nul, SOURCE_IP).await, 3);
+    assert_eq!(failures(store, "x\u{1}y", SOURCE_IP).await, 1);
+    assert_eq!(failures(store, nul, SOURCE_IP).await, 3);
     let stored: Vec<(String,)> =
         sqlx::query_as("SELECT principal FROM login_attempts WHERE principal = 'plain'")
             .fetch_all(db)
