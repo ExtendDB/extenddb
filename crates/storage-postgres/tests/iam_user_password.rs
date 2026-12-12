@@ -101,9 +101,24 @@ async fn an_unknown_user_or_one_without_a_password_runs_one_bcrypt_check() {
         ),
         // PostgreSQL text cannot hold U+0000, so a name with it never reaches
         // the query. It still gets the one fixed-hash check.
-        (ACCOUNT, "alice\0", bcrypt::DEFAULT_COST, "user name ends in U+0000"),
-        (ACCOUNT, "al\0ice", bcrypt::DEFAULT_COST, "U+0000 inside the user name"),
-        ("123456789012\0", "alice", bcrypt::DEFAULT_COST, "account id ends in U+0000"),
+        (
+            ACCOUNT,
+            "alice\0",
+            bcrypt::DEFAULT_COST,
+            "user name ends in U+0000",
+        ),
+        (
+            ACCOUNT,
+            "al\0ice",
+            bcrypt::DEFAULT_COST,
+            "U+0000 inside the user name",
+        ),
+        (
+            "123456789012\0",
+            "alice",
+            bcrypt::DEFAULT_COST,
+            "account id ends in U+0000",
+        ),
         ("\0", "\0", bcrypt::DEFAULT_COST, "U+0000 in both"),
     ];
     for (account_id, user_name, cost, case) in cases {
