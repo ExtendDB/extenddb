@@ -52,10 +52,13 @@ calls in an async function (top-level `await` is ESM-only).
 | `binary` | bundled | Path to an `extenddb` binary of this package's release, overriding the bundled one. |
 | `startupTimeoutMs` | `15000` | The time budget of `start()`, shared by the binary's version check and the wait for the server to become healthy, counted from launch, or from the last catalog migration line the server prints if that is later. The server prints one every 5 s while it migrates, so a value under 5000 can give up during a migration. A health probe in flight at the deadline can add up to 1 s. |
 | `onProgress` | none | A function called with each catalog migration line the server prints on stderr while it starts. `extenddb start` writes these lines to its stderr. |
+| `detached` | `false` | Leave the server running after the calling process exits. The server's stderr goes to the returned `log` file. |
 
 The returned object carries `endpoint`, `port`, `credentials`, `region`,
 `storage`, and `stop()`, which shuts the server down and resolves when the
-process has exited.
+process has exited. With `detached`, it also carries `pid`, the server's
+process ID, and `log`, the path of its log file. A process other than the
+caller stops a detached server with `process.kill(pid)`.
 
 When the server does not become healthy within `startupTimeoutMs`, `start()`
 stops the server it spawned before it rejects. If the server exited first, the

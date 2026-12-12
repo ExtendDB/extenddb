@@ -171,6 +171,19 @@ A backend moves up one tier in a minor release. Before that release, the maintai
 
 On every backend, run one ExtendDB server for each catalog. Only SQLite enforces this. [Differences from DynamoDB](docs/differences-from-dynamodb.md) lists the differences of each backend from the service. The [versioning policy](docs/versioning.md) says what a release can change.
 
+## GitHub Actions
+
+This repository is also a GitHub Action. The action starts the dev server of its own release on 127.0.0.1, with memory storage, on Linux and macOS runners (x64 and arm64) and on x64 Windows runners. The server runs until the job ends:
+
+```yaml
+steps:
+  - uses: actions/checkout@<commit SHA>
+  - uses: ExtendDB/extenddb@<release tag, or its commit SHA>
+  - run: pytest
+```
+
+The later steps get `AWS_ENDPOINT_URL_DYNAMODB`, `AWS_ENDPOINT_URL_DYNAMODB_STREAMS`, the example key and the region, so an AWS SDK or the AWS CLI that reads `AWS_ENDPOINT_URL_DYNAMODB` sends its DynamoDB requests to the server. A session token that an earlier step set becomes an empty `AWS_SESSION_TOKEN`. The server refuses a request with an empty `X-Amz-Security-Token` header (400 `UnrecognizedClientException`), so an SDK that sends the empty value as that header needs the action's outputs as its credentials. In a job whose later steps also call AWS, set `export-env: false` and give the action's outputs to the steps that need them. [`action.yml`](action.yml) lists the inputs and the outputs.
+
 ## Supported operations
 
 - **Tables:** CreateTable, DeleteTable, DescribeTable, ListTables, UpdateTable, DescribeEndpoints, DescribeLimits

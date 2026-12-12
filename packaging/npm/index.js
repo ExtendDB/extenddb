@@ -270,8 +270,12 @@ function stopChild(child) {
  *   it, start() stops the server it spawned before it rejects.
  * @param {(line: string) => void} [options.onProgress]  Called with each
  *   catalog migration line the server prints on stderr while it starts.
+ * @param {boolean} [options.detached]  Leave the server running after the
+ *   calling process exits. Its stderr then goes to the returned `log` file,
+ *   and the returned `pid` names the process to stop.
  * @returns {Promise<{endpoint: string, port: number, credentials: object,
- *                    region: string, storage: string, stop: () => Promise<void>}>}
+ *                    region: string, storage: string, stop: () => Promise<void>,
+ *                    pid?: number, log?: string}>}
  *   Rejects when the server does not become healthy, after stopping it.
  *   When the server exited first, the error's `exitCode` and `signal` are
  *   the server's.
@@ -300,14 +304,21 @@ async function start(options = {}) {
   // scratch cwd so a stray extenddb.toml in the project cannot leak in.
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "extenddb-"));
   await checkBinaryVersion(binary, env, cwd, deadline, timeoutMs);
+  // A detached server writes its stderr to a file: a pipe to this process
+  // would close when this process exits. Its stdout, which holds the admin
+  // password, is discarded in both modes.
+  const log = options.detached ? path.join(cwd, "extenddb.log") : undefined;
+  const logFd = log && fs.openSync(log, "a");
   const child = spawn(binary.path, ["serve", "--foreground"], {
     env,
     cwd,
-    stdio: ["ignore", "ignore", "pipe"],
+    stdio: ["ignore", "ignore", log ? logFd : "pipe"],
+    ...(log && { detached: true, windowsHide: true }),
   });
-  // Best effort: do not outlive the caller.
+  if (log) fs.closeSync(logFd);
+  // Best effort: do not outlive the caller, unless the caller asked for that.
   const killOnExit = () => child.kill("SIGKILL");
-  process.once("exit", killOnExit);
+  if (!log) process.once("exit", killOnExit);
 
   const endpoint = `http://127.0.0.1:${port}`;
   const spawned = new Promise((_, reject) => {
@@ -321,15 +332,16 @@ async function start(options = {}) {
   });
   // A dev server migrates an existing database before it serves; the
   // timeout restarts at each progress line. The first wait gets the time
-  // the version check left.
+  // the version check left. A detached server's lines are read from its log.
   try {
     await Promise.race([
-      waitForStartup(child, endpoint, timeoutMs, options.onProgress, startedAt),
+      waitForStartup(child, endpoint, timeoutMs, options.onProgress, startedAt, log),
       spawned,
     ]);
   } catch (err) {
     // The caller gets no handle to a server that failed to start, and one
-    // left running would go on migrating and then serve on its port.
+    // left running would go on migrating and then serve on its port, detached
+    // or not.
     process.off("exit", killOnExit);
     await stopChild(child);
     throw err;
@@ -339,9 +351,12 @@ async function start(options = {}) {
   const stop = () => {
     if (stopped) return Promise.resolve();
     stopped = true;
+    // An unref'd child would let the event loop end before its exit event.
+    child.ref();
     return stopChild(child);
   };
   child.once("exit", () => process.off("exit", killOnExit));
+  if (log) child.unref();
 
   return {
     endpoint,
@@ -350,6 +365,7 @@ async function start(options = {}) {
     region: "us-east-1",
     storage: description,
     stop,
+    ...(log && { pid: child.pid, log }),
   };
 }
 

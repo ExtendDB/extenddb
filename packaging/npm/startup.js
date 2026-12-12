@@ -3,6 +3,7 @@
 
 "use strict";
 
+const fs = require("node:fs");
 const http = require("node:http");
 
 // The server starts each line it prints on stderr while it migrates its
@@ -21,7 +22,8 @@ const PROGRESS_PREFIX = "catalog migration: ";
  * `startedAt` or from the last migration progress line the child printed on
  * stderr, whichever is later.
  *
- * @param {import("node:child_process").ChildProcess} child  Spawned with a piped stderr.
+ * @param {import("node:child_process").ChildProcess} child  Spawned with a
+ *   piped stderr, or with its stderr written to the file `stderrPath`.
  * @param {string} endpoint  The server's base URL.
  * @param {number} timeoutMs  How long to wait after `startedAt` or the last progress line.
  * @param {(line: string) => void} [onProgress]  Called with each progress line,
@@ -29,9 +31,12 @@ const PROGRESS_PREFIX = "catalog migration: ";
  * @param {number} [startedAt]  The Date.now() value the first wait counts
  *   from: start() passes its own start, so the binary's version check takes
  *   its time from the same budget.
+ * @param {string} [stderrPath]  The file the child writes its stderr to when
+ *   its stderr is not piped, as a detached server does. The wait reads what
+ *   the file gained before each timeout check and when the child exits.
  * @returns {Promise<void>}
  */
-function waitForStartup(child, endpoint, timeoutMs, onProgress, startedAt = Date.now()) {
+function waitForStartup(child, endpoint, timeoutMs, onProgress, startedAt = Date.now(), stderrPath) {
   return new Promise((resolve, reject) => {
     let tail = "";
     let partial = "";
@@ -39,11 +44,9 @@ function waitForStartup(child, endpoint, timeoutMs, onProgress, startedAt = Date
     let progressSeen = false;
     let settled = false;
     let timer = null;
+    let fileRead = 0;
 
-    // stderr stays drained after startup too, or a full pipe would stop
-    // the server at its next log line.
-    child.stderr.on("data", (d) => {
-      const text = d.toString();
+    function consume(text) {
       tail = (tail + text).slice(-4000);
       const lines = (partial + text).split("\n");
       // The start of an unfinished line is all the prefix check needs.
@@ -54,11 +57,32 @@ function waitForStartup(child, endpoint, timeoutMs, onProgress, startedAt = Date
         progressSeen = true;
         if (onProgress && !settled) onProgress(line);
       }
-    });
+    }
+
+    // What the stderr file gained since the last read. Until the child
+    // writes to it, the file holds no lines.
+    function readStderrFile() {
+      if (!stderrPath) return;
+      let data;
+      try {
+        data = fs.readFileSync(stderrPath);
+      } catch {
+        return;
+      }
+      if (data.length <= fileRead) return;
+      const text = data.subarray(fileRead).toString();
+      fileRead = data.length;
+      consume(text);
+    }
+
+    // stderr stays drained after startup too, or a full pipe would stop
+    // the server at its next log line.
+    child.stderr?.on("data", (d) => consume(d.toString()));
 
     // "close" comes after the child's stderr has ended, so the error holds
     // the last lines it printed; "exit" can come before them.
     const onClose = (code, signal) => {
+      readStderrFile();
       const how = signal ? `signal ${signal}` : `code ${code}`;
       const error = new Error(`extenddb exited during startup (${how}): ${tail}`);
       error.exitCode = code;
@@ -77,6 +101,7 @@ function waitForStartup(child, endpoint, timeoutMs, onProgress, startedAt = Date
 
     function retry() {
       if (settled) return;
+      readStderrFile();
       if (Date.now() > lastProgressAt + timeoutMs) {
         const message = progressSeen
           ? `extenddb did not become healthy within ${timeoutMs}ms of its last catalog migration progress line`
