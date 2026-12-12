@@ -935,8 +935,7 @@ mod tests {
     /// Characters are counted, not bytes.
     #[test]
     fn list_streams_answers_a_start_arn_outside_the_length_bounds_with_its_length() {
-        const LIMIT: &str =
-            "Value at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
+        const LIMIT: &str = "Value at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
         const MIN: &str = "Value at 'exclusiveStartStreamArn' failed to satisfy constraint: Member must have length greater than or equal to 37";
         const MAX: &str = "Value at 'exclusiveStartStreamArn' failed to satisfy constraint: Member must have length less than or equal to 1024";
         let one_clause = |clause: &str| format!("1 validation error detected: {clause}");
@@ -975,7 +974,10 @@ mod tests {
             );
         }
         // Not a bad shape: left to the engine.
-        for start in ["x".repeat(35), "arn:aws:dynamodb:::table/t/stream/x".to_owned()] {
+        for start in [
+            "x".repeat(35),
+            "arn:aws:dynamodb:::table/t/stream/x".to_owned(),
+        ] {
             assert!(answer(&start, json!({})).is_none(), "{start:?}");
         }
         for start in [
