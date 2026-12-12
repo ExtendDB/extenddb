@@ -148,8 +148,9 @@ pub fn server_region_warning(region: &str) -> Option<StartupWarning> {
              DeleteBackup, and RestoreTableFromBackup refuse with ValidationException \
              \"Invalid Request: BackupArn is not valid\"; ListBackups refuses a cursor that is \
              such an ARN (a listing of backups created under a valid region pages). \
-             Those backups are still reached through the same ARN with a region in \
-             [a-z0-9-] (for example us-east-1), which is looked up in server.region first."
+             While server.region keeps this value, those backups are still reached \
+             through the same ARN with a region in [a-z0-9-] (for example us-east-1), which \
+             is looked up in server.region first; restore them that way before changing it."
                 .to_owned(),
             "Set server.region to a value in [a-z0-9-] (for example us-east-1). Backups \
              already created keep the old region in their stored ARN; see the upgrade \

@@ -1476,9 +1476,11 @@ or `dev.local` no backup ARN can be formed: `CreateBackup` is refused with
 issued under such a region keeps an ARN that is `ValidationException` "Invalid
 Request: BackupArn is not valid" on `DescribeBackup`, `DeleteBackup`, and
 `RestoreTableFromBackup`, and `ListBackups` refuses a cursor that is such an ARN
-(a listing of backups created under a valid region pages). Such a backup is
-still reached through the same ARN with a region in `[a-z0-9-]` (such as
-`us-east-1`), which the server looks up in `server.region` first. The server
+(a listing of backups created under a valid region pages). While
+`server.region` keeps that value, such a backup is still reached through the
+same ARN with a region in `[a-z0-9-]` (such as `us-east-1`), which the server
+looks up in `server.region` first; restore it that way before changing
+`server.region`, since afterwards no request reaches it. The server
 starts with such a region and logs a warning naming the consequence at startup.
 
 ### v0.1.6: IAM bare operators on multivalued condition keys are no-ops

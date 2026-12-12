@@ -24,6 +24,8 @@ Deployments whose `server.region` is outside `[a-z0-9-]` (such as `LOCAL`)
 are not affected: no request can name that region, so every `BackupArn`
 there is still looked up in `server.region` first and then as written, and a
 backup created under that region stays reachable through the same ARN with a
-region in `[a-z0-9-]` (such as `us-east-1`); its own ARN is refused as not
-valid, as before. No catalog migration or configuration change is
+region in `[a-z0-9-]` (such as `us-east-1`) while `server.region` keeps that
+value; its own ARN is refused as not valid, as before. Restore such backups
+that way before changing `server.region`, since afterwards no request
+reaches them. No catalog migration or configuration change is
 required.
