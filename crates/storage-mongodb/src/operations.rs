@@ -6,6 +6,9 @@
 use extenddb_storage::error::StorageError;
 use extenddb_storage::operations::{ConnectionParts, OperationsEngine};
 
+#[path = "uri_redact.rs"]
+pub(crate) mod uri_redact;
+
 /// `MongoDB` operations engine for extenddb CLI commands.
 pub struct MongoOperationsEngine;
 
@@ -23,21 +26,18 @@ impl OperationsEngine for MongoOperationsEngine {
         // Split at first `?` to drop query string.
         let (authority_path, _) = rest.split_once('?').unwrap_or((rest, ""));
 
-        // Split userinfo from host by the last `@` before the first `/`.
-        let path_start = authority_path.find('/').unwrap_or(authority_path.len());
-        let authority = &authority_path[..path_start];
-        let path = authority_path[path_start..].trim_start_matches('/');
-
-        let (user, password, hostport) = if let Some(at) = authority.rfind('@') {
-            let (userinfo, hp) = authority.split_at(at);
-            let hp = &hp[1..];
-            let (u, p) = userinfo
-                .split_once(':')
-                .map_or((userinfo, ""), |(u, p)| (u, p));
-            (u.to_owned(), p.to_owned(), hp)
-        } else {
-            (String::new(), String::new(), authority)
+        // The user information ends at the last `@` before the query, as the
+        // driver reads it, so a `/` in the password does not start the path.
+        let (userinfo, host_path) = match authority_path.rfind('@') {
+            Some(at) => (Some(&authority_path[..at]), &authority_path[at + 1..]),
+            None => (None, authority_path),
         };
+        let (hostport, path) = host_path.split_once('/').unwrap_or((host_path, ""));
+        let path = path.trim_start_matches('/');
+        let (user, password) = userinfo.map_or((String::new(), String::new()), |userinfo| {
+            let (u, p) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+            (u.to_owned(), p.to_owned())
+        });
 
         // hostport may be a comma-separated list for replica sets — take the first
         // seed. Port defaults to 27017 (matches mongo driver default).
@@ -58,25 +58,7 @@ impl OperationsEngine for MongoOperationsEngine {
     }
 
     fn redact_connection_string(&self, s: &str) -> String {
-        // Redact password from mongodb[+srv]://user:password@host[:port]/...
-        let Some(scheme_end) = s.find("://") else {
-            return s.to_owned();
-        };
-        let after_scheme = scheme_end + 3;
-        // Only consider `@` before the first `?`.
-        let query_start = s[after_scheme..]
-            .find('?')
-            .map_or(s.len(), |q| after_scheme + q);
-        let Some(at) = s[after_scheme..query_start].rfind('@') else {
-            return s.to_owned();
-        };
-        let at_idx = after_scheme + at;
-        let userinfo = &s[after_scheme..at_idx];
-        let Some(colon) = userinfo.find(':') else {
-            return s.to_owned();
-        };
-        let user = &userinfo[..colon];
-        format!("{}{user}:***{}", &s[..after_scheme], &s[at_idx..])
+        uri_redact::redact(s)
     }
 
     fn validate_identifier(&self, name: &str, label: &str) -> Result<(), StorageError> {
@@ -129,5 +111,42 @@ impl OperationsEngine for MongoOperationsEngine {
         ]
         .iter()
         .any(|pattern| lower.contains(pattern))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MongoOperationsEngine;
+    use extenddb_storage::operations::OperationsEngine;
+
+    /// A `/` in the password is not read as the start of the database.
+    #[test]
+    fn a_slash_in_the_password_is_not_the_database() {
+        for (uri, database) in [
+            ("mongodb://u:Zq7/Wx9VbKp3@host/", ""),
+            (
+                "mongodb://u:Zq7/Wx9VbKp3@host:27017/app?replicaSet=rs0",
+                "app",
+            ),
+            ("mongodb://host/app", "app"),
+        ] {
+            let parts = MongoOperationsEngine
+                .parse_connection_string(uri)
+                .expect("parse");
+            assert_eq!(parts.database, database, "{uri}");
+            assert!(!parts.host.contains("Wx9VbKp3"), "{uri}: {}", parts.host);
+        }
+        let parts = MongoOperationsEngine
+            .parse_connection_string("mongodb://u:Zq7/Wx9VbKp3@host:27018/")
+            .expect("parse");
+        assert_eq!(
+            (
+                parts.user.as_str(),
+                parts.password.as_str(),
+                parts.host.as_str(),
+                parts.port
+            ),
+            ("u", "Zq7/Wx9VbKp3", "host", 27018)
+        );
     }
 }
