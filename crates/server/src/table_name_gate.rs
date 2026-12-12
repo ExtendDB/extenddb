@@ -1036,7 +1036,12 @@ mod tests {
         // and 495 make 1024 units (529 characters). Nobody has sent these to
         // DynamoDB Streams; this pins the rule of the service's other length
         // constraints.
-        let emoji = |n: usize| format!("arn:aws:dynamodb:::table/ /stream/{}", "\u{1F600}".repeat(n));
+        let emoji = |n: usize| {
+            format!(
+                "arn:aws:dynamodb:::table/ /stream/{}",
+                "\u{1F600}".repeat(n)
+            )
+        };
         assert_eq!(emoji(2).chars().count(), 36);
         assert_eq!(
             answer(&emoji(2), json!({})).as_deref(),
