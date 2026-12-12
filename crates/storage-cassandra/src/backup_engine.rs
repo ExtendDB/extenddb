@@ -83,13 +83,13 @@
 //! that read the in-catalog row before the conversion does not claim the
 //! index row after it.
 
+use crate::cassandra_util::PolicySession as _;
+use crate::cassandra_util::Stmt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cdrs_tokio::consistency::Consistency;
-use cdrs_tokio::query::BatchQueryBuilder;
 use cdrs_tokio::types::map::Map;
 use cdrs_tokio::types::{AsRust, IntoRustByName, rows::Row};
 use extenddb_core::types::{
@@ -108,8 +108,8 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::{
     BackupRestoreSource, JobPermit, LegacyBackupReader, MetadataEngine, RestoreRequest,
 };
-use futures::StreamExt;
 use futures::future::BoxFuture;
+use futures::{StreamExt, TryStreamExt};
 
 use crate::CassandraEngine;
 use crate::create_table::RestoreTargetColumns;
@@ -122,9 +122,12 @@ use crate::delete_table::DeleteTableCaller;
 const BACKUP_ITEMS_PER_BUCKET: i64 = 64;
 const BACKUP_SCAN_PAGE_SIZE: i64 = 1_000;
 
-/// Items of one bucket a restore copy writes concurrently. Shared by the
-/// legacy copy and the store-backed `bulk_load`.
+/// Items a restore copy writes concurrently. Shared by the legacy copy and
+/// the store-backed `bulk_load`.
 pub(crate) const RESTORE_WRITE_CONCURRENCY: usize = 8;
+
+/// Backup payload buckets a restore copy reads ahead of its writes.
+const RESTORE_READ_AHEAD_BUCKETS: usize = 2;
 
 /// Heartbeats that error in a row after which a job stops: three beats could
 /// not confirm the claim, so the row may already be another owner's. One
@@ -368,7 +371,6 @@ struct RestoreJob {
     table_id: String,
     backup_arn: String,
     item_count: i64,
-    backup_size_bytes: i64,
     key_schema: Vec<KeySchemaElement>,
     attribute_definitions: Vec<AttributeDefinition>,
     /// The claim's fencing token on the target row.
@@ -512,7 +514,7 @@ impl CassandraEngine {
             "SELECT * FROM {}.backups_by_arn WHERE account_id = ? AND backup_arn = ?",
             self.catalog_keyspace()
         );
-        let rows = crate::cassandra_util::query_rows_quorum::<StorageError>(
+        let rows = crate::cassandra_util::query_rows::<StorageError>(
             &self.session,
             &query,
             cdrs_tokio::query_values!(account_id, backup_arn),
@@ -595,7 +597,7 @@ impl CassandraEngine {
             #[allow(clippy::cast_possible_truncation)]
             let bucket_i32 = bucket as i32;
             if bucket >= known {
-                let rows = crate::cassandra_util::query_rows_quorum::<StorageError>(
+                let rows = crate::cassandra_util::query_rows::<StorageError>(
                     &self.session,
                     &probe,
                     cdrs_tokio::query_values!(backup_arn, bucket_i32),
@@ -607,7 +609,11 @@ impl CassandraEngine {
                 }
             }
             self.session
-                .query_with_values(&delete, cdrs_tokio::query_values!(backup_arn, bucket_i32))
+                .run(
+                    Stmt::Write,
+                    &delete,
+                    cdrs_tokio::query_values!(backup_arn, bucket_i32),
+                )
                 .await
                 .map_err(|e| StorageError::Internal(format!("Delete backup payload: {e}")))?;
             bucket += 1;
@@ -644,7 +650,8 @@ impl CassandraEngine {
             "DELETE FROM {catalog}.backups_by_account WHERE account_id = ? AND created_at = ? AND backup_arn = ?"
         );
         self.session
-            .query_with_values(
+            .run(
+                Stmt::Write,
                 &by_account,
                 cdrs_tokio::query_values!(
                     backup.account_id.as_str(),
@@ -659,7 +666,8 @@ impl CassandraEngine {
             "DELETE FROM {catalog}.backups_by_table WHERE account_id = ? AND table_name = ? AND created_at = ? AND backup_arn = ?"
         );
         self.session
-            .query_with_values(
+            .run(
+                Stmt::Write,
                 &by_table,
                 cdrs_tokio::query_values!(
                     backup.account_id.as_str(),
@@ -869,7 +877,7 @@ impl CassandraEngine {
              WHERE account_id = ? AND table_name = ?",
             self.catalog_keyspace()
         );
-        let row = crate::cassandra_util::query_rows_quorum::<StorageError>(
+        let row = crate::cassandra_util::query_rows::<StorageError>(
             &self.session,
             &query,
             cdrs_tokio::query_values!(account_id, target_name),
@@ -902,7 +910,7 @@ impl CassandraEngine {
              WHERE account_id = ? AND table_name = ?",
             self.catalog_keyspace()
         );
-        let row = crate::cassandra_util::query_rows_quorum::<StorageError>(
+        let row = crate::cassandra_util::query_rows::<StorageError>(
             &self.session,
             &query,
             cdrs_tokio::query_values!(account_id, table_name),
@@ -942,7 +950,7 @@ impl CassandraEngine {
              ALLOW FILTERING",
             self.catalog_keyspace()
         );
-        let rows = crate::cassandra_util::query_rows_quorum::<StorageError>(
+        let rows = crate::cassandra_util::query_rows::<StorageError>(
             &self.session,
             &query,
             cdrs_tokio::query_values!(account_id, backup_arn),
@@ -1061,20 +1069,17 @@ impl CassandraEngine {
     /// Flip the target ACTIVE and mark its job record DONE in one lightweight
     /// transaction, conditioned on the table still being a CREATING target
     /// whose record is RUNNING under this claim's generation. `false` when
-    /// another owner (the reconciler) claimed the target first.
-    async fn activate_restore_target(
-        &self,
-        job: &RestoreJob,
-        item_count: i64,
-        table_size_bytes: i64,
-    ) -> Result<bool, StorageError> {
+    /// another owner (the reconciler) claimed the target first. ItemCount and
+    /// TableSizeBytes are 0 at ACTIVE, as the service reports a restored
+    /// table and as the store-backed restore writes them.
+    async fn activate_restore_target(&self, job: &RestoreJob) -> Result<bool, StorageError> {
         self.activate_restore_target_row(
             &job.account_id,
             &job.target_name,
             &job.table_id,
             job.generation,
-            item_count,
-            table_size_bytes,
+            0,
+            0,
         )
         .await
     }
@@ -1217,11 +1222,49 @@ impl CassandraEngine {
         }
     }
 
+    /// The items of one payload bucket of `backup_arn`, each with the byte
+    /// length of its stored JSON.
+    async fn read_backup_bucket(
+        &self,
+        account_keyspace: &str,
+        backup_arn: &str,
+        bucket: i64,
+    ) -> Result<Vec<(Item, usize)>, StorageError> {
+        let query = format!(
+            "SELECT item_data FROM {account_keyspace}.backup_items WHERE backup_arn = ? AND bucket = ?"
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let bucket = bucket as i32;
+        let rows = self
+            .session
+            .run(
+                Stmt::Read,
+                &query,
+                cdrs_tokio::query_values!(backup_arn, bucket),
+            )
+            .await
+            .map_err(|e| StorageError::Internal(format!("Read backup payload: {e}")))?
+            .response_body()
+            .map_err(|e| StorageError::Internal(format!("Parse backup payload: {e}")))?
+            .into_rows()
+            .unwrap_or_default();
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let item_data: String = row
+                .get_r_by_name("item_data")
+                .map_err(|e| StorageError::Internal(format!("Parse backup item: {e}")))?;
+            let item: Item = serde_json::from_str(&item_data)
+                .map_err(|e| StorageError::Internal(format!("Deserialize backup item: {e}")))?;
+            items.push((item, item_data.len()));
+        }
+        Ok(items)
+    }
+
     async fn copy_backup_into_target(
         &self,
         job: &RestoreJob,
         heartbeat: &JobHeartbeat,
-    ) -> Result<(i64, i64), CopyError> {
+    ) -> Result<i64, CopyError> {
         let key_info = TableKeyInfo {
             table_name: job.target_name.clone(),
             account_id: job.account_id.clone(),
@@ -1229,64 +1272,93 @@ impl CassandraEngine {
             key_schema: job.key_schema.clone(),
             base_key_schema: job.key_schema.clone(),
             attribute_definitions: job.attribute_definitions.clone(),
-            // The put path reads the target's indexes from the catalog by
-            // table_id; these routing fields are not consulted by it.
+            // The copy reads the target's indexes from the catalog by
+            // table_id (below); the writer does not consult these routing
+            // fields.
             has_lsi: false,
             global_secondary_indexes: Vec::new(),
             local_secondary_indexes: Vec::new(),
             stream_specification: None,
             vector_indexes: Vec::new(),
+            creation_date_time: 0.0,
         };
+        // The target's indexes, read at LOCAL_QUORUM: the restore wrote them
+        // moments ago, and an index a lagging replica omits would be left
+        // empty for every restored item. Every GSI is written in the item's
+        // own batch, as LSIs always are: the target turns ACTIVE only after
+        // its last item is written, and DynamoDB reports a restored table's
+        // indexes as complete at ACTIVE.
+        let mut indexes = crate::data::index::fetch_indexes_for_table(
+            &job.table_id,
+            &self.session,
+            &self.catalog_keyspace(),
+        )
+        .await
+        .map_err(CopyError::Failed)?;
+        for index in &mut indexes {
+            index.propagation_delay_ms = Some(0);
+        }
+        // One write timestamp for every restored row, read before the first
+        // write (`restore_write_stamp`: a later write or delete through the
+        // ACTIVE target sorts above it whichever clock leads, #1529). A
+        // legacy restore is never resumed (the reconciler marks a dead one
+        // FAILED and removes its target), so no successor writes into its
+        // target, and the copy needs no fresh reading per item, as the
+        // store-backed restore's takeover fence does.
+        let stamp = self
+            .restore_write_stamp(&job.account_id)
+            .await
+            .map_err(CopyError::Failed)?;
         let account_keyspace = self.account_keyspace(&job.account_id);
-        let query = format!(
-            "SELECT item_data FROM {account_keyspace}.backup_items WHERE backup_arn = ? AND bucket = ?"
-        );
+        let read_bucket = |bucket: i64| {
+            let account_keyspace = &account_keyspace;
+            async move {
+                if heartbeat.is_lost() {
+                    return Err(CopyError::OwnershipLost);
+                }
+                let items = self
+                    .read_backup_bucket(account_keyspace, &job.backup_arn, bucket)
+                    .await
+                    .map_err(CopyError::Failed)?;
+                crate::test_hooks::after_legacy_restore_bucket_read(&job.backup_arn, bucket).await;
+                Ok(items)
+            }
+        };
+        // Buckets are read ahead of the writes so the copy is never waiting on
+        // a payload read with nothing in flight; the write stage runs
+        // RESTORE_WRITE_CONCURRENCY items at a time across bucket boundaries.
         let mut restored_count = 0_i64;
-        let mut restored_size = 0_i64;
-        for bucket in 0..bucket_count(job.item_count) {
-            if heartbeat.is_lost() {
-                return Err(CopyError::OwnershipLost);
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            let bucket_i32 = bucket as i32;
-            let rows = self
-                .session
-                .query_with_values(
-                    &query,
-                    cdrs_tokio::query_values!(job.backup_arn.as_str(), bucket_i32),
-                )
-                .await
-                .map_err(|e| {
-                    CopyError::Failed(StorageError::Internal(format!("Read backup payload: {e}")))
-                })?
-                .response_body()
-                .map_err(|e| {
-                    CopyError::Failed(StorageError::Internal(format!("Parse backup payload: {e}")))
-                })?
-                .into_rows()
-                .unwrap_or_default();
-            let mut items = Vec::with_capacity(rows.len());
-            for row in rows {
-                let item_data: String = row.get_r_by_name("item_data").map_err(|e| {
-                    CopyError::Failed(StorageError::Internal(format!("Parse backup item: {e}")))
-                })?;
-                #[allow(clippy::cast_possible_wrap)]
-                let item_len = item_data.len() as i64;
-                restored_size = restored_size.saturating_add(item_len);
-                let item = serde_json::from_str(&item_data).map_err(|e| {
-                    CopyError::Failed(StorageError::Internal(format!(
-                        "Deserialize backup item: {e}"
-                    )))
-                })?;
-                items.push(item);
-            }
-            let mut writes = futures::stream::iter(items)
-                .map(|item| self.put_restored_item(&key_info, item))
-                .buffer_unordered(RESTORE_WRITE_CONCURRENCY);
-            while let Some(result) = writes.next().await {
-                result.map_err(CopyError::Failed)?;
-                restored_count += 1;
-            }
+        let mut writes = futures::stream::iter(0..bucket_count(job.item_count))
+            .map(read_bucket)
+            .buffered(RESTORE_READ_AHEAD_BUCKETS)
+            .map_ok(|items| futures::stream::iter(items.into_iter().map(Ok)))
+            .try_flatten()
+            .map_ok(|(item, _)| {
+                let key_info = &key_info;
+                let indexes = &indexes;
+                async move {
+                    // The read stage checks ownership per bucket; with the
+                    // buckets read ahead and the writes in flight, items of
+                    // up to three buckets would otherwise still be written
+                    // into a target the sweep has claimed. After a loss,
+                    // only the writes already in flight still land.
+                    if heartbeat.is_lost() {
+                        return Err(CopyError::OwnershipLost);
+                    }
+                    // A payload holds each key once: `create` writes it from
+                    // one scan of the source table. So no item replaces
+                    // another here, and the write has no old index rows to
+                    // remove.
+                    self.put_restored_item_at(key_info, indexes, &item, stamp)
+                        .await
+                        .map_err(CopyError::Failed)?;
+                    Ok::<(), CopyError>(())
+                }
+            })
+            .try_buffer_unordered(RESTORE_WRITE_CONCURRENCY);
+        while let Some(result) = writes.next().await {
+            result?;
+            restored_count += 1;
         }
         if restored_count != job.item_count {
             return Err(CopyError::Failed(StorageError::Internal(format!(
@@ -1294,7 +1366,7 @@ impl CassandraEngine {
                 job.item_count
             ))));
         }
-        Ok((restored_count, job.backup_size_bytes.max(restored_size)))
+        Ok(restored_count)
     }
 
     /// The detached restore task: copy, then activate or remove. `heartbeat`
@@ -1302,10 +1374,11 @@ impl CassandraEngine {
     /// aborts it) when the copy ends, and on every other exit from this
     /// function, a panic or cancellation included.
     async fn run_restore_copy(self, job: RestoreJob, heartbeat: JobHeartbeat) {
+        crate::test_hooks::before_legacy_restore_copy(&job.backup_arn).await;
         let outcome = self.copy_backup_into_target(&job, &heartbeat).await;
         drop(heartbeat);
         match outcome {
-            Ok((count, size)) => match self.activate_restore_target(&job, count, size).await {
+            Ok(count) => match self.activate_restore_target(&job).await {
                 Ok(true) => {
                     tracing::info!(
                         "Restored table {} from {} ({count} items); ACTIVE",
@@ -1545,7 +1618,6 @@ impl CassandraEngine {
             table_id,
             backup_arn,
             item_count: backup.item_count,
-            backup_size_bytes: backup.backup_size_bytes,
             key_schema,
             attribute_definitions,
             generation,
@@ -1793,17 +1865,17 @@ impl CassandraEngine {
         let mut keys = Vec::new();
         let mut paging_state = None;
         loop {
-            let mut params = cdrs_tokio::statement::StatementParamsBuilder::new()
-                .with_consistency(Consistency::LocalQuorum)
-                .with_page_size(page_size);
-            if let Some(state) = paging_state.take() {
-                params = params.with_paging_state(state);
-            }
             let failed =
                 |e: cdrs_tokio::error::Error| StorageError::Internal(format!("{WHAT}: {e}"));
             let body = self
                 .session
-                .query_with_params(&scan, params.build())
+                .run_paged(
+                    Stmt::Read,
+                    &scan,
+                    cdrs_tokio::query_values!(),
+                    page_size,
+                    paging_state.take(),
+                )
                 .await
                 .map_err(failed)?
                 .response_body()
@@ -1883,7 +1955,7 @@ impl LegacyBackupReader for CassandraEngine {
                 .and_then(|ms| i64::try_from(ms).ok())
                 .ok_or_else(|| StorageError::Internal(format!("Backup id {id} has no time")))?;
             #[allow(clippy::cast_possible_truncation)]
-            let table_created_at = (table.creation_date_time * 1_000.0) as i64;
+            let table_created_at = (table.creation_date_time.unwrap_or(0.0) * 1_000.0) as i64;
             let billing_mode = definition.billing_mode.as_str();
             let key_schema = serde_json::to_string(&table.key_schema)
                 .map_err(|e| StorageError::Internal(format!("Serialize key schema: {e}")))?;
@@ -1998,7 +2070,8 @@ impl LegacyBackupReader for CassandraEngine {
                         #[allow(clippy::cast_possible_truncation)]
                         let bucket_i32 = bucket as i32;
                         self.session
-                            .query_with_values(
+                            .run(
+                                Stmt::Write,
                                 &insert_item,
                                 cdrs_tokio::query_values!(
                                     backup_arn.as_str(),
@@ -2070,8 +2143,7 @@ impl LegacyBackupReader for CassandraEngine {
             // once its heartbeat is stale, rather than an AVAILABLE backup no
             // listing ever shows.
             let list_rows: Result<(), StorageError> = async {
-                let batch = BatchQueryBuilder::new()
-                    .with_consistency(Consistency::LocalQuorum)
+                let batch = crate::cassandra_util::batch()
                     .add_query(
                         insert_by_account,
                         cdrs_tokio::query_values!(
@@ -2099,7 +2171,7 @@ impl LegacyBackupReader for CassandraEngine {
                         ),
                     );
                 self.session
-                    .batch(
+                    .run_batch(
                         batch
                             .build()
                             .map_err(|e| StorageError::Internal(e.to_string()))?,
@@ -2205,7 +2277,8 @@ impl LegacyBackupReader for CassandraEngine {
                     "SELECT backup_arn FROM {catalog}.backups_by_table WHERE account_id = ? AND table_name = ?"
                 );
                 self.session
-                    .query_with_values(
+                    .run(
+                        Stmt::Read,
                         &query,
                         cdrs_tokio::query_values!(account_id.as_str(), table_name),
                     )
@@ -2215,7 +2288,11 @@ impl LegacyBackupReader for CassandraEngine {
                     "SELECT backup_arn FROM {catalog}.backups_by_account WHERE account_id = ?"
                 );
                 self.session
-                    .query_with_values(&query, cdrs_tokio::query_values!(account_id.as_str()))
+                    .run(
+                        Stmt::Read,
+                        &query,
+                        cdrs_tokio::query_values!(account_id.as_str()),
+                    )
                     .await
             };
             let rows = result
@@ -2421,7 +2498,7 @@ impl LegacyBackupReader for CassandraEngine {
                      heartbeat_at FROM {catalog}.backups_by_arn \
                      WHERE backup_status = ? ALLOW FILTERING"
                 );
-                let rows = crate::cassandra_util::query_rows_quorum::<StorageError>(
+                let rows = crate::cassandra_util::query_rows::<StorageError>(
                     &self.session,
                     &query,
                     cdrs_tokio::query_values!(status),
@@ -2605,19 +2682,18 @@ const LEGACY_KEYS_PAGE: i32 = 1000;
 /// Rows of one item bucket `items` reads per query.
 const LEGACY_ITEMS_PAGE: i32 = 8;
 
-/// The parameters of one page of `items`: the values at consistency `ALL`.
-/// The in-catalog create wrote each bucket row at `ONE`, so a read of fewer
-/// than every replica can miss a row one replica alone holds and end short;
-/// at `ALL` every live replica's rows are merged, and a replica that does
-/// not answer fails the read rather than shortening it
+/// One page of `items`, read at `ALL`. The in-catalog create of an older
+/// version wrote each bucket row at `ONE`, so a read of fewer than every
+/// replica can miss a row that one replica alone holds, and end short. At
+/// `ALL`, every live replica's rows are merged, and a replica that does not
+/// answer fails the read instead of shortening it
 /// ([`legacy_items_read_error`]).
-fn legacy_items_page_params(
+async fn read_items_page<S: crate::cassandra_util::PolicySession>(
+    session: &S,
+    query: &str,
     values: cdrs_tokio::query::QueryValues,
-) -> cdrs_tokio::statement::StatementParams {
-    cdrs_tokio::statement::StatementParamsBuilder::new()
-        .with_consistency(Consistency::All)
-        .with_values(values)
-        .build()
+) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+    session.run(Stmt::ReadAll, query, values).await
 }
 
 /// A failed page read of `items`: a replica that did not answer the read
@@ -2678,24 +2754,22 @@ impl LegacyItemsCursor {
     async fn read_page(&mut self) -> Result<(), StorageError> {
         #[allow(clippy::cast_possible_truncation)]
         let bucket = self.bucket as i32;
-        let rows = self
-            .engine
-            .session
-            .query_with_params(
-                &self.query,
-                legacy_items_page_params(cdrs_tokio::query_values!(
-                    self.backup_arn.as_str(),
-                    bucket,
-                    self.after,
-                    LEGACY_ITEMS_PAGE
-                )),
-            )
-            .await
-            .map_err(|e| legacy_items_read_error(&e))?
-            .response_body()
-            .map_err(|e| StorageError::Internal(format!("Parse backup payload: {e}")))?
-            .into_rows()
-            .unwrap_or_default();
+        let rows = read_items_page(
+            &*self.engine.session,
+            &self.query,
+            cdrs_tokio::query_values!(
+                self.backup_arn.as_str(),
+                bucket,
+                self.after,
+                LEGACY_ITEMS_PAGE
+            ),
+        )
+        .await
+        .map_err(|e| legacy_items_read_error(&e))?
+        .response_body()
+        .map_err(|e| StorageError::Internal(format!("Parse backup payload: {e}")))?
+        .into_rows()
+        .unwrap_or_default();
         let full = rows.len() >= usize::try_from(LEGACY_ITEMS_PAGE).unwrap_or(usize::MAX);
         for row in rows {
             let item_index: i64 = row
@@ -2760,14 +2834,74 @@ fn restore_source_of(backup: &StoredBackup) -> Result<BackupRestoreSource, Stora
 mod tests {
     use super::*;
 
-    /// `items` reads every page at `ALL`, the one level at which a row
-    /// written at `ONE` to one replica cannot be missed by a live read.
-    #[test]
-    fn the_legacy_item_pages_are_read_at_all() {
-        let params =
-            legacy_items_page_params(cdrs_tokio::query_values!("arn", 0_i32, -1_i64, 8_i32));
-        assert_eq!(params.query_params.consistency, Consistency::All);
-        assert!(params.query_params.values.is_some());
+    /// A session that records the kind of each statement and sends nothing.
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<Stmt>>);
+
+    impl Recorder {
+        fn record(
+            &self,
+            kind: Stmt,
+        ) -> std::future::Ready<Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error>>
+        {
+            self.0.lock().expect("the record").push(kind);
+            std::future::ready(Err(cdrs_tokio::error::Error::General(
+                "recorded, not sent".to_owned(),
+            )))
+        }
+    }
+
+    impl crate::cassandra_util::PolicySession for Recorder {
+        fn run<Q: AsRef<str>>(
+            &self,
+            kind: Stmt,
+            _query: Q,
+            _values: cdrs_tokio::query::QueryValues,
+        ) -> impl std::future::Future<
+            Output = Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error>,
+        > + Send {
+            self.record(kind)
+        }
+
+        fn run_paged<Q: AsRef<str>>(
+            &self,
+            kind: Stmt,
+            _query: Q,
+            _values: cdrs_tokio::query::QueryValues,
+            _page_size: i32,
+            _paging_state: Option<cdrs_tokio::types::CBytes>,
+        ) -> impl std::future::Future<
+            Output = Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error>,
+        > + Send {
+            self.record(kind)
+        }
+
+        fn run_batch(
+            &self,
+            _batch: cdrs_tokio::query::QueryBatch,
+        ) -> impl std::future::Future<
+            Output = Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error>,
+        > + Send {
+            std::future::ready(Err(cdrs_tokio::error::Error::General(
+                "recorded, not sent".to_owned(),
+            )))
+        }
+    }
+
+    /// `items` reads every page as `Stmt::ReadAll`, which runs at `ALL`: the
+    /// one level at which a row written at `ONE` to one replica cannot be
+    /// missed by a live read. One node cannot show the level, so this test
+    /// checks the kind that the page read sends.
+    #[tokio::test]
+    async fn the_legacy_item_pages_are_read_at_all() {
+        let session = Recorder::default();
+        let _ = read_items_page(
+            &session,
+            "SELECT item_index, item_data FROM ks.backup_items",
+            cdrs_tokio::query_values!(),
+        )
+        .await;
+        assert_eq!(*session.0.lock().expect("the record"), [Stmt::ReadAll]);
     }
 
     /// A replica that does not answer the read at `ALL` is named, the

@@ -136,11 +136,14 @@ This is the minimal mechanism needed to honor DynamoDB's consistency model. It w
 [Frontend B] ─┘     └→ [Cassandra Node 3]
 ```
 
-- Storage layer maps DynamoDB consistency to native consistency levels.
-  - `ConsistentRead = true` → `QUORUM` or `LOCAL_QUORUM`
-  - `ConsistentRead = false` → `ONE` or `LOCAL_ONE`
+- The Cassandra backend performs every read and write at `LOCAL_QUORUM`, and
+  every lightweight transaction at `LOCAL_SERIAL`. Table reads are therefore
+  strongly consistent, for both DynamoDB consistent and eventually consistent
+  reads, when the clocks of the Cassandra nodes and the ExtendDB hosts are in
+  sync (see "Clock synchronization" in `docs/cassandra-setup.md`).
 - No separate primary/replica distinction — the storage adapter handles it.
-- Suitable for: large-scale deployments, multi-datacenter.
+- Suitable for: large-scale deployments in one datacenter. Multi-datacenter
+  deployments are not supported.
 
 ### Model 5: Multi-Region (Future)
 
@@ -161,7 +164,7 @@ The "No Caching Rule" applies to data-path state: items, query results, throttle
 - Self-induced changes (admin API mutations) propagate **instantly** within a single instance via write-through invalidation hooks. Off-instance changes (multi-frontend, or direct DB writes) are bounded by the configured TTL.
 - The kill switch (`auth.cache.enabled = false`) restores the original "no caching" behavior without restart-triggered code changes.
 
-**Rationale (still valid for the data path):** Multiple frontends sharing a catalog would have stale caches. For data, that's intolerable. For IAM, bounded staleness is the same trade-off real AWS IAM exposes. Cross-frontend invalidation fanout for the IAM cache is designed in [Appendix B of `12-auth-authz-cache.md`](12-auth-authz-cache.md#appendix-b--multi-instance-cache-invalidation-deferred) but not yet implemented; deployments running multiple frontends should treat `auth.cache.ttl_seconds` as the worst-case lag for off-instance IAM mutations.
+**Rationale (still valid for the data path):** Multiple frontends sharing a catalog would have stale caches. For data, that's intolerable. For IAM, bounded staleness is the same trade-off real AWS IAM exposes. Cross-frontend invalidation fanout for the IAM cache is designed in [Appendix B of `12-auth-authz-cache.md`](12-auth-authz-cache.md#appendix-b-multi-instance-cache-invalidation-deferred) but not yet implemented; deployments running multiple frontends should treat `auth.cache.ttl_seconds` as the worst-case lag for off-instance IAM mutations.
 
 ### D2: Consistency Routing Lives in the Storage Adapter
 
@@ -195,13 +198,13 @@ backend = "postgres"
 
 [storage.postgres]
 # Primary connection (writes + strongly consistent reads)
-primary = "postgresql://primary:5432/extenddb"
+primary = "postgresql://extenddb@primary:5432/extenddb"
 
 # Replica connections (eventually consistent reads)
 # If empty, all reads go to primary (Model 2 behavior)
 replicas = [
-    "postgresql://replica1:5432/extenddb",
-    "postgresql://replica2:5432/extenddb",
+    "postgresql://extenddb@replica1:5432/extenddb",
+    "postgresql://extenddb@replica2:5432/extenddb",
 ]
 ```
 

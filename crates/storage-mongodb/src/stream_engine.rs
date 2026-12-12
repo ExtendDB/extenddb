@@ -287,7 +287,7 @@ impl StreamEngine for MongoEngine {
                         { "$match": { "$expr": record_match } },
                         { "$sort": { "sequence_number": 1 } },
                         { "$limit": limit },
-                        { "$project": { "_id": 0, "record_data": 1 } },
+                        { "$project": { "_id": 0, "record_data": 1, "names_escaped": 1 } },
                     ],
                     "as": "records",
                 } },
@@ -297,6 +297,7 @@ impl StreamEngine for MongoEngine {
                     "shard_id": 1,
                     "has_record": { "$ne": [{ "$type": "$records" }, "missing"] },
                     "record_data": "$records.record_data",
+                    "names_escaped": "$records.names_escaped",
                 } },
             ];
             let cursor = self
@@ -496,7 +497,7 @@ impl StreamEngine for MongoEngine {
         account_id: &str,
         stream_arn_val: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         let account_id = account_id.to_owned();
         let stream_arn_val = stream_arn_val.to_owned();
         let shard_id = shard_id.to_owned();
@@ -544,6 +545,18 @@ impl StreamEngine for MongoEngine {
                     .ok()
                     .map(std::borrow::ToOwned::to_owned)
             }))
+        })
+    }
+
+    fn first_sequence_number_at_or_after(
+        &self,
+        shard_id: &str,
+        at_ms: i64,
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+        let shard_id = shard_id.to_owned();
+        Box::pin(async move {
+            self.first_sequence_number_at_or_after_impl(&shard_id, at_ms)
+                .await
         })
     }
 }

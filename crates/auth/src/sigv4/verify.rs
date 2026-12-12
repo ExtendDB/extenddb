@@ -7,8 +7,8 @@
 //! against the signature in the `Authorization` header using constant-time
 //! comparison to prevent timing attacks.
 
-use axum::http::HeaderMap;
 use extenddb_core::error::DynamoDbError;
+use http::HeaderMap;
 
 use super::canonical;
 use super::parse::ParsedAuthorization;
@@ -19,7 +19,7 @@ const MAX_CLOCK_SKEW_SECS: i64 = 15 * 60;
 
 /// The scope complaint for a date that is not the `YYYYMMDD` prefix of
 /// `X-Amz-Date`, with the trailing period and space the service sends.
-const SCOPE_DATE_COMPLAINT: &str =
+pub(crate) const SCOPE_DATE_COMPLAINT: &str =
     "Date in Credential scope does not match YYYYMMDD from ISO-8601 version of date from HTTP. ";
 
 /// Whether the scope `date` is the `YYYYMMDD` prefix of `timestamp`.
@@ -79,18 +79,19 @@ pub fn check_scope(
 /// Verify a `SigV4` signature against the request.
 ///
 /// # Arguments
-/// * `parsed` — The parsed `Authorization` header.
-/// * `secret_key` — The plaintext secret access key.
-/// * `method` — HTTP method (e.g. `POST`).
-/// * `uri_path` — URI path (e.g. `/`).
-/// * `query_string` — Query string (empty for `DynamoDB`).
-/// * `headers` — The full request headers.
-/// * `body` — The request body bytes.
+/// * `parsed` - The parsed `Authorization` header.
+/// * `signing_key` - The `SigV4` signing key of the access key for the
+///   request's scope date, region and service, from the credential cache.
+/// * `method` - HTTP method (e.g. `POST`).
+/// * `uri_path` - URI path (e.g. `/`).
+/// * `query_string` - Query string (empty for `DynamoDB`).
+/// * `headers` - The full request headers.
+/// * `body` - The request body bytes.
 ///
 /// Returns `Ok(())` on success, or an appropriate auth error on failure.
 pub fn verify_signature(
     parsed: &ParsedAuthorization,
-    secret_key: &str,
+    signing_key: &[u8; 32],
     method: &str,
     uri_path: &str,
     query_string: &str,
@@ -141,10 +142,8 @@ pub fn verify_signature(
 
     let sts = canonical::string_to_sign(&timestamp, &scope, &creq);
 
-    // Derive signing key and compute expected signature
-    let signing_key =
-        signing_key::derive_signing_key(secret_key, &parsed.date, &parsed.region, &parsed.service);
-    let expected = signing_key::compute_signature(&signing_key, &sts);
+    // Compute the expected signature under the cached signing key.
+    let expected = signing_key::compute_signature(signing_key, &sts);
 
     // auth H-1: Use InvalidSignatureException for signature mismatches,
     // distinct from UnrecognizedClientException (unknown key).
@@ -161,14 +160,22 @@ pub fn verify_signature(
 ///
 /// Returns the `X-Amz-Date` value, which the caller passes to `check_scope`.
 ///
-/// Returns `UnrecognizedClientException` if the timestamp is missing or out of range.
+/// `ignore_clock_skew` skips the ±15 minute comparison, not the format check.
+///
+/// # Errors
+///
+/// Returns `IncompleteSignature` if the timestamp is missing or unreadable.
+/// Returns `UnrecognizedClientException` if the timestamp is out of range.
 /// Returns `InternalServerError` if the system clock is misconfigured.
-pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> {
+pub fn validate_timestamp(
+    headers: &HeaderMap,
+    ignore_clock_skew: bool,
+) -> Result<String, DynamoDbError> {
     let timestamp = extract_timestamp(headers)?;
 
     // Parse X-Amz-Date: YYYYMMDDTHHMMSSZ
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .ok_or_else(|| DynamoDbError::InternalServerError("server clock error".to_owned()))?;
@@ -178,6 +185,10 @@ pub fn validate_timestamp(headers: &HeaderMap) -> Result<String, DynamoDbError> 
             "Date must be in ISO 8601 basic format (YYYYMMDDTHHMMSSZ)".to_owned(),
         )
     })?;
+
+    if ignore_clock_skew {
+        return Ok(timestamp);
+    }
 
     let skew = (now - request_epoch).abs();
     if skew > MAX_CLOCK_SKEW_SECS {
@@ -226,15 +237,15 @@ fn parse_iso8601_basic(s: &str) -> Option<i64> {
     Some(days * 86400 + hour * 3600 + min * 60 + sec)
 }
 
-/// Constant-time byte comparison to prevent timing attacks, through AWS-LC's
-/// `CRYPTO_memcmp` (`aws_lc_rs::constant_time::verify_slices_are_equal`).
+/// Constant-time byte comparison to prevent timing attacks, through the shared
+/// crypto module (AWS-LC's `CRYPTO_memcmp` on the server, `subtle` on wasm).
 ///
 /// The comparison of the contents is constant time; the length check is not.
 /// Inputs of different lengths return `false` at once, which reveals whether
 /// the lengths match. Callers compare against values of a fixed length that
 /// is not secret: hex-encoded signatures (always 64 bytes) and session tokens.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
+    extenddb_core::crypto::constant_time_eq(a, b)
 }
 
 #[cfg(test)]
@@ -259,6 +270,14 @@ mod tests {
         assert!(parse_iso8601_basic("2026-04-15T12:00:00Z").is_none());
         assert!(parse_iso8601_basic("20260415T12000Z").is_none());
         assert!(parse_iso8601_basic("").is_none());
+    }
+
+    #[test]
+    fn validate_timestamp_rejects_an_unreadable_date_with_skew_ignored() {
+        assert!(matches!(
+            validate_timestamp(&make_headers("20210101T000000z"), true),
+            Err(DynamoDbError::IncompleteSignature(_))
+        ));
     }
 
     #[test]
@@ -308,7 +327,7 @@ mod tests {
     fn reject_wrong_service_in_scope() {
         let parsed = make_parsed("s3", "20260415", "content-type;host;x-amz-date");
         let headers = make_headers("20260415T120000Z");
-        let err = verify_signature(&parsed, "secret", "POST", "/", "", &headers, b"{}");
+        let err = verify_signature(&parsed, &key(SECRET), "POST", "/", "", &headers, b"{}");
         match err {
             Err(DynamoDbError::InvalidSignatureException(msg)) => {
                 assert!(msg.contains("dynamodb"), "Expected 'dynamodb' in: {msg}");
@@ -322,7 +341,7 @@ mod tests {
     fn reject_scope_date_mismatch() {
         let parsed = make_parsed("dynamodb", "20260414", "content-type;host;x-amz-date");
         let headers = make_headers("20260415T120000Z");
-        let err = verify_signature(&parsed, "secret", "POST", "/", "", &headers, b"{}");
+        let err = verify_signature(&parsed, &key(SECRET), "POST", "/", "", &headers, b"{}");
         match err {
             Err(DynamoDbError::InvalidSignatureException(msg)) => {
                 assert_eq!(msg, SCOPE_DATE_COMPLAINT);
@@ -377,7 +396,7 @@ mod tests {
             now.second(),
         );
         let headers = make_headers(&value);
-        assert_eq!(validate_timestamp(&headers).unwrap(), value);
+        assert_eq!(validate_timestamp(&headers, false).unwrap(), value);
     }
 
     /// CB-6: Reject SignedHeaders missing "host".
@@ -385,7 +404,7 @@ mod tests {
     fn reject_missing_host_in_signed_headers() {
         let parsed = make_parsed("dynamodb", "20260415", "content-type;x-amz-date");
         let headers = make_headers("20260415T120000Z");
-        let err = verify_signature(&parsed, "secret", "POST", "/", "", &headers, b"{}");
+        let err = verify_signature(&parsed, &key(SECRET), "POST", "/", "", &headers, b"{}");
         match err {
             Err(DynamoDbError::InvalidSignatureException(msg)) => {
                 assert!(msg.contains("Host"), "Expected 'Host' in message: {msg}");
@@ -413,10 +432,17 @@ mod tests {
             "20260415/us-east-1/dynamodb/aws4_request",
             &creq,
         );
-        let key = signing_key::derive_signing_key(SECRET, "20260415", "us-east-1", "dynamodb");
         let mut parsed = make_parsed("dynamodb", "20260415", signed);
-        parsed.signature = signing_key::compute_signature(&key, &sts);
-        match verify_signature(&parsed, SECRET, "POST", "/", "", &headers, SIGNED_BODY) {
+        parsed.signature = signing_key::compute_signature(&key(SECRET), &sts);
+        match verify_signature(
+            &parsed,
+            &key(SECRET),
+            "POST",
+            "/",
+            "",
+            &headers,
+            SIGNED_BODY,
+        ) {
             Err(DynamoDbError::InvalidSignatureException(msg)) => {
                 assert!(
                     msg.starts_with("The request signature we calculated does not match"),
@@ -434,7 +460,15 @@ mod tests {
         let parsed = make_parsed("dynamodb", "20260415", "content-type;host;x-amz-date");
         let headers = make_headers("20260415T120000Z");
         // Wrong secret → wrong signature → InvalidSignatureException
-        let err = verify_signature(&parsed, "wrong-secret", "POST", "/", "", &headers, b"{}");
+        let err = verify_signature(
+            &parsed,
+            &key("wrong-secret"),
+            "POST",
+            "/",
+            "",
+            &headers,
+            b"{}",
+        );
         match err {
             Err(DynamoDbError::InvalidSignatureException(msg)) => {
                 assert!(
@@ -459,10 +493,14 @@ mod tests {
             "20260415/us-east-1/dynamodb/aws4_request",
             &creq,
         );
-        let key = signing_key::derive_signing_key(SECRET, "20260415", "us-east-1", "dynamodb");
         let mut parsed = make_parsed("dynamodb", "20260415", signed_headers);
-        parsed.signature = signing_key::compute_signature(&key, &sts);
+        parsed.signature = signing_key::compute_signature(&key(SECRET), &sts);
         parsed
+    }
+
+    /// The signing key of `secret` for the scope every test here signs with.
+    fn key(secret: &str) -> zeroize::Zeroizing<[u8; 32]> {
+        signing_key::derive_signing_key(secret, "20260415", "us-east-1", "dynamodb")
     }
 
     fn assert_signature_mismatch(result: Result<(), DynamoDbError>) {
@@ -481,7 +519,16 @@ mod tests {
     fn correctly_signed_body_verifies() {
         let headers = make_headers("20260415T120000Z");
         let parsed = sign(&headers, "content-type;host;x-amz-date", SIGNED_BODY);
-        verify_signature(&parsed, SECRET, "POST", "/", "", &headers, SIGNED_BODY).unwrap();
+        verify_signature(
+            &parsed,
+            &key(SECRET),
+            "POST",
+            "/",
+            "",
+            &headers,
+            SIGNED_BODY,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -490,7 +537,7 @@ mod tests {
         let parsed = sign(&headers, "content-type;host;x-amz-date", SIGNED_BODY);
         assert_signature_mismatch(verify_signature(
             &parsed,
-            SECRET,
+            &key(SECRET),
             "POST",
             "/",
             "",
@@ -513,10 +560,19 @@ mod tests {
         let signed = "content-type;host;x-amz-content-sha256;x-amz-date";
         let parsed = sign(&headers, signed, SIGNED_BODY);
         // Sanity: the same request with the signed body verifies.
-        verify_signature(&parsed, SECRET, "POST", "/", "", &headers, SIGNED_BODY).unwrap();
+        verify_signature(
+            &parsed,
+            &key(SECRET),
+            "POST",
+            "/",
+            "",
+            &headers,
+            SIGNED_BODY,
+        )
+        .unwrap();
         assert_signature_mismatch(verify_signature(
             &parsed,
-            SECRET,
+            &key(SECRET),
             "POST",
             "/",
             "",
@@ -533,6 +589,15 @@ mod tests {
         let mut headers = make_headers("20260415T120000Z");
         headers.insert("x-amz-content-sha256", "0".repeat(64).parse().unwrap());
         let parsed = sign(&headers, "content-type;host;x-amz-date", SIGNED_BODY);
-        verify_signature(&parsed, SECRET, "POST", "/", "", &headers, SIGNED_BODY).unwrap();
+        verify_signature(
+            &parsed,
+            &key(SECRET),
+            "POST",
+            "/",
+            "",
+            &headers,
+            SIGNED_BODY,
+        )
+        .unwrap();
     }
 }

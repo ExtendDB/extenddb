@@ -33,6 +33,10 @@ pub struct Advice<'a> {
     /// store wherever it runs and whatever `extenddb.toml` the directory
     /// holds.
     pub assignment: Option<&'a str>,
+    /// The message is a server's refusal: for a catalog behind the binary
+    /// it also names `serve --migrate`, which applies the migrations at
+    /// startup.
+    pub serving: bool,
 }
 
 impl Advice<'_> {
@@ -101,6 +105,7 @@ pub struct AdviceFor {
     backup: String,
     config: Option<String>,
     assignment: Option<String>,
+    serving: bool,
 }
 
 impl AdviceFor {
@@ -133,7 +138,15 @@ impl AdviceFor {
                     })
                 })
                 .and_then(|m| m.location_assignment(target)),
+            serving: false,
         }
+    }
+
+    /// The advice for a server's refusal ([`Advice::serving`]).
+    #[must_use]
+    pub fn for_server(mut self) -> Self {
+        self.serving = true;
+        self
     }
 
     /// The advice, borrowing these values.
@@ -145,6 +158,7 @@ impl AdviceFor {
             backup: &self.backup,
             config: self.config.as_deref(),
             assignment: self.assignment.as_deref(),
+            serving: self.serving,
         }
     }
 }
@@ -168,20 +182,24 @@ pub fn status_message(status: &CatalogStatus, advice: &Advice<'_>) -> String {
                     "Stop the server.",
                 ),
                 (None, None) => (
-                    "the catalog has no migration ledger (a release before 1.0 created it)"
+                    "the catalog has no migration ledger (a release before 0.1.15 created it)"
                         .to_owned(),
-                    "Stop every server that uses this catalog: a server of a release before 1.0 \
+                    "Stop every server that uses this catalog: a server of a release before 0.1.15 \
                      is not detected while it runs.",
                 ),
             };
-            format!(
+            let mut message = format!(
                 "{at}, and ExtendDB {release} needs migration {latest}.\n{}\n{stop}\n{backup}, \
                  then run:\n{}",
                 pending_line(pending),
                 advice.command("--yes"),
                 release = advice.release,
                 backup = capitalized(advice.backup),
-            )
+            );
+            if advice.serving {
+                message.push_str("\nor start this server with --migrate.");
+            }
+            message
         }
         // `init --config <file>` refuses a config file that exists, and this
         // catalog was found through one, so the command is named alone.
@@ -208,8 +226,8 @@ pub fn status_message(status: &CatalogStatus, advice: &Advice<'_>) -> String {
              recorded it, or restore the backup taken before it ran."
         ),
         CatalogStatus::WrittenByOlderRelease { trace } => format!(
-            "a release before 1.0 wrote to this catalog after it was migrated ({trace}).\nStop \
-             every server of a release before 1.0, then run:\n{}",
+            "a release before 0.1.15 wrote to this catalog after it was migrated ({trace}).\nStop \
+             every server of a release before 0.1.15, then run:\n{}",
             advice.command("--yes --reconverge")
         ),
         CatalogStatus::AheadIncompatible { .. } => format!(
@@ -291,7 +309,7 @@ pub fn stores_label(pending: &Pending, stores: usize) -> String {
 
 /// `Pending (all breaking): 2 name (catalog), ...`, or each kind beside its
 /// migration when the kinds differ.
-fn pending_line(pending: &[Pending]) -> String {
+pub(crate) fn pending_line(pending: &[Pending]) -> String {
     let groups = grouped(pending);
     let same = groups.windows(2).all(|w| w[0].0.kind == w[1].0.kind);
     let items: Vec<String> = groups
@@ -317,7 +335,7 @@ mod quoting_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{Advice, error_message, status_message};
+    use super::{Advice, RELEASED_THROUGH, error_message, status_message};
     use crate::migrations::{
         AppliedStep, CatalogStatus, Kind, MigrationError, MigrationId, Outcome, Pending, RunReport,
         StoreKind,
@@ -329,6 +347,7 @@ mod tests {
         backup: "back up the SQLite database file /var/lib/extenddb/extenddb.sqlite",
         config: Some("/etc/extenddb/extenddb.toml"),
         assignment: None,
+        serving: false,
     };
 
     fn pending(kind: Kind) -> Vec<Pending> {
@@ -372,6 +391,48 @@ mod tests {
             message.ends_with("  extenddb migrate --config /etc/extenddb/extenddb.toml --yes"),
             "{message}"
         );
+    }
+
+    /// A server's refusal of a catalog behind it ends with the other way to
+    /// apply the migrations, starting the server with `--migrate`. `migrate`
+    /// and `verify` print the same message without that line.
+    #[test]
+    fn a_server_refusing_a_catalog_behind_it_names_migrate() {
+        let status = CatalogStatus::Behind {
+            version: Some(1),
+            pending: pending(Kind::Breaking),
+        };
+        let serving = Advice {
+            serving: true,
+            ..ADVICE
+        };
+        let message = status_message(&status, &serving);
+        assert!(
+            message.ends_with(
+                "\n  extenddb migrate --config /etc/extenddb/extenddb.toml --yes\nor start this \
+                 server with --migrate."
+            ),
+            "{message}"
+        );
+        assert!(!status_message(&status, &ADVICE).contains("--migrate"));
+        // Only a catalog behind the binary can be migrated at startup: every
+        // other refusal is the same for a server.
+        let attention = CatalogStatus::NeedsAttention {
+            items: vec!["migration 2: a collision".to_owned()],
+        };
+        assert_eq!(
+            status_message(&attention, &serving),
+            status_message(&attention, &ADVICE)
+        );
+        let shown = super::AdviceFor::new(
+            "1.0.1",
+            "/srv/x.sqlite".to_owned(),
+            None,
+            &crate::migrations::Target::at("/srv/x.sqlite"),
+            Some("/etc/extenddb/extenddb.toml"),
+        );
+        assert!(!shown.advice().serving);
+        assert!(shown.for_server().advice().serving);
     }
 
     #[test]
@@ -544,42 +605,45 @@ mod tests {
 
     #[test]
     fn each_refusal_names_its_command() {
+        let changed = |id| CatalogStatus::Changed {
+            id,
+            store_name: "db".to_owned(),
+            recorded: "a".to_owned(),
+            expected: "b".to_owned(),
+        };
+        let unreleased = RELEASED_THROUGH + 1;
         let cases = [
             (
                 CatalogStatus::Uninitialized,
-                "create it with 'extenddb init'",
+                "create it with 'extenddb init'".to_owned(),
             ),
             (
                 CatalogStatus::WrittenByOlderRelease {
                     trace: "catalog_version is 0.0.4".to_owned(),
                 },
-                "--yes --reconverge",
+                "--yes --reconverge".to_owned(),
             ),
             (
                 CatalogStatus::NeedsAttention {
                     items: vec!["migration 2 resource_tag_condition_keys: a collision".to_owned()],
                 },
-                "  migration 2 resource_tag_condition_keys: a collision",
+                "  migration 2 resource_tag_condition_keys: a collision".to_owned(),
             ),
+            (changed(unreleased), format!("--forget {unreleased}")),
             (
-                CatalogStatus::Changed {
-                    id: 4,
-                    store_name: "db".to_owned(),
-                    recorded: "a".to_owned(),
-                    expected: "b".to_owned(),
-                },
-                "--forget 4",
+                changed(RELEASED_THROUGH),
+                "run the ExtendDB release that recorded it".to_owned(),
             ),
             (
                 CatalogStatus::AheadIncompatible {
                     unknown: vec![(9, "later".to_owned())],
                 },
-                "ExtendDB 1.0.1 cannot use it",
+                "ExtendDB 1.0.1 cannot use it".to_owned(),
             ),
         ];
         for (status, expected) in cases {
             let message = status_message(&status, &ADVICE);
-            assert!(message.contains(expected), "{status:?}: {message}");
+            assert!(message.contains(&expected), "{status:?}: {message}");
             assert!(
                 !message.contains("--pg-pass") && !message.contains("password"),
                 "{message}"

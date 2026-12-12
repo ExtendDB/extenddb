@@ -34,6 +34,13 @@ const TTL_SWEEP_RENEW_EVERY: usize = 64;
 /// Rows drained per cleanup pass for a retired generation. Cleanup is retried
 /// every cycle until the generation is empty, so this only bounds one pass.
 const DRAIN_BATCH_SIZE: usize = 100;
+/// How long this server holds the REMOVE number that a stopped attempt's queue
+/// row saved, counted from the last attempt on this server: twice the 900 s
+/// sweep lease, so the retry that runs once the lease lapses still finds the
+/// number held. When another server runs the retry, GetRecords on this server
+/// returns no record of that shard above the number for this time after the
+/// last attempt here.
+const SAVED_REMOVE_HOLD: Duration = Duration::from_secs(2 * 900);
 /// Interval between full audits of a TTL-enabled table's expiration queue.
 ///
 /// The audit is a paged base-table scan, so it is priced like the enable
@@ -296,7 +303,7 @@ pub async fn reconcile_pending_older_than(
                     };
 
                     let reconcile = match storage
-                        .fetch_table_key_info_quorum(&account_id, &table_name)
+                        .fetch_table_key_info(&account_id, &table_name)
                         .await
                     {
                         Ok(key_info) if key_info.table_id == table_id => {
@@ -325,7 +332,7 @@ pub async fn reconcile_pending_older_than(
                         "DELETE FROM {keyspace}.ttl_reconcile_pending \
                      WHERE worker_partition = ? AND id = ?"
                     );
-                    if let Err(error) = crate::cassandra_util::execute_quorum::<StorageError>(
+                    if let Err(error) = crate::cassandra_util::execute::<StorageError>(
                         &storage.session,
                         &delete,
                         cdrs_tokio::query_values!(
@@ -378,7 +385,7 @@ pub async fn reconcile_inflight_repairs_once(
     let mut observed = 0usize;
     let mut processed = 0usize;
     for keyspace in crate::workers::list_account_keyspaces(storage).await? {
-        let registry = match crate::cassandra_util::query_rows_quorum(
+        let registry = match crate::cassandra_util::query_rows(
             &storage.session,
             &format!("SELECT worker_partition FROM {keyspace}.ttl_repair_inflight_partitions"),
             cdrs_tokio::query::QueryValues::SimpleValues(Vec::new()),
@@ -433,7 +440,7 @@ pub async fn reconcile_inflight_repairs_once(
                  FROM {keyspace}.ttl_repair_inflight \
                  WHERE worker_partition = ? AND repair_id <= ? LIMIT 256"
             );
-            let mut rows = match crate::cassandra_util::query_rows_quorum::<StorageError>(
+            let mut rows = match crate::cassandra_util::query_rows::<StorageError>(
                 &storage.session,
                 &page_query,
                 cdrs_tokio::query_values!(partition, cursor_bytes.clone()),
@@ -452,7 +459,7 @@ pub async fn reconcile_inflight_repairs_once(
             let exhausted_forward = rows.len() < 256;
             if exhausted_forward {
                 let remaining = 256 - rows.len();
-                match crate::cassandra_util::query_rows_quorum::<StorageError>(
+                match crate::cassandra_util::query_rows::<StorageError>(
                     &storage.session,
                     &wrap_query,
                     cdrs_tokio::query_values!(partition, cursor_bytes),
@@ -540,7 +547,7 @@ pub async fn reconcile_inflight_repairs_once(
                 };
 
                 let (reconcile, terminal) = match storage
-                    .fetch_table_key_info_quorum(&account_id, &table_name)
+                    .fetch_table_key_info(&account_id, &table_name)
                     .await
                 {
                     Ok(key_info) if key_info.table_id == table_id => {
@@ -576,19 +583,18 @@ pub async fn reconcile_inflight_repairs_once(
                                 "DELETE FROM {keyspace}.ttl_repair_inflight \
                                  WHERE worker_partition = ? AND repair_id = ?"
                             );
-                            if let Err(error) =
-                                crate::cassandra_util::execute_quorum::<StorageError>(
-                                    &storage.session,
-                                    &delete,
-                                    cdrs_tokio::query_values!(
-                                        partition,
-                                        cdrs_tokio::types::value::Bytes::new(
-                                            repair_id.as_bytes().to_vec()
-                                        )
-                                    ),
-                                    "retire obsolete TTL repair inflight marker",
-                                )
-                                .await
+                            if let Err(error) = crate::cassandra_util::execute::<StorageError>(
+                                &storage.session,
+                                &delete,
+                                cdrs_tokio::query_values!(
+                                    partition,
+                                    cdrs_tokio::types::value::Bytes::new(
+                                        repair_id.as_bytes().to_vec()
+                                    )
+                                ),
+                                "retire obsolete TTL repair inflight marker",
+                            )
+                            .await
                             {
                                 tracing::warn!(
                                     "TTL worker: obsolete inflight marker cleanup failed: {error}"
@@ -683,6 +689,7 @@ pub(crate) async fn drain_retired_generation(
         }
 
         if row.state == TtlWorkState::ClaimAborting {
+            release_saved_number(storage, &key_info, &work_data);
             storage.release_ttl_claim(&key_info, &key, work_id).await?;
             let _ = crate::data::ttl::abort_claimed_ttl_work(
                 storage,
@@ -704,6 +711,7 @@ pub(crate) async fn drain_retired_generation(
                     "retired TTL EFFECTS_APPLYING work lost its sealed owner".to_owned(),
                 ));
             }
+            keep_saved_number(storage, &key_info, &work_data);
             storage
                 .apply_ttl_delete_effects(
                     &key_info,
@@ -713,6 +721,7 @@ pub(crate) async fn drain_retired_generation(
                     work_data.stream.as_ref(),
                 )
                 .await?;
+            release_saved_number(storage, &key_info, &work_data);
             if !crate::data::ttl::mark_ttl_effects_applied(
                 storage,
                 &account_keyspace,
@@ -817,6 +826,44 @@ pub async fn retry_pending_indexes(storage: &CassandraEngine) {
     }
 }
 
+/// The shard and number of the REMOVE record that `work_data` saved.
+fn saved_remove_number(
+    key_info: &extenddb_core::types::TableKeyInfo,
+    work_data: &crate::data::ttl::TtlWorkData,
+) -> Option<(String, String)> {
+    let plan = work_data.stream.as_ref()?;
+    let shard =
+        crate::stream_util::record_shard_id(&key_info.table_id, key_info, &work_data.old_item);
+    Some((shard, plan.sequence_number.clone()))
+}
+
+/// Hold the REMOVE number `work_data` saved after this attempt returns or is
+/// dropped: a later attempt stores the record at that number. It stays held
+/// until an attempt on this server stores the record or aborts the work, or
+/// [`SAVED_REMOVE_HOLD`] after the last attempt on this server.
+fn keep_saved_number(
+    storage: &CassandraEngine,
+    key_info: &extenddb_core::types::TableKeyInfo,
+    work_data: &crate::data::ttl::TtlWorkData,
+) {
+    if let Some((shard, number)) = saved_remove_number(key_info, work_data) {
+        let until = std::time::Instant::now() + SAVED_REMOVE_HOLD;
+        crate::stream_util::keep_sequence(&storage.hlc, &shard, &number, until);
+    }
+}
+
+/// Stop holding the REMOVE number `work_data` saved: the record is stored, or
+/// the work is aborted and stores none.
+fn release_saved_number(
+    storage: &CassandraEngine,
+    key_info: &extenddb_core::types::TableKeyInfo,
+    work_data: &crate::data::ttl::TtlWorkData,
+) {
+    if let Some((shard, number)) = saved_remove_number(key_info, work_data) {
+        crate::stream_util::release_sequence(&storage.hlc, &shard, &number);
+    }
+}
+
 async fn process_ttl_work_row(
     storage: &CassandraEngine,
     key_info: &extenddb_core::types::TableKeyInfo,
@@ -828,6 +875,10 @@ async fn process_ttl_work_row(
     let account_keyspace = storage.account_keyspace(&key_info.account_id);
     let key: extenddb_core::types::Item = serde_json::from_str(&work.entry.key_data)
         .map_err(|error| StorageError::Internal(format!("Parse TTL work key: {error}")))?;
+    // The REMOVE record's number, taken below for pending work, counts as
+    // unstored until this call returns, and after it once the queue row saved
+    // it (`keep_saved_number`).
+    let mut _stream_unstored = None;
 
     if work.state == TtlWorkState::Pending {
         let Some(current) = storage.get_item_quorum(key_info, &key).await? else {
@@ -872,15 +923,19 @@ async fn process_ttl_work_row(
             .and_then(|specification| {
                 if specification.stream_enabled {
                     specification.stream_view_type.map(|view_type| {
-                        let (sequence_number, created_at_ms) = storage
-                            .hlc
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .generate_with_created_at();
+                        let (identity, unstored) = crate::stream_util::take_sequence(
+                            &storage.hlc,
+                            &crate::stream_util::record_shard_id(
+                                &key_info.table_id,
+                                key_info,
+                                &current,
+                            ),
+                        );
+                        _stream_unstored = Some(unstored);
                         TtlStreamPlan {
-                            event_id: uuid::Uuid::new_v4().to_string(),
-                            sequence_number,
-                            created_at_ms,
+                            event_id: identity.event_id,
+                            sequence_number: identity.sequence_number,
+                            created_at_ms: identity.created_at_ms,
                             region: storage.region.clone(),
                             view_type,
                         }
@@ -895,6 +950,7 @@ async fn process_ttl_work_row(
             delete_timestamp_ms: chrono::Utc::now().timestamp_millis(),
             stream,
         };
+        crate::test_hooks::before_ttl_claim(&key_info.account_id).await;
         if !crate::data::ttl::claim_ttl_work(
             storage,
             &account_keyspace,
@@ -923,8 +979,17 @@ async fn process_ttl_work_row(
             "TTL work missing work_data".to_owned(),
         ));
     };
+    // This attempt or a later one stores the record at the number the row
+    // saved, so the number stays held if this attempt stops first.
+    if matches!(
+        work.state,
+        TtlWorkState::Claimed | TtlWorkState::EffectsApplying
+    ) {
+        keep_saved_number(storage, key_info, work_data);
+    }
 
     if work.state == TtlWorkState::ClaimAborting {
+        release_saved_number(storage, key_info, work_data);
         storage.release_ttl_claim(key_info, &key, work_id).await?;
         let _ = crate::data::ttl::abort_claimed_ttl_work(
             storage,
@@ -961,6 +1026,7 @@ async fn process_ttl_work_row(
                     return Ok(false);
                 }
                 work.state = TtlWorkState::ClaimAborting;
+                release_saved_number(storage, key_info, work_data);
                 storage.release_ttl_claim(key_info, &key, work_id).await?;
                 if crate::data::ttl::abort_claimed_ttl_work(
                     storage,
@@ -990,6 +1056,7 @@ async fn process_ttl_work_row(
                     return Ok(false);
                 }
                 work.state = TtlWorkState::ClaimAborting;
+                release_saved_number(storage, key_info, work_data);
                 storage.release_ttl_claim(key_info, &key, work_id).await?;
                 let _ = crate::data::ttl::abort_claimed_ttl_work(
                     storage,
@@ -1084,6 +1151,7 @@ async fn process_ttl_work_row(
                 work_data.stream.as_ref(),
             )
             .await?;
+        release_saved_number(storage, key_info, work_data);
         if !crate::data::ttl::mark_ttl_effects_applied(
             storage,
             &account_keyspace,

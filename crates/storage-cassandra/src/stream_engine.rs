@@ -3,6 +3,8 @@
 
 //! `StreamEngine` trait implementation for `CassandraEngine`.
 
+use crate::cassandra_util::PolicySession as _;
+use crate::cassandra_util::Stmt;
 use cdrs_tokio::types::IntoRustByName;
 use extenddb_core::types::{StreamDescription, StreamRecord, StreamSummary};
 use extenddb_storage::StreamEngine;
@@ -23,7 +25,10 @@ impl CassandraEngine {
     /// (embedded in the shard ID) via the secondary index on `tables.table_id`.
     ///
     /// Shard ID format: `shardId-{table_id}-{index:012}`
-    async fn account_keyspace_for_shard(&self, shard_id: &str) -> Result<String, StorageError> {
+    pub(crate) async fn account_keyspace_for_shard(
+        &self,
+        shard_id: &str,
+    ) -> Result<String, StorageError> {
         // Strip "shardId-" prefix and trailing "-{12 digits}" to get table_id.
         let without_prefix = shard_id.strip_prefix("shardId-").ok_or_else(|| {
             StorageError::Internal(format!("Invalid shard_id format: {shard_id}"))
@@ -39,7 +44,7 @@ impl CassandraEngine {
         let query = format!("SELECT account_id FROM {catalog_keyspace}.tables WHERE table_id = ?");
         let result = self
             .session
-            .query_with_values(&query, cdrs_tokio::query_values!(table_id))
+            .run(Stmt::Read, &query, cdrs_tokio::query_values!(table_id))
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
@@ -79,7 +84,7 @@ impl StreamEngine for CassandraEngine {
         })
     }
 
-    #[allow(unused_variables)] // `after` is used in query_with_values below
+    #[allow(unused_variables)] // `after` is used in the records read below
     fn get_stream_records(
         &self,
         account_id: &str,
@@ -118,14 +123,19 @@ impl StreamEngine for CassandraEngine {
             };
             let keyspace = self.account_keyspace_for(&account_id);
             let physical = physical_shard_id(&table.table_id, &shard_id);
+            // Taken before the records read starts: a number this server
+            // takes later is above it.
+            let read_limit = crate::stream_util::read_limit(&self.hlc, &physical);
 
             let shard_query = format!(
                 "SELECT table_id, starting_sequence_number, ending_sequence_number \
                  FROM {keyspace}.stream_shards WHERE shard_id = ?"
             );
-            let shard_read = self
-                .session
-                .query_with_values(&shard_query, cdrs_tokio::query_values!(shard_id.as_str()));
+            let shard_read = self.session.run(
+                Stmt::Read,
+                &shard_query,
+                cdrs_tokio::query_values!(shard_id.as_str()),
+            );
 
             let query = if after_sequence.is_some() {
                 format!(
@@ -143,14 +153,19 @@ impl StreamEngine for CassandraEngine {
             let records_read = async {
                 if let Some(ref after) = after_sequence {
                     self.session
-                        .query_with_values(
+                        .run(
+                            Stmt::Read,
                             &query,
                             cdrs_tokio::query_values!(physical.as_str(), after.as_str()),
                         )
                         .await
                 } else {
                     self.session
-                        .query_with_values(&query, cdrs_tokio::query_values!(physical.as_str()))
+                        .run(
+                            Stmt::Read,
+                            &query,
+                            cdrs_tokio::query_values!(physical.as_str()),
+                        )
                         .await
                 }
             };
@@ -208,7 +223,8 @@ impl StreamEngine for CassandraEngine {
             // to the start are an earlier stream's and are skipped, and when no
             // row of the shard follows them the next iterator starts at the
             // shard's start. The rows past a closed shard's end are a later
-            // stream's.
+            // stream's. The rows from the read limit on wait for a later call:
+            // a write of this server can still store a record below them.
             let mut records: Vec<StreamRecord> = Vec::new();
             let mut skipped_to_start = false;
             for row in rows {
@@ -218,6 +234,9 @@ impl StreamEngine for CassandraEngine {
                 if sequence <= range.after {
                     skipped_to_start = true;
                     continue;
+                }
+                if sequence >= read_limit {
+                    break;
                 }
                 if range.until.as_ref().is_some_and(|until| sequence > *until) {
                     break;
@@ -349,7 +368,7 @@ impl StreamEngine for CassandraEngine {
         account_id: &str,
         stream_arn: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         let account_id = account_id.to_string();
         let stream_arn = stream_arn.to_string();
         let shard_id = shard_id.to_string();
@@ -382,6 +401,18 @@ impl StreamEngine for CassandraEngine {
             let keyspace = self.account_keyspace_for_shard(&shard_id).await?;
             let range = self.shard_range(&keyspace, &shard_id).await?;
             self.last_sequence_in(&keyspace, &range).await
+        })
+    }
+
+    fn first_sequence_number_at_or_after(
+        &self,
+        shard_id: &str,
+        at_ms: i64,
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+        let shard_id = shard_id.to_owned();
+        Box::pin(async move {
+            self.first_sequence_number_at_or_after_impl(&shard_id, at_ms)
+                .await
         })
     }
 }

@@ -4,12 +4,9 @@
 //! Shared parsing utilities for condition and update expression parsers.
 
 use super::ast::PathElement;
-use super::tokenizer::{SYNTAX_ERROR, Token, syntax_error};
+use super::tokenizer::{Token, syntax_error};
 use super::update_parser::token_display_text;
 use crate::error::DynamoDbError;
-
-/// The start of Amazon DynamoDB's refusal of a list index out of range.
-const RANGE_REFUSAL: &str = "List index is not within the allowable range; index: ";
 
 /// Parse a document path from a token stream.
 ///
@@ -92,15 +89,9 @@ pub fn check_list_indexes(tokens: &[Token]) -> Result<(), DynamoDbError> {
     })
 }
 
+/// Amazon DynamoDB's refusal of a list index out of range.
 pub(crate) fn list_index_range_refusal(index: &str) -> String {
-    format!("{RANGE_REFUSAL}[{index}]")
-}
-
-/// Whether `body`, the text after the `Invalid ...Expression:` label of a
-/// parse error, is a refusal of a list index: [`check_list_indexes`], or the
-/// syntax error of a leading zero, the one syntax error `parse_path` gives.
-pub fn is_list_index_refusal(body: &str) -> bool {
-    body.starts_with(RANGE_REFUSAL) || body.starts_with(SYNTAX_ERROR)
+    format!("List index is not within the allowable range; index: [{index}]")
 }
 
 /// The syntax error of a list index of two or more digits that starts with

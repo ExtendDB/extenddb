@@ -34,6 +34,11 @@ const RUNTIME_KEYS: &[(&str, Option<&str>)] = &[
     ("data_database_name", None),
     ("index_propagation_delay_ms", None),
     ("log_level", Some("info")),
+    #[cfg(feature = "search-inequality-filters")]
+    (
+        extenddb_core::settings_keys::SEARCH_INEQUALITY_FILTERS,
+        Some(extenddb_core::settings_keys::SEARCH_INEQUALITY_FILTERS_DEFAULT),
+    ),
     ("sqlx_log_level", Some("warn")),
     ("throttling_enabled", Some("false")),
 ];
@@ -65,7 +70,7 @@ pub async fn settings_page(State(state): State<Arc<ConsoleState>>, headers: Head
     // --- Static configuration from .toml ---
     let mut toml_table = String::from(
         "<h2>Static Configuration (toml)</h2>\
-         <p style=\"font-size:0.85rem;color:#666\">Loaded at startup. Requires restart to change.</p>\
+         <p class=\"con-note\">Loaded at startup. Requires restart to change.</p>\
          <table><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>",
     );
     if state.config_entries.is_empty() {
@@ -100,7 +105,7 @@ pub async fn settings_page(State(state): State<Arc<ConsoleState>>, headers: Head
 
     let mut runtime_table = String::from(
         "<h2>Runtime Settings</h2>\
-         <p style=\"font-size:0.85rem;color:#666\">\
+         <p class=\"con-note\">\
          Change with <code>extenddb settings set &lt;key&gt; &lt;value&gt;</code>. \
          Takes effect without restart.</p>\
          <table><thead><tr><th>Key</th><th>Value</th><th>Source</th></tr></thead><tbody>",
@@ -125,7 +130,7 @@ pub async fn settings_page(State(state): State<Arc<ConsoleState>>, headers: Head
             html::escape(&value)
         };
         let source_class = if source == "default" {
-            " style=\"color:#999\""
+            " class=\"con-muted\""
         } else {
             ""
         };

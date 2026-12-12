@@ -17,23 +17,25 @@ use serde_json::Value;
 
 use super::ManagementState;
 use super::auth::authenticate_admin;
-use super::crypto::{
-    encrypt_secret, generate_secret_key, generate_session_key_id, generate_session_token,
-};
+use super::crypto::{generate_secret_key, generate_session_key_id, generate_session_token};
 use extenddb_auth::policy::arn_value::{
     fail_closed_trust_arn_value, invalid_trust_arn_value, trust_arn_value_message,
 };
 use extenddb_auth::policy::condition::{ConditionMatch, evaluate_statement_conditions};
 use extenddb_auth::policy::context::AssumeRoleContext;
 use extenddb_auth::policy::document::{
-    Condition, PolicyDocument, PolicyParseError, parse_conditions,
+    Condition, PolicyDocument, PolicyParseError, by_name, parse_conditions,
 };
+use extenddb_storage::secret_keys::SecretRow;
 
 #[derive(Deserialize)]
 pub struct AssumeRoleRequest {
     /// The ARN of the principal assuming the role.
     caller_arn: String,
-    /// Session name (identifies this particular assumed-role session).
+    /// Session name, the last part of the session's assumed-role ARN. It does
+    /// not identify the session: every call stores a new session with its own
+    /// access key, also under a session name the role already has a session
+    /// with.
     session_name: String,
     /// Optional session tags (merged with role tags; session wins on conflict).
     #[serde(default)]
@@ -128,7 +130,7 @@ pub async fn assume_role(
             .into_response();
     }
     if let Some(ref sp) = request.session_policy
-        && let Err(msg) = check_session_policy(sp)
+        && let Err(msg) = check_session_policy(sp, state.max_policy_document_bytes)
     {
         return (StatusCode::BAD_REQUEST, msg).into_response();
     }
@@ -217,22 +219,24 @@ pub async fn assume_role(
     .await
 }
 
-/// Refuse a session policy that does not load, or that holds an Arn condition
+/// Refuse a session policy that does not load with the configured
+/// `max_policy_document_bytes`, `max_bytes`, or that holds an Arn condition
 /// value the identity write check refuses
 /// (`PolicyDocument::from_json_for_session_policy`), answering
 /// `MalformedPolicyDocument`, the error the STS API reference lists for a
 /// malformed policy document.
 ///
 /// Before this check AssumeRole issued credentials for both. A session policy
-/// that does not load, such as one with a malformed CIDR, made every request
-/// with those credentials fail. A session policy with such an Arn value
-/// worked, and AssumeRole now refuses it for parity with the identity write
-/// check. The `Version` and `Sid` checks of a policy write do not apply, so a
-/// session policy that AssumeRole accepted for those keeps getting
-/// credentials. What STS answers for these session policies was not measured;
-/// the text after the code is ExtendDB's own.
-fn check_session_policy(session_policy: &Value) -> Result<(), String> {
-    PolicyDocument::from_json_for_session_policy(&session_policy.to_string())
+/// that does not load, such as one with a malformed CIDR or one over the size
+/// limit the request path parses it with, made every request with those
+/// credentials fail. A session policy with such an Arn value worked, and
+/// `AssumeRole` now refuses it for parity with the identity write check. The
+/// `Version` and `Sid` checks of a policy write do not apply, so a session
+/// policy that `AssumeRole` accepted for those keeps getting credentials. What
+/// STS answers for these session policies was not measured; the text after
+/// the code is `ExtendDB`'s own.
+fn check_session_policy(session_policy: &Value, max_bytes: usize) -> Result<(), String> {
+    PolicyDocument::from_json_for_session_policy(&session_policy.to_string(), max_bytes)
         .map(|_| ())
         .map_err(|e| format!("MalformedPolicyDocument: {}", e.0))
 }
@@ -289,39 +293,39 @@ async fn generate_and_store_session(
     request: &AssumeRoleRequest,
     caller_arn: &str,
 ) -> Response {
-    // P119: Use cached encryption key if available, fall back to DB query.
-    let enc_key_b64: String =
-        if let Some(k) = extenddb_storage::CatalogStore::cached_encryption_key(store) {
-            k
-        } else {
-            match store.get_setting("encryption_key").await {
-                Ok(Some(k)) => k,
-                Ok(None) => {
-                    tracing::error!("Management API: encryption key not found in settings");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-                Err(e) => {
-                    tracing::error!("Management API: fetch encryption key failed: {e:?}");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            }
-        };
+    // The store's one key holder (RFC-0000 section 6.2): the catalog key or
+    // the DEK. A store opened without a key creates no credential.
+    let Some(keys) = extenddb_storage::CatalogStore::secret_keys(store) else {
+        tracing::error!("Management API: the catalog store holds no encryption key");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
 
     // Generate ASIA* temporary credentials.
     let access_key_id = generate_session_key_id();
     let secret_key = generate_secret_key();
     let session_token = generate_session_token();
 
-    let encrypted = match encrypt_secret(&secret_key, &enc_key_b64, &access_key_id) {
+    // Fixed before the encrypt, in whole seconds: the AAD of a secret under a
+    // DEK binds `expires_at` in whole Unix seconds (RFC-0000 section 5), and
+    // the row stores the same value.
+    let expires_at =
+        time::OffsetDateTime::now_utc() + time::Duration::seconds(request.duration_seconds);
+    let expires_at = expires_at.replace_nanosecond(0).unwrap_or(expires_at);
+
+    let row = SecretRow::session(
+        &access_key_id,
+        account_id,
+        role_name,
+        &request.session_name,
+        expires_at.unix_timestamp(),
+    );
+    let encrypted = match keys.encrypt(&row, &secret_key) {
         Ok(e) => e,
         Err(msg) => {
             tracing::error!("Management API: encrypt session secret failed: {msg}");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-
-    let expires_at =
-        time::OffsetDateTime::now_utc() + time::Duration::seconds(request.duration_seconds);
 
     match store
         .store_session(
@@ -339,14 +343,12 @@ async fn generate_and_store_session(
     {
         Ok(()) => {
             // Drop any negative-cached entry for this newly-issued access
-            // key (e.g. from a probe before the session existed). Also drop
-            // any cached session-data for this exact (role, session) tuple
-            // — overwriting an existing session via re-assume would
-            // otherwise serve stale policies/tags until TTL.
+            // key (e.g. from a probe before the session existed). There is
+            // no session data to drop: every call stores a new session, also
+            // when the role already has one with this session name, and the
+            // authorization cache keeps a session's data under the access key
+            // its requests are signed with, which signed nothing before now.
             auth_cache.invalidate_credential(&access_key_id).await;
-            auth_cache
-                .invalidate_session(account_id, role_name, &request.session_name)
-                .await;
             tracing::warn!(
                 target: "extenddb::audit::manage",
                 "assume-role: account={}, role={}, session={}, caller={}",
@@ -735,7 +737,9 @@ fn session_tag_pairs(session_tags: &Value) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     match session_tags {
         Value::Object(obj) => {
-            for (k, v) in obj {
+            // In name order, so the first bad key and the later of two keys
+            // that collide by case are the same on every build.
+            for (k, v) in by_name(obj) {
                 if let Some(s) = scalar_to_string(v) {
                     pairs.push((k.clone(), s));
                 }
@@ -861,11 +865,13 @@ pub(crate) fn validate_trust_policy(trust_policy: &Value) -> Result<(), String> 
     // boolean is read as its text and rejected the same way. Each operator
     // entry is read on its own, because this check accepts operators the
     // evaluator does not parse, and IAM checks the Arn values beside them.
+    // The entries are read in name order, so a block with two faults reports
+    // the same one on every build.
     for stmt in &statements {
         let Some(block) = stmt.get("Condition").and_then(Value::as_object) else {
             continue;
         };
-        for (op, keys) in block {
+        for (op, keys) in by_name(block) {
             let entry = Value::Object(serde_json::Map::from_iter([(op.clone(), keys.clone())]));
             if let Ok(conds) = trust_conditions(&entry)
                 && let Some((key, value)) = invalid_trust_arn_value(&conds)
@@ -935,7 +941,9 @@ fn validate_trust_condition(cond: &Value) -> Result<(), String> {
     let obj = cond
         .as_object()
         .ok_or_else(|| "Condition must be an object".to_owned())?;
-    for (op_name, keys) in obj {
+    // In name order, so a block with two faults reports the same one on every
+    // build.
+    for (op_name, keys) in by_name(obj) {
         if !is_known_iam_condition_operator(op_name) {
             return Err(format!("invalid Condition operator: {op_name}"));
         }
@@ -1790,6 +1798,74 @@ mod tests {
             assert!(
                 validate_trust_policy(&doc).is_err(),
                 "should reject Sid {sid:?}"
+            );
+        }
+    }
+
+    /// A trust policy `Condition` with two unknown operators reports the one
+    /// whose name sorts first, in either order of the document (#780). The
+    /// same holds when the values also hold a `${...}` reference IAM refuses:
+    /// that check runs the operator check of `trust_variable_order` first.
+    /// `cargo test --workspace` builds `serde_json` with `preserve_order`,
+    /// which keeps the written order, so there the test tells the two apart.
+    #[test]
+    fn validate_reports_the_first_bad_operator_in_name_order() {
+        for value in ["v", "a${"] {
+            for (first, second) in [("BadA", "BadB"), ("BadB", "BadA")] {
+                let doc: Value = serde_json::from_str(&format!(
+                    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow",
+                    "Principal":{{"AWS":"{CALLER}"}},"Action":"sts:AssumeRole",
+                    "Condition":{{"{first}":{{"aws:k":"{value}"}},
+                    "{second}":{{"aws:k":"{value}"}}}}}}]}}"#
+                ))
+                .unwrap();
+                assert_eq!(
+                    validate_trust_policy(&doc).unwrap_err(),
+                    "invalid Condition operator: BadA",
+                    "{value}: {first} before {second}"
+                );
+            }
+        }
+    }
+
+    /// Of two Arn condition values without the six fields of an ARN, the one
+    /// reported is under the operator whose name sorts first, in either order
+    /// of the document (#780).
+    #[test]
+    fn validate_reports_the_first_bad_arn_value_in_name_order() {
+        for condition in [
+            r#"{"ArnEquals":{"aws:PrincipalArn":"bad-a"},"ArnLike":{"aws:SourceArn":"bad-b"}}"#,
+            r#"{"ArnLike":{"aws:SourceArn":"bad-b"},"ArnEquals":{"aws:PrincipalArn":"bad-a"}}"#,
+        ] {
+            let doc: Value = serde_json::from_str(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow",
+                "Principal":{{"AWS":"{CALLER}"}},"Action":"sts:AssumeRole",
+                "Condition":{condition}}}]}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                validate_trust_policy(&doc).unwrap_err(),
+                "Arn condition on aws:PrincipalArn holds \"bad-a\", which does not have \
+                 the six fields of an ARN",
+                "{condition}"
+            );
+        }
+    }
+
+    /// Object-form session tags are checked in name order: of two keys that
+    /// collide by case, the later in name order is the one reported, in either
+    /// order of the request.
+    #[test]
+    fn session_tag_pairs_are_in_name_order() {
+        for tags in [r#"{"team":"a","Team":"b"}"#, r#"{"Team":"b","team":"a"}"#] {
+            let tags: Value = serde_json::from_str(tags).unwrap();
+            let pairs = session_tag_pairs(&tags);
+            let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(keys, ["Team", "team"], "{tags}");
+            assert_eq!(
+                super::super::duplicate_tag_key_ci(&pairs).as_deref(),
+                Some("team"),
+                "{tags}"
             );
         }
     }
