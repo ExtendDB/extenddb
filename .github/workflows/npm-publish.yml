@@ -36,8 +36,9 @@
 #   gate      Runs once. Cheap checks that need no build: the dispatch input is
 #             validated as a strict `vX.Y.Z` tag, resolved to a full commit
 #             SHA, that SHA must be contained in origin/main, and the version
-#             must agree with the workspace version at the tagged commit. For
-#             `candidate` it refuses a version already on the registry. For
+#             must agree with the workspace version at the tagged commit. A
+#             rehearsal of an untagged commit is checked as described below.
+#             For `candidate` it refuses a version already on the registry. For
 #             `promote` it requires every package of the release to be on
 #             the registry at exactly that version, each with a provenance
 #             attestation whose signed statement names this repository, this
@@ -94,11 +95,24 @@
 #             every tag back from the registry, and fails if any did not move
 #             or a probe tag remains.
 #
-# Trigger: manual workflow_dispatch only. There is intentionally no
-# `push: tags:` trigger: a tag-triggered run executes the workflow definition
+# Trigger: workflow_dispatch, or workflow_call from another workflow in
+# this repository (below). There is intentionally no `push: tags:`
+# trigger: a tag-triggered run executes the workflow definition
 # from the tagged revision, which may be older than the reviewed workflow on
 # protected main. Dispatching from main runs the current definition against an
 # existing, validated tag.
+#
+# Another workflow can call this one (workflow_call) with the same inputs:
+# release-rehearsal.yml runs it with action candidate and dry_run on the
+# release PR's head commit, which has no tag yet, by passing the commit
+# input. The gate accepts a commit only with dry_run and action candidate,
+# and only if it is on main or is the head of the release PR's branch; it
+# then skips the tag checks, and the publish jobs never run. A called run
+# executes this file as it is in the caller's commit and runs in the
+# caller's repository. Any public repository can call this file, and the
+# provenance certificate of a package published there would name this
+# file, so the gate's first step refuses to run in any repository other
+# than ExtendDB/extenddb.
 #
 # One-time setup (Settings -> Environments -> npm):
 #   Deployment branches: Selected, rule `branch: main`. A dispatch from any
@@ -150,6 +164,24 @@ on:
         description: 'Rehearse only: run the gates and the five platform builds with their smoke tests and launcher suites; publish nothing. With promote: run the gate and the verify legs; move no tag.'
         type: boolean
         default: false
+      commit:
+        description: 'With candidate and dry_run only: rehearse this commit (full SHA) before it is tagged. It must be on main or be the head of the release PR. The tag is the one it will get.'
+        default: ''
+  # release-rehearsal.yml calls this workflow with the same inputs.
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      action:
+        type: string
+        default: candidate
+      dry_run:
+        type: boolean
+        default: false
+      commit:
+        type: string
+        default: ''
 
 # Nothing is committed, so no write scope on the repo is needed. The publish
 # job adds id-token at job level, which is what both authenticates to npm
@@ -159,7 +191,7 @@ permissions:
 
 # Two launcher releases must never race.
 concurrency:
-  group: npm-publish-extenddb${{ inputs.dry_run && '-dry' || '' }}
+  group: npm-publish-extenddb${{ inputs.dry_run && format('-dry-{0}', github.workflow) || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -171,10 +203,36 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       platforms: ${{ steps.meta.outputs.platforms }}
     steps:
+      # A called workflow runs in the caller's repository, and any public
+      # repository can call this one; refuse before any other step.
+      - name: Refuse to run outside ExtendDB/extenddb
+        run: |
+          [[ "$GITHUB_REPOSITORY" == "ExtendDB/extenddb" ]] \
+            || { echo "::error::this workflow publishes ExtendDB only; it does not run in ${GITHUB_REPOSITORY}"; exit 1; }
+
       - name: Check out main (the reviewed workflow's own ref)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0         # tag resolution and the ancestry gate need history
+
+      - name: The action is candidate or promote, and a commit comes only with candidate
+        env:
+          ACTION: ${{ inputs.action }}
+          RAW_COMMIT: ${{ inputs.commit }}
+        run: |
+          case "$ACTION" in candidate|promote) ;; *)
+            echo "::error::action must be candidate or promote, got '$ACTION'"; exit 1;;
+          esac
+          [[ -z "$RAW_COMMIT" || "$ACTION" == candidate ]] \
+            || { echo "::error::the commit input is accepted only with action candidate"; exit 1; }
+
+      - name: Resolve the commit to build
+        id: commit
+        uses: ./.github/actions/resolve-release-commit
+        with:
+          tag: ${{ inputs.tag }}
+          commit: ${{ inputs.commit }}
+          dry-run: ${{ inputs.dry_run }}
 
       - name: Gate - the tag must identify released launcher code
         id: meta
@@ -183,37 +241,20 @@ jobs:
           # environment, never by interpolation into the script source.
           RAW_TAG: ${{ inputs.tag }}
           ACTION: ${{ inputs.action }}
+          RAW_COMMIT: ${{ inputs.commit }}
+          # resolve-release-commit has checked the tag's shape and resolved
+          # the commit; VERSION is the tag without its v.
+          RESOLVED_SHA: ${{ steps.commit.outputs.sha }}
+          VERSION: ${{ steps.commit.outputs.version }}
         run: |
           set -euo pipefail
 
-          case "$ACTION" in candidate|promote) ;; *)
-            echo "::error::action must be candidate or promote, got '$ACTION'"; exit 1;;
-          esac
-
-          # 1. Strict shape first: anything else cannot be a launcher release
-          #    tag and must not reach git commands as a ref expression.
-          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::input '$RAW_TAG' is not a strict release tag (vMAJOR.MINOR.PATCH)"
-            exit 1
-          fi
-          VERSION="${RAW_TAG#v}"
-
-          # 2. The tag must already exist; this workflow never creates tags.
-          git fetch --no-tags origin "refs/tags/${RAW_TAG}:refs/tags/${RAW_TAG}" \
-            || { echo "::error::tag ${RAW_TAG} does not exist on origin"; exit 1; }
-          SHA=$(git rev-list -n 1 "refs/tags/${RAW_TAG}")
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] \
-            || { echo "::error::could not resolve ${RAW_TAG} to a full commit SHA"; exit 1; }
-
-          # 3. The tagged commit must be on main, so a tag pushed on an
-          #    unmerged branch cannot publish unreviewed code publicly.
+          # The commit: the tag's, or a rehearsal commit
+          # (.github/actions/resolve-release-commit).
+          SHA="$RESOLVED_SHA"
           git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$SHA" origin/main; then
-            echo "::error::${RAW_TAG} (${SHA}) is not contained in origin/main"
-            exit 1
-          fi
 
-          # 4. The tag must agree with the workspace version, which is the
+          # 1. The tag must agree with the workspace version, which is the
           #    single source of truth for a release across every distribution
           #    channel (container, npm, and later pip).
           CARGO_VERSION=$(git show "${SHA}:Cargo.toml" \
@@ -223,7 +264,7 @@ jobs:
             exit 1
           fi
 
-          # 5. The launcher manifest must carry the same version, at the
+          # 2. The launcher manifest must carry the same version, at the
           #    tagged commit and on origin/main.
           #    At the tag: every build leg runs the tagged commit's launcher
           #    suite against the binary it built. The launcher runs only a
@@ -242,8 +283,10 @@ jobs:
           # Candidate only: a promotion may run after main has moved to the
           # next version, and it publishes nothing from the manifest.
           if [[ "$ACTION" == "candidate" ]]; then
+            # A rehearsal of an untagged commit skips the origin/main half:
+            # main gets the version when the release PR merges.
             PKG_VERSION=$(git show "origin/main:packaging/npm/package.json" | jq -r .version)
-            if [[ "$VERSION" != "$PKG_VERSION" ]]; then
+            if [[ -z "$RAW_COMMIT" && "$VERSION" != "$PKG_VERSION" ]]; then
               echo "::error::packaging/npm/package.json on origin/main says ${PKG_VERSION}, expected ${VERSION} (bump it with the workspace version)"
               exit 1
             fi
@@ -262,7 +305,7 @@ jobs:
             fi
           fi
 
-          # 6. Promote only: the candidate must already be on the registry, in
+          # 3. Promote only: the candidate must already be on the registry, in
           #    full and from this workflow, and `latest` may only move forwards.
           if [[ "$ACTION" == "promote" ]]; then
             REGISTRY=https://registry.npmjs.org
@@ -313,7 +356,7 @@ jobs:
             done
           fi
 
-          # 7. Every platform of the release must have a verify leg. The legs
+          # 4. Every platform of the release must have a verify leg. The legs
           #    in npm-verify-matrix.yml are written by hand (runner labels
           #    differ per platform); each leg checks it is IN the list, and
           #    this is the converse, so a platform package added to
@@ -388,7 +431,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
-    if: ${{ inputs.action == 'candidate' && !inputs.dry_run }}
+    # The gate refuses a commit without dry_run; the commit test is the
+    # second check.
+    if: ${{ inputs.action == 'candidate' && !inputs.dry_run && inputs.commit == '' }}
     needs: [gate, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -427,6 +472,9 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           path: artifacts/
+          # Only this workflow's binaries: a caller's run can hold other
+          # workflows' artifacts, such as the image tarballs.
+          pattern: bin-*
 
       - name: Publish the five platform packages (candidate dist-tag)
         env:
