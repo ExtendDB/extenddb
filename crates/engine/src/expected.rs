@@ -58,6 +58,17 @@ pub fn desugar_expected(
 }
 
 /// Desugar a single `ExpectedAttributeValue` into a condition expression.
+///
+/// The `Value` of an entry, and every value of an entry with a
+/// `ComparisonOperator` whatever the operator, may hold 32 nested maps or
+/// lists, one more than an item attribute. A deeper value is refused with the
+/// nesting text after the `Exists` checks and ahead of the operator and value
+/// count checks. The refusal comes before the table lookup, so a table that
+/// does not exist gets it too (measured 2026-12-12 on `PutItem`, `UpdateItem`
+/// and `DeleteItem`). The handlers add the `1 validation error detected: `
+/// prefix (see `single_item_write_prefix`). The service sends it up to 61
+/// levels. From 62 levels it reads the request in an older form, which lists
+/// every member fault in one message, and sends the text alone.
 #[allow(clippy::too_many_lines)]
 fn desugar_one(
     path: &Expr,
@@ -81,6 +92,7 @@ fn desugar_one(
         }
         // Exists: true + Value → EQ comparison (legacy shorthand)
         if exists && let Some(val) = &expected.value {
+            extenddb_core::validation::validate_expression_value_nesting_depth(val)?;
             let placeholder = next_placeholder(counter);
             values.insert(placeholder.clone(), val.clone());
             return Ok(Expr::Compare {
@@ -108,6 +120,7 @@ fn desugar_one(
                     .to_owned(),
             )
         })?;
+        extenddb_core::validation::validate_expression_value_nesting_depth(val)?;
         let placeholder = next_placeholder(counter);
         values.insert(placeholder.clone(), val.clone());
         return Ok(Expr::Compare {
@@ -140,6 +153,8 @@ fn desugar_one(
             None => &[],
         },
     };
+    vals.iter()
+        .try_for_each(extenddb_core::validation::validate_expression_value_nesting_depth)?;
 
     match op_str {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" => {

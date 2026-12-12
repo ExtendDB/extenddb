@@ -515,6 +515,10 @@ class TestNestingDepth:
     `ConditionExpression` and never stored. `TransactWriteItems` is the
     exception: a condition-only value at the same depth is accepted there on
     every sub-op shape (all measured 2026-08-24, us-east-1).
+
+    A legacy `Expected` value of `PutItem`, `UpdateItem` or `DeleteItem` may
+    hold one level more: 32 wrappers are evaluated and 33 are refused, before
+    the table lookup (measured 2026-12-12, us-east-1).
     """
 
     @pytest.fixture(scope="class")
@@ -523,8 +527,8 @@ class TestNestingDepth:
             yield name
 
     @staticmethod
-    def _deep_map(depth: int):
-        leaf = {"S": "leaf"}
+    def _deep_map(depth: int, leaf: dict | None = None):
+        leaf = leaf or {"S": "leaf"}
         for _ in range(depth):
             leaf = {"M": {"a": leaf}}
         return leaf
@@ -720,30 +724,136 @@ class TestNestingDepth:
         assert ei.value.response["Error"]["Code"] == "ValidationException"
         assert "nested levels beyond supported limit" in ei.value.response["Error"]["Message"]
 
-    def test_update_item_legacy_expected_with_deep_value_accepted(
-        self, dynamodb_client, nest_table
-    ):
-        """UpdateItem legacy `Expected.<n>.Value` carrying a deep value is not depth-validated.
+    EXPECTED_NESTED = (
+        "ValidationException",
+        "1 validation error detected: Nesting Levels have exceeded supported limits: "
+        "Attributes in the item have nested levels beyond supported limit",
+    )
+    EXPECTED_FAILED = ("ConditionalCheckFailedException", "The conditional request failed")
 
-        Amazon DynamoDB lets the request through validation. The condition itself
-        fails at evaluation (ConditionalCheckFailedException), which is fine for
-        this assertion: what we are guarding against is `ValidationException` for
-        nesting depth, not the condition outcome.
-        """
-        unique = "exp-upd-" + uuid.uuid4().hex[:8]
-        dynamodb_client.put_item(TableName=nest_table, Item={"pk": {"S": unique}})
-        try:
-            dynamodb_client.update_item(
-                TableName=nest_table,
-                Key={"pk": {"S": unique}},
-                AttributeUpdates={"myattr": {"Action": "PUT", "Value": {"S": "x"}}},
-                Expected={"deep": {"Value": self._deep_map(32)}},
+    # `Expected` maps for an item whose `a` is "x", with the answer of
+    # PutItem, UpdateItem and DeleteItem. A value nested past the limit is
+    # refused after its own numbers and ahead of the operator and value count
+    # checks (us-east-1, 2026-12-12, each request twice).
+    EXPECTED_DEPTH_ROWS = [
+        pytest.param({"a": {"Value": _deep_map(33)}}, EXPECTED_NESTED, id="value-maps-33"),
+        pytest.param({"a": {"Value": _deep_list(33)}}, EXPECTED_NESTED, id="value-lists-33"),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(33)]}},
+            EXPECTED_NESTED,
+            id="list-maps-33",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_list(33)]}},
+            EXPECTED_NESTED,
+            id="list-lists-33",
+        ),
+        pytest.param({"a": {"Value": _deep_map(40)}}, EXPECTED_NESTED, id="value-maps-40"),
+        pytest.param({"a": {"Value": _deep_map(61)}}, EXPECTED_NESTED, id="value-maps-61"),
+        pytest.param(
+            {"a": {"Value": _deep_map(32, {"M": {}})}},
+            EXPECTED_NESTED,
+            id="value-maps-32-around-empty-map",
+        ),
+        pytest.param(
+            {"a": {"Exists": True, "Value": _deep_map(33)}},
+            EXPECTED_NESTED,
+            id="exists-value-33",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(33), {"S": "x"}]}},
+            EXPECTED_NESTED,
+            id="eq-two-values-33",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "NULL", "AttributeValueList": [_deep_map(33)]}},
+            EXPECTED_NESTED,
+            id="null-with-value-33",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "BADOP", "AttributeValueList": [_deep_map(33)]}},
+            EXPECTED_NESTED,
+            id="unknown-operator-33",
+        ),
+        pytest.param(
+            {"a": {"Value": {"S": "x"}}, "z": {"Value": _deep_map(33)}},
+            EXPECTED_NESTED,
+            id="second-entry-33",
+        ),
+        pytest.param(
+            {"a": {"Value": _deep_map(33, {"N": "bob"})}},
+            (
+                "ValidationException",
+                "1 validation error detected: The parameter cannot be converted to a numeric value: bob",
+            ),
+            id="number-inside-33",
+        ),
+        pytest.param({"a": {"Value": _deep_map(32)}}, EXPECTED_FAILED, id="value-maps-32"),
+        pytest.param({"a": {"Value": _deep_list(32)}}, EXPECTED_FAILED, id="value-lists-32"),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(32)]}},
+            EXPECTED_FAILED,
+            id="list-maps-32",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_list(32)]}},
+            EXPECTED_FAILED,
+            id="list-lists-32",
+        ),
+    ]
+
+    @staticmethod
+    def _write(client, op: str, table: str, pk: str, expected: dict):
+        key = {"pk": {"S": pk}}
+        if op == "put":
+            return client.put_item(
+                TableName=table, Item={**key, "c": {"S": "z"}}, Expected=expected
             )
-        except ClientError as e:
-            err = e.response["Error"]
-            assert err["Code"] != "ValidationException", (
-                f"Expected condition with deep value should not be a ValidationException: {err}"
+        if op == "update":
+            return client.update_item(
+                TableName=table,
+                Key=key,
+                AttributeUpdates={"c": {"Action": "PUT", "Value": {"S": "z"}}},
+                Expected=expected,
             )
+        return client.delete_item(TableName=table, Key=key, Expected=expected)
+
+    @pytest.mark.parametrize("op", ["put", "update", "delete"])
+    @pytest.mark.parametrize(("expected", "answer"), EXPECTED_DEPTH_ROWS)
+    def test_expected_value_nesting(
+        self, dynamodb_client_no_validation, nest_table, op, expected, answer
+    ):
+        client = dynamodb_client_no_validation
+        item = {"pk": {"S": "exp-nest-" + uuid.uuid4().hex[:8]}, "a": {"S": "x"}}
+        client.put_item(TableName=nest_table, Item=item)
+        with pytest.raises(ClientError) as ei:
+            self._write(client, op, nest_table, item["pk"]["S"], expected)
+        err = ei.value.response["Error"]
+        assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert (err["Code"], err["Message"]) == answer
+        stored = client.get_item(TableName=nest_table, Key={"pk": item["pk"]}, ConsistentRead=True)
+        assert stored["Item"] == item
+
+    @pytest.mark.parametrize("op", ["put", "update", "delete"])
+    @pytest.mark.parametrize(
+        ("wrappers", "answer"),
+        [(33, EXPECTED_NESTED), (32, ("ResourceNotFoundException", "Requested resource not found"))],
+    )
+    def test_expected_value_nesting_on_a_missing_table(
+        self, dynamodb_client_no_validation, op, wrappers, answer
+    ):
+        missing = "extenddb-test-missing-" + uuid.uuid4().hex[:12]
+        with pytest.raises(ClientError) as ei:
+            self._write(
+                dynamodb_client_no_validation,
+                op,
+                missing,
+                "a",
+                {"a": {"Value": self._deep_map(wrappers)}},
+            )
+        err = ei.value.response["Error"]
+        assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert (err["Code"], err["Message"]) == answer
 
     def test_transact_write_items_condition_check_deep_eav_accepted(
         self, dynamodb_client, nest_table
