@@ -174,6 +174,8 @@ mod data;
 mod delete_table;
 #[cfg(test)]
 mod deleting_window_data_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod dev_bootstrap_tests;
 #[cfg(test)]
 mod gsi_backfilling_tests;
 // `ServerRuntimeHooks`: the server's background workers, not run on wasm32.
@@ -188,6 +190,8 @@ mod number_key;
 mod operations;
 mod password_hash_store;
 mod restore_engine;
+#[cfg(test)]
+mod restore_index_fit_tests;
 #[cfg(test)]
 mod restore_job_tests;
 #[cfg(test)]
@@ -211,6 +215,8 @@ mod sqlite_util;
 mod store;
 mod stream;
 mod stream_at_timestamp;
+#[cfg(test)]
+mod stream_cleanup_tests;
 mod stream_lifecycle;
 #[cfg(test)]
 mod stream_tests;

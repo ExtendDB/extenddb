@@ -363,7 +363,11 @@ with `Cannot achieve consistency level QUORUM`.
 
 ExtendDB runs each read and write at `LOCAL_QUORUM` or `LOCAL_SERIAL`, so a
 request needs a quorum of its keyspace's replicas in the datacenter to be up.
-When fewer replicas are up, the request fails with HTTP 500 (`InternalServerError`).
+When fewer replicas are up, a request that fails on a read before it writes
+answers HTTP 503 (`ServiceUnavailable`). A request that fails on a write, or on
+a read after it wrote, answers HTTP 500 (`InternalServerError`), because the
+write can have applied. The authorization reads and ListTables also answer
+HTTP 500.
 A replication factor of 3 keeps serving while one replica is down; a replication
 factor of 2 or 1, requests will fail when any replica is down. Use a replication
 factor of 3 on at least three nodes for any production deployment. For how Cassandra

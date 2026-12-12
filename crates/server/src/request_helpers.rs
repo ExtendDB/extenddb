@@ -182,6 +182,9 @@ pub(crate) async fn authorize_request(
     // here, before the key info and resource tag lookups below and before the
     // developer-mode return, the cross-account refusal and the ARN shape
     // checks (see `table_name_gate`).
+    if operation == "ImportTable" {
+        extenddb_engine::check_import_table_name(input, &state.limits)?;
+    }
     crate::table_name_gate::check_table_name_chars(operation, input, account_id)?;
 
     let table_name = extract_table_name(input);

@@ -23,8 +23,13 @@ fn err(sql: &str) -> String {
     parse(sql).unwrap_err().message
 }
 
+/// `count` parameters, none of them refused by an ordering operator.
+fn bound(count: usize) -> Vec<crate::types::AttributeValue> {
+    vec![crate::types::AttributeValue::S(String::new()); count]
+}
+
 fn refusal(sql: &str, given: usize) -> String {
-    parse_for_request(sql, given).unwrap_err().message
+    parse_for_request(sql, &bound(given)).unwrap_err().message
 }
 
 fn many() -> String {
@@ -180,7 +185,7 @@ fn a_parameter_the_request_does_not_give_is_met_by_the_walk() {
         PARAMETER_COUNT_MISMATCH
     );
     assert_eq!(refusal(&format!("{SELECT}b = 1 + 1 AND c = ?"), 0), PLUS);
-    assert!(parse_for_request(&format!("{SELECT}b = ?"), 1).is_ok());
+    assert!(parse_for_request(&format!("{SELECT}b = ?"), &bound(1)).is_ok());
     // Without the request it is left to the execution.
     assert!(parse(&format!("{SELECT}b = ?")).is_ok());
 }

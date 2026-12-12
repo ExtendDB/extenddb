@@ -277,6 +277,7 @@ fn item_operations_default_return_consumed_capacity_to_none() {
         "DeleteItem",
         "Query",
         "Scan",
+        "SearchVectors",
     ] {
         assert_eq!(
             single_table(operation, &read())
@@ -350,10 +351,11 @@ fn other_operations_read_only_the_keys_they_take() {
             "{operation} reads no member"
         );
     }
-    // SearchVectors takes ReturnConsumedCapacity, but not Select or ReturnValues.
+    // SearchVectors takes ReturnConsumedCapacity, `NONE` when omitted, but not
+    // Select or ReturnValues.
     assert_eq!(
         single_table("SearchVectors", &json!({"TableName": "t"})),
-        ParameterKeys::default()
+        keys(None, None, Some("NONE"))
     );
     assert_eq!(
         single_table("SearchVectors", &given),

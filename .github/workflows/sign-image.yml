@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # BREAK-GLASS standalone signer. Routine releases sign inside the
-# release-image pipeline's publish stage (same composite action, same
-# approval); dispatch this only for exceptional cases: re-signing a published
+# release-image pipeline's publish stage (same composite action); dispatch
+# this, with its one approval, only for exceptional cases: re-signing a published
 # digest whose signature was lost, signing a digest the pipeline did not
 # produce, or finishing a release whose publish-stage signing failed after
 # the push. Every dispatch records a required reason, echoed to the summary
@@ -11,9 +11,9 @@
 #
 # Signing logic lives in .github/actions/sign-image (single source of truth
 # shared with the pipeline). This wrapper supplies what the action requires:
-# the reviewer-gated `dockerhub` environment (registry credential +
-# two-person rule), the GitHub OIDC identity for keyless signing, and strict
-# input validation.
+# the `dockerhub` environment (registry credential), the approval job
+# (two-person rule: release-approval with prevent self-review), the GitHub
+# OIDC identity for keyless signing, and strict input validation.
 
 name: sign-image
 
@@ -58,10 +58,31 @@ env:
   IMAGE_REPO: docker.io/extenddb/${{ inputs.image }}
 
 jobs:
+  # One approval for every run: a required reviewer of release-approval,
+  # other than the person who started it (packaging/README.md,
+  # "Approvals"). Every run is dispatched by a person.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release-approval
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        uses: ./.github/actions/second-person-approval
+
   sign:
+    needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: dockerhub     # required reviewers, prevent self-review, main only
+    environment: dockerhub     # main only; the approval job gates a person's run
     permissions:
       contents: read
       id-token: write          # keyless signing (Sigstore/Fulcio) via OIDC

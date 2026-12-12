@@ -215,6 +215,7 @@ Check the build:
 ./target/release/extenddb version
 ```
 
+<!-- x-release-please-start-version -->
 ```
 extenddb 1.1.0
 catalog migration 13 (postgres)
@@ -222,6 +223,7 @@ commit ceb6a63a
 built 2026-10-24T08:37:05Z
 test-hooks disabled
 ```
+<!-- x-release-please-end -->
 
 `extenddb -V` prints the same.
 
@@ -431,10 +433,17 @@ Catalog database: extenddb_catalog
 
 The banner follows an ASCII wordmark:
 
+<!-- x-release-please-start-version -->
 ```
 extenddb 1.1.0 (catalog migration 13) starting on 127.0.0.1:18443
   storage: postgres (postgresql://extenddb:***@localhost:5432/extenddb_catalog)
   backup store: none ([backup.store] is absent); CreateBackup writes in-catalog backups
+```
+<!-- x-release-please-end -->
+
+It then prints:
+
+```
 extenddb server started (pid 8644, 127.0.0.1:18443)
 ```
 
