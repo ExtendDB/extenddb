@@ -256,10 +256,11 @@ entry name, its value, and one more.
 How a standalone `UpdateItem` is sized: against two limits of 409,600 bytes
 (measured on 2026-12-09, 2026-12-10 and 2026-12-12). The first is
 the finished item, with the key and the attributes the update leaves alone. The
-second is the statement. For each `SET` or `ADD` clause, it counts the attribute
-names in the target path. It also counts each value placeholder of the clause,
-at its item size, once for each use. An alias counts as the name it stands for,
-and a list index counts nothing. For `+` and `ADD` the value is the number
+second is the statement. For each `SET` or `ADD` clause, it counts each distinct
+attribute name in the target path, so a name repeated in one path counts once.
+It also counts each value placeholder of the clause, at its item size, once for
+each use. An alias counts as the name it stands for, and a list index counts
+nothing. For `+` and `ADD` the value is the number
 given, not the result. The key, a document path operand and the value read
 through it, and a placeholder name count nothing. A `REMOVE` or `DELETE` clause
 and a use of a value in the condition count nothing as well. No clause,

@@ -3,8 +3,8 @@
 
 """Dual-target wire tests for the item size limit of a PartiQL UPDATE.
 
-The service sizes a PartiQL UPDATE by its finished item alone, as it sizes a
-transacted Update: the item may grow to exactly 409,600 bytes, and one byte
+The service sizes a PartiQL UPDATE by its finished item alone: the item may
+grow to exactly 409,600 bytes, and one byte
 more is refused with "Item size to update has exceeded the maximum allowed
 size". More SET clauses and an if_not_exists add nothing to a PartiQL UPDATE.
 A standalone UpdateItem is also held to a limit on its statement (see
@@ -116,6 +116,17 @@ def test_more_clauses_add_nothing_to_the_size(dynamodb_client, table, key, sets)
     _update(dynamodb_client, table, key, _p(key, LIMIT, other=11), sets=sets,
             more=({"S": "c" * 10},))
     assert _stored(dynamodb_client, table, key) == LIMIT
+
+
+@pytest.mark.parametrize(("key", "size"), [("e12", LIMIT), ("e13", LIMIT + 100)],
+                         ids=["at-the-limit", "past-the-limit"])
+def test_a_value_that_if_not_exists_keeps_out_adds_nothing(dynamodb_client, table, key, size):
+    """p = if_not_exists(p, ?) on an item that holds p keeps p, so the finished
+    item stays small whatever the size of the value (measured us-east-1,
+    2026-12-12). UpdateItem refuses the same statement at these sizes."""
+    _base(dynamodb_client, table, key)
+    _update(dynamodb_client, table, key, "v" * size, sets="p = if_not_exists(p, ?)")
+    assert _stored(dynamodb_client, table, key) == 7
 
 
 @refused_on_default_backends_only

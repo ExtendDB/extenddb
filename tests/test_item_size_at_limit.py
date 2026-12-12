@@ -19,10 +19,10 @@ costs 4.
 
 A standalone UpdateItem is held to two limits of 409,600 bytes. The first is the
 finished item, with the key and the attributes the update leaves alone. The
-second is the statement: for each SET or ADD clause, the attribute names in its
-target path, plus each value placeholder the clause uses, at its item size, once
-for each use. An alias counts as the name it stands for and a list index counts
-nothing. The key, a path operand and the value read through it, a placeholder
+second is the statement: for each SET or ADD clause, each distinct attribute name
+in its target path, plus each value placeholder the clause uses, at its item
+size, once for each use. A name repeated in one path counts once. An alias counts
+as the name it stands for and a list index counts nothing. The key, a path operand and the value read through it, a placeholder
 name, a REMOVE or DELETE clause and a use of a value in the condition count
 nothing, and no clause, function or operator adds a charge of its own. The
 legacy AttributeUpdates form is sized the same way: a PUT or an ADD counts the
@@ -151,6 +151,7 @@ class TestNumberByteCost:
 X = {"S": "x"}
 W1000 = {"S": "w" * 1000}
 N38 = "12345678901234567890123456789012345678"
+M10, K10, N100 = "m" * 10, "k" * 10, "n" * 100
 # The table each row's key belongs to, by the key's attribute names.
 TABLE_FOR_KEY = {
     ("pk",): "table",
@@ -359,6 +360,24 @@ class TestUpdateItemSizeLimits:
         ("two_paths_through_one_map", _pk("s35"), {"m": {"M": {"a": X, "b": X}}}, 409_595,
          lambda n: _update("SET m.a = if_not_exists(m.a, :v), m.b = if_not_exists(m.b, :w)",
                            {":v": _s(n), ":w": {"S": "z"}})),
+        # A name repeated in one target path counts once, through a list index
+        # and through an alias as well.
+        ("repeated_name_in_one_path", _pk("s37"), {M10: {"M": {M10: X}}}, 409_590,
+         lambda n: _update(f"SET {M10}.{M10} = if_not_exists({M10}.{M10}, :v)", {":v": _s(n)})),
+        ("repeated_name_around_another", _pk("s38"), {M10: {"M": {"k": {"M": {M10: X}}}}},
+         409_589,
+         lambda n: _update(f"SET {M10}.k.{M10} = if_not_exists({M10}.k.{M10}, :v)",
+                           {":v": _s(n)})),
+        ("repeated_name_through_a_list_index", _pk("s39"), {M10: {"L": [{"M": {M10: X}}]}},
+         409_590,
+         lambda n: _update(f"SET {M10}[0].{M10} = if_not_exists({M10}[0].{M10}, :v)",
+                           {":v": _s(n)})),
+        ("repeated_100_byte_alias", _pk("s40"), {N100: {"M": {N100: X}}}, 409_500,
+         lambda n: _update("SET #n.#n = if_not_exists(#n.#n, :v)", {":v": _s(n)},
+                           {"#n": N100})),
+        ("alias_and_name_for_one_name", _pk("s41"), {K10: {"M": {K10: X}}}, 409_590,
+         lambda n: _update(f"SET #n.{K10} = if_not_exists(#n.{K10}, :v)", {":v": _s(n)},
+                           {"#n": K10})),
         # The use of :v in the condition counts nothing.
         ("value_in_update_and_condition", _pk("s36"), {"c": X}, 409_599,
          lambda n: {**_update("SET c = if_not_exists(c, :v)", {":v": _s(n)}),

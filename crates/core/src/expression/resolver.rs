@@ -27,9 +27,8 @@ pub struct ExpressionMaps {
     pub names: HashMap<String, String>,
     pub values: HashMap<String, AttributeValue>,
     /// Set by the engine for an update translated from a PartiQL `UPDATE`.
-    /// The service sizes that statement by its finished item alone, as it
-    /// sizes a transacted Update, and not by the statement as it sizes
-    /// `UpdateItem`.
+    /// The service sizes that statement by its finished item alone, and not
+    /// by the statement as it sizes `UpdateItem`.
     pub finished_item_sizing: bool,
     /// Pre-parsed `BigDecimal` values for numeric placeholders, `None` for a
     /// placeholder whose `N` is not a number the service can store.

@@ -2568,10 +2568,11 @@ fn update_operand_size(
 }
 
 /// The statement figure of a standalone `UpdateItem`: for each `SET` or `ADD`
-/// clause, the attribute names in its target path, with an alias counted as
-/// the name it stands for and a list index counted as nothing, plus the
-/// [`update_operand_size`] of its operand. A `REMOVE` or `DELETE` clause counts
-/// nothing, and so do the key and the placeholder names.
+/// clause, each distinct attribute name in its target path, with an alias
+/// counted as the name it stands for and a list index counted as nothing, plus
+/// the [`update_operand_size`] of its operand. A name repeated in one path
+/// counts once, and again in each other clause. A `REMOVE` or `DELETE` clause
+/// counts nothing, and so do the key and the placeholder names.
 fn update_statement_size(
     actions: &[crate::expression::UpdateAction],
     maps: &crate::expression::ExpressionMaps,
@@ -2580,22 +2581,25 @@ fn update_statement_size(
     let mut bytes = 0;
     for action in actions {
         if let UpdateAction::Set { path, value } | UpdateAction::Add { path, value } = action {
+            let mut names = std::collections::HashSet::new();
             for element in path {
                 if let PathElement::Attribute(_) = element {
-                    bytes += resolve_element_name(element, maps)?.len();
+                    names.insert(resolve_element_name(element, maps)?);
                 }
             }
+            bytes += names.iter().map(|name| name.len()).sum::<usize>();
             bytes += update_operand_size(value, maps);
         }
     }
     Ok(bytes)
 }
 
-/// Size a transacted `Update` the way the service does: the finished item
-/// against the limit, with the update wording. Measured against the service
-/// (us-east-1, 2026-10-19): a transacted Update accepts a finished item of
-/// exactly the limit and cancels one byte over with this wording, so the
-/// statement-sized rule of a standalone `UpdateItem` does not apply.
+/// Size a transacted `Update` by its finished item against the limit, with the
+/// update wording. Measured against the service (us-east-1, 2026-10-19): a
+/// transacted Update accepts a finished item of exactly the limit and cancels
+/// one byte over with this wording. The service also holds a transacted Update
+/// to the statement figure of [`update_statement_size`], which ExtendDB does
+/// not check here (#937).
 ///
 /// # Errors
 ///
@@ -5234,6 +5238,14 @@ mod update_size_tests {
             ("SET m.a = :v", vec![], vec![("v", wxyz())], 6),
             ("SET p[1] = :v", vec![], vec![("v", wxyz())], 5),
             ("SET #ten = :v", vec![("ten", "p")], vec![("v", wxyz())], 5),
+            ("SET a.a = :v", vec![], vec![("v", wxyz())], 5),
+            ("SET m.k.m = :v", vec![], vec![("v", wxyz())], 6),
+            (
+                "SET #n.#m = :v",
+                vec![("n", "p"), ("m", "p")],
+                vec![("v", wxyz())],
+                5,
+            ),
             (
                 "SET p = if_not_exists(qqqqqqqqqq, :v)",
                 vec![],
