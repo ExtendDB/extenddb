@@ -9,6 +9,10 @@ bytes). A value is counted in `M` or `L` wrappers around a leaf.
   * an ExpressionAttributeValues value, used or not, may hold 32 wrappers and
     is refused at 33, as a top-level ValidationException worded
     "ExpressionAttributeValues contains invalid value: ... for key :v";
+  * a Put or a Delete with no ConditionExpression has no expression, and the
+    service does not check the nesting of its values: 33, 40 and 100
+    wrappers are served (measured 2026-12-12). With a ConditionExpression,
+    an empty one included, 33 wrappers are refused;
   * a Put item attribute may hold 31 wrappers and is refused at 32, as a
     top-level ValidationException;
   * a value an Update stores with SET is an attribute of the item, so 32
@@ -27,7 +31,7 @@ import uuid
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 
 ITEM_NESTING = (
     "Nesting Levels have exceeded supported limits: "
@@ -107,6 +111,23 @@ def _reasons(client, items):
     return [(r["Code"], None if r["Code"] == "None" else r.get("Message")) for r in got]
 
 
+# One unused value `:deep` in a Put or a Delete, measured 2026-12-12: (action,
+# ConditionExpression, wrappers, message). A message of None means the service
+# serves the transaction. The refused rows answer the nesting text with no
+# wrapper. ExtendDB wraps it (#1851), and such a row ends as an expected
+# failure there. Any other answer fails the row on every target.
+UNUSED_VALUE_ROWS = [
+    pytest.param("Delete", None, 33, None, id="delete-33"),
+    pytest.param("Delete", None, 40, None, id="delete-40"),
+    pytest.param("Delete", None, 100, None, id="delete-100"),
+    pytest.param("Put", None, 33, None, id="put-33"),
+    pytest.param("Put", None, 40, None, id="put-40"),
+    pytest.param("Delete", "attribute_exists(pk)", 33, ITEM_NESTING, id="delete-condition-33"),
+    pytest.param("Delete", "", 33, ITEM_NESTING, id="delete-empty-condition-33"),
+    pytest.param("Put", "attribute_not_exists(pk)", 33, ITEM_NESTING, id="put-condition-33"),
+]
+
+
 class TestExpressionAttributeValues:
     def test_a_condition_check_value_32_deep_is_accepted_and_33_is_refused(self, dynamodb_client, table):
         def check(wrappers):
@@ -133,6 +154,33 @@ class TestExpressionAttributeValues:
         absent = {"Put": {"TableName": missing_table, "Item": GOOD_KEY}}
         _top(dynamodb_client, [_set_value(table, 33), absent], message)
         _top(dynamodb_client, [absent, _set_value(table, 33)], message)
+
+    @pytest.mark.parametrize("action, condition, wrappers, message", UNUSED_VALUE_ROWS)
+    def test_a_put_or_delete_value_is_checked_only_with_a_condition(
+        self, dynamodb_client, table, request, action, condition, wrappers, message
+    ):
+        key = {"pk": {"S": request.node.callspec.id}, "sk": {"S": "s"}}
+        member = {"TableName": table, "ExpressionAttributeValues": {":deep": _deep(wrappers)}}
+        member["Key" if action == "Delete" else "Item"] = key
+        if condition is not None:
+            member["ConditionExpression"] = condition
+        before = key if action == "Delete" else None
+        if before:
+            dynamodb_client.put_item(TableName=table, Item=key)
+        if message is None:
+            dynamodb_client.transact_write_items(TransactItems=[{action: member}])
+            after = None if before else key
+        else:
+            got = _fail(dynamodb_client, [{action: member}], "ValidationException")["Error"]["Message"]
+            after = before
+        item = dynamodb_client.get_item(TableName=table, Key=key, ConsistentRead=True).get("Item")
+        assert item == after
+        if message is not None:
+            if not _is_real_dynamodb() and got == (
+                f"ExpressionAttributeValues contains invalid value: {message} for key :deep"
+            ):
+                pytest.xfail("ExtendDB wraps the nesting text (#1851)")
+            assert got == message
 
 
 class TestStoredValues:
