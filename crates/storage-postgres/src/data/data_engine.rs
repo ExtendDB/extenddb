@@ -7,7 +7,9 @@
 use extenddb_core::expression::{Expr, ExpressionMaps, KeyCondition, UpdateAction};
 use extenddb_core::types::{Item, TableKeyInfo};
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine, IdempotencyKey, StreamCapture, TransactGetOp, TransactWriteOp};
+use extenddb_storage::{
+    DataEngine, IdempotencyKey, StreamCapture, TransactGetOp, TransactWriteImages, TransactWriteOp,
+};
 use futures::future::BoxFuture;
 
 use super::key_text::pk_to_text;
@@ -149,17 +151,19 @@ impl DataEngine for PostgresEngine {
         let exclusive_start_key = exclusive_start_key.cloned();
         let index_name = index_name.map(std::string::ToString::to_string);
         Box::pin(async move {
-            self.query_impl(
-                &key_info,
-                &key_condition,
-                &maps,
-                forward,
-                limit,
-                exclusive_start_key.as_ref(),
-                index_name.as_deref(),
-            )
-            .await
-            .map_err(|e| read_target_gone(e, &key_info.table_name, index_name.as_deref()))
+            let result = self
+                .query_impl(
+                    &key_info,
+                    &key_condition,
+                    &maps,
+                    forward,
+                    limit,
+                    exclusive_start_key.as_ref(),
+                    index_name.as_deref(),
+                )
+                .await;
+            self.read_target_gone(result, &key_info, index_name.as_deref())
+                .await
         })
     }
 
@@ -176,16 +180,18 @@ impl DataEngine for PostgresEngine {
         let exclusive_start_key = exclusive_start_key.cloned();
         let index_name = index_name.map(std::string::ToString::to_string);
         Box::pin(async move {
-            self.scan_impl(
-                &key_info,
-                limit,
-                exclusive_start_key.as_ref(),
-                segment,
-                total_segments,
-                index_name.as_deref(),
-            )
-            .await
-            .map_err(|e| read_target_gone(e, &key_info.table_name, index_name.as_deref()))
+            let result = self
+                .scan_impl(
+                    &key_info,
+                    limit,
+                    exclusive_start_key.as_ref(),
+                    segment,
+                    total_segments,
+                    index_name.as_deref(),
+                )
+                .await;
+            self.read_target_gone(result, &key_info, index_name.as_deref())
+                .await
         })
     }
 
@@ -250,7 +256,7 @@ impl DataEngine for PostgresEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<TransactWriteImages, StorageError>> {
         // Clone ops to owned data - unavoidable due to lifetime constraints
         let owned_ops: Vec<_> = ops
             .iter()
@@ -463,13 +469,38 @@ fn table_gone_among(e: StorageError, tables: &[(&str, &str)]) -> StorageError {
     }
 }
 
-/// [`table_gone`] for a Query or Scan, which may name an index: a 42P01 there can
-/// be the index's table, dropped by a GSI delete that committed after the index
-/// was resolved, and the service answers that as an index it does not have.
-fn read_target_gone(e: StorageError, table_name: &str, index_name: Option<&str>) -> StorageError {
-    match index_name {
-        Some(index) if data_table_missing(&e) => StorageError::IndexNotFound(index.to_owned()),
-        _ => table_gone(e, table_name),
+impl PostgresEngine {
+    /// [`table_gone`] for a Query or Scan, which may name an index. A 42P01 on
+    /// an index read is the index's table, and the table's catalog row tells
+    /// which drop removed it. A GSI delete that committed after the index was
+    /// resolved leaves the row in place and not `DELETING`, and the service
+    /// answers that as an index it does not have. A `DeleteTable` drops it
+    /// with the table, while the row is still `DELETING` or once the row is
+    /// gone, and the service answers an index read on a table being removed
+    /// or removed with `ResourceNotFoundException`.
+    async fn read_target_gone<T>(
+        &self,
+        result: Result<T, StorageError>,
+        key_info: &TableKeyInfo,
+        index_name: Option<&str>,
+    ) -> Result<T, StorageError> {
+        let e = match result {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let Some(index) = index_name.filter(|_| data_table_missing(&e)) else {
+            return Err(table_gone(e, &key_info.table_name));
+        };
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT table_status FROM tables WHERE table_id = $1")
+                .bind(&key_info.table_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Err(match status.as_deref() {
+            None | Some("DELETING") => StorageError::TableNotFound(key_info.table_name.clone()),
+            Some(_) => StorageError::IndexNotFound(index.to_owned()),
+        })
     }
 }
 
@@ -531,12 +562,5 @@ mod table_gone_tests {
         assert!(matches!(e, StorageError::TableNotFound(ref n) if n == "a"));
         let e = table_gone_among(StorageError::Internal("deadlock".to_owned()), &tables);
         assert!(matches!(e, StorageError::Internal(_)));
-    }
-
-    #[test]
-    fn a_missing_index_table_on_a_read_of_an_index_is_a_missing_index() {
-        let msg = "relation \"_ddb_idx\" does not exist".to_owned();
-        let e = read_target_gone(StorageError::Internal(msg), "t", Some("gsi1"));
-        assert!(matches!(e, StorageError::IndexNotFound(ref n) if n == "gsi1"));
     }
 }

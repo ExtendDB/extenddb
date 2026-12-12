@@ -98,10 +98,7 @@ pub(crate) async fn handle_update_item_with(
         .update_expression
         .as_ref()
         .is_some_and(|s| !s.is_empty());
-    let has_condition = input
-        .condition_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
+    let has_condition = input.condition_expression.is_some();
     let has_expected = input.expected.as_ref().is_some_and(|m| !m.is_empty());
     let has_cond_op = input.conditional_operator.is_some();
 
@@ -154,6 +151,8 @@ pub(crate) async fn handle_update_item_with(
         Some(merged)
     };
 
+    // An empty ConditionExpression comes next (see `expression_helpers::empty`).
+    crate::expression_helpers::empty::refuse_empty_update_condition(&input)?;
     let has_expr = has_update_expr || has_condition;
     // The single-item write APIs name no expression in the values message and
     // wrap every expression-stage error in `1 validation error detected: `.
@@ -194,7 +193,7 @@ pub(crate) async fn handle_update_item_with(
     // Some("") still errors via parse_update_expr_checked. The checked parse
     // runs the service's ordered walk over the parsed actions (function
     // names, operand counts and types, undefined references, repeated
-    // sections) and then the overlapping-path rule, all ahead of the table
+    // sections) and then the overlap and conflict path rule, all ahead of the table
     // lookup.
     let actions = if let Some(update_expr) = effective_update_expr.as_deref() {
         crate::expression_helpers::parse_update_expr_checked(update_expr, &maps, &ctx.limits)

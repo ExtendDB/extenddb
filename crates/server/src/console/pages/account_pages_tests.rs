@@ -88,18 +88,23 @@ async fn admin_dashboard_shows_the_deployment_counts() {
     let body = body_text(response).await;
     assert!(
         body.contains(&format!(
-            "<h2 style=\"margin:0\">{ACCOUNT_COUNT}</h2>\n<p>Accounts</p>"
+            "<h2 class=\"con-m-0\">{ACCOUNT_COUNT}</h2>\n<p>Accounts</p>"
         )),
         "{body}"
     );
     assert!(
         body.contains(&format!(
-            "<h2 style=\"margin:0\">{ADMIN_COUNT}</h2>\n<p>Admin Users</p>"
+            "<h2 class=\"con-m-0\">{ADMIN_COUNT}</h2>\n<p>Admin Users</p>"
         )),
         "{body}"
     );
     assert!(
         body.contains("<a href=\"/console\">Dashboard</a>\n<a href=\"/console/accounts\">Accounts</a>\n<a href=\"/console/metrics\">"),
+        "{body}"
+    );
+    assert_eq!(
+        crate::console::style_tests::inline_styles(&body),
+        Vec::<String>::new(),
         "{body}"
     );
 }

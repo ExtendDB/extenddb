@@ -149,9 +149,10 @@ pub struct Summary {
 impl Summary {
     /// The `[auth.encryption]` line for the configuration. A relative path
     /// is made absolute against this process's working directory, as the
-    /// migration advice prints a config path, because a daemon `serve` reads
-    /// the file from `/`. Symlinks stay as given: the file rule resolves them
-    /// at each read, and a Kubernetes secret volume replaces its target.
+    /// migration advice prints a config path, because the configuration
+    /// refuses a relative `key_file`. Symlinks stay as given: the file rule
+    /// resolves them at each read, and a Kubernetes secret volume replaces
+    /// its target.
     #[must_use]
     pub fn key_file_line(&self) -> String {
         let path = std::path::absolute(&self.key_file)
@@ -232,6 +233,36 @@ pub fn catalog_key_is_retiring(
 ) -> bool {
     ring.switch_from_catalog_key
         && ring.retiring_catalog_key_id.as_ref() == Some(&catalog_key_id(kek, catalog_key))
+}
+
+/// `error` with the access key and session IDs that a stopped run deleted,
+/// so that an operator who needs the list of deleted keys (the manual's
+/// steps for a lost KEK) has it though a re-run lists only the rows it
+/// finds. `gone` are the IDs of tables that read back empty. `sent` are the
+/// IDs of the table the run stopped in whose delete was sent, including a
+/// batch whose delete returned an error, which may have landed: a store's
+/// `Ok` from a delete does not prove the row is gone, and an error does not
+/// prove it stayed. The text is a refusal whatever the error was; its words
+/// are those of `error`.
+fn with_deleted_ids(error: KeyCommandError, gone: &[String], sent: &[String]) -> KeyCommandError {
+    if gone.is_empty() && sent.is_empty() {
+        return error;
+    }
+    let mut text = error.to_string();
+    if !gone.is_empty() {
+        text.push_str(&format!(
+            ". The run deleted these access keys and sessions: {}",
+            gone.join(", ")
+        ));
+    }
+    if !sent.is_empty() {
+        text.push_str(&format!(
+            ". The run sent the delete of these access keys and sessions before it stopped, and \
+             some of them may still exist: {}",
+            sent.join(", ")
+        ));
+    }
+    refuse(text)
 }
 
 fn refused(refusal: KeyRefusal) -> KeyCommandError {
@@ -422,7 +453,8 @@ async fn delete_catalog_key(stores: KeyStores<'_>, command: &str) -> Result<(), 
         Ok(Some(_)) => {
             return Err(refuse(
                 "the catalog's encryption_key row is still there after the delete, so the \
-                 catalog key was not removed. Every key is kept; run the command again",
+                 catalog key was not removed. The catalog key and the key ring are kept; run \
+                 the command again",
             ));
         }
         // The delete ran and may have landed. A re-run that finds no row
@@ -441,6 +473,10 @@ async fn delete_catalog_key(stores: KeyStores<'_>, command: &str) -> Result<(), 
 /// is a delete that did not land, or a row a server wrote after the deletes.
 /// Either stops the run, as [`delete_catalog_key`] describes.
 ///
+/// `sent` is set to the number of leading `keys` whose delete was sent, also
+/// when the run stops. A batch counts before its call, so a batch whose
+/// delete returned an error is in it: that delete may have landed.
+///
 /// # Errors
 ///
 /// [`KeyCommandError::Store`] from either call, or
@@ -449,15 +485,17 @@ async fn delete_secret_rows(
     stores: KeyStores<'_>,
     table: SecretTable,
     keys: &[String],
+    sent: &mut usize,
 ) -> Result<(), KeyCommandError> {
     for batch in keys.chunks(PAGE_SIZE) {
+        *sent += batch.len();
         stores.management.delete_secrets(table, batch).await?;
     }
     let page = stores.management.read_secret_page(table, None, 1).await?;
     if !page.rows.is_empty() {
         return Err(refuse(format!(
-            "the catalog's {} table still holds a row after the delete. Every key is kept; run \
-             the command again",
+            "the catalog's {} table still holds a row after the delete. The catalog key and the \
+             key ring are kept; run the command again",
             table.name()
         )));
     }

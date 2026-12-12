@@ -23,15 +23,31 @@ the release is made.
 directory except this README. Of the body, it checks only that it is not empty.
 The check also fails when the manual has a `### vX.Y.Z:` entry for a version
 above the workspace version in the root `Cargo.toml`. Such an entry belongs in
-a note file. The Scripts test workflow runs the check on each PR that changes
-this directory, the upgrade manual or `devtools/`.
+a note file. The one exception is the release being assembled: it accepts
+entries of the version that `assemble` last wrote into
+`docs/manuals/upgrade-notes-assembled.txt` (the release step), when every
+entry above the workspace version is of that version and no note file is
+left. The Scripts test workflow runs the check on each PR that changes this
+directory, that file, the upgrade manual or `devtools/`.
 
 ## The release step
 
 Run `devtools/upgrade-notes assemble X.Y.Z` after the last PR of the release
-merges. Commit its changes in the release commit, the commit that bumps the
-workspace version (`packaging/README.md`, "Releasing", step 1). A note that
-merges later ships in the next release. The command adds each note to the
-manual as `### vX.Y.Z: <title>` and its body, in file name order, above the
-entries of the earlier releases. Then it deletes the note files. It refuses a
-version that the manual already has entries for.
+merges. With the release PR (`packaging/README.md`, "The release PR"), a
+maintainer commits its changes in a PR of its own that merges before the
+release PR, which bumps the workspace version and cannot carry them. Merge a
+note PR after the release PR, not between the two, since its note would be
+listed under the next release: the check then fails on `main`, and on the note
+PR's own run when that starts after the maintainer's PR merged. In a release by
+hand, run it before you bump the workspace version and commit its changes in
+the release commit, the commit that bumps it (`packaging/README.md`,
+"Releasing", step 1). A note that merges later ships in the next release. The
+command adds each note to the manual as `### vX.Y.Z: <title>` and its body, in
+file name order, above the entries of the earlier releases. Then it deletes the
+note files and writes the version into
+`docs/manuals/upgrade-notes-assembled.txt`. It refuses a version that the
+manual already has entries for, a version that is not above the workspace
+version, and a version other than the one in that file while the file's version
+is above the workspace version. To release another version instead, rename the
+`### vX.Y.Z:` entries of the file's version by hand and write the new version
+into the file.

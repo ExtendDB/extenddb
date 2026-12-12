@@ -46,6 +46,11 @@ impl CassandraEngine {
 
         let status: String =
             crate::cassandra_util::get_column(&row, "table_status", "update_table")?;
+        // A DELETING table has its own sentence on the service (measured
+        // 2026-10-24); every other non-ACTIVE status keeps the existing one.
+        if status == "DELETING" {
+            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
+        }
         if status != "ACTIVE" {
             return Err(StorageError::TableNotActive(input.table_name.clone()));
         }
@@ -817,6 +822,25 @@ impl CassandraEngine {
                         )
                         .await;
                         return Err(e);
+                    }
+
+                    // Answer once every live node has the table (#1610), so a
+                    // write sent after the answer finds it on whichever node
+                    // it reaches. Such a write can still fail while the
+                    // recovery pass that this answer wakes drops the table
+                    // and creates it again. A synchronous index writes into
+                    // the table from the CREATING row on, so a write sent
+                    // before the answer can still reach a node without it
+                    // (#1670). When the nodes do not agree in time, the
+                    // index stays CREATING: the backfill recovery waits
+                    // again before it drops the table.
+                    if let Err(e) = crate::migrations::wait_for_agreement(
+                        &self.session,
+                        crate::migrations::AGREEMENT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        tracing::warn!("UpdateTable {}: {e}", input.table_name);
                     }
 
                     // The backfill recovery worker picks up any CREATING index
