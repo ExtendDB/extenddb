@@ -99,6 +99,29 @@ jobs:
           test -x "$bin"
           sudo env EXTENDDB_TEST_REQUIRE_ROOT=1 "$bin" filesystem::
 
+      # The engine with its default features off. The workspace tests above
+      # build it with its `backup` feature, which the server, the app and
+      # the storage crates' tests turn on, so the tests of a build without
+      # it (src/backup_feature_off_tests.rs: the refusal of the four
+      # store-backed backup operations, and ListBackups and the
+      # point-in-time requests reaching their handlers) run only here.
+      - run: cargo test --locked -p extenddb-engine --no-default-features
+
+      # The server and the native build of the wasm adapter use the
+      # engine's backup subsystem, and each takes it through a `backup`
+      # entry of its own Cargo.toml. In a workspace build other crates turn
+      # that feature on as well, so a lost entry passes there and shows only
+      # when the crate is built alone: the server then fails to compile,
+      # and the adapter compiles (the engine's `BackupRuntime` has a
+      # store-less form without the feature) but its parity corpus fails
+      # on CreateBackup, which it expects served natively. One leg is
+      # enough: the feature graph does not depend on the toolchain.
+      - name: Server and wasm adapter built alone
+        if: matrix.toolchain == 'stable'
+        run: |
+          cargo check --locked -p extenddb-server --all-targets
+          cargo test --locked -p extenddb-wasm-adapter
+
       # A moto that died or hung mid-run leaves its only diagnostic in
       # moto.log; the startup step prints it only when startup failed.
       - name: Print the S3 mock's log

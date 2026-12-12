@@ -10,12 +10,20 @@
 mod attribute_updates;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
-// compiled only off wasm; on wasm32 `dispatch` refuses its four operations
-// with a ValidationException. `backup_requests` holds the backup and point-in-time
-// recovery requests that read no store, and compiles on both targets.
-#[cfg(not(target_arch = "wasm32"))]
+// compiled only off wasm, and there only with the `backup` feature (on by
+// default). Without it, on wasm32 or in a build with the feature off,
+// `dispatch` refuses its four operations with a ValidationException. A
+// native build without the feature compiles `backup_off` instead, whose
+// `BackupRuntime` holds no store, so `OperationContext::backup` has the
+// same type name and constructor with the feature on or off.
+// `backup_requests` holds the backup and point-in-time recovery requests
+// that read no store, and compiles on both targets with or without the
+// feature.
+#[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
 mod backup;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+mod backup_off;
+#[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
 pub use backup::{
     BackupRuntime, ConfiguredStore, HeldClaim, JobSettings, KillPoint, LOCAL_CHECK_TIMEOUT,
     OTHER_STORE, RESTORE_REGISTRATION_TIMEOUT, S3_CHECK_TIMEOUT, STORE_IDENTITY_KEY, Spool,
@@ -24,6 +32,8 @@ pub use backup::{
     maintenance, migrate_legacy, read_identity_bounded, reconciler, store_identity,
     store_maintenance, sync,
 };
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+pub use backup_off::BackupRuntime;
 mod backup_requests;
 pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
 mod batch_get_item;
@@ -459,7 +469,11 @@ pub struct OperationContext {
     /// The process's job slots and configured backup store, which the
     /// store-backed backup operations read. That subsystem is compiled only
     /// off wasm, so this field is absent in the wasm build, where
-    /// [`dispatch`] refuses those operations.
+    /// [`dispatch`] refuses those operations. In a native build without the
+    /// `backup` feature the field is present and holds a [`BackupRuntime`]
+    /// with no store, which no operation reads: [`dispatch`] refuses the
+    /// store-backed backup operations there too, and a struct literal of
+    /// this type compiles with the feature on or off.
     #[cfg(not(target_arch = "wasm32"))]
     pub backup: Arc<BackupRuntime>,
     pub limits: Arc<LimitsConfig>,
@@ -625,22 +639,22 @@ pub async fn dispatch(
         "ExportTableToPointInTime" => handle_export_table(body, ctx)
             .await
             .map(DispatchResult::body_only),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         "CreateBackup" => backup::handle_create_backup(body, ctx)
             .await
             .map(DispatchResult::body_only),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         "DescribeBackup" => backup::handle_describe_backup(body, ctx)
             .await
             .map(DispatchResult::body_only),
         "ListBackups" => backup_requests::handle_list_backups(body, ctx)
             .await
             .map(DispatchResult::body_only),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         "DeleteBackup" => backup::handle_delete_backup(body, ctx)
             .await
             .map(DispatchResult::body_only),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         "RestoreTableFromBackup" => backup::handle_restore_table_from_backup(body, ctx)
             .await
             .map(DispatchResult::body_only),
@@ -663,6 +677,15 @@ pub async fn dispatch(
         "BatchExecuteStatement" => ctx.batch_execute_statement(body).await,
         #[cfg(feature = "partiql")]
         "ExecuteTransaction" => ctx.execute_transaction(body).await,
+        // Off wasm32, a build without the `backup` feature has no arm for
+        // the four store-backed backup operations above, which stay known
+        // (`is_known_operation` does not depend on the feature). They are
+        // refused with the wasm32 build's ValidationException, its message
+        // naming the feature instead of wasm32, not answered as unknown.
+        #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+        "CreateBackup" | "DescribeBackup" | "DeleteBackup" | "RestoreTableFromBackup" => Err(
+            DynamoDbError::ValidationException(backup_feature_off_message(operation)),
+        ),
         // An arm above that is compiled only off wasm32 leaves its operation
         // known on wasm32 (`is_known_operation` is the same on every target)
         // but unserved there. Today these are the four store-backed backup
@@ -674,7 +697,8 @@ pub async fn dispatch(
         // is compiled for wasm32 only because its message names wasm32: off
         // wasm32, a known operation without an arm (an arm with a cfg of its
         // own can leave one) answers UnknownOperationException from the last
-        // arm.
+        // arm, except the four backup operations of a build without the
+        // `backup` feature, which the arm before this one refuses.
         #[cfg(target_arch = "wasm32")]
         _ if is_known_operation(operation) => Err(DynamoDbError::ValidationException(
             extenddb_core::error::webassembly_unsupported_message(
@@ -685,3 +709,20 @@ pub async fn dispatch(
         _ => Err(DynamoDbError::UnknownOperationException(String::new())),
     }
 }
+
+/// The message of the `ValidationException` that a build without the
+/// `backup` feature answers a store-backed backup operation with, in the form
+/// of the wasm32 build's (`extenddb_core::error::webassembly_unsupported_message`).
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+fn backup_feature_off_message(operation: &str) -> String {
+    format!(
+        "{operation} is not supported by this ExtendDB build: the code that serves it is \
+         compiled only with the `backup` feature of extenddb-engine."
+    )
+}
+
+#[cfg(all(test, not(feature = "backup"), not(target_arch = "wasm32")))]
+mod backup_feature_off_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod backup_runtime_traits_tests;
