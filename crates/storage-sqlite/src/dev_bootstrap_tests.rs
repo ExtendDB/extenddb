@@ -88,8 +88,9 @@ async fn an_admin_that_is_missing_is_not_written_from_a_refused_value() {
     }
 }
 
-/// A value that is not valid UTF-8 names no admin, as before. It is read as
-/// unset when the admin `admin` exists, and refused when it is to be written.
+/// A value that is not valid UTF-8 names no admin, as before. A start that
+/// finds an admin writes none and starts, and refuses the value only where an
+/// admin is to be written.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_value_that_is_not_utf8_is_refused_only_where_an_admin_is_written() {
@@ -138,5 +139,120 @@ async fn valid_values_still_write_the_admin() {
             .expect("bootstrap");
         assert_eq!(generated.map(|p| p.len()), Some(24));
         assert_eq!(admin_names(&engine).await, vec!["admin".to_owned()]);
+    }
+}
+
+/// A start on a database that holds an admin writes no other admin, whether
+/// the variables name another admin, are unset or are empty (#2073). The
+/// admin the first start wrote stays the only one.
+#[tokio::test]
+async fn a_start_that_finds_an_admin_writes_no_other_admin() {
+    let password: String = ["Made", "up", "pw", "2"].join("-");
+    for (case, user, password) in [
+        ("another name", os("ops_2"), os(&password)),
+        ("another name, no password", os("ops_2"), None),
+        ("the default name", os("admin"), None),
+        ("unset", None, None),
+        ("empty", os(""), os("")),
+        ("a name the checks refuse", os("ops.admin"), None),
+        (
+            "a password the checks refuse",
+            os("ops_2"),
+            os(&"p".repeat(73)),
+        ),
+    ] {
+        let engine = engine().await;
+        add_admin(&engine, "ops_1").await;
+        let started = engine.bootstrap_dev_rows(user, password).await;
+        assert!(matches!(started, Ok(None)), "{case}: {started:?}");
+        assert_eq!(
+            admin_names(&engine).await,
+            vec!["ops_1".to_owned()],
+            "{case}"
+        );
+    }
+}
+
+/// The warnings such a start logs: one for a name the database does not
+/// hold, one for a password that was not applied, and one with the rule for a
+/// value the checks refuse. None of them repeats a value, and a variable that
+/// names a held admin, or is unset or empty, gives none.
+#[test]
+fn the_warnings_name_the_variable_and_the_admins_held_and_not_the_value() {
+    use crate::server_backend::kept_admin_warnings;
+    use std::ffi::OsStr;
+
+    let one = vec!["ops_1".to_owned()];
+    let two = vec!["ops_1".to_owned(), "ops_3".to_owned()];
+    let warn = |user: Option<&str>, password: Option<&str>, admins: &[String]| {
+        kept_admin_warnings(user.map(OsStr::new), password.map(OsStr::new), admins)
+    };
+    let password: String = ["Made", "up", "pw", "3"].join("-");
+
+    let warnings = warn(Some("ops_2"), None, &one);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("EXTENDDB_ADMIN_USER names no admin of this database"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[0].contains("holds the admin ops_1."),
+        "{warnings:?}"
+    );
+    let warnings = warn(Some("ops_2"), None, &two);
+    assert!(
+        warnings[0].contains("holds the admins ops_1, ops_3."),
+        "{warnings:?}"
+    );
+
+    let warnings = warn(Some("ops_1"), Some(&password), &one);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("EXTENDDB_ADMIN_PASSWORD was not applied"),
+        "{warnings:?}"
+    );
+
+    let long = "p".repeat(80);
+    for (user, password, rule) in [
+        (
+            Some("ops.admin"),
+            None,
+            "EXTENDDB_ADMIN_USER is not valid: ",
+        ),
+        (
+            None,
+            Some(long.as_str()),
+            "EXTENDDB_ADMIN_PASSWORD is not valid: ",
+        ),
+    ] {
+        let warnings = warn(user, password, &one);
+        let refusal = warnings.last().expect("a warning");
+        assert!(refusal.starts_with(rule), "{warnings:?}");
+        assert!(
+            refusal.ends_with("so the server starts and writes no admin."),
+            "{warnings:?}"
+        );
+    }
+
+    for (user, password) in [
+        (Some("ops_2"), Some(password.as_str())),
+        (Some("ops.admin"), Some(long.as_str())),
+    ] {
+        for warning in warn(user, password, &one) {
+            assert!(!warning.contains(user.unwrap()), "{warning}");
+            assert!(!warning.contains(password.unwrap()), "{warning}");
+        }
+    }
+
+    let forged = vec!["nl\nFORGED ERROR".to_owned()];
+    let warnings = warn(Some("ops_2"), None, &forged);
+    assert!(!warnings[0].contains('\n'), "{warnings:?}");
+    assert!(
+        warnings[0].contains("holds the admin nl\\nFORGED ERROR."),
+        "{warnings:?}"
+    );
+
+    for (user, password) in [(Some("ops_3"), None), (Some(""), Some("")), (None, None)] {
+        assert_eq!(warn(user, password, &two), Vec::<String>::new());
     }
 }
