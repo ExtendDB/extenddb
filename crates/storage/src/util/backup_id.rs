@@ -30,8 +30,8 @@ pub use extenddb_core::backup_format::{
 #[must_use]
 pub fn new_backup_id() -> String {
     use rand::Rng;
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let millis = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default();
     format_backup_id(millis, rand::rng().random())
@@ -199,7 +199,7 @@ mod tests {
             "01489602797149-73d8d5bcd", // 9 hex
             "01489602797149-73D8D5BC",  // uppercase hex
             "0148960279714x-73d8d5bc",
-            "148960279714",   // 12 bare digits
+            "123456789012",   // 12 bare digits
             "148960279714x",  // 13 characters, not all digits
             "1489602797149-", // 13 digits and an empty suffix
             // No build issued a UUID, so none resolves.

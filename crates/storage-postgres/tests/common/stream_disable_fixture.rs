@@ -29,6 +29,10 @@ pub struct Scratch {
     pub db: PgPool,
     pub admin: PgPool,
     pub db_name: String,
+    /// The data database on the two-database layout; the same pool as `db`
+    /// on the shared one.
+    pub data: PgPool,
+    pub data_db_name: Option<String>,
 }
 
 impl Scratch {
@@ -38,15 +42,20 @@ impl Scratch {
             db,
             admin,
             db_name,
+            data,
+            data_db_name,
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
-            "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
-        .execute(&admin)
-        .await
-        .expect("drop the scratch database");
+        data.close().await;
+        for name in std::iter::once(db_name).chain(data_db_name) {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+            )))
+            .execute(&admin)
+            .await
+            .expect("drop the scratch database");
+        }
         admin.close().await;
     }
 }
@@ -72,20 +81,102 @@ pub fn base_conn() -> Option<String> {
 /// Every `.sql` file under `migrations/` and `data_migrations/`, each
 /// directory in filename order.
 pub fn shipped_migrations() -> Vec<String> {
+    ["migrations", "data_migrations"]
+        .into_iter()
+        .flat_map(migrations_in)
+        .collect()
+}
+
+/// Every `.sql` file under one migrations directory, in filename order.
+pub fn migrations_in(dir: &str) -> Vec<String> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut out = Vec::new();
-    for dir in ["migrations", "data_migrations"] {
-        let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
-            .expect("read the migrations directory")
-            .map(|e| e.expect("directory entry").path())
-            .filter(|p| p.extension().is_some_and(|e| e == "sql"))
-            .collect();
-        files.sort();
-        for f in files {
-            out.push(std::fs::read_to_string(&f).expect("read a migration file"));
+    let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
+        .expect("read the migrations directory")
+        .map(|e| e.expect("directory entry").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|f| std::fs::read_to_string(f).expect("read a migration file"))
+        .collect()
+}
+
+/// The two-database layout `extenddb init` creates: the catalog migrations on
+/// one database, the data migrations on a second one that the catalog's
+/// `data_database_connection_string` setting names.
+pub async fn scratch_split() -> Scratch {
+    let base = base_conn().expect("caller checks base_conn() first");
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let db_name = format!("eddb_sc_{}", &id[..14]);
+    let data_db_name = format!("eddb_sd_{}", &id[..14]);
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("{base}/postgres"))
+        .await
+        .expect("connect to the postgres maintenance database");
+    let mut pools = Vec::new();
+    for (name, dir) in [(&db_name, "migrations"), (&data_db_name, "data_migrations")] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+            .execute(&admin)
+            .await
+            .expect("create a scratch database");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&format!("{base}/{name}"))
+            .await
+            .expect("connect to a scratch database");
+        for sql in migrations_in(dir) {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .expect("apply a shipped migration");
         }
+        pools.push(pool);
     }
-    out
+    let data = pools.pop().expect("data pool");
+    let db = pools.pop().expect("catalog pool");
+    for (key, value) in [
+        ("control_plane_delay_seconds", "0".to_owned()),
+        (
+            "data_database_connection_string",
+            format!("{base}/{data_db_name}"),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ($1, $2) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&db)
+        .await
+        .expect("write a setting");
+    }
+    sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES ($1, $2)")
+        .bind(ACCOUNT)
+        .bind(format!("acct-{db_name}"))
+        .execute(&db)
+        .await
+        .expect("seed the account row");
+    let engine = PostgresEngine::new(
+        &PostgresConfig {
+            connection_string: format!("{base}/{db_name}"),
+            pool_size: 10,
+            max_item_size_bytes: 400_000,
+        },
+        REGION,
+    )
+    .await
+    .expect("open a PostgresEngine on the scratch databases");
+    Scratch {
+        engine,
+        db,
+        admin,
+        db_name,
+        data,
+        data_db_name: Some(data_db_name),
+    }
 }
 
 pub async fn scratch() -> Scratch {
@@ -96,10 +187,12 @@ pub async fn scratch() -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(2)
@@ -107,7 +200,7 @@ pub async fn scratch() -> Scratch {
         .await
         .expect("connect to the scratch database");
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -143,9 +236,11 @@ pub async fn scratch() -> Scratch {
     .expect("open a PostgresEngine on the scratch database");
     Scratch {
         engine,
+        data: db.clone(),
         db,
         admin,
         db_name,
+        data_db_name: None,
     }
 }
 
@@ -256,7 +351,7 @@ pub async fn number_pending(s: &Scratch) {
 /// The records still waiting in `stream_pending` for their numbers.
 pub async fn pending_count(s: &Scratch) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM stream_pending")
-        .fetch_one(&s.db)
+        .fetch_one(&s.data)
         .await
         .expect("count pending records")
 }
@@ -265,7 +360,7 @@ pub async fn last_record(s: &Scratch, shard: &str) -> Option<String> {
     number_pending(s).await;
     sqlx::query_scalar("SELECT MAX(sequence_number) FROM stream_records WHERE shard_id = $1")
         .bind(shard)
-        .fetch_one(&s.db)
+        .fetch_one(&s.data)
         .await
         .expect("last record")
 }
@@ -273,7 +368,7 @@ pub async fn last_record(s: &Scratch, shard: &str) -> Option<String> {
 pub async fn record_count(s: &Scratch) -> i64 {
     number_pending(s).await;
     sqlx::query_scalar("SELECT COUNT(*) FROM stream_records")
-        .fetch_one(&s.db)
+        .fetch_one(&s.data)
         .await
         .expect("count records")
 }
@@ -284,7 +379,7 @@ pub async fn open_shard_ids(s: &Scratch, table_id: &str) -> Vec<String> {
          WHERE table_id = $1 AND ending_sequence_number IS NULL ORDER BY shard_id",
     )
     .bind(table_id)
-    .fetch_all(&s.db)
+    .fetch_all(&s.data)
     .await
     .expect("open shard ids")
 }
