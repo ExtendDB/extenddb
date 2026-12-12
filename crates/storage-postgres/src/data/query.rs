@@ -14,7 +14,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::SortKeyValue;
 use extenddb_storage::util::{sk_info, string_prefix_upper_bound};
 
-use super::key_text::{parse_sk, pk_to_text};
+use super::key_text::{composite_pk_to_text, parse_sk, pk_to_text};
 
 use super::index::db_error;
 
@@ -346,13 +346,9 @@ pub(crate) async fn execute_scan_sql(
     let mut query = sqlx::query_as::<_, (serde_json::Value,)>(sqlx::AssertSqlSafe(sql));
 
     if let Some(start_key) = exclusive_start_key {
-        // Bind index/table PK
-        let pk_name = &key_schema[0].attribute_name;
-        let pk_val = start_key
-            .get(pk_name)
-            .ok_or_else(|| StorageError::Internal("missing pk in start key".to_owned()))?;
-        let pk_text = pk_to_text(pk_val)?;
-        query = query.bind(pk_text.into_owned());
+        // Bind index/table PK: every HASH attribute of the key schema,
+        // netstring-joined when there are several, as the `pk` column holds it.
+        query = query.bind(composite_pk_to_text(start_key, key_schema)?);
 
         // Bind index/table SK (if present)
         if let Some((sk_name, sk_type)) = sk_info(key_schema, attr_defs)
