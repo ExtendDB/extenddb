@@ -37,8 +37,7 @@ pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only}
 pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{
     KeyClauseOperand, KeyCondition, SortKeyCondition, has_duplicate_key_condition,
-    key_condition_clause_operands, parse_key_condition, parse_key_condition_from,
-    parse_key_condition_with_maps,
+    key_condition_clause_operands, parse_key_condition, parse_key_condition_with_maps,
 };
 pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
