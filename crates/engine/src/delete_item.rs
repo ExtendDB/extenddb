@@ -161,6 +161,8 @@ pub async fn handle_delete_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
     let return_old = input.return_values == ReturnValues::AllOld;
 
