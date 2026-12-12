@@ -11,11 +11,13 @@ mod attribute_updates;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
 // compiled only off wasm, and there only with the `backup` feature (on by
-// default). Without it, on wasm32 or in a build with the feature off,
-// `dispatch` refuses its four operations with a ValidationException. A
-// native build without the feature compiles `backup_off` instead, whose
-// `BackupRuntime` holds no store, so `OperationContext::backup` has the
-// same type name and constructor with the feature on or off.
+// default). On wasm32 `dispatch` refuses its four operations with a
+// ValidationException. A native build without the feature does not know
+// them (`is_known_operation`) and answers them with an
+// UnknownOperationException whose message names the feature. It compiles
+// `backup_off` instead, whose `BackupRuntime` holds no store, so
+// `OperationContext::backup` has the same type name and constructor with
+// the feature on or off.
 // `backup_requests` holds the backup and point-in-time recovery requests
 // that read no store, and compiles on both targets with or without the
 // feature.
@@ -156,6 +158,14 @@ use extenddb_core::types::TableKeyInfo;
 /// An unknown operation with no auth headers returns `UnknownOperationException`,
 /// not `MissingAuthenticationToken`. `check_operation` applies this check:
 /// the server calls it before auth, and `parse_request` calls it first.
+/// The PartiQL operations are known only with the `partiql` feature.
+/// `CreateBackup`, `DescribeBackup`, `DeleteBackup` and
+/// `RestoreTableFromBackup` are known with the `backup` feature, and on
+/// wasm32 whatever the feature. On wasm32 [`dispatch`] refuses them with a
+/// `ValidationException`. A native build without `backup` does not know them,
+/// and [`dispatch`] answers them with an `UnknownOperationException` whose
+/// message names the feature. Every other unknown operation's
+/// `UnknownOperationException` has no message.
 #[must_use]
 pub fn is_known_operation(operation: &str) -> bool {
     matches!(
@@ -189,15 +199,60 @@ pub fn is_known_operation(operation: &str) -> bool {
             | "GetRecords"
             | "ImportTable"
             | "ExportTableToPointInTime"
-            | "CreateBackup"
-            | "DescribeBackup"
             | "ListBackups"
-            | "DeleteBackup"
-            | "RestoreTableFromBackup"
             | "DescribeContinuousBackups"
             | "UpdateContinuousBackups"
             | "RestoreTableToPointInTime"
-    ) || is_known_partiql_operation(operation)
+    ) || is_known_store_backed_backup_operation(operation)
+        || is_known_partiql_operation(operation)
+}
+
+/// The four store-backed backup operations, which the `backup` module serves.
+fn is_store_backed_backup_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "CreateBackup" | "DescribeBackup" | "DeleteBackup" | "RestoreTableFromBackup"
+    )
+}
+
+/// The store-backed backup operations, known with the `backup` feature, and
+/// on wasm32 whatever the feature: the wasm32 build refuses them in
+/// `dispatch` with a `ValidationException` that names wasm32.
+#[cfg(any(feature = "backup", target_arch = "wasm32"))]
+fn is_known_store_backed_backup_operation(operation: &str) -> bool {
+    is_store_backed_backup_operation(operation)
+}
+
+/// A native build without the `backup` feature does not know the
+/// store-backed backup operations, as a build without `partiql` does not know
+/// the PartiQL operations: `check_operation` and `dispatch` answer them with
+/// [`unknown_operation_error`].
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+fn is_known_store_backed_backup_operation(_operation: &str) -> bool {
+    false
+}
+
+/// The `UnknownOperationException` that `check_operation` and `dispatch`
+/// answer an operation with when [`is_known_operation`] does not know it.
+/// A store-backed backup operation gets the message of
+/// [`backup_feature_off_message`], which names the `backup` feature; every
+/// other operation gets no message.
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+pub(crate) fn unknown_operation_error(operation: &str) -> DynamoDbError {
+    let message = if is_store_backed_backup_operation(operation) {
+        backup_feature_off_message(operation)
+    } else {
+        String::new()
+    };
+    DynamoDbError::UnknownOperationException(message)
+}
+
+/// The `UnknownOperationException` that `check_operation` and `dispatch`
+/// answer an operation with when [`is_known_operation`] does not know it. It
+/// has no message.
+#[cfg(any(feature = "backup", target_arch = "wasm32"))]
+pub(crate) fn unknown_operation_error(_operation: &str) -> DynamoDbError {
+    DynamoDbError::UnknownOperationException(String::new())
 }
 
 /// PartiQL operations, known only when the `partiql` feature is on. With the
@@ -471,9 +526,10 @@ pub struct OperationContext {
     /// off wasm, so this field is absent in the wasm build, where
     /// [`dispatch`] refuses those operations. In a native build without the
     /// `backup` feature the field is present and holds a [`BackupRuntime`]
-    /// with no store, which no operation reads: [`dispatch`] refuses the
-    /// store-backed backup operations there too, and a struct literal of
-    /// this type compiles with the feature on or off.
+    /// with no store, which no operation reads: such a build does not know
+    /// the store-backed backup operations and answers them with
+    /// `UnknownOperationException`, and a struct literal of this type
+    /// compiles with the feature on or off.
     #[cfg(not(target_arch = "wasm32"))]
     pub backup: Arc<BackupRuntime>,
     pub limits: Arc<LimitsConfig>,
@@ -677,28 +733,18 @@ pub async fn dispatch(
         "BatchExecuteStatement" => ctx.batch_execute_statement(body).await,
         #[cfg(feature = "partiql")]
         "ExecuteTransaction" => ctx.execute_transaction(body).await,
-        // Off wasm32, a build without the `backup` feature has no arm for
-        // the four store-backed backup operations above, which stay known
-        // (`is_known_operation` does not depend on the feature). They are
-        // refused with the wasm32 build's ValidationException, its message
-        // naming the feature instead of wasm32, not answered as unknown.
-        #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
-        "CreateBackup" | "DescribeBackup" | "DeleteBackup" | "RestoreTableFromBackup" => Err(
-            DynamoDbError::ValidationException(backup_feature_off_message(operation)),
-        ),
         // An arm above that is compiled only off wasm32 leaves its operation
-        // known on wasm32 (`is_known_operation` is the same on every target)
-        // but unserved there. Today these are the four store-backed backup
-        // operations: the `backup` module does not build for wasm32, because
-        // it uses the backup store's S3 client, whose network stack needs mio,
-        // and tokio's file I/O. Such an operation is refused with a
-        // ValidationException that names the build, not answered as unknown,
-        // and an arm gated the same way later is refused here too. This arm
-        // is compiled for wasm32 only because its message names wasm32: off
-        // wasm32, a known operation without an arm (an arm with a cfg of its
-        // own can leave one) answers UnknownOperationException from the last
-        // arm, except the four backup operations of a build without the
-        // `backup` feature, which the arm before this one refuses.
+        // known on wasm32 but unserved there. Today these are the four
+        // store-backed backup operations, which `is_known_operation` knows on
+        // wasm32 whatever the `backup` feature: the `backup` module does not
+        // build for wasm32, because it uses the backup store's S3 client,
+        // whose network stack needs mio, and tokio's file I/O. Such an
+        // operation is refused with a ValidationException that names the
+        // build, not answered as unknown, and an arm gated the same way later
+        // is refused here too. This arm is compiled for wasm32 only because
+        // its message names wasm32: off wasm32, a known operation without an
+        // arm (an arm with a cfg of its own can leave one) answers
+        // UnknownOperationException from the last arm.
         #[cfg(target_arch = "wasm32")]
         _ if is_known_operation(operation) => Err(DynamoDbError::ValidationException(
             extenddb_core::error::webassembly_unsupported_message(
@@ -706,13 +752,19 @@ pub async fn dispatch(
                 "the code that serves it is not compiled for wasm32",
             ),
         )),
-        _ => Err(DynamoDbError::UnknownOperationException(String::new())),
+        // An operation that `is_known_operation` does not know, which
+        // `check_operation` refuses with the same error, and off wasm32 a
+        // known operation that no arm above serves. Off wasm32, a build
+        // without the `backup` feature does not know the four store-backed
+        // backup operations, and their error's message names the feature.
+        _ => Err(unknown_operation_error(operation)),
     }
 }
 
-/// The message of the `ValidationException` that a build without the
-/// `backup` feature answers a store-backed backup operation with, in the form
-/// of the wasm32 build's (`extenddb_core::error::webassembly_unsupported_message`).
+/// The message of the `UnknownOperationException` that a native build
+/// without the `backup` feature answers a store-backed backup operation with.
+/// It names the feature, in the form of the wasm32 build's refusal
+/// (`extenddb_core::error::webassembly_unsupported_message`).
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 fn backup_feature_off_message(operation: &str) -> String {
     format!(

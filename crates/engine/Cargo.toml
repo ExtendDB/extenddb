@@ -18,10 +18,15 @@ default = ["backup", "partiql", "search-inequality-filters"]
 # `OperationContext::backup` field those operations read. It takes
 # extenddb-backup-store, which pins the AWS SDK crates exactly (see the
 # workspace Cargo.toml), and tokio-util and bytes. Off wasm32 only: the
-# wasm32 build never compiles it. With this off, `dispatch` refuses those
-# four operations with a ValidationException that names the feature, as the
-# wasm32 build refuses them; ListBackups and the point-in-time recovery
-# requests, which read no store, are served as with it on. With this off,
+# wasm32 build never compiles it, and refuses those four operations with a
+# ValidationException whatever its features. With this off, a native build
+# does not know those four operations, as a build without `partiql` does
+# not know the PartiQL operations: `check_operation` and `dispatch` answer
+# them with an UnknownOperationException whose message names this feature.
+# ListBackups and the point-in-time recovery requests, which read no store,
+# are served as with it on. ListBackups also lists the backups in a catalog
+# that a build with this feature wrote, and no request of a build without
+# it can describe, delete or restore them. With this off,
 # `OperationContext::backup` stays and holds a `BackupRuntime` with no store
 # (src/backup_off.rs) whose `new(max_concurrent_jobs)` has the signature of
 # the subsystem's, so a crate whose `OperationContext` literal sets

@@ -102,8 +102,8 @@ jobs:
       # The engine with its default features off. The workspace tests above
       # build it with its `backup` feature, which the server, the app and
       # the storage crates' tests turn on, so the tests of a build without
-      # it (src/backup_feature_off_tests.rs: the refusal of the four
-      # store-backed backup operations, and ListBackups and the
+      # it (src/backup_feature_off_tests.rs: the four store-backed backup
+      # operations answered as unknown, and ListBackups and the
       # point-in-time requests reaching their handlers) run only here.
       - run: cargo test --locked -p extenddb-engine --no-default-features
 

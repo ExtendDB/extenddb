@@ -5,10 +5,11 @@
 
 /// The type of `OperationContext::backup` in a native build without the
 /// `backup` feature. It holds no store, no job slots and no settings, and
-/// no operation reads it: `dispatch` refuses the store-backed backup
-/// operations in such a build. It exists so that a crate that builds an
-/// `OperationContext` with a struct literal, `backup:` included, compiles
-/// whether or not another crate of the same build turns the feature on.
+/// no operation reads it: such a build does not know the store-backed
+/// backup operations and answers them with `UnknownOperationException`.
+/// It exists so that a crate that builds an `OperationContext` with a
+/// struct literal, `backup:` included, compiles whether or not another
+/// crate of the same build turns the feature on.
 /// [`BackupRuntime::new`] has the signature of the feature's constructor;
 /// every other item of the backup subsystem is compiled only with the
 /// feature. It has the auto traits of the feature's type (it is `Send` and
