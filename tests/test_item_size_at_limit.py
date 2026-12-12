@@ -1,38 +1,38 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Item size at the 409,600-byte limit: number byte costs, the UpdateItem rule,
-the transacted Update rule, and the empty-binary index key refusal on UpdateItem.
+"""Item size at the 409,600-byte limit: number byte costs, the UpdateItem
+limits, the transacted Update rule, and the empty-binary index key refusal on
+UpdateItem.
 
-Every figure here was measured against Amazon DynamoDB (us-east-1, 2026-10-19)
-by an accept/refuse pair either side of the limit: an item of exactly N bytes is
+Every figure here was measured against Amazon DynamoDB in us-east-1 by an
+accept/refuse pair either side of the limit: an item of exactly N bytes is
 accepted and one of N+1 is refused, so the pair measures a single attribute's
-cost to the byte with two requests.
+cost to the byte with two requests. The number costs and the transacted Update
+rule were measured on 2026-10-19, the UpdateItem limits on 2026-12-09,
+2026-12-10 and 2026-12-12.
 
 Numbers: ``1 + ceil(integer significant digits / 2) + ceil(fraction significant
 digits / 2)``, plus one for a sign. The two halves round up separately, so
 ``1.5`` costs 3 where ``15`` costs 2 and ``3.14159`` costs 5 where ``123456``
 costs 4.
 
-UpdateItem is sized by the statement, not the finished item: a base of 3; 18
-per SET or ADD clause and nothing per REMOVE or DELETE; a skeleton item holding
-only the written paths (each map entry its name plus one, each map or list 3,
-each list element one more, untouched siblings left out), where a SET or ADD
-leaf costs the clause's value placeholders and a REMOVE or DELETE leaf costs
-nothing; one more for a clause through a list index; and inside a SET operand
-26 plus the name length per function call, 34 per "+", 37 per "-", and for a
-document path operand 15 plus the name for its first element, 14 plus the name
-for a later attribute, 15 for an index, with the attribute's stored value not
-charged. The legacy AttributeUpdates form costs 3 plus the name and finished
-value of each attribute it names that is present afterwards. The key and
-untouched attributes are left out, so at a one-byte key the largest finished
-item a plain SET can produce is 409,581 bytes, and a longer key or an
-untouched attribute buys the headroom back, capped at 409,600, which the
-finished item never exceeds. The service applies this rule in 31 of 33
-commercial regions, us-east-1 among them. A transacted Update is sized on the
-finished item alone: exactly 409,600 is stored, one byte over is a
-cancellation. Both update paths word the refusal "Item size to update has
-exceeded the maximum allowed size".
+A standalone UpdateItem is held to two limits of 409,600 bytes. The first is the
+finished item, with the key and the attributes the update leaves alone. The
+second is the statement: for each SET or ADD clause, the attribute names in its
+target path, plus each value placeholder the clause uses, at its item size, once
+for each use. An alias counts as the name it stands for and a list index counts
+nothing. The key, a path operand and the value read through it, a placeholder
+name, a REMOVE or DELETE clause and a use of a value in the condition count
+nothing, and no clause, function or operator adds a charge of its own. The
+legacy AttributeUpdates form is sized the same way: a PUT or an ADD counts the
+attribute name and the value given. A transacted Update that leaves a finished
+item of 409,600 bytes is stored, and one byte more cancels the transaction. The
+service also holds a transacted Update to the statement limit and refuses a
+breach before the transaction runs. ExtendDB sizes a transacted Update on its
+finished item alone (#937), so this file tests only that limit there. Both
+update paths word the refusal "Item size to update has exceeded the maximum
+allowed size".
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -46,7 +46,7 @@ from botocore.exceptions import ClientError
 
 from conftest import scoped_table
 
-# The statement-sized UpdateItem rule and the empty-binary index-key refusal are
+# The UpdateItem size limits and the empty-binary index-key refusal are
 # enforced by the PostgreSQL and SQLite storage layers. The Cassandra layer
 # sizes every update on the finished item against a fixed 409,600 bytes and the
 # MongoDB layer applies no item-size limit on updates, both documented in
@@ -61,18 +61,39 @@ on_default_backends_only = pytest.mark.skipif(
 )
 
 MAX = 409_600
-# A one-byte partition key "k": pk(2) + value(1) bytes the statement never writes.
-KEY_K_BYTES = 3
 PUT_WORDING = "Item size has exceeded the maximum allowed size"
 UPDATE_WORDING = "Item size to update has exceeded the maximum allowed size"
-UPDATE_BASE = 3
-SET_COST = 19  # 18 for the clause plus the written attribute's map entry byte
-REMOVE_COST = 2  # nothing for the clause plus the attribute's name and entry byte
 
 
 @pytest.fixture(scope="class")
 def table(dynamodb_client):
     with scoped_table(dynamodb_client) as name:
+        yield name
+
+
+@pytest.fixture(scope="class")
+def named_key_table(dynamodb_client):
+    with scoped_table(
+        dynamodb_client,
+        attribute_definitions=[{"AttributeName": "partitionKeyName", "AttributeType": "S"}],
+        key_schema=[{"AttributeName": "partitionKeyName", "KeyType": "HASH"}],
+    ) as name:
+        yield name
+
+
+@pytest.fixture(scope="class")
+def composite_key_table(dynamodb_client):
+    with scoped_table(
+        dynamodb_client,
+        attribute_definitions=[
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+        ],
+        key_schema=[
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+    ) as name:
         yield name
 
 
@@ -127,255 +148,267 @@ class TestNumberByteCost:
         assert _err(exc_info)["Message"] == PUT_WORDING
 
 
-@on_default_backends_only
-class TestUpdateItemSizeRule:
-    """UpdateItem is sized by the statement, not the finished item."""
-
-    def _set(self, client, table, pk, finished_bytes, extra_expr="", extra_values=None):
-        pad = finished_bytes - (2 + len(pk) + 1)  # pk name, pk value, "p" name
-        values = {":v": {"S": "x" * pad}}
-        values.update(extra_values or {})
-        client.update_item(
-            TableName=table,
-            Key={"pk": {"S": pk}},
-            UpdateExpression="SET p = :v" + extra_expr,
-            ExpressionAttributeValues=values,
-        )
-
-    def test_one_set_at_a_one_byte_key_caps_below_the_limit(self, dynamodb_client, table):
-        ceiling = MAX + KEY_K_BYTES - UPDATE_BASE - SET_COST  # 409,581
-        self._set(dynamodb_client, table, "k", ceiling)
-        dynamodb_client.delete_item(TableName=table, Key={"pk": {"S": "k"}})
-        with pytest.raises(ClientError) as exc_info:
-            self._set(dynamodb_client, table, "k", ceiling + 1)
-        assert _err(exc_info)["Code"] == "ValidationException"
-        assert _err(exc_info)["Message"] == UPDATE_WORDING
-
-    def test_a_second_set_costs_nineteen_bytes(self, dynamodb_client, table):
-        ceiling = MAX + KEY_K_BYTES - UPDATE_BASE - 2 * SET_COST  # 409,562
-        extra = {":w": {"S": "y"}}
-        # finished = pk(2)+1 + p(1)+pad + q(1)+1; the SET q costs 19, writes 2.
-        pad = ceiling - (2 + 1 + 1 + 2)
-        dynamodb_client.update_item(
-            TableName=table, Key={"pk": {"S": "k"}},
-            UpdateExpression="SET p = :v, q = :w",
-            ExpressionAttributeValues={":v": {"S": "x" * pad}, **extra},
-        )
-        dynamodb_client.delete_item(TableName=table, Key={"pk": {"S": "k"}})
-        with pytest.raises(ClientError) as exc_info:
-            dynamodb_client.update_item(
-                TableName=table, Key={"pk": {"S": "k"}},
-                UpdateExpression="SET p = :v, q = :w",
-                ExpressionAttributeValues={":v": {"S": "x" * (pad + 1)}, **extra},
-            )
-        assert _err(exc_info)["Message"] == UPDATE_WORDING
-
-    def test_a_remove_costs_two_bytes(self, dynamodb_client, table):
-        ceiling = MAX + KEY_K_BYTES - UPDATE_BASE - SET_COST - REMOVE_COST  # 409,579
-        pad = ceiling - (2 + 1 + 1)
-        for size, ok in ((pad, True), (pad + 1, False)):
-            dynamodb_client.put_item(TableName=table, Item={"pk": {"S": "k"}, "r": {"S": "z"}})
-            call = lambda: dynamodb_client.update_item(  # noqa: E731
-                TableName=table, Key={"pk": {"S": "k"}},
-                UpdateExpression="SET p = :v REMOVE r",
-                ExpressionAttributeValues={":v": {"S": "x" * size}},
-            )
-            if ok:
-                call()
-            else:
-                with pytest.raises(ClientError) as exc_info:
-                    call()
-                assert _err(exc_info)["Message"] == UPDATE_WORDING
-
-    def test_an_untouched_attribute_buys_headroom_back_to_the_limit(self, dynamodb_client, table):
-        # 100-byte attribute u is left alone; finished item may reach 409,600 exactly.
-        for finished, ok in ((MAX, True), (MAX + 1, False)):
-            dynamodb_client.put_item(TableName=table, Item={"pk": {"S": "k"}, "u": {"S": "u" * 100}})
-            pad = finished - (2 + 1 + 1 + 101)
-            call = lambda: dynamodb_client.update_item(  # noqa: E731
-                TableName=table, Key={"pk": {"S": "k"}},
-                UpdateExpression="SET p = :v",
-                ExpressionAttributeValues={":v": {"S": "x" * pad}},
-            )
-            if ok:
-                call()
-            else:
-                with pytest.raises(ClientError) as exc_info:
-                    call()
-                assert _err(exc_info)["Message"] == UPDATE_WORDING
-
-    def test_a_long_key_buys_headroom_back_to_the_limit(self, dynamodb_client, table):
-        pk = "K" * 100
-        self._set(dynamodb_client, table, pk, MAX)
-        dynamodb_client.delete_item(TableName=table, Key={"pk": {"S": pk}})
-        with pytest.raises(ClientError) as exc_info:
-            self._set(dynamodb_client, table, pk, MAX + 1)
-        assert _err(exc_info)["Message"] == UPDATE_WORDING
-
-    def test_an_alias_is_charged_as_the_attribute_it_names(self, dynamodb_client, table):
-        # SET #twelvechars = :v writes attribute "p"; the alias costs nothing extra.
-        ceiling = MAX + KEY_K_BYTES - UPDATE_BASE - SET_COST  # 409,581
-        for finished, ok in ((ceiling, True), (ceiling + 1, False)):
-            dynamodb_client.delete_item(TableName=table, Key={"pk": {"S": "k"}})
-            pad = finished - (2 + 1 + 1)
-            call = lambda: dynamodb_client.update_item(  # noqa: E731
-                TableName=table, Key={"pk": {"S": "k"}},
-                UpdateExpression="SET #twelvechars = :v",
-                ExpressionAttributeNames={"#twelvechars": "p"},
-                ExpressionAttributeValues={":v": {"S": "x" * pad}},
-            )
-            if ok:
-                call()
-            else:
-                with pytest.raises(ClientError) as exc_info:
-                    call()
-                assert _err(exc_info)["Message"] == UPDATE_WORDING
-
-    def test_a_set_through_a_list_index_costs_one_byte_more(self, dynamodb_client, table):
-        # Measured: SET d[0] = :v is charged 20 where SET d = :whole is charged 19.
-        # finished = pk(2)+1 + d(1) + 3 + (pad + 1)
-        ceiling = MAX + KEY_K_BYTES - UPDATE_BASE - SET_COST - 1  # 409,580
-        for finished, ok in ((ceiling, True), (ceiling + 1, False)):
-            dynamodb_client.put_item(TableName=table, Item={"pk": {"S": "k"}, "d": {"L": [{"S": ""}]}})
-            pad = finished - (2 + 1 + 1 + 3 + 1)
-            call = lambda: dynamodb_client.update_item(  # noqa: E731
-                TableName=table, Key={"pk": {"S": "k"}},
-                UpdateExpression="SET d[0] = :v",
-                ExpressionAttributeValues={":v": {"S": "x" * pad}},
-            )
-            if ok:
-                call()
-            else:
-                with pytest.raises(ClientError) as exc_info:
-                    call()
-                assert _err(exc_info)["Message"] == UPDATE_WORDING
-
-    def test_a_nested_path_set_is_charged_like_a_plain_set(self, dynamodb_client, table):
-        ceiling = MAX + KEY_K_BYTES - UPDATE_BASE - SET_COST  # 409,581
-        for finished, ok in ((ceiling, True), (ceiling + 1, False)):
-            dynamodb_client.put_item(TableName=table, Item={"pk": {"S": "k"}, "m": {"M": {"a": {"S": ""}}}})
-            # finished = pk(2)+1 + m(1) + 3 + (a(1) + pad + 1)
-            pad = finished - (2 + 1 + 1 + 3 + 1 + 1)
-            call = lambda: dynamodb_client.update_item(  # noqa: E731
-                TableName=table, Key={"pk": {"S": "k"}},
-                UpdateExpression="SET m.a = :v",
-                ExpressionAttributeValues={":v": {"S": "x" * pad}},
-            )
-            if ok:
-                call()
-            else:
-                with pytest.raises(ClientError) as exc_info:
-                    call()
-                assert _err(exc_info)["Message"] == UPDATE_WORDING
+X = {"S": "x"}
+W1000 = {"S": "w" * 1000}
+N38 = "12345678901234567890123456789012345678"
+# The table each row's key belongs to, by the key's attribute names.
+TABLE_FOR_KEY = {
+    ("pk",): "table",
+    ("partitionKeyName",): "named_key_table",
+    ("pk", "sk"): "composite_key_table",
+}
 
 
 def _s(n: int) -> dict:
     return {"S": "x" * n}
 
 
-@on_default_backends_only
-class TestUpdateStatementShapes:
-    """The largest accepted padding at a one-byte key, per statement shape.
+def _pk(value: str) -> dict:
+    return {"pk": {"S": value}}
 
-    Each row is (name, seed item or None, builder) where the builder returns the
-    UpdateItem arguments for a given padding, and the figure is the largest
-    padding the service accepted on 2026-10-19; the padding one larger is refused
-    with the update wording. The seed is written with PutItem before each
-    attempt. Shapes whose figure is the finished-item cap rather than the
-    statement figure are marked so in the name.
+
+def _update(expression: str, values: dict, names: dict | None = None) -> dict:
+    args = {"UpdateExpression": expression, "ExpressionAttributeValues": values}
+    if names:
+        args["ExpressionAttributeNames"] = names
+    return args
+
+
+def _arithmetic(op: str, x: int, y: int, largest: int) -> tuple:
+    """SET v = :v, n = :x <op> :y at an eight-character key, on no item."""
+    word = "plus" if op == "+" else "mins"
+    key = _pk(f"{word}{x:02d}{y:02d}")
+    return (
+        f"{word}_{x}_{y}", key, None, largest,
+        lambda n: _update(
+            f"SET v = :v, n = :x {op} :y",
+            {":v": _s(n), ":x": {"N": str(x)}, ":y": {"N": str(y)}},
+        ),
+    )
+
+
+def _plus_paths(key_chars: int, name_chars: int, largest: int, aliased: bool = False) -> tuple:
+    """SET v = :v, g = p + q at a key of key_chars characters, with p and q
+    named by name_chars letters each. The item holds g, p and q as 0."""
+    p, q = "p" * name_chars, "q" * name_chars
+    key = _pk((("a" if aliased else "g") + str(name_chars) + "k" * key_chars)[:key_chars])
+    seed = {"g": {"N": "0"}, p: {"N": "0"}, q: {"N": "0"}}
+    if aliased:
+        def build(n):
+            return _update("SET v = :v, g = #p + #q", {":v": _s(n)}, {"#p": p, "#q": q})
+    else:
+        def build(n):
+            return _update(f"SET v = :v, g = {p} + {q}", {":v": _s(n)})
+    name = f"plus_paths_key_{key_chars}_names_{name_chars}" + ("_aliased" if aliased else "")
+    return (name, key, seed, largest, build)
+
+
+def _if_not_exists_c(name: str, seed: dict, largest: int, value, more: str = "",
+                     values: dict | None = None, names: dict | None = None) -> tuple:
+    """SET c = if_not_exists(c, :v) on an item that holds c, so c keeps its
+    stored value, followed by `more`. `value` builds :v from the size."""
+    return (
+        name, _pk(name[:40]), {"c": X, **seed}, largest,
+        lambda n: _update(
+            "SET c = if_not_exists(c, :v)" + more, {":v": value(n), **(values or {})}, names,
+        ),
+    )
+
+
+@on_default_backends_only
+class TestUpdateItemSizeLimits:
+    """The largest value an UpdateItem stores; one byte more is refused.
+
+    Each row is (name, key, item before the update or None, largest value,
+    builder). The builder returns the UpdateItem arguments for a value of the
+    given size. The item is written with PutItem before each attempt. The
+    service stores the largest value and refuses one byte more with
+    ValidationException and the update wording.
     """
 
-    SHAPES = [
-        ("plain_set", None, 409_577,
-         lambda n: {"UpdateExpression": "SET p = :v", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("two_sets_different_attributes", None, 409_556,
-         lambda n: {"UpdateExpression": "SET p = :v, q = :w", "ExpressionAttributeValues": {":v": _s(n), ":w": {"S": "y"}}}),
-        ("two_clauses_same_map_share_the_container", {"m": {"M": {}}}, 409_551,
-         lambda n: {"UpdateExpression": "SET m.a = :v, m.b = :w", "ExpressionAttributeValues": {":v": _s(n), ":w": {"S": "y"}}}),
-        ("three_clauses_same_map", {"m": {"M": {}}}, 409_530,
-         lambda n: {"UpdateExpression": "SET m.a = :v, m.b = :w, m.c = :x", "ExpressionAttributeValues": {":v": _s(n), ":w": {"S": "y"}, ":x": {"S": "y"}}}),
-        ("nested_two_deep", {"d": {"M": {"a": {"M": {}}}}}, 409_567,
-         lambda n: {"UpdateExpression": "SET d.a.b = :v", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("map_operand", None, 409_572,
-         lambda n: {"UpdateExpression": "SET p = :v", "ExpressionAttributeValues": {":v": {"M": {"a": _s(n)}}}}),
-        ("list_index_siblings_not_charged_cap_binds", {"p": {"L": [{"S": "s" * 50}, {"S": "seed"}]}}, 409_541,
-         lambda n: {"UpdateExpression": "SET p[1] = :v", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("if_not_exists_charges_the_operand", None, 409_522,
-         lambda n: {"UpdateExpression": "SET p = if_not_exists(p, :v)", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("if_not_exists_charges_the_operand_when_present", {"p": {"S": "q"}}, 409_522,
-         lambda n: {"UpdateExpression": "SET p = if_not_exists(p, :v)", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("if_not_exists_ten_byte_names", None, 409_504,
-         lambda n: {"UpdateExpression": "SET pppppppppp = if_not_exists(pppppppppp, :v)", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("if_not_exists_other_inner_path", None, 409_513,
-         lambda n: {"UpdateExpression": "SET p = if_not_exists(qqqqqqqqqq, :v)", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("if_not_exists_nested_inner_path", {"d": {"M": {}}}, 409_504,
-         lambda n: {"UpdateExpression": "SET p = if_not_exists(d.leaf, :v)", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("if_not_exists_nested_target", {"d": {"M": {}}}, 409_496,
-         lambda n: {"UpdateExpression": "SET d.leaf = if_not_exists(d.leaf, :v)", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("if_not_exists_indexed_inner_path", {"d": {"L": [{"S": "q"}]}}, 409_507,
-         lambda n: {"UpdateExpression": "SET p = if_not_exists(d[0], :v)", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("list_append_two_values", None, 409_531,
-         lambda n: {"UpdateExpression": "SET p = list_append(:v, :w)", "ExpressionAttributeValues": {":v": {"L": [_s(n)]}, ":w": {"L": [{"S": "y"}]}}}),
-        ("list_append_path_value_not_charged", {"p": {"L": [{"S": "q"}]}}, 409_520,
-         lambda n: {"UpdateExpression": "SET p = list_append(p, :v)", "ExpressionAttributeValues": {":v": {"L": [_s(n)]}}}),
-        ("list_append_to_big_list_cap_binds", "big_list", 409_590,
-         lambda n: {"UpdateExpression": "SET p = list_append(p, :v)", "ExpressionAttributeValues": {":v": {"L": [{"S": "y"}]}}}),
-        ("nested_functions", None, 409_478,
-         lambda n: {"UpdateExpression": "SET p = list_append(if_not_exists(p, :e), :v)", "ExpressionAttributeValues": {":e": {"L": []}, ":v": {"L": [_s(n)]}}}),
-        ("addition_with_path_operand", {"n": {"N": "1"}}, 409_505,
-         lambda n: {"UpdateExpression": "SET p = :v, n = n + :w", "ExpressionAttributeValues": {":v": _s(n), ":w": {"N": "1"}}}),
-        ("addition_with_two_values", None, 409_519,
-         lambda n: {"UpdateExpression": "SET p = :v, n = :w + :x", "ExpressionAttributeValues": {":v": _s(n), ":w": {"N": "1"}, ":x": {"N": "1"}}}),
-        ("subtraction_with_two_values", None, 409_516,
-         lambda n: {"UpdateExpression": "SET p = :v, n = :w - :x", "ExpressionAttributeValues": {":v": _s(n), ":w": {"N": "1"}, ":x": {"N": "1"}}}),
-        ("add_number", None, 409_555,
-         lambda n: {"UpdateExpression": "SET p = :v ADD n :w", "ExpressionAttributeValues": {":v": _s(n), ":w": {"N": "1"}}}),
-        ("add_to_big_set_cap_binds", "big_set", 409_595,
-         lambda n: {"UpdateExpression": "ADD s :v", "ExpressionAttributeValues": {":v": {"SS": ["y"]}}}),
-        ("remove_nested_path", {"d": {"M": {"leaf": {"S": "y"}}}}, 409_567,
-         lambda n: {"UpdateExpression": "SET p = :v REMOVE d.leaf", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("remove_through_list_index", {"d": {"L": [{"S": "y"}]}}, 409_570,
-         lambda n: {"UpdateExpression": "SET p = :v REMOVE d[0]", "ExpressionAttributeValues": {":v": _s(n)}}),
-        ("delete_operand_not_charged", {"s": {"SS": ["a", "b"]}}, 409_575,
-         lambda n: {"UpdateExpression": "SET p = :v DELETE s :w", "ExpressionAttributeValues": {":v": _s(n), ":w": {"SS": ["a"]}}}),
-        ("legacy_put", None, 409_596,
-         lambda n: {"AttributeUpdates": {"p": {"Value": _s(n), "Action": "PUT"}}}),
-        ("legacy_two_puts", None, 409_594,
-         lambda n: {"AttributeUpdates": {"p": {"Value": _s(n), "Action": "PUT"}, "q": {"Value": {"S": "y"}, "Action": "PUT"}}}),
-        ("legacy_put_ten_byte_name", None, 409_587,
-         lambda n: {"AttributeUpdates": {"pppppppppp": {"Value": _s(n), "Action": "PUT"}}}),
-        ("legacy_put_map", None, 409_591,
-         lambda n: {"AttributeUpdates": {"p": {"Value": {"M": {"a": _s(n)}}, "Action": "PUT"}}}),
-        ("legacy_put_and_delete_charges_the_finished_set", {"s": {"SS": ["a", "b"]}}, 409_594,
-         lambda n: {"AttributeUpdates": {"p": {"Value": _s(n), "Action": "PUT"}, "s": {"Value": {"SS": ["a"]}, "Action": "DELETE"}}}),
-        ("legacy_put_and_remove_charges_nothing_for_the_removed", {"s": {"SS": ["a", "b"]}}, 409_596,
-         lambda n: {"AttributeUpdates": {"p": {"Value": _s(n), "Action": "PUT"}, "s": {"Action": "DELETE"}}}),
+    ROWS = [
+        # The finished item limit. Each row leaves a finished item of exactly
+        # 409,600 bytes, key included.
+        ("set_at_a_one_character_key", _pk("K"), None, 409_596,
+         lambda n: _update("SET b = :pad", {":pad": _s(n)})),
+        ("set_at_a_partitionKeyName_key", {"partitionKeyName": {"S": "v"}}, None, 409_582,
+         lambda n: _update("SET b = :pad", {":pad": _s(n)})),
+        ("set_at_a_pk_and_sk_key", {"pk": {"S": "S"}, "sk": {"S": "a"}}, None, 409_593,
+         lambda n: _update("SET b = :pad", {":pad": _s(n)})),
+        ("set_a_list_element", _pk("D"), {"d": {"L": [X]}}, 409_592,
+         lambda n: _update("SET d[0] = :pad", {":pad": _s(n)})),
+        ("replace_at_a_two_character_key", _pk("1U"), {"v": {"S": "start"}}, 409_595,
+         lambda n: _update("SET v = :v", {":v": _s(n)})),
+        ("replace_at_a_six_character_key", _pk("12345U"), {"v": {"S": "start"}}, 409_591,
+         lambda n: _update("SET v = :v", {":v": _s(n)})),
+        ("untouched_attribute", _pk("u01"), {"u": {"S": "u" * 100}}, 409_493,
+         lambda n: _update("SET b = :pad", {":pad": _s(n)})),
+        _arithmetic("+", 49, 49, 409_586),
+        _arithmetic("+", 99, 1, 409_586),
+        _arithmetic("+", 1, 1, 409_586),
+        _arithmetic("+", 99, 99, 409_585),
+        _arithmetic("-", 99, 1, 409_586),
+        _arithmetic("-", 50, 49, 409_586),
+        _plus_paths(3, 1, 409_588),
+        _plus_paths(3, 10, 409_570),
+        _plus_paths(3, 25, 409_540),
+        _plus_paths(8, 1, 409_583),
+        _plus_paths(8, 10, 409_565),
+        _plus_paths(8, 25, 409_535),
+        _plus_paths(19, 1, 409_572),
+        _plus_paths(19, 10, 409_554),
+        _plus_paths(19, 25, 409_524),
+        _plus_paths(40, 10, 409_533),
+        _plus_paths(8, 25, 409_535, aliased=True),
+        ("set_two_attributes", _pk("e01"), None, 409_592,
+         lambda n: _update("SET b = :pad, e = :one", {":pad": _s(n), ":one": {"S": "z"}})),
+        ("if_not_exists_on_no_item", _pk("e02"), None, 409_594,
+         lambda n: _update("SET b = if_not_exists(b, :pad)", {":pad": _s(n)})),
+        ("set_and_remove", _pk("e03"), {"w": {"S": "present"}}, 409_594,
+         lambda n: _update("SET b = :pad REMOVE w", {":pad": _s(n)})),
+        ("set_and_add_a_number", _pk("e04"), {"n": {"N": "0"}}, 409_591,
+         lambda n: _update("SET b = :pad ADD n :one", {":pad": _s(n), ":one": {"N": "1"}})),
+        ("set_and_increment", _pk("e05"), {"n": {"N": "0"}}, 409_591,
+         lambda n: _update("SET b = :pad, n = n + :one", {":pad": _s(n), ":one": {"N": "1"}})),
+        ("set_and_add_to_a_set", _pk("e06"), {"s": {"SS": ["a"]}}, 409_582,
+         lambda n: _update("SET b = :pad ADD s :more",
+                           {":pad": _s(n), ":more": {"SS": ["bcdefghijk"]}})),
+        ("set_and_if_not_exists_on_a_held_attribute", _pk("e07"), {"f": {"S": "z"}}, 409_592,
+         lambda n: _update("SET b = :pad, f = if_not_exists(f, :one)",
+                           {":pad": _s(n), ":one": {"S": "z"}})),
+        ("set_and_list_append", _pk("e08"), {"l": {"L": [{"S": "z"}]}}, 409_586,
+         lambda n: _update("SET b = :pad, l = list_append(l, :more)",
+                           {":pad": _s(n), ":more": {"L": [{"S": "z"}]}})),
+        ("set_and_set_a_map_entry", _pk("e09"), {"m": {"M": {"x": {"S": "z"}}}}, 409_587,
+         lambda n: _update("SET b = :pad, m.x = :one", {":pad": _s(n), ":one": {"S": "z"}})),
+        ("set_bool_and_null", _pk("e10"), None, 409_590,
+         lambda n: _update("SET b = :pad, t = :true, u = :null",
+                           {":pad": _s(n), ":true": {"BOOL": True}, ":null": {"NULL": True}})),
+        ("list_append_a_large_element", _pk("e11"), {"l": {"L": [{"S": "z"}]}}, 409_588,
+         lambda n: _update("SET l = list_append(l, :pad)", {":pad": {"L": [_s(n)]}})),
+        # The statement limit. The item holds each target, so if_not_exists
+        # keeps the stored value and the finished item stays small.
+        _if_not_exists_c("if_not_exists_on_a_held_attribute", {}, 409_599, _s),
+        ("if_not_exists_ten_letter_name", _pk("s02"), {"cccccccccc": X}, 409_590,
+         lambda n: _update("SET cccccccccc = if_not_exists(cccccccccc, :v)", {":v": _s(n)})),
+        ("if_not_exists_through_a_ten_letter_alias", _pk("s03"), {"c": X}, 409_599,
+         lambda n: _update("SET #nnnnnnnnnn = if_not_exists(#nnnnnnnnnn, :v)", {":v": _s(n)},
+                           {"#nnnnnnnnnn": "c"})),
+        ("if_not_exists_other_path_at_a_100_character_key", _pk("K" * 100),
+         {"c": X, "zzzzzzzzzz": X}, 409_599,
+         lambda n: _update("SET c = if_not_exists(zzzzzzzzzz, :vvvvvvvvvv)",
+                           {":vvvvvvvvvv": _s(n)})),
+        ("one_value_used_twice", _pk("s05"), {"c": X, "d": X}, 204_799,
+         lambda n: _update("SET c = if_not_exists(c, :v), d = if_not_exists(d, :v)",
+                           {":v": _s(n)})),
+        _if_not_exists_c("and_if_not_exists_of_a_number", {"d": X}, 409_596, _s,
+                         ", d = if_not_exists(d, :one)", {":one": {"N": "1"}}),
+        ("ten_letter_map_name", _pk("s07"), {"mmmmmmmmmm": {"M": {"x": X}}}, 409_589,
+         lambda n: _update("SET mmmmmmmmmm.x = if_not_exists(mmmmmmmmmm.x, :v)", {":v": _s(n)})),
+        ("ten_letter_entry_name", _pk("s08"), {"m": {"M": {"xxxxxxxxxx": X}}}, 409_589,
+         lambda n: _update("SET m.xxxxxxxxxx = if_not_exists(m.xxxxxxxxxx, :v)", {":v": _s(n)})),
+        ("three_level_path", _pk("s09"), {"m": {"M": {"y": {"M": {"x": X}}}}}, 409_597,
+         lambda n: _update("SET m.y.x = if_not_exists(m.y.x, :v)", {":v": _s(n)})),
+        ("path_through_ten_letter_aliases", _pk("s10"), {"m": {"M": {"x": X}}}, 409_598,
+         lambda n: _update(
+             "SET #aaaaaaaaaa.#bbbbbbbbbb = if_not_exists(#aaaaaaaaaa.#bbbbbbbbbb, :v)",
+             {":v": _s(n)}, {"#aaaaaaaaaa": "m", "#bbbbbbbbbb": "x"})),
+        ("list_index", _pk("s11"), {"l": {"L": [X, X, X, X]}}, 409_599,
+         lambda n: _update("SET l[3] = if_not_exists(l[3], :v)", {":v": _s(n)})),
+        ("map_entry_then_list_index", _pk("s12"), {"m": {"M": {"l": {"L": [X]}}}}, 409_598,
+         lambda n: _update("SET m.l[0] = if_not_exists(m.l[0], :v)", {":v": _s(n)})),
+        _if_not_exists_c("and_set_a_map_entry", {"m": {"M": {"x": W1000}}}, 408_597, _s,
+                         ", m.x = :w", {":w": W1000}),
+        _if_not_exists_c("and_set_a_list_element", {"l": {"L": [X, X, X, W1000]}}, 408_598, _s,
+                         ", l[3] = :w", {":w": W1000}),
+        _if_not_exists_c("list_value", {}, 409_595, lambda n: {"L": [_s(n)]}),
+        _if_not_exists_c("map_value", {}, 409_594, lambda n: {"M": {"k": _s(n)}}),
+        _if_not_exists_c("binary_value", {}, 409_599, lambda n: {"B": b"x" * n}),
+        _if_not_exists_c("string_set_value", {}, 409_599, lambda n: {"SS": ["x" * n]}),
+        _if_not_exists_c("and_a_bool", {"d": X}, 409_597, _s,
+                         ", d = if_not_exists(d, :t)", {":t": {"BOOL": True}}),
+        _if_not_exists_c("and_a_null", {"d": X}, 409_597, _s,
+                         ", d = if_not_exists(d, :t)", {":t": {"NULL": True}}),
+        _if_not_exists_c("and_add_38_digits_by_plus", {"n": {"N": "0"}}, 409_578, _s,
+                         ", n = n + :n", {":n": {"N": N38}}),
+        _if_not_exists_c("and_add_zero_by_plus", {"n": {"N": N38}}, 409_597, _s,
+                         ", n = n + :n", {":n": {"N": "0"}}),
+        _if_not_exists_c("and_list_append_of_a_path", {"l": {"L": [X]}}, 408_594, _s,
+                         ", l = list_append(l, :big)", {":big": {"L": [W1000]}}),
+        _if_not_exists_c("and_list_append_of_two_values", {"l": {"L": [X]}}, 408_090, _s,
+                         ", l = list_append(:big, :half)",
+                         {":big": {"L": [W1000]}, ":half": {"L": [{"S": "h" * 500}]}}),
+        _if_not_exists_c("and_copy_a_path", {"d": W1000, "e": W1000}, 409_598, _s, ", d = e"),
+        _if_not_exists_c("and_add_38_digits", {"n": {"N": "0"}}, 409_578, _s,
+                         " ADD n :n", {":n": {"N": N38}}),
+        _if_not_exists_c("and_add_zero", {"n": {"N": N38}}, 409_597, _s,
+                         " ADD n :n", {":n": {"N": "0"}}),
+        _if_not_exists_c("and_add_through_a_ten_letter_alias", {"n": {"N": "0"}}, 409_578, _s,
+                         " ADD #nnnnnnnnnn :n", {":n": {"N": N38}}, {"#nnnnnnnnnn": "n"}),
+        _if_not_exists_c("and_add_a_set_already_held", {"s": {"SS": ["w" * 1000]}}, 408_598, _s,
+                         " ADD s :e", {":e": {"SS": ["w" * 1000]}}),
+        _if_not_exists_c("and_add_to_a_large_set", {"s": {"SS": ["w" * 1000]}}, 409_588, _s,
+                         " ADD s :e", {":e": {"SS": ["bcdefghijk"]}}),
+        _if_not_exists_c("and_remove", {"w": W1000}, 409_599, _s, " REMOVE w"),
+        _if_not_exists_c("and_remove_an_absent_ten_letter_name", {}, 409_599, _s,
+                         " REMOVE wwwwwwwwww"),
+        _if_not_exists_c("and_delete_from_a_set", {"s": {"SS": ["a"]}}, 409_599, _s,
+                         " DELETE s :e", {":e": {"SS": ["w" * 1000]}}),
+        _if_not_exists_c("and_delete_from_a_set_that_holds_it", {"s": {"SS": ["a", "w" * 1000]}},
+                         409_599, _s, " DELETE s :e", {":e": {"SS": ["w" * 1000]}}),
+        ("two_paths_through_one_map", _pk("s35"), {"m": {"M": {"a": X, "b": X}}}, 409_595,
+         lambda n: _update("SET m.a = if_not_exists(m.a, :v), m.b = if_not_exists(m.b, :w)",
+                           {":v": _s(n), ":w": {"S": "z"}})),
+        # The use of :v in the condition counts nothing.
+        ("value_in_update_and_condition", _pk("s36"), {"c": X}, 409_599,
+         lambda n: {**_update("SET c = if_not_exists(c, :v)", {":v": _s(n)}),
+                    "ConditionExpression": "c <> :v"}),
+        # AttributeUpdates answers to the same statement limit: the ADD counts
+        # the number given, and the finished n is 0.
+        ("attribute_updates_put_and_add", _pk("N"), {"n": {"N": "-" + N38}}, 409_578,
+         lambda n: {"AttributeUpdates": {
+             "b": {"Action": "PUT", "Value": _s(n)},
+             "n": {"Action": "ADD", "Value": {"N": N38}},
+         }}),
+        ("attribute_updates_put_a_map_and_add", _pk("AM"), {"n": {"N": "-" + N38}}, 409_573,
+         lambda n: {"AttributeUpdates": {
+             "b": {"Action": "PUT", "Value": {"M": {"k": _s(n)}}},
+             "n": {"Action": "ADD", "Value": {"N": N38}},
+         }}),
+        # A DELETE without a value removes s. The finished item binds.
+        ("attribute_updates_put_and_delete_without_a_value", _pk("k"),
+         {"s": {"SS": ["a", "b"]}}, 409_596,
+         lambda n: {"AttributeUpdates": {
+             "p": {"Action": "PUT", "Value": _s(n)},
+             "s": {"Action": "DELETE"},
+         }}),
+        ("attribute_updates_put_and_delete_from_a_set", _pk("AD"),
+         {"s": {"SS": ["a", "w" * 1000]}}, 409_593,
+         lambda n: {"AttributeUpdates": {
+             "b": {"Action": "PUT", "Value": _s(n)},
+             "s": {"Action": "DELETE", "Value": {"SS": ["w" * 1000]}},
+         }}),
     ]
 
-    @staticmethod
-    def _seed(seed, n):
-        if seed == "big_list":
-            return {"p": {"L": [_s(n)]}}
-        if seed == "big_set":
-            return {"s": {"SS": ["x" * n]}}
-        return seed
-
-    @pytest.mark.parametrize("name,seed,ceiling,build", SHAPES, ids=[r[0] for r in SHAPES])
-    def test_largest_accepted_padding(self, dynamodb_client, table, name, seed, ceiling, build):
-        key = {"pk": {"S": "k"}}
-        for n, ok in ((ceiling, True), (ceiling + 1, False)):
+    @pytest.mark.parametrize(
+        ("key", "seed", "largest", "build"),
+        [pytest.param(*row[1:], id=row[0]) for row in ROWS],
+    )
+    def test_largest_value_is_stored_and_one_byte_more_is_refused(
+        self, request, dynamodb_client, key, seed, largest, build,
+    ):
+        table = request.getfixturevalue(TABLE_FOR_KEY[tuple(key)])
+        for n in (largest, largest + 1):
             dynamodb_client.delete_item(TableName=table, Key=key)
-            seeded = self._seed(seed, n)
-            try:
-                if seeded:
-                    dynamodb_client.put_item(TableName=table, Item={"pk": {"S": "k"}, **seeded})
+            if seed:
+                dynamodb_client.put_item(TableName=table, Item={**key, **seed})
+            if n == largest:
                 dynamodb_client.update_item(TableName=table, Key=key, **build(n))
-                accepted = True
-            except ClientError as exc:
-                assert exc.response["Error"]["Code"] == "ValidationException"
-                assert "size" in exc.response["Error"]["Message"], exc.response["Error"]["Message"]
-                accepted = False
-            assert accepted is ok, f"{name}: padding {n} {'accepted' if accepted else 'refused'}"
+                continue
+            with pytest.raises(ClientError) as exc_info:
+                dynamodb_client.update_item(TableName=table, Key=key, **build(n))
+            err = _err(exc_info)
+            assert (err["Code"], err["Message"]) == ("ValidationException", UPDATE_WORDING)
 
 
 @on_default_backends_only
