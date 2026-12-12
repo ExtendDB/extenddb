@@ -436,7 +436,8 @@ mod tests {
     /// (the order of the name against `Select` is not on record).
     #[test]
     fn a_bad_name_is_not_the_answer_ahead_of_authorization_unless_a_later_check_refuses() {
-        let legacy = json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
+        let legacy =
+            json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
         let select = |names: Value| {
             let body = json!({"TableName": "t", "KeyConditions": legacy, "Select": "BOGUS",
                               "AttributesToGet": names});

@@ -810,19 +810,17 @@ async fn scan_a_bad_return_consumed_capacity_comes_ahead_of_a_repeated_name() {
 }
 
 #[tokio::test]
-async fn scan_empty_names_map_beside_a_good_list_keeps_its_refusal_and_gives_way_to_a_range_check() {
+async fn scan_an_empty_names_map_gives_way_to_a_range_check() {
     let t = tables().await;
     let table = &t.simple_key_string;
-    let rows = vec![
-        (
-            "good list".to_owned(),
-            scan_answer(table, &["a", "b"], |r| {
-                r.set_expression_attribute_names(Some(HashMap::new()))
-            })
-            .await,
-            EMPTY_MAP_TEXT,
-        ),
-    ];
+    let rows = vec![(
+        "good list".to_owned(),
+        scan_answer(table, &["a", "b"], |r| {
+            r.set_expression_attribute_names(Some(HashMap::new()))
+        })
+        .await,
+        EMPTY_MAP_TEXT,
+    )];
     check_exact_rows(rows);
     // DynamoDB answers the range text ahead of an empty map beside a bad list
     // (us-east-1, 2026-12-11 and 2026-12-12).

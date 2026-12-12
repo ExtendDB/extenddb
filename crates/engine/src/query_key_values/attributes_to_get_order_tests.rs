@@ -166,7 +166,8 @@ fn a_body_main_refused_ahead_of_the_iam_decision_is_still_refused_there_with_the
     // (main's answer). With the list the answer is the name, in the measured
     // order: the name ahead of the mix and of the checks after it.
     let k = json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
-    let bad_number = json!({"b": {"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}});
+    let bad_number =
+        json!({"b": {"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}});
     let kce = json!({"KeyConditionExpression": "pk = :k",
                      "ExpressionAttributeValues": {":k": {"S": "x"}}});
     let rows = [
@@ -175,8 +176,11 @@ fn a_body_main_refused_ahead_of_the_iam_decision_is_still_refused_there_with_the
             b["ProjectionExpression"] = json!("b");
             b
         }),
-        ("KeyConditions number", json!({"KeyConditions": {"pk": {
-            "ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}}})),
+        (
+            "KeyConditions number",
+            json!({"KeyConditions": {"pk": {
+            "ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}}}),
+        ),
         ("ExpressionAttributeValues number beside the mix", {
             let mut b = kce.clone();
             b["ProjectionExpression"] = json!("b");
@@ -193,7 +197,10 @@ fn a_body_main_refused_ahead_of_the_iam_decision_is_still_refused_there_with_the
             b["ExpressionAttributeNames"] = json!({"x": "a"});
             b
         }),
-        ("QueryFilter number", json!({"KeyConditions": k, "QueryFilter": bad_number})),
+        (
+            "QueryFilter number",
+            json!({"KeyConditions": k, "QueryFilter": bad_number}),
+        ),
     ];
     for (label, mut body) in rows {
         body["TableName"] = json!("t");
@@ -249,7 +256,9 @@ fn a_repeat_in_a_list_of_468_or_more_names_is_reported_ahead_of_the_mix() {
         });
         assert_eq!(
             message(validate_query_request_body(&body)).as_deref(),
-            Some("One or more parameter values were invalid: Duplicate value in attribute name: n0"),
+            Some(
+                "One or more parameter values were invalid: Duplicate value in attribute name: n0"
+            ),
             "{count} names"
         );
     }
