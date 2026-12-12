@@ -409,6 +409,30 @@ fn condition_operand_counts_and_types() {
         )
     );
     assert_eq!(condition_err("attribute_type(pk, :t)", &m), "OK");
+    // Measured on 2026-12-12 (#1861): a `:value` or a `size` call in either
+    // operand of begins_with, the first operand first, and a second operand of
+    // attribute_type that is not a `:value`.
+    for (expr, function, code) in [
+        ("begins_with(:n, pk)", "begins_with", "N"),
+        ("begins_with(size(pk), :t)", "begins_with", "N"),
+        ("begins_with(pk, size(pk))", "begins_with", "N"),
+        ("begins_with(:l, :n)", "begins_with", "L"),
+        ("attribute_type(pk, size(pk))", "attribute_type", "N"),
+        (
+            "attribute_type(:t, a.b)",
+            "attribute_type",
+            "{S,SS,N,NS,B,BS,BOOL,NULL,L,M,HD,DOUBLE,FLOAT,HDS,FS,DOUBLESET,DICT,DECIMAL,INT,\
+             DECIMALSET,INTSET}",
+        ),
+    ] {
+        assert_eq!(
+            condition_err(expr, &m),
+            format!(
+                "{C}Incorrect operand type for operator or function; operator or function: {function}, operand type: {code}"
+            ),
+            "{expr}"
+        );
+    }
 }
 
 fn key_condition_err(expr: &str) -> String {

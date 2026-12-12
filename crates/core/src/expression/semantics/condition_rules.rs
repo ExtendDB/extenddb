@@ -7,7 +7,7 @@
 use super::super::ast::Expr;
 use super::super::kind::ExpressionKind;
 use super::super::resolver::{
-    ExpressionMaps, attribute_type_code, validate_ordering_operand_types,
+    ANY_TYPE, ExpressionMaps, attribute_type_code, validate_ordering_operand_types,
 };
 use super::check_condition_call_name;
 use super::errors::{
@@ -117,11 +117,16 @@ fn walk_condition_function(
         return Err(requires_document_path(kind, name));
     }
     if name == "begins_with"
-        && let Expr::Placeholder(p) = &args[1]
-        && let Some(val) = maps.values.get(p)
-        && !matches!(val, AttributeValue::S(_) | AttributeValue::B(_))
+        && let Some(code) = args
+            .iter()
+            .filter_map(|arg| operand_code(arg, maps))
+            .find(|code| !matches!(*code, "S" | "B"))
     {
-        return Err(operand_type_err(kind, name, attribute_type_code(val)));
+        return Err(operand_type_err(kind, name, code));
+    }
+    if name == "attribute_type" && !matches!(args[1], Expr::Placeholder(_)) {
+        let code = operand_code(&args[1], maps).unwrap_or(ANY_TYPE);
+        return Err(operand_type_err(kind, name, code));
     }
     if name == "attribute_type"
         && let Expr::Placeholder(p) = &args[1]
@@ -144,4 +149,15 @@ fn walk_condition_function(
         }
     }
     Ok(())
+}
+
+/// The type code of an operand whose type is known before the item is read:
+/// a `:value`'s own type, and `N` for a call, which can only be `size` once
+/// the operands are walked. A document path may hold any type.
+fn operand_code(arg: &Expr, maps: &ExpressionMaps) -> Option<&'static str> {
+    match arg {
+        Expr::Placeholder(p) => maps.values.get(p).map(attribute_type_code),
+        Expr::Function { .. } => Some("N"),
+        _ => None,
+    }
 }
