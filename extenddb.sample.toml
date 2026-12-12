@@ -520,6 +520,11 @@
 # and a function call each nest one level.
 # max_expression_depth = 150
 
+# Maximum operators in one ConditionExpression, FilterExpression or
+# KeyConditionExpression. Each comparison, AND, OR, NOT, BETWEEN, IN and
+# function call counts one.
+# max_expression_operators = 300
+
 # Accepted but not read. The policy document size limit is fixed at 6,144
 # bytes, measured before JSON parsing.
 # max_policy_document_bytes = 6144

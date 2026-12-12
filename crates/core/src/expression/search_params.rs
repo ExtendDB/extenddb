@@ -64,7 +64,7 @@ fn check_keys<'a>(
                 "{field} contains invalid key: The expression attribute map contains an empty key;"
             )));
         }
-        validate_placeholder_key(key, prefix, field, true).map_err(invalid)
+        validate_placeholder_key(key, prefix, field).map_err(invalid)
     })
 }
 

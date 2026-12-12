@@ -42,12 +42,8 @@ fn l() -> AttributeValue {
 
 fn update_err(expr: &str, m: &ExpressionMaps) -> String {
     let tokens = tokenize(expr).unwrap();
-    let parsed = parse_update_sections(
-        &tokens,
-        Some(expr),
-        LimitsConfig::default().max_expression_depth,
-    )
-    .unwrap();
+    let parsed =
+        parse_update_sections(&tokens, expr, LimitsConfig::default().max_expression_depth).unwrap();
     match validate_update_semantics(&parsed, m) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,

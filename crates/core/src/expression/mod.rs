@@ -13,7 +13,9 @@ mod ast;
 mod depth_tests;
 mod evaluator;
 mod key_condition;
+mod key_condition_resolve;
 mod kind;
+mod operator_count;
 mod parser;
 mod parser_common;
 mod projection;
@@ -24,6 +26,7 @@ mod search_condition;
 pub mod search_filter;
 pub mod search_params;
 mod semantics;
+mod syntax_error;
 #[cfg(test)]
 mod test_timeout;
 mod tokenizer;
@@ -37,9 +40,14 @@ pub use key_condition::{
     key_condition_clause_operands, parse_key_condition, parse_key_condition_with_maps,
 };
 pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
-pub use parser::{parse_condition, parse_condition_with_depth_limit};
+pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
+pub use parser::{
+    ConditionFault, parse_condition, parse_condition_classified, parse_condition_from,
+    parse_condition_with_depth_limit,
+};
 pub use projection::{
-    Projection, ResolvedElement, parse_projection, paths_meet_message, paths_meeting, render_path,
+    Projection, ResolvedElement, parse_projection, parse_projection_from, paths_meet_message,
+    paths_meeting, render_path,
 };
 pub use reserved_words::validate_no_reserved_words;
 pub use resolver::{
