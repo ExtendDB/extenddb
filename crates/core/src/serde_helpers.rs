@@ -210,7 +210,8 @@ where
 /// values), the first of the two passes of the PartiQL parameter checks.
 /// The caller checks every statement of the request this way before it
 /// checks anything else of the request. [`deserialize_expression_values`]
-/// checks its values the same way before it checks their keys.
+/// checks its values the same way, with the decoder of an expression
+/// attribute value, before it checks their keys.
 ///
 /// The walk visits every map and list. The request body's JSON nesting
 /// limit bounds its depth, at most one level for each two JSON levels.
@@ -712,7 +713,7 @@ mod tests {
     }
 
     /// A `B` value or a `BS` member that does not decode gets the text of
-    /// `decode_base64`, which is the service's (measured 2026-11-20 and
+    /// the base64 decoders, which is the service's (measured 2026-11-20 and
     /// 2026-11-25, `tests/test_binary_base64.py`), in
     /// `ExpressionAttributeValues` and in a PartiQL parameter.
     #[test]
