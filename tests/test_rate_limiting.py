@@ -416,3 +416,38 @@ class TestRateLimiting:
         assert resp.status_code == 200, (
             f"Expected 200 for the user without U+0000, got {resp.status_code}: {resp.text}"
         )
+
+    def _real_names_with_u0000(self) -> list[tuple[str, str]]:
+        """Real sign-in names with U+0000 added, each with its correct password."""
+        admin, admin_password = self._new_admin()
+        user = f"{self.account_id}/{self.user_name}"
+        return [
+            (f"{admin}\x00", admin_password),
+            (f"\x00{admin}", admin_password),
+            (f"{user}\x00", "ValidPass123!"),
+            (f"\x00{user}", "ValidPass123!"),
+            (f"{self.account_id}/{self.user_name[:3]}\x00{self.user_name[3:]}", "ValidPass123!"),
+        ]
+
+    def test_a_real_name_with_u0000_and_its_password_is_refused_on_the_management_api(self):
+        for name, password in self._real_names_with_u0000():
+            session = _session_from_fresh_loopback_address(self.endpoint)
+            try:
+                resp = self._get_as(session, "/management/accounts", name, password)
+                assert resp.status_code == 401, (
+                    f"Expected 401 for {name!r}, got {resp.status_code}: {resp.text}"
+                )
+            finally:
+                session.close()
+
+    def test_a_real_name_with_u0000_and_its_password_is_refused_on_the_console_login(self):
+        for name, password in self._real_names_with_u0000():
+            session = _session_from_fresh_loopback_address(self.endpoint)
+            try:
+                resp = self._console_login(session, name, password)
+                assert resp.status_code == 200, (
+                    f"Expected the login form for {name!r}, got {resp.status_code}"
+                )
+                assert "Invalid credentials" in resp.text, resp.text
+            finally:
+                session.close()

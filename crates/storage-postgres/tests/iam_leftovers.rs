@@ -31,6 +31,10 @@ fn base_conn() -> Option<String> {
     Some(conn.trim_end_matches('/').to_owned())
 }
 
+const SOURCE_IP: &str = "192.0.2.20";
+const OTHER_IP: &str = "192.0.2.21";
+const WINDOW_SECONDS: i64 = 15 * 60;
+
 async fn failures(store: &PostgresCatalogStore, principal: &str, source_ip: &str) -> i64 {
     store
         .count_principal_failures(principal, source_ip, WINDOW_SECONDS)
@@ -38,7 +42,7 @@ async fn failures(store: &PostgresCatalogStore, principal: &str, source_ip: &str
         .unwrap_or_else(|e| panic!("count the failures of a name: {e:?}"))
 }
 
-/// A login name that holds U+0000 (#2064). PostgreSQL `text` refuses the
+/// A login name that holds U+0000 (#2064). `PostgreSQL` `text` refuses the
 /// character, so the stores that read or write a name on the login path must
 /// not bind it as sent.
 async fn login_name_with_u0000(store: &PostgresCatalogStore, db: &sqlx::PgPool) {
@@ -107,19 +111,75 @@ async fn login_name_with_u0000(store: &PostgresCatalogStore, db: &sqlx::PgPool) 
             .unwrap(),
         "a user name with U+0000"
     );
+
+    // A real name with U+0000 added is refused with its own correct
+    // password. Dropping the character before the lookup would sign it in.
+    let hash = bcrypt::hash("made-up-pw", 4).expect("hash a made-up password");
+    store
+        .create_admin("real-admin", &hash)
+        .await
+        .expect("create an admin");
+    store
+        .create_account("210987654321", "real-account")
+        .await
+        .expect("create an account");
+    store
+        .create_user("210987654321", "real-user", Some(&hash))
+        .await
+        .expect("create a user");
+    assert_eq!(
+        store
+            .verify_admin_password("real-admin", "made-up-pw")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    assert!(
+        store
+            .verify_iam_user_password("210987654321", "real-user", "made-up-pw")
+            .await
+            .unwrap()
+    );
+    for name in ["real-admin\u{0}", "\u{0}real-admin", "real\u{0}-admin"] {
+        assert_eq!(
+            store
+                .verify_admin_password(name, "made-up-pw")
+                .await
+                .unwrap(),
+            None,
+            "admin name {name:?} with its correct password"
+        );
+        assert_eq!(store.get_admin_password_hash(name).await.unwrap(), None);
+    }
+    for (account, user) in [
+        ("210987654321", "real-user\u{0}"),
+        ("210987654321", "real\u{0}-user"),
+        ("210987654321\u{0}", "real-user"),
+        ("\u{0}210987654321", "real-user"),
+    ] {
+        assert!(
+            !store
+                .verify_iam_user_password(account, user, "made-up-pw")
+                .await
+                .unwrap(),
+            "user {account:?} {user:?} with its correct password"
+        );
+        assert_eq!(
+            store.get_user_password_hash(account, user).await.unwrap(),
+            None
+        );
+    }
 }
 
-const SOURCE_IP: &str = "192.0.2.20";
-const OTHER_IP: &str = "192.0.2.21";
-const WINDOW_SECONDS: i64 = 15 * 60;
+/// A scratch database with the crate's migrations applied.
+struct Scratch {
+    admin: sqlx::PgPool,
+    db: sqlx::PgPool,
+    name: String,
+}
 
-#[tokio::test]
-async fn deleted_principals_and_accounts_leave_nothing() {
-    let Some(base) = base_conn() else {
-        eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set");
-        return;
-    };
-    let db_name = format!(
+async fn scratch(base: &str) -> Scratch {
+    let name = format!(
         "eddb_leftovers_{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
@@ -128,32 +188,55 @@ async fn deleted_principals_and_accounts_leave_nothing() {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE DATABASE \"{db_name}\""
-    )))
-    .execute(&admin)
-    .await
-    .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+        .execute(&admin)
+        .await
+        .expect("create the scratch database");
     let db = PgPoolOptions::new()
         .max_connections(2)
-        .connect(&format!("{base}/{db_name}"))
+        .connect(&format!("{base}/{name}"))
         .await
         .expect("connect to the scratch database");
     apply_all_migrations(&db, &db)
         .await
         .expect("apply the crate's migrations");
+    Scratch { admin, db, name }
+}
 
-    let store = PostgresCatalogStore::new(db.clone());
-    extenddb_storage::iam_leftovers_conformance::run(&store, "123456789012").await;
-    login_name_with_u0000(&store, &db).await;
-
-    drop(store);
-    db.close().await;
+async fn finish(s: Scratch) {
+    s.db.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
+        "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+        s.name
     )))
-    .execute(&admin)
+    .execute(&s.admin)
     .await
     .expect("drop the scratch database");
-    admin.close().await;
+    s.admin.close().await;
+}
+
+#[tokio::test]
+async fn deleted_principals_and_accounts_leave_nothing() {
+    let Some(base) = base_conn() else {
+        eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set");
+        return;
+    };
+    let s = scratch(&base).await;
+    let store = PostgresCatalogStore::new(s.db.clone());
+    extenddb_storage::iam_leftovers_conformance::run(&store, "123456789012").await;
+    drop(store);
+    finish(s).await;
+}
+
+#[tokio::test]
+async fn a_login_name_with_u0000_is_counted_and_names_nobody() {
+    let Some(base) = base_conn() else {
+        eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set");
+        return;
+    };
+    let s = scratch(&base).await;
+    let store = PostgresCatalogStore::new(s.db.clone());
+    login_name_with_u0000(&store, &s.db).await;
+    drop(store);
+    finish(s).await;
 }

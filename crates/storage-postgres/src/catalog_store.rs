@@ -471,7 +471,7 @@ struct DbMetricsRow {
 /// The text a login name is stored and counted under in `login_attempts`.
 ///
 /// A login name is the caller's text, and a caller can send U+0000, which
-/// PostgreSQL `text` refuses (`invalid byte sequence for encoding "UTF8":
+/// `PostgreSQL` `text` refuses (`invalid byte sequence for encoding "UTF8":
 /// 0x00`). The name goes through the escape the catalog documents use
 /// (`extenddb_storage::util::escape_control`: U+0000 as U+0001 U+0001, U+0001
 /// as U+0001 U+0002), so every name can be bound, two names never share a
