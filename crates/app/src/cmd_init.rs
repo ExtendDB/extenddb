@@ -160,6 +160,17 @@ fn discover_docs_dir() -> Option<String> {
 /// `init` or a `migrate` may hold.
 const INIT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The first admin's name and password from `EXTENDDB_ADMIN_USER` and
+/// `EXTENDDB_ADMIN_PASSWORD`, checked as the management API checks a new
+/// admin ([`extenddb_storage::admin_credentials::from_env`]). The error names
+/// the variable and the rule, never the value.
+fn admin_from_env(
+    user: Option<std::ffi::OsString>,
+    password: Option<std::ffi::OsString>,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    extenddb_storage::admin_credentials::from_env(user, password).map_err(anyhow::Error::msg)
+}
+
 /// Returns exit code: 0 = success, 255 = existing config preserved.
 pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
     // The installed backend is authoritative — there is exactly one compiled
@@ -201,6 +212,15 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
         );
         return Ok(255);
     }
+
+    // Refuse an admin name or password the management API would refuse. This
+    // runs after the config file check, so an existing config still answers
+    // as before, and before any TLS, database or config file work, so a
+    // refused value leaves nothing behind.
+    let (admin_user, admin_password) = admin_from_env(
+        std::env::var_os("EXTENDDB_ADMIN_USER"),
+        std::env::var_os("EXTENDDB_ADMIN_PASSWORD"),
+    )?;
 
     // Collect CLI args for backend-specific parsing. Environment-sourced
     // secrets are appended only to this in-process copy, not OS-visible argv.
@@ -269,9 +289,15 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
 
     let migrations = extenddb_storage::migrations::installed()
         .ok_or_else(|| anyhow::anyhow!("no storage backend is installed"))?;
-    let admin_result = init_on_runner(bootstrapper.as_ref(), migrations, release, &mut |line| {
-        println!("{line}");
-    })
+    let admin_result = init_on_runner(
+        bootstrapper.as_ref(),
+        migrations,
+        release,
+        (admin_user.as_deref(), admin_password.as_deref()),
+        &mut |line| {
+            println!("{line}");
+        },
+    )
     .await?;
 
     if admin_result.already_existed {
@@ -336,13 +362,16 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
 /// while this one waited). Holding the lock through the rows keeps a server
 /// from starting on a catalog that has no encryption key yet. The target
 /// carries what the bootstrapper resolved from the command line, so the
-/// backend reads no flag itself. `say` prints this function's own lines:
+/// backend reads no flag itself. `admin` is the name and password `run`
+/// checked from `EXTENDDB_ADMIN_USER` and `EXTENDDB_ADMIN_PASSWORD`; no
+/// value means the backend generates it. `say` prints this function's own lines:
 /// the one before the migrations, their notes, and the one that says a
 /// stopped `init` is being finished, before its rows.
 pub(crate) async fn init_on_runner(
     bootstrapper: &dyn extenddb_storage::bootstrapper::Bootstrapper,
     migrations: &dyn extenddb_storage::migrations::CatalogMigrations,
     release: &str,
+    admin: (Option<&str>, Option<&str>),
     say: &mut dyn FnMut(&str),
 ) -> anyhow::Result<extenddb_storage::bootstrapper::AdminBootstrapResult> {
     use extenddb_storage::bootstrapper::{finishes_a_stopped_init, write_bootstrap_rows};
@@ -376,9 +405,7 @@ pub(crate) async fn init_on_runner(
             crate::util::print_applied(&report, "    ", "Applied", "migration");
         }
         bootstrapper.hold(&lock);
-        let env_user = std::env::var("EXTENDDB_ADMIN_USER").ok();
-        let env_pass = std::env::var("EXTENDDB_ADMIN_PASSWORD").ok();
-        let admin = write_bootstrap_rows(bootstrapper, env_user.as_deref(), env_pass.as_deref())
+        let admin = write_bootstrap_rows(bootstrapper, admin.0, admin.1)
             .await
             .map_err(crate::cmd_migrate::op_err)?;
         bootstrapper

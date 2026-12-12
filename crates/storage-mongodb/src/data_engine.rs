@@ -3226,6 +3226,21 @@ impl MongoEngine {
             return match by_key {
                 Some(doc) => {
                     let existing_item = document_to_item(&doc)?;
+                    // The first read misses an item that another writer
+                    // created between the two reads. Answer
+                    // ConditionalCheckFailed only when the condition fails
+                    // on the item found here; otherwise the session-scoped
+                    // path applies the update to that item. When the
+                    // pushdown filter rejects an item that the condition
+                    // evaluator accepts, the session-scoped path decides.
+                    let passed = expression::evaluate_condition(condition, &existing_item, maps)
+                        .map_err(|e| StorageError::Validation(e.to_string()))?;
+                    if passed {
+                        return Err(StorageError::Internal(
+                            "pushdown update raced by concurrent writer; retry via session-scoped path"
+                                .to_owned(),
+                        ));
+                    }
                     Err(StorageError::ConditionFailed(Some(existing_item)))
                 }
                 None => {
@@ -3260,13 +3275,20 @@ impl MongoEngine {
                         &key_info.key_schema,
                         &key_info.attribute_definitions,
                     )?;
-                    let opts = mongodb::options::ReplaceOptions::builder()
-                        .upsert(true)
-                        .build();
-                    coll.replace_one(key_filter, new_doc)
-                        .with_options(opts)
-                        .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                    // Insert rather than upsert: another writer may have
+                    // created the item since the reads above, and an upsert
+                    // would replace that item. A duplicate key means it did,
+                    // so the session-scoped path reads the item and
+                    // evaluates the condition against it.
+                    if let Err(e) = coll.insert_one(new_doc).await {
+                        if is_duplicate_key(&e) {
+                            return Err(StorageError::Internal(
+                                "pushdown update raced by concurrent writer; retry via session-scoped path"
+                                    .to_owned(),
+                            ));
+                        }
+                        return Err(StorageError::Internal(e.to_string()));
+                    }
                     Ok((None, if return_new { Some(new_item) } else { None }))
                 }
             };
