@@ -357,7 +357,8 @@ fn a_token_without_a_stream_arn_gets_the_answer_the_authorization_layer_gives() 
 /// `ListStreams` lists every failed member constraint in one message, `limit`
 /// first (measured 2026-11-21 for `Limit` 0 beside a start ARN under 37
 /// characters), and refuses a start ARN over 1024 characters with the maximum
-/// sentence. The order of the maximum against `Limit` 0 is not measured.
+/// sentence, `limit` first beside `Limit` 0 (measured 2026-12-12 in us-east-1,
+/// with the members sent in either order).
 #[test]
 fn list_streams_member_clauses_join_in_one_message() {
     use extenddb_core::types::ListStreamsInput;

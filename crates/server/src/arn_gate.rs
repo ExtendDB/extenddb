@@ -271,8 +271,8 @@ pub(crate) fn check_table_arn_field(operation: &str, arn: &str) -> Result<(), Dy
 /// `GetShardIterator` and `TagResource`, and on 2026-11-06 for the
 /// `ListStreams` `ExclusiveStartStreamArn`, with and without `TableName`).
 /// For the `ListStreams` `ExclusiveStartStreamArn`, `table_name_gate` calls
-/// this only for a value of 37 characters or more; a shorter one gets the
-/// length sentence (measured 2026-11-21).
+/// this for a value of 37 to 1024 characters; a value outside those bounds
+/// gets the length sentence instead (measured 2026-11-21 and 2026-12-12).
 pub(crate) fn check_stream_arn(arn: &str) -> Result<(), DynamoDbError> {
     match parse(arn) {
         Some(res)

@@ -93,21 +93,28 @@ pub const LIST_STREAMS_START_ARN_MIN_LEN: usize = 37;
 
 /// Longest `ExclusiveStartStreamArn` of `ListStreams` the service accepts.
 /// A value of 1025 characters is refused (measured 2026-11-21 in us-east-1);
-/// a value of exactly 1024 was not sent.
+/// a value of exactly 1024 passes the length check and gets `Invalid StreamArn`
+/// when it is not a stream ARN (measured 2026-12-12 in us-east-1 for `x`
+/// repeated 1024 times).
 pub const LIST_STREAMS_START_ARN_MAX_LEN: usize = 1024;
 
 /// The member constraint faults of a `ListStreams` request, `limit` first.
 /// The service lists every one under one `N validation errors detected`
 /// (measured 2026-11-21 in us-east-1 for `Limit` 0 beside a start ARN under
-/// 37 characters, with the members sent in that order only). `Limit` has no
-/// upper bound here; it is clamped to 100 later. The start ARN is counted in
-/// characters.
+/// 37 characters, and on 2026-12-12 for `Limit` 0 beside 1025 characters,
+/// with the members sent in either order). This function has no upper bound
+/// for `Limit`: the service refuses `Limit` 101, which is tracked in #621;
+/// here it is clamped to 100 later. The start ARN is counted in characters.
 fn list_streams_member_clauses(input: &ListStreamsInput) -> Vec<String> {
+    member_clauses(input.limit, input.exclusive_start_stream_arn.as_deref())
+}
+
+fn member_clauses(limit: Option<i64>, start: Option<&str>) -> Vec<String> {
     let mut clauses = Vec::new();
-    if input.limit.is_some_and(|l| l < 1) {
+    if limit.is_some_and(|l| l < 1) {
         clauses.push(clause("limit", "have value greater than or equal to 1"));
     }
-    if let Some(start) = &input.exclusive_start_stream_arn {
+    if let Some(start) = start {
         let len = start.chars().count();
         if len < LIST_STREAMS_START_ARN_MIN_LEN {
             clauses.push(clause(
@@ -122,6 +129,20 @@ fn list_streams_member_clauses(input: &ListStreamsInput) -> Vec<String> {
         }
     }
     clauses
+}
+
+/// The `ListStreams` member constraint error for a request's `Limit` and
+/// start ARN, or `None` when both pass. The server gate calls this for a
+/// start ARN outside the length bounds that it refuses before the IAM
+/// decision, so the answer is the one the handler gives.
+#[must_use]
+pub fn list_streams_member_error(limit: Option<i64>, start: Option<&str>) -> Option<DynamoDbError> {
+    let clauses = member_clauses(limit, start);
+    (!clauses.is_empty()).then(|| {
+        DynamoDbError::ValidationException(extenddb_core::error::validation_errors_detected(
+            &clauses,
+        ))
+    })
 }
 
 /// Handle `ListStreams`.
