@@ -154,12 +154,13 @@ fn split(s: &str) -> Option<Parts<'_>> {
         None => (None, None, pre),
     };
     let stray_colon = match query {
-        // A real string has a `/` before its `?` when its first option is a
-        // shown one; without the `/`, the `?` may stand inside the password.
+        // A real string whose first option is a shown one has a decimal
+        // port, if any, and a `/` before its `?`; otherwise the `?` may stand
+        // inside the password.
         Some(query)
             if user.is_none()
                 && query.contains('@')
-                && (!starts_with_shown(query) || !hosts.contains('/')) =>
+                && (!starts_with_shown(query) || !hosts.contains('/') || !decimal_port(hosts)) =>
         {
             hosts.find(':')
         }
@@ -173,6 +174,21 @@ fn split(s: &str) -> Option<Parts<'_>> {
         query,
         stray_colon,
     })
+}
+
+/// Whether the first host of `hosts` has no port or a decimal one: the text
+/// after the `:` that follows the host (after `]` for an IPv6 literal), up
+/// to `,` or `/`.
+fn decimal_port(hosts: &str) -> bool {
+    let host = hosts.split([',', '/']).next().unwrap_or(hosts);
+    let after_literal = match host.strip_prefix('[') {
+        Some(inner) => inner.split_once(']').map_or("", |(_, rest)| rest),
+        None => host,
+    };
+    match after_literal.split_once(':') {
+        Some((_, port)) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        None => true,
+    }
 }
 
 /// Whether the first pair of `query` is an option in [`SHOWN_OPTIONS`].
@@ -297,7 +313,8 @@ pub(crate) fn redact(s: &str) -> String {
 /// Each text through which the driver quotes such a value (see
 /// [`secret_candidates`]) is looked for as written, lowercased, and escaped
 /// as the driver's `{:?}` escapes it, lowercased or not. A form of 4 or more
-/// characters is replaced by [`HIDDEN`] wherever it stands. Then, compared
+/// characters is replaced by [`HIDDEN`] wherever it stands, in any ASCII
+/// case (a password `KIND` also replaces the driver's `Kind`). Then, compared
 /// without regard to case, a form still found becomes [`MESSAGE_NOT_SHOWN`]:
 /// a form of 4 or more characters anywhere, a shorter one only where no
 /// letter or digit stands on either side of it, as the driver quotes a value
@@ -317,7 +334,7 @@ pub(crate) fn hide_secrets_in(message: &str, connection_string: &str) -> String 
         .iter()
         .filter(|f| f.chars().count() >= SHORTEST_REPLACED)
     {
-        shown = shown.replace(form.as_str(), HIDDEN);
+        shown = replace_ignoring_ascii_case(&shown, form);
     }
     let lower = shown.to_lowercase();
     if forms
@@ -327,6 +344,24 @@ pub(crate) fn hide_secrets_in(message: &str, connection_string: &str) -> String 
         return MESSAGE_NOT_SHOWN.to_owned();
     }
     shown
+}
+
+/// `message` with every occurrence of `form`, compared without regard to
+/// ASCII case, replaced by [`HIDDEN`]. ASCII case folding keeps byte
+/// offsets, so the matches found in the folded text stand at the same
+/// offsets in `message`.
+fn replace_ignoring_ascii_case(message: &str, form: &str) -> String {
+    let folded = message.to_ascii_lowercase();
+    let needle = form.to_ascii_lowercase();
+    let mut out = String::with_capacity(message.len());
+    let mut last = 0;
+    for (at, _) in folded.match_indices(needle.as_str()) {
+        out.push_str(&message[last..at]);
+        out.push_str(HIDDEN);
+        last = at + needle.len();
+    }
+    out.push_str(&message[last..]);
+    out
 }
 
 /// `c` as written, lowercased, and inside the quotes of the `{:?}` form of

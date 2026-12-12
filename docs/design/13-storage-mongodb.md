@@ -989,8 +989,12 @@ copies of CreateBackup and restore, so an acknowledged claim is not rolled
 back by a failover; a connection string that sets a weaker write concern
 (`w=0`, a numeric or tagged `w`, `journal=false`) is refused at startup. Persisting the connection string in
 `settings.data_connection_string` uses the raw string as-is; the bin
-layer redacts the password from it for display via the
-`OperationsEngine::redact_connection_string` hook.
+layer shows it through the `OperationsEngine::redact_connection_string`
+hook, which hides the password and every option value that may hold a
+secret, and the driver's error for a string it cannot read has the same
+values hidden (`crates/storage-mongodb/src/uri_redact.rs` says which). A
+string whose shown option value holds a `;` or `&` followed by `=` is
+refused before the driver reads it.
 
 ## 9. Bootstrapper Flow
 

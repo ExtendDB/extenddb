@@ -167,6 +167,24 @@ fn a_password_with_an_unencoded_question_mark_is_hidden() {
             "mongodb://u:Zq7?appName=Wx9VbKp3@127.0.0.1:27099/",
             "mongodb://u:***?***",
         ),
+        // The text after the `?` reads as a shown option, and the text after
+        // the `:` is no decimal port.
+        ("mongodb://u:Zq7?w=Wx9VbKp3@host/", "mongodb://u:***?***"),
+        ("mongodb://u:Zq7?tls=Wx9VbKp3@host/", "mongodb://u:***?***"),
+        (
+            "mongodb://u:Zq7/x?ssl=Wx9VbKp3@host/",
+            "mongodb://u:***?***",
+        ),
+        // A decimal port, an IPv6 literal and a `/` before the `?`: a real
+        // string, whose `@` stands in a shown option.
+        (
+            "mongodb://[::1]:27017/?appName=x:y@z",
+            "mongodb://[::1]:27017/?appName=x:y@z",
+        ),
+        (
+            "mongodb://h1:27017,h2:27018/db?appName=x:y@z",
+            "mongodb://h1:27017,h2:27018/db?appName=x:y@z",
+        ),
         // An `@` in a shown option is not a password.
         (
             "mongodb://127.0.0.1:27017/?appName=x:y@z",
@@ -407,6 +425,8 @@ async fn a_message_that_quotes_a_short_hidden_value_is_not_shown() {
          maxStalenessSeconds=-0042",
         "mongodb://u:Zq7?Wx9VbKp3@127.0.0.1:27099/",
         "mongodb://u:Zq7?appName=Wx9VbKp3@127.0.0.1:27099/",
+        "mongodb://u:Zq7?w=Wx9VbKp3@127.0.0.1:27099/",
+        "mongodb://u:Zq7?tls=Wx9VbKp3@127.0.0.1:27099/",
     ] {
         assert_eq!(
             driver_message(uri).await,
@@ -438,6 +458,18 @@ fn a_key_is_lowercased_as_the_driver_lowercases_it() {
             "mongodb://h/?tls=true&tlsCertificate\u{212A}eyFilePassword={TOKEN}"
         )),
         "mongodb://h/?tls=true&tlsCertificate\u{212A}eyFilePassword=***"
+    );
+}
+
+/// A hidden value of 4 or more characters is replaced in any ASCII case, so
+/// a password that matches a word of the driver's in another case does not
+/// remove the message.
+#[tokio::test]
+async fn a_hidden_value_is_replaced_in_any_ascii_case() {
+    let message = driver_message("mongodb://u:KIND@h/?retryWrites=yes").await;
+    assert!(
+        message.contains("***: An invalid argument was provided: connection string `retrywrites` option must be a boolean"),
+        "{message}"
     );
 }
 
