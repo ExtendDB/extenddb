@@ -111,9 +111,11 @@ async fn login_name_with_u0000(store: &PostgresCatalogStore, db: &sqlx::PgPool) 
             .unwrap(),
         "a user name with U+0000"
     );
+}
 
-    // A real name with U+0000 added is refused with its own correct
-    // password. Dropping the character before the lookup would sign it in.
+/// A real name with U+0000 added is refused with its own correct password.
+/// Dropping the character before the lookup would sign it in.
+async fn real_name_with_u0000_and_its_password(store: &PostgresCatalogStore) {
     let hash = bcrypt::hash("made-up-pw", 4).expect("hash a made-up password");
     store
         .create_admin("real-admin", &hash)
@@ -237,6 +239,7 @@ async fn a_login_name_with_u0000_is_counted_and_names_nobody() {
     let s = scratch(&base).await;
     let store = PostgresCatalogStore::new(s.db.clone());
     login_name_with_u0000(&store, &s.db).await;
+    real_name_with_u0000_and_its_password(&store).await;
     drop(store);
     finish(s).await;
 }
