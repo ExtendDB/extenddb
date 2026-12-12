@@ -264,8 +264,7 @@ impl CassandraEngine {
             // The batch leaves the claim in place (`occ_write`), so the request
             // releases it through Paxos before it answers, whether the write
             // landed or not.
-            let held = self.hold_ttl_claim(key_info, key, ttl_claim);
-            held.release().await;
+            self.release_taken_ttl_claim(key_info, key, ttl_claim).await;
             let applied = write_result?;
 
             if applied {
@@ -477,6 +476,7 @@ impl CassandraEngine {
         let mut batch = batch();
         if let Some(timestamp) = mutation_timestamp {
             batch = batch.with_timestamp(timestamp);
+            crate::test_hooks::after_ttl_claim(&key_info.account_id).await;
         }
         let index_stamp = mutation_timestamp.is_none().then_some(next_version);
 

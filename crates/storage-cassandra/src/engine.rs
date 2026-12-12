@@ -96,11 +96,12 @@ pub struct CassandraEngine {
     /// Stream record TTL in seconds (default: 30 hours = 108000)
     pub(crate) stream_retention_seconds: u32,
 
-    /// Bounds in-flight detached TTL claim releases. Each successful write on
-    /// a TTL-enabled table fires one off the request path; without a bound,
-    /// degraded LWT latency would let them accumulate without limit. When
-    /// saturated, releases are dropped — the claim's own TTL bounds the
-    /// residue, so dropping is safe by construction.
+    /// Bounds in-flight detached TTL claim releases. A request dropped while
+    /// it holds a claim it took releases the claim in a task of its own
+    /// (`HeldClaim` in `data/delete_item.rs`). Without a bound, degraded LWT
+    /// latency would let those tasks accumulate without limit. When
+    /// saturated, releases are dropped, and the claim's own TTL bounds the
+    /// residue.
     pub(crate) ttl_release_permits: Arc<tokio::sync::Semaphore>,
 
     /// Per-(keyspace, partition) resume cursor for the inflight repair-marker
