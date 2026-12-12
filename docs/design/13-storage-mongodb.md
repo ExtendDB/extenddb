@@ -993,8 +993,9 @@ layer shows it through the `OperationsEngine::redact_connection_string`
 hook, which hides the password and every option value that may hold a
 secret, and the driver's error for a string it cannot read has the same
 values hidden (`crates/storage-mongodb/src/uri_redact.rs` says which). A
-string whose shown option value holds a `;` or `&` followed by `=` is
-refused before the driver reads it.
+string whose shown option value holds a `;`, `&` or `=` (raw or still
+percent-encoded after one decoding), or whose only `@` follows the first
+`?`, is refused before the driver reads it.
 
 ## 9. Bootstrapper Flow
 

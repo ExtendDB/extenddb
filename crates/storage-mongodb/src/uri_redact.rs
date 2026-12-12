@@ -209,11 +209,7 @@ fn hidden_from(query: &str) -> Option<(usize, bool)> {
         if SECRET_OPTIONS.contains(&lower.as_str()) {
             return Some((start + key.len() + 1, true));
         }
-        // A shown value that holds `;`, `=` or `&`, raw or encoded, may hold
-        // another option, which a reader of the string may take as one.
-        if !SHOWN_OPTIONS.contains(&lower.as_str())
-            || percent_decode(value).contains([';', '=', '&'])
-        {
+        if !SHOWN_OPTIONS.contains(&lower.as_str()) || holds_another_option(value) {
             return Some((start, false));
         }
         start += pair.len() + 1;
@@ -221,33 +217,55 @@ fn hidden_from(query: &str) -> Option<(usize, bool)> {
     None
 }
 
-/// The key of the first shown option whose decoded value holds a `;` or an
-/// `&` with an `=` after it: the value then reads as holding another option,
-/// which the driver keeps inside this one and prints in later errors (a
-/// replica set name in a server selection error, a file name in a TLS
-/// error), where no candidate stands. `None` when there is none.
+/// Whether a shown option's raw `value` may hold another option: decoded
+/// once, as the driver decodes it, it holds a `;`, `&` or `=`, or still
+/// holds one of them percent-encoded (`%3B`, `%26`, `%3D`, any case). The
+/// driver keeps such text in the option and prints it whole in later errors
+/// (a replica set name in a server selection error, a file name in a TLS
+/// error), and a reader of the string may take it as an option.
+fn holds_another_option(value: &str) -> bool {
+    let decoded = percent_decode(value);
+    let folded = decoded.to_ascii_lowercase();
+    decoded.contains([';', '&', '='])
+        || ["%3b", "%26", "%3d"]
+            .iter()
+            .any(|encoded| folded.contains(encoded))
+}
+
+/// The key of the first shown option whose value [`holds_another_option`].
+/// `None` when there is none.
 pub(crate) fn embedded_option(s: &str) -> Option<&str> {
     let query = split(s)?.query?;
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
-        if !SHOWN_OPTIONS.contains(&key.to_lowercase().as_str()) {
-            return None;
-        }
-        let decoded = percent_decode(value);
-        let at = decoded.find([';', '&'])?;
-        decoded[at..].contains('=').then_some(key)
+        (SHOWN_OPTIONS.contains(&key.to_lowercase().as_str()) && holds_another_option(value))
+            .then_some(key)
     })
 }
 
-/// Refuse a string with an [`embedded_option`], naming the option and no
-/// value: the driver would keep the other option inside the shown value and
-/// print it whole in later errors.
+/// Refuse, before the driver reads it, a string whose text the driver would
+/// keep and print in later errors, naming no value:
+///
+/// - a shown option whose value [`holds_another_option`];
+/// - an `@` only after the first `?`, which [`redact`] reads as the end of a
+///   password that holds the `?`; the driver reads the text before the `?`
+///   as hosts and the text after it as options, and prints them in a server
+///   selection error or the write concern refusal.
 pub(crate) fn refuse_embedded_option(s: &str) -> Result<(), StorageError> {
+    if split(s).is_some_and(|parts| parts.stray.is_some()) {
+        return Err(StorageError::Connection(
+            "the MongoDB connection string holds an `@` only after its first `?`, which reads \
+             as a password that holds an unencoded `?`; the string is not shown. Write a `?` \
+             in the password as `%3F`, and an `@` in an option value as `%40`"
+                .to_owned(),
+        ));
+    }
     match embedded_option(s) {
         Some(key) => Err(StorageError::Connection(format!(
-            "the MongoDB connection string option `{key}` holds a `;` or `&` followed by `=` in \
-             its value, which reads as another option; the value is not shown. Write each \
-             option as its own `&`-separated pair, or remove the `;` or `&` from the value"
+            "the MongoDB connection string option `{key}` holds a `;`, `&` or `=`, or one of \
+             them percent-encoded, in its value, which may hold another option; the value is \
+             not shown. Write each option as its own `&`-separated pair, or remove the \
+             character from the value"
         ))),
         None => Ok(()),
     }

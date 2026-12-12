@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{MESSAGE_NOT_SHOWN, embedded_option, hide_secrets_in, redact};
+use super::{MESSAGE_NOT_SHOWN, embedded_option, hide_secrets_in, hide_secrets_in_error, redact};
 
 const TOKEN: &str = "TokZq7Wx9Vb";
 
@@ -292,8 +292,29 @@ fn a_shown_value_that_holds_another_option_is_refused() {
             "mongodb://h/?tls=true&tlsCAFile=/etc/ssl/ca%20bundle.pem".to_owned(),
             None,
         ),
-        ("mongodb://h/?replicaSet=rs;0".to_owned(), None),
-        ("mongodb://h/?appName=a=b".to_owned(), None),
+        // A `;`, `&` or `=` anywhere, or one still encoded after one decoding.
+        (format!("mongodb://h/?replicaSet=rs0;{TOKEN}"), Some("replicaSet")),
+        (format!("mongodb://h/?replicaSet=rs0%3B{TOKEN}"), Some("replicaSet")),
+        (format!("mongodb://h/?replicaSet=rs0={TOKEN}"), Some("replicaSet")),
+        (format!("mongodb://h/?tls=true&tlsCAFile=/a;{TOKEN}"), Some("tlsCAFile")),
+        (
+            format!("mongodb://h/?replicaSet=rs0%253BauthMechanismProperties=KEY:{TOKEN}"),
+            Some("replicaSet"),
+        ),
+        (format!("mongodb://h/?replicaSet=rs0%2526{TOKEN}"), Some("replicaSet")),
+        (format!("mongodb://h/?appName=x%253d{TOKEN}"), Some("appName")),
+        ("mongodb://h/?replicaSet=rs;0".to_owned(), Some("replicaSet")),
+        ("mongodb://h/?appName=a=b".to_owned(), Some("appName")),
+        // Ordinary values: replica set names, file paths, tags, a `%` that
+        // encodes another character.
+        ("mongodb://h/?replicaSet=rs0".to_owned(), None),
+        ("mongodb://h/?replicaSet=my-set_2.prod".to_owned(), None),
+        (
+            "mongodb://h/?tls=true&tlsCAFile=/etc/ssl/certs/ca-bundle.crt&tlsCertificateKeyFile=C:%5Ccerts%5Cclient.pem"
+                .to_owned(),
+            None,
+        ),
+        ("mongodb://h/?appName=svc%3Aorders%2Fv1".to_owned(), None),
         (
             "mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN:ab%26cd==".to_owned(),
             None,
@@ -321,11 +342,11 @@ async fn the_refusal_names_the_option_and_no_value() {
             "tlsCAFile",
         ),
     ] {
-        let message = driver_message(&uri).await;
+        let message = refusal(&uri).await;
         assert!(!message.contains(TOKEN), "{message}");
         assert!(
             message.contains(&format!(
-                "the MongoDB connection string option `{key}` holds a `;` or `&` followed by `=`"
+                "the MongoDB connection string option `{key}` holds a `;`, `&` or `=`"
             )),
             "{message}"
         );
@@ -337,9 +358,12 @@ async fn the_refusal_names_the_option_and_no_value() {
 #[tokio::test]
 async fn the_write_concern_refusal_quotes_no_hidden_value() {
     let uri = "mongodb://u:2024/x?w=Wx9VbKp3@127.0.0.1:27099/";
-    let message = match crate::guarded_client_options(uri, None, false).await {
-        Ok(_) => panic!("the guard accepted {uri}"),
-        Err(e) => e.to_string(),
+    let options = mongodb::options::ClientOptions::parse(uri)
+        .await
+        .expect("the driver reads it");
+    let message = match crate::check_write_concern(options.write_concern.as_ref()) {
+        Ok(()) => panic!("the guard accepted {uri}"),
+        Err(e) => hide_secrets_in_error(e, uri).to_string(),
     };
     assert!(!message.contains("Wx9VbKp3"), "{message}");
     assert!(
@@ -351,10 +375,60 @@ async fn the_write_concern_refusal_quotes_no_hidden_value() {
 /// The driver's own messages for the strings above, as `verify` and the
 /// other commands print them.
 async fn driver_message(uri: &str) -> String {
-    match crate::client_options_with_pool_size(uri, None).await {
+    match mongodb::options::ClientOptions::parse(uri).await {
         Ok(_) => panic!("the driver read {uri}"),
+        Err(e) => hide_secrets_in(&e.to_string(), uri),
+    }
+}
+
+/// What the client options of the store answer for `uri`: a refusal, or the
+/// driver's error with the hidden values removed.
+async fn refusal(uri: &str) -> String {
+    match crate::client_options_with_pool_size(uri, None).await {
+        Ok(_) => panic!("the store read {uri}"),
         Err(e) => e.to_string(),
     }
+}
+
+/// Every client the store builds goes through the refusal and the scrub.
+#[tokio::test]
+async fn the_client_options_refuse_or_scrub() {
+    for (uri, names) in [
+        (
+            format!("mongodb://h/?authMechanismProperties=AWS_SESSION_TOKEN={TOKEN}"),
+            "Connection error: Kind: An invalid argument was provided: each entry in \
+             authMechanismProperties must be a colon-separated key-value pair, got ***,",
+        ),
+        (
+            "mongodb://h1:27017,u:Zq7/x?w=Wx9VbKp3@127.0.0.1:27099/".to_owned(),
+            "holds an `@` only after its first `?`",
+        ),
+        (
+            "mongodb://u:48213?w=Wx9VbKp3@127.0.0.1:27099/".to_owned(),
+            "holds an `@` only after its first `?`",
+        ),
+        (
+            "mongodb://[::1]?w=Wx9VbKp3@127.0.0.1:27099/".to_owned(),
+            "holds an `@` only after its first `?`",
+        ),
+        (
+            "mongodb://127.0.0.1:27017/?appName=x:y@z".to_owned(),
+            "holds an `@` only after its first `?`",
+        ),
+    ] {
+        let message = refusal(&uri).await;
+        assert!(
+            !message.contains(TOKEN) && !message.contains("Wx9VbKp3"),
+            "{message}"
+        );
+        assert!(message.contains(names), "{uri}: {message}");
+    }
+    // An `@` encoded as `%40` in an option value is read as before.
+    assert!(
+        crate::client_options_with_pool_size("mongodb://127.0.0.1:27017/?appName=x:y%40z", None)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -436,11 +510,11 @@ async fn the_driver_message_quotes_no_hidden_value() {
         ),
         (
             format!("mongodb://h/?readPreference=primary;authMechanismProperties=KEY:{TOKEN}"),
-            "option `readPreference` holds a `;` or `&` followed by `=`",
+            "'***' is not a valid read preference",
         ),
         (
             format!("mongodb://h/?directConnection=true;authMechanismProperties=KEY:{TOKEN}"),
-            "option `directConnection` holds a `;` or `&` followed by `=`",
+            "connection string `directconnection` option must be a boolean",
         ),
         (
             format!("u:{TOKEN}@127.0.0.1:27099/?x=mongodb://"),
@@ -486,11 +560,7 @@ async fn a_message_that_quotes_a_short_hidden_value_is_not_shown() {
         "mongodb://u:Zq7?w=Wx9VbKp3@127.0.0.1:27099/",
         "mongodb://u:Zq7?tls=Wx9VbKp3@127.0.0.1:27099/",
     ] {
-        assert_eq!(
-            driver_message(uri).await,
-            format!("Connection error: {MESSAGE_NOT_SHOWN}"),
-            "{uri}"
-        );
+        assert_eq!(driver_message(uri).await, MESSAGE_NOT_SHOWN, "{uri}");
     }
 }
 
