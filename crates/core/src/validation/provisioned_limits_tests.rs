@@ -452,9 +452,9 @@ fn update_table_capacity_replaces_the_table_and_follows_index_changes() {
 enum Answer {
     /// `Given value <n> for <unit> is out of bounds`.
     Bounds(&'static str, &'static str),
-    /// The minimum of 1, which the service words as a member constraint and
-    /// `ExtendDB` as [`MINIMUM`].
-    Minimum,
+    /// The minimum of 1, [`minimum`], with the table's write figure read as
+    /// this.
+    Minimum(&'static str),
     /// The account sentence for write units, [`account_write`], with this
     /// figure as `Requested`.
     Limit(&'static str),
@@ -462,8 +462,6 @@ enum Answer {
     Passes(i64),
 }
 
-const MINIMUM: &str = "One or more parameter values were invalid: ReadCapacityUnits and \
-    WriteCapacityUnits must both be greater than or equal to 1 for table";
 const MAX: &str = "9223372036854775807";
 const PAST_MAX: &str = "9223372036854775808";
 const READ: &str = "ReadCapacityUnits";
@@ -477,6 +475,15 @@ fn account_write(requested: &str) -> String {
          account in us-east-1. Current WriteCapacityUnits reserved by the account: 152. Limit: \
          200000. Requested: {requested}. Refer to the Amazon DynamoDB Developer Guide for \
          current limits and how to request higher limits."
+    )
+}
+
+/// The member constraint for a table write figure below 1, read as `value`.
+fn minimum(value: &str) -> String {
+    format!(
+        "1 validation error detected: Value '{value}' at \
+         'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must \
+         have value greater than or equal to 1"
     )
 }
 
@@ -494,8 +501,8 @@ const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
         (false, "5", PAST_MAX, None, Bounds(MAX, WRITE)),
         (false, PAST_MAX, "5", None, Bounds(MAX, READ)),
         (false, "1000000000001", "5", None, Bounds("1000000000001", READ)),
-        (false, PAST_MAX, "0", None, Minimum),
-        (false, "5", "-9223372036854775809", None, Minimum),
+        (false, PAST_MAX, "0", None, Minimum("0")),
+        (false, "5", "-9223372036854775809", None, Minimum("-9223372036854775808")),
         (false, "5", "5", Some("1000000000001"), Limit("1000000000006")),
         (true, "5", "1000000000000", None, Passes(1_000_000_000_000)),
         (true, "5", "1000000000001", None, Bounds("1000000000001", WRITE)),
@@ -555,7 +562,8 @@ fn a_capacity_figure_is_read_and_bounded_as_measured() {
         match (answer, &result) {
             (Answer::Bounds(n, unit), Err(DynamoDbError::ValidationException(m)))
                 if *m == format!("Given value {n} for {unit} is out of bounds") => {}
-            (Answer::Minimum, Err(DynamoDbError::ValidationException(m))) if m == MINIMUM => {}
+            (Answer::Minimum(value), Err(DynamoDbError::ValidationException(m)))
+                if *m == minimum(value) => {}
             (Answer::Limit(requested), Err(DynamoDbError::LimitExceededException(m)))
                 if *m == account_write(requested) => {}
             (Answer::Passes(n), Ok(write)) if write == n => {}

@@ -31,21 +31,14 @@ def bounds(value: int, unit: str = "WriteCapacityUnits") -> str:
     return re.escape(f"Given value {value} for {unit} is out of bounds")
 
 
-EXTENDDB_MINIMUM = (
-    "One or more parameter values were invalid: ReadCapacityUnits and "
-    "WriteCapacityUnits must both be greater than or equal to 1 for table"
-)
-
-
 def minimum(value: int) -> str:
-    """ExtendDB's text for the minimum of 1, or DynamoDB's for a write figure
-    that it read as `value`."""
-    service = (
+    """DynamoDB's text for the minimum of 1, for a write figure that it read
+    as `value`."""
+    return re.escape(
         f"1 validation error detected: Value '{value}' at "
         "'provisionedThroughput.writeCapacityUnits' failed to satisfy "
         "constraint: Member must have value greater than or equal to 1"
     )
-    return f"{re.escape(EXTENDDB_MINIMUM)}|{re.escape(service)}"
 
 
 PER_TABLE = re.escape(
