@@ -392,7 +392,8 @@ pub(crate) fn stored_value_nesting_reasons(
 
 /// Check the nesting of every `ExpressionAttributeValues` value of one item,
 /// used or not, as the service does at the start of that item's validation
-/// (see `validate_expression_value_nesting_depth` for the threshold). The
+/// when the item has a `ConditionExpression` or an `UpdateExpression` (see
+/// `validate_expression_value_nesting_depth` for the threshold). The
 /// message names the offending placeholder; keys are visited in sorted order
 /// so the one reported is deterministic when several values are too deep.
 pub(crate) fn validate_value_map_nesting(

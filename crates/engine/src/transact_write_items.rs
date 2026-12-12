@@ -105,10 +105,10 @@ pub async fn handle_transact_write_items(
     //      of the item's expression maps and, for a Put, of its item, the
     //      numbers of the item's ExpressionAttributeValues (for a Put or
     //      Delete, only with a ConditionExpression) and of its key or item,
-    //      the nesting of the item's ExpressionAttributeValues, expression
-    //      grammar, the semantic walk, unused names and values, then for a
-    //      Put the item size and the item nesting (top-level
-    //      ValidationException),
+    //      the nesting of the item's ExpressionAttributeValues (with the same
+    //      exception), expression grammar, the semantic walk, unused names
+    //      and values, then for a Put the item size and the item nesting
+    //      (top-level ValidationException),
     //   2. table lookup (ResourceNotFoundException),
     //   3. the 4 MB request total (top-level ValidationException),
     //   4. the key pass, per item in order: a key that does not fit the schema
@@ -543,8 +543,13 @@ fn parse_write_expressions(
     // the first thing the service checks about an item's expressions
     // (measured: it beats the same item's syntax error, undefined reference
     // and unused value, and a later item's expression errors, and yields to
-    // an earlier item's).
-    validate_value_map_nesting(values)?;
+    // an earlier item's). A Put or Delete with no ConditionExpression has no
+    // expression, and the service does not check the nesting of its values
+    // (served at every depth sent, up to 1000 maps). An empty
+    // ConditionExpression gets the check (measured 2026-12-12).
+    if condition_expression.is_some() || update_expression.is_some() {
+        validate_value_map_nesting(values)?;
+    }
 
     // The service answers a fault of an Update item's ConditionExpression (a
     // syntax error, a reserved word, an undefined name or value, an operand
