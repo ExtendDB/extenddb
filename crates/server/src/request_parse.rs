@@ -25,15 +25,17 @@
 //! unless the body is empty, and a deeper body with [`check_request_syntax`],
 //! which does not recurse. It builds the tree with [`parse_request_value`]
 //! once the caller is authenticated. So an unauthenticated request builds no
-//! tree. Besides the body, which the caller holds, it holds at most about four
+//! tree. Besides the body, which the caller holds, it holds at most about six
 //! copies of it, however many raw values are nested in each other. The retry
 //! on a body whose numbers [`rewrite_numbers`] rewrites copies the body
 //! ([`read_json`]), a string with escapes fills the parser's scratch buffer
 //! up to the length of the string, and the text of a raw value key is copied
-//! out of that buffer. That text is read after the text that holds it has been
-//! read and dropped, so a raw value inside a raw value adds no copy for each
-//! level (#1416). None recurses
-//! past `serde_json`'s default depth.
+//! out of that buffer. The retry's copy and the scratch buffer each grow by
+//! doubling, so each can hold up to twice its length. That text is read after
+//! the text that holds it has been read and dropped, so a raw value inside a
+//! raw value adds no copy for each level (#1416). The texts wait in a list
+//! until then, so a body with many raw values holds all of their texts at
+//! once. None recurses past `serde_json`'s default depth.
 
 use std::cell::RefCell;
 
@@ -197,11 +199,14 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
 /// whose first key is [`RAW_VALUE_KEY`] included. The handler calls it for a
 /// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It
 /// builds no tree. Besides the body, which the caller holds, it holds at most
-/// about four copies of it, however many raw values are nested in each other:
+/// about six copies of it, however many raw values are nested in each other:
 /// the retry for a body whose numbers [`rewrite_numbers`] rewrites copies the
 /// body, a string with escapes fills the scratch buffer up to its length, and
-/// the text of a raw value key is copied out of that buffer. That text is read
-/// after the text that holds it has been read and dropped. A 16 MiB array of
+/// the text of a raw value key is copied out of that buffer. The retry's copy
+/// and the scratch buffer each grow by doubling, so each can hold up to twice
+/// its length. That text is read after the text that holds it has been read
+/// and dropped, and the texts wait in a list until then, so a body with many
+/// raw values holds all of their texts at once. A 16 MiB array of
 /// numbers builds a tree of about 300 MB in [`parse_request_value`] (release
 /// build, #1416).
 ///

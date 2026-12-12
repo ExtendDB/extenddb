@@ -133,6 +133,17 @@ fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
         ),
         (format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"x"}}]"#), false),
         (format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"{{}}"}}]"#), true),
+        // The text of a raw value is read with `serde_json`'s default
+        // recursion limit of 128 levels, by the check as by the parse. This
+        // fails when the check disables the limit on that reader.
+        (
+            String::from_utf8(raw_wrapped(1, &nested(127, b"1"))).unwrap(),
+            true,
+        ),
+        (
+            String::from_utf8(raw_wrapped(1, &nested(128, b"1"))).unwrap(),
+            false,
+        ),
     ]);
     for (body, accepted) in &rows {
         let body = body.as_bytes();
