@@ -59,3 +59,5 @@ extenddb-storage = { path = "../storage", features = ["test-util"] }
 # relation naming functions that `test-hooks` exports.
 extenddb-core = { path = "../core" }
 extenddb-storage-postgres = { path = "../storage-postgres", features = ["test-hooks"] }
+# The design document sample test reads the `[storage]` table of the sample.
+toml = { workspace = true }
