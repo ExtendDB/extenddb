@@ -106,7 +106,7 @@ def test_a_repeated_name_from_a_denied_caller_is_access_denied(denied_client, ta
 
 
 def _query_bodies(table: str) -> dict:
-    """Query bodies that main refuses ahead of the IAM decision, without the name."""
+    """Query bodies that main refuses ahead of the IAM decision, beside a good list."""
     kce = {"TableName": table, "KeyConditionExpression": "pk = :v", "ExpressionAttributeValues": V}
     bad_number = {"b": {"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}}
     return {
@@ -127,8 +127,8 @@ def _query_bodies(table: str) -> dict:
 def test_a_query_main_refused_before_the_iam_decision_is_still_refused_with_the_name(
         denied_client, table):
     for label, body in _query_bodies(table).items():
-        # Without the list: the ValidationException main gives every caller.
-        code, message = _answer(lambda: denied_client.query(**body))
+        # With a good list: the ValidationException main gives every caller.
+        code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=["a", "b"]))
         assert code == "ValidationException", f"{label}: {code} {message}"
         # With it: the name, still a ValidationException for the denied caller.
         code, message = _answer(lambda: denied_client.query(**body, AttributesToGet=["a", "a"]))

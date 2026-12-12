@@ -162,7 +162,7 @@ const DUPLICATE: &str =
 
 #[test]
 fn a_body_main_refused_ahead_of_the_iam_decision_is_still_refused_there_with_the_name() {
-    // Each body is refused ahead of the IAM decision without the bad list
+    // Each body is refused ahead of the IAM decision with a good list
     // (main's answer). With the list the answer is the name, in the measured
     // order: the name ahead of the mix and of the checks after it.
     let k = json!({"pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}});
@@ -204,8 +204,10 @@ fn a_body_main_refused_ahead_of_the_iam_decision_is_still_refused_there_with_the
     ];
     for (label, mut body) in rows {
         body["TableName"] = json!("t");
-        let main = before_iam(&body);
-        assert!(main.is_some(), "main refuses this body: {label}");
+        // Main refuses the body with a list of good names: no name check
+        // runs ahead of the IAM decision on main.
+        body["AttributesToGet"] = json!(["a", "b"]);
+        assert!(before_iam(&body).is_some(), "main refuses this body: {label}");
         body["AttributesToGet"] = json!(["a", "a"]);
         assert_eq!(before_iam(&body).as_deref(), Some(DUPLICATE), "{label}");
         body["AttributesToGet"] = json!(["a", "", "a"]);
