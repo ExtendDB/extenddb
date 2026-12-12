@@ -1114,6 +1114,10 @@ The backend implements every trait in `extenddb-storage`:
 - `control_plane_worker`: flip `tables` rows from `CREATING` to
   `ACTIVE` once their scheduled `status_transition_at` passes, and
   finish the deletes left `DELETING` once theirs passes.
+- `table_size_refresh_worker`: every 300 s, rewrite the `item_count` and
+  `table_size_bytes` of every `ACTIVE` table from `count_documents` and the
+  `collStats` size of its data collection. A table whose refresh fails keeps
+  its stored figures until the next pass.
 
 ## 13. Testing Strategy
 

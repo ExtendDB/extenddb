@@ -552,10 +552,11 @@ impl MetadataEngine for MongoEngine {
             let tables_coll = self.catalog_db.collection::<Document>("tables");
             let id_filter =
                 doc! { "_id": { "account_id": &account_id, "table_name": &table_name } };
+            // The driver error's kind, without the raw server reply.
             let table_doc = tables_coll
                 .find_one(id_filter.clone())
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?
+                .map_err(|e| StorageError::Internal(e.kind.to_string()))?
                 .ok_or_else(|| StorageError::TableNotFound(table_name.clone()))?;
 
             let table_id = table_doc
@@ -568,7 +569,7 @@ impl MetadataEngine for MongoEngine {
             let item_count = data_coll
                 .count_documents(doc! {})
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?
+                .map_err(|e| StorageError::Internal(e.kind.to_string()))?
                 as i64;
 
             // Approximate size via collStats
@@ -576,19 +577,23 @@ impl MetadataEngine for MongoEngine {
                 .data_db
                 .run_command(doc! { "collStats": &coll_name })
                 .await;
+            #[cfg(test)]
+            let stats_result =
+                crate::size_worker::collstats_result_for_tests(&coll_name, stats_result);
 
+            // A failed collStats leaves the stored figures as they were.
             let table_size = match stats_result {
-                Ok(stats) => stats.get_i64("size").unwrap_or(0),
-                Err(_) => 0,
+                Ok(stats) => crate::size_worker::collstats_size(&stats),
+                Err(e) => return Err(StorageError::Internal(e.kind.to_string())),
             };
 
             tables_coll
                 .update_one(
-                    doc! { "_id": { "account_id": &account_id, "table_name": &table_name }, "table_status": "ACTIVE" },
+                    doc! { "_id": { "account_id": &account_id, "table_name": &table_name }, "table_id": table_id, "table_status": "ACTIVE" },
                     doc! { "$set": { "item_count": item_count, "table_size_bytes": table_size } },
                 )
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
+                .map_err(|e| StorageError::Internal(e.kind.to_string()))?;
 
             Ok(())
         })
@@ -628,17 +633,18 @@ impl MetadataEngine for MongoEngine {
     fn all_active_tables(&self) -> BoxFuture<'_, Result<Vec<(String, String)>, StorageError>> {
         Box::pin(async move {
             let coll = self.catalog_db.collection::<Document>("tables");
+            // The size worker logs these; the kind leaves out the raw server reply.
             let mut cursor = coll
                 .find(doc! { "table_status": "ACTIVE" })
                 .sort(doc! { "_id.account_id": 1, "_id.table_name": 1 })
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
+                .map_err(|e| StorageError::Internal(e.kind.to_string()))?;
 
             let mut results = Vec::new();
             while let Some(doc) = cursor
                 .try_next()
                 .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?
+                .map_err(|e| StorageError::Internal(e.kind.to_string()))?
             {
                 let (account_id, name) = extract_id_fields(&doc);
                 results.push((account_id, name));
