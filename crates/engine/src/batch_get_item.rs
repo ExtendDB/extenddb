@@ -269,6 +269,12 @@ fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
 /// reports one of them at random from call to call (measured in Dec 2026:
 /// splits from 5 of 12 to 10 of 12). This pass reports the first table in
 /// name order, which is always one of the service's answers.
+///
+/// The name also comes ahead of a key listed twice in the same table and of an
+/// empty `ExpressionAttributeNames` map in the same table (us-east-1,
+/// 2026-12-11 and 2026-12-12, twice out of twice each). With the key listed
+/// twice in another table, DynamoDB answers the duplicate keys or the name,
+/// one or the other from call to call; this pass answers the name.
 fn refuse_repeated_attribute_names(
     request_items: &HashMap<String, KeysAndAttributes>,
     limits: &LimitsConfig,

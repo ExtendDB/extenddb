@@ -51,7 +51,9 @@ pub async fn handle_scan(
     // An empty, oversized or repeated AttributesToGet name comes ahead of an
     // invalid Select and after an invalid ReturnConsumedCapacity (measured in
     // Dec 2026), so an invalid Select is dropped from the body for such a
-    // list; the name check below then refuses the request.
+    // list; the name check below then refuses the request. With both enums
+    // invalid beside such a list DynamoDB answered the one
+    // returnConsumedCapacity error (us-east-1, 2026-12-11 and 2026-12-12).
     let bad_name = crate::attributes_to_get::check_raw(&body, &ctx.limits).is_err();
     let select = crate::EnumField {
         json_name: "Select",
@@ -138,12 +140,12 @@ pub async fn handle_scan(
     // An empty, oversized or repeated AttributesToGet name comes after the
     // Limit and Segment range checks and ahead of the parameter mix, the
     // ExpressionAttributeNames and ExpressionAttributeValues usage checks and
-    // both ConditionalOperator checks (measured in Dec 2026). Of the mix
-    // rows, only AttributesToGet with ProjectionExpression is measured for
-    // Scan. The same place also puts the name check ahead of these, not
-    // measured for Scan: a FilterExpression (valid, not parsing, with an
-    // undefined value, or empty), ScanFilter with ProjectionExpression or
-    // FilterExpression, and ProjectionExpression with FilterExpression.
+    // both ConditionalOperator checks. DynamoDB answered the name for each
+    // mix of a FilterExpression (valid, not parsing, with an undefined value,
+    // or empty), of ScanFilter with ProjectionExpression or FilterExpression,
+    // of ConditionalOperator with ProjectionExpression, and of
+    // ProjectionExpression with FilterExpression (us-east-1, 2026-12-11 and
+    // 2026-12-12; the first rows in Dec 2026).
     if let Some(attrs) = &input.attributes_to_get {
         crate::attributes_to_get::check_names(attrs.iter().map(String::as_str), &ctx.limits)?;
     }
