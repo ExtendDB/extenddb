@@ -255,7 +255,7 @@ This will be validated via:
 cargo build --no-default-features --bin extenddb
 ```
 
-(Note: `extenddb catalog-check` runs its checks through `DiagnosticsStore` and opens no database connection of its own. `extenddb verify` (`crates/app/src/cmd_verify.rs`) still uses `sqlx` directly.)
+(Note: `extenddb catalog-check` runs its checks through `DiagnosticsStore` and opens no database connection of its own.)
 
 ### Release model
 
