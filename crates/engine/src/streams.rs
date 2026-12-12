@@ -123,10 +123,10 @@ pub fn list_streams_start_arn_in_bounds(start: &str) -> bool {
 /// The service lists every one under one `N validation errors detected`
 /// (measured 2026-11-21 in us-east-1 for `Limit` 0 beside a start ARN under
 /// 37 characters, and on 2026-12-12 for `Limit` 0 beside 1025 characters,
-/// with the members sent in either order). This function has no upper bound
-/// for `Limit`: the service refuses `Limit` above 100 with `One or more
-/// parameter values were invalid: Limit cannot be greater than the maximum
-/// allowed size: 100` (#621, measured 2026-10-27), which is not checked here.
+/// with the members sent in either order). `Limit` above 100 is clamped to
+/// 100 later. The service refuses it with `One or more parameter values were
+/// invalid: Limit cannot be greater than the maximum allowed size: 100` (#621,
+/// measured 2026-10-27).
 fn list_streams_member_clauses(input: &ListStreamsInput) -> Vec<String> {
     member_clauses(input.limit, input.exclusive_start_stream_arn.as_deref())
 }
