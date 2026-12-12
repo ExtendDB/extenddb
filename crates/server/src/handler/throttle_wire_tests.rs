@@ -81,6 +81,7 @@ async fn build_state() -> (Arc<AppState>, String) {
             principal_tags: cache_cfg("principal_tags"),
             resource_tags: cache_cfg("resource_tags"),
             session_data: cache_cfg("session_data"),
+            max_policy_document_bytes: extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
         },
     ));
     let table_key_info_cache = Arc::new(crate::CachedTableKeyInfoStore::pass_through(

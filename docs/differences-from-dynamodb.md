@@ -243,7 +243,8 @@ The same on all four backends.
 ExtendDB enforces the 400 KB (409,600-byte) item-size limit. This section is the
 single reference for how an item and an update are sized; `docs/dynamodb-limits.md`
 records the limit and points here. Every figure was measured against the service
-in us-east-1 on 2026-10-19.
+in us-east-1: the item and number sizes on 2026-10-19, and the other figures on
+the dates given with them.
 
 How an item is sized: its attribute names plus its values. A string or binary
 value costs its byte length. A number costs `1 + ceil(integer significant digits
@@ -252,27 +253,38 @@ halves rounded up separately, so `1.5` is 3 bytes and `3.14159` is 5. A list
 costs 3 bytes plus one per element; a map costs 3 bytes plus, per entry, the
 entry name, its value, and one more.
 
-How a standalone `UpdateItem` is sized: by the statement, not the finished item.
-A base of 3; 18 per `SET` or `ADD` clause; a skeleton of the written paths (each
-map level 3 bytes plus one per named entry, each list level 3 bytes plus one per
-element, untouched siblings left out) whose `SET` or `ADD` leaves carry their
-value-placeholder bytes; one more per clause written through a list index; 26
-plus the name length per function call; 34 per `+` and 37 per `-`; and 15 plus
-the name per document path operand (14 for a nested attribute, 15 for an index).
-`REMOVE` and `DELETE` cost their path skeleton only. The legacy `AttributeUpdates`
-form costs 3 plus the name and finished value of each attribute it names that
-remains. The key and untouched attributes are left out. Both the statement figure
-and the finished item are checked against the limit, and a breach refuses with
-`Item size to update has exceeded the maximum allowed size`.
+How a standalone `UpdateItem` is sized: against two limits of 409,600 bytes
+(measured on 2026-12-09, 2026-12-10 and 2026-12-12). The first is
+the finished item, with the key and the attributes the update leaves alone. The
+second is the statement. For each `SET` or `ADD` clause, it counts each distinct
+attribute name in the target path, so a name repeated in one path counts once.
+It also counts each value placeholder of the clause, at its item size, once for
+each use. An alias counts as the name it stands for, and a list index counts
+nothing. For `+` and `ADD` the value is the number
+given, not the result. The key, a document path operand and the value read
+through it, and a placeholder name count nothing. A `REMOVE` or `DELETE` clause
+and a use of a value in the condition count nothing as well. No clause,
+function or operator adds a charge of its own. So on an item that holds `c`,
+`SET c = if_not_exists(c, :v)` is refused for a `:v` of 409,600 bytes, although
+the update would leave `c` unchanged.
+The legacy `AttributeUpdates` form is sized the same way: a `PUT`
+or an `ADD` counts the attribute name and the value given. A breach of either
+limit refuses with `Item size to update has exceeded the maximum allowed size`.
 
-A transacted `Update` and a PartiQL `UPDATE` are sized by the finished item
+A PartiQL `UPDATE` is sized by the finished item
 alone, with the same wording. For PartiQL this holds in `ExecuteStatement`,
 `BatchExecuteStatement` and `ExecuteTransaction` (measured in us-east-1 on
 2026-11-04).
 
+In TransactWriteItems, an `Update` whose finished item passes the limit gets a
+`ValidationError` cancellation reason with that wording (measured on
+2026-10-19). The service also refuses the `if_not_exists` example above there,
+with `ValidationException` before the transaction runs (measured on 2026-12-10
+and 2026-12-12). ExtendDB checks only the finished item there (#937).
+
 | Area | DynamoDB | ExtendDB |
 |------|----------|------|
-| `UpdateItem` item-size accounting | In 31 of 33 commercial regions a standalone `UpdateItem` is sized by the statement (the rule above). At a one-byte key the largest finished item it can produce is 409,581 bytes. Two regions (`eu-south-2`, `me-central-1`) size an `UpdateItem` on the finished item, like a `PutItem`. | PostgreSQL and SQLite follow the 31-region statement rule. A transacted `Update` and a PartiQL `UPDATE` are sized on the finished item on both, as on the service. Cassandra sizes every update on the finished item against a fixed 409,600 bytes; MongoDB applies no item-size limit on updates. |
+| `UpdateItem` item-size accounting | Both limits above apply to a standalone `UpdateItem` and a transacted `Update`. At the key `{"pk": {"S": "K"}}`, `SET b = :pad` stores a finished item of 409,600 bytes (measured on 2026-12-12). | PostgreSQL and SQLite apply both limits to a standalone `UpdateItem`, and size a PartiQL `UPDATE` by its finished item, as the service does. A transacted `Update` whose statement passes the limit runs, where the service refuses it (#937). Cassandra sizes every update on the finished item against a fixed 409,600 bytes. MongoDB applies no item-size limit on updates. |
 
 ## Capacity and Throttling
 
