@@ -225,7 +225,11 @@ fn print_version(build: BuildInfo) {
 fn run_interactive<T>(
     future: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
     tracing_subscriber::fmt()
+        .finish()
+        .with(extenddb_server::log_filter::driver_parameter_filter())
         .try_init()
         .unwrap_or_else(|e| eprintln!("Warning: logging init failed: {e}"));
     let runtime = tokio::runtime::Builder::new_current_thread()

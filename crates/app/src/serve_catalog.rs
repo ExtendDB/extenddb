@@ -84,9 +84,12 @@ pub(crate) fn check_catalog(start: &ServeStart<'_>) -> anyhow::Result<u8> {
     let Some(migrations) = installed() else {
         return Ok(exit::OK);
     };
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .finish();
+    let subscriber = tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .finish(),
+        extenddb_server::log_filter::driver_parameter_filter(),
+    );
     tracing::subscriber::with_default(subscriber, || {
         check(migrations, start, SHUTDOWN_CAP, &|line| eprintln!("{line}"))
     })

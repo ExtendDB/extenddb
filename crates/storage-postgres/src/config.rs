@@ -251,6 +251,12 @@ impl extenddb_storage::config::StorageConfig for PostgresStorageConfig {
         self.catalog_pool_size.unwrap_or(self.pool_size)
     }
 
+    fn startup_warnings(&self) -> Vec<extenddb_storage::config::StartupWarning> {
+        crate::unread_parameters::startup_warning(&self.connection_string)
+            .into_iter()
+            .collect()
+    }
+
     fn clone_box(&self) -> Box<dyn extenddb_storage::config::StorageConfig> {
         Box::new(self.clone())
     }
