@@ -50,6 +50,10 @@ impl Sk {
                 let (unscaled, scale) = BigDecimal::from_str(n)
                     .expect("decimal")
                     .as_bigint_and_exponent();
+                // bigdecimal's BigInt is num-bigint 0.4 and the driver's is
+                // 0.5, as in the crate's `bigdecimal_to_cql_decimal`.
+                let unscaled =
+                    num_bigint::BigInt::from_signed_bytes_be(&unscaled.to_signed_bytes_be());
                 Value::from(Decimal::new(unscaled, i32::try_from(scale).expect("scale")))
             }
             Sk::B(b) => Value::from(Blob::new(b.clone())),
