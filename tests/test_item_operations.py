@@ -406,42 +406,88 @@ class TestUpdateItem:
         resp = dynamodb_client.get_item(TableName=upd_table, Key=key, ConsistentRead=True)
         assert resp["Item"] == {**key, **letters(expected)}
 
+    INVALID_PATH = "The document path provided in the update expression is invalid for update"
+    # The text of #1216, which #1226 replaces with INVALID_PATH for these paths.
+    ABSENT_PATH = "The provided expression refers to an attribute that does not exist in the item"
+
     # A SET through a position that only another SET of the request appends is
     # refused, and the item is unchanged (measured in us-east-1 on 2026-12-12,
-    # each request sent twice).
-    @pytest.mark.parametrize("form", ["ALL_NEW", "UPDATED_NEW", "statement"])
+    # each request sent twice). A row with no values is a PartiQL UPDATE.
+    @pytest.mark.parametrize(
+        ("stored", "update", "values"),
+        [
+            ([{"M": {"n": {"N": "1"}}}], "SET l[3] = :m, l[1].n = :v",
+             {":m": {"M": {"n": {"N": "5"}}}, ":v": {"N": "9"}}),
+            ([{"M": {"n": {"N": "1"}}}], "SET l[3] = {'n': 5} SET l[1].n = 9", None),
+            ([{"S": c} for c in "abcde"], "SET l[7] = :x, l[5].a = :y",
+             {":x": {"S": "X"}, ":y": {"S": "Y"}}),
+            ([{"S": c} for c in "abcde"], "SET l[7] = :L, l[5][0] = :y",
+             {":L": {"L": [{"S": "p"}]}, ":y": {"S": "Y"}}),
+            ([{"S": c} for c in "abcde"], "SET l[7] = :L, l[5][9] = :y",
+             {":L": {"L": [{"S": "p"}]}, ":y": {"S": "Y"}}),
+        ],
+        ids=["into-a-map", "into-a-map-statement", "into-a-string", "list-index-0", "list-index-9"],
+    )
     def test_update_item_set_through_an_appended_position_is_refused(
-        self, dynamodb_client, upd_table, form
+        self, dynamodb_client, upd_table, stored, update, values
     ):
         key = {"pk": {"S": f"appended-path-{uuid.uuid4().hex[:8]}"}}
-        item = {**key, "l": {"L": [{"M": {"n": {"N": "1"}}}]}}
+        item = {**key, "l": {"L": stored}}
         dynamodb_client.put_item(TableName=upd_table, Item=item)
         with pytest.raises(ClientError) as exc_info:
-            if form == "statement":
+            if values is None:
                 dynamodb_client.execute_statement(
-                    Statement=f"UPDATE \"{upd_table}\" SET l[3] = {{'n': 5}} SET l[1].n = 9 "
-                    f"WHERE pk = '{key['pk']['S']}'"
+                    Statement=f"UPDATE \"{upd_table}\" {update} WHERE pk = '{key['pk']['S']}'"
                 )
             else:
                 dynamodb_client.update_item(
                     TableName=upd_table,
                     Key=key,
-                    UpdateExpression="SET l[3] = :m, l[1].n = :v",
-                    ExpressionAttributeValues={":m": {"M": {"n": {"N": "5"}}}, ":v": {"N": "9"}},
-                    ReturnValues=form,
+                    UpdateExpression=update,
+                    ExpressionAttributeValues=values,
                 )
         error = exc_info.value.response["Error"]
         resp = dynamodb_client.get_item(TableName=upd_table, Key=key, ConsistentRead=True)
         assert resp["Item"] == item
         if not _is_real_dynamodb() and (error["Code"], error["Message"]) == (
             "ValidationException",
-            "The provided expression refers to an attribute that does not exist in the item",
+            self.ABSENT_PATH,
         ):
             pytest.xfail("ExtendDB gives the #1216 text for this path until #1226 merges")
-        assert (error["Code"], error["Message"]) == (
-            "ValidationException",
-            "The document path provided in the update expression is invalid for update",
+        assert (error["Code"], error["Message"]) == ("ValidationException", self.INVALID_PATH)
+
+    # The refused UPDATE is charged its write unit beside a statement that
+    # succeeds (measured in us-east-1 on 2026-12-12, sent twice).
+    def test_a_batch_charges_a_set_through_an_appended_position(
+        self, dynamodb_client, upd_table
+    ):
+        key = f"appended-batch-{uuid.uuid4().hex[:8]}"
+        item = {"pk": {"S": key}, "l": {"L": [{"S": c} for c in "abcde"]}}
+        dynamodb_client.put_item(TableName=upd_table, Item=item)
+        dynamodb_client.put_item(TableName=upd_table, Item={"pk": {"S": f"{key}-other"}})
+        resp = dynamodb_client.batch_execute_statement(
+            Statements=[
+                {"Statement": f"UPDATE \"{upd_table}\" SET a = 9 WHERE pk = '{key}-other'"},
+                {"Statement": f"UPDATE \"{upd_table}\" SET l[7] = 'X' SET l[5].a = 2 "
+                              f"WHERE pk = '{key}'"},
+            ],
+            ReturnConsumedCapacity="TOTAL",
         )
+        stored = dynamodb_client.get_item(
+            TableName=upd_table, Key={"pk": {"S": key}}, ConsistentRead=True
+        )
+        assert stored["Item"] == item
+        if not _is_real_dynamodb() and resp["Responses"][1].get("Error") == {
+            "Code": "ValidationError",
+            "Message": self.ABSENT_PATH,
+        }:
+            pytest.xfail("ExtendDB gives the #1216 text for this path until #1226 merges")
+        assert resp["Responses"] == [
+            {"TableName": upd_table},
+            {"Error": {"Code": "ValidationError", "Message": self.INVALID_PATH},
+             "TableName": upd_table},
+        ]
+        assert resp["ConsumedCapacity"] == [{"TableName": upd_table, "CapacityUnits": 2.0}]
 
     def test_update_item_missing_intermediate_map_path(self, dynamodb_client, upd_table):
         """SET a.b.c = :v where a.b doesn't exist is rejected."""

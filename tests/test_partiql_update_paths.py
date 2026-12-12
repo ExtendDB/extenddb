@@ -13,10 +13,9 @@ in index order.
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
 assertions. Every expected value was measured on the service (2026-11-02, and
-2026-12-12 for the list appends). The
-service returns the members of a set in no fixed order, so sets compare as
-sets. Tables use the ``extenddb-measure-pqp-`` prefix and are deleted at the
-end.
+2026-12-12 for the list appends). The service returns the members of a set in
+no fixed order, so sets compare as sets. Tables use the
+``extenddb-measure-pqp-`` prefix and are deleted at the end.
 """
 
 from __future__ import annotations
