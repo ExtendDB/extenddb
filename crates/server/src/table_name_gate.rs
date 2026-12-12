@@ -1010,11 +1010,11 @@ mod tests {
                 "{start:?}"
             );
         }
-        // Characters are counted, not bytes. The value at 1024 characters is
-        // 2015 bytes and still gets the shape check; the next one gets the
-        // maximum sentence. A gate counting bytes also gives the maximum
-        // sentence to `at_1025` (2015 bytes too), so only the `at_1024`
-        // assertion and the 36 character one below fail.
+        // Characters are counted, not bytes. `at_1024` is 2013 bytes and still
+        // gets the shape check; `at_1025` is 2015 bytes and gets the maximum
+        // sentence. A gate counting bytes gives the maximum sentence to both,
+        // so with it only the `at_1024` assertion and the 36 character one
+        // below fail.
         let multibyte =
             |n: usize| format!("arn:aws:dynamodb:::table/ {}/stream/x", "\u{e9}".repeat(n));
         let at_1024 = multibyte(1024 - 35);
