@@ -28,9 +28,9 @@ use crate::index_helpers::apply_index_projection;
 /// projection (`GetItem`, `BatchGetItem`). `names` is the raw request map with
 /// keys still carrying their `#` prefix. The caller passes this only for a
 /// user-supplied `ProjectionExpression`. Desugared `AttributesToGet` uses
-/// synthetic placeholders, so it is not checked here; duplicate
-/// `AttributesToGet` entries are currently accepted (a divergence from
-/// Amazon DynamoDB, tracked separately).
+/// synthetic placeholders, so it is not checked here. An empty, oversized or
+/// repeated `AttributesToGet` name is refused by
+/// [`crate::attributes_to_get::check_names`].
 ///
 /// # Errors
 ///

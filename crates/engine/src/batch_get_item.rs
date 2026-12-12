@@ -9,7 +9,10 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::Projection;
-use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
+use extenddb_core::limits::LimitsConfig;
+use extenddb_core::types::{
+    BatchGetItemInput, BatchGetItemOutput, Item, KeysAndAttributes, item_size_bytes,
+};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
 
 use crate::OperationContext;
@@ -30,9 +33,17 @@ use crate::{DispatchMetrics, DispatchResult};
 ///
 /// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
 pub async fn handle_batch_get_item(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    // An empty ExpressionAttributeNames map in a table with a bad
+    // AttributesToGet name waits for the name check below.
+    if let Some(tables) = body.get_mut("RequestItems").and_then(Value::as_object_mut) {
+        for table in tables.values_mut() {
+            let bad_list = crate::attributes_to_get::check_raw(table, &ctx.limits).is_err();
+            crate::attributes_to_get::defer_empty_names_map(table, bad_list);
+        }
+    }
     let input: BatchGetItemInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
@@ -64,6 +75,8 @@ pub async fn handle_batch_get_item(
                 .to_owned(),
         ));
     }
+
+    refuse_bad_attributes_to_get_names(&input.request_items, &ctx.limits)?;
 
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
@@ -245,4 +258,110 @@ pub async fn handle_batch_get_item(
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
     serde_json::to_vec(key).unwrap_or_default()
+}
+
+/// Refuse the first table whose `AttributesToGet` holds an empty, oversized
+/// or repeated name (see [`crate::attributes_to_get`]), before any table is
+/// looked up.
+///
+/// This runs after the request-wide `ProjectionExpression` mix and ahead of
+/// every table's `ExpressionAttributeNames` usage check, also one in the same
+/// table (measured in Dec 2026). With faults in several tables, the service
+/// reports one of them at random from call to call (measured in Dec 2026:
+/// splits from 5 of 12 to 10 of 12). This pass reports the first table in
+/// name order, which is always one of the service's answers.
+///
+/// The name also comes ahead of a key listed twice in the same table and of an
+/// empty `ExpressionAttributeNames` map in the same table (us-east-1,
+/// 2026-12-11 and 2026-12-12, twice out of twice each). With the key listed
+/// twice in another table, DynamoDB answers the duplicate keys or the name,
+/// one or the other from call to call; this pass answers the name.
+fn refuse_bad_attributes_to_get_names(
+    request_items: &HashMap<String, KeysAndAttributes>,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    let mut table_names: Vec<&String> = request_items.keys().collect();
+    table_names.sort();
+    for table_name in table_names {
+        if let Some(attrs) = &request_items[table_name].attributes_to_get {
+            crate::attributes_to_get::check_names(attrs.iter().map(String::as_str), limits)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tables(spec: &[(&str, Value)]) -> HashMap<String, KeysAndAttributes> {
+        spec.iter()
+            .map(|(name, ka)| {
+                (
+                    (*name).to_owned(),
+                    serde_json::from_value(ka.clone()).expect("valid KeysAndAttributes"),
+                )
+            })
+            .collect()
+    }
+
+    fn check(request_items: &HashMap<String, KeysAndAttributes>) -> Result<(), DynamoDbError> {
+        refuse_bad_attributes_to_get_names(request_items, &LimitsConfig::default())
+    }
+
+    fn answer(request_items: &HashMap<String, KeysAndAttributes>) -> String {
+        match check(request_items) {
+            Err(DynamoDbError::ValidationException(msg)) => msg,
+            other => panic!("expected a ValidationException, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeats_in_two_tables_report_the_first_table_in_name_order() {
+        // Each call builds a new map, and each map has its own random hash
+        // seed, so a pass in map order would change its answer across calls.
+        for _ in 0..200 {
+            let items = tables(&[
+                ("tb", json!({"Keys": [], "AttributesToGet": ["b", "b"]})),
+                ("ta", json!({"Keys": [], "AttributesToGet": ["a", "a"]})),
+            ]);
+            assert!(answer(&items).ends_with("attribute name: a"));
+        }
+    }
+
+    #[test]
+    fn faults_in_two_tables_report_the_first_table_in_name_order() {
+        for _ in 0..200 {
+            let items = tables(&[
+                ("tb", json!({"Keys": [], "AttributesToGet": ["b", "b"]})),
+                ("ta", json!({"Keys": [], "AttributesToGet": ["", "a"]})),
+            ]);
+            assert_eq!(answer(&items), "Empty attribute name");
+        }
+    }
+
+    #[test]
+    fn a_repeat_is_reported_ahead_of_a_usage_fault_in_the_same_table() {
+        // ExpressionAttributeNames with no ProjectionExpression beside the
+        // repeat: the service answers the duplicate (measured in Dec 2026).
+        let items = tables(&[(
+            "ta",
+            json!({"Keys": [], "ExpressionAttributeNames": {"#x": "x"},
+                   "AttributesToGet": ["a", "a"]}),
+        )]);
+        assert!(answer(&items).ends_with("Duplicate value in attribute name: a"));
+    }
+
+    #[test]
+    fn requests_without_a_bad_name_pass() {
+        let items = tables(&[
+            ("ta", json!({"Keys": [], "AttributesToGet": ["a", "b"]})),
+            (
+                "tb",
+                json!({"Keys": [], "ExpressionAttributeNames": {"#x": "x"}}),
+            ),
+        ]);
+        assert!(check(&items).is_ok());
+    }
 }

@@ -42,12 +42,19 @@ pub async fn handle_scan(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
     // Pre-scanned before typed deserialization. Scan AGGREGATES its invalid
     // enums with Select's clause ahead of ReturnConsumedCapacity's, the
     // opposite of Query on both counts (Query stops at the first, RCC-first).
     // Measured 2026-08-24 (us-east-1): both invalid answers "2 validation
     // errors detected: ... 'select' ...; ... 'returnConsumedCapacity' ...".
+    // An empty, oversized or repeated AttributesToGet name comes ahead of an
+    // invalid Select and after an invalid ReturnConsumedCapacity (measured in
+    // Dec 2026), so an invalid Select is dropped from the body for such a
+    // list; the name check below then refuses the request. With both enums
+    // invalid beside such a list DynamoDB answered the one
+    // returnConsumedCapacity error (us-east-1, 2026-12-11 and 2026-12-12).
+    let names = crate::attributes_to_get::check_raw(&body, &ctx.limits);
+    crate::expression_helpers::empty::defer_select(&mut body, names.is_err());
     crate::validate_enum_fields(
         &body,
         &[
@@ -68,6 +75,8 @@ pub async fn handle_scan(
             },
         ],
     )?;
+    // An empty ExpressionAttributeNames map waits for the name check below.
+    crate::attributes_to_get::defer_empty_names_map(&mut body, names.is_err());
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // Limit and the Segment range checks come first, then the Filter and
@@ -122,6 +131,17 @@ pub async fn handle_scan(
             "1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1".to_owned(),
         ));
     }
+
+    // An empty, oversized or repeated AttributesToGet name comes after the
+    // Limit and Segment range checks and ahead of the parameter mix, the
+    // ExpressionAttributeNames and ExpressionAttributeValues usage checks and
+    // both ConditionalOperator checks. DynamoDB answered the name for each
+    // mix of a FilterExpression (valid, not parsing, with an undefined value,
+    // or empty), of ScanFilter with ProjectionExpression or FilterExpression,
+    // of ConditionalOperator with ProjectionExpression, and of
+    // ProjectionExpression with FilterExpression (us-east-1, 2026-12-11 and
+    // 2026-12-12; the first rows in Dec 2026).
+    names?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[

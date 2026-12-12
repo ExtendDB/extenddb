@@ -10,6 +10,8 @@ mod helpers;
 mod test_base;
 
 #[cfg(test)]
+mod attributes_to_get_names;
+#[cfg(test)]
 mod authorization;
 #[cfg(test)]
 mod backup_arn_scoping;

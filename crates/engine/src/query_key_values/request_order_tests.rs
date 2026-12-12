@@ -6,8 +6,9 @@
 use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
+use super::tests::validate_query_request_body_and_names;
 use super::tests::{LIMIT_ZERO, NUMERIC_BOB, RCC_BAD, SELECT_BAD, message, one_error};
-use super::{LIMIT_BELOW_ONE, validate_query_request_body, validate_query_select};
+use super::{LIMIT_BELOW_ONE, validate_query_select};
 
 #[test]
 fn request_time_checks_run_limit_then_mix_then_numbers() {
@@ -20,7 +21,7 @@ fn request_time_checks_run_limit_then_mix_then_numbers() {
     let mut with_limit = bad_number.clone();
     with_limit["Limit"] = serde_json::json!(0);
     assert_eq!(
-        message(validate_query_request_body(&with_limit)).as_deref(),
+        message(validate_query_request_body_and_names(&with_limit)).as_deref(),
         Some(LIMIT_BELOW_ONE)
     );
 
@@ -29,7 +30,7 @@ fn request_time_checks_run_limit_then_mix_then_numbers() {
         "pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]}
     });
     assert_eq!(
-        message(validate_query_request_body(&with_mix)).as_deref(),
+        message(validate_query_request_body_and_names(&with_mix)).as_deref(),
         Some(
             "Can not use both expression and non-expression parameters in the same request: \
              Non-expression parameters: {KeyConditions} Expression parameters: {KeyConditionExpression}"
@@ -37,7 +38,7 @@ fn request_time_checks_run_limit_then_mix_then_numbers() {
     );
 
     assert_eq!(
-        message(validate_query_request_body(&bad_number)).as_deref(),
+        message(validate_query_request_body_and_names(&bad_number)).as_deref(),
         Some(NUMERIC_BOB)
     );
 
@@ -56,7 +57,7 @@ fn request_time_checks_run_limit_then_mix_then_numbers() {
         }),
     ] {
         assert_eq!(
-            message(validate_query_request_body(&body)).as_deref(),
+            message(validate_query_request_body_and_names(&body)).as_deref(),
             Some(NUMERIC_BOB)
         );
     }
@@ -72,7 +73,7 @@ fn request_time_checks_run_limit_then_mix_then_numbers() {
         "ExpressionAttributeValues": {":n": {"N": "5"}},
         "Limit": 1,
     });
-    assert!(validate_query_request_body(&legacy).is_ok());
+    assert!(validate_query_request_body_and_names(&legacy).is_ok());
 }
 
 #[test]
@@ -88,13 +89,13 @@ fn enum_checks_sit_on_either_side_of_the_numbers() {
     let mut rcc = bad_number.clone();
     rcc["ReturnConsumedCapacity"] = serde_json::json!("bad");
     assert_eq!(
-        message(validate_query_request_body(&rcc)).as_deref(),
+        message(validate_query_request_body_and_names(&rcc)).as_deref(),
         Some(one_error(RCC_BAD).as_str())
     );
     let mut select = bad_number.clone();
     select["Select"] = serde_json::json!("bad");
     assert_eq!(
-        message(validate_query_request_body(&select)).as_deref(),
+        message(validate_query_request_body_and_names(&select)).as_deref(),
         Some(NUMERIC_BOB)
     );
     for field in ["ReturnConsumedCapacity", "Select"] {
@@ -102,7 +103,7 @@ fn enum_checks_sit_on_either_side_of_the_numbers() {
         limit[field] = serde_json::json!("bad");
         limit["Limit"] = serde_json::json!(0);
         assert_eq!(
-            message(validate_query_request_body(&limit)).as_deref(),
+            message(validate_query_request_body_and_names(&limit)).as_deref(),
             Some(LIMIT_BELOW_ONE),
             "{field}"
         );
@@ -115,7 +116,7 @@ fn enum_checks_sit_on_either_side_of_the_numbers() {
         "ExpressionAttributeValues": {":u": {"S": "bob"}},
     });
     only_select["Select"] = serde_json::json!("bad");
-    assert!(validate_query_request_body(&only_select).is_ok());
+    assert!(validate_query_request_body_and_names(&only_select).is_ok());
     assert!(
         message(validate_query_select(&only_select))
             .is_some_and(|m| m.contains("at 'select' failed to satisfy constraint"))
@@ -153,19 +154,19 @@ fn return_consumed_capacity_is_reported_ahead_of_the_parameter_mix() {
              {{KeyConditionExpression}}"
         );
         assert_eq!(
-            message(validate_query_request_body(&body)).as_deref(),
+            message(validate_query_request_body_and_names(&body)).as_deref(),
             Some(mix.as_str()),
             "{name}"
         );
         body["ReturnConsumedCapacity"] = json!("bad");
         assert_eq!(
-            message(validate_query_request_body(&body)).as_deref(),
+            message(validate_query_request_body_and_names(&body)).as_deref(),
             Some(one_error(RCC_BAD).as_str()),
             "{name}"
         );
         body["Limit"] = json!(0);
         assert_eq!(
-            message(validate_query_request_body(&body)).as_deref(),
+            message(validate_query_request_body_and_names(&body)).as_deref(),
             Some(LIMIT_BELOW_ONE),
             "{name}"
         );
@@ -274,8 +275,8 @@ fn each_member_and_value_is_read_on_its_own_for_a_shape_fault() {
             let body = super::tests::body_with(values, extra);
             // The raw-body checks, then the Select check, as handle_query runs
             // them before it deserializes the body.
-            let checked =
-                validate_query_request_body(&body).and_then(|()| validate_query_select(&body));
+            let checked = validate_query_request_body_and_names(&body)
+                .and_then(|()| validate_query_select(&body));
             let answer = match checked {
                 Err(DynamoDbError::SerializationException(msg)) => ("SerializationException", msg),
                 Err(DynamoDbError::ValidationException(msg)) => ("ValidationException", msg),
@@ -328,7 +329,7 @@ fn a_shape_fault_in_another_field_is_reported_ahead_of_the_checks() {
     for body in shape_faults {
         assert!(
             matches!(
-                validate_query_request_body(&body),
+                validate_query_request_body_and_names(&body),
                 Err(DynamoDbError::SerializationException(_))
             ),
             "{body}"
@@ -343,13 +344,13 @@ fn a_shape_fault_in_another_field_is_reported_ahead_of_the_checks() {
     });
     select["Select"] = serde_json::json!("bad");
     assert_eq!(
-        message(validate_query_request_body(&select)).as_deref(),
+        message(validate_query_request_body_and_names(&select)).as_deref(),
         Some(LIMIT_BELOW_ONE)
     );
     select["ReturnConsumedCapacity"] = serde_json::json!("bad");
     select["Limit"] = serde_json::json!(1);
     assert!(
-        message(validate_query_request_body(&select))
+        message(validate_query_request_body_and_names(&select))
             .is_some_and(|m| m.contains("at 'returnConsumedCapacity' failed to satisfy constraint"))
     );
 
@@ -360,7 +361,7 @@ fn a_shape_fault_in_another_field_is_reported_ahead_of_the_checks() {
         "Limit": 0, "ExpressionAttributeValues": {":p": {"S": "x"}, ":s": {"NS": []}},
     });
     assert_eq!(
-        message(validate_query_request_body(&empty_set)).as_deref(),
+        message(validate_query_request_body_and_names(&empty_set)).as_deref(),
         Some(LIMIT_BELOW_ONE)
     );
 
@@ -373,7 +374,7 @@ fn a_shape_fault_in_another_field_is_reported_ahead_of_the_checks() {
         "Limit": 0, "ExpressionAttributeValues": {":p": {"S": "x"}, ":a": {"X": "1"}},
     });
     assert_eq!(
-        message(validate_query_request_body(&unknown_type)).as_deref(),
+        message(validate_query_request_body_and_names(&unknown_type)).as_deref(),
         Some(one_error(LIMIT_ZERO).as_str())
     );
 
@@ -382,7 +383,7 @@ fn a_shape_fault_in_another_field_is_reported_ahead_of_the_checks() {
         "TableName": "t", "KeyConditionExpression": "pk = :p",
         "ExpressionAttributeValues": "x",
     });
-    assert!(validate_query_request_body(&shape_fault_only).is_ok());
+    assert!(validate_query_request_body_and_names(&shape_fault_only).is_ok());
 }
 
 #[test]
@@ -501,7 +502,8 @@ fn legacy_condition_values_get_the_number_check() {
         }
         // The raw-body checks, then the Select check, as check_request runs
         // them.
-        let got = validate_query_request_body(&body).and_then(|()| validate_query_select(&body));
+        let got = validate_query_request_body_and_names(&body)
+            .and_then(|()| validate_query_select(&body));
         assert_eq!(message(got).as_deref(), row[2].as_str(), "{}", row[0]);
     }
 }

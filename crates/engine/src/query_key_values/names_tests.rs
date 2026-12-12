@@ -5,11 +5,12 @@
 
 use serde_json::{Map, Value, json};
 
+use super::LIMIT_BELOW_ONE;
+use super::tests::validate_query_request_body_and_names;
 use super::tests::{
     EMPTY, INVALID_KEY, INVALID_VALUE, LIMIT_ZERO, MIX, NULL, NUMERIC_BOB, RCC_BAD, SELECT_BAD,
     SEVERAL, body_with, message, one_error,
 };
-use super::{LIMIT_BELOW_ONE, validate_query_request_body};
 
 /// Fail with every row whose answer differs from the expected one, not the
 /// first.
@@ -19,7 +20,7 @@ fn assert_answers(rows: impl IntoIterator<Item = (Value, String)>) {
         .into_iter()
         .filter_map(|(body, expected)| {
             total += 1;
-            let answer = message(validate_query_request_body(&body));
+            let answer = message(validate_query_request_body_and_names(&body));
             (answer.as_deref() != Some(expected.as_str()))
                 .then(|| format!("{body}\n  expected: {expected}\n  answered: {answer:?}"))
         })

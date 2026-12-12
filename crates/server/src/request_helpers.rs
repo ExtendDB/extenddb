@@ -255,7 +255,7 @@ pub(crate) async fn authorize_request(
     // cross-account refusal above; see
     // `extenddb_engine::query_key_values::validate_query_request_body`.
     if operation == "Query" {
-        extenddb_engine::query_key_values::validate_query_request_body(input)?;
+        extenddb_engine::query_key_values::validate_query_request_body(input, &state.limits)?;
     }
 
     // A StreamArn (DescribeStream, GetShardIterator) or BackupArn
