@@ -54,13 +54,32 @@ impl CassandraEngine {
              ALLOW FILTERING"
         );
 
-        let rows: Vec<cdrs_tokio::types::rows::Row> = crate::cassandra_util::query_rows(
+        let mut rows: Vec<cdrs_tokio::types::rows::Row> = crate::cassandra_util::query_rows(
             &self.session,
             &query,
             cdrs_tokio::query::QueryValues::SimpleValues(vec![]),
             "Failed to query CREATING tables",
         )
         .await?;
+
+        // CreateTable waits for schema agreement before it makes its row
+        // due. This wait covers a row whose CreateTable did not get
+        // agreement, and a row whose server stopped before it made the row
+        // due (#1606). While the live nodes disagree, this round moves no
+        // CREATING table; the DELETING removals below still run.
+        if !rows.is_empty()
+            && let Err(e) = crate::test_hooks::control_plane_agreement(
+                &self.keyspace_prefix,
+                crate::migrations::wait_for_agreement(
+                    &self.session,
+                    crate::migrations::AGREEMENT_TIMEOUT,
+                ),
+            )
+            .await
+        {
+            tracing::warn!("Control plane: no CREATING table moves to ACTIVE in this round: {e}");
+            rows.clear();
+        }
 
         for row in rows {
             let account_id: String = row
@@ -69,22 +88,22 @@ impl CassandraEngine {
             let table_name: String = row
                 .get_r_by_name("table_name")
                 .map_err(|e| StorageError::Internal(format!("Failed to parse table_name: {e}")))?;
+            let table_id: String = row
+                .get_r_by_name("table_id")
+                .map_err(|e| StorageError::Internal(format!("Failed to parse table_id: {e}")))?;
 
-            // Update to ACTIVE via LWT to avoid mixing plain/LWT writes on the
-            // tables row (created with IF NOT EXISTS). See ADR-0021.
-            let update = format!(
-                "UPDATE {catalog_keyspace}.tables SET table_status = 'ACTIVE', status_transition_at = null \
-                 WHERE account_id = ? AND table_name = ? IF table_status = 'CREATING'"
-            );
-            crate::cassandra_util::query_lwt(
-                &self.session,
-                &update,
-                cdrs_tokio::query_values!(account_id.as_str(), table_name.as_str()),
-            )
-            .await
-            .map_err(|e| StorageError::Internal(format!("Failed to activate table: {e}")))?;
-
-            transitions.push((table_name, "CREATING → active"));
+            // A row is due 60 s past its deadline even while its CreateTable
+            // still runs its DDL, which has no timeout. A row without its
+            // data table or an index table stays CREATING (#1606).
+            if !self.tables_created(&account_id, &table_id).await? {
+                continue;
+            }
+            if self
+                .update_creating_row(&account_id, &table_name, &table_id, ACTIVATE, Vec::new())
+                .await?
+            {
+                transitions.push((table_name, "CREATING → active"));
+            }
         }
 
         // DELETING → remove row (with tags and data table cleanup)
@@ -161,4 +180,49 @@ impl CassandraEngine {
 
         Ok(transitions)
     }
+
+    /// Write `set`, with `values` bound to its placeholders, to the row of
+    /// the CREATING table `table_name` of `account_id` whose id is
+    /// `table_id`. An LWT, so plain and LWT writes do not mix on a row
+    /// created with IF NOT EXISTS (ADR-0021). Returns whether it applied: it
+    /// does not when the row is no longer CREATING, is gone, or belongs to
+    /// another table of that name.
+    pub(crate) async fn update_creating_row(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        table_id: &str,
+        set: &str,
+        mut values: Vec<cdrs_tokio::types::value::Value>,
+    ) -> Result<bool, StorageError> {
+        if crate::test_hooks::creating_row_write_failed(account_id) {
+            return Err(StorageError::Internal(format!(
+                "test hook: the write to table {table_name} failed"
+            )));
+        }
+        let update = format!(
+            "UPDATE {}.tables SET {set} WHERE account_id = ? AND table_name = ? \
+             IF table_status = 'CREATING' AND table_id = ?",
+            self.catalog_keyspace()
+        );
+        values
+            .extend([account_id, table_name, table_id].map(cdrs_tokio::types::value::Value::from));
+        let result = crate::cassandra_util::query_lwt(
+            &self.session,
+            &update,
+            cdrs_tokio::query::QueryValues::SimpleValues(values),
+        )
+        .await
+        .map_err(|e| StorageError::Internal(format!("Failed to update table {table_name}: {e}")))?;
+        crate::cassandra_util::lwt_applied(&result)
+    }
 }
+
+/// The `SET` clause of [`CassandraEngine::update_creating_row`] that moves
+/// a table to ACTIVE. Its caller has created the table's data and index
+/// tables, or read that they exist, and has waited for schema agreement
+/// (#1606). CreateTable creates them before its wait, so every live node
+/// has them. The control-plane round reads them after its wait, so an
+/// index table whose DDL completes between the two can still be missing
+/// on a live node (#1755).
+pub(crate) const ACTIVATE: &str = "table_status = 'ACTIVE', status_transition_at = null";
