@@ -3,18 +3,28 @@
 
 """`ListStreams` with an `ExclusiveStartStreamArn` that is not a stream ARN.
 
-Measured on Amazon DynamoDB in us-east-1 on 2026-11-21 and 2026-12-12 with SDK
-parameter validation off, each row twice: the `REFUSED` and `ACCEPTED` tables
-below. A value of 37 to 1024 characters that is not a stream ARN is `Invalid
+Measured on Amazon DynamoDB in us-east-1 with SDK parameter validation off,
+each row twice. The records: #1333, #1334 and #1335 (2026-11-21) for `xyz`
+with `Limit` 0, the 35 character shapes with a blank or U+0000 table segment,
+and the 1025 character values (the padded stream and table ARNs and 1025
+`x`); #1888 (2026-11-20) for 1024 characters (a stream ARN padded with `0`); demohan's
+review of 2026-12-12 for the rows that no issue has: 36 characters with
+`Limit` 0, 35 characters with a blank table segment beside `TableName`, `x`
+times 1024, the `é` rows, 1025 characters with `Limit` 0 in either member
+order, 3000 characters, and the three shapes over 1024 characters (spaces or
+U+0000 in the table segment, U+0000 in the label).
+
+A value of 37 to 1024 characters that is not a stream ARN is `Invalid
 StreamArn`, 1024 included; under 37 characters it gets the model's length
 sentence whatever its shape, including a table segment that fails the pattern
 or carries U+0000; over 1024 characters it gets the maximum length sentence,
-for any shape, including a bad table segment or U+0000. Characters are counted,
-not bytes. `Limit` 0 beside a start ARN under 37 or over 1024 characters is
-answered with both sentences, `limit` first, under `2 validation errors
-detected`; beside a table ARN it is answered alone.
-U+0000 inside a stream ARN of 37 characters or more (table segment or
-label) is in test_nul_arn_shapes.py.
+for any shape. Characters are counted, not bytes; every row uses ASCII or
+`é`, one UTF-16 code unit each. A character above U+FFFF has not been
+sent, so how it counts is not measured. `Limit` 0 beside a start ARN under 37
+or over 1024 characters is answered with both sentences, `limit` first, under
+`2 validation errors detected`; beside a table ARN it is answered alone.
+U+0000 inside a stream ARN of 37 to 1024 characters (table segment or label)
+is in test_nul_arn_shapes.py.
 """
 
 from __future__ import annotations
@@ -54,7 +64,8 @@ LIMIT_1 = (
 def own(raw_client):
     """A table with a stream, and the ARNs built from it: `table`, `stream`,
     the ARN `prefix` up to `table/`, the stream `label`, the table `name` and
-    its `region` and `account`."""
+    its `region` and `account`, and `stream_1025` and `table_1025`, the stream
+    and table ARNs padded with `x` to 1025 characters."""
     name = unique_name("lsarn")
     raw_client.create_table(
         TableName=name,
@@ -66,12 +77,15 @@ def own(raw_client):
     wait_for_active(raw_client, name)
     table = raw_client.describe_table(TableName=name)["Table"]
     arn = table["TableArn"]
+    stream = table["LatestStreamArn"]
     _, _, _, region, account, _ = arn.split(":", 5)
     yield {
         "name": name,
         "table": arn,
-        "stream": table["LatestStreamArn"],
+        "stream": stream,
         "label": table["LatestStreamLabel"],
+        "stream_1025": stream + "x" * (1025 - len(stream)),
+        "table_1025": arn + "x" * (1025 - len(arn)),
         "prefix": arn[: arn.index("table/") + len("table/")],
         "region": region,
         "account": account,
@@ -111,6 +125,8 @@ REFUSED = [
     ("1025 multibyte characters", "\u00e9" * 1025, {}, LENGTH_1024),
     ("1025 characters with Limit 0", "x" * 1025, {"Limit": 0}, LIMIT_1_AND_LENGTH_1024),
     ("1025 characters, not an arn", "x" * 1025, {}, LENGTH_1024),
+    ("stream arn of the caller's account padded to 1025 characters", "{stream_1025}", {}, LENGTH_1024),
+    ("table arn of the caller's account padded to 1025 characters", "{table_1025}", {}, LENGTH_1024),
     ("3000 characters, not an arn", "x" * 3000, {}, LENGTH_1024),
     ("over 1024 characters, spaces in the table segment", "{prefix}" + " " * 1000 + "/stream/{label}", {}, LENGTH_1024),
     ("over 1024 characters, nul in the label", "{stream}" + NUL + "x" * 1000, {}, LENGTH_1024),
@@ -144,12 +160,3 @@ def test_a_stream_arn_of_any_scope_is_accepted(raw_streams_client, own, row, sta
     assert resp["ResponseMetadata"]["HTTPStatusCode"] == 200, resp
     assert "Streams" in resp, resp
 
-
-@pytest.mark.parametrize("kind", ["stream", "table"])
-def test_an_arn_of_the_callers_account_padded_to_1025_characters_is_refused(raw_streams_client, own, kind):
-    arn = own[kind]
-    start = arn + "x" * (1025 - len(arn))
-    assert len(start) == 1025
-    with pytest.raises(ClientError) as exc:
-        list_streams(raw_streams_client, ExclusiveStartStreamArn=start)
-    assert_validation(exc.value, LENGTH_1024)

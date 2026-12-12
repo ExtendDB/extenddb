@@ -47,11 +47,13 @@
 //!   gets the length sentence from here, with the `limit` sentence first
 //!   when `Limit` is below 1, so it is still answered before the IAM
 //!   decision. The service applies the model's length constraints before
-//!   the ARN's shape (measured 2026-11-21 and 2026-12-12). Any other value
-//!   outside the bounds is left to the engine, which gives the same
-//!   sentence. U+0000 in the start ARN's account, region or
-//!   partition is accepted by the service and by storage, which binds only
-//!   the table segment and the label.
+//!   the ARN's shape (measured 2026-11-21 under 37 characters, and in
+//!   demohan's review of 2026-12-12 over 1024). Any other value outside
+//!   the bounds is left to the engine, which gives the same sentence. The
+//!   bounds count UTF-16 code units (`list_streams_start_arn_in_bounds`).
+//!   U+0000 in the start ARN's account, region or partition is accepted by
+//!   the service and by storage, which binds only the table segment and
+//!   the label.
 //! - A `RequestItems` key outside the pattern: `at 'requestItems'` with the
 //!   map-key constraint list. The service renders its own dump of the whole
 //!   map inside `Value '...'`; the first offending key the parsed map yields
@@ -202,18 +204,14 @@ pub(crate) fn check_table_name_chars(
             // Storage binds the start ARN's table segment and label; the
             // service refuses U+0000 in either (measured 2026-11-06). A value
             // outside the length bounds gets the length sentence whatever its
-            // table segment says (measured 2026-11-21 under 37 characters and
-            // 2026-12-12 over 1024), and a value this gate refused before the
-            // IAM decision stays refused before it, so the length clauses run
-            // here ahead of the shape check, with `limit` first when `Limit`
-            // is below 1. A value outside the bounds that is not a bad shape
-            // is left to the engine.
+            // table segment says (measured 2026-11-21 under 37 characters,
+            // and in demohan's review of 2026-12-12 over 1024). A value this
+            // gate refused before the IAM decision stays refused before it,
+            // so the length clauses run here ahead of the shape check, with
+            // `limit` first when `Limit` is below 1. A value outside the
+            // bounds that is not a bad shape is left to the engine.
             with_str(input, "ExclusiveStartStreamArn", |arn| {
-                let len = arn.chars().count();
-                if (extenddb_engine::LIST_STREAMS_START_ARN_MIN_LEN
-                    ..=extenddb_engine::LIST_STREAMS_START_ARN_MAX_LEN)
-                    .contains(&len)
-                {
+                if extenddb_engine::list_streams_start_arn_in_bounds(arn) {
                     return arn_gate::check_stream_arn(arn);
                 }
                 match arn_gate::check_stream_arn(arn) {
@@ -1025,14 +1023,31 @@ mod tests {
         );
         let at_1025 = multibyte(1024 - 35 + 1);
         assert_eq!(at_1025.chars().count(), 1025);
-        assert_eq!(answer(&at_1025, json!({})), Some(max));
+        assert_eq!(answer(&at_1025, json!({})), Some(max.clone()));
         // 36 characters but 37 bytes: the minimum sentence only if characters are counted.
         let short_multibyte = multibyte(1);
         assert_eq!(
             (short_multibyte.chars().count(), short_multibyte.len()),
             (36, 37)
         );
-        assert_eq!(answer(&short_multibyte, json!({})), Some(min));
+        assert_eq!(answer(&short_multibyte, json!({})), Some(min.clone()));
+        // A character above U+FFFF counts as two UTF-16 code units, so 2 of
+        // them after a 34 character prefix make 38 units (36 characters),
+        // and 495 make 1024 units (529 characters). Nobody has sent these to
+        // DynamoDB Streams; this pins the rule of the service's other length
+        // constraints.
+        let emoji = |n: usize| format!("arn:aws:dynamodb:::table/ /stream/{}", "\u{1F600}".repeat(n));
+        assert_eq!(emoji(2).chars().count(), 36);
+        assert_eq!(
+            answer(&emoji(2), json!({})).as_deref(),
+            Some("Invalid StreamArn")
+        );
+        assert_eq!(
+            answer(&emoji(495), json!({})).as_deref(),
+            Some("Invalid StreamArn")
+        );
+        assert_eq!(answer(&emoji(496), json!({})), Some(max.clone()));
+        assert_eq!(answer(&emoji(1), json!({})), Some(min.clone()));
         let at_37 = "arn:aws:dynamodb:::table/ /stream/xyz".to_owned();
         assert_eq!(at_37.chars().count(), 37);
         assert_eq!(

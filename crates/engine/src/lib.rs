@@ -121,9 +121,7 @@ pub use search_vectors::{
 };
 #[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
 pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
-pub use streams::{
-    LIST_STREAMS_START_ARN_MAX_LEN, LIST_STREAMS_START_ARN_MIN_LEN, list_streams_member_error,
-};
+pub use streams::{list_streams_member_error, list_streams_start_arn_in_bounds};
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{

@@ -357,8 +357,8 @@ fn a_token_without_a_stream_arn_gets_the_answer_the_authorization_layer_gives() 
 /// `ListStreams` lists every failed member constraint in one message, `limit`
 /// first (measured 2026-11-21 for `Limit` 0 beside a start ARN under 37
 /// characters), and refuses a start ARN over 1024 characters with the maximum
-/// sentence, `limit` first beside `Limit` 0 (measured 2026-12-12 in us-east-1,
-/// with the members sent in either order).
+/// sentence, `limit` first beside `Limit` 0 (demohan's review of 2026-12-12 in
+/// us-east-1, with the members sent in either order).
 #[test]
 fn list_streams_member_clauses_join_in_one_message() {
     use extenddb_core::types::ListStreamsInput;
@@ -386,6 +386,15 @@ fn list_streams_member_clauses_join_in_one_message() {
     // Characters are counted, not bytes.
     assert!(clauses(None, Some("\u{e9}".repeat(1024))).is_empty());
     assert_eq!(clauses(None, Some("\u{e9}".repeat(1025))), [MAX]);
+    // A character above U+FFFF counts as two UTF-16 code units. Nobody has
+    // sent these four counts to DynamoDB Streams, so they pin the rule this
+    // code base follows for its other length constraints, not a measurement.
+    let emoji = |n: usize| Some("\u{1F600}".repeat(n));
+    assert_eq!(clauses(None, emoji(18)), [MIN]);
+    assert!(clauses(None, emoji(19)).is_empty());
+    assert!(clauses(None, emoji(512)).is_empty());
+    assert_eq!(clauses(None, emoji(513)), [MAX]);
+    assert_eq!(clauses(Some(0), emoji(513)), [LIMIT, MAX]);
     assert_eq!(
         extenddb_core::error::validation_errors_detected(&clauses(Some(0), x(3))),
         format!("2 validation errors detected: {LIMIT}; {MIN}")
