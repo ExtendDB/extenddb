@@ -317,14 +317,8 @@ fn is_iam_tag_char(c: char) -> bool {
         )
 }
 
-/// Validate admin name: 1-64 chars, alphanumeric, hyphens, or underscores.
-fn is_valid_admin_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+#[cfg(test)]
+mod admin_handler_tests;
 
 #[cfg(test)]
 pub(crate) mod create_cached_created_at_tests;
