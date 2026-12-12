@@ -228,6 +228,10 @@ mod armed {
         pub(super) update_item_lost_writes: HashMap<String, usize>,
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
+        pub(super) recovery_op_failures: HashMap<(String, String), usize>,
+        pub(super) token_pauses: HashMap<(super::transact_token::TokenPoint, String), Arc<Pause>>,
+        pub(super) token_mark_failures: HashMap<String, usize>,
+        pub(super) token_in_flight_ttl: HashMap<String, i32>,
         pub(super) update_item_timestamp_lead: HashMap<String, i64>,
         pub(super) after_prepare: HashMap<String, Arc<Pause>>,
         pub(super) after_first_commit: HashMap<String, Arc<Pause>>,
@@ -247,6 +251,8 @@ mod armed {
 
 #[cfg(feature = "test-hooks")]
 pub use armed::Pause;
+
+pub mod transact_token;
 
 /// Make the next schema agreement wait of a GSI backfill recovery pass of
 /// the engine on `keyspace_prefix` fail, as it fails while the live nodes
@@ -876,6 +882,42 @@ pub(crate) fn rollback_write_failure(account_id: &str, pk: &str) -> Result<(), S
         }
     }
     let _ = (account_id, pk);
+    Ok(())
+}
+
+/// Make the next `count` recoveries of the ledger member with partition key
+/// `pk` on the table `table_id` fail with an error before they touch the
+/// row, in the commit or in the rollback of the entry, as a database error
+/// on the member would.
+#[cfg(feature = "test-hooks")]
+pub fn fail_recovery_ops(table_id: &str, pk: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .recovery_op_failures
+            .insert((table_id.to_owned(), pk.to_owned()), count);
+    });
+}
+
+/// The error the recovery of the ledger member `pk` on `table_id` fails
+/// with, if a test armed [`fail_recovery_ops`] for it.
+pub(crate) fn recovery_op_failure(table_id: &str, pk: &str) -> Result<(), StorageError> {
+    #[cfg(feature = "test-hooks")]
+    {
+        let member = (table_id.to_owned(), pk.to_owned());
+        let failed = armed::with_hooks(|hooks| match hooks.recovery_op_failures.get_mut(&member) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        });
+        if failed {
+            return Err(StorageError::Internal(format!(
+                "test hook: the recovery of {pk} failed"
+            )));
+        }
+    }
+    let _ = (table_id, pk);
     Ok(())
 }
 

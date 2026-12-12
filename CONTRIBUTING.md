@@ -432,10 +432,12 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
 
 ### Example: a nullable column on `tables`
 
-Migration 14, `table_note` (14 being the next free id at the time of writing;
-migrations 6, 7, 8, 9, 10, 11, 12 and 13 are `backup_catalog_index`,
-`stream_pending`, `restore_progress`, `warm_throughput`, `account_metrics`,
-`attribute_name_escape`, `unique_access_key_ids` and `escape_control_chars`),
+Migration 14, `table_note` (14 was the next free id when this example was
+written; migrations 6 to 14 are now `backup_catalog_index`, `stream_pending`,
+`restore_progress`, `warm_throughput`, `account_metrics`,
+`attribute_name_escape`, `unique_access_key_ids`, `escape_control_chars` and
+`transaction_tokens`, and a new migration takes the number after the last
+entry of the registry),
 adds a nullable `note TEXT` column to the catalog's `tables` table on SQLite
 and PostgreSQL.
 

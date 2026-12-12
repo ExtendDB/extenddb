@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Transaction helper functions: item fetch/upsert/delete within a transaction,
-//! stream record writing, and idempotency token checking.
+//! and stream record writing.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -484,49 +484,4 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
     .map_err(db_error)?;
 
     Ok(())
-}
-
-/// Check an idempotency token within an existing transaction.
-///
-/// The token is scoped to `account_id`: the same token value from different
-/// accounts is stored and matched independently. Returns `Ok(())` for new
-/// tokens (inserted), `Err(IdempotentReplay)` for matching replays,
-/// `Err(IdempotentMismatch)` for fingerprint conflicts.
-pub(super) async fn check_idempotency_token_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    account_id: &str,
-    token: &str,
-    fingerprint: &str,
-) -> Result<(), StorageError> {
-    let row: Option<(String, bool)> = sqlx::query_as(
-        r"WITH ins AS (
-            INSERT INTO idempotency_tokens (account_id, token, fingerprint)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (account_id, token) DO UPDATE
-                SET fingerprint = $3, created_at = NOW()
-                WHERE idempotency_tokens.created_at <= NOW() - INTERVAL '10 minutes'
-            RETURNING fingerprint, TRUE AS inserted
-          )
-          SELECT fingerprint, inserted FROM ins
-          UNION ALL
-          SELECT fingerprint, FALSE AS inserted
-          FROM idempotency_tokens
-          WHERE account_id = $1
-            AND token = $2
-            AND created_at > NOW() - INTERVAL '10 minutes'
-            AND NOT EXISTS (SELECT 1 FROM ins)
-          LIMIT 1",
-    )
-    .bind(account_id)
-    .bind(token)
-    .bind(fingerprint)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db_error)?;
-
-    match row {
-        Some((_, true)) | None => Ok(()),
-        Some((stored, false)) if stored == fingerprint => Err(StorageError::IdempotentReplay),
-        Some((_, false)) => Err(StorageError::IdempotentMismatch),
-    }
 }

@@ -416,10 +416,24 @@ impl TestTable {
         gsi_name: &str,
         gsi_pk_attr: &str,
     ) -> Self {
+        let account_id = unique_test_account();
+        Self::with_account_and_gsi(engine, &account_id, table_name, gsi_name, gsi_pk_attr, true)
+            .await
+    }
+
+    /// [`Self::with_gsi`] in `account_id`. `owns_keyspace` as in
+    /// [`Self::with_account_and_schema`].
+    pub async fn with_account_and_gsi(
+        engine: &CassandraEngine,
+        account_id: &str,
+        table_name: &str,
+        gsi_name: &str,
+        gsi_pk_attr: &str,
+        owns_keyspace: bool,
+    ) -> Self {
         use extenddb_core::types::GsiInput;
 
-        let account_id = unique_test_account();
-        ensure_test_account(engine, &account_id).await.unwrap();
+        ensure_test_account(engine, account_id).await.unwrap();
 
         let key_schema = vec![KeySchemaElement {
             attribute_name: "id".to_string(),
@@ -470,7 +484,7 @@ impl TestTable {
             warm_throughput: None,
         };
 
-        let table_desc = engine.create_table(&account_id, input).await.unwrap();
+        let table_desc = engine.create_table(account_id, input).await.unwrap();
 
         let key_info = TableKeyInfo {
             table_name: table_name.to_string(),
@@ -490,7 +504,7 @@ impl TestTable {
         Self {
             session: engine.session_arc(),
             key_info,
-            owns_keyspace: true,
+            owns_keyspace,
         }
     }
 

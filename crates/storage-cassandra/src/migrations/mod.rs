@@ -318,6 +318,18 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
             "Cassandra stores U+0000 in strings as written, so its stored form of strings does \
              not change",
         ),
+        // Breaking: a 1.1.0 server answers a token from
+        // idempotency_tokens_by_account alone, so it must not serve beside a
+        // server that records tokens in this table.
+        MigrationId::TransactionTokens => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations/catalog",
+                "0014_transaction_tokens.cql"
+            )],
+        },
     }
 }
 

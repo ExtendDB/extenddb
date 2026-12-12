@@ -331,6 +331,10 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
              when one holds U+0000, which no earlier release could store, so every document an \
              earlier release wrote reads back as written",
         ),
+        MigrationId::TransactionTokens => Migration::NotApplicable(
+            "a MongoDB TransactWriteItems records its token inside the transaction that \
+             writes its items, so no other send reads the token before that transaction ends",
+        ),
     }
 }
 

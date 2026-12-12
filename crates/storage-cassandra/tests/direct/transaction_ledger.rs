@@ -133,11 +133,31 @@ async fn test_update_ledger_state() {
         .await
         .unwrap();
 
+    // A transition from a state the entry is not in does not apply.
+    assert!(
+        !engine
+            .transition_ledger_state(
+                &keyspace,
+                txn_id,
+                TransactionState::Cancelling,
+                TransactionState::Committing
+            )
+            .await
+            .unwrap()
+    );
+
     // Update state to committing
-    engine
-        .update_ledger_state(&keyspace, txn_id, TransactionState::Committing)
-        .await
-        .expect("Update state failed");
+    assert!(
+        engine
+            .transition_ledger_state(
+                &keyspace,
+                txn_id,
+                TransactionState::Preparing,
+                TransactionState::Committing
+            )
+            .await
+            .expect("Update state failed")
+    );
 
     // Verify state changed
     let entry = engine
@@ -148,10 +168,17 @@ async fn test_update_ledger_state() {
     assert_eq!(entry.state, "COMMITTING");
 
     // Update to cancelling
-    engine
-        .update_ledger_state(&keyspace, txn_id, TransactionState::Cancelling)
-        .await
-        .unwrap();
+    assert!(
+        engine
+            .transition_ledger_state(
+                &keyspace,
+                txn_id,
+                TransactionState::Committing,
+                TransactionState::Cancelling
+            )
+            .await
+            .unwrap()
+    );
 
     let entry = engine
         .read_ledger_entry(&keyspace, txn_id)
@@ -159,6 +186,27 @@ async fn test_update_ledger_state() {
         .unwrap()
         .unwrap();
     assert_eq!(entry.state, "CANCELLING");
+
+    // A transition of a deleted entry does not apply and leaves no entry.
+    engine.delete_ledger_entry(&keyspace, txn_id).await.unwrap();
+    assert!(
+        !engine
+            .transition_ledger_state(
+                &keyspace,
+                txn_id,
+                TransactionState::Cancelling,
+                TransactionState::Committing
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        engine
+            .read_ledger_entry(&keyspace, txn_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -301,17 +349,16 @@ async fn test_read_nonexistent_ledger_entry() {
 }
 
 /// The first member of a ledger entry in
-/// `test_recovery_tries_every_member_after_one_fails`. `Fails` and
-/// `FailsOnce` name a table with no data table, as DeleteTable leaves the
-/// ledger entries of a deleted table.
+/// `test_recovery_tries_every_member_after_one_fails`.
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FirstMember {
     /// The entry has no first member.
     Absent,
-    /// It fails at every pass.
+    /// A ConditionCheck of the key "gone" of the table under test, whose
+    /// recovery a fault hook fails at every pass.
     Fails,
-    /// Its data table is created after pass 1, so it fails at pass 1 only,
-    /// and a second pass runs.
+    /// The same, failed at pass 1 only, so a second pass runs.
     FailsOnce,
     /// A Put of the key "gone" of the table under test. Its commit applies
     /// and its sync fails at every pass, because its pre-commit image does
@@ -321,6 +368,7 @@ enum FirstMember {
 
 /// What the table of the member under test in
 /// `test_recovery_tries_every_member_after_one_fails` has besides its key.
+#[cfg(feature = "test-hooks")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Extra {
     /// Nothing.
@@ -333,11 +381,13 @@ enum Extra {
 
 /// The `expires_at` of the committed image in
 /// `test_recovery_tries_every_member_after_one_fails`: 2100-01-01.
+#[cfg(feature = "test-hooks")]
 const EXPIRES_AT: i64 = 4_102_444_800;
 
 /// What the key of the member under test holds before recovery in
 /// `test_recovery_tries_every_member_after_one_fails`, and what the key holds
 /// before the Puts in `test_one_of_many_conditional_puts_of_a_key_succeeds`.
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum KeyRow {
     /// No row.
@@ -366,6 +416,7 @@ enum KeyRow {
 /// not hold: the row that holds only `partition_max_delete_timestamp`, which
 /// the Put then takes as a key with no item, and the marker of a live
 /// transaction, on which the Put answers TransactionConflict.
+#[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn test_recovery_tries_every_member_after_one_fails() {
     if crate::helpers::skip_without_cassandra() {
@@ -485,7 +536,6 @@ async fn test_recovery_tries_every_member_after_one_fails() {
             AttributeValue::N(EXPIRES_AT.to_string()),
         );
         let committed = serde_json::to_string(&committed).unwrap();
-        let first_table_id = Uuid::new_v4().to_string();
         let mut ops = vec![serde_json::json!({
             "op": op, "table_id": table.key_info.table_id, "pk": "kept",
             "sk_col": has_sort_key.then_some("sk_s"), "sk_val": sk_val,
@@ -500,10 +550,20 @@ async fn test_recovery_tries_every_member_after_one_fails() {
                 "item_data": committed, "pre_commit_item_data": "{1:2}"}),
             );
         } else if first != Absent {
+            // The first member is a ConditionCheck of the key `gone` of the
+            // same table, whose recovery a fault hook fails: on every pass
+            // for Fails, on the first pass only for FailsOnce. On a pass where
+            // it is not failed it finds no marker and changes nothing.
             ops.insert(
                 0,
-                serde_json::json!({"op": "PUT", "table_id": first_table_id,
-                "pk": "gone", "item_data": committed}),
+                serde_json::json!({"op": "CHECK", "table_id": table.key_info.table_id,
+                "pk": "gone", "sk_col": has_sort_key.then_some("sk_s"), "sk_val": sk_val}),
+            );
+            let count = if first == FailsOnce { 1 } else { usize::MAX };
+            extenddb_storage_cassandra::test_hooks::fail_recovery_ops(
+                &table.key_info.table_id,
+                "gone",
+                count,
             );
         }
         let ops = serde_json::Value::from(ops).to_string();
@@ -519,18 +579,6 @@ async fn test_recovery_tries_every_member_after_one_fails() {
             ));
         }
         if first == FailsOnce {
-            let create = format!(
-                "CREATE TABLE {keyspace}.items_{} (pk text PRIMARY KEY, \
-                 partition_max_delete_timestamp bigint, item_data text, version bigint, \
-                 prepared_txn_id uuid, prepared_txn_timestamp bigint, \
-                 last_committed_txn_timestamp bigint, created_to_prepare boolean)",
-                first_table_id.replace('-', "_")
-            );
-            engine
-                .session_arc()
-                .query_with_values(create, cdrs_tokio::query_values!())
-                .await
-                .expect("create the data table of the first member");
             passes.push(engine.recover_transaction(&keyspace, txn_id).await);
         }
         let fails = matches!(first, Fails | SyncFails);

@@ -347,6 +347,7 @@ Storage backends write stream records atomically with data writes when `stream` 
 - `TransactionCanceled(Vec<CancellationReason>)`: transaction failed with per-item reasons
 - `IdempotentReplay`: idempotency token matched previous request
 - `IdempotentMismatch`: idempotency token exists with a different fingerprint (the items or a Return field)
+- `TransactionInProgress`: idempotency token is held by an earlier send that has neither committed nor cancelled (Cassandra and PostgreSQL)
 - `IndexNotFound`: secondary index does not exist
 - `Internal(String)`: backend-specific error
 

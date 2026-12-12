@@ -460,8 +460,7 @@ fn error_body(error: &DynamoDbError) -> serde_json::Result<Vec<u8>> {
 
 /// The key that carries the error message: `Message` on the errors matched
 /// below, as `DynamoDB` sends them (us-east-1, raw bodies, 2026-10-29 to
-/// 2026-11-20), `message` on the others. `DynamoDB` also sends `Message` on
-/// `TransactionInProgressException`, which ExtendDB does not raise, and on
+/// 2026-12-08), `message` on the others. `DynamoDB` also sends `Message` on
 /// `AccessDeniedException` (2026-11-12 and 2026-11-19), which keeps `message`
 /// here. REQ-ERR-002 in `docs/design/01-requirements.md` lists the errors
 /// measured.
@@ -469,6 +468,7 @@ fn message_key(error: &DynamoDbError) -> &'static str {
     match error {
         DynamoDbError::TransactionCanceledException { .. }
         | DynamoDbError::IdempotentParameterMismatchException(_)
+        | DynamoDbError::TransactionInProgressException(_)
         | DynamoDbError::SerializationException(_) => "Message",
         _ => "message",
     }
@@ -691,6 +691,14 @@ mod tests {
             (
                 DynamoDbError::ConditionalCheckFailedException(failed.to_owned(), Some(item)),
                 r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"e1222"}},"message":"The conditional request failed"}"#,
+            ),
+            // Measured in us-east-1 on 2026-12-08: a same-token
+            // TransactWriteItems sent while the first send was cancelling.
+            (
+                DynamoDbError::TransactionInProgressException(
+                    "Transaction from previous request is still in progress".to_owned(),
+                ),
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionInProgressException","Message":"Transaction from previous request is still in progress"}"#,
             ),
         ];
         let got: Vec<String> = rows

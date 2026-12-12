@@ -26,6 +26,7 @@ table schema_history
 table settings
 table tables
 table tags
+table transaction_tokens
 column access_keys.access_key_id: text partition_key 0
 column access_keys.account_id: text regular
 column access_keys.created_at: timestamp regular
@@ -232,6 +233,12 @@ column tables.warm_throughput: text regular
 column tags.resource_arn: text partition_key 0
 column tags.tag_key: text clustering 0 asc
 column tags.tag_value: text regular
+column transaction_tokens.account_id: text partition_key 0
+column transaction_tokens.token: text partition_key 1
+column transaction_tokens.created_at: timestamp regular
+column transaction_tokens.fingerprint: text regular
+column transaction_tokens.state: text regular
+column transaction_tokens.txn_id: uuid regular
 index tables.tables_table_id_idx: COMPOSITES {'target': 'table_id'}
 # account keyspace
 table backup_items

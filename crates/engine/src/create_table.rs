@@ -261,6 +261,11 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             tracing::error!("Unexpected idempotency error in generic error handler");
             DynamoDbError::InternalServerError("Internal server error".to_owned())
         }
+        // The service's text, measured on a same-token TransactWriteItems
+        // sent while the first send of that token was still cancelling.
+        StorageError::TransactionInProgress => DynamoDbError::TransactionInProgressException(
+            "Transaction from previous request is still in progress".to_owned(),
+        ),
         StorageError::TransactionConflict(msg) => {
             // A single-item write met an in-flight TransactWriteItems on the
             // same item and the backend did not wait it out. The service
