@@ -191,10 +191,14 @@ const TRANSLATED_EXPRESSION_LIMIT: usize = 16 * MAX_STATEMENT_LENGTH;
 /// (8192 characters, 300 operators in its condition) whose text would be past
 /// the classic ones (measured 2026-11-02: a condition of 150 `begins_with`
 /// calls ANDed, 4275 bytes as classic text).
+/// A translated condition also takes a condition function as an operand, as
+/// the service runs a statement with one (measured 2026-12-12:
+/// `pk = attribute_exists(a)` runs).
 fn translation_limits(limits: &LimitsConfig) -> LimitsConfig {
     LimitsConfig {
         max_expression_length_bytes: TRANSLATED_EXPRESSION_LIMIT,
         max_expression_tokens: TRANSLATED_EXPRESSION_LIMIT,
+        condition_function_operands: true,
         ..limits.clone()
     }
 }
@@ -481,6 +485,8 @@ mod tests {
         let translated = translation_limits(&classic);
         assert_eq!(translated.max_expression_length_bytes, 131_072);
         assert_eq!(translated.max_expression_tokens, 131_072);
+        assert!(translated.condition_function_operands);
+        assert!(!classic.condition_function_operands);
         // The other limits are the caller's.
         assert_eq!(
             translated.max_expression_depth,
