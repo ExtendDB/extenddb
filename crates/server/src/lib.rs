@@ -40,6 +40,7 @@ mod request_parse;
 mod request_parse_equivalence_tests;
 #[cfg(test)]
 mod request_parse_memory_tests;
+mod request_prechecks;
 mod request_syntax;
 mod request_tags;
 mod response;

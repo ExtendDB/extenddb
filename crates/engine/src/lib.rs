@@ -95,6 +95,7 @@ mod update_item;
 mod update_table;
 mod vector_gate;
 mod warm_throughput;
+mod wrong_type;
 #[cfg(feature = "partiql")]
 use partiql::PartiqlExecutor;
 
@@ -107,12 +108,18 @@ pub use delete_table::handle_delete_table;
 pub use describe_endpoints::handle_describe_endpoints;
 pub use describe_limits::handle_describe_limits;
 pub use describe_table::handle_describe_table;
-pub use get_item::handle_get_item;
+pub use get_item::{
+    CheckedGetItem, check_get_item_request, check_get_item_request_if_read,
+    handle_checked_get_item, handle_get_item,
+};
 pub use import_export::{check_import_table_name, handle_export_table, handle_import_table};
 pub use item_authorizer::{ItemAccess, ItemAuthorization, ItemAuthorizer};
 pub use list_tables::handle_list_tables;
 pub use put_item::handle_put_item;
-pub use query::{handle_query, refuse_duplicate_key_condition};
+pub use query::{
+    CheckedQuery, check_query_request, check_query_request_marked, handle_checked_query,
+    handle_query, refuse_duplicate_key_condition,
+};
 pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
 pub use search_vectors::{
