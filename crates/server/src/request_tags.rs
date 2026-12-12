@@ -104,6 +104,79 @@ pub(crate) fn validate_request_tags(operation: &str, input: &Value) -> Result<()
     }
 }
 
+/// The checks `table_name_gate` makes on a tag operation's `ResourceArn`
+/// before the catalog is read: first the 1600-byte size, which the service
+/// answers before the account check on every resource kind (measured
+/// 2026-12-09), then [`crate::arn_gate::check_tag_resource_arn`], with the tag
+/// checks it makes for a table ARN whose table segment fails the pattern.
+///
+/// A stream ARN passes the second step when the engine is to answer it after
+/// the cross-account refusal and the IAM decision: a stream ARN in
+/// `account_id` (the caller's account), or one whose length bounds fail. The
+/// service gives a principal denied `TagResource`, `UntagResource` or
+/// `ListTagsOfResource` the IAM `AccessDeniedException` for a stream ARN in
+/// the caller's account with a table segment outside the pattern or U+0000 in
+/// its label, and an allowed one `Invalid StreamArn` (measured 2026-12-10,
+/// twice per shape). The engine makes that check and the bounds check.
+///
+/// # Errors
+///
+/// `ValidationException` from the size, ARN or tag checks.
+pub(crate) fn check_tag_resource_arn(
+    operation: &str,
+    input: &Value,
+    arn: &str,
+    account_id: &str,
+) -> Result<(), DynamoDbError> {
+    extenddb_core::validation::check_tag_resource_arn_size(arn)?;
+    if answered_after_the_iam_decision(operation, input, arn, account_id) {
+        return Ok(());
+    }
+    crate::arn_gate::check_tag_resource_arn(arn, || validate_request_tags(operation, input))
+}
+
+/// True when `arn` is a stream ARN that the engine answers after the IAM
+/// decision (see [`check_tag_resource_arn`]). A member that does not parse is
+/// left to the engine.
+fn answered_after_the_iam_decision(
+    operation: &str,
+    input: &Value,
+    arn: &str,
+    account_id: &str,
+) -> bool {
+    use extenddb_core::validation::{
+        check_stream_arn_length, check_stream_tag_key_lengths, check_stream_tag_lengths,
+        is_stream_tag_arn,
+    };
+    use serde::Deserialize;
+    if !is_stream_tag_arn(arn) {
+        return false;
+    }
+    let in_account = extenddb_core::arn::fields(arn).is_some_and(|f| f.account == account_id);
+    match operation {
+        "TagResource" => {
+            in_account
+                || input
+                    .get("Tags")
+                    .map(Vec::<extenddb_core::types::Tag>::deserialize)
+                    .is_some_and(|tags| {
+                        tags.is_ok_and(|t| check_stream_tag_lengths(arn, &t).is_err())
+                    })
+        }
+        "UntagResource" => {
+            in_account
+                || input
+                    .get("TagKeys")
+                    .map(Vec::<String>::deserialize)
+                    .is_some_and(|keys| {
+                        keys.is_ok_and(|k| check_stream_tag_key_lengths(arn, &k).is_err())
+                    })
+        }
+        "ListTagsOfResource" => in_account || check_stream_arn_length(arn).is_err(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +494,63 @@ mod tests {
         );
         assert_eq!(tags.get(&long), Some(&"v".to_owned()));
         assert_eq!(keys.expect("keys present").len(), 2);
+    }
+
+    /// The gate's answer for a tag operation on `arn` with `input`, `None` when
+    /// it passes the request on.
+    fn gate(operation: &str, input: &Value) -> Option<String> {
+        let arn = input["ResourceArn"].as_str().expect("ResourceArn");
+        match check_tag_resource_arn(operation, input, arn, "123456789012") {
+            Ok(()) => None,
+            Err(DynamoDbError::ValidationException(m)) => Some(m),
+            Err(other) => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bad_stream_arn_in_the_callers_account_is_left_to_the_engine() {
+        let own = "arn:aws:dynamodb:us-east-1:123456789012:table/t/stream/2026-12-10T00:00:00.000";
+        let invalid = Some("Invalid StreamArn".to_owned());
+        for arn in [
+            own.replace("table/t/", "table/bad!x/"),
+            format!("{own}\u{0}"),
+        ] {
+            let other = arn.replace(":123456789012:", ":111122223333:");
+            let tag = |arn: &str, key: &str| {
+                gate(
+                    "TagResource",
+                    &json!({"ResourceArn": arn, "Tags": [{"Key": key, "Value": "v"}]}),
+                )
+            };
+            let untag = |arn: &str, key: &str| {
+                gate(
+                    "UntagResource",
+                    &json!({"ResourceArn": arn, "TagKeys": [key]}),
+                )
+            };
+            let list = |arn: &str| gate("ListTagsOfResource", &json!({"ResourceArn": arn}));
+            let long = "k".repeat(129);
+            assert_eq!(tag(&arn, "k"), None, "{arn:?}");
+            assert_eq!(untag(&arn, "k"), None, "{arn:?}");
+            assert_eq!(list(&arn), None, "{arn:?}");
+            assert_eq!(tag(&other, "k"), invalid, "{other:?}");
+            assert_eq!(untag(&other, "k"), invalid, "{other:?}");
+            assert_eq!(list(&other), invalid, "{other:?}");
+            // Over a length bound, the cross-account refusal answers first.
+            assert_eq!(tag(&other, &long), None, "{other:?}");
+            assert_eq!(untag(&other, &long), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn list_tags_of_resource_leaves_a_stream_arn_over_its_bound_to_the_engine() {
+        let base = "arn:aws:dynamodb:us-east-1:111122223333:table/bad!x/stream/";
+        let fits = format!("{base}{}", "x".repeat(1283 - base.len()));
+        let over = format!("{fits}x");
+        let list = |arn: &str| gate("ListTagsOfResource", &json!({"ResourceArn": arn}));
+        assert_eq!(list(&fits).as_deref(), Some("Invalid StreamArn"));
+        assert_eq!(list(&over), None);
+        let huge = format!("{base}{}", "x".repeat(1600));
+        assert!(list(&huge).is_some_and(|m| m.contains("ARNs must be at most 1600")));
     }
 }
