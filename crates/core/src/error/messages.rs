@@ -45,6 +45,32 @@ pub fn validation_errors_detected(clauses: &[String]) -> String {
 /// authorization; the `GetShardIterator` handler checks the presence.
 pub const INVALID_STREAM_ARN: &str = "Invalid StreamArn";
 
+/// The sentence that starts, or is, the service's refusal of a Query or Scan
+/// `ExclusiveStartKey`.
+pub const INVALID_START_KEY: &str = "The provided starting key is invalid";
+
+/// The service's answer to a `Query` key condition it cannot serve, such as
+/// `pk > :x` on a key schema whose only HASH attribute is `pk`.
+pub const QUERY_KEY_CONDITION_NOT_SUPPORTED: &str = "Query key condition not supported";
+
+/// The service's answer to a `Query` key condition with no condition on
+/// `attribute`, a key attribute the query needs.
+#[must_use]
+pub fn missed_key_schema_element(attribute: &str) -> String {
+    format!("Query condition missed key schema element: {attribute}")
+}
+
+/// The service's answer to a `Query` key condition on a key schema with
+/// several key attributes when the HASH attributes in `attributes` have no
+/// equality condition.
+#[must_use]
+pub fn hash_attributes_without_equality(attributes: &[&str]) -> String {
+    format!(
+        "HASH key attributes {} must have equality conditions specified in the query",
+        attributes.join(", ")
+    )
+}
+
 /// Keys for error message templates. Compile-time checked — no stringly-typed lookups.
 #[derive(Debug, Clone, Copy)]
 pub enum ErrorMessageKey {
@@ -56,9 +82,18 @@ pub enum ErrorMessageKey {
     TableNotFound,
     TableAlreadyExists,
     TableInUse,
-    /// A second `DeleteTable` of a table that is `DELETING` (measured on the
-    /// service 2026-11-30).
+    /// A control-plane change refused because the table is `DELETING`.
+    /// Measured on the service 2026-10-24 for a second `DeleteTable` and for
+    /// `UpdateTable` during the window, and 2026-11-30 for a second
+    /// `DeleteTable`.
     TableBeingDeleted,
+    /// `DescribeTimeToLive` refused because the table is in the state
+    /// `args[0]`, `DELETING` or `CREATING`. Measured on the service for
+    /// `DELETING` on 2026-10-25 on three tables, every call inside the window,
+    /// and for `CREATING` on 2026-10-26, five calls, each while `DescribeTable`
+    /// read `CREATING`. `UpdateTimeToLive` has no such refusal: it runs its
+    /// ordinary rules.
+    DescribeTtlInState,
     MissingKeySchema,
     KeySchemaTooMany,
     KeySchemaFirstNotHash,
@@ -100,6 +135,13 @@ pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
         ErrorMessageKey::TableBeingDeleted => {
             format!(
                 "Attempt to change a resource which is still in use: Table is being deleted: {}",
+                args[0]
+            )
+        }
+        ErrorMessageKey::DescribeTtlInState => {
+            format!(
+                "Cannot describe time to live while table is in {0} state: \
+                 Current table state is {0}",
                 args[0]
             )
         }

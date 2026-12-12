@@ -2059,7 +2059,7 @@
       ]
     },
     {
-      "name": "Enabling point-in-time recovery on a missing table is refused before the lookup",
+      "name": "Enabling point-in-time recovery on a missing table is TableNotFoundException",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "Nope",
@@ -2067,11 +2067,119 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "TableNotFoundException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "Table not found: Nope"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups with RecoveryPeriodInDays 0.5 reads it as 0",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": 0.5
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '0' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value greater than or equal to 1"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups disabling with RecoveryPeriodInDays 36.5 reads it as 36",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": false,
+          "RecoveryPeriodInDays": 36.5
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '36' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value less than or equal to 35"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups with RecoveryPeriodInDays 1e20 saturates to the 32-bit maximum",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": 1e+20
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '2147483647' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value less than or equal to 35"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups disabling with RecoveryPeriodInDays 7 is refused",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": false,
+          "RecoveryPeriodInDays": 7
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid Request: Cannot specify RecoveryPeriodInDays when disabling point-in-time recovery."
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups with RecoveryPeriodInDays as a string is SerializationException",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "a",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": "7"
+        }
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "STRING_VALUE cannot be converted to Integer"
+        }
+      ]
+    },
+    {
+      "name": "Enabling point-in-time recovery with RecoveryPeriodInDays 1 on a missing table is TableNotFoundException",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Nope",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": 1
+        }
+      },
+      "error": "TableNotFoundException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Table not found: Nope"
         }
       ]
     },
@@ -2874,25 +2982,17 @@
       }
     },
     {
-      "name": "DescribeStream with a Limit above 2^32 returns all four shards and no LastEvaluatedShardId",
+      "name": "DescribeStream with a Limit above 2^32 is refused as a Limit above 100, not read as a Limit of 1",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "${strmArn}",
         "Limit": 4294967297
       },
-      "error": null,
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/StreamDescription/Shards/3/ShardId",
-          "present": true
-        },
-        {
-          "path": "/StreamDescription/Shards/4",
-          "absent": true
-        },
-        {
-          "path": "/StreamDescription/LastEvaluatedShardId",
-          "absent": true
+          "path": "/message",
+          "equals": "One or more parameter values were invalid: Limit cannot be greater than the maximum: 100"
         }
       ]
     },
@@ -4028,7 +4128,7 @@
       ]
     },
     {
-      "name": "table names: UpdateContinuousBackups enabling recovery with a TableName outside the pattern answers the refusal",
+      "name": "table names: UpdateContinuousBackups enabling recovery with a TableName outside the pattern answers the pattern constraint",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "bad name!",
@@ -4036,11 +4136,11 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "1 validation error detected: Value 'bad name!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -4558,7 +4658,7 @@
       ]
     },
     {
-      "name": "table ARNs: UpdateContinuousBackups enabling recovery with a TableName that is not a table ARN answers the refusal",
+      "name": "table ARNs: UpdateContinuousBackups enabling recovery with a TableName that is not a table ARN answers TableNotFoundException",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "arn:bogus",
@@ -4566,11 +4666,11 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "TableNotFoundException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "Table not found: arn:bogus"
         }
       ]
     },
@@ -5027,7 +5127,7 @@
       ]
     },
     {
-      "name": "accounts: UpdateContinuousBackups enabling recovery on a table in another account by ARN answers the refusal",
+      "name": "accounts: UpdateContinuousBackups enabling recovery on a table in another account by ARN answers TableNotFoundException",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:111111111111:table/Products",
@@ -5035,11 +5135,11 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "TableNotFoundException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "Table not found: arn:aws:dynamodb:us-east-1:111111111111:table/Products"
         }
       ]
     },

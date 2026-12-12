@@ -118,10 +118,7 @@ pub async fn handle_put_item(
 
     // Reject mixing legacy and expression parameters, then EAN/EAV supplied
     // without a referencing expression.
-    let has_expression = input
-        .condition_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
+    let has_expression = input.condition_expression.is_some();
     let has_expected = input.expected.as_ref().is_some_and(|m| !m.is_empty());
     let has_cond_op = input.conditional_operator.is_some();
     extenddb_core::validation::validate_no_expression_param_mixing(

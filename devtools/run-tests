@@ -469,7 +469,9 @@ if $NEEDS_INTEGRATION && [[ "$TARGET" != "real-dynamodb" ]]; then
             if ! "$BINARY" stop --config "$CONFIG_FOR_SETTINGS"; then
                 echo "  ✗ Could not stop the running server to apply the config change."
                 echo "    If it was started with 'serve --foreground', restart it with"
-                echo "    --write-pid-file so 'stop' can signal it."
+                echo "    --write-pid-file so 'stop' can signal it. A server that an earlier"
+                echo "    release started with --write-pid-file holds no lock on its PID file;"
+                echo "    stop it with the kill command 'stop' printed above."
                 exit 1
             fi
             sleep 1
@@ -605,6 +607,8 @@ if $RUN_PYTEST; then
     # on a SQLite build.
     # tests/test_backup_job.py starts its own servers as well; CI runs it in
     # the integration workflows' backup steps, this script does not run it.
+    # tests/test_gsi_async_queue.py starts its own servers, each on a
+    # PostgreSQL database it creates, and runs in the CLI lifecycle list.
     # -rP: the summary repeats the passed tests that printed something (the
     # backup cells print which branch ran and which store the server reports),
     # which pytest's capture would otherwise keep out of the log.
@@ -722,7 +726,7 @@ if $RUN_PYTEST \
         && -n "${EXTENDDB_TEST_PG_CONNECTION_STRING:-}" ]]; then
     CLI_OUTFILE="discussions/test-cli-${HASH}.txt"
     echo "=== CLI lifecycle tests → ${CLI_OUTFILE} ==="
-    CLI_ARGS=(python3 -m pytest tests/test_cli_lifecycle.py tests/test_cli_encryption_key.py tests/test_cli_container_readiness.py tests/test_cli_migrate_concurrency.py tests/test_cli_vector_catalog_migration.py -v)
+    CLI_ARGS=(python3 -m pytest tests/test_cli_lifecycle.py tests/test_cli_encryption_key.py tests/test_cli_container_readiness.py tests/test_cli_migrate_concurrency.py tests/test_cli_vector_catalog_migration.py tests/test_gsi_async_queue.py -v)
     # The list takes the store configuration suite for its PostgreSQL cells,
     # except under --shard: CI's run-integration-backup job runs the whole
     # file once per run, with the S3 mock.

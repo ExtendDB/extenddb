@@ -222,8 +222,8 @@ pub async fn handle_transact_write_items(
         fingerprint: fingerprint.as_str(),
     });
 
-    match ctx.storage.transact_write_items(&ops, idempotency).await {
-        Ok(()) => {}
+    let images = match ctx.storage.transact_write_items(&ops, idempotency).await {
+        Ok(images) => images,
         Err(extenddb_storage::error::StorageError::IdempotentReplay) => {
             // A same-token replay re-reads the stored result rather than
             // writing, and its capacity says so: a transactional READ
@@ -266,7 +266,7 @@ pub async fn handle_transact_write_items(
             ));
         }
         Err(e) => return Err(storage_err_to_dynamo(e)),
-    }
+    };
 
     // The PostgreSQL, SQLite and MongoDB backends write stream records inside
     // the storage transaction that writes the items. The Cassandra backend
@@ -284,14 +284,40 @@ pub async fn handle_transact_write_items(
         })
         .sum();
 
-    // NOTE: per-index (INDEXES) consumed-capacity breakdown for transactions is
-    // deferred to the storage-layer capacity-reporting follow-up: the engine has
-    // no resulting/old item for Update/Delete sub-ops, but DynamoDB reports a
-    // per-index breakdown for those ops on GSI tables. Base-table aggregate
-    // only for now.
+    // Each member's index writes are rated as a single-item write rates them,
+    // from the member's old and new image, and added to the table's units.
+    //
+    // The write has committed by now, so a backend that returns the wrong
+    // number of images (a bug) cannot fail the request: the client would be
+    // told a committed write failed. `zip` would drop the members with no
+    // image without a trace, so the mismatch is logged and the index units
+    // are left out of this response.
+    let images_match = images.len() == prepared.len();
+    if !images_match {
+        tracing::error!(
+            images = images.len(),
+            members = prepared.len(),
+            "transact_write_items returned a different number of images than members; \
+             index write units are left out of ConsumedCapacity"
+        );
+    }
+    debug_assert!(images_match, "one image pair per member");
+    let mut per_table_indexes =
+        if !images_match
+            || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
+        {
+            HashMap::new()
+        } else {
+            capacity_helpers::transact_index_units(prepared.iter().zip(&images).map(
+                |(op, (old, new))| (op.table_name(), op.key_info(), old.as_ref(), new.as_ref()),
+            ))
+        };
     let consumed_capacity = capacity_helpers::transact_write_capacity(
         input.return_consumed_capacity,
-        per_table_wcu.ordered().into_iter(),
+        per_table_wcu.ordered().into_iter().map(|(t, cu)| {
+            let (g, l) = per_table_indexes.remove(t).unwrap_or_default();
+            (t, cu, g, l)
+        }),
     );
 
     // Collect ItemCollectionMetrics per table for write operations. When SIZE
@@ -533,36 +559,32 @@ fn parse_write_expressions(
     // an earlier item's).
     validate_value_map_nesting(values)?;
 
-    // Inside a transaction the service checks an Update item's
-    // UpdateExpression (syntax, the ordered semantic walk, overlapping paths)
-    // before its ConditionExpression, the reverse of UpdateItem; then the
-    // unused names and values; then, for a Put, the item's size and the
-    // item's nesting (measured: an oversize Put with an unused value reports
-    // the value, an oversize item one reports its size ahead of the next
-    // item's defects, and one item with a long attribute name, an oversize
-    // item and a deep item reports the name first and the nesting last).
+    // The service answers a fault of an Update item's ConditionExpression (a
+    // syntax error, a reserved word, an undefined name or value, an operand
+    // type) ahead of any fault of its UpdateExpression, as on UpdateItem
+    // (measured 2026-12-09); then the unused names and values;
+    // then, for a Put, the item's size and the item's nesting (measured: an
+    // oversize Put with an unused value reports the value, an oversize item
+    // one reports its size ahead of the next item's defects, and one item with
+    // a long attribute name, an oversize item and a deep item reports the name
+    // first and the nesting last). An empty ConditionExpression is refused by
+    // the condition parse (see `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
+    let condition = match condition_expression {
+        Some(expr) => Some(crate::expression_helpers::parse_condition_checked(
+            expr,
+            &maps,
+            limits,
+            true,
+            ExpressionKind::Condition,
+        )?),
+        None => None,
+    };
     let actions = match update_expression {
         Some(expr) => Some(crate::expression_helpers::parse_update_expr_checked(
             expr, &maps, limits,
         )?),
         None => None,
-    };
-    let condition = match condition_expression {
-        // A ConditionCheck's expression is required, so an empty string is
-        // parsed and refused as empty (measured 2026-10-27: `Invalid
-        // ConditionExpression: The expression can not be empty;`). Put,
-        // Delete and Update treat an empty string as no condition.
-        Some(expr) if twi.condition_check.is_some() || !expr.is_empty() => {
-            Some(crate::expression_helpers::parse_condition_checked(
-                expr,
-                &maps,
-                limits,
-                true,
-                ExpressionKind::Condition,
-            )?)
-        }
-        _ => None,
     };
     // Transactions accept names/values with no expression (unlike single-item
     // APIs); only check for unused refs when some expression is present.
@@ -674,7 +696,7 @@ async fn prepare_write_op(
             .map_err(storage_err_to_dynamo)?;
         let Some(condition) = condition else {
             // `parse_write_expressions` returns a condition for every
-            // ConditionCheck, an empty expression included, or its error.
+            // ConditionCheck, or its error (an empty one is refused there).
             return Err(DynamoDbError::ValidationException(
                 "ConditionCheck requires a ConditionExpression".to_owned(),
             ));
