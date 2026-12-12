@@ -7,14 +7,15 @@ An UPDATE whose SET, REMOVE, set_add and set_delete targets name one path
 twice, a path and a path inside it, or one element both as a map member and
 as a list element, is refused before anything is written, with or without
 RETURNING. set_add and set_delete apply through a map path and through a list
-element.
+element. The values of several indexes past the end of one list are appended
+in index order.
 
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
-assertions. Every expected value was measured on the service (2026-11-02). The
-service returns the members of a set in no fixed order, so sets compare as
-sets. Tables use the ``extenddb-measure-pqp-`` prefix and are deleted at the
-end.
+assertions. Every expected value was measured on the service (2026-11-02, and
+2026-12-12 for the list appends). The service returns the members of a set in
+no fixed order, so sets compare as sets. Tables use the
+``extenddb-measure-pqp-`` prefix and are deleted at the end.
 """
 
 from __future__ import annotations
@@ -188,3 +189,26 @@ def test_set_add_applies_to_a_list_element(dynamodb_client, table):
     assert as_sets(added) == as_sets(
         [{"pk": {"S": key}, "m": {"M": {"ss": {"SS": ["a"]}}}, "l": {"L": [{"SS": ["a", "b"]}]}}]
     )
+
+
+# The list holds a, b, c, d, e before each UPDATE. The service appends the
+# values in index order, whatever the order of the SET clauses (each statement
+# sent twice).
+@pytest.mark.parametrize(
+    "assignments",
+    ["SET l[99] = 'X' SET l[98] = 'Y'", "SET l[7] = 'X' SET l[5] = 'Y'"],
+    ids=["two-past-the-end", "second-index-at-the-old-end"],
+)
+def test_indexes_past_the_end_of_a_list_append_in_index_order(
+    dynamodb_client, table, assignments
+):
+    key = f"a-{uuid.uuid4().hex[:8]}"
+    item = {"pk": {"S": key}, "l": {"L": [{"S": c} for c in "abcde"]}}
+    dynamodb_client.put_item(TableName=table, Item=item)
+    dynamodb_client.execute_statement(
+        Statement=f"UPDATE \"{table}\" {assignments} WHERE pk = '{key}'"
+    )
+    assert stored_item(dynamodb_client, table, key) == {
+        "pk": {"S": key},
+        "l": {"L": [{"S": c} for c in "abcdeYX"]},
+    }
