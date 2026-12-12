@@ -550,7 +550,8 @@ impl RateLimitStore for CassandraCatalogStore {
         source_ip: &str,
         window_seconds: i64,
     ) -> BoxFuture<'_, OpResult<i64>> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.to_owned();
         let session = self.session.clone();
         let catalog_keyspace = self.catalog_keyspace();
@@ -625,7 +626,8 @@ impl RateLimitStore for CassandraCatalogStore {
     }
 
     fn record_failed_login(&self, principal: &str, source_ip: Option<&str>) -> BoxFuture<'_, ()> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.map(str::to_owned);
         let session = self.session.clone();
         let catalog_keyspace = self.catalog_keyspace();

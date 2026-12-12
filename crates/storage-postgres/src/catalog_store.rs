@@ -475,7 +475,8 @@ impl extenddb_storage::management_store::RateLimitStore for PostgresCatalogStore
         source_ip: &str,
         window_seconds: i64,
     ) -> BoxFuture<'_, OpResult<i64>> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.to_owned();
         Box::pin(async move {
             let row: (i64,) = sqlx::query_as(
@@ -521,7 +522,8 @@ impl extenddb_storage::management_store::RateLimitStore for PostgresCatalogStore
     }
 
     fn record_failed_login(&self, principal: &str, source_ip: Option<&str>) -> BoxFuture<'_, ()> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.map(std::borrow::ToOwned::to_owned);
         Box::pin(async move {
             let result = sqlx::query(

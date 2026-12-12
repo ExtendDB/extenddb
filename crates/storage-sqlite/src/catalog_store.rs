@@ -294,7 +294,8 @@ impl RateLimitStore for SqliteCatalogStore {
         source_ip: &str,
         window_seconds: i64,
     ) -> BoxFuture<'_, OpResult<i64>> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.to_owned();
         Box::pin(async move {
             let cutoff = format_timestamp(
@@ -338,7 +339,8 @@ impl RateLimitStore for SqliteCatalogStore {
     }
 
     fn record_failed_login(&self, principal: &str, source_ip: Option<&str>) -> BoxFuture<'_, ()> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.map(str::to_owned);
         Box::pin(async move {
             let now = format_timestamp(OffsetDateTime::now_utc());

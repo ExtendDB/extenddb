@@ -32,6 +32,10 @@ pub mod key_pass;
 pub mod key_ring;
 #[cfg(test)]
 mod key_tests;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod login_attempts_conformance;
+pub mod login_principal;
 pub mod management_store;
 pub mod management_store_factory;
 #[doc(hidden)]
