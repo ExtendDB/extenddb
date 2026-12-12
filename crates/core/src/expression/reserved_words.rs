@@ -4,7 +4,8 @@
 //! `DynamoDB` reserved word list.
 //!
 //! Bare identifiers matching these words are rejected in expressions unless
-//! aliased via `ExpressionAttributeNames`.
+//! aliased via `ExpressionAttributeNames`. A `size` with no `(` after it is an
+//! attribute name in every expression.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -35,7 +36,9 @@ pub fn validate_no_reserved_words(tokens: &[Token]) -> Result<(), DynamoDbError>
 }
 
 pub fn is_reserved(word: &str) -> bool {
-    RESERVED_SET.contains(word.to_ascii_uppercase().as_str())
+    // DynamoDB reads a bare `size` as a name (measured 2026-11-14, 2026-11-16,
+    // 2026-11-18 and 2026-12-10).
+    !word.eq_ignore_ascii_case("size") && RESERVED_SET.contains(word.to_ascii_uppercase().as_str())
 }
 
 const RESERVED_WORDS: &[&str] = &[
@@ -613,3 +616,7 @@ const RESERVED_WORDS: &[&str] = &[
     "YEAR",
     "ZONE",
 ];
+
+#[cfg(test)]
+#[path = "reserved_words_tests.rs"]
+mod tests;

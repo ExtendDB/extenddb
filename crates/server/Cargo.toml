@@ -57,7 +57,7 @@ serde = { workspace = true }
 # faults with the fault of the member written first. Without `preserve_order`
 # a parsed object is sorted by name, except in a build that also compiles
 # `bson`, which turns the feature on.
-serde_json = { workspace = true, features = ["preserve_order", "unbounded_depth"] }
+serde_json = { workspace = true, features = ["preserve_order", "unbounded_depth", "raw_value"] }
 tracing = { workspace = true }
 crc32fast = { workspace = true }
 uuid = { workspace = true }

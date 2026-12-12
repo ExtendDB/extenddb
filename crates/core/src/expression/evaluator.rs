@@ -360,7 +360,8 @@ fn evaluate_function(
                     _ => String::new(),
                 };
                 return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid ConditionExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: contains, first operand: {operand_str}"
+                    "Invalid ConditionExpression: {}",
+                    crate::expression::distinct_first_operand_text("contains", &operand_str)
                 )));
             }
             let val = resolve_to_value(&args[0], item, maps)?;
