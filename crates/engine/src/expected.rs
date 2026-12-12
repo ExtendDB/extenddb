@@ -141,7 +141,7 @@ fn desugar_one(
         },
     };
 
-    match op_str {
+    let condition = match op_str {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" => {
             if vals.len() != 1 {
                 return Err(DynamoDbError::ValidationException(format!(
@@ -252,7 +252,21 @@ fn desugar_one(
         other => Err(DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: unknown ComparisonOperator: {other}"
         ))),
-    }
+    }?;
+    // The `ScanFilter` checks follow the value count of the arm above, as on
+    // the service: a type the operator does not take, values of two types, a
+    // `BETWEEN` range whose lower bound is above its upper bound, and a value
+    // beside `NULL` or `NOT_NULL` (the count text). The service sends each
+    // after `1 validation error detected: `, also for a table that does not
+    // exist (measured 2026-12-12 and 2026-12-13 on PutItem, UpdateItem and
+    // DeleteItem).
+    crate::legacy_filter::validate_legacy_condition(op_str, vals).map_err(|err| match err {
+        DynamoDbError::ValidationException(text) => {
+            extenddb_core::validation::number::operations::single_write(text)
+        }
+        other => other,
+    })?;
+    Ok(condition)
 }
 
 /// Combine multiple conditions with AND or OR.
