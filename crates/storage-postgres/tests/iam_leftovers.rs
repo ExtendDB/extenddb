@@ -153,20 +153,33 @@ async fn real_name_with_u0000_and_its_password(store: &PostgresCatalogStore) {
     );
     for name in ["real-admin\u{0}", "\u{0}real-admin", "real\u{0}-admin"] {
         assert_eq!(
-            store
-                .verify_admin_password(name, &pw)
-                .await
-                .unwrap(),
+            store.verify_admin_password(name, &pw).await.unwrap(),
             None,
             "admin name {name:?} with its correct password"
         );
         assert_eq!(store.get_admin_password_hash(name).await.unwrap(), None);
     }
     for (case, account, user) in [
-        ("U+0000 after the user name", "210987654321", "real-user\u{0}"),
-        ("U+0000 inside the user name", "210987654321", "real\u{0}-user"),
-        ("U+0000 after the account id", "210987654321\u{0}", "real-user"),
-        ("U+0000 before the account id", "\u{0}210987654321", "real-user"),
+        (
+            "U+0000 after the user name",
+            "210987654321",
+            "real-user\u{0}",
+        ),
+        (
+            "U+0000 inside the user name",
+            "210987654321",
+            "real\u{0}-user",
+        ),
+        (
+            "U+0000 after the account id",
+            "210987654321\u{0}",
+            "real-user",
+        ),
+        (
+            "U+0000 before the account id",
+            "\u{0}210987654321",
+            "real-user",
+        ),
     ] {
         assert!(
             !store
