@@ -604,6 +604,15 @@ pub fn validate_ordering_operand_types(
     }
 }
 
+/// The `DynamoDB` symbol for a comparison operator.
+pub(crate) fn compare_op_symbol(op: CompareOp) -> &'static str {
+    match op {
+        CompareOp::Eq => "=",
+        CompareOp::Ne => "<>",
+        other => ordering_op_symbol(other).unwrap_or_default(),
+    }
+}
+
 /// The DynamoDB symbol for an ordering operator, or `None` for equality and
 /// inequality (which accept every operand type).
 fn ordering_op_symbol(op: CompareOp) -> Option<&'static str> {

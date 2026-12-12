@@ -411,6 +411,69 @@ fn condition_operand_counts_and_types() {
     assert_eq!(condition_err("attribute_type(pk, :t)", &m), "OK");
 }
 
+// us-east-1, 2026-12-12, each sent twice: a first operand that is a document
+// path repeated among the other operands once each `#name` is resolved, after
+// the operands, their types and the position of a function, in written order.
+// A value, a call, a prefix and a repeat among the other operands are
+// evaluated.
+#[test]
+fn repeated_first_operand() {
+    let m = maps(
+        &[("#one", "a"), ("#two", "a"), ("#l", "leaf"), ("#m", "m")],
+        &[(":v", s()), (":t", AttributeValue::Bool(true))],
+    );
+    let repeat = |op: &str, path: &str| {
+        format!(
+            "{C}The first operand must be distinct from the remaining operands for this operator or function; operator: {op}, first operand: {path}"
+        )
+    };
+    let undefined = format!(
+        "{C}An expression attribute value used in expression is not defined; attribute value: :zz"
+    );
+    for (expr, want) in [
+        ("a = a", repeat("=", "[a]")),
+        ("a <> a", repeat("<>", "[a]")),
+        ("a < a", repeat("<", "[a]")),
+        ("a <= a", repeat("<=", "[a]")),
+        ("a > a", repeat(">", "[a]")),
+        ("a >= a", repeat(">=", "[a]")),
+        ("a BETWEEN a AND :v", repeat("BETWEEN", "[a]")),
+        ("a BETWEEN :v AND a", repeat("BETWEEN", "[a]")),
+        ("a IN (:v, a)", repeat("IN", "[a]")),
+        ("begins_with(a, a)", repeat("begins_with", "[a]")),
+        ("contains(a, #one)", repeat("contains", "[a]")),
+        ("attribute_type(a, a)", repeat("attribute_type", "[a]")),
+        ("m.child[1] = m.child[1]", repeat("=", "[m, child, [1]]")),
+        ("#one = #two", repeat("=", "[a]")),
+        ("m.#l = #m.leaf", repeat("=", "[m, leaf]")),
+        ("NOT a = a", repeat("=", "[a]")),
+        ("a = a AND b = :zz", repeat("=", "[a]")),
+        ("b = :zz AND a = a", undefined.clone()),
+        ("a IN (a, :zz)", undefined.clone()),
+        ("a BETWEEN a AND :zz", undefined.clone()),
+        (
+            "b = contains(a, a)",
+            format!(
+                "{C}The function is not allowed to be used this way in an expression; function: contains"
+            ),
+        ),
+        (
+            "a BETWEEN a AND :t",
+            format!(
+                "{C}Incorrect operand type for operator or function; operator or function: BETWEEN, operand type: BOOL"
+            ),
+        ),
+        ("size(a) = size(a)", "OK".to_owned()),
+        ("contains(:v, :v)", "OK".to_owned()),
+        ("b BETWEEN a AND a", "OK".to_owned()),
+        ("b IN (a, a)", "OK".to_owned()),
+        ("m = m.leaf", "OK".to_owned()),
+        ("m.child[0] = m.child[1]", "OK".to_owned()),
+    ] {
+        assert_eq!(condition_err(expr, &m), want, "{expr}");
+    }
+}
+
 fn key_condition_err(expr: &str) -> String {
     let tokens = tokenize(expr).unwrap();
     match crate::expression::parse_key_condition(&tokens) {

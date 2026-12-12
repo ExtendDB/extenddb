@@ -41,6 +41,12 @@
 //!   `attribute_type` is a string naming a type;
 //! - a comparison or `BETWEEN` with an ordering operator: a placeholder
 //!   operand is a string, number, or binary.
+//!
+//! A comparison, `BETWEEN` or `IN` after the operand types, and
+//! `begins_with`, `contains` or `attribute_type` after the operand count,
+//! refuse a first operand that is a document path repeated among the other
+//! operands once each `#name` is resolved (`a = a`, `#one = #two`, measured
+//! 2026-12-12).
 
 use super::kind::ExpressionKind;
 use crate::error::DynamoDbError;
