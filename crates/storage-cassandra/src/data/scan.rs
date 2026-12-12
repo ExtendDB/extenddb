@@ -63,8 +63,12 @@ use extenddb_storage::util::{SortKeyValue, composite_pk_to_text, parse_sk, sk_co
 
 use super::ddl::{data_table_name, index_table_name};
 use super::index::fetch_index_by_name;
-use super::rows::{RUN_READ_ROWS, read_halving, row_item, row_position, scan_rows};
+use super::rows::{
+    PLANTED_COLUMNS, RUN_READ_ROWS, marked_items, read_halving, read_row_item, row_position,
+    scan_rows,
+};
 use crate::cassandra_util;
+use extenddb_storage::ReadRow;
 
 /// Compute the inclusive `[lower, upper]` token bounds for a parallel-scan
 /// segment, or `None` when the whole ring should be scanned.
@@ -105,11 +109,8 @@ fn sk_to_value(sk: &SortKeyValue) -> Value {
 }
 
 impl crate::CassandraEngine {
-    /// Implementation of `DataEngine::scan`.
-    ///
-    /// Returns up to `limit` items (the engine layer applies any
-    /// `FilterExpression`, `ProjectionExpression`, and the 1 MB cap) along with
-    /// a `LastEvaluatedKey` when more items remain.
+    /// Implementation of `DataEngine::scan`: the items of
+    /// [`scan_rows_impl`](Self::scan_rows_impl), without the held keys.
     pub(crate) async fn scan_impl(
         &self,
         key_info: &TableKeyInfo,
@@ -119,6 +120,34 @@ impl crate::CassandraEngine {
         total_segments: Option<i64>,
         index_name: Option<&str>,
     ) -> Result<(Vec<Item>, Option<Item>), StorageError> {
+        let (rows, last_key) = self
+            .scan_rows_impl(
+                key_info,
+                limit,
+                exclusive_start_key,
+                segment,
+                total_segments,
+                index_name,
+            )
+            .await?;
+        Ok((extenddb_storage::read_rows::items_of(rows), last_key))
+    }
+
+    /// Implementation of `DataEngine::scan_rows`.
+    ///
+    /// Returns up to `limit` rows (the engine layer applies any
+    /// `FilterExpression`, `ProjectionExpression`, and the 1 MB cap) along with
+    /// a `LastEvaluatedKey` when more rows remain. A key a transaction holds is
+    /// a [`ReadRow::Held`] row (`marked_rows`).
+    pub(crate) async fn scan_rows_impl(
+        &self,
+        key_info: &TableKeyInfo,
+        limit: Option<i64>,
+        exclusive_start_key: Option<&Item>,
+        segment: Option<i64>,
+        total_segments: Option<i64>,
+        index_name: Option<&str>,
+    ) -> extenddb_storage::ReadRowsResult {
         let session = self.session_arc();
 
         // Resolve the Cassandra table to scan and the key schema that describes
@@ -159,7 +188,9 @@ impl crate::CassandraEngine {
             let sk_col = resume_sk_type
                 .map(|sk_type| format!(", {}", sk_column(sk_type)))
                 .unwrap_or_default();
-            format!("SELECT item_data, pk{sk_col} FROM {account_keyspace}.{table_name}")
+            format!(
+                "SELECT item_data, {PLANTED_COLUMNS}, pk{sk_col} FROM {account_keyspace}.{table_name}"
+            )
         } else {
             format!("SELECT item_data FROM {account_keyspace}.{table_name}")
         };
@@ -196,11 +227,13 @@ impl crate::CassandraEngine {
         };
 
         // Rows without item_data are skipped; a full read of nothing but such
-        // rows reads on after its last row (see "Rows that hold no item").
+        // rows reads on after its last row (see "Rows that hold no item"). A
+        // key a transaction holds is a held row, which counts.
         // Every read, the first one included, is read again with half the
         // rows when Cassandra refuses it with a read failure or it times out.
         // After a timeout the call reads on past items too, at the size that
         // answered, until it has `fetch_limit` items (see `rows`).
+        let mut marked = super::marked_rows::MarkedRows::new(self);
         let mut read_limit = fetch_limit;
         let mut ceiling = RUN_READ_ROWS.max(fetch_limit);
         let mut timeouts = 0;
@@ -223,11 +256,10 @@ impl crate::CassandraEngine {
                 }
                 _ => None,
             };
-            let items = rows
-                .iter()
-                .map(|row| row_item(row, "scan"))
-                .filter_map(Result::transpose)
-                .collect::<Result<Vec<_>, _>>()?;
+            // An index row holds a committed item; a base-table row may be
+            // under a transaction's marker (`marked_rows`).
+            let marked = index_name.is_none().then_some((&mut marked, key_info));
+            let items = marked_items(&rows, marked, "scan").await?;
             match resume {
                 Some(resume)
                     if (items.is_empty() || timeouts > 0)
@@ -247,12 +279,12 @@ impl crate::CassandraEngine {
         // Enforce the limit and derive the LastEvaluatedKey from the last item.
         // A full read may have items after it even when this page is short.
         let has_more = full || items.len() > actual_limit;
-        let final_items: Vec<Item> = items.into_iter().take(actual_limit).collect();
+        let final_items: Vec<ReadRow> = items.into_iter().take(actual_limit).collect();
 
         let last_key = if has_more {
             final_items
                 .last()
-                .map(|item| extenddb_core::types::extract_key(item, &scan_key_schema))
+                .map(|row| extenddb_core::types::extract_key(read_row_item(row), &scan_key_schema))
         } else {
             None
         };

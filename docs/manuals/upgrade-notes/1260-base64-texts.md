@@ -8,6 +8,6 @@
 - A value whose length is a multiple of 4, with each byte before the closing `=` characters in `[A-Za-z0-9+/]`, gets `Invalid last non-pad Base64 character dectected`, with the spelling of DynamoDB. `YR==` and `Y===` are examples.
 - Every other value that does not decode, such as `!!!!`, gets no message.
 
-This applies to a value in an item, a key, an expression attribute value and a PartiQL parameter, also inside an `M` or an `L`. The values that decode do not change, and neither does the stored data. Other `SerializationException` texts keep the prefix. An ImportTable line with such a value keeps its 1.1.0 answer, `Invalid DynamoDB item at line N`.
+This applies to a value in an item, a key, an expression attribute value and a PartiQL parameter, also inside an `M` or an `L`. The values that decode do not change, and neither does the stored data. Other `SerializationException` texts keep the prefix. An ImportTable line with such a value got `Invalid DynamoDB item at line N` in 1.1.0. Now it ends the reading of its file, as the entry for #1370 gives. The request answers HTTP 200, and the import ends `FAILED`.
 
 **Who is affected.** A client, a test or an alarm that matches the 1.1.0 text. No catalog migration or configuration change is required. After a rollback to 1.1.0, the server sends the 1.1.0 text again.
