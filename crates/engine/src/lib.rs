@@ -333,8 +333,20 @@ pub(crate) fn validate_enum_fields(
     body: &serde_json::Value,
     fields: &[EnumField<'_>],
 ) -> Result<(), DynamoDbError> {
-    let Some(obj) = body.as_object() else {
+    let errors = enum_clauses(body, fields);
+    if errors.is_empty() {
         return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        extenddb_core::error::validation_errors_detected(&errors),
+    ))
+}
+
+/// The violation clauses of [`validate_enum_fields`], in the order of
+/// `fields`, for a caller that joins them with the clauses of other members.
+pub(crate) fn enum_clauses(body: &serde_json::Value, fields: &[EnumField<'_>]) -> Vec<String> {
+    let Some(obj) = body.as_object() else {
+        return Vec::new();
     };
     let mut errors: Vec<String> = Vec::new();
     for field in fields {
@@ -352,12 +364,7 @@ pub(crate) fn validate_enum_fields(
             });
         }
     }
-    if errors.is_empty() {
-        return Ok(());
-    }
-    Err(DynamoDbError::ValidationException(
-        extenddb_core::error::validation_errors_detected(&errors),
-    ))
+    errors
 }
 
 /// Validate the `ReturnValues` field for `PutItem` / `DeleteItem`, which accept
