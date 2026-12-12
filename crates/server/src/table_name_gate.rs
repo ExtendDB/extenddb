@@ -42,7 +42,9 @@
 //!   `ExclusiveStartStreamArn` takes the stream ARN rules of `arn_gate`
 //!   (measured 2026-11-06), after `TableName`: with both bad the service
 //!   answers the `TableName` sentence in either member order (measured
-//!   2026-11-07). U+0000 in the start ARN's account, region or
+//!   2026-11-07). A start ARN under 37 characters is not checked here: the
+//!   engine answers its length sentence whatever its table segment says
+//!   (measured 2026-11-21). U+0000 in the start ARN's account, region or
 //!   partition is accepted by the service and by storage, which binds only
 //!   the table segment and the label.
 //! - A `RequestItems` key outside the pattern: `at 'requestItems'` with the
@@ -193,8 +195,16 @@ pub(crate) fn check_table_name_chars(
                 _ => {}
             }
             // Storage binds the start ARN's table segment and label; the
-            // service refuses U+0000 in either (measured 2026-11-06).
-            with_str(input, "ExclusiveStartStreamArn", arn_gate::check_stream_arn)
+            // service refuses U+0000 in either (measured 2026-11-06). A value
+            // under the minimum length is left to the engine, which refuses
+            // it with the length sentence whatever its table segment says
+            // (measured 2026-11-21).
+            with_str(input, "ExclusiveStartStreamArn", |arn| {
+                if arn.chars().count() < extenddb_engine::LIST_STREAMS_START_ARN_MIN_LEN {
+                    return Ok(());
+                }
+                arn_gate::check_stream_arn(arn)
+            })
         }
         _ if has_no_table_member(operation) => Ok(()),
         "Query" | "Scan" | "SearchVectors" => {
@@ -897,6 +907,40 @@ mod tests {
                 "{start:?}"
             );
         }
+    }
+
+    /// A start ARN under 37 characters is left to the engine, whatever its
+    /// table segment or label; at 37 characters the gate refuses it as before.
+    #[test]
+    fn list_streams_leaves_a_start_arn_under_37_characters_to_the_engine() {
+        for start in [
+            "arn:aws:dynamodb:::table/ /stream/x".to_owned(),
+            "arn:aws:dynamodb:::table/\u{0}/stream/x".to_owned(),
+            "arn:aws:dynamodb:::table/t/stream/\u{0}".to_owned(),
+        ] {
+            assert_eq!(start.chars().count(), 35, "{start:?}");
+            assert!(
+                message("ListStreams", json!({ "ExclusiveStartStreamArn": start })).is_none(),
+                "{start:?}"
+            );
+        }
+        for start in [
+            "arn:aws:dynamodb:::table/ /stream/xyzw".to_owned(),
+            "arn:aws:dynamodb:::table/\u{0}/stream/xyzw".to_owned(),
+        ] {
+            assert_eq!(start.chars().count(), 38, "{start:?}");
+            assert_eq!(
+                message("ListStreams", json!({ "ExclusiveStartStreamArn": start })).as_deref(),
+                Some("Invalid StreamArn"),
+                "{start:?}"
+            );
+        }
+        let at_37 = "arn:aws:dynamodb:::table/ /stream/xyz".to_owned();
+        assert_eq!(at_37.chars().count(), 37);
+        assert_eq!(
+            message("ListStreams", json!({ "ExclusiveStartStreamArn": at_37 })).as_deref(),
+            Some("Invalid StreamArn")
+        );
     }
 
     #[test]

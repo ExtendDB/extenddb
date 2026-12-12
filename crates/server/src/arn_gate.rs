@@ -270,6 +270,9 @@ pub(crate) fn check_table_arn_field(operation: &str, arn: &str) -> Result<(), Dy
 /// U+0000: `Invalid StreamArn` (measured for `DescribeStream`,
 /// `GetShardIterator` and `TagResource`, and on 2026-11-06 for the
 /// `ListStreams` `ExclusiveStartStreamArn`, with and without `TableName`).
+/// For the `ListStreams` `ExclusiveStartStreamArn`, `table_name_gate` calls
+/// this only for a value of 37 characters or more; a shorter one gets the
+/// length sentence (measured 2026-11-21).
 pub(crate) fn check_stream_arn(arn: &str) -> Result<(), DynamoDbError> {
     match parse(arn) {
         Some(res)

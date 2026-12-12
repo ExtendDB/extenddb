@@ -7,9 +7,13 @@ Measured on Amazon DynamoDB in us-east-1 on 2026-11-21 with SDK parameter
 validation off, each row twice: the `REFUSED` and `ACCEPTED` tables below.
 A value of 37 to 1024 characters that is not a stream ARN is `Invalid
 StreamArn` (1024 itself was not sent); under 37 characters it gets the
-model's length sentence whatever its shape, and `Limit` 0 is answered before
-the start ARN. U+0000 inside a stream ARN (table segment or label) is in
-test_nul_arn_shapes.py.
+model's length sentence whatever its shape, including a table segment that
+fails the pattern or carries U+0000; over 1024 characters it gets the maximum
+length sentence, for any shape. `Limit` 0 beside a start ARN under 37
+characters is answered with both sentences, `limit` first, under `2
+validation errors detected`; beside a table ARN it is answered alone.
+U+0000 inside a stream ARN of 37 characters or more (table segment or
+label) is in test_nul_arn_shapes.py.
 """
 
 from __future__ import annotations
@@ -24,6 +28,15 @@ INVALID_STREAM_ARN = "Invalid StreamArn"
 LENGTH_37 = (
     "1 validation error detected: Value at 'exclusiveStartStreamArn' failed to satisfy "
     "constraint: Member must have length greater than or equal to 37"
+)
+LENGTH_1024 = (
+    "1 validation error detected: Value at 'exclusiveStartStreamArn' failed to satisfy "
+    "constraint: Member must have length less than or equal to 1024"
+)
+LIMIT_1_AND_LENGTH_37 = (
+    "2 validation errors detected: Value at 'limit' failed to satisfy constraint: "
+    "Member must have value greater than or equal to 1; Value at 'exclusiveStartStreamArn' "
+    "failed to satisfy constraint: Member must have length greater than or equal to 37"
 )
 LIMIT_1 = (
     "1 validation error detected: Value at 'limit' failed to satisfy constraint: "
@@ -81,6 +94,13 @@ REFUSED = [
     ("xyz", "xyz", {}, LENGTH_37),
     ("x nul y", "x" + NUL + "y", {}, LENGTH_37),
     ("table arn with Limit 0", "{table}", {"Limit": 0}, LIMIT_1),
+    ("xyz with Limit 0", "xyz", {"Limit": 0}, LIMIT_1_AND_LENGTH_37),
+    ("36 characters with Limit 0", "x" * 36, {"Limit": 0}, LIMIT_1_AND_LENGTH_37),
+    ("35 characters, blank table segment", "arn:aws:dynamodb:::table/ /stream/x", {}, LENGTH_37),
+    ("35 characters, nul table segment", "arn:aws:dynamodb:::table/" + NUL + "/stream/x", {}, LENGTH_37),
+    ("35 characters, blank table segment, with TableName", "arn:aws:dynamodb:::table/ /stream/x", {"TableName": "{name}"}, LENGTH_37),
+    ("1025 characters, not an arn", "x" * 1025, {}, LENGTH_1024),
+    ("3000 characters, not an arn", "x" * 3000, {}, LENGTH_1024),
 ]
 
 ACCEPTED = [
@@ -109,3 +129,13 @@ def test_a_stream_arn_of_any_scope_is_accepted(raw_streams_client, own, row, sta
     resp = list_streams(raw_streams_client, ExclusiveStartStreamArn=start.format(**own))
     assert resp["ResponseMetadata"]["HTTPStatusCode"] == 200, resp
     assert "Streams" in resp, resp
+
+
+@pytest.mark.parametrize("kind", ["stream", "table"])
+def test_an_arn_of_the_callers_account_padded_to_1025_characters_is_refused(raw_streams_client, own, kind):
+    arn = own[kind]
+    start = arn + "x" * (1025 - len(arn))
+    assert len(start) == 1025
+    with pytest.raises(ClientError) as exc:
+        list_streams(raw_streams_client, ExclusiveStartStreamArn=start)
+    assert_validation(exc.value, LENGTH_1024)

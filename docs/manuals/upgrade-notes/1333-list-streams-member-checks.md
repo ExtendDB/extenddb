@@ -1,0 +1,5 @@
+### ListStreams answers its member checks as DynamoDB does
+
+**What changed** (#1333, #1334, #1335). `ListStreams` now lists the failed member constraints of one request together, `limit` first, under `2 validation errors detected`. `Limit` 0 beside an `ExclusiveStartStreamArn` of fewer than 37 characters used to get the `limit` sentence alone. An `ExclusiveStartStreamArn` of fewer than 37 characters whose table segment fails the pattern or holds U+0000 used to get `Invalid StreamArn`. It now gets the length sentence, `Member must have length greater than or equal to 37`, like any other value of that length. An `ExclusiveStartStreamArn` of more than 1024 characters is now refused with `Member must have length less than or equal to 1024`. Before, a stream ARN of the caller's account with characters appended past 1024 returned a page of streams, and other values got `Invalid StreamArn`. A value of 37 to 1024 characters is answered as before.
+
+**Who is affected.** Clients that read the text of these refusals, and clients that send a start ARN of more than 1024 characters and expect a page of streams. No catalog migration or configuration change is required.

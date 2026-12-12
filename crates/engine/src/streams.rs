@@ -87,7 +87,47 @@ fn with_creation_request_date_time(mut desc: StreamDescription) -> StreamDescrip
     desc
 }
 
+/// Shortest `ExclusiveStartStreamArn` of `ListStreams` the service accepts
+/// (measured 2026-10-24 and 2026-11-21 in us-east-1).
+pub const LIST_STREAMS_START_ARN_MIN_LEN: usize = 37;
+
+/// Longest `ExclusiveStartStreamArn` of `ListStreams` the service accepts.
+/// A value of 1025 characters is refused (measured 2026-11-21 in us-east-1);
+/// a value of exactly 1024 was not sent.
+const LIST_STREAMS_START_ARN_MAX_LEN: usize = 1024;
+
+/// The member constraint faults of a `ListStreams` request, `limit` first.
+/// The service lists every one under one `N validation errors detected`
+/// (measured 2026-11-21 in us-east-1 for `Limit` 0 beside a start ARN under
+/// 37 characters, with the members sent in that order only). `Limit` has no
+/// upper bound here; it is clamped to 100 later. The start ARN is counted in
+/// characters.
+fn list_streams_member_clauses(input: &ListStreamsInput) -> Vec<String> {
+    let mut clauses = Vec::new();
+    if input.limit.is_some_and(|l| l < 1) {
+        clauses.push(clause("limit", "have value greater than or equal to 1"));
+    }
+    if let Some(start) = &input.exclusive_start_stream_arn {
+        let len = start.chars().count();
+        if len < LIST_STREAMS_START_ARN_MIN_LEN {
+            clauses.push(clause(
+                "exclusiveStartStreamArn",
+                "have length greater than or equal to 37",
+            ));
+        } else if len > LIST_STREAMS_START_ARN_MAX_LEN {
+            clauses.push(clause(
+                "exclusiveStartStreamArn",
+                "have length less than or equal to 1024",
+            ));
+        }
+    }
+    clauses
+}
+
 /// Handle `ListStreams`.
+///
+/// `Limit` below 1 and a start ARN under 37 or over 1024 characters are
+/// refused together, before any lookup.
 ///
 /// # Errors
 ///
@@ -98,22 +138,11 @@ pub async fn handle_list_streams(
 ) -> Result<Value, DynamoDbError> {
     let input: ListStreamsInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
-    // Measured 2026-10-24: Limit=0 and a start ARN under 37 characters are
-    // refused with the model's constraint sentences (no value quoted). The
-    // upper bound of Limit is not measured; it is clamped to 100.
-    if input.limit.is_some_and(|l| l < 1) {
-        return Err(DynamoDbError::ValidationException(constraint(
-            "limit",
-            "have value greater than or equal to 1",
-        )));
-    }
-    if let Some(start) = &input.exclusive_start_stream_arn
-        && start.chars().count() < 37
-    {
-        return Err(DynamoDbError::ValidationException(constraint(
-            "exclusiveStartStreamArn",
-            "have length greater than or equal to 37",
-        )));
+    let clauses = list_streams_member_clauses(&input);
+    if !clauses.is_empty() {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::error::validation_errors_detected(&clauses),
+        ));
     }
 
     let limit = input.limit.unwrap_or(100).min(100);
