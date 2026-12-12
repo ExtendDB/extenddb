@@ -143,6 +143,31 @@ pub fn parse_authorization(
     })
 }
 
+/// Whether the request is one of the nine operations whose `Authorization`
+/// header parts are read by position: `PutItem`, `GetItem`, `DeleteItem`,
+/// `UpdateItem`, `Query`, `Scan`, `BatchGetItem`, `TransactGetItems` and
+/// `TransactWriteItems`, named by an `X-Amz-Target` of `DynamoDB_20120810`.
+pub(crate) fn reads_parts_by_position(headers: &http::HeaderMap) -> bool {
+    headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
+        .is_some_and(|operation| {
+            matches!(
+                operation,
+                "PutItem"
+                    | "GetItem"
+                    | "DeleteItem"
+                    | "UpdateItem"
+                    | "Query"
+                    | "Scan"
+                    | "BatchGetItem"
+                    | "TransactGetItems"
+                    | "TransactWriteItems"
+            )
+        })
+}
+
 fn incomplete(msg: &str) -> DynamoDbError {
     DynamoDbError::IncompleteSignature(msg.to_owned())
 }

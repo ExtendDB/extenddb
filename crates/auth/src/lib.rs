@@ -162,24 +162,7 @@ impl AuthProvider for BuiltinAuthProvider {
         // on the other operations. The body is not checked here, so these
         // operations read the parts by position whatever the body holds (see
         // docs/differences-from-dynamodb.md).
-        let by_position = headers
-            .get("x-amz-target")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
-            .is_some_and(|operation| {
-                matches!(
-                    operation,
-                    "PutItem"
-                        | "GetItem"
-                        | "DeleteItem"
-                        | "UpdateItem"
-                        | "Query"
-                        | "Scan"
-                        | "BatchGetItem"
-                        | "TransactGetItems"
-                        | "TransactWriteItems"
-                )
-            });
+        let by_position = sigv4::parse::reads_parts_by_position(headers);
         let parsed = sigv4::parse::parse_authorization(auth_header, by_position)?;
 
         // The service checks the request timestamp, then the credential
