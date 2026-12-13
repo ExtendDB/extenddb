@@ -29,8 +29,9 @@ that is a scan ends the reading. What follows from that, pinned here:
   * a key attribute compared with another attribute by an operator that
     would make no key condition with a value (`pk < a`, `sk <> a`) makes a
     scan, and a key attribute after another attribute (`a = sk`) stays in the
-    filter without splitting an OR, unless the OR also tests a key attribute
-    under a NOT (measured 2026-12-12);
+    filter without splitting an OR, unless the OR also holds another
+    predicate on a key attribute, such as `pk < a` or a key attribute under a
+    NOT (measured 2026-12-12);
   * the filter refusal names one key for the whole filter, whatever the
     term order: the sort key on a table or a local index, the partition key
     on a global index (measured 2026-12-13);
@@ -93,6 +94,15 @@ TABLE_KEY_PATH_TEXT = pytest.mark.xfail(
     bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
     reason="#2138: the filter refusal for the index key, not the refusal of the path",
     raises=AssertionError,
+    strict=True,
+)
+# ExtendDB refuses an OR compared with true or false that reads a path into
+# a key with the refusal of the path, or serves it, where the service names
+# the key in the filter (#2169).
+OR_COMPARED_WITH_BOOL = pytest.mark.xfail(
+    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
+    reason="#2169: the refusal of a path into sk, or the items, not the filter refusal",
+    raises=(AssertionError, pytest.fail.Exception),
     strict=True,
 )
 KEY_SCHEMA_MISMATCH = {
@@ -637,8 +647,8 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
         ("htable", "pk = 'a' AND (b = 'y' OR a = pk)", FILTER_KEY.format("pk")),
         # Such an OR that reads a path into a key gets the refusal of the path.
         ("gtable.gix", "g = 1 AND (gs.x = 's1' OR a = gs)", SCALAR_KEY.format("gs")),
-        # Such an OR that also tests a key attribute under a NOT makes a scan,
-        # whose filter is checked first.
+        # Such an OR that also holds another predicate on a key attribute, here
+        # one under a NOT, makes a scan, whose filter is checked first.
         ("pqtable", "pk = 'p' AND (NOT begins_with(sk, 1) OR samesk = sk)", BEGINS_WITH_NUMBER),
         # Measured 2026-12-13. One key for the whole filter, whatever the term
         # order: the sort key on a table and a local index, the partition key
@@ -711,6 +721,20 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
             "ixtable.gix", "gk = 'g' AND gs <> sk.x", TABLE_KEY_PATH.format("sk"),
             marks=TABLE_KEY_PATH_TEXT,
         ),
+        # Measured 2026-12-13. An OR compared with true or false names the key
+        # in the filter; the same OR alone gets the refusal of the path.
+        ("ixtable", "pk = 'p' AND (sk <> a OR sk.x = 1 OR a = sk)", SCALAR_KEY.format("sk")),
+        *[
+            pytest.param("ixtable", f"pk = 'p' AND {condition}", FILTER_KEY.format("sk"),
+                         marks=OR_COMPARED_WITH_BOOL)
+            for condition in (
+                "(pk < a OR sk.x = 1 OR a = sk) = true",
+                "(sk <> a OR sk.x = 1 OR a = sk) = true",
+                "(sk <> a OR a = sk) = true",
+                "(sk <> a OR sk.x = 1 OR a = sk) <> false",
+                "(sk <> a OR sk.x = 1) = true",
+            )
+        ],
         ("ctable", "pk = 'a' AND sk.x = 1", SCALAR_KEY.format("sk")),
         ("ctable", "pk = 'a' AND sk[0] = 1", SCALAR_KEY.format("sk")),
         ("htable", "pk = 'a' AND pk.x = 1", SCALAR_KEY.format("pk")),
@@ -743,6 +767,16 @@ def test_a_keyed_filter_naming_a_key_attribute_is_refused(
 )
 def test_a_scan_filter_may_name_a_key_attribute(dynamodb_client, ctable, condition, rows):
     assert _sort_keys(dynamodb_client, ctable, condition) == rows
+
+
+def _listed(first: str, prefix: str, count: int) -> str:
+    """`[<first>, <prefix>1, ..., <prefix><count - 1>]`."""
+    return "[" + ", ".join([f"'{first}'"] + [f"'{prefix}{i}'" for i in range(1, count)]) + "]"
+
+
+# 11 ANDed ORs of one partition value: 2048 disjuncts, past the 1024 listed.
+P_ORS = " AND ".join(["(pk = 'p' OR pk = 'p')"] * 11)
+G_ORS = " AND ".join(["(gk = 'g' OR gk = 'g')"] * 11)
 
 
 @pytest.mark.parametrize(
@@ -788,6 +822,15 @@ def test_a_scan_filter_may_name_a_key_attribute(dynamodb_client, ctable, conditi
         ("pqtable", "pk = 'p' AND NOT sk = samesk", ["p/r2", "p/r3"]),
         ("pqtable", "pk = 'p' AND contains(sk, samesk)", ["p/r1"]),
         ("pqtable", "pk = 'p' AND sk IN [samesk]", ["p/r1"]),
+        # Measured 2026-12-13. More disjuncts than a read by key may have.
+        (
+            "ixtable",
+            f"pk IN {_listed('p', 'p', 33)} AND sk IN {_listed('r1', 'r', 32)} AND sk <> a",
+            ["p/r1", "p/r2", "p/r3"],
+        ),
+        ("ixtable", f"pk = 'p' AND sk = 'r1' AND sk <> a AND {P_ORS}", ["p/r1"]),
+        ("ixtable.gix", f"gk = 'g' AND gk <> a AND {G_ORS}", ["p/r1", "p/r2", "p/r3"]),
+        ("ixtable", f"pk IN {_listed('p', 'v', 60)} AND sk <> a", ["p/r1", "p/r2", "p/r3"]),
     ],
 )
 def test_a_key_attribute_compared_with_another_attribute_makes_a_scan(
@@ -807,6 +850,8 @@ def test_a_key_attribute_compared_with_another_attribute_makes_a_scan(
         ("pqtable", "pk = 'p' AND (a = b OR sk = samesk)"),
         ("pqtable", "pk = 'p' AND (a = b OR size(a) = sk)"),
         ("pqtable", "pk = 'p' AND (sk = 'r1' OR samesk = sk)"),
+        # Measured 2026-12-13: 2048 disjuncts that read p/r1 by key.
+        ("ixtable", f"pk = 'p' AND sk = 'r1' AND {P_ORS}"),
     ],
 )
 def test_overlapping_disjuncts_are_refused_before_the_filter(
@@ -855,6 +900,22 @@ def test_a_path_into_a_key_attribute_is_refused_anywhere_in_the_where(
 ):
     statement = f'SELECT * FROM "{ctable}" WHERE {condition}'
     assert _message(dynamodb_client, statement) == SCALAR_KEY.format("sk")
+
+
+def test_an_exists_check_with_two_partition_values_names_the_item_of_the_first(
+    dynamodb_client, ctable
+):
+    # Measured 2026-12-13.
+    check = f"EXISTS(SELECT * FROM \"{ctable}\" WHERE pk = 'a' AND pk = 'b' AND sk = 'x')"
+    update = f"UPDATE \"{ctable}\" SET q = 1 WHERE pk = 'a' AND sk = 'x'"
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(
+            TransactStatements=[{"Statement": check}, {"Statement": update}]
+        )
+    assert e.value.response["Error"] == {
+        "Code": "ValidationException",
+        "Message": "Transaction request cannot include multiple operations on one item",
+    }
 
 
 def test_a_not_over_a_compound_condition_keeps_its_disjunct_read_by_key(

@@ -132,6 +132,28 @@ fn the_table_key_is_named_whether_or_not_the_statement_names_it() {
 }
 
 #[test]
+fn a_scan_for_a_key_compared_with_an_attribute_carries_every_partition_value() {
+    // `sk <> a` makes the WHERE a scan. Its 34 x 32 disjuncts are past the
+    // 1024 that are listed, and the value placed last is among the keys.
+    let list = |prefix: &str, n: usize, last: Option<&str>| {
+        let values: Vec<String> = (1..=n)
+            .map(|i| format!("'{prefix}{i}'"))
+            .chain(last.map(|v| format!("'{v}'")))
+            .collect();
+        values.join(", ")
+    };
+    let access = access_of(&format!(
+        "SELECT * FROM \"t\" WHERE pk IN [{}] AND sk IN [{}] AND sk <> a",
+        list("a", 33, Some("b")),
+        list("x", 32, None)
+    ));
+    assert_eq!(access.full_table_scan, Some(true));
+    let keys = access.partition_keys.unwrap();
+    assert_eq!(keys.len(), 34);
+    assert_eq!(keys.last(), Some(&s("b")));
+}
+
+#[test]
 fn a_read_by_key_carries_its_partition_values_and_no_full_table_scan() {
     let access = access_of("SELECT pk, a FROM \"t\" WHERE pk = 'a' AND sk = 'x' AND g = 'ga'");
     assert_eq!(access.full_table_scan, Some(false));

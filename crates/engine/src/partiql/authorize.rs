@@ -17,7 +17,9 @@
 //!   refused disjunct is held back, the way a disjunct that fails a check
 //!   made when it is read is held back (see
 //!   `select::read_plan::check_reads`), and a statement whose every disjunct
-//!   is refused is refused at once.
+//!   is refused is refused at once. A scan that carries partition values
+//!   (see `WhereAnalysis::scan_partitions`) is authorized for each by itself,
+//!   and refused when one is refused.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::Statement;
@@ -142,6 +144,26 @@ pub(super) async fn statement(
     match (stmt, surface, &analysis) {
         (Statement::Select(_), Surface::Statement, Some(analysis)) if analysis.is_keyed() => {
             each_disjunct(authorizer, &access, analysis, req, &value_of).await
+        }
+        // A scan holds no disjunct back: it is authorized for each partition
+        // value it carries by itself, and refused when one is refused. Each
+        // distinct value is authorized once (see `access::distinct`).
+        // shortcut: no cap on the values (DynamoDB serves an admin 60 of
+        // them, measured 2026-12-13). The 8192-byte statement limit bounds
+        // them at 1594 literals or 3859 parameters; on a debug build with
+        // SQLite, 1594 literals took 0.35 to 0.54 s and 3859 parameters 1.7
+        // to 2.1 s, against 18 to 20 ms and 75 to 79 ms when such a scan
+        // carried no value. Evaluate the policy once for all the values when
+        // this cost shows in a profile.
+        (Statement::Select(_), Surface::Statement, Some(_)) if access.partition_keys.is_some() => {
+            for value in access.partition_keys.iter().flatten() {
+                let one = ItemAccess {
+                    partition_keys: Some(vec![value.clone()]),
+                    ..access.clone()
+                };
+                authorize_access(authorizer, &one).await?;
+            }
+            Ok(Refused::default())
         }
         _ => {
             authorize_access(authorizer, &access).await?;

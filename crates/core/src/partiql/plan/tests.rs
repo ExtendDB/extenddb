@@ -536,6 +536,75 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
     }
 }
 
+/// `<name> IN [<prefix>1, ..., <prefix><n>, <last>...]`.
+fn in_list(name: &str, prefix: &str, n: usize, last: &[&str]) -> String {
+    let values: Vec<String> = (1..=n)
+        .map(|i| format!("'{prefix}{i}'"))
+        .chain(last.iter().map(|v| format!("'{v}'")))
+        .collect();
+    format!("{name} IN [{}]", values.join(", "))
+}
+
+#[test]
+fn a_scan_for_a_key_compared_with_an_attribute_keeps_its_partition_values() {
+    // The distinct values, in statement order.
+    let partitions = |condition: &str| {
+        let w = where_of(&select(condition));
+        let analysis = WhereAnalysis::new(&w, KEYS, &literal);
+        analysis.scan_partitions().map(|values| {
+            let mut out: Vec<String> = Vec::new();
+            for value in values {
+                if let Some(AttributeValue::S(s)) = literal(value)
+                    && !out.contains(&s)
+                {
+                    out.push(s);
+                }
+            }
+            out
+        })
+    };
+    let values = |values: &[&str]| Some(values.iter().map(|v| (*v).to_owned()).collect());
+    let groups = ["(pk = 'b' OR pk = 'b')"; 11].join(" AND ");
+    for (condition, want) in [
+        (
+            "pk = 'b' AND sk = 'x' AND sk <> a".to_owned(),
+            values(&["b"]),
+        ),
+        ("pk = 'a' AND pk < a".to_owned(), values(&["a"])),
+        (
+            "(pk = 'a' AND sk <> a) OR pk = 'b'".to_owned(),
+            values(&["a", "b"]),
+        ),
+        (
+            "pk IN ['a', 'b'] AND begins_with(pk, a)".to_owned(),
+            values(&["a", "b"]),
+        ),
+        // Past the listed disjuncts: 2048 of them, all on partition b.
+        (
+            format!("pk = 'b' AND sk = 'x' AND sk <> a AND {groups}"),
+            values(&["b"]),
+        ),
+        // A read by key, and a scan for any other reason, have none.
+        ("pk = 'a' AND sk = 'x'".to_owned(), None),
+        ("pk = 'a' AND sk <> 'z'".to_owned(), None),
+        ("pk = 'a' AND sk <> a AND sk <> 'z'".to_owned(), None),
+        ("a = 1 AND sk <> a".to_owned(), None),
+        ("(pk = 'a' AND sk <> a) OR b = 1".to_owned(), None),
+        ("pk = 'a' AND pk = 'b' AND sk <> a".to_owned(), None),
+    ] {
+        assert_eq!(partitions(&condition), want, "{condition}");
+    }
+    // 34 x 32 disjuncts: the 32 of b, placed last, are past the first 1024.
+    let condition = format!(
+        "{} AND {} AND sk <> a",
+        in_list("pk", "a", 33, &["b"]),
+        in_list("sk", "x", 32, &[])
+    );
+    let found = partitions(&condition).unwrap();
+    assert_eq!(found.len(), 34);
+    assert_eq!(found.last().map(String::as_str), Some("b"));
+}
+
 /// `pk = 'p' AND E`, where `E` is `samesk = sk` wrapped `depth` times by
 /// `level`.
 fn nested(depth: usize, level: impl Fn(&str) -> String) -> String {

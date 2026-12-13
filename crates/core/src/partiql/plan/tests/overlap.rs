@@ -192,6 +192,12 @@ fn every_disjunct_is_counted_and_read_by_key_past_the_branch_count() {
             format!("({products}) OR (pk = 'a' AND sk = 'x')"),
             (true, 10_001),
         ),
+        // A key attribute compared with another attribute makes a scan, past
+        // the listed disjuncts too.
+        (
+            format!("({products}) OR (pk = 'a' AND pk < a)"),
+            (false, 10_001),
+        ),
         // The first 1024 of these read by key, the 1101st holds two sort
         // key conditions and no partition key.
         (

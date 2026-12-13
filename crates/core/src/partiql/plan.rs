@@ -59,7 +59,7 @@ mod split;
 
 use ranges::{Bound, Interval, interval};
 use roles::{Role, first_role, is_key_condition, role};
-use split::{Split, key_read, split};
+use split::{Split, key_read, partition_values, split};
 
 /// The key attribute names of the target (table or index).
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +164,10 @@ pub struct WhereAnalysis<'a> {
     keyed: bool,
     /// How many disjuncts the WHERE splits into, at most `u64::MAX`.
     disjuncts: u64,
+    /// For a scan only because a disjunct compares a key attribute with
+    /// another attribute, the partition values of the WHERE (see
+    /// [`WhereAnalysis::scan_partitions`]).
+    scan_partitions: Option<Vec<&'a Operand>>,
 }
 
 impl<'a> WhereAnalysis<'a> {
@@ -187,6 +191,11 @@ impl<'a> WhereAnalysis<'a> {
             complete,
             tally,
         } = split(where_clause, keys, value_of);
+        let scan_partitions = tally.reads_by_key_but_for_paths().then(|| {
+            let mut values = Vec::new();
+            partition_values(where_clause, keys, &mut values);
+            values
+        });
         let mut reads = Vec::with_capacity(branches.len());
         for branch in &branches {
             match key_read(&branch.conjuncts, value_of) {
@@ -197,6 +206,7 @@ impl<'a> WhereAnalysis<'a> {
                         reads,
                         keyed: false,
                         disjuncts: tally.count,
+                        scan_partitions,
                     };
                 }
             }
@@ -206,7 +216,22 @@ impl<'a> WhereAnalysis<'a> {
             keyed: (complete || tally.reads_by_key()) && !reads.is_empty(),
             reads,
             disjuncts: tally.count,
+            scan_partitions,
         }
+    }
+
+    /// For a scan only because a disjunct compares a key attribute with
+    /// another attribute (`pk = 'b' AND sk <> a`), when every disjunct gives
+    /// the partition key a value by equality: each value the WHERE gives it,
+    /// in statement order, which `dynamodb:LeadingKeys` holds as it did when
+    /// such a comparison stayed in the filter of a read by key. The values of
+    /// the disjuncts past the first [`MAX_BRANCHES`] are among them. `None`
+    /// for a read by key and for any other scan. DynamoDB's
+    /// `dynamodb:LeadingKeys` for such a scan is not measured, so a caller
+    /// fenced to other partitions is still refused it.
+    #[must_use]
+    pub fn scan_partitions(&self) -> Option<&[&'a Operand]> {
+        self.scan_partitions.as_deref()
     }
 
     /// How many disjuncts the WHERE splits into, those past the first

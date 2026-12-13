@@ -66,6 +66,11 @@ def absent(key: str) -> dict:
     return {"Null": {f"dynamodb:{key}": "true"}}
 
 
+def listed(first: str, prefix: str, count: int) -> str:
+    """`[<first>, <prefix>1, ..., <prefix><count - 1>]`."""
+    return "[" + ", ".join([f"'{first}'"] + [f"'{prefix}{i}'" for i in range(1, count)]) + "]"
+
+
 class TestPartiqlAuthorizationKeys(PartiqlAuthzCase):
     """The condition keys each statement is authorized with."""
 
@@ -112,26 +117,73 @@ class TestPartiqlAuthorizationKeys(PartiqlAuthzCase):
         self._cancelled_by(cancelled(c, [exists_bx, update_ax]),
                            [("PartiQLSelect", r.c), None], me)
 
+    def test_an_exists_member_with_two_partition_values_carries_both(self, r):
+        # Not measured on DynamoDB, as the test above. The EXISTS names a/x
+        # and b/x; the fence on partition a refuses it beside an UPDATE of
+        # a/x, which an admin gets refused as two operations on one item.
+        exists_ab = f"EXISTS(SELECT * FROM \"{r.c}\" WHERE pk = 'a' AND pk = 'b' AND sk = 'x')"
+        update_ax = f"UPDATE \"{r.c}\" SET q = 1 WHERE {AX}"
+        c, me = self._fenced("ForAllValues:StringEquals", ["a"])
+        self._cancelled_by(cancelled(c, [exists_ab, update_ax]),
+                           [("PartiQLSelect", r.c), None], me)
+
     # -- an ExecuteStatement SELECT that reads as a scan ----------------------------
 
-    def test_a_select_that_reads_as_a_scan_carries_no_leading_keys(self, r):
+    def test_a_select_that_reads_as_a_scan_keeps_the_leading_keys_of_its_disjuncts(self, r):
         # Not measured on DynamoDB: the IAM answer for a PartiQL scan whose
         # WHERE gives the partition key by equality. These rows run against a
         # local server only, as every test here does. `sk <> a` makes the
-        # WHERE a scan, which carries no dynamodb:LeadingKeys, so the fence on
-        # partition a lets it read b/x.
-        c, _ = self._fenced("ForAllValues:StringEquals", ["a"])
-        items = c.execute_statement(Statement=select(r.c, f"{BX} AND sk <> a"))["Items"]
-        assert keys_of(items) == ["b/x"]
+        # WHERE a scan. It carries in dynamodb:LeadingKeys the partition value
+        # of its disjunct, as a read by key does, so the fence on partition a
+        # refuses b/x and lets a caller fenced either way read a/x.
+        c, me = self._fenced("ForAllValues:StringEquals", ["a"])
+        self._denied(statement_error(c, select(r.c, f"{BX} AND sk <> a")),
+                     me, "PartiQLSelect", self._arn(r.c))
+        for condition in (
+                {"ForAnyValue:StringEquals": {"dynamodb:LeadingKeys": ["a"]}},
+                {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["a"]},
+                 "Null": {"dynamodb:LeadingKeys": "false"}}):
+            c, _ = self._with(PARTIQL, condition)
+            items = c.execute_statement(Statement=select(r.c, f"{AX} AND sk <> a"))["Items"]
+            assert keys_of(items) == ["a/x"], condition
 
     def test_a_select_that_reads_as_a_scan_carries_full_table_scan(self, r):
         # Not measured on DynamoDB, as the test above. The scan carries
-        # dynamodb:FullTableScan true, so the Deny on it refuses the read.
+        # dynamodb:FullTableScan true, so the Deny on it refuses the read of
+        # a/x that the fence on partition a allows.
         c, me = self._client(
             self._allow(PARTIQL, {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["a"]}}),
             self._deny(["dynamodb:PartiQLSelect"], {"Bool": {"dynamodb:FullTableScan": "true"}}))
-        self._denied(statement_error(c, select(r.c, f"{BX} AND sk <> a")),
+        self._denied(statement_error(c, select(r.c, f"{AX} AND sk <> a")),
                      me, "PartiQLSelect", self._arn(r.c), explicit=True)
+
+    @pytest.mark.parametrize(("where", "index", "items", "operator", "fence"), [
+        # 33 x 32 disjuncts, past the 1024 that are listed.
+        (f"pk IN {listed('b', 'b', 33)} AND sk IN {listed('x', 'x', 32)} AND sk <> a",
+         None, ["b/x"], "ForAllValues:StringEquals", ["a"]),
+        # 2048 disjuncts of partition b, on the table and on gix.
+        (f"{BX} AND sk <> a AND " + " AND ".join(["(pk = 'b' OR pk = 'b')"] * 11),
+         None, ["b/x"], "ForAllValues:StringEquals", ["a"]),
+        ("g = 'gb' AND g <> a AND " + " AND ".join(["(g = 'gb' OR g = 'gb')"] * 11),
+         "gix", ["b/x"], "ForAllValues:StringEquals", ["a"]),
+        # Partition b placed last: its 32 disjuncts follow the first 1056.
+        (f"pk IN {listed('a', 'a', 33)[:-1]}, 'b'] AND sk IN {listed('x', 'x', 32)} AND sk <> a",
+         None, ["a/x", "b/x"], "ForAllValues:StringLike", ["a*"]),
+        # 60 partition values, the refused one last, past the 50th.
+        (f"pk IN {listed('a', 'a', 59)[:-1]}, 'b'] AND sk <> a",
+         None, ["a/x", "a/y", "b/x"], "ForAllValues:StringLike", ["a*"]),
+    ], ids=["in33x32", "or2048", "gix-or2048", "b-last", "in60"])
+    def test_a_select_that_reads_as_a_scan_carries_every_partition_value(
+            self, r, where, index, items, operator, fence):
+        # Not measured on DynamoDB for a fenced caller, as the tests above. An
+        # admin reads the items, as DynamoDB answered an admin for these shapes
+        # on 2026-12-13 (test_partiql_key_conditions.py). The fence refuses
+        # every partition value the WHERE names that it does not allow.
+        statement = select(r.c, where, index=index)
+        c, _ = self._identity()
+        assert keys_of(c.execute_statement(Statement=statement)["Items"]) == items
+        c, me = self._fenced(operator, fence)
+        self._denied(statement_error(c, statement), me, "PartiQLSelect", self._arn(r.c, index))
 
     # -- dynamodb:ReturnValues -----------------------------------------------------
 

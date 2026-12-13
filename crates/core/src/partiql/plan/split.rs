@@ -60,6 +60,9 @@ pub(super) struct Tally<'a> {
     clash: bool,
     /// Whether some disjunct holds no equality of the partition key.
     unkeyed: bool,
+    /// Whether some disjunct compares a key attribute with another attribute
+    /// (`Role::OnKeyAndPath`), which makes it a scan.
+    paths: bool,
     /// The partition key values the disjuncts hold.
     partitions: Held<&'a Operand>,
     /// The sort key conditions the disjuncts hold.
@@ -72,6 +75,7 @@ impl<'a> Tally<'a> {
         count: 0,
         clash: false,
         unkeyed: false,
+        paths: false,
         partitions: Held::Nothing,
         sorts: Held::Nothing,
     };
@@ -82,6 +86,7 @@ impl<'a> Tally<'a> {
             count: 1,
             clash: false,
             unkeyed: true,
+            paths: false,
             partitions: Held::Nothing,
             sorts: Held::Nothing,
         };
@@ -92,6 +97,7 @@ impl<'a> Tally<'a> {
             }
             Role::Sort(condition) => tally.sorts = Held::One(condition),
             Role::OnKey => tally.clash = true,
+            Role::OnKeyAndPath => tally.paths = true,
             Role::Compared(_)
             | Role::KeyAndPath(_)
             | Role::PathAndKey(_)
@@ -107,6 +113,7 @@ impl<'a> Tally<'a> {
             count: self.count.saturating_add(other.count),
             clash: self.clash || other.clash,
             unkeyed: self.unkeyed || other.unkeyed,
+            paths: self.paths || other.paths,
             partitions: self
                 .partitions
                 .either(other.partitions, |a, b| same_value(a, b, value_of)),
@@ -129,6 +136,7 @@ impl<'a> Tally<'a> {
                 || self.partitions.clash(other.partitions, same_partition)
                 || self.sorts.clash(other.sorts, same_sort),
             unkeyed: self.unkeyed && other.unkeyed,
+            paths: self.paths || other.paths,
             partitions: self.partitions.either(other.partitions, same_partition),
             sorts: self.sorts.either(other.sorts, same_sort),
         }
@@ -136,7 +144,14 @@ impl<'a> Tally<'a> {
 
     /// Whether every disjunct reads by key.
     pub(super) fn reads_by_key(&self) -> bool {
-        !self.clash && !self.unkeyed
+        !self.clash && !self.unkeyed && !self.paths
+    }
+
+    /// Whether every disjunct would read by key with each comparison of a key
+    /// attribute with another attribute in its filter, and some disjunct holds
+    /// one (see `WhereAnalysis::scan_partitions`).
+    pub(super) fn reads_by_key_but_for_paths(&self) -> bool {
+        self.paths && !self.clash && !self.unkeyed
     }
 }
 
@@ -279,6 +294,37 @@ pub(super) fn split<'a>(
     }
 }
 
+/// Every value that the disjuncts of a WHERE give the partition key by
+/// equality, in statement order, the values past the first [`MAX_BRANCHES`]
+/// disjuncts too. The walk goes where [`split`] goes, and lists no disjunct.
+pub(super) fn partition_values<'a>(
+    expr: &'a WhereExpr,
+    keys: KeyNames<'_>,
+    out: &mut Vec<&'a Operand>,
+) {
+    match expr {
+        WhereExpr::And(a, b) | WhereExpr::Or(a, b) => {
+            partition_values(a, keys, out);
+            partition_values(b, keys, out);
+        }
+        WhereExpr::In(left, items)
+            if bare_key(left, keys) == Some(keys.partition) && items.iter().all(is_value) =>
+        {
+            out.extend(items);
+        }
+        WhereExpr::ComparedWithBoolean(inner, comparison)
+            if is_key_condition(inner, keys) || !comparison.negates() =>
+        {
+            partition_values(inner, keys, out);
+        }
+        other => {
+            if let Role::Partition(value) = role(other, keys) {
+                out.push(value);
+            }
+        }
+    }
+}
+
 /// The disjuncts of an AND: each disjunct of one side with each disjunct of
 /// the other, in statement order, the first [`MAX_BRANCHES`] of them.
 fn product<'a>(left: &[Branch<'a>], right: &[Branch<'a>]) -> Vec<Branch<'a>> {
@@ -321,7 +367,7 @@ pub(super) fn key_read<'a>(
                 Some(_) => {}
                 None => sort = Some(condition),
             },
-            Role::OnKey => return None,
+            Role::OnKey | Role::OnKeyAndPath => return None,
             Role::KeyAndPath(_) | Role::PathAndKey(_) | Role::IntoKey(_) | Role::Filter => {
                 filter.extend(conjunct.term);
             }

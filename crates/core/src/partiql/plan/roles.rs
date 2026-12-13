@@ -18,6 +18,12 @@ pub(super) enum Role<'a> {
     Sort(SortCondition<'a>),
     /// Any other predicate on a key attribute.
     OnKey,
+    /// A key attribute compared with another attribute by an operator that
+    /// makes no key condition with a value in its place (`pk < a`, `sk <>
+    /// a`): a predicate on the key, as `OnKey` is. A keyed read took it as a
+    /// filter before, and `dynamodb:LeadingKeys` still does (see
+    /// `WhereAnalysis::scan_partitions`).
+    OnKeyAndPath,
     /// A key attribute compared with something that is not a value.
     KeyAndPath(&'a str),
     /// A condition on another attribute with a key attribute after it (`a =
@@ -113,10 +119,18 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
         // beside `pk = 'p'`, `(a = b OR samesk = sk)` names sk and `(a = b OR
         // samepk = pk)` names pk; `gk = 'g' AND (gs.x = 's1' OR samegs = gs)`
         // on an index gets the refusal of a path into gs). An OR that also
-        // holds a predicate on a key attribute under a NOT is read as before,
-        // and its disjunct is a scan (measured 2026-12-12: `pk = 'p' AND (NOT
-        // begins_with(sk, 1) OR samesk = sk)` gets the operand type refusal of
-        // begins_with).
+        // holds a `Role::OnKey` condition is read as before, and its disjunct
+        // is a scan. `split` keeps such an OR whole only when that condition
+        // is under a NOT: any other predicate on a key attribute splits it
+        // (measured 2026-12-12: `pk = 'p' AND (NOT begins_with(sk, 1) OR
+        // samesk = sk)` gets the operand type refusal of begins_with, and `pk
+        // = 'p' AND (samesk = sk OR pk < samesk)` returns p/r1 and p/r2). An
+        // OR compared with true or false still reaches this arm whole, through
+        // `first_path_into_key`, which asks the role of the comparison as one
+        // condition. Such an OR that holds `sk <> a`, `a = sk` and `sk.x = 1`
+        // gets the refusal of a path into sk here, where DynamoDB names sk in
+        // the filter (measured 2026-12-13: `pk = 'p' AND (sk <> a OR sk.x = 1
+        // OR a = sk) = true`).
         WhereExpr::Or(..) => match named_key(expr, keys) {
             Some(key) if kept_whole(expr, keys) => {
                 path_into_key(expr, keys).map_or(Role::KeyAndPath(key), Role::IntoKey)
@@ -153,8 +167,8 @@ pub(super) fn first_role<'a, T>(
 }
 
 /// Whether an OR holds, through AND and OR, a condition with a key attribute
-/// after another attribute (`Role::PathAndKey`) and no other predicate on a
-/// key attribute. One walk asks each condition its role once: an OR nested
+/// after another attribute (`Role::PathAndKey`) and no `Role::OnKey`
+/// condition. One walk asks each condition its role once: an OR nested
 /// in it as `(...) = true` is asked again at each level, and two walks would
 /// double the cost with each level.
 fn kept_whole(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
@@ -256,7 +270,7 @@ fn comparison_role<'a>(operands: &[&'a Operand], scan: bool, keys: KeyNames<'_>)
                 .iter()
                 .all(|op| is_value(op) || is_attribute(op, keys))
         {
-            return Role::OnKey;
+            return Role::OnKeyAndPath;
         }
         return match operands.first() {
             Some(Operand::Path(path)) if !keys.is_key(&path.root) => Role::PathAndKey(key),

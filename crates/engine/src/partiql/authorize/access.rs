@@ -93,9 +93,14 @@ pub(in crate::partiql) fn access(
                                 partition_equalities(where_clause, keys, &written)
                             })
                     }
-                    _ => keyed.and_then(|analysis| {
-                        distinct(analysis.reads().iter().map(|read| written(read.partition)))
-                    }),
+                    _ => match keyed {
+                        Some(analysis) => {
+                            distinct(analysis.reads().iter().map(|read| written(read.partition)))
+                        }
+                        None => analysis
+                            .and_then(WhereAnalysis::scan_partitions)
+                            .and_then(|values| distinct(values.iter().map(|value| written(value)))),
+                    },
                 },
                 attributes: names(table_keys, select_names(select)),
                 select: Some(select_value(select)),
@@ -159,9 +164,11 @@ fn distinct(values: impl Iterator<Item = Option<AttributeValue>>) -> Option<Vec<
 
 /// The values a write's or an EXISTS member's WHERE gives the partition key
 /// by equality among its top-level `AND` conditions, written either way
-/// round, or `None` when it gives none (measured 2026-11-03: UPDATE and
-/// DELETE of an item of partition a are allowed under `ForAllValues` `["a"]`
-/// and of b refused).
+/// round, or `None` when it gives none. Measured 2026-11-03 for writes:
+/// UPDATE and DELETE of an item of partition a are allowed under
+/// `ForAllValues` `["a"]` and of b refused. For an EXISTS member whose
+/// other conditions make its WHERE a scan, DynamoDB's answer is not
+/// measured.
 fn partition_equalities(
     where_clause: &WhereExpr,
     keys: KeyNames<'_>,
