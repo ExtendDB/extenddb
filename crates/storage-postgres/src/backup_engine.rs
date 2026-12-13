@@ -846,8 +846,9 @@ impl PostgresEngine {
     /// The end of a restore in one catalog transaction: the job record
     /// RUNNING to DONE under `generation`, the table CREATING to ACTIVE with
     /// its counts, and every secondary and vector index of the table ACTIVE
-    /// (the indexes are created ACTIVE with a restore target, so this is the
-    /// rule stated once rather than a change). `Ok(false)`, with nothing
+    /// (a restore target's secondary indexes are created ACTIVE, and its
+    /// vector indexes CREATING with the target; this moves all of them to
+    /// ACTIVE with the table). `Ok(false)`, with nothing
     /// written, when the record is not RUNNING under `generation` or the
     /// table is not CREATING.
     ///
