@@ -88,7 +88,9 @@ impl Extensions {
 /// send that write again. For a request that ends without a response
 /// (status 0) the call comes from a destructor, when the server drops the
 /// request's future before it completes, and a panic there is caught the
-/// same way. The server does not call the observer while the thread unwinds
+/// same way. That call comes while the runtime shuts down, when a task that
+/// `tokio::spawn` starts does not run, so an observer that hands records to a
+/// task of its own loses a status 0 record. The server does not call the observer while the thread unwinds
 /// from a panic in the handler, so a request whose handler panics gets no
 /// record.
 /// Under `panic = "abort"`, a panic in `on_response` ends the process.

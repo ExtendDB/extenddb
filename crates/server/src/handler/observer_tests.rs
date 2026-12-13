@@ -329,6 +329,15 @@ async fn a_request_refused_before_authentication_is_not_recorded() {
         "unknown operation left no record"
     );
 
+    assert_eq!(fire_bytes(&state, Bytes::from("{not json")).await, 400);
+    assert!(
+        observer.records().is_empty(),
+        "a body that is not JSON left no record"
+    );
+}
+
+/// A `ListTables` request with `body` as its raw bytes; the status.
+async fn fire_bytes(state: &Arc<AppState>, body: Bytes) -> u16 {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
@@ -336,19 +345,32 @@ async fn a_request_refused_before_authentication_is_not_recorded() {
             .parse()
             .expect("target header"),
     );
-    let response = super::handle_request(
+    super::handle_request(
         State(state.clone()),
         "/".parse().expect("uri"),
         axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40002))),
         headers,
-        Ok(Bytes::from("{not json")),
+        Ok(body),
     )
-    .await;
-    assert_eq!(response.status().as_u16(), 400);
-    assert!(
-        observer.records().is_empty(),
-        "a body that is not JSON left no record"
+    .await
+    .status()
+    .as_u16()
+}
+
+/// An empty body passes the checks before authentication and is refused at
+/// the parse after it, so its record has the account and no table.
+#[tokio::test]
+async fn a_body_refused_at_the_parse_after_authentication_is_recorded_with_the_account() {
+    let (state, account_id, observer) = observed_state(false).await;
+    assert_eq!(fire_bytes(&state, Bytes::new()).await, 400);
+    let records = observer.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].error_type.as_deref(),
+        Some("SerializationException")
     );
+    assert_eq!(records[0].account_id.as_deref(), Some(account_id.as_str()));
+    assert_eq!(records[0].table_name, None);
 }
 
 #[tokio::test]
