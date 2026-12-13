@@ -45,7 +45,7 @@ use crate::{
     DispatchResult, OperationContext, handle_transact_get_items, handle_transact_write_items,
 };
 
-use members::{build_write_member, check_exists_form, check_parameter_count, member_reason};
+use members::{build_write_member, check_exists_form, member_reason};
 
 mod members;
 
@@ -165,7 +165,8 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
     if let Statement::Select(select) = &stmt {
         super::select::check_projection(select).map_err(|message| positional(&message))?;
     }
-    check_parameter_count(&stmt, req.parameters.len(), i)?;
+    super::check_parameter_count(&stmt, req.parameters.len())
+        .map_err(|message| positional(&message))?;
     Ok((req, stmt))
 }
 

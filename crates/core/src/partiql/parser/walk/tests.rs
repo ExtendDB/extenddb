@@ -142,7 +142,6 @@ fn the_walk_reports_the_first_problem_in_the_condition() {
 
 #[test]
 fn the_walk_meets_an_operator_before_its_operands() {
-    // The service's answer for the last condition is not measured.
     for condition in ["b = 1e126 + 1", "b = 1 + 1e126", "b = 1 + (c - d)"] {
         assert_walk(condition, |_| PLUS.to_owned());
     }

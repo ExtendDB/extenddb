@@ -61,8 +61,13 @@ pub const MAX_IN_OPERANDS: usize = 100;
 pub const MAX_LITERAL_NESTING: usize = 32;
 
 /// Parenthesized groups a condition, an operand, a value or an IN member may
-/// nest. The service read 2000 levels round a name and round a path; the
-/// depths it was measured at are in `measured_depths` in the tests.
+/// nest. The service read 2000 levels round a name and round a path
+/// (measured 2026-11-24), and deeper groups on some connections only: 2001
+/// to 2700 round a name and round a condition, and 2500 round a path, a SET
+/// value, an INSERT value and an IN member (measured 2026-11-28), while 15
+/// of 20 new connections failed from 1000 or 1500 (measured 2026-12-08), and
+/// one connection read up to 2800 and 3000 (measured 2026-12-13). The depths
+/// are in `measured_depths` in the tests.
 pub const MAX_GROUP_DEPTH: usize = 2000;
 
 /// Literal containers (maps, lists and bags) a value may nest. The service
@@ -75,8 +80,10 @@ pub const MAX_LITERAL_DEPTH: usize = 1000;
 /// parentheses nests as a group, not as an operand. In a SET value the
 /// operator count bounds the calls first: the service read 300 nested
 /// `if_not_exists` and `list_append` calls and refused 301 nested
-/// `if_not_exists` calls for their operators. It failed 700 nested `size`
-/// calls in parentheses (measured 2026-11-24).
+/// `if_not_exists` calls for their operators (measured 2026-11-24). It read
+/// 700 and 1000 levels of `size` calls in parentheses and 1355 nested `size`
+/// calls (measured 2026-11-28), past this cap, and refused them for the
+/// operand type of `size` (measured 2026-12-13, #1425).
 pub const MAX_OPERAND_DEPTH: usize = 500;
 
 /// The depth (all kinds together) a parse may reach on the calling thread
@@ -90,9 +97,10 @@ pub const LARGE_STACK_BYTES: usize = 128 << 20;
 
 /// The reason given for a statement nested past a cap. The service fails
 /// such a statement with an internal error instead (measured 2026-11-02 with
-/// 4000 nested lists, and 2026-11-24 with 700 nested `size` calls in
-/// parentheses and 2000 nested bags), or reads it to its end (1160 nested
-/// maps, measured 2026-11-24).
+/// 4000 nested lists, and 2026-11-24 with 2000 nested bags), or reads it to
+/// its end (1160 nested maps, measured 2026-11-24, and the `size` calls past
+/// [`MAX_OPERAND_DEPTH`]), and does either with groups past
+/// [`MAX_GROUP_DEPTH`].
 pub const TOO_DEEP: &str = "expression nesting depth exceeded";
 
 /// The refusal of a statement longer than [`MAX_STATEMENT_LENGTH`], echoing
@@ -196,6 +204,12 @@ impl Nesting {
         self.group
     }
 
+    /// How many operands are open inside one another: a SET value, and the
+    /// arguments of each call round the parse.
+    pub(super) fn operands(&self) -> usize {
+        self.operand
+    }
+
     fn leave(&mut self, kind: Nest) {
         let depth = match kind {
             Nest::Group => &mut self.group,
@@ -233,8 +247,8 @@ impl Parser {
     /// service counts them apart from the condition's and refuses more than
     /// [`MAX_OPERATORS`] (measured 2026-11-24: 300 nested `if_not_exists`
     /// calls run and 301 are refused, on a table that exists with three
-    /// operators in the condition and on one that does not). That `+` and
-    /// `-` count is the service's documented rule, not measured.
+    /// operators in the condition and on one that does not). A `+` and a `-`
+    /// each count (measured 2026-11-28).
     pub(super) fn count_value_operator(&mut self) {
         if self.in_values && !self.in_where {
             self.value_operators += 1;

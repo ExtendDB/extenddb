@@ -6,7 +6,7 @@
 use super::limits::Nest;
 use super::{LITERAL_ROOT, PResult, ParseError, Parser, forms, terms};
 use crate::partiql::ast::{ArithOp, Operand, Path, PathStep};
-use crate::partiql::lexer::{TokenKind, WordClass, is_function_keyword, word_class};
+use crate::partiql::lexer::{Token, TokenKind, WordClass, is_function_keyword, word_class};
 use crate::types::AttributeValue;
 
 /// The syntax error of a SET or REMOVE target whose brackets hold a path or
@@ -45,6 +45,25 @@ pub(super) enum Brackets {
     /// what an inner bracket holds is only read, as an expression (see
     /// [`Parser::expression_in_brackets`]).
     Inner,
+}
+
+/// For each token, the token after the signed number that starts there (the
+/// number and the parentheses round it, see [`Parser::signed_number`]), or
+/// `None` where no signed number starts. One pass from the end decides it
+/// for every token, so a run of parentheses is not read again at each level.
+pub(super) fn signed_number_ends(tokens: &[Token]) -> Vec<Option<usize>> {
+    let mut ends = vec![None; tokens.len() + 1];
+    for (i, token) in tokens.iter().enumerate().rev() {
+        ends[i] = match token.kind {
+            TokenKind::Number(_) => Some(i + 1),
+            TokenKind::Plus | TokenKind::Minus => ends[i + 1],
+            TokenKind::LParen => ends[i + 1]
+                .filter(|&end| matches!(tokens.get(end).map(|t| &t.kind), Some(TokenKind::RParen)))
+                .map(|end| end + 1),
+            _ => None,
+        };
+    }
+    ends
 }
 
 /// A number literal with the signs written before it folded in (see
@@ -438,6 +457,7 @@ impl Parser {
             self.bump();
             self.require_rhs()?;
             let right = self.operand_atom()?;
+            self.note_arithmetic(&left, &right);
             return Ok(Operand::Arith(Box::new(left), op, Box::new(right)));
         }
         // `*`, `/`, `%` and `||` in a condition read like `+` and `-`.
@@ -466,25 +486,16 @@ impl Parser {
     /// `-(-(5))` is 5, `(-0)` is 0): the service folds the signs into the
     /// number. Returns `None`, consuming nothing, when no number follows the
     /// signs and parentheses or the parentheses do not close right after it.
-    /// The run is read in a loop, so its length costs no stack.
+    /// The run is read in a loop, so its length costs no stack, and where it
+    /// ends is decided once for the statement (see [`signed_number_ends`]).
     pub(super) fn signed_number(&mut self) -> Option<SignedNumber> {
-        let start = self.pos;
+        let end = self.signed_number_ends[self.pos]?;
         let mut negative = false;
         let mut minus = false;
-        let mut open = 0usize;
-        loop {
-            match self.peek().kind {
-                TokenKind::Minus => {
-                    negative = !negative;
-                    minus = true;
-                }
-                TokenKind::Plus => {}
-                TokenKind::LParen => open += 1,
-                TokenKind::Number(_) => break,
-                _ => {
-                    self.pos = start;
-                    return None;
-                }
+        while !matches!(self.peek().kind, TokenKind::Number(_)) {
+            if matches!(self.peek().kind, TokenKind::Minus) {
+                negative = !negative;
+                minus = true;
             }
             self.bump();
         }
@@ -492,12 +503,7 @@ impl Parser {
         let TokenKind::Number(n) = self.bump().kind else {
             unreachable!("the loop stops on a number");
         };
-        for _ in 0..open {
-            if !self.eat(&TokenKind::RParen) {
-                self.pos = start;
-                return None;
-            }
-        }
+        self.pos = end;
         let negative_zero = minus && crate::partiql::number::is_zero_decimal(&n);
         let text = if negative {
             match n.strip_prefix('-') {
@@ -605,7 +611,7 @@ impl Parser {
     pub(super) fn steps_after_group(&mut self, operand: Operand, open: usize) -> PResult<Operand> {
         match operand {
             Operand::Path(path) => Ok(Operand::Path(self.path_steps(path)?)),
-            literal @ Operand::Literal(_) => {
+            literal @ Operand::Literal(_) if matches!(self.peek().kind, TokenKind::Dot) => {
                 let at = self.inner_span(open);
                 self.literal_steps(literal, &at)
             }

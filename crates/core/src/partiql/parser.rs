@@ -7,7 +7,7 @@
 //! `ValidationException` strings verbatim, as measured; a parse failure
 //! carries the full message the engine will surface.
 
-use super::ast::Statement;
+use super::ast::{Operand, Statement};
 use super::lexer::{Token, TokenKind, WordClass, lex, word_class};
 use super::operand_types::unorderable_types;
 use super::{PARSE_ERROR_PREFIX, parse_error};
@@ -23,7 +23,7 @@ mod statements;
 mod terms;
 mod walk;
 
-pub use limits::{MAX_STATEMENT_LENGTH, statement_length_refusal};
+pub use limits::{MAX_STATEMENT_LENGTH, statement_length_refusal, too_many_operators};
 use limits::{Nest, Nesting};
 use operands::Brackets;
 use walk::Findings;
@@ -205,11 +205,20 @@ fn parse_attempt_into(
         return Some(Err(ParseError::well_formed("")));
     };
     let mut p = Parser {
+        lists: predicates::lists(&tokens),
+        signed_number_ends: operands::signed_number_ends(&tokens),
         tokens,
         pos: 0,
         next_param: 0,
         parameters: parameters.map(<[AttributeValue]>::len),
         parameter_types: parameters.map(unorderable_types).unwrap_or_default(),
+        parameter_not_numbers: parameters
+            .map(|values| {
+                (0..values.len())
+                    .map(|i| Operand::Parameter(i).not_a_number(values).is_some())
+                    .collect()
+            })
+            .unwrap_or_default(),
         refuse_exists: false,
         found: Findings::default(),
         select_list_call: None,
@@ -256,6 +265,12 @@ fn parse_attempt_into(
 #[allow(clippy::struct_excessive_bools)]
 struct Parser {
     tokens: Vec<Token>,
+    /// For each token, whether it opens a group that holds a comma of its own
+    /// (see [`predicates::lists`]).
+    lists: Vec<bool>,
+    /// For each token, where a signed number that starts there ends (see
+    /// [`operands::signed_number_ends`]).
+    signed_number_ends: Vec<Option<usize>>,
     pos: usize,
     next_param: usize,
     /// How many parameters the request gives, when the statement is parsed
@@ -264,6 +279,9 @@ struct Parser {
     /// For each parameter the request gives, its type code when an ordering
     /// operator refuses it (see [`operand_types::ordering_fault`]).
     parameter_types: Vec<Option<&'static str>>,
+    /// For each parameter the request gives, whether `+` and `-` refuse it
+    /// for its type (see [`Operand::not_a_number`]).
+    parameter_not_numbers: Vec<bool>,
     /// Whether the statement is an `EXISTS(SELECT ...)` that the request
     /// refuses (ExecuteStatement and BatchExecuteStatement).
     refuse_exists: bool,

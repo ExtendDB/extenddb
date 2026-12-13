@@ -79,7 +79,7 @@ impl Parser {
             return Err(self.term_error());
         };
         let word = word.to_ascii_lowercase();
-        let fallback = self.term_error();
+        let mut fallback = self.term_error();
         let next = self.nth_kind(1).cloned();
         match word.as_str() {
             // A prefix and two forms that take an expression first. A run of
@@ -88,7 +88,6 @@ impl Parser {
             // `CASE` words as it answers 100, measured 2026-11-24); the
             // answer is the last word's.
             "not" | "case" | "pivot" => {
-                let mut fallback = fallback;
                 self.bump();
                 while let TokenKind::Ident(w) = &self.peek().kind
                     && matches!(w.to_ascii_lowercase().as_str(), "not" | "case" | "pivot")
