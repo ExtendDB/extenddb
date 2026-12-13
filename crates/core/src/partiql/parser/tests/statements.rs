@@ -134,7 +134,11 @@ fn a_limit_is_an_unsupported_clause_only_after_a_select() {
         err("SELECT * FROM \"tbl\" WHERE pk = 'q' LIMIT"),
         wf("Unexpected term")
     );
-    // After any other statement a LIMIT is a token left over.
+    // After any other statement a LIMIT is a token left over, in
+    // ExecuteStatement and in BatchExecuteStatement and ExecuteTransaction,
+    // which parse with `parse_for_request` (measured 2026-12-13 in all three,
+    // ExecuteTransaction with `Validation failed in TransactStatements[0]: `
+    // before the text).
     let leftover = wf("Unexpected token after expression");
     for sql in [
         "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' LIMIT 1",
@@ -151,6 +155,8 @@ fn a_limit_is_an_unsupported_clause_only_after_a_select() {
     ] {
         let got = parse_for_execute_statement(sql, 0).unwrap_err().message;
         assert_eq!(got, leftover, "{sql}");
+        let got = parse_for_request(sql, 0).unwrap_err().message;
+        assert_eq!(got, leftover, "parse_for_request: {sql}");
     }
 }
 
