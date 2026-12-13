@@ -57,7 +57,16 @@
 //!   answer of `extenddb_engine::check_restore_table_name`: `TableName must
 //!   be at least 3 characters long and at most 255 characters long` when its
 //!   length in UTF-16 code units is outside 3 to 255, and the clauses at
-//!   `targetTableName` otherwise (measured 2026-11-20).
+//!   `targetTableName` otherwise. A top-level override member of another
+//!   JSON kind (`extenddb_engine::check_restore_override_kinds`) and a
+//!   `BackupArn` of another account (the cross-account refusal) are answered
+//!   before it (measured on 2026-11-20, 2026-11-21 and 2026-11-25, on
+//!   2026-12-03 for an account that exists, and on 2026-12-10 for
+//!   `VectorIndexOverride` and the entries of the index lists). The kind
+//!   check accepts a `ProvisionedThroughputOverride` list of two integers
+//!   and a `BillingModeOverride` object whose one key is `PROVISIONED` or
+//!   `PAY_PER_REQUEST` and whose value is null, which the service refuses
+//!   before the name (#1106).
 //! - A RestoreTableFromBackup `TargetTableName` that is neither a string nor
 //!   null: `SerializationException`, before the checks of the value of
 //!   `BackupArn` and of the overrides (measured 2026-11-20). A member of
@@ -87,6 +96,7 @@ use extenddb_core::error::DynamoDbError;
 use serde_json::Value;
 
 use crate::arn_gate::{self, PATTERN, in_pattern};
+use crate::authz_resource::cross_account;
 
 const MAP_KEYS_NAME: &str = "Map keys must satisfy constraint: \
     [Member must have length less than or equal to 255, \
@@ -138,6 +148,12 @@ pub(crate) fn check_table_name_chars(
             // length text before the member constraints, with the model's
             // bounds (measured on DynamoDB on 20 Nov 2026).
             check_name_member(target, "targetTableName").or_else(|_| {
+                extenddb_engine::check_restore_override_kinds(input)?;
+                // The cross-account refusal answers it, and `authorize_request`
+                // looks no table up before that refusal.
+                if cross_account::find(operation, input, account_id).is_some() {
+                    return Ok(());
+                }
                 let name = target.and_then(Value::as_str).unwrap_or_default();
                 extenddb_engine::check_restore_table_name(name, "targetTableName", (3, 255))
             })
@@ -296,13 +312,15 @@ fn bare_name_error(name: &str, location: &str) -> DynamoDbError {
 /// refuse. The sentence from `at 'requestItems'` onward is the service's; the
 /// offending key alone is rendered where the service renders the whole map.
 ///
-/// `BatchWriteItem` refuses a key for its account segment only when the
-/// segment carries U+0000; any other bad account segment is passed on to the
+/// `BatchWriteItem` refuses a `table/` ARN key for its account segment only
+/// when the segment carries U+0000; any other bad account segment is passed on to the
 /// cross-account answer for an account that does not exist, `Access is
 /// denied`. Measured 2026-11-06: a letter and 13 digits got `Access is denied`
 /// on every request, and U+0000 and 11 digits got either that or the map-key
 /// constraint from one request to the next. `BatchGetItem` refused all four
-/// here on every request.
+/// here on every request. A key of another resource type (`backup/`,
+/// `Table/`, `global-table/`) is always refused with the map-key text, as on
+/// main, whatever its account.
 fn check_request_items_keys(operation: &str, input: &Value) -> Result<(), DynamoDbError> {
     let Some(map) = input.get("RequestItems").and_then(Value::as_object) else {
         return Ok(());
@@ -314,8 +332,13 @@ fn check_request_items_keys(operation: &str, input: &Value) -> Result<(), Dynamo
         if key.starts_with("arn:") {
             let refused = match arn_gate::table_arn_fault(key) {
                 None => false,
+                // Only a table ARN that `arn::parse` reads goes on to the
+                // cross-account answer; a key of another resource type
+                // (`backup/`, `Table/`, `global-table/`) keeps this refusal.
                 Some(arn_gate::ArnFault::Account) if operation == "BatchWriteItem" => {
-                    extenddb_core::arn::fields(key).is_some_and(|f| f.account.contains('\u{0}'))
+                    extenddb_core::arn::parse(key).is_none()
+                        || extenddb_core::arn::fields(key)
+                            .is_some_and(|f| f.account.contains('\u{0}'))
                 }
                 Some(_) => true,
             };
@@ -737,6 +760,115 @@ mod tests {
         assert!(message("RestoreTableFromBackup", null).is_none());
     }
 
+    /// Measured on DynamoDB on 20, 21 and 25 Nov 2026, and on 10 Dec 2026 for
+    /// `VectorIndexOverride` and the entries of the index lists:
+    /// with a target name the gate refuses, an override member of another JSON
+    /// kind is answered first, and a `BackupArn` of another account is passed
+    /// on to the cross-account refusal. Any other override fault keeps the
+    /// name's answer. Each body has the caller's `BackupArn` unless the row
+    /// gives one. Only the type of a `SerializationException` is checked
+    /// (#1012).
+    #[test]
+    fn a_refused_restore_target_name_is_answered_after_the_types_and_the_account() {
+        let own =
+            "arn:aws:dynamodb:us-east-1:123456789012:table/t367name/backup/01700000000000-abcdef12";
+        let other = own.replace("123456789012", "111122223333");
+        let gsi = "GlobalSecondaryIndexOverride";
+        let pt = "ProvisionedThroughputOverride";
+        let sse = "SSESpecificationOverride";
+        let bm = "BillingModeOverride";
+        let vector = "VectorIndexOverride";
+        let ser = "SerializationException";
+        let len = "TableName must be at least 3 characters long and at most 255 characters long";
+        let rows = [
+            (json!({ "BackupArn": other }), "a*", "passed"),
+            (json!({ "BackupArn": other }), "a b", "passed"),
+            (json!({ "BackupArn": other }), "t\u{0}x", "passed"),
+            (json!({ "BackupArn": other, gsi: [{}] }), "a*", "passed"),
+            (json!({ "BackupArn": other, gsi: {} }), "a*", ser),
+            (json!({ "BackupArn": other, vector: 5 }), "a*", ser),
+            (json!({ "BackupArn": other, vector: {} }), "a*", ser),
+            (json!({ "BackupArn": other, gsi: [5] }), "a*", ser),
+            (
+                json!({ "BackupArn": other, "LocalSecondaryIndexOverride": [5] }),
+                "a*",
+                ser,
+            ),
+            (json!({ "BackupArn": other, vector: [5] }), "a*", ser),
+            (json!({ "BackupArn": other, gsi: [null] }), "a*", "passed"),
+            (
+                json!({ "BackupArn": other, "LocalSecondaryIndexOverride": [["li",
+                    [{ "AttributeName": "pk", "KeyType": "HASH" }],
+                    { "ProjectionType": "ALL" }]] }),
+                "a*",
+                ser,
+            ),
+            (
+                json!({ "BackupArn": other, gsi: [{ "IndexName": "gi",
+                    "KeySchema": [{ "AttributeName": "k", "KeyType": "FOO" }],
+                    "Projection": { "ProjectionType": "ALL" } }, 5] }),
+                "a*",
+                ser,
+            ),
+            (json!({ gsi: {} }), "a*", ser),
+            (json!({ gsi: {} }), "a b", ser),
+            (json!({ "LocalSecondaryIndexOverride": {} }), "a*", ser),
+            (json!({ sse: 5 }), "a*", ser),
+            (json!({ pt: "x" }), "a*", ser),
+            (json!({ "OnDemandThroughputOverride": 5 }), "a*", ser),
+            (json!({ vector: 5 }), "a*", ser),
+            (json!({ vector: {} }), "a*", ser),
+            (json!({ gsi: [5] }), "a*", ser),
+            (json!({ "LocalSecondaryIndexOverride": [5] }), "a*", ser),
+            (json!({ vector: [5] }), "a*", ser),
+            (json!({ bm: 5 }), "a*", ser),
+            (json!({ bm: "PAY", sse: 5 }), "a*", ser),
+            (json!({ bm: "PAY" }), "a*", len),
+            (json!({ bm: "PROVISIONED" }), "a*", len),
+            (
+                json!({ pt: { "ReadCapacityUnits": 0, "WriteCapacityUnits": 1 } }),
+                "a*",
+                len,
+            ),
+            (json!({ pt: {} }), "a*", len),
+            (
+                json!({ pt: { "ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1 } }),
+                "a*",
+                len,
+            ),
+            (json!({ gsi: [{}] }), "a*", len),
+            (
+                json!({ gsi: [{ "IndexName": "gi", "Projection": { "ProjectionType": "FOO" },
+                    "KeySchema": [{ "AttributeName": "k", "KeyType": "HASH" }] }] }),
+                "a*",
+                len,
+            ),
+            (json!({}), "a*", len),
+            (
+                json!({ bm: null, gsi: null, "LocalSecondaryIndexOverride": null, pt: null,
+                    "OnDemandThroughputOverride": null, sse: null, vector: null }),
+                "a*",
+                len,
+            ),
+            // A name inside the pattern is passed on to the later checks.
+            (json!({ gsi: {} }), "ab", "passed"),
+        ];
+        for (members, name, expected) in rows {
+            let mut input = json!({ "BackupArn": own, "TargetTableName": name });
+            for (member, value) in members.as_object().unwrap() {
+                input[member] = value.clone();
+            }
+            let answer =
+                match check_table_name_chars("RestoreTableFromBackup", &input, "123456789012") {
+                    Ok(()) => "passed".to_owned(),
+                    Err(DynamoDbError::SerializationException(_)) => ser.to_owned(),
+                    Err(DynamoDbError::ValidationException(m)) => m,
+                    Err(other) => panic!("unexpected error {other:?}"),
+                };
+            assert_eq!(answer, expected, "{input}");
+        }
+    }
+
     #[test]
     fn list_streams_checks_the_exclusive_start_stream_arn() {
         let own = "arn:aws:dynamodb:us-east-1:123456789012:table/t367name";
@@ -796,6 +928,30 @@ mod tests {
                 one(&k, "requestItems", arn_gate::MAP_KEYS_ARN),
                 "{op}"
             );
+        }
+    }
+
+    /// A key that is a `backup/` or `global-table/` ARN keeps the map-key
+    /// constraint; without the refusal the request would reach the engine and
+    /// answer `ResourceNotFoundException`.
+    #[test]
+    fn batch_keys_of_another_resource_type_keep_the_map_key_text() {
+        for key in [
+            "arn:aws:dynamodb:us-east-1:123456789012:backup/t367name",
+            "arn:aws:dynamodb::123456789012:global-table/t367name",
+            "arn:aws:dynamodb:us-east-1:123456789012:Table/t367name",
+            "arn:aws:dynamodb:us-east-1::backup/t367name",
+            "arn:aws:dynamodb:us-east-1::Table/t367name",
+            "arn:aws:dynamodb:::global-table/t367name",
+            "arn:aws:dynamodb:::backup/t367name",
+        ] {
+            for op in ["BatchGetItem", "BatchWriteItem"] {
+                assert_eq!(
+                    message(op, json!({ "RequestItems": { key: {} } })).unwrap(),
+                    one(key, "requestItems", arn_gate::MAP_KEYS_ARN),
+                    "{op} {key}"
+                );
+            }
         }
     }
 

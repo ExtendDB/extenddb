@@ -2040,6 +2040,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "url",
  "urlencoding",
  "uuid",
  "zeroize",

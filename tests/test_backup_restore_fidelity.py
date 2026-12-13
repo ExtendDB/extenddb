@@ -1603,6 +1603,75 @@ def test_list_backups_filters_on_backup_type_and_time_range(dynamodb_client):
         _cleanup(client, None, source)
 
 
+def test_list_backups_bad_limit_and_bad_type_lists_both_clauses(
+    dynamodb_client_no_validation,
+):
+    """Limit out of range and a BackupType outside the set are two faults, and
+    the service lists the limit clause first (issue #1843). The SDK refuses
+    `Limit=0` before sending, so the client has parameter validation off."""
+    enum_clause = (
+        "Value 'BAD' at 'backupType' failed to satisfy constraint: "
+        "Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+    )
+    for limit, clause in (
+        (
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            101,
+            "Value '101' at 'limit' failed to satisfy constraint: "
+            "Member must have value less than or equal to 100",
+        ),
+    ):
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client_no_validation.list_backups(BackupType="BAD", Limit=limit)
+        error = exc_info.value.response["Error"]
+        assert error["Code"] == "ValidationException"
+        assert error["Message"] == f"2 validation errors detected: {clause}; {enum_clause}"
+
+
+@pytest.mark.parametrize(
+    "backup_type,limit,clause",
+    [
+        (
+            "",
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            "user",
+            -1,
+            "Value '-1' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            "user",
+            2147483647,
+            "Value '2147483647' at 'limit' failed to satisfy constraint: "
+            "Member must have value less than or equal to 100",
+        ),
+    ],
+    ids=["empty-type-limit-0", "lower-case-type-limit-minus-1", "lower-case-type-limit-int-max"],
+)
+def test_list_backups_other_bad_types_and_limits_list_both_clauses(
+    dynamodb_client_no_validation, backup_type, limit, clause
+):
+    """Every string outside the set joins the limit clause, and so do the
+    limits -1 and 2147483647."""
+    with pytest.raises(ClientError) as exc_info:
+        dynamodb_client_no_validation.list_backups(BackupType=backup_type, Limit=limit)
+    error = exc_info.value.response["Error"]
+    assert error["Code"] == "ValidationException"
+    assert error["Message"] == (
+        f"2 validation errors detected: {clause}; "
+        f"Value '{backup_type}' at 'backupType' failed to satisfy constraint: "
+        "Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+    )
+
+
 def _simple_source(client, name: str, **extra) -> None:
     client.create_table(
         TableName=name,
@@ -1993,10 +2062,12 @@ def test_vector_table_backup_refused_in_catalog_and_restored_from_store(dynamodb
     CREATING, DescribeBackup reaches AVAILABLE with the table's features,
     ListBackups lists it, and RestoreTableFromBackup of it restores the
     table with its vector index: the response is CREATING with a
-    RestoreSummary, the target reaches ACTIVE, DescribeTable shows the
-    vector index ACTIVE, and SearchVectors on it answers the item. The test
-    fails rather than accept either outcome when the variable is unset (the
-    fixture fails first), and prints which branch ran.
+    RestoreSummary and the vector index with no IndexStatus, as the service
+    answers (measured in us-east-1 on 2026-12-12), the target reaches
+    ACTIVE, DescribeTable shows the vector index ACTIVE, and SearchVectors
+    on it answers the item. The test fails rather than accept either
+    outcome when the variable is unset (the fixture fails first), and
+    prints which branch ran.
     """
     from test_vector_index_query_scan import _error_message, _signed_post
 
@@ -2086,6 +2157,7 @@ def test_vector_table_backup_refused_in_catalog_and_restored_from_store(dynamodb
         assert table["TableStatus"] == "CREATING", table
         assert table["RestoreSummary"]["SourceBackupArn"] == backup_arn, table
         assert table["RestoreSummary"]["RestoreInProgress"] is True, table
+        assert [v.get("IndexStatus") for v in table["VectorIndexes"]] == [None], table
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
         desc = _signed_post("DescribeTable", {"TableName": restored}).json()["Table"]
         assert "RestoreSummary" not in desc, desc
@@ -2351,12 +2423,62 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
             {"BackupArn": missing, "TargetTableName": 5, "BillingModeOverride": "X"},
         ):
             cases.append(("RestoreTableFromBackup", body, serialization))
+        # With a TargetTableName outside the pattern, an override member of another JSON
+        # kind and a BackupArn of another account are answered first, and any other
+        # override fault after the name (measured 20 Nov 2026, on 25 Nov 2026 for
+        # OnDemandThroughputOverride, and on 10 Dec 2026 for VectorIndexOverride and the
+        # entries of the index lists). The SerializationException texts differ (#1012).
+        denied = "Access is denied"
+        for members, name, expected in (
+            ({"BackupArn": foreign}, "a*", denied),
+            ({"BackupArn": foreign}, "a b", denied),
+            ({"BackupArn": foreign}, "t\x00x", denied),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [{}]}, "a*", denied),
+            ({"BackupArn": foreign, "VectorIndexOverride": 5}, "a*", serialization),
+            ({"BackupArn": foreign, "VectorIndexOverride": {}}, "a*", serialization),
+            ({"VectorIndexOverride": 5}, "a*", serialization),
+            ({"VectorIndexOverride": {}}, "a*", serialization),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [5]}, "a*", serialization),
+            ({"BackupArn": foreign, "LocalSecondaryIndexOverride": [5]}, "a*", serialization),
+            ({"BackupArn": foreign, "VectorIndexOverride": [5]}, "a*", serialization),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [None]}, "a*", denied),
+            ({"BackupArn": foreign, "LocalSecondaryIndexOverride": [[
+                "li", [{"AttributeName": "pk", "KeyType": "HASH"}], {"ProjectionType": "ALL"}]]},
+             "a*", serialization),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [{
+                "IndexName": "gi", "KeySchema": [{"AttributeName": "k", "KeyType": "FOO"}],
+                "Projection": {"ProjectionType": "ALL"}}, 5]}, "a*", serialization),
+            ({"GlobalSecondaryIndexOverride": [5]}, "a*", serialization),
+            ({"LocalSecondaryIndexOverride": [5]}, "a*", serialization),
+            ({"VectorIndexOverride": [5]}, "a*", serialization),
+            ({"GlobalSecondaryIndexOverride": {}}, "a*", serialization),
+            ({"GlobalSecondaryIndexOverride": {}}, "a b", serialization),
+            ({"LocalSecondaryIndexOverride": {}}, "a*", serialization),
+            ({"SSESpecificationOverride": 5}, "a*", serialization),
+            ({"ProvisionedThroughputOverride": "x"}, "a*", serialization),
+            ({"OnDemandThroughputOverride": 5}, "a*", serialization),
+            ({"BillingModeOverride": 5}, "a*", serialization),
+            ({"BillingModeOverride": "PAY"}, "a*", length),
+            ({"BillingModeOverride": "PROVISIONED"}, "a*", length),
+            ({"GlobalSecondaryIndexOverride": [{}]}, "a*", length),
+            ({"GlobalSecondaryIndexOverride": [{
+                "IndexName": "gi", "KeySchema": [{"AttributeName": "k", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "FOO"}}]}, "a*", length),
+            ({"ProvisionedThroughputOverride": {}}, "a*", length),
+            ({"ProvisionedThroughputOverride": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1}},
+             "a*", length),
+        ):
+            cases.append(("RestoreTableFromBackup",
+                          {"BackupArn": missing, **members, "TargetTableName": name}, expected))
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
             code, message = _error(resp)
             if expected == serialization:
                 assert code == serialization, (operation, body, resp.text)
+                continue
+            if expected == denied:
+                assert (code, message) == ("AccessDeniedException", denied), (body, resp.text)
                 continue
             assert code == "ValidationException", (operation, body, resp.text)
             if _is_real_dynamodb() and " detected: " in expected:

@@ -11,10 +11,35 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["partiql", "search-inequality-filters"]
+default = ["backup", "partiql", "search-inequality-filters"]
+# The store-backed backup subsystem (`backup` in src/lib.rs): CreateBackup,
+# DescribeBackup, DeleteBackup and RestoreTableFromBackup, the backup jobs,
+# the store identity, sync and maintenance, and the `BackupRuntime` of the
+# `OperationContext::backup` field those operations read. It takes
+# extenddb-backup-store, which pins the AWS SDK crates exactly (see the
+# workspace Cargo.toml), and tokio-util and bytes. Off wasm32 only: the
+# wasm32 build never compiles it, and refuses those four operations with a
+# ValidationException whatever its features. With this off, a native build
+# does not know those four operations, as a build without `partiql` does
+# not know the PartiQL operations: `check_operation` and `dispatch` answer
+# them with an UnknownOperationException whose message names this feature.
+# ListBackups and the point-in-time recovery requests, which read no store,
+# are served as with it on. ListBackups also lists the backups in a catalog
+# that a build with this feature wrote, and no request of a build without
+# it can describe, delete or restore them. With this off,
+# `OperationContext::backup` stays and holds a `BackupRuntime` with no store
+# (src/backup_off.rs) whose `new(max_concurrent_jobs)` has the signature of
+# the subsystem's, so a crate whose `OperationContext` literal sets
+# `backup` with `BackupRuntime::new` compiles whether or not another crate
+# of its build turns this on; every other item of the subsystem exists
+# only with this on. A crate that runs `dispatch` over a storage engine of
+# its own and builds a newer AWS SDK can take this crate with
+# `default-features = false`; docs/versioning.md does not cover this
+# crate's API.
+backup = ["dep:extenddb-backup-store", "dep:tokio-util", "dep:bytes"]
 # Kill-point pauses in the backup job (`EXTENDDB_BACKUP_PAUSE`), for the
 # binary-level crash tests; never enabled in a release build.
-backup-test-hooks = []
+backup-test-hooks = ["backup"]
 # PartiQL surface (ExecuteStatement, BatchExecuteStatement, ExecuteTransaction),
 # a pure translation over the existing data-plane handlers. Removable: with this
 # off, the three operations are not known and the server answers them with
@@ -47,21 +72,23 @@ web-time = { workspace = true }
 
 # Native only. extenddb-backup-store (the S3 and filesystem backup store),
 # tokio-util and bytes are used only by the store-backed backup subsystem
-# (`backup` in lib.rs), which is compiled only off wasm32, as are the
-# import/export file I/O (`files` in import_export.rs) and `private_fs`, which
-# use tokio's `fs`. The workspace tokio enables `full`, whose `net` feature
-# pulls in mio, and mio does not build for wasm32, which keeps
-# extenddb-backup-store off that target as well; the wasm32 build takes the
-# tokio entry below instead.
+# (`backup` in lib.rs), which is compiled only with the `backup` feature and
+# off wasm32, so the three are optional and that feature turns them on. The
+# import/export file I/O (`files` in import_export.rs) and `private_fs`,
+# which use tokio's `fs`, are compiled off wasm32 with or without the
+# feature. The workspace tokio enables `full`, whose `net` feature pulls in
+# mio, and mio does not build for wasm32, which keeps extenddb-backup-store
+# off that target as well; the wasm32 build takes the tokio entry below
+# instead.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-extenddb-backup-store = { workspace = true }
+extenddb-backup-store = { workspace = true, optional = true }
 tokio = { workspace = true }
 # `TaskTracker` for the backup jobs the server drains at shutdown;
 # `StreamReader` and `SyncIoBridge` for the restore's in-place decode of a
 # store object on the blocking pool.
-tokio-util = { workspace = true, features = ["rt", "io", "io-util"] }
+tokio-util = { workspace = true, features = ["rt", "io", "io-util"], optional = true }
 # The chunks the backup writer hands to the upload (`backup/job/writer.rs`).
-bytes = { workspace = true }
+bytes = { workspace = true, optional = true }
 
 # The workspace `full` tokio feature pulls in `mio` (networking), which has no
 # wasm32 target. The engine's own wasm32 code names one tokio item,
@@ -82,6 +109,8 @@ tracing-subscriber = { workspace = true }
 
 # The filesystem store opened without the ancestor rule, for the backup tests
 # that run on a real store root (`FilesystemStore::open_without_ancestor_rule`).
+# Those tests need the `backup` feature; a dev-dependency cannot be optional,
+# so a test build without the feature compiles this crate unused.
 # By path with no version, so the published manifest leaves it out.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 extenddb-backup-store = { path = "../backup-store", features = ["test-util"] }
