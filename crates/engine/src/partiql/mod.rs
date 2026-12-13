@@ -212,6 +212,18 @@ fn translation_context(ctx: &OperationContext) -> OperationContext {
     }
 }
 
+/// `ctx` with a condition function refused as an operand, as in an
+/// expression a caller writes.
+fn classic_operands_context(ctx: &OperationContext) -> OperationContext {
+    OperationContext {
+        limits: Arc::new(LimitsConfig {
+            condition_function_operands: false,
+            ..LimitsConfig::clone(&ctx.limits)
+        }),
+        ..snapshot::context_with_key_info(ctx, ctx.authorized_key_info.clone())
+    }
+}
+
 /// The parsed fields of a single-statement request, shared by the SELECT and
 /// write executors.
 pub(crate) struct SingleRequest {
@@ -485,8 +497,6 @@ mod tests {
         let translated = translation_limits(&classic);
         assert_eq!(translated.max_expression_length_bytes, 131_072);
         assert_eq!(translated.max_expression_tokens, 131_072);
-        assert!(translated.condition_function_operands);
-        assert!(!classic.condition_function_operands);
         // The other limits are the caller's.
         assert_eq!(
             translated.max_expression_depth,
@@ -496,6 +506,14 @@ mod tests {
             translated.max_attribute_name_bytes,
             classic.max_attribute_name_bytes
         );
+    }
+
+    #[test]
+    fn only_a_translated_condition_takes_a_condition_function_as_an_operand() {
+        let classic = LimitsConfig::default();
+        let translated = translation_limits(&classic);
+        assert!(!classic.condition_function_operands);
+        assert!(translated.condition_function_operands);
     }
 
     #[test]

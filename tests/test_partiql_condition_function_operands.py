@@ -12,23 +12,32 @@ a statement with such a call in ``=``, ``<>`` or ``IN``. It runs one in a
 SELECT, in an UPDATE or DELETE condition, in BatchExecuteStatement and in
 ExecuteTransaction, also in an ``EXISTS(SELECT ...)`` member. ``<``, ``>=``
 and ``BETWEEN`` refuse the call as a BOOL operand. The call gets the checks of
-a condition first: its operand count, its document path and its operand types.
+a condition first: its operand count, its document path, a repeated first
+operand and its operand types.
+
+In a SELECT the service reads ``begins_with`` of the sort key as the sort key
+condition wherever it stands, and the items it returns are not the ones the
+BOOL of the call selects. ExtendDB refuses a call with a key attribute as an
+argument there, as it refuses every call as an operand of a classic
+expression.
 
 Dual-target: identical assertions run against real DynamoDB and against an
 ExtendDB server (selected by EXTENDDB_TEST_ENDPOINT, see conftest). The
-service gave every expected value in us-east-1 on 2026-12-12. The client, the
-table and the helpers come from ``test_partiql_forms``.
+service gave every expected value in us-east-1 on 2026-12-12 and 2026-12-13.
+The client, the tables and the helpers come from ``test_partiql_forms``.
 """
 
 from __future__ import annotations
 
 import pytest
+from botocore.exceptions import ClientError
 
 from test_partiql_forms import (  # noqa: F401 (the fixtures are used by name)
     _exec,
     _get,
     _refusal,
     _txn_refusal,
+    ctable,
     dynamodb_client,
     htable,
 )
@@ -50,6 +59,18 @@ OPERAND_COUNT = (
     "operator or function: {}, number of operands: {}"
 )
 CHECK_FAILED = ("ConditionalCheckFailedException", "The conditional request failed")
+REPEAT = (
+    "The first operand must be distinct from the remaining operands for this operator or "
+    "function; operator: {}, first operand: {}"
+)
+REPEAT_ITEM = {
+    "a": {"S": "q"},
+    "b": {"BOOL": True},
+    "m": {"M": {"k": {"S": "q"}}},
+    "l": {"L": [{"S": "q"}]},
+}
+NOT_ALLOWED = "The function is not allowed to be used this way in an expression; function: {}"
+KEY_FILTER = "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
 
 
 @pytest.fixture(scope="module")
@@ -80,7 +101,10 @@ def fvtable(dynamodb_client, htable):
         ("b IN [attribute_exists(a), 'x']" + OF_FV, ["fv-1", "fv-2", "fv-4"]),
         ("pk = 'fv-1' AND b = attribute_exists(a)", ["fv-1"]),
         ("pk = 'fv-3' AND b = attribute_exists(a)", []),
+        ("b = contains(a, size(a))" + OF_FV, ["fv-2", "fv-3"]),
         ("pk < attribute_exists(a)", ("ValidationException", BOOL_OPERAND.format("<"))),
+        ("n <= attribute_exists(a)", ("ValidationException", BOOL_OPERAND.format("<="))),
+        ("n > contains(a, 'x')", ("ValidationException", BOOL_OPERAND.format(">"))),
         ("pk >= begins_with(a, 'x')", ("ValidationException", BOOL_OPERAND.format(">="))),
         (
             "n BETWEEN attribute_not_exists(a) AND 10",
@@ -214,3 +238,159 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
     reasons = [reason["Code"] for reason in response["CancellationReasons"]]
     assert (error["Code"], error["Message"], reasons) == refusal
     assert _get(dynamodb_client, htable, target) == {"pk": {"S": target}}
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        (
+            "DELETE FROM \"{t}\" WHERE pk = '{k}' AND b = contains(a, a)",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND b = contains(a, a)",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND b = begins_with(a, a)",
+            REPEAT.format("begins_with", "[a]"),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND b IN [contains(a, a)]",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND b <> attribute_type(zz, zz)",
+            REPEAT.format("attribute_type", "[zz]"),
+        ),
+        (
+            "DELETE FROM \"{t}\" WHERE pk = '{k}' AND b <> begins_with(zz, zz)",
+            REPEAT.format("begins_with", "[zz]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = contains(m.k, m.k)",
+            REPEAT.format("contains", "[m, k]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = contains(a[0], a[0])",
+            REPEAT.format("contains", "[a, [0]]"),
+        ),
+        ("SELECT * FROM \"{t}\" WHERE b = contains(a, a)", REPEAT.format("contains", "[a]")),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND NOT (b = contains(a, a))",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' OR b <> contains(a, a)",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = attribute_type(a, a)",
+            REPEAT.format("attribute_type", "[a]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b IN [b, contains(a, a)]",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND c < contains(a, a)",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND n BETWEEN contains(a, a) AND 10",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = contains(a, a) "
+            "AND c < attribute_exists(x)",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = contains(a, a) AND begins_with(c, 1)",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND c < attribute_exists(x) "
+            "AND b = contains(a, a)",
+            BOOL_OPERAND.format("<"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND d = d AND b = contains(a, a)",
+            REPEAT.format("=", "[d]"),
+        ),
+        (
+            "SELECT * FROM \"{t}-none\" WHERE pk = '{k}' AND b = contains(a, a)",
+            REPEAT.format("contains", "[a]"),
+        ),
+    ],
+)
+def test_a_repeated_first_operand_of_a_call_operand_is_refused(
+    dynamodb_client, htable, statement, message
+):
+    item = {"pk": {"S": "fr-w"}, **REPEAT_ITEM}
+    dynamodb_client.put_item(TableName=htable, Item=item)
+    statement = statement.format(t=htable, k="fr-w")
+    assert _refusal(dynamodb_client, statement) == ("ValidationException", message)
+    assert _get(dynamodb_client, htable, "fr-w") == item
+
+
+def test_a_repeated_first_operand_of_a_call_operand_in_a_transaction_and_a_batch(
+    dynamodb_client, htable
+):
+    item = {"pk": {"S": "fr-tb"}, **REPEAT_ITEM}
+    dynamodb_client.put_item(TableName=htable, Item=item)
+    where = "WHERE pk = 'fr-tb' AND b = contains(a, a)"
+    update = f"UPDATE \"{htable}\" SET c = 1 {where}"
+    exists = f"EXISTS(SELECT * FROM \"{htable}\" {where})"
+    message = REPEAT.format("contains", "[a]")
+    for statements in ([update], [exists, f"UPDATE \"{htable}\" SET c = 1 WHERE pk = 'fr-tb'"]):
+        error = _txn_refusal(dynamodb_client, [{"Statement": s} for s in statements])["Error"]
+        assert (error["Code"], error["Message"]) == (
+            "ValidationException",
+            "Validation failed in TransactStatements[0]: " + message,
+        )
+    for statement in (update, f"SELECT * FROM \"{htable}\" {where}"):
+        resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+        assert resp["Responses"][0]["Error"] == {"Code": "ValidationError", "Message": message}
+    assert _get(dynamodb_client, htable, "fr-tb") == item
+
+
+@pytest.fixture(scope="module")
+def fktable(dynamodb_client, ctable):
+    """ctable holding fk-p/s1 with a true b, and fk-p/s2 and fk-p/s3 with a false b."""
+    for sk, b in (("s1", True), ("s2", False), ("s3", False)):
+        dynamodb_client.put_item(
+            TableName=ctable, Item={"pk": {"S": "fk-p"}, "sk": {"S": sk}, "b": {"BOOL": b}}
+        )
+    return ctable
+
+
+# The service's answer, or the refusal of a call as an operand. Each other
+# set of items is wrong: the call as a BOOL selects s2 and s3 for the first
+# row, s3 for the second and the fourth, and s1 and s2 for the third.
+@pytest.mark.parametrize(
+    ("condition", "service"),
+    [
+        ("b = begins_with(sk, 's1')", ["s1"]),
+        ("b = begins_with(sk, 's2')", []),
+        ("b <> begins_with(sk, 's2')", []),
+        ("b IN [begins_with(sk, 's2')]", ("ValidationException", KEY_FILTER)),
+    ],
+)
+def test_begins_with_of_the_sort_key_as_an_operand_returns_no_other_items(
+    dynamodb_client, fktable, condition, service
+):
+    statement = f"SELECT * FROM \"{fktable}\" WHERE pk = 'fk-p' AND {condition}"
+    try:
+        resp = _exec(dynamodb_client, statement, ConsistentRead=True)
+    except ClientError as exc:
+        error = exc.response["Error"]
+        answer = (error["Code"], error["Message"])
+    else:
+        answer = sorted(item["sk"]["S"] for item in resp["Items"])
+    assert answer in (service, ("ValidationException", NOT_ALLOWED.format("begins_with")))
+
+
+def test_a_key_attribute_compared_with_a_call_is_refused_in_the_filter(dynamodb_client, fktable):
+    statement = f"SELECT * FROM \"{fktable}\" WHERE pk = 'fk-p' AND sk = attribute_exists(a)"
+    assert _refusal(dynamodb_client, statement) == ("ValidationException", KEY_FILTER)
