@@ -43,33 +43,13 @@ inputs:
   signer-workflows:
     description: 'Pipe-separated signing-workflow basenames whose keyless signature is accepted for THIS image tier, e.g. release-image|sign-image for a backend image or release-dev-image|sign-image for the dev image'
     required: true
-  cosign-version:
-    description: 'Pinned cosign version (NOT preinstalled on GitHub runners)'
-    default: v3.1.3
-  cosign-sha256:
-    description: 'SHA-256 of the pinned cosign-linux-amd64 binary'
-    default: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
 
 runs:
   using: composite
   steps:
-    # cosign is NOT in the ubuntu-24.04 runner image (skopeo is), and even
-    # if it were, verify semantics are version-sensitive — install pinned.
-    - name: Install pinned cosign (checksum-verified; skipped when present)
-      shell: bash
-      env:
-        COSIGN_VERSION: ${{ inputs.cosign-version }}
-        COSIGN_SHA256: ${{ inputs.cosign-sha256 }}
-      run: |
-        set -euo pipefail
-        if command -v cosign >/dev/null && [[ "$(cosign version 2>/dev/null | awk '/GitVersion/{print $2}')" == "$COSIGN_VERSION" ]]; then
-          exit 0
-        fi
-        curl -sSfL -o /tmp/cosign \
-          "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
-        echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum --check --strict
-        sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
-        cosign version
+    # skopeo is in the ubuntu-24.04 runner image; cosign is not.
+    - name: Install pinned cosign
+      uses: ./.github/actions/install-cosign
 
     - name: Promote ${{ inputs.dst-repo }} to ${{ inputs.version }}
       shell: bash
@@ -158,6 +138,12 @@ runs:
         # image, and the reverse. A key-signed artifact from before the keyless
         # cutover does not verify here; promoting one through this path is not
         # supported.
+        # The identity alone does not prove the run belonged to this
+        # repository. Any public repository can call a public reusable
+        # workflow, and the certificate's SAN names the called file, in the
+        # repository that stores it, at its ref. The certificate records the
+        # repository the run belonged to in a separate extension, which
+        # --certificate-github-workflow-repository checks.
         # Fail closed on a malformed caller value before it reaches the regex.
         [[ "$SIGNER_WORKFLOWS" =~ ^[a-z0-9-]+(\|[a-z0-9-]+)*$ ]] \
           || { echo "::error::signer-workflows must be pipe-separated workflow basenames"; exit 1; }
@@ -166,6 +152,7 @@ runs:
           --certificate-identity-regexp "$IDENTITY_RE" \
           --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
           --certificate-github-workflow-trigger workflow_dispatch \
+          --certificate-github-workflow-repository 'ExtendDB/extenddb' \
           "${DST}@${DIGEST}" >/dev/null
 
         # --- 2. version tag: immutable, idempotent on the identical digest ---

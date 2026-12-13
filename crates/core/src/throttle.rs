@@ -97,9 +97,10 @@ impl TokenBucket {
         if old_max > 0.0 {
             // A positive balance keeps its share of the burst window. A debt
             // (the balance below zero that an operation larger than the
-            // balance leaves) keeps its token count and is repaid at the new
-            // rate.
-            if self.tokens > 0.0 {
+            // balance leaves) keeps its token count when the rate rises, so
+            // the new rate repays it sooner; when the rate falls it is scaled
+            // with the rate, so it is repaid in the time the old rate needed.
+            if self.tokens > 0.0 || self.max_tokens < old_max {
                 self.tokens = (self.tokens / old_max * self.max_tokens).min(self.max_tokens);
             }
         } else {
@@ -117,12 +118,6 @@ pub struct TableThroughput {
     pub wcu: f64,
     /// Whether this is an on-demand table.
     pub on_demand: bool,
-    /// Whether the read rate is an `OnDemandThroughput` cap set on the table
-    /// rather than the default on-demand ceiling. The service names the limit
-    /// differently on a throttle (`MaxOnDemandThroughputExceeded`).
-    pub read_capped: bool,
-    /// Whether the write rate is an `OnDemandThroughput` cap.
-    pub write_capped: bool,
 }
 
 impl TableThroughput {
@@ -134,8 +129,6 @@ impl TableThroughput {
             rcu: rcu as f64,
             wcu: wcu as f64,
             on_demand: false,
-            read_capped: false,
-            write_capped: false,
         }
     }
 
@@ -146,34 +139,6 @@ impl TableThroughput {
             rcu: ON_DEMAND_DEFAULT_RCU,
             wcu: ON_DEMAND_DEFAULT_WCU,
             on_demand: true,
-            read_capped: false,
-            write_capped: false,
-        }
-    }
-
-    /// Create throughput config for an on-demand table whose
-    /// `OnDemandThroughput` caps are set. A cap that is absent or not positive
-    /// (the service uses `-1` to remove one) keeps the default ceiling for
-    /// that direction, and only the capped direction reports the caps limit
-    /// on a throttle.
-    #[must_use]
-    #[allow(clippy::cast_precision_loss)] // request-unit caps are small enough for f64
-    pub fn on_demand_capped(
-        max_read_request_units: Option<i64>,
-        max_write_request_units: Option<i64>,
-    ) -> Self {
-        let cap = |units: Option<i64>, default: f64| match units {
-            Some(n) if n > 0 => (n as f64, true),
-            _ => (default, false),
-        };
-        let (rcu, read_capped) = cap(max_read_request_units, ON_DEMAND_DEFAULT_RCU);
-        let (wcu, write_capped) = cap(max_write_request_units, ON_DEMAND_DEFAULT_WCU);
-        Self {
-            rcu,
-            wcu,
-            on_demand: true,
-            read_capped,
-            write_capped,
         }
     }
 }
@@ -200,12 +165,10 @@ struct TableBuckets {
     /// Billing mode the table was registered with; carried into the
     /// [`ThrottleCause`] so the server can name the limit the service would.
     on_demand: bool,
-    /// Whether each rate is an `OnDemandThroughput` cap.
-    read_capped: bool,
-    write_capped: bool,
 }
 
-/// Account-level aggregate bucket pair.
+/// A read and write bucket pair with no billing mode: the account
+/// aggregate, and each partition key value of a table.
 struct AccountBuckets {
     read: TokenBucket,
     write: TokenBucket,
@@ -238,14 +201,11 @@ impl ThrottleResult {
 /// this cause and the table's billing mode onto that vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThrottleCause {
-    /// The table's own bucket: its provisioned capacity, the default ceiling
-    /// of an on-demand table, or an `OnDemandThroughput` cap set on one.
+    /// The table's own bucket: its provisioned capacity or the default
+    /// ceiling of an on-demand table.
     Table {
         /// Whether the table is billed on demand.
         on_demand: bool,
-        /// Whether the rate of the bucket that refused (read or write) is an
-        /// `OnDemandThroughput` cap.
-        capped: bool,
     },
     /// The per-partition-key bucket (a hot key).
     Partition {
@@ -264,7 +224,7 @@ pub enum ThrottleCause {
 /// for `TokenBucket`, we use the write lock for all operations).
 pub struct ThrottleManager {
     tables: RwLock<HashMap<TableKey, TableBuckets>>,
-    partitions: RwLock<HashMap<PartitionKey, TableBuckets>>,
+    partitions: RwLock<HashMap<PartitionKey, AccountBuckets>>,
     accounts: RwLock<HashMap<String, AccountBuckets>>,
     account_rcu_limit: f64,
     account_wcu_limit: f64,
@@ -312,8 +272,6 @@ impl ThrottleManager {
             existing.read.update_rate(throughput.rcu);
             existing.write.update_rate(throughput.wcu);
             existing.on_demand = throughput.on_demand;
-            existing.read_capped = throughput.read_capped;
-            existing.write_capped = throughput.write_capped;
         } else {
             tables.insert(
                 key,
@@ -321,8 +279,6 @@ impl ThrottleManager {
                     read: TokenBucket::new(throughput.rcu),
                     write: TokenBucket::new(throughput.wcu),
                     on_demand: throughput.on_demand,
-                    read_capped: throughput.read_capped,
-                    write_capped: throughput.write_capped,
                 },
             );
         }
@@ -394,16 +350,10 @@ impl ThrottleManager {
             if let Some(buckets) = tables.get_mut(&key) {
                 on_demand = buckets.on_demand;
                 if is_read && !buckets.read.has_capacity(now) {
-                    return ThrottleResult::ThrottledRead(ThrottleCause::Table {
-                        on_demand,
-                        capped: buckets.read_capped,
-                    });
+                    return ThrottleResult::ThrottledRead(ThrottleCause::Table { on_demand });
                 }
                 if is_write && !buckets.write.has_capacity(now) {
-                    return ThrottleResult::ThrottledWrite(ThrottleCause::Table {
-                        on_demand,
-                        capped: buckets.write_capped,
-                    });
+                    return ThrottleResult::ThrottledWrite(ThrottleCause::Table { on_demand });
                 }
             }
         }
@@ -417,12 +367,9 @@ impl ThrottleManager {
                 table_name: table_name.to_owned(),
                 partition_value: pv.to_owned(),
             };
-            let buckets = partitions.entry(pk).or_insert_with(|| TableBuckets {
+            let buckets = partitions.entry(pk).or_insert_with(|| AccountBuckets {
                 read: TokenBucket::new(PARTITION_RCU_LIMIT),
                 write: TokenBucket::new(PARTITION_WCU_LIMIT),
-                on_demand,
-                read_capped: false,
-                write_capped: false,
             });
             let cause = ThrottleCause::Partition { on_demand };
             if is_read && !buckets.read.has_capacity(now) {
@@ -498,14 +445,9 @@ impl ThrottleManager {
                 table_name: table_name.to_owned(),
                 partition_value: pv.to_owned(),
             };
-            let buckets = partitions.entry(pk).or_insert_with(|| TableBuckets {
+            let buckets = partitions.entry(pk).or_insert_with(|| AccountBuckets {
                 read: TokenBucket::new(PARTITION_RCU_LIMIT),
                 write: TokenBucket::new(PARTITION_WCU_LIMIT),
-                // Partition buckets take their limits from the constants; the
-                // billing mode is read from the table's bucket at check time.
-                on_demand: false,
-                read_capped: false,
-                write_capped: false,
             });
             if read_units > 0.0 {
                 buckets.read.consume(read_units, now);
@@ -599,10 +541,7 @@ mod tests {
         mgr.consume("acct", "tbl", 2.0, 0.0);
         assert_eq!(
             mgr.check_capacity("acct", "tbl", true, false),
-            ThrottleResult::ThrottledRead(ThrottleCause::Table {
-                on_demand: false,
-                capped: false,
-            })
+            ThrottleResult::ThrottledRead(ThrottleCause::Table { on_demand: false })
         );
     }
 
@@ -613,10 +552,7 @@ mod tests {
         mgr.consume("acct", "tbl", 0.0, 2.0);
         assert_eq!(
             mgr.check_capacity("acct", "tbl", false, true),
-            ThrottleResult::ThrottledWrite(ThrottleCause::Table {
-                on_demand: false,
-                capped: false,
-            })
+            ThrottleResult::ThrottledWrite(ThrottleCause::Table { on_demand: false })
         );
     }
 
@@ -665,6 +601,8 @@ mod tests {
         let mut bucket = TokenBucket::new(100.0);
         assert_eq!(bucket.max_tokens, 100.0 * BURST_SECONDS);
         bucket.update_rate(200.0);
+        // One second of the old rate becomes one second of the new rate.
+        assert_eq!(bucket.tokens, 200.0);
         assert_eq!(bucket.max_tokens, 200.0 * BURST_SECONDS);
         assert_eq!(bucket.refill_rate, 200.0);
     }

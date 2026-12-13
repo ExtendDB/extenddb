@@ -36,6 +36,18 @@ pub async fn handle_batch_get_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    batch_get_item(body, ctx, &mut BTreeMap::new()).await
+}
+
+/// [`handle_batch_get_item`], adding the read throttle events of each table,
+/// by catalog name, to `throttled_tables` (`read_throttle_events`). A 200
+/// moves them to `DispatchMetrics::throttled_tables`; a batch whose every key
+/// was throttled answers the throttle error and leaves them there.
+pub(crate) async fn batch_get_item(
+    body: Value,
+    ctx: &OperationContext,
+    throttled_tables: &mut BTreeMap<String, u32>,
+) -> Result<DispatchResult, DynamoDbError> {
     let input: BatchGetItemInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
@@ -179,11 +191,15 @@ pub async fn handle_batch_get_item(
     // instead (API Reference; documented, not reached in the sample).
     let mut unprocessed_keys: HashMap<String, KeysAndAttributes> = HashMap::new();
     let mut first_throttle: Option<DynamoDbError> = None;
-    let mut throttled_tables: BTreeMap<String, u32> = BTreeMap::new();
+    let mut throttled_keys: usize = 0;
     let mut total_rcu: f64 = 0.0;
     let mut total_pre_proj_bytes: usize = 0;
     let mut returned_count: u64 = 0;
-    let mut per_table_rcu: HashMap<String, f64> = HashMap::new();
+    // Keyed by table name so ConsumedCapacity lists the tables in a stable
+    // order. The service's order is not stable: twelve calls over three
+    // tables returned all six orders, and one request order came back in two
+    // different orders (measured 2026-10-24).
+    let mut per_table_rcu: BTreeMap<String, f64> = BTreeMap::new();
 
     for (table_name, ka) in &input.request_items {
         let key_info = ctx
@@ -195,20 +211,19 @@ pub async fn handle_batch_get_item(
 
         let mut table_items: Vec<Item> = Vec::new();
         let mut table_unprocessed: Vec<Item> = Vec::new();
+        let strongly_consistent = ka.consistent_read == Some(true);
         for key in &ka.keys {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             validate_key_sizes(key, &key_info.key_schema, &ctx.limits)?;
 
-            let fetched = match ctx.storage.get_item(&key_info, key).await {
-                Ok(fetched) => fetched,
+            let item = match ctx.storage.get_item(&key_info, key).await {
+                Ok(item) => item,
                 // A throttled key is not an error for the batch: it is reported
                 // back unprocessed and the loop continues. Every other storage
                 // error still fails the request.
                 Err(StorageError::Service(e)) if e.is_throttle() => {
                     table_unprocessed.push(key.clone());
-                    *throttled_tables
-                        .entry(key_info.table_name.clone())
-                        .or_default() += 1;
+                    throttled_keys += 1;
                     if first_throttle.is_none() {
                         first_throttle = Some(e);
                     }
@@ -216,23 +231,35 @@ pub async fn handle_batch_get_item(
                 }
                 Err(e) => return Err(storage_err_to_dynamo(e)),
             };
-            if let Some(item) = fetched {
-                let size = item_size_bytes(&item);
-                let strongly_consistent = ka.consistent_read == Some(true);
-                let item_rcu = capacity_helpers::read_capacity_units(size, strongly_consistent);
-                total_rcu += item_rcu;
-                *per_table_rcu.entry(table_name.clone()).or_default() += item_rcu;
-                total_pre_proj_bytes += size;
-                returned_count += 1;
-                let item = if let Some(projection) = projection {
-                    projection.apply(&item)
-                } else {
-                    item
-                };
-                table_items.push(item);
-            }
+            // An absent key is charged the minimum read (0.5 eventually
+            // consistent, 1.0 strongly consistent) and keeps its table in
+            // ConsumedCapacity, as GetItem does (measured 2026-10-24: one
+            // absent key 0.5, two 1.0, one hundred 50.0, ConsistentRead 1.0
+            // each).
+            let size = item.as_ref().map_or(0, item_size_bytes);
+            let item_rcu = capacity_helpers::read_capacity_units(size, strongly_consistent);
+            total_rcu += item_rcu;
+            *per_table_rcu.entry(table_name.clone()).or_default() += item_rcu;
+            let Some(item) = item else {
+                continue;
+            };
+            total_pre_proj_bytes += size;
+            returned_count += 1;
+            let item = if let Some(projection) = projection {
+                projection.apply(&item)
+            } else {
+                item
+            };
+            table_items.push(item);
         }
+        // A table whose every key was throttled is left out of `Responses`
+        // and, having no served read, of `ConsumedCapacity` (measured
+        // 2026-12-05: 30 of 30 answers beside a served table).
+        let served = table_unprocessed.len() < ka.keys.len();
         if !table_unprocessed.is_empty() {
+            *throttled_tables
+                .entry(key_info.table_name.clone())
+                .or_default() += read_throttle_events(table_unprocessed.len());
             // The request's KeysAndAttributes with Keys reduced to the
             // unprocessed ones, in request order (the service's order is not
             // measured: its served and unprocessed lists came back in neither
@@ -250,19 +277,20 @@ pub async fn handle_batch_get_item(
                 },
             );
         }
-        responses.insert(table_name.clone(), table_items);
+        if served {
+            responses.insert(table_name.clone(), table_items);
+        }
     }
 
     // No key of any table could be read: the call fails with the first
     // throttle error (API Reference; measured 2026-11-24, 24 of 24
-    // all-throttled batches answered 400). "First" is the request map's
-    // iteration order, so with tables of different billing modes either error
-    // class can come out; the service's choice for that case is not measured
-    // (one table per request in the sample). A table whose every key was
-    // throttled beside a served table keeps an empty `Responses` list; the
-    // service left it out in 29 of 29 measured responses.
+    // all-throttled batches answered 400, and 2026-12-05, 30 of 30 with one
+    // table). "First" is the request map's iteration order, so with tables of
+    // different billing modes either error class can come out. The service
+    // answered such a batch once (2026-12-05) with the provisioned class and
+    // one reason per table.
     if let Some(e) = first_throttle
-        && throttled_tables.values().sum::<u32>() as usize == total_keys
+        && throttled_keys == total_keys
     {
         return Err(e);
     }
@@ -287,7 +315,7 @@ pub async fn handle_batch_get_item(
             read_capacity_units: rcu,
             returned_item_count: returned_count,
             returned_bytes: total_pre_proj_bytes as u64,
-            throttled_tables,
+            throttled_tables: std::mem::take(throttled_tables),
             ..Default::default()
         },
     })
@@ -295,4 +323,60 @@ pub async fn handle_batch_get_item(
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
     serde_json::to_vec(key).unwrap_or_default()
+}
+
+/// The `ReadThrottleEvents` the service records for `keys` throttled keys of
+/// one table of a `BatchGetItem`: one event per started 16 keys.
+///
+/// Measured on 2026-12-05 in us-east-1 from CloudWatch per-minute sums. On a
+/// provisioned table refused for its capacity, a batch of k keys recorded
+/// ceil(k / 16) events in 35 of 35 minutes: 1 for 1 to 16 keys, 2 for 17 to
+/// 32, 3 for 33, 4 for 50 and 7 for 100. On an on-demand table, a batch with
+/// two keys in one hot key range recorded 1 (274 batches). The service counts
+/// each key range of a table apart: two keys in two hot key ranges recorded 2
+/// (12 refusals). ExtendDB has no key ranges, so it counts the throttled keys
+/// of a table as one range, and keys that the service holds in two ranges
+/// count as one. The CloudWatch metrics page says that a batch of 10 keys is
+/// processed as 10 `GetItem` events; the service recorded fewer.
+fn read_throttle_events(keys: usize) -> u32 {
+    u32::try_from(keys.div_ceil(16)).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_throttle_events;
+
+    /// `read_throttle_events` against the `ReadThrottleEvents` the service
+    /// recorded for one `BatchGetItem` on 2026-12-05 (CloudWatch per-minute
+    /// sums). Each row: the throttled keys of one table and the events.
+    #[test]
+    fn read_throttle_events_follow_the_service() {
+        let rows: [(usize, u32); 20] = [
+            // A provisioned table refused for its capacity (35 minutes).
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (8, 1),
+            (10, 1),
+            (12, 1),
+            (16, 1),
+            (17, 2),
+            (20, 2),
+            (24, 2),
+            (25, 2),
+            (32, 2),
+            (33, 3),
+            (50, 4),
+            (100, 7),
+            // An on-demand table: two keys in one hot key range (274 batches).
+            (2, 1),
+        ];
+        for (keys, events) in rows {
+            assert_eq!(read_throttle_events(keys), events, "{keys} keys");
+        }
+    }
 }

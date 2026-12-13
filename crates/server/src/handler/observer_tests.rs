@@ -5,9 +5,10 @@
 //! status and error type the client received, the request id the response
 //! carried, the table and account, the body hash and the SDK headers; a
 //! refusal before dispatch (authentication, the throttle) is recorded with its
-//! error type; a request the client abandons mid-flight is recorded with
-//! status 0; a request refused before authentication is not recorded; without
-//! an observer the handler builds no record.
+//! error type; a request whose handler future is dropped mid-flight is
+//! recorded with status 0; a request refused before authentication, or whose
+//! handler panics, is not recorded; the table is named only when it passes
+//! the table name rules; without an observer the handler builds no record.
 
 use std::sync::{Arc, Mutex};
 
@@ -59,6 +60,21 @@ impl AuthProvider for SwitchAuth {
             account_id: self.account_id.clone(),
             user_name: "dev".to_owned(),
         })
+    }
+}
+
+/// Authentication that panics, standing in for a panic anywhere in the
+/// handler while the guard holds the record.
+struct PanickingAuth;
+
+#[async_trait::async_trait]
+impl AuthProvider for PanickingAuth {
+    async fn authenticate(
+        &self,
+        _headers: &HeaderMap,
+        _body: &[u8],
+    ) -> Result<AuthIdentity, DynamoDbError> {
+        panic!("authentication panic");
     }
 }
 
@@ -194,13 +210,15 @@ async fn a_throttle_refusal_is_recorded_with_its_error_type() {
     );
 }
 
+/// The body is parsed only after authentication, so the record of a request
+/// that authentication refuses names no table.
 #[tokio::test]
-async fn an_authentication_refusal_is_recorded_with_the_table_and_no_account() {
+async fn an_authentication_refusal_is_recorded_with_no_table_and_no_account() {
     let (state, _, observer) = observed_state(true).await;
     let (status, request_id) = fire(
         &state,
         "PutItem",
-        &json!({"TableName": "t1", "Item": {"pk": {"S": "1"}}}),
+        &json!({"TableName": "t01", "Item": {"pk": {"S": "1"}}}),
     )
     .await;
     assert_eq!(status, 400);
@@ -209,12 +227,96 @@ async fn an_authentication_refusal_is_recorded_with_the_table_and_no_account() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].request_id, request_id);
     assert_eq!(records[0].operation, "PutItem");
-    assert_eq!(records[0].table_name.as_deref(), Some("t1"));
+    assert_eq!(records[0].table_name, None);
     assert_eq!(records[0].account_id, None);
     assert_eq!(
         records[0].error_type.as_deref(),
         Some("UnrecognizedClientException")
     );
+}
+
+/// The record names a table only when the request's `TableName` passes the
+/// table name rules: a name of 255 characters (the default limit) is kept,
+/// longer names and a name outside the pattern give `None`, a table ARN gives
+/// its table name, and the `TableName` filter of `ListBackups` gives `None`.
+#[tokio::test]
+async fn the_record_names_the_table_only_when_the_name_passes_the_rules() {
+    let (state, account_id, observer) = observed_state(false).await;
+    let at_limit = "a".repeat(255);
+    let arn = format!("arn:aws:dynamodb:us-east-1:{account_id}:table/observed");
+    let key = json!({"pk": {"S": "1"}});
+    let rows = [
+        (
+            "GetItem",
+            json!({"TableName": at_limit, "Key": key}),
+            Some(at_limit.as_str()),
+        ),
+        (
+            "GetItem",
+            json!({"TableName": "a".repeat(256), "Key": key}),
+            None,
+        ),
+        (
+            "GetItem",
+            json!({"TableName": "a".repeat(1_000_000), "Key": key}),
+            None,
+        ),
+        (
+            "GetItem",
+            json!({"TableName": "bad\u{1}name", "Key": key}),
+            None,
+        ),
+        (
+            "GetItem",
+            json!({"TableName": arn, "Key": key}),
+            Some("observed"),
+        ),
+        ("ListBackups", json!({"TableName": "observed"}), None),
+    ];
+    for (i, (operation, body, expected)) in rows.iter().enumerate() {
+        fire(&state, operation, body).await;
+        let records = observer.records();
+        assert_eq!(records.len(), i + 1, "row {i}: one record per request");
+        assert_eq!(
+            records[i].table_name.as_deref(),
+            *expected,
+            "row {i}: {operation} with a TableName of {} characters",
+            body["TableName"].as_str().map_or(0, str::len)
+        );
+    }
+}
+
+/// The refusals after authentication record the account it produced: an
+/// authorization refusal (a table ARN of another account) and the
+/// point-in-time recovery refusal.
+#[tokio::test]
+async fn authorization_and_point_in_time_recovery_refusals_are_recorded_with_the_account() {
+    let (state, account_id, observer) = observed_state(false).await;
+    let rows = [
+        (
+            "GetItem",
+            json!({"TableName": "arn:aws:dynamodb:us-east-1:111122223333:table/t01", "Key": {"pk": {"S": "1"}}}),
+            "AccessDeniedException",
+        ),
+        (
+            "RestoreTableToPointInTime",
+            json!({"SourceTableName": "t01", "TargetTableName": "t02", "UseLatestRestorableTime": true}),
+            "PointInTimeRecoveryUnavailableException",
+        ),
+    ];
+    for (i, (operation, body, error_type)) in rows.iter().enumerate() {
+        let (status, _) = fire(&state, operation, body).await;
+        assert_eq!(status, 400, "{operation}");
+        let records = observer.records();
+        assert_eq!(records.len(), i + 1, "{operation}");
+        let r = &records[i];
+        assert_eq!(r.error_type.as_deref(), Some(*error_type), "{operation}");
+        assert_eq!(
+            r.account_id.as_deref(),
+            Some(account_id.as_str()),
+            "{operation}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -227,6 +329,15 @@ async fn a_request_refused_before_authentication_is_not_recorded() {
         "unknown operation left no record"
     );
 
+    assert_eq!(fire_bytes(&state, Bytes::from("{not json")).await, 400);
+    assert!(
+        observer.records().is_empty(),
+        "a body that is not JSON left no record"
+    );
+}
+
+/// A `ListTables` request with `body` as its raw bytes; the status.
+async fn fire_bytes(state: &Arc<AppState>, body: Bytes) -> u16 {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
@@ -234,24 +345,80 @@ async fn a_request_refused_before_authentication_is_not_recorded() {
             .parse()
             .expect("target header"),
     );
-    let response = super::handle_request(
+    super::handle_request(
         State(state.clone()),
         "/".parse().expect("uri"),
         axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40002))),
         headers,
-        Ok(Bytes::from("{not json")),
+        Ok(body),
     )
-    .await;
-    assert_eq!(response.status().as_u16(), 400);
-    assert!(
-        observer.records().is_empty(),
-        "a body that is not JSON left no record"
+    .await
+    .status()
+    .as_u16()
+}
+
+/// An empty body passes the checks before authentication and is refused at
+/// the parse after it, so its record has the account and no table.
+#[tokio::test]
+async fn a_body_refused_at_the_parse_after_authentication_is_recorded_with_the_account() {
+    let (state, account_id, observer) = observed_state(false).await;
+    assert_eq!(fire_bytes(&state, Bytes::new()).await, 400);
+    let records = observer.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].error_type.as_deref(),
+        Some("SerializationException")
     );
+    assert_eq!(records[0].account_id.as_deref(), Some(account_id.as_str()));
+    assert_eq!(records[0].table_name, None);
 }
 
 #[tokio::test]
 async fn an_abandoned_request_is_recorded_with_status_zero() {
     let (state, _, observer) = observed_state(false).await;
+    abandon(&state);
+
+    let records = observer.records();
+    assert_eq!(records.len(), 1, "the abandoned request was recorded once");
+    assert_eq!(records[0].status, 0);
+    assert_eq!(records[0].operation, "ListTables");
+    assert_eq!(records[0].error_type, None);
+}
+
+/// A panic in the observer on the abandon path is caught in the guard's
+/// `Drop` and logged with the request id. No response exists on that path,
+/// and the log line names none.
+#[tokio::test]
+async fn an_observer_panic_on_the_abandon_path_is_caught_and_logged() {
+    struct Panicking;
+    impl RequestObserver for Panicking {
+        fn on_response(&self, _: RequestRecord) {
+            panic!("observer panic");
+        }
+    }
+    let (state, _) = build_state_with(
+        None,
+        |account_id| {
+            Arc::new(SwitchAuth {
+                account_id,
+                refuse: false,
+            })
+        },
+        Some(Arc::new(Panicking)),
+    )
+    .await;
+    let (logs, _guard) = crate::rate_limit::tests::capture_logs();
+    abandon(&state);
+    let text = logs.text();
+    assert!(text.contains("request observer panicked"), "{text}");
+    assert!(text.contains("request_id="), "{text}");
+    assert!(!text.contains("response"), "{text}");
+}
+
+/// Poll one ListTables once, so the handler passes the pre-auth checks and
+/// arms the guard, then drop it, as the runtime drops a request that is still
+/// running when the runtime ends at a server stop.
+fn abandon(state: &Arc<AppState>) {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
@@ -267,7 +434,7 @@ async fn an_abandoned_request_is_recorded_with_status_zero() {
         Ok(Bytes::from("{}")),
     );
     // Poll once so the handler passes the pre-auth checks and arms the guard,
-    // then drop the future as hyper does when the client disconnects.
+    // then drop the future before it ends.
     let mut fut = Box::pin(fut);
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
@@ -277,12 +444,18 @@ async fn an_abandoned_request_is_recorded_with_status_zero() {
         "the in-memory engine yields at least once before answering, so the request is in flight after one poll"
     );
     drop(fut);
+}
 
-    let records = observer.records();
-    assert_eq!(records.len(), 1, "the abandoned request was recorded once");
-    assert_eq!(records[0].status, 0);
-    assert_eq!(records[0].operation, "ListTables");
-    assert_eq!(records[0].error_type, None);
+/// A request whose handler panics gets no record: the guard does not call the
+/// observer while the thread unwinds.
+#[tokio::test]
+async fn a_request_whose_handler_panics_is_not_recorded() {
+    let observer = Arc::new(Recording::default());
+    let installed: Arc<dyn RequestObserver> = Arc::clone(&observer) as Arc<dyn RequestObserver>;
+    let (state, _) = build_state_with(None, |_| Arc::new(PanickingAuth), Some(installed)).await;
+    let served = tokio::spawn(async move { fire(&state, "ListTables", &json!({})).await }).await;
+    assert!(served.expect_err("the handler panicked").is_panic());
+    assert!(observer.records().is_empty(), "{:?}", observer.records());
 }
 
 #[tokio::test]

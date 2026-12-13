@@ -6,11 +6,13 @@
 //! none after the response, none at the `request complete` event the response
 //! segment writes); one reads the scope current when the auth provider runs,
 //! the first call inside the span; one reads it at the engine's dispatch entry
-//! event, the last segment inside the span, and checks it carries the request
-//! id the response returned in `x-amzn-RequestId`, the operation and both SDK
-//! correlation headers. The remaining tests check `request_scope_for` and
-//! `header_string` on their own. That every `.await` reached inside the span
-//! sees the scope, including the engine's error mappers and the detached
+//! event, the last segment inside the span, for a ListTables and for a
+//! SearchVectors that passed the server's pre-check. It checks that the scope
+//! carries the request id the response returned in `x-amzn-RequestId`, the
+//! operation and both SDK correlation headers, and that the event's
+//! `operation` field names the operation. The remaining tests check
+//! `request_scope_for` and `header_string` on their own. That every `.await` reached inside the
+//! span sees the scope, including the engine's error mappers and the detached
 //! restore, is tested in the storage crate (`request_scope`) and the engine
 //! crate (`request_scope_log_tests`).
 
@@ -31,35 +33,50 @@ use crate::AppState;
 
 /// Records the scope current on the task at two events: the engine's dispatch
 /// entry (target `extenddb_engine::dispatch`, the last segment inside the
-/// span) and the handler's `request complete` (the response segment, outside
-/// the span).
+/// span), with the event's `operation` field, and the handler's `request
+/// complete` (the response segment, outside the span).
 #[derive(Default)]
 struct ScopeAtEvents {
-    at_dispatch: Arc<Mutex<Vec<Option<RequestScope>>>>,
+    at_dispatch: Arc<Mutex<Vec<AtDispatch>>>,
     at_complete: Arc<Mutex<Vec<Option<RequestScope>>>>,
 }
 
+/// The `operation` field of a dispatch entry event and the scope current at it.
+type AtDispatch = (Option<String>, Option<RequestScope>);
+
 impl<S: Subscriber> Layer<S> for ScopeAtEvents {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
         if event.metadata().target() == "extenddb_engine::dispatch" {
-            self.at_dispatch.lock().unwrap().push(current());
-            return;
-        }
-        let mut message = Message::default();
-        event.record(&mut message);
-        if message.0 == "request complete" {
+            self.at_dispatch
+                .lock()
+                .unwrap()
+                .push((fields.operation, current()));
+        } else if fields.message == "request complete" {
             self.at_complete.lock().unwrap().push(current());
         }
     }
 }
 
+/// The `message` field of an event, and its `operation` field when the event
+/// records it as a string.
 #[derive(Default)]
-struct Message(String);
+struct Fields {
+    message: String,
+    operation: Option<String>,
+}
 
-impl tracing::field::Visit for Message {
+impl tracing::field::Visit for Fields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "operation" {
+            self.operation = Some(value.to_owned());
+        }
+    }
+
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
-            self.0 = format!("{value:?}");
+            self.message = format!("{value:?}");
         }
     }
 }
@@ -185,36 +202,59 @@ async fn the_scope_is_current_at_dispatch_entry_and_gone_at_request_complete() {
     // registered subscriber makes `tracing` compute the interest from every
     // registered subscriber, this test's included.
     let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-    let layer = ScopeAtEvents::default();
-    let at_dispatch = Arc::clone(&layer.at_dispatch);
-    let at_complete = Arc::clone(&layer.at_complete);
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let _guard = tracing::subscriber::set_default(subscriber);
+    // ListTables reaches the engine through `dispatch_with_throttle_events`.
+    // A SearchVectors that passes the server's pre-check, which needs no
+    // table, reaches it through `handle_checked_search_vectors`; its table
+    // does not exist, so the engine answers 400.
+    for (operation, body, expected_status) in [
+        ("ListTables", "{}", 200),
+        (
+            "SearchVectors",
+            r#"{"TableName":"missing","IndexName":"vix","SearchVector":[{"N":"1"}],"TopK":1}"#,
+            400,
+        ),
+    ] {
+        let layer = ScopeAtEvents::default();
+        let at_dispatch = Arc::clone(&layer.at_dispatch);
+        let at_complete = Arc::clone(&layer.at_complete);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
 
-    let (status, request_id) = fire(
-        state,
-        "ListTables",
-        "{}",
-        &[
-            ("amz-sdk-invocation-id", INVOCATION_ID),
-            ("amz-sdk-request", SDK_REQUEST),
-        ],
-    )
-    .await;
-    assert_eq!(status, 200);
+        let (status, request_id) = fire(
+            Arc::clone(&state),
+            operation,
+            body,
+            &[
+                ("amz-sdk-invocation-id", INVOCATION_ID),
+                ("amz-sdk-request", SDK_REQUEST),
+            ],
+        )
+        .await;
+        assert_eq!(status, expected_status, "{operation}");
 
-    let at_dispatch = at_dispatch.lock().unwrap();
-    assert_eq!(at_dispatch.len(), 1, "one dispatch entry event per request");
-    expect_scope(&at_dispatch[0], &request_id, "ListTables");
+        let at_dispatch = at_dispatch.lock().unwrap();
+        assert_eq!(
+            at_dispatch.len(),
+            1,
+            "{operation}: one dispatch entry event per request"
+        );
+        let (event_operation, scope) = &at_dispatch[0];
+        assert_eq!(
+            event_operation.as_deref(),
+            Some(operation),
+            "{operation}: the dispatch entry event's operation field"
+        );
+        expect_scope(scope, &request_id, operation);
 
-    // The response segment runs outside the span: the `request complete`
-    // event it writes sees no scope.
-    let at_complete = at_complete.lock().unwrap();
-    assert_eq!(
-        at_complete.as_slice(),
-        &[None],
-        "the scope reached the response segment"
-    );
+        // The response segment runs outside the span: the `request complete`
+        // event it writes sees no scope.
+        let at_complete = at_complete.lock().unwrap();
+        assert_eq!(
+            at_complete.as_slice(),
+            &[None],
+            "{operation}: the scope reached the response segment"
+        );
+    }
 }
 
 #[test]

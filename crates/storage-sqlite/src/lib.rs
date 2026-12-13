@@ -63,7 +63,8 @@ pub(crate) use wasm_sqlx::*;
 #[doc(hidden)]
 pub mod wasm_sqlx_for_tests {
     pub use crate::wasm_sqlx::{
-        Error, Executor, FromRow, Row, SqlitePool, query, query_as, query_scalar, raw_sql, sqlite,
+        AssertSqlSafe, Error, Executor, FromRow, Row, SqlitePool, query, query_as, query_scalar,
+        raw_sql, sqlite,
     };
 
     /// A fresh pool builder from the shim's crate-private
@@ -171,6 +172,10 @@ mod create_table;
 mod credential_store;
 mod data;
 mod delete_table;
+#[cfg(test)]
+mod deleting_window_data_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod dev_bootstrap_tests;
 // `ServerRuntimeHooks`: the server's background workers, not run on wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;
@@ -185,6 +190,13 @@ mod password_hash_store;
 mod restore_engine;
 #[cfg(test)]
 mod restore_job_tests;
+#[cfg(test)]
+#[path = "../../config/src/sample_toml_support.rs"]
+mod sample_toml_support;
+#[cfg(test)]
+mod sample_toml_tests;
+#[cfg(test)]
+mod scan_segment_tests;
 mod schema;
 // wasm32 calls only `database_file`; the module compiles its lock-taking
 // items off wasm32.
@@ -199,6 +211,8 @@ mod sqlite_util;
 mod store;
 mod stream;
 mod stream_at_timestamp;
+#[cfg(test)]
+mod stream_cleanup_tests;
 mod stream_lifecycle;
 #[cfg(test)]
 mod stream_tests;
@@ -206,6 +220,8 @@ mod table_engine;
 mod table_helpers;
 mod update_table;
 mod vector_bench;
+#[cfg(all(test, feature = "search-inequality-filters"))]
+mod vector_filter_tests;
 mod vector_search;
 mod warm_throughput;
 mod worker;

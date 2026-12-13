@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionMaps, UpdateAction};
+use extenddb_core::expression::{ExpressionMaps, ResolvedElement, UpdateAction};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{
     Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
@@ -285,50 +285,27 @@ pub(crate) fn check_overlapping_paths(update: &UpdateStatement) -> Result<(), St
 ///
 /// Returns the service's message for the first such pair.
 pub(crate) fn first_overlap(paths: &[&Path]) -> Result<(), String> {
-    for (i, later) in paths.iter().enumerate() {
-        if let Some((earlier, meeting)) = paths[..i]
+    use extenddb_core::expression::{paths_meet_message, paths_meeting};
+    let resolved: Vec<Vec<ResolvedElement>> = paths.iter().map(|p| resolved(p)).collect();
+    for (i, later) in resolved.iter().enumerate() {
+        if let Some((earlier, meeting)) = resolved[..i]
             .iter()
-            .find_map(|earlier| meeting(earlier, later).map(|meeting| (earlier, meeting)))
+            .find_map(|earlier| paths_meeting(earlier, later).map(|meeting| (earlier, meeting)))
         {
-            return Err(format!(
-                "Two document paths {meeting} with each other; must remove or rewrite one of \
-                 these paths; path one: {}, path two: {}",
-                path_list(later),
-                path_list(earlier)
-            ));
+            return Err(paths_meet_message(meeting, later, earlier));
         }
     }
     Ok(())
 }
 
-/// How two paths meet, as the refusal words it: `overlap` when one is the
-/// other or leads into it, `conflict` when they part at one element that one
-/// names as a map member and the other as a list element.
-fn meeting(a: &Path, b: &Path) -> Option<&'static str> {
-    if a.root != b.root {
-        return None;
-    }
-    for (x, y) in a.steps.iter().zip(&b.steps) {
-        match (x, y) {
-            _ if x == y => {}
-            (PathStep::Attribute(_), PathStep::Index(_))
-            | (PathStep::Index(_), PathStep::Attribute(_)) => return Some("conflict"),
-            _ => return None,
-        }
-    }
-    Some("overlap")
-}
-
-/// A path as the overlap message lists it: `[m, a]`, with an index as `[0]`.
-fn path_list(path: &Path) -> String {
-    let mut parts = vec![path.root.clone()];
-    for step in &path.steps {
-        parts.push(match step {
-            PathStep::Attribute(name) => name.clone(),
-            PathStep::Index(index) => format!("[{index}]"),
-        });
-    }
-    format!("[{}]", parts.join(", "))
+/// A PartiQL path as the steps the shared overlap check compares.
+fn resolved(path: &Path) -> Vec<ResolvedElement> {
+    std::iter::once(ResolvedElement::Attr(path.root.clone()))
+        .chain(path.steps.iter().map(|step| match step {
+            PathStep::Attribute(name) => ResolvedElement::Attr(name.clone()),
+            PathStep::Index(index) => ResolvedElement::Index(*index),
+        }))
+        .collect()
 }
 
 /// The classic `ADD` and `DELETE` actions for `set_add` and `set_delete`

@@ -15,8 +15,8 @@
 //! are pages nested under `/console/<slug>` behind the console's session
 //! check and listed in the console's navigation bar.
 
-use std::hash::{DefaultHasher, Hasher};
-use std::sync::Arc;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 
@@ -27,17 +27,23 @@ use axum::Router;
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Extensions {
-    /// Routers to mount, each under an absolute prefix of literal segments
-    /// that is not `/`, is not at or under a built-in route, and is not at,
-    /// under or above another extension's prefix. A violation is a startup
-    /// error. The server applies its response security headers to these
-    /// routes, and the layers in front of every route: a `ServiceUnavailable`
-    /// answer while the serving registration is lost, the refusal of a
-    /// repeated `host` or `authorization` header, and the request body
-    /// timeout. Nothing else applies: no authentication, no request rate
-    /// limit, and axum's default 2 MB body limit for the limited extractors
-    /// (none for a raw `Body`). A route that changes state or reads data
-    /// authenticates in its own handler or layer.
+    /// Routers to mount, each under an absolute prefix that is not `/`, is not
+    /// at or under a built-in route, and is not at, under or above another
+    /// extension's prefix. Each segment of the prefix is a literal segment
+    /// that clients send as written: not empty, not `.` or `..`, not starting
+    /// with `:`, and only letters, digits and `-._~!$&'()+,;=:@`. A violation
+    /// is a startup error. The server applies its response security headers
+    /// to these routes, and the layers in front of every route: the run of
+    /// each request to its end on a task of its own, with a
+    /// `ServiceUnavailable` answer for a request that finds none of the
+    /// server's request slots free within the request timeout, a
+    /// `ServiceUnavailable` answer while the serving registration is lost,
+    /// the developer-mode refusal of a browser request for a host the server
+    /// does not allow, the refusal of a repeated `host` or `authorization`
+    /// header, and the request body timeout. Nothing else applies: no
+    /// authentication, no request rate limit, and axum's default 2 MB body
+    /// limit for the limited extractors (none for a raw `Body`). A route that
+    /// changes state or reads data authenticates in its own handler or layer.
     pub http: Vec<(String, Router)>,
     /// Receives one record per request that reached authentication.
     pub request_observer: Option<Arc<dyn RequestObserver>>,
@@ -165,15 +171,44 @@ pub fn validate_console_slugs(tabs: &[ConsoleTab]) -> Result<(), ExtensionMountE
 /// outside the request scope and holding no lock. The call runs before the
 /// response is written to the socket, so a slow observer delays the response;
 /// an observer that does more than record should hand the record to its own
-/// task. Calls for different requests arrive concurrently from the connection
-/// tasks, in no defined order. The method must not panic: a panic there fails
-/// the request and closes its connection.
+/// task. The method must not block: it runs on a worker thread of the
+/// server's tokio runtime, and a blocking call holds that worker from every
+/// route. Calls for different requests arrive concurrently from the request
+/// tasks, in no defined order.
+///
+/// `main` builds the observer before `extenddb_app::run_with` starts the
+/// server, and in daemon mode the server forks after that. The daemon keeps
+/// only the thread that called `fork`, so a thread or runtime that `main`
+/// started is not in the daemon, and records sent to it are lost. An observer
+/// that hands records to a task of its own starts that task on its first
+/// call: `on_response` runs inside the server's tokio runtime, so it can call
+/// `tokio::spawn` there, or keep the `tokio::runtime::Handle::current()` it
+/// reads there.
+///
+/// The server catches a panic in `on_response`, logs it at error level with
+/// the request id, and sends the response as usual: the request may have
+/// applied a write, and a connection closed without a response makes an SDK
+/// send that write again. For a request that ends without a response
+/// (status 0) the call comes from a destructor, when the server drops the
+/// request's future before it completes, and a panic there is caught the
+/// same way. That call comes while the runtime shuts down, when a task that
+/// `tokio::spawn` starts does not run, so an observer that hands records to a
+/// task of its own loses a status 0 record. The server does not call the observer while the thread unwinds
+/// from a panic in the handler, so a request whose handler panics gets no
+/// record.
+/// Under `panic = "abort"`, a panic in `on_response` ends the process.
 pub trait RequestObserver: Send + Sync {
     /// One request's outcome.
     fn on_response(&self, record: RequestRecord);
 }
 
 /// What the server reports about one request.
+///
+/// Three fields hold text the client sent: `table_name`, `sdk_invocation_id`
+/// and `sdk_request`. The server keeps each only when it passes a shape
+/// check, and does not check that it is true: a request that authentication
+/// refuses carries the two SDK headers too. It carries no table name,
+/// because the server parses the body only after authentication.
 ///
 /// Built through the server only; the struct may gain fields in a minor
 /// release.
@@ -184,16 +219,26 @@ pub struct RequestRecord {
     pub request_id: String,
     /// The operation name from `X-Amz-Target`.
     pub operation: String,
-    /// The request's top-level `TableName`, when it has one: `None` for the
-    /// batch, transaction, PartiQL and stream operations, whose tables are
-    /// inside the request body.
+    /// The table the request acts on, from the client's top-level
+    /// `TableName`: the name, or the table name a table ARN carries. `None`
+    /// when that name fails the table name rules (3 to 255 characters of
+    /// `[a-zA-Z0-9_.-]` under the default limits), for `ListBackups` and
+    /// `ListStreams`, whose `TableName` is a filter, and for the batch,
+    /// transaction, PartiQL and stream operations, whose tables are inside
+    /// the request body. Also `None` on an authentication refusal, on a body
+    /// that does not parse after authentication, and on a record with
+    /// status 0.
     pub table_name: Option<String>,
     /// The authenticated account: `Some` on every recorded request that got a
     /// response after authentication, `None` on an authentication refusal and
-    /// on an abandoned request (status 0).
+    /// on a record with status 0.
     pub account_id: Option<String>,
-    /// The HTTP status the client received, or 0 when no response was built
-    /// because the client went away while the request was in flight.
+    /// The HTTP status of the response the server built, or 0 when it built
+    /// none: a server stop drops a request that is still running when the
+    /// server's runtime ends, which is after the request drain of
+    /// `REQUEST_DRAIN_TIMEOUT`. A request whose client goes away runs to its
+    /// end on a task of its own, so its record has the status of the
+    /// response the client did not read.
     pub status: u16,
     /// The `__type` of the error the client received, without its namespace,
     /// or `None` on success.
@@ -203,18 +248,23 @@ pub struct RequestRecord {
     pub latency_us: u64,
     /// A 64-bit hash of the raw request body, so an observer can tell retries
     /// of one request from distinct requests without holding the body. The
-    /// standard library's default hasher: compare values within one process
-    /// only, not across builds.
+    /// hash is keyed with a random key that is fixed for the life of the
+    /// process, so a holder of records cannot hash a guessed body to compare.
+    /// Compare values within one process only.
     pub body_hash: u64,
-    /// `amz-sdk-invocation-id` when the client sent it.
+    /// `amz-sdk-invocation-id` as the client sent it, when it is at most 256
+    /// characters of printable ASCII or tab.
     pub sdk_invocation_id: Option<String>,
-    /// `amz-sdk-request` when the client sent it.
+    /// `amz-sdk-request` as the client sent it, when it is at most 256
+    /// characters of printable ASCII or tab.
     pub sdk_request: Option<String>,
 }
 
-/// Hash of the raw request body for [`RequestRecord::body_hash`].
+/// Hash of the raw request body for [`RequestRecord::body_hash`], with the
+/// key of one `RandomState` the process makes on the first call.
 pub(crate) fn body_hash(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    let mut hasher = KEY.get_or_init(RandomState::new).build_hasher();
     hasher.write(bytes);
     hasher.finish()
 }
@@ -238,13 +288,25 @@ pub enum ExtensionMountError {
     /// A console tab's label, the link text, is empty or only white space.
     /// Holds the tab's slug.
     EmptyLabel(String),
-    /// The prefix ends with `/`, has an empty segment (`//`), has a parameter
-    /// or wildcard segment (`{`, `}`, `*`), or has a byte no request path can
-    /// carry (`?`, `#`, a space, a control byte). `Router::nest` refuses or
-    /// misroutes the first group, an extension at `/{id}` would take every
-    /// top-level path the server does not register, and a router under the
-    /// last group mounts but no request can reach it.
-    BadShape(String),
+    /// A segment of the prefix is not a literal segment that clients send as
+    /// written: it is empty (the prefix ends with `/` or has `//`), it is `.`
+    /// or `..`, it starts with `:`, or it has a character other than letters,
+    /// digits and `-._~!$&'()+,;=:@`. `Router::nest` panics on a segment
+    /// that starts with `:` or `*`, and an extension at `/{id}` would take
+    /// every top-level path the server does not register. hyper refuses a
+    /// request path with `<`, `>`, a backtick, a space or a control byte.
+    /// Some clients send `"`, `\`, `^`, `|`, `[`, `]` and bytes at or above
+    /// 0x80 percent-encoded, and some rewrite a `%` escape (Python's requests
+    /// sends `%41` as `A`). Clients remove dot segments. A router under such
+    /// a prefix mounts, but those clients do not reach it.
+    BadShape {
+        /// The prefix that was refused.
+        prefix: String,
+        /// Its first segment that breaks the rule.
+        segment: String,
+        /// Why that segment is refused.
+        reason: &'static str,
+    },
     /// The prefix is a reserved prefix, is at or under one, or is at, under
     /// or above an earlier extension's prefix.
     Collision {
@@ -281,11 +343,13 @@ impl std::fmt::Display for ExtensionMountError {
                 "console tab '{slug}' has an empty label, which would show as an empty \
                  link in the navigation bar"
             ),
-            Self::BadShape(prefix) => write!(
+            Self::BadShape {
+                prefix,
+                segment,
+                reason,
+            } => write!(
                 f,
-                "extension router prefix '{prefix}' must be one or more non-empty \
-                 literal path segments with no trailing '/', no parameter or wildcard, \
-                 and no '?', '#', space or control byte"
+                "extension router prefix '{prefix}' is refused: its segment '{segment}' {reason}"
             ),
             Self::Collision {
                 prefix,
@@ -305,6 +369,32 @@ fn at_or_under(a: &str, b: &str) -> bool {
     a == b || (a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/')
 }
 
+/// Why one segment of an extension prefix is refused, or `None` for a
+/// literal segment that clients send as written. The characters allowed are
+/// RFC 3986's unreserved and sub-delims with `:` and `@`, less `*`, which is
+/// part of axum's route syntax.
+fn bad_segment(segment: &str) -> Option<&'static str> {
+    if segment.is_empty() {
+        return Some("is empty: the prefix ends with '/' or has '//'");
+    }
+    if segment == "." || segment == ".." {
+        return Some("is a dot segment, which clients remove from a path before they send it");
+    }
+    if segment.starts_with(':') {
+        return Some("starts with ':', which axum's Router::nest refuses with a panic");
+    }
+    if !segment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()+,;=:@".contains(&b))
+    {
+        return Some(
+            "has a character other than letters, digits and -._~!$&'()+,;=:@, which some \
+             clients rewrite, hyper refuses in a request path or axum's route syntax uses",
+        );
+    }
+    None
+}
+
 /// Check one prefix against the rules and the prefixes already taken.
 pub(crate) fn validate_extension_prefix(
     prefix: &str,
@@ -316,13 +406,15 @@ pub(crate) fn validate_extension_prefix(
     if prefix == "/" {
         return Err(ExtensionMountError::Root);
     }
-    if prefix.ends_with('/')
-        || prefix.contains("//")
-        || prefix
-            .bytes()
-            .any(|b| matches!(b, b'{' | b'}' | b'*' | b'?' | b'#' | b' ') || b.is_ascii_control())
+    if let Some((segment, reason)) = prefix[1..]
+        .split('/')
+        .find_map(|segment| bad_segment(segment).map(|reason| (segment, reason)))
     {
-        return Err(ExtensionMountError::BadShape(prefix.to_owned()));
+        return Err(ExtensionMountError::BadShape {
+            prefix: prefix.to_owned(),
+            segment: segment.to_owned(),
+            reason,
+        });
     }
     if let Some(reserved) = RESERVED_PREFIXES.iter().find(|r| at_or_under(prefix, r)) {
         return Err(ExtensionMountError::Collision {

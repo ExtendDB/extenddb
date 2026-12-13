@@ -3,8 +3,9 @@
 //! `start_server` driven over a loopback socket: an extension router is
 //! mounted behind the security layer by the server's own wiring, the built-in
 //! routes answer the same with an extension mounted, the extension body limit
-//! is axum's default, and a request the client abandons mid-flight reaches the
-//! observer once with status 0.
+//! is axum's default, and a request whose client goes away mid-flight runs to
+//! its end and reaches the observer once, with the server still serving when
+//! the observer panics in that call.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -18,15 +19,29 @@ use extenddb_core::error::DynamoDbError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::throttle_wire_tests::build_state_with;
+use serde_json::{Value, json};
+
+use super::throttle_wire_tests::{build_state_with, create_table};
+use crate::AppState;
 use crate::extensions::{RequestObserver, RequestRecord};
 
+/// Records every call, then panics when `panic_if` holds for the record.
 #[derive(Default)]
-struct Recording(Mutex<Vec<RequestRecord>>);
+struct Recording {
+    records: Mutex<Vec<RequestRecord>>,
+    panic_if: Option<PanicIf>,
+}
+
+/// The records a [`Recording`] panics on.
+type PanicIf = fn(&RequestRecord) -> bool;
 
 impl RequestObserver for Recording {
     fn on_response(&self, record: RequestRecord) {
-        self.0.lock().unwrap().push(record);
+        let panics = self.panic_if.is_some_and(|test| test(&record));
+        self.records.lock().unwrap().push(record);
+        if panics {
+            panic!("observer panic");
+        }
     }
 }
 
@@ -71,10 +86,18 @@ impl Reply {
 
 /// One HTTP/1.1 exchange over a fresh connection with `Connection: close`.
 async fn raw(addr: SocketAddr, request: &[u8]) -> Reply {
+    try_raw(addr, request).await.expect("a response")
+}
+
+/// As [`raw`], or `None` when the server closes the connection without a
+/// response.
+async fn try_raw(addr: SocketAddr, request: &[u8]) -> Option<Reply> {
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(request).await.expect("write");
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await.expect("read");
+    if s.read_to_end(&mut buf).await.is_err() || buf.is_empty() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&buf).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").expect("head and body");
     let mut lines = head.lines();
@@ -110,11 +133,11 @@ async fn raw(addr: SocketAddr, request: &[u8]) -> Reply {
     } else {
         body.to_owned()
     };
-    Reply {
+    Some(Reply {
         status,
         headers,
         body,
-    }
+    })
 }
 
 fn get_req(path: &str) -> Vec<u8> {
@@ -131,9 +154,8 @@ fn post_req(path: &str, extra: &str, body: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Bind `127.0.0.1:0`, build the fixture state and spawn `start_server` with
-/// the given extension routers. `start_server` runs until a signal, so the
-/// caller aborts the returned task.
+/// Build the fixture state and spawn `start_server` with the given extension
+/// routers, as [`start`] does.
 async fn serve(
     extensions: Vec<(String, Router)>,
     observer: Option<Arc<Recording>>,
@@ -155,21 +177,7 @@ async fn serve_with_tabs(
     observer: Option<Arc<Recording>>,
     auth_delay_ms: u64,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let installed = observer.map(|o| o as Arc<dyn RequestObserver>);
-    let (state, _) = build_state_with(
-        None,
-        move |account_id| {
-            Arc::new(SlowAuth {
-                account_id,
-                delay_ms: auth_delay_ms,
-            })
-        },
-        installed,
-    )
-    .await;
-    let state = Arc::try_unwrap(state)
-        .ok()
-        .expect("the fixture holds the only reference");
+    let state = fixture(observer, auth_delay_ms).await;
     if !tabs.is_empty() {
         let hash = crate::management::password::hash_password(ADMIN_PASSWORD.to_owned())
             .await
@@ -182,6 +190,37 @@ async fn serve_with_tabs(
             .await
             .expect("seed admin");
     }
+    start(state, extensions, tabs).await
+}
+
+/// The fixture state with the stub authentication and `observer`.
+async fn fixture(observer: Option<Arc<Recording>>, auth_delay_ms: u64) -> Arc<AppState> {
+    let installed = observer.map(|o| o as Arc<dyn RequestObserver>);
+    let (state, _) = build_state_with(
+        None,
+        move |account_id| {
+            Arc::new(SlowAuth {
+                account_id,
+                delay_ms: auth_delay_ms,
+            })
+        },
+        installed,
+    )
+    .await;
+    state
+}
+
+/// Bind `127.0.0.1:0` and spawn `start_server` with `state`, the given
+/// extension routers and the given console tabs. `start_server` runs until a
+/// signal, so the caller aborts the returned task.
+async fn start(
+    state: Arc<AppState>,
+    extensions: Vec<(String, Router)>,
+    tabs: Vec<crate::extensions::ConsoleTab>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let state = Arc::try_unwrap(state)
+        .ok()
+        .expect("the fixture holds the only reference");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let task = tokio::spawn(async move {
@@ -309,24 +348,141 @@ async fn built_in_routes_answer_the_same_with_an_extension_mounted() {
     ext.abort();
 }
 
+/// A request whose client goes away before the response runs to its end on a
+/// task of its own and is recorded once, with the status of the response the
+/// client did not read, and the server answers the next request. In the
+/// second row the observer panics on every record, and the server goes on
+/// serving.
 #[tokio::test]
-async fn a_client_that_goes_away_mid_request_is_recorded_once_with_status_zero() {
-    let observer = Arc::new(Recording::default());
-    let (addr, task) = serve(Vec::new(), Some(observer.clone()), 400).await;
+async fn a_client_that_goes_away_mid_request_is_recorded_once_with_the_status_built() {
+    let rows: [Option<PanicIf>; 2] = [None, Some(|r| r.operation == "ListTables")];
+    for panic_if in rows {
+        let observer = Arc::new(Recording {
+            panic_if,
+            ..Recording::default()
+        });
+        let (addr, task) = serve(Vec::new(), Some(observer.clone()), 400).await;
 
-    let list = post_req("/", "X-Amz-Target: DynamoDB_20120810.ListTables\r\n", b"{}");
+        let list = post_req("/", "X-Amz-Target: DynamoDB_20120810.ListTables\r\n", b"{}");
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(&list).await.expect("write");
+        // hyper has read the request and the handler is inside authentication.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(s);
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+        let records = observer.records.lock().unwrap().clone();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].status, 200);
+        assert_eq!(records[0].operation, "ListTables");
+        assert!(records[0].account_id.is_some(), "{records:?}");
+
+        let next = raw(addr, &list).await;
+        assert_eq!(next.status, 200, "observer panics: {}", panic_if.is_some());
+        assert_eq!(observer.records.lock().unwrap().len(), 2);
+
+        task.abort();
+    }
+}
+
+/// A panicking observer does not close the connection of a request that
+/// applied a write. The client gets 200, so it does not send the write again.
+/// The client here retries on a connection closed without a response, as an
+/// SDK does: boto3 with `max_attempts=3` sends up to four attempts.
+#[tokio::test]
+async fn a_panicking_observer_does_not_make_the_client_repeat_an_applied_write() {
+    let observer = Arc::new(Recording {
+        panic_if: Some(|r| r.operation == "UpdateItem"),
+        ..Recording::default()
+    });
+    let state = fixture(Some(observer.clone()), 0).await;
+    create_table(&state, "counter", json!({"BillingMode": "PAY_PER_REQUEST"})).await;
+    let (addr, task) = start(state, Vec::new(), Vec::new()).await;
+
+    let add = post_req(
+        "/",
+        "X-Amz-Target: DynamoDB_20120810.UpdateItem\r\n",
+        br#"{"TableName":"counter","Key":{"pk":{"S":"c"}},"UpdateExpression":"ADD c :one","ExpressionAttributeValues":{":one":{"N":"1"}}}"#,
+    );
+    let mut attempts = 0;
+    let mut reply = None;
+    while reply.is_none() && attempts < 4 {
+        attempts += 1;
+        reply = try_raw(addr, &add).await;
+    }
+    let get = post_req(
+        "/",
+        "X-Amz-Target: DynamoDB_20120810.GetItem\r\n",
+        br#"{"TableName":"counter","Key":{"pk":{"S":"c"}}}"#,
+    );
+    let item: Value = serde_json::from_str(&raw(addr, &get).await.body).expect("json body");
+    assert_eq!(item["Item"]["c"]["N"], "1", "after {attempts} attempts");
+    let reply = reply.expect("the UpdateItem got a response");
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let updates = observer
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.operation == "UpdateItem")
+        .count();
+    assert_eq!((attempts, updates), (1, 1));
+
+    task.abort();
+}
+
+/// The layer that answers `ServiceUnavailable` while the serving registration
+/// is lost covers an extension route, as it covers the built-in routes.
+#[tokio::test]
+async fn an_extension_route_answers_service_unavailable_while_the_registration_is_lost() {
+    let state = fixture(None, 0).await;
+    let admission = state.admission.clone();
+    let (addr, task) = start(
+        state,
+        vec![("/_probe".to_owned(), probe_router())],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(raw(addr, &get_req("/_probe")).await.status, 200);
+
+    admission.refuse();
+    let refused = raw(addr, &get_req("/_probe")).await;
+    assert_eq!(refused.status, 503, "{}", refused.body);
+    assert_eq!(raw(addr, &get_req("/health")).await.status, 503);
+
+    task.abort();
+}
+
+/// A request body that stops arriving on an extension route is answered when
+/// the request body timeout passes, as on the built-in routes.
+#[tokio::test]
+async fn a_stalled_body_on_an_extension_route_ends_at_the_body_timeout() {
+    let mut state = fixture(None, 0).await;
+    Arc::get_mut(&mut state)
+        .expect("the fixture holds the only reference")
+        .request_timeout = std::time::Duration::from_millis(300);
+    let (addr, task) = start(
+        state,
+        vec![("/_probe".to_owned(), probe_router())],
+        Vec::new(),
+    )
+    .await;
     let mut s = TcpStream::connect(addr).await.expect("connect");
-    s.write_all(&list).await.expect("write");
-    // hyper has read the request and the handler is inside authentication.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    drop(s);
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-
-    let records = observer.0.lock().unwrap().clone();
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0].status, 0);
-    assert_eq!(records[0].operation, "ListTables");
-    assert_eq!(records[0].account_id, None);
+    s.write_all(
+        b"POST /_probe/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 10\r\n\r\nabc",
+    )
+    .await
+    .expect("write");
+    let mut buf = Vec::new();
+    let read =
+        tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut buf)).await;
+    assert!(
+        read.is_ok(),
+        "no answer 5 s into a stalled body, with a 300 ms timeout"
+    );
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+    assert!(text.contains("Failed to buffer the request body"), "{text}");
 
     task.abort();
 }

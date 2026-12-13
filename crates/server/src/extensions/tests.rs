@@ -3,7 +3,9 @@
 //! Mounting rules for thin-bin extension routers: a mounted router answers
 //! under its prefix and behind the security layer; a reserved, nested,
 //! duplicate, relative or root prefix is refused with the colliding route
-//! named; the empty default mounts nothing.
+//! named; a segment clients do not send as written is refused by name, and
+//! every accepted prefix mounts and answers; the empty default mounts
+//! nothing.
 
 use axum::Router;
 use axum::body::Body;
@@ -138,12 +140,19 @@ async fn a_refused_prefix_stops_the_mount_at_that_router() {
     assert!(err.to_string().contains("/console/x"));
 }
 
+/// Two calls in one process agree, and the value is not the unkeyed
+/// `DefaultHasher` value that every process gives for the same body.
 #[test]
-fn body_hash_tells_bodies_apart_and_is_stable() {
-    let a = body_hash(br#"{"TableName":"t","Key":{"pk":{"S":"1"}}}"#);
+fn body_hash_tells_bodies_apart_and_is_keyed_once_per_process() {
+    use std::hash::Hasher;
+    let body = br#"{"TableName":"t","Key":{"pk":{"S":"1"}}}"#;
+    let a = body_hash(body);
     let b = body_hash(br#"{"TableName":"t","Key":{"pk":{"S":"2"}}}"#);
     assert_ne!(a, b);
-    assert_eq!(a, body_hash(br#"{"TableName":"t","Key":{"pk":{"S":"1"}}}"#));
+    assert_eq!(a, body_hash(body));
+    let mut unkeyed = std::hash::DefaultHasher::new();
+    unkeyed.write(body);
+    assert_ne!(a, unkeyed.finish());
 }
 
 #[test]
@@ -166,23 +175,76 @@ fn a_prefix_at_under_or_above_an_earlier_extension_is_refused_naming_it() {
     assert!(validate_extension_prefix("/_a/bc", &taken).is_ok());
 }
 
+/// Each refused prefix with the segment the refusal names: an empty segment;
+/// a parameter or wildcard in the axum 0.7 and 0.8 forms (`Router::nest`
+/// panics on a segment that starts with `:` or `*`); the bytes hyper refuses
+/// in a request path; characters some clients send percent-encoded; `%`
+/// escapes, which some clients rewrite; dot segments.
 #[test]
-fn a_prefix_with_a_trailing_slash_empty_segment_parameter_or_wildcard_is_refused() {
-    for prefix in [
-        "/_x/", "/_x//y", "/{id}", "/_x/{id}", "/{*rest}", "/_x/*", "/_x?y", "/_x#y", "/_x y",
-        "/_x\ty",
-    ] {
-        assert!(
-            matches!(
-                validate_extension_prefix(prefix, &[]),
-                Err(ExtensionMountError::BadShape(p)) if p == prefix
-            ),
-            "{prefix} must be refused as a bad shape"
-        );
+fn a_prefix_segment_that_clients_do_not_send_as_written_is_refused_by_name() {
+    let rows = [
+        ("/_x/", ""),
+        ("/_x//y", ""),
+        ("/{id}", "{id}"),
+        ("/_x/{id}", "{id}"),
+        ("/{*rest}", "{*rest}"),
+        ("/:id", ":id"),
+        ("/_x/:id", ":id"),
+        ("/*rest", "*rest"),
+        ("/_x/*", "*"),
+        ("/_x/a*b", "a*b"),
+        ("/a<b", "a<b"),
+        ("/_t`b", "_t`b"),
+        ("/a>b", "a>b"),
+        ("/é", "é"),
+        ("/_x/a|b", "a|b"),
+        ("/_x/a\"b", "a\"b"),
+        ("/_x/a^b", "a^b"),
+        ("/_x/a\\b", "a\\b"),
+        ("/_x/[]", "[]"),
+        ("/_x/%41", "%41"),
+        ("/_x/%2E%2E", "%2E%2E"),
+        ("/..", ".."),
+        ("/.", "."),
+        ("/_x/../y", ".."),
+        ("/_x?y", "_x?y"),
+        ("/_x#y", "_x#y"),
+        ("/_x y", "_x y"),
+        ("/_x\ty", "_x\ty"),
+    ];
+    for (prefix, segment) in rows {
+        let err = validate_extension_prefix(prefix, &[]).expect_err(prefix);
+        let msg = err.to_string();
+        match err {
+            ExtensionMountError::BadShape {
+                prefix: p,
+                segment: s,
+                ..
+            } => {
+                assert_eq!((p.as_str(), s.as_str()), (prefix, segment));
+                assert!(msg.contains(&format!("segment '{segment}'")), "{msg}");
+            }
+            other => panic!("{prefix} must be refused at {segment:?}, got {other:?}"),
+        }
     }
-    assert!(validate_extension_prefix("/_x/y-z_1.v2", &[]).is_ok());
-    assert!(validate_extension_prefix("/_x/a:b", &[]).is_ok());
-    assert!(validate_extension_prefix("/_x/%41", &[]).is_ok());
+}
+
+/// Accepted prefixes that hold every allowed character between them mount,
+/// and a request to each as written is answered by the extension.
+#[tokio::test]
+async fn an_accepted_prefix_mounts_and_answers() {
+    for prefix in [
+        "/_x/y-z_1.v2",
+        "/_x/a:b",
+        "/_x/~a!$&'()+,;=@",
+        "/_x/...",
+        "/_x/.well",
+    ] {
+        assert!(validate_extension_prefix(prefix, &[]).is_ok(), "{prefix}");
+        let app = mount_extensions(Router::new(), vec![(prefix.to_owned(), probe_router())])
+            .expect("prefix mounts");
+        assert_eq!(send(app, prefix).await.status(), StatusCode::OK, "{prefix}");
+    }
 }
 
 #[test]

@@ -17,11 +17,12 @@ use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
 };
-use crate::response::{error_response, record_error_metrics, success_response};
+use crate::response::{
+    error_response, record_error_metrics, record_refused_request, success_response,
+};
 use crate::throttle_helpers::{
-    batch_entry_counts, classify_data_operation, extract_partition_value,
-    record_partial_batch_throttle, table_description_to_throughput, throttle_error,
-    update_throttle_buckets,
+    classify_data_operation, extract_partition_value, record_partial_batch_throttle,
+    table_description_to_throughput, throttle_error, update_throttle_buckets,
 };
 
 /// Main Virtual `DynamoDB` request handler.
@@ -89,18 +90,48 @@ pub(crate) async fn handle_request(
         Err(e) => return error_response(&e, &request_id),
     };
 
-    // --- Pre-auth request checks ---
-    // Real DynamoDB validates the operation name, then the request format
-    // (empty body, invalid JSON), before checking authentication: an unknown
-    // operation returns UnknownOperationException even without auth headers,
-    // and a malformed request gets 400 regardless of auth state.
-    // `extenddb_engine::parse_request` makes both checks, in that order; the
-    // module doc of extenddb-engine's `src/pre_dispatch.rs` says which checks
-    // belong in the engine rather than here.
-    let request = match extenddb_engine::parse_request(&operation, &body) {
-        Ok(request) => request,
+    // --- Pre-auth operation validation ---
+    // Real DynamoDB validates the operation name before checking authentication.
+    // An unknown operation returns UnknownOperationException even without auth
+    // headers. `extenddb_engine::check_operation` is the first of the engine's
+    // two steps, and `admit` below is the second; the module doc of
+    // extenddb-engine's `src/pre_dispatch.rs` says which checks belong in the
+    // engine rather than here.
+    let known_operation = match extenddb_engine::check_operation(&operation) {
+        Ok(known_operation) => known_operation,
         Err(e) => return error_response(&e, &request_id),
     };
+
+    // --- Pre-auth body validation ---
+    // The service checks the request's JSON syntax before authentication at
+    // every depth but refuses an over deep body only after it (measured
+    // 2026-11-19: unsigned, a 20000 wrapper PutItem is
+    // MissingAuthenticationTokenException, and the same body without its last
+    // byte SerializationException). Its check passes a body of zero bytes
+    // (measured 2026-11-20: unsigned, an empty DescribeTable body is
+    // MissingAuthenticationTokenException, and a body of one space is
+    // SerializationException). So an empty body is parsed, and refused, only
+    // after authentication. Any other body within serde_json's default depth
+    // is read here with the parser's own rules, as it always was, but builds no
+    // tree. A deeper one only has its syntax checked, by a walk that does not
+    // recurse. Neither builds a tree; the first holds at most about six
+    // copies of the body besides the caller's (the retry's copy and the
+    // scratch buffer each grow by doubling, and the texts of raw values wait
+    // in a list), the second only a
+    // stack of the open containers (see request_parse), and the body is parsed once the caller is
+    // authenticated (#1416). No check before authentication reads a member of
+    // the body: the operation comes from the X-Amz-Target header, and the
+    // table name, ARN and limit checks run in `authorize_request`.
+    // Do not parse the body into a tree above this line: the handler test in
+    // `request_parse_memory_tests` fails when this thread builds a tree before
+    // `authenticate` (#1416). The test counts the heap of the calling thread
+    // only, so a tree built on another thread (`std::thread::scope` in the
+    // check, `spawn_blocking` above it) is not seen by it.
+    let depth = crate::request_parse::nesting_depth(&body);
+    let pre_auth_check = crate::request_parse::check_before_authentication(&body, depth);
+    if let Err(e) = pre_auth_check {
+        return error_response(&e, &request_id);
+    }
 
     // --- Authentication through dispatch, inside the request scope ---
     // The scope carries the request id and operation (and the two SDK
@@ -109,11 +140,15 @@ pub(crate) async fn handle_request(
     // can name the x-amzn-RequestId the client received. The early returns
     // above touch no storage and the response building below runs outside it.
     // One record per observed request, built here once with everything known
-    // before authentication. The guard holds it: if the client goes away
-    // while the request is in flight, hyper drops this future and the guard's
-    // Drop reports the record with status 0. On the normal path the guard
-    // hands the record back, the exit completes it (account, status, error
-    // type, latency) and reports it once.
+    // before authentication. The guard holds it: if this future is dropped
+    // while the request is in flight, the guard's Drop reports the record
+    // with status 0. A server stop drops a request still running when the
+    // runtime ends. A client that goes away leaves the request running,
+    // because each request runs to its end on a task of its own
+    // (`run_to_completion`). On the normal path the guard hands the record
+    // back, the exit completes it (account, table, status, error type,
+    // latency) and reports it once. The table comes from the parsed body, and
+    // the body is parsed only after authentication.
     let mut abandon_guard = state
         .request_observer
         .as_ref()
@@ -122,7 +157,7 @@ pub(crate) async fn handle_request(
             record: Some(crate::extensions::RequestRecord {
                 request_id: request_id.clone(),
                 operation: operation.clone(),
-                table_name: extract_table_name(request.body()),
+                table_name: None,
                 account_id: None,
                 status: 0,
                 error_type: None,
@@ -142,7 +177,8 @@ pub(crate) async fn handle_request(
             peer_addr,
             &request_id,
             &operation,
-            request,
+            known_operation,
+            depth,
         ),
     )
     .await;
@@ -152,7 +188,7 @@ pub(crate) async fn handle_request(
         table_name,
         metric_table,
         partition_value,
-        batch_entries,
+        batch_throttle_events,
         dispatch_result,
         auth_us,
         authz_us,
@@ -161,20 +197,22 @@ pub(crate) async fn handle_request(
     } = match served {
         Ok(served) => served,
         Err(refused) => {
-            // A refusal before dispatch (authentication, the point-in-time
-            // recovery refusal, authorization or the throttle) is observed
-            // too: the operation and table are known and the error names the
-            // cause, and a throttle report that could not see throttled
-            // requests would be wrong about retries.
+            // A refusal before dispatch (authentication, the parse of the
+            // body, the point-in-time recovery refusal, authorization or the
+            // throttle) is observed too: the operation is known, the table is
+            // known once the body is parsed, the error names the cause, and a
+            // throttle report that could not see throttled requests would be
+            // wrong about retries.
             let response = error_response(&refused.error, &request_id);
             if let (Some(observer), Some(mut record)) =
                 (state.request_observer.as_ref(), record.take())
             {
                 record.account_id = refused.account_id;
+                record.table_name = refused.table_name;
                 record.status = response.status().as_u16();
                 record.error_type = Some(refused.error.error_type().to_owned());
                 record.latency_us = elapsed_us(handler_start);
-                observer.on_response(record);
+                observe(observer.as_ref(), record);
             }
             return response;
         }
@@ -257,22 +295,30 @@ pub(crate) async fn handle_request(
             success_response(&result.body, &request_id)
         }
         Err(e) => {
-            record_error_metrics(
-                &state.metrics,
-                &e,
-                &account_id,
-                metric_table.as_deref(),
-                &operation,
-            );
+            // A batch whose every entry was throttled counts in
+            // `ThrottledRequests` under its table when it names one table,
+            // and under the operation alone when it names more (measured
+            // 2026-12-05 on BatchGetItem in every minute that had one).
+            let throttled_table = match (e.is_throttle(), batch_throttle_events.len()) {
+                (true, 1) => batch_throttle_events.keys().next().map(String::as_str),
+                _ => metric_table.as_deref(),
+            };
+            record_error_metrics(&state.metrics, &e, &account_id, throttled_table, &operation);
             // A throttle error from a batch is the engine's answer to a batch
-            // whose every entry a backend throttled: each entry is a throttle
-            // event, as on a 200. A throttle the backend reports on the catalog
-            // read also comes out as the batch's throttle error and counts every
-            // entry; the service has no such failure.
-            if e.is_throttle()
-                && let Some(entries) = &batch_entries
-            {
-                record_partial_batch_throttle(&state.metrics, &account_id, &operation, entries);
+            // whose every entry a backend throttled: its entries are throttle
+            // events, as on a 200. A throttle that the backend reports on a
+            // table lookup also comes out as the batch's throttle error. That
+            // batch records the events of the keys throttled before the
+            // lookup, and its `ThrottledRequests` point names a table only
+            // when those keys are in one table, which need not be the table
+            // whose lookup failed. The service has no such failure.
+            if e.is_throttle() {
+                record_partial_batch_throttle(
+                    &state.metrics,
+                    &account_id,
+                    &operation,
+                    &batch_throttle_events,
+                );
             }
             if observing {
                 record_error_type = Some(e.error_type().to_owned());
@@ -297,8 +343,7 @@ pub(crate) async fn handle_request(
     state.metrics.record_segments(
         &account_id,
         &operation,
-        metric_table.as_deref(),
-        extenddb_core::metrics::LatencySegments {
+        &extenddb_core::metrics::LatencySegments {
             auth_us,
             authz_us,
             throttle_us,
@@ -325,10 +370,11 @@ pub(crate) async fn handle_request(
     // The observed exit for every request that reached dispatch.
     if let (Some(observer), Some(mut record)) = (state.request_observer.as_ref(), record.take()) {
         record.account_id = Some(account_id.to_string());
+        record.table_name = metric_table;
         record.status = response.status().as_u16();
         record.error_type = record_error_type;
         record.latency_us = elapsed_us(handler_start);
-        observer.on_response(record);
+        observe(observer.as_ref(), record);
     }
 
     response
@@ -339,14 +385,33 @@ fn elapsed_us(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
+/// Hand one record to the observer. A panic in `on_response` is caught and
+/// logged with the request id, and the caller goes on. An exit then sends its
+/// response as usual: the request may have applied a write, and a connection
+/// closed without a response makes an SDK send that write again.
+fn observe(
+    observer: &dyn crate::extensions::RequestObserver,
+    record: crate::extensions::RequestRecord,
+) {
+    let request_id = record.request_id.clone();
+    let call = std::panic::AssertUnwindSafe(|| observer.on_response(record));
+    if std::panic::catch_unwind(call).is_err() {
+        tracing::error!(
+            request_id = %request_id,
+            "the request observer panicked; the panic is caught"
+        );
+    }
+}
+
 /// Holds the one record of an observed request while `serve_request` runs.
-/// If the handler future is dropped before its normal exit (the client went
-/// away while the request was in flight), `Drop` reports the record with
-/// status 0, so a record of attempts includes the request the client gave up
-/// on. On the normal path `disarm` hands the record back for the exit to
+/// If the handler future is dropped before its normal exit (a server stop
+/// dropped the request while it was still running), `Drop` reports the
+/// record with status 0, so every request that reached authentication gets a
+/// record. On the normal path `disarm` hands the record back for the exit to
 /// complete and report. A handler that panics drops the guard during
-/// unwinding; the observer is not called then, since a panic in the observer
-/// at that point would abort the process.
+/// unwinding; the guard does not call the observer then, so a request whose
+/// handler panics gets no record. `observe` catches a panic in the observer
+/// here as on the other exits.
 struct AbandonGuard {
     observer: Arc<dyn crate::extensions::RequestObserver>,
     record: Option<crate::extensions::RequestRecord>,
@@ -366,18 +431,19 @@ impl Drop for AbandonGuard {
         }
         if let Some(mut record) = self.record.take() {
             record.latency_us = elapsed_us(self.started);
-            self.observer.on_response(record);
+            observe(self.observer.as_ref(), record);
         }
     }
 }
 
-/// A refusal before dispatch, with the account authentication had produced
-/// when it had. The table name is on the record already, from the parsed
-/// body; there is no `From` for the bare error, so every refusal site states
-/// the account.
+/// A refusal before dispatch, with the account that authentication produced
+/// and the table that the parsed body names (`metric_table_name`), each
+/// `None` when the refusal came before the step that produces it. There is no
+/// `From` for the bare error, so every refusal site states both.
 struct Refused {
     error: DynamoDbError,
     account_id: Option<String>,
+    table_name: Option<String>,
 }
 
 /// What the request produced between authentication and the end of dispatch:
@@ -387,9 +453,9 @@ struct Served {
     table_name: Option<String>,
     metric_table: Option<String>,
     partition_value: Option<String>,
-    /// The entries of a batch by table, for the throttle events of a batch
-    /// whose every entry a backend throttled; `None` for any other request.
-    batch_entries: Option<std::collections::BTreeMap<String, u32>>,
+    /// The throttle events the engine kept for a batch whose every entry a
+    /// backend throttled; empty for any other request.
+    batch_throttle_events: std::collections::BTreeMap<String, u32>,
     dispatch_result: Result<extenddb_engine::DispatchResult, DynamoDbError>,
     auth_us: f64,
     authz_us: f64,
@@ -400,10 +466,12 @@ struct Served {
 /// Authenticate, authorize, throttle and dispatch one request. Every storage
 /// read the request makes happens here, so `handle_request` runs this whole
 /// future inside the request scope. A refusal before dispatch returns `Err`
-/// with the account the refusal had resolved; a dispatch error is inside
+/// with the account and table the refusal had resolved, apart from a failed
+/// `SearchVectors` check. That check's error, like a dispatch error, is inside
 /// `Served::dispatch_result`, because the response segment accounts for it
 /// differently.
 #[allow(clippy::too_many_lines)] // sequential request pipeline
+#[allow(clippy::too_many_arguments)]
 async fn serve_request(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -411,7 +479,8 @@ async fn serve_request(
     peer_addr: std::net::SocketAddr,
     request_id: &str,
     operation: &str,
-    request: extenddb_engine::ParsedRequest<'_>,
+    known_operation: extenddb_engine::KnownOperation<'_>,
+    depth: usize,
 ) -> Result<Served, Refused> {
     // --- Auth segment ---
     let auth_start = std::time::Instant::now();
@@ -422,6 +491,7 @@ async fn serve_request(
         .map_err(|error| Refused {
             error,
             account_id: None,
+            table_name: None,
         })?;
     #[allow(clippy::cast_precision_loss)]
     let auth_us = auth_start.elapsed().as_micros() as f64;
@@ -433,11 +503,25 @@ async fn serve_request(
         }
     };
 
+    // The body is parsed now, on a thread whose stack
+    // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
+    let input: Value = match crate::request_parse::parse_request_value(body, depth) {
+        Ok(input) => input,
+        Err(error) => {
+            return Err(Refused {
+                error,
+                account_id: Some(account_id.to_string()),
+                table_name: None,
+            });
+        }
+    };
+
     // Point-in-time recovery is not in this release: `admit` refuses a restore
-    // and an enable here, for every caller and before any table is read, where
-    // the service would authorize them first. The point-in-time refusal is the
-    // only one `admit` makes, so the log line names it.
-    let input: Value = match request.admit() {
+    // here, for every caller and before any table is read, where the service
+    // would authorize it first. An enable is admitted and refused by its
+    // handler once its table is found. The point-in-time refusal is the only
+    // one `admit` makes, so the log line names it.
+    let input: Value = match known_operation.with_body(input).admit() {
         Ok(input) => input,
         Err(e) => {
             tracing::warn!(
@@ -446,17 +530,72 @@ async fn serve_request(
                 principal = crate::authz_resource::cross_account::principal_arn(&identity),
                 "Point-in-time recovery refused"
             );
-            record_error_metrics(&state.metrics, &e, &account_id, None, operation);
-            state.metrics.record_request_count(&account_id, operation);
+            record_refused_request(&state.metrics, &e, &account_id, operation);
             return Err(Refused {
                 error: e,
                 account_id: Some(account_id.to_string()),
+                // `admit` refuses only `RestoreTableToPointInTime`, for which
+                // `metric_table_name` names no table.
+                table_name: None,
             });
         }
     };
 
+    // A SearchVectors request is checked before it is authorized, as far as
+    // the checks need no table: the body, IndexName, SearchVector, TopK, the
+    // expression maps, the projection and the search condition. They run once
+    // the table name passes `check_table_name_chars`, or at once for a body
+    // that lacks a required member, which the service names before it refuses
+    // a name. Otherwise a table name outside its pattern answers first, from
+    // `authorize_request`, and no length check applies to the table name here
+    // (#1462). The checked request goes to the engine at dispatch, so the
+    // checks run once. A failure is recorded in the request metrics as an
+    // engine error is: the error, the request count and the latency segments,
+    // the checks' time as the dispatch segment.
+    let mut checked_search = None;
+    if operation == "SearchVectors"
+        && (crate::table_name_gate::check_table_name_chars(operation, &input, &account_id).is_ok()
+            || extenddb_engine::search_vectors_lacks_required_member(&input))
+    {
+        let check_start = std::time::Instant::now();
+        match extenddb_engine::check_search_vectors_request(
+            &input,
+            &state.storage,
+            &account_id,
+            &state.limits,
+        )
+        .await
+        {
+            Ok(checked) => checked_search = Some(checked),
+            Err(e) => {
+                #[allow(clippy::cast_precision_loss)]
+                let dispatch_us = check_start.elapsed().as_micros() as f64;
+                return Ok(Served {
+                    table_name: extract_table_name(&input),
+                    metric_table: metric_table_name(operation, &input, &state.limits),
+                    account_id,
+                    partition_value: None,
+                    batch_throttle_events: std::collections::BTreeMap::new(),
+                    dispatch_result: Err(e),
+                    auth_us,
+                    authz_us: 0.0,
+                    throttle_us: 0.0,
+                    dispatch_us,
+                });
+            }
+        }
+    }
+
     // --- Authz segment ---
     let authz_start = std::time::Instant::now();
+    // aws:SourceIp is the connection peer address; aws:UserAgent is the
+    // User-Agent header. Behind a proxy only the peer address is trusted,
+    // never an X-Forwarded-For header.
+    let source_ip = crate::authorization::condition_source_ip(&peer_addr);
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
     let authorized_key_info;
     let item_authorizer;
     {
@@ -467,17 +606,10 @@ async fn serve_request(
                     "User: is not authorized to perform this operation".to_owned(),
                 ),
                 account_id: Some(account_id.to_string()),
+                table_name: metric_table_name(operation, &input, &state.limits),
             });
         }
-        // aws:SourceIp is the connection peer address; aws:UserAgent is the
-        // User-Agent header. Behind a proxy only the peer address is trusted,
-        // never an X-Forwarded-For header.
-        let source_ip = crate::authorization::condition_source_ip(&peer_addr);
-        let user_agent = headers
-            .get("user-agent")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        authorized_key_info = authorize_request(
+        match authorize_request(
             state,
             &identity,
             &input,
@@ -487,19 +619,36 @@ async fn serve_request(
             user_agent.as_deref(),
         )
         .await
-        .map_err(|error| Refused {
-            error,
-            account_id: Some(account_id.to_string()),
-        })?;
+        {
+            Ok(ki) => authorized_key_info = ki,
+            Err(e) => {
+                // A request refused here (a table name or ARN that breaks the
+                // rules, a batch outside its count limits, an IAM denial)
+                // records UserErrors and RequestCount, as a request the engine
+                // refuses does. A storage fault of the key info lookup records
+                // SystemErrors in place of UserErrors.
+                record_refused_request(&state.metrics, &e, &account_id, operation);
+                return Err(Refused {
+                    error: e,
+                    account_id: Some(account_id.to_string()),
+                    table_name: metric_table_name(operation, &input, &state.limits),
+                });
+            }
+        }
         // The engine authorizes each PartiQL statement through it.
-        item_authorizer =
-            crate::item_authz::for_request(state, identity, &account_id, source_ip, user_agent);
+        item_authorizer = crate::item_authz::for_request(
+            state,
+            identity.clone(),
+            &account_id,
+            source_ip.clone(),
+            user_agent.clone(),
+        );
     }
     #[allow(clippy::cast_precision_loss)]
     let authz_us = authz_start.elapsed().as_micros() as f64;
 
     // Dispatch
-    let ctx = OperationContext {
+    let mut ctx = OperationContext {
         storage: state.storage.clone(),
         backup: state.backup_runtime.clone(),
         limits: state.limits.clone(),
@@ -525,7 +674,15 @@ async fn serve_request(
     // --- Throttle segment ---
     let throttle_start = std::time::Instant::now();
     let (is_read_op, is_write_op) = classify_data_operation(operation);
-    let partition_value = extract_partition_value(&input, operation);
+    // The partition key's name comes from the key info authorization read.
+    let partition_value = extract_partition_value(
+        &input,
+        operation,
+        table_name
+            .as_deref()
+            .and_then(|tn| ctx.authorized_key_info.get(tn))
+            .and_then(Option::as_ref),
+    );
     // A name the table name rules refuse (length or pattern), and the ARN of
     // a table in another Region, are not throttled: the engine answers them
     // as it does with capacity left. The service refuses such a name before
@@ -598,6 +755,7 @@ async fn serve_request(
             return Err(Refused {
                 error: throttle_error(cause, throttled_read, &table_arn),
                 account_id: Some(ctx.account_id.to_string()),
+                table_name: metric_table,
             });
         }
     }
@@ -605,13 +763,48 @@ async fn serve_request(
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
     // --- Dispatch segment ---
-    // The entries of a batch, for the throttle events of a batch whose every
-    // entry a backend throttled: the engine answers that one with the error
-    // alone (`input` moves into the dispatch).
-    let batch_entries = batch_entry_counts(operation, &input);
+    // The throttle events of a batch whose every entry a backend throttled:
+    // the engine answers that one with the error alone and keeps its events
+    // here.
+    let mut batch_throttle_events = std::collections::BTreeMap::new();
     let dispatch_start = std::time::Instant::now();
-    let dispatch_result =
-        extenddb_engine::dispatch(operation, input, &ctx, &state.server_addr).await;
+    // An index read with key info older than the table runs once more (see
+    // `index_read_rerun`).
+    let rerun_input = crate::index_read_rerun::input(operation, &input);
+    let mut dispatch_result = match checked_search {
+        Some(checked) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
+        None => {
+            extenddb_engine::dispatch_with_throttle_events(
+                operation,
+                input,
+                &ctx,
+                &state.server_addr,
+                &mut batch_throttle_events,
+            )
+            .await
+        }
+    };
+    if let Some(input) = rerun_input
+        && crate::index_read_rerun::wanted(&dispatch_result, &ctx, table_name.as_deref())
+    {
+        dispatch_result = match authorize_request(
+            state,
+            &identity,
+            &input,
+            operation,
+            &ctx.account_id,
+            Some(source_ip.as_str()),
+            user_agent.as_deref(),
+        )
+        .await
+        {
+            Ok(ki) => {
+                ctx.authorized_key_info = ki;
+                extenddb_engine::dispatch(operation, input, &ctx, &state.server_addr).await
+            }
+            Err(e) => Err(e),
+        };
+    }
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;
     // P120c: Record storage query metrics for the request's dispatch phase.
@@ -644,7 +837,7 @@ async fn serve_request(
         table_name,
         metric_table,
         partition_value,
-        batch_entries,
+        batch_throttle_events,
         dispatch_result,
         auth_us,
         authz_us,
