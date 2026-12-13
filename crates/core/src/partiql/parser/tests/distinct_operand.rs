@@ -275,6 +275,61 @@ fn a_repeat_in_a_condition_function_is_refused_with_the_function_named() {
 }
 
 #[test]
+fn a_repeat_in_a_call_taken_as_an_operand_is_refused_first() {
+    // Measured 2026-12-13: the call comes ahead of the predicate that takes
+    // it, and ahead of what is written after it.
+    for (condition, function, name) in [
+        ("b = contains(a, a)", "contains", "[a]"),
+        ("b = begins_with(a, a)", "begins_with", "[a]"),
+        ("b IN [contains(a, a)]", "contains", "[a]"),
+        ("b <> attribute_type(zz, zz)", "attribute_type", "[zz]"),
+        ("b = contains(m.k, m.k)", "contains", "[m, k]"),
+        ("b = contains(a[0], a[0])", "contains", "[a, [0]]"),
+        ("NOT (b = contains(a, a))", "contains", "[a]"),
+        ("b IN [b, contains(a, a)]", "contains", "[a]"),
+        ("b IN [contains(a, a), b]", "contains", "[a]"),
+        ("c < contains(a, a)", "contains", "[a]"),
+        ("n BETWEEN contains(a, a) AND 10", "contains", "[a]"),
+        (
+            "b = contains(a, a) AND c < attribute_exists(x)",
+            "contains",
+            "[a]",
+        ),
+        ("b = contains(a, a) AND c < true", "contains", "[a]"),
+        (
+            "b = begins_with(zz, zz) AND c = begins_with(yy, 1)",
+            "begins_with",
+            "[zz]",
+        ),
+        ("d = d AND b = contains(a, a)", "=", "[d]"),
+    ] {
+        assert_eq!(
+            request_err(&format!(
+                "SELECT pk FROM \"tbl\" WHERE pk = 'w' AND {condition}"
+            )),
+            refusal(function, name),
+            "{condition}"
+        );
+    }
+    // An ordering operand written first, a call that is not compared and
+    // operands that differ: the parse passes.
+    for condition in [
+        "c < attribute_exists(x) AND b = contains(a, a)",
+        "c < true AND b = contains(a, a)",
+        "b = contains(a, size(a))",
+        "b = contains(a, b)",
+    ] {
+        assert!(
+            request(&format!(
+                "SELECT pk FROM \"tbl\" WHERE pk = 'w' AND {condition}"
+            ))
+            .is_ok(),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
 fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
     let bool_parameter = [AttributeValue::Bool(true)];
     // The refused operand is written at or before the repeat: it is the

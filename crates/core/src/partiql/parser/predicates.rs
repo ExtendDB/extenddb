@@ -71,15 +71,38 @@ impl Parser {
     /// ordering operand (see [`ordering_fault`]) in this predicate or an
     /// earlier one replaces the repeat, and a repeat written first replaces
     /// the operand refusals after it (measured 2026-12-08).
+    ///
+    /// The three functions taken as an operand of a comparison, `BETWEEN` or
+    /// `IN` get the refusal too, ahead of the predicate that takes them
+    /// (measured 2026-12-13: `b = contains(a, a)`, `b IN [b, contains(a,
+    /// a)]` and `c < contains(a, a)` name `contains`).
     pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
-        if !self.in_where || self.found.distinct_operand.is_some() {
+        if !self.in_where
+            || self.found.distinct_operand.is_some()
+            || self.found.ordering_fault_first
+        {
+            return;
+        }
+        let operands: Vec<&Operand> = match expr {
+            WhereExpr::Compare(left, _, right) => vec![left, right],
+            WhereExpr::Between(value, low, high) => vec![value, low, high],
+            WhereExpr::In(value, items) => std::iter::once(value).chain(items).collect(),
+            _ => Vec::new(),
+        };
+        for operand in operands {
+            if let Operand::Function(name, args) = operand
+                && matches!(name.as_str(), "begins_with" | "contains" | "attribute_type")
+                && let [first, other] = args.as_slice()
+            {
+                self.keep_repeat(name, first, other == first);
+            }
+        }
+        if self.found.distinct_operand.is_some() {
             return;
         }
         let types = |index: usize| self.parameter_types.get(index).copied().flatten();
         if ordering_fault(expr, &types) {
             self.found.ordering_fault_first = true;
-        }
-        if self.found.ordering_fault_first {
             return;
         }
         let (operator, first, repeated): (&str, &Operand, bool) = match expr {
@@ -105,8 +128,14 @@ impl Parser {
             WhereExpr::AttributeType(first, other) => ("attribute_type", first, other == first),
             _ => return,
         };
-        // Only a name repeats: a literal or a call is not compared.
-        if let Operand::Path(path) = first
+        self.keep_repeat(operator, first, repeated);
+    }
+
+    /// Keep the refusal of `operator` when its first operand is a repeated
+    /// name and no repeat is kept yet: a literal or a call is not compared.
+    fn keep_repeat(&mut self, operator: &str, first: &Operand, repeated: bool) {
+        if self.found.distinct_operand.is_none()
+            && let Operand::Path(path) = first
             && repeated
         {
             self.found.distinct_operand = Some(crate::expression::distinct_first_operand_text(
