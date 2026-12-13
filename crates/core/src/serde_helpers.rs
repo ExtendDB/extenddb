@@ -93,9 +93,11 @@ where
 /// number `serde_json` reads. A larger figure, such as `1e400`, gets the parse
 /// error `number out of range`, where `DynamoDB` reads it as
 /// 9223372036854775807 too (measured 2026-12-03).
-/// A figure with a fraction is read as a 64-bit float first, so above 2^53 it
-/// takes the nearest float before the truncation: `9007199254740993.5` reads
-/// as 9007199254740994. What the service reads there was not measured.
+/// A figure with a fraction is read as a 64-bit float before the truncation,
+/// because the body is parsed before this reader runs. `DynamoDB` truncates
+/// the written decimal. So the answers differ where the float is the next
+/// integer up: `1.9999999999999999` reads as 2, where `DynamoDB` reads 1
+/// (measured in us-east-1 in December 2026). #1203 tracks the exact reading.
 ///
 /// # Errors
 ///

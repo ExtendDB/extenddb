@@ -491,8 +491,10 @@ fn minimum(value: &str) -> String {
 /// JSON text, the write figure of an index `by-label` created beside the
 /// table, and the service's answer. Measured in us-east-1 on 2026-11-14,
 /// 2026-11-16 and 2026-11-18, on the account of [`measured_limits`], which
-/// held 152 write units on 2026-11-18. The last row was measured on
-/// 2026-11-25.
+/// held 152 write units on 2026-11-18. The row after the `5.5` row was
+/// measured on 2026-11-25. The last 4 rows pin the reading through a 64-bit
+/// float, which differs from `DynamoDB` (#1203). The comment above each row
+/// gives the service's answer, measured in December 2026.
 #[rustfmt::skip]
 const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
     use Answer::{Bounds, Limit, Minimum, Passes};
@@ -508,6 +510,14 @@ const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
         (true, "5", "1000000000001", None, Bounds("1000000000001", WRITE)),
         (false, "5", "5.5", None, Passes(5)),
         (true, PAST_MAX, PAST_MAX, None, Bounds(MAX, READ)),
+        // DynamoDB: Minimum("0").
+        (false, "5", "0.99999999999999999", None, Passes(1)),
+        // DynamoDB: Passes(1).
+        (false, "5", "1.9999999999999999", None, Passes(2)),
+        // DynamoDB: passes the bound (ResourceNotFoundException on a missing table).
+        (true, "5", "1000000000000.99999999", None, Bounds("1000000000001", WRITE)),
+        // DynamoDB: Bounds("9007199254740993", WRITE).
+        (true, "5", "9007199254740993.5", None, Bounds("9007199254740994", WRITE)),
     ]
 };
 
