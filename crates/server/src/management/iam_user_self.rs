@@ -12,7 +12,7 @@ use extenddb_storage::management_store::SettingsStore;
 use serde::{Deserialize, Serialize};
 
 use super::ManagementState;
-use super::auth::{CallerIdentity, authenticate};
+use super::auth::{CallerIdentity, authenticate, authenticate_verified};
 use super::ops::{OpError, op_err_to_response};
 
 #[derive(Serialize)]
@@ -182,19 +182,21 @@ pub async fn change_user_password(
     Path((account_id, user_name)): Path<(String, String)>,
     request: axum::extract::Request,
 ) -> Response {
-    let caller =
-        match authenticate(&headers, &*state.catalog_store, &*state.catalog_store, addr).await {
+    let (caller, verified) =
+        match authenticate_verified(&headers, &*state.catalog_store, &*state.catalog_store, addr)
+            .await
+        {
             Ok(c) => c,
             Err(e) => return e,
         };
     if let Err(e) = authorize_self_service(&caller, &account_id, &user_name) {
         return e;
     }
-    let body: ChangePasswordRequest = match super::body::json(&*state.catalog_store, request).await
-    {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
-    };
+    let body: ChangePasswordRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
     if body.password.is_empty() {
         return (StatusCode::BAD_REQUEST, "password must not be empty").into_response();
@@ -258,19 +260,21 @@ pub async fn import_access_key(
     Path((account_id, user_name)): Path<(String, String)>,
     request: axum::extract::Request,
 ) -> Response {
-    let caller =
-        match authenticate(&headers, &*state.catalog_store, &*state.catalog_store, addr).await {
+    let (caller, verified) =
+        match authenticate_verified(&headers, &*state.catalog_store, &*state.catalog_store, addr)
+            .await
+        {
             Ok(c) => c,
             Err(e) => return e,
         };
     if let Err(e) = authorize_self_service(&caller, &account_id, &user_name) {
         return e;
     }
-    let body: ImportAccessKeyRequest = match super::body::json(&*state.catalog_store, request).await
-    {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
-    };
+    let body: ImportAccessKeyRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
     if let Err(refused) = credential_import_gate(&*state.catalog_store).await {
         return refused;

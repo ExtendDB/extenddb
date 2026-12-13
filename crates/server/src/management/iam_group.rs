@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::ManagementState;
-use super::auth::authenticate_admin;
+use super::auth::{authenticate_admin, authenticate_admin_verified};
 use super::ops::{OpError, op_err_to_response};
 
 #[derive(Deserialize)]
@@ -40,15 +40,22 @@ pub async fn create_group(
     Path(account_id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
-    let body: CreateGroupRequest = match super::body::json(&*state.catalog_store, request).await {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
     };
+    let body: CreateGroupRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
     if !super::is_valid_path_name(&body.group_name) {
         return op_err_to_response(OpError::Validation(
@@ -163,15 +170,22 @@ pub async fn add_member(
     Path((account_id, group_name)): Path<(String, String)>,
     request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
-    let body: AddMemberRequest = match super::body::json(&*state.catalog_store, request).await {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
     };
+    let body: AddMemberRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
     match state
         .catalog_store

@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::ManagementState;
-use super::auth::authenticate_admin;
+use super::auth::{authenticate_admin, authenticate_admin_verified};
 use super::is_valid_path_name;
 use super::ops::{OpError, op_err_to_response};
 
@@ -216,12 +216,18 @@ async fn put_policy(
     policy_name: &str,
     request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(headers, &*state.catalog_store, &*state.catalog_store, peer).await
+    let verified = match authenticate_admin_verified(
+        headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        peer,
+    )
+    .await
     {
-        return e;
-    }
-    let document: Value = match super::body::json(&*state.catalog_store, request).await {
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let document: Value = match super::body::json(&*state.catalog_store, &verified, request).await {
         Ok(document) => document,
         Err(rejection) => return rejection.into_response(),
     };

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::ManagementState;
-use super::auth::authenticate_admin;
+use super::auth::authenticate_admin_verified;
 use super::crypto::{generate_secret_key, generate_session_key_id, generate_session_token};
 use extenddb_auth::policy::arn_value::{
     fail_closed_trust_arn_value, invalid_trust_arn_value, trust_arn_value_message,
@@ -76,12 +76,18 @@ pub async fn assume_role(
     request: axum::extract::Request,
 ) -> Response {
     // Authenticate via Basic auth — admin only.
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
-    let body = match super::body::bytes(&*state.catalog_store, request).await {
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body = match super::body::bytes(&*state.catalog_store, &verified, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };

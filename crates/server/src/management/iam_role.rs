@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::ManagementState;
-use super::auth::authenticate_admin;
+use super::auth::{authenticate_admin, authenticate_admin_verified};
 use super::is_valid_path_name;
 use super::ops::{OpError, op_err_to_response};
 
@@ -55,15 +55,22 @@ pub async fn create_role(
     Path(account_id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
-    let body: CreateRoleRequest = match super::body::json(&*state.catalog_store, request).await {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
     };
+    let body: CreateRoleRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
     if !is_valid_path_name(&body.role_name) {
         return op_err_to_response(OpError::Validation(
@@ -205,12 +212,19 @@ pub async fn tag_role(
     Path((account_id, role_name)): Path<(String, String)>,
     request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
-    let body: TagRequest = match super::body::json(&*state.catalog_store, request).await {
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
+    };
+    let body: TagRequest = match super::body::json(&*state.catalog_store, &verified, request).await
+    {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
@@ -268,15 +282,22 @@ pub async fn untag_role(
     Path((account_id, role_name)): Path<(String, String)>,
     request: axum::extract::Request,
 ) -> Response {
-    if let Err(e) =
-        authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
+    let verified = match authenticate_admin_verified(
+        &headers,
+        &*state.catalog_store,
+        &*state.catalog_store,
+        addr,
+    )
+    .await
     {
-        return e;
-    }
-    let body: UntagRequest = match super::body::json(&*state.catalog_store, request).await {
-        Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
+        Ok((_, verified)) => verified,
+        Err(e) => return e,
     };
+    let body: UntagRequest =
+        match super::body::json(&*state.catalog_store, &verified, request).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
 
     match state
         .catalog_store

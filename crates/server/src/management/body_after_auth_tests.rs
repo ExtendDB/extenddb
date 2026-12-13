@@ -35,7 +35,7 @@ const OVER_THE_LIMIT: &str = "Failed to buffer the request body: length limit ex
 /// How a route reads its body, which decides the admin's answer to a body
 /// that does not parse.
 #[derive(Clone, Copy, PartialEq)]
-enum Reads {
+pub(super) enum Reads {
     /// A struct through `axum::Json`: 422 for a body of the wrong shape.
     Struct,
     /// A `serde_json::Value` through `axum::Json`: 422 for the body that
@@ -49,13 +49,13 @@ enum Reads {
 
 /// Who may call a route: an admin only, or also the IAM user it names.
 #[derive(Clone, Copy, PartialEq)]
-enum Callers {
+pub(super) enum Callers {
     Admin,
     SelfService,
 }
 
 /// Every route of the management API that takes a body.
-const ROUTES: &[(&str, &str, Reads, Callers)] = &[
+pub(super) const ROUTES: &[(&str, &str, Reads, Callers)] = &[
     ("POST", "/admins", Reads::Struct, Callers::Admin),
     (
         "PUT",

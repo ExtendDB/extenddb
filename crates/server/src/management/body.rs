@@ -16,12 +16,11 @@
 //! and 422 for JSON of the wrong shape.
 //!
 //! The credentials are checked when the headers arrive, and the body can
-//! arrive long after. So both read the stored password hash of the caller
-//! before and after the body, and answer 401 `Invalid credentials` when it
-//! changed or the caller is gone: a password changed or a principal deleted
-//! while the body arrived refuses the request, as it did when the check ran
-//! after the body. The second read checks no password, so it costs no bcrypt
-//! check and counts no failed login.
+//! arrive long after. So both take what `authenticate_verified` accepted and
+//! check after the body that it still holds ([`super::auth::verify_again`]):
+//! a password changed or a principal deleted while the body arrived refuses
+//! the request and counts as a failed login, as it did when the check ran
+//! after the body, and a password set to the same value passes.
 //!
 //! [`discard_refused`] wraps the router: when a handler refuses a request
 //! before reading its body, it reads the rest of the body and drops it, so
@@ -36,14 +35,15 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{FromRequest, Request};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use base64::Engine as _;
-use extenddb_storage::management_store::PasswordHashStore;
+use extenddb_storage::CatalogStore;
 use futures::StreamExt as _;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use serde::de::DeserializeOwned;
+
+use super::auth::{Verified, verify_again};
 
 /// The most bytes of a refused request's body that [`discard_refused`]
 /// reads: the body limit of the management routes, axum's default.
@@ -57,8 +57,8 @@ const DISCARD_TIME: Duration = Duration::from_secs(10);
 pub(crate) enum BodyError<R> {
     /// The extractor refused the body.
     Rejected(R),
-    /// The caller's credentials changed while the body arrived, or the store
-    /// could not be read.
+    /// The caller's credentials no longer hold after the body, or they could
+    /// not be checked.
     Refused(Response),
 }
 
@@ -71,82 +71,32 @@ impl<R: IntoResponse> IntoResponse for BodyError<R> {
     }
 }
 
-/// Read the body of `request` and parse it as JSON `T`.
+/// Read the body of `request` and parse it as JSON `T`, once `caller` is
+/// checked again.
 pub(crate) async fn json<T: DeserializeOwned>(
-    store: &dyn PasswordHashStore,
+    store: &dyn CatalogStore,
+    caller: &Verified,
     request: Request,
 ) -> Result<T, BodyError<JsonRejection>> {
-    let principal = basic_principal(request.headers());
-    let before = stored_hash(store, principal.as_deref()).await?;
     let parsed = axum::Json::<T>::from_request(request, &()).await;
-    unchanged(store, principal.as_deref(), before).await?;
+    verify_again(caller, store)
+        .await
+        .map_err(BodyError::Refused)?;
     let axum::Json(body) = parsed.map_err(BodyError::Rejected)?;
     Ok(body)
 }
 
-/// Read the body of `request`.
+/// Read the body of `request`, once `caller` is checked again.
 pub(crate) async fn bytes(
-    store: &dyn PasswordHashStore,
+    store: &dyn CatalogStore,
+    caller: &Verified,
     request: Request,
 ) -> Result<Bytes, BodyError<BytesRejection>> {
-    let principal = basic_principal(request.headers());
-    let before = stored_hash(store, principal.as_deref()).await?;
     let read = Bytes::from_request(request, &()).await;
-    unchanged(store, principal.as_deref(), before).await?;
+    verify_again(caller, store)
+        .await
+        .map_err(BodyError::Refused)?;
     read.map_err(BodyError::Rejected)
-}
-
-/// The principal of a Basic `Authorization` header, as `authenticate` reads it.
-fn basic_principal(headers: &HeaderMap) -> Option<String> {
-    let encoded = headers
-        .get("authorization")?
-        .to_str()
-        .ok()?
-        .strip_prefix("Basic ")?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    let credentials = String::from_utf8(decoded).ok()?;
-    let (principal, _) = credentials.split_once(':')?;
-    Some(principal.to_owned())
-}
-
-/// The stored password hash of `principal`, found as `authenticate` finds
-/// it: an admin of that name, else the IAM user `account_id/user_name`.
-async fn stored_hash<R>(
-    store: &dyn PasswordHashStore,
-    principal: Option<&str>,
-) -> Result<Option<String>, BodyError<R>> {
-    let Some(principal) = principal else {
-        return Ok(None);
-    };
-    let found = match store.get_admin_password_hash(principal).await {
-        Ok(None) => match principal.split_once('/') {
-            Some((account_id, user_name)) => {
-                store.get_user_password_hash(account_id, user_name).await
-            }
-            None => Ok(None),
-        },
-        other => other,
-    };
-    found.map_err(|e| {
-        tracing::error!("Management API: read the caller's password hash: {e:?}");
-        BodyError::Refused(StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    })
-}
-
-/// Refuse with 401 when the caller's stored hash is not `before` any more.
-async fn unchanged<R>(
-    store: &dyn PasswordHashStore,
-    principal: Option<&str>,
-    before: Option<String>,
-) -> Result<(), BodyError<R>> {
-    let after = stored_hash(store, principal).await?;
-    if after.is_some() && after == before {
-        Ok(())
-    } else {
-        Err(BodyError::Refused(super::auth::invalid_credentials()))
-    }
 }
 
 /// A body that the handler reads while [`discard_refused`] keeps the rest.
