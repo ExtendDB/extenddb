@@ -185,6 +185,10 @@ fn a_projected_call_on_a_quoted_name_counts_its_quotes() {
         ("\"\u{1f600}\"(a)", "1:8:3"),
         ("size(a)", "1:8:4"),
         ("foo(a)", "1:8:3"),
+        // Measured on 2026-12-13, each statement twice: the length counts
+        // code points, so `e` and a combining acute accent count as two.
+        ("\"e\u{301}\"(a)", "1:8:4"),
+        ("\"\"(a)", "1:8:2"),
     ] {
         let sql = format!("SELECT {list} FROM \"t\" WHERE pk = 'q'");
         let Statement::Select(s) = parse(&sql).unwrap() else {

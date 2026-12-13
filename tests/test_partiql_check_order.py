@@ -250,18 +250,24 @@ def test_exists_in_execute_statement_comes_before_the_table_name_rule(dynamodb_c
     )
 
 
-def test_a_select_list_call_comes_before_an_in_with_no_list(dynamodb_client, table):
-    statement = f'SELECT COUNT(*) FROM "{table}" WHERE a IN 1'
-    assert _message(dynamodb_client, statement) == PROJECTED_CALL
+# A quoted name counts its quotes (measured 2026-12-13, twice in each operation).
+@pytest.mark.parametrize(
+    "select_list,message",
+    [("COUNT(*)", PROJECTED_CALL), ('"size"(a)', "Unexpected path component at 1:8:6")],
+    ids=["count", "quoted-name"],
+)
+def test_a_select_list_call_comes_before_an_in_with_no_list(
+    dynamodb_client, table, select_list, message
+):
+    statement = f'SELECT {select_list} FROM "{table}" WHERE a IN 1'
+    assert _message(dynamodb_client, statement) == message
     response = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
-    assert response["Responses"] == [
-        {"Error": {"Code": "ValidationError", "Message": PROJECTED_CALL}}
-    ]
+    assert response["Responses"] == [{"Error": {"Code": "ValidationError", "Message": message}}]
     with pytest.raises(ClientError) as e:
         dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
     err = e.value.response["Error"]
     assert err["Code"] == "ValidationException", err
-    assert err["Message"] == f"Validation failed in TransactStatements[0]: {PROJECTED_CALL}"
+    assert err["Message"] == f"Validation failed in TransactStatements[0]: {message}"
 
 
 @pytest.mark.parametrize("sets", ["q = 1e126, r = +b", "r = +b, q = 1e126"])
