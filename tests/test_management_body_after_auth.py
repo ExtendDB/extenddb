@@ -18,8 +18,11 @@ deletes the account. No refused request writes anything.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import ssl
+import urllib.parse
 import uuid
 
 import pytest
@@ -173,3 +176,36 @@ def test_an_iam_user_gets_403_before_the_body_is_parsed(api, iam_user, route):
     expected = "Access denied" if path.endswith(("/import", "/users/nobody/password")) \
         else "Admin access required"
     assert resp.text == expected
+
+
+def _connection(base: str) -> http.client.HTTPConnection:
+    url = urllib.parse.urlsplit(base)
+    if url.scheme == "https":
+        return http.client.HTTPSConnection(url.hostname, url.port, timeout=60,
+                                           context=ssl._create_unverified_context())
+    return http.client.HTTPConnection(url.hostname, url.port, timeout=60)
+
+
+@pytest.mark.parametrize("size", [64 * 1024, 1024 * 1024], ids=["64KiB", "1MiB"])
+def test_a_client_that_sends_the_whole_body_first_gets_401_and_keeps_the_connection(api, size):
+    """`http.client` sends the whole body before it reads the answer. The
+    server reads and drops the body of the refused request, so the client
+    gets the 401, and the connection serves a second request."""
+    base, _ = api
+    path = urllib.parse.urlsplit(base).path
+    conn = _connection(base)
+    try:
+        body = json.dumps({"admin_name": "nobody", "password": "x" * size}).encode()
+        conn.request("POST", f"{path}/admins", body=body,
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        assert resp.status == 401
+        assert resp.read() == b"Missing Authorization header"
+        assert (resp.getheader("Connection") or "").lower() != "close"
+
+        conn.request("GET", f"{path}/admins")
+        resp = conn.getresponse()
+        assert resp.status == 401
+        assert resp.read() == b"Missing Authorization header"
+    finally:
+        conn.close()

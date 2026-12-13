@@ -110,7 +110,7 @@ pub async fn set_setting(
     {
         return r;
     }
-    let body: SetSettingRequest = match super::body::json(request).await {
+    let body: SetSettingRequest = match super::body::json(&*state.catalog_store, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };

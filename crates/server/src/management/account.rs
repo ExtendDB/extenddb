@@ -48,7 +48,7 @@ pub async fn create_account(
     {
         return e;
     }
-    let body: CreateAccountRequest = match super::body::json(request).await {
+    let body: CreateAccountRequest = match super::body::json(&*state.catalog_store, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };

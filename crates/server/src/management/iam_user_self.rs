@@ -190,7 +190,8 @@ pub async fn change_user_password(
     if let Err(e) = authorize_self_service(&caller, &account_id, &user_name) {
         return e;
     }
-    let body: ChangePasswordRequest = match super::body::json(request).await {
+    let body: ChangePasswordRequest = match super::body::json(&*state.catalog_store, request).await
+    {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
@@ -265,7 +266,8 @@ pub async fn import_access_key(
     if let Err(e) = authorize_self_service(&caller, &account_id, &user_name) {
         return e;
     }
-    let body: ImportAccessKeyRequest = match super::body::json(request).await {
+    let body: ImportAccessKeyRequest = match super::body::json(&*state.catalog_store, request).await
+    {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };

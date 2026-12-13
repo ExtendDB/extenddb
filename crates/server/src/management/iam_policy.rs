@@ -221,7 +221,7 @@ async fn put_policy(
     {
         return e;
     }
-    let document: Value = match super::body::json(request).await {
+    let document: Value = match super::body::json(&*state.catalog_store, request).await {
         Ok(document) => document,
         Err(rejection) => return rejection.into_response(),
     };

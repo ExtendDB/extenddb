@@ -43,7 +43,7 @@ pub async fn create_admin(
     {
         return e;
     }
-    let body: CreateAdminRequest = match super::body::json(request).await {
+    let body: CreateAdminRequest = match super::body::json(&*state.catalog_store, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
@@ -167,7 +167,8 @@ pub async fn change_admin_password(
     {
         return e;
     }
-    let body: ChangePasswordRequest = match super::body::json(request).await {
+    let body: ChangePasswordRequest = match super::body::json(&*state.catalog_store, request).await
+    {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };

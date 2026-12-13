@@ -116,9 +116,12 @@ pub async fn invalidate(
         Err(e) => return e,
     };
 
-    let body: InvalidateRequest = match super::body::json(request).await {
+    let body: InvalidateRequest = match super::body::json(&*state.catalog_store, request).await {
         Ok(b) => b,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.body_text()).into_response(),
+        Err(super::body::BodyError::Rejected(e)) => {
+            return (StatusCode::BAD_REQUEST, e.body_text()).into_response();
+        }
+        Err(refused) => return refused.into_response(),
     };
 
     match apply(&state.auth_cache, body, &admin_name).await {

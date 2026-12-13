@@ -67,6 +67,11 @@ pub struct ManagementState {
 
 /// Build the management API router.
 pub fn router() -> Router<Arc<ManagementState>> {
+    routes().layer(axum::middleware::from_fn(body::discard_refused))
+}
+
+/// The routes of the management API, without [`body::discard_refused`].
+fn routes() -> Router<Arc<ManagementState>> {
     Router::new()
         // Admin user endpoints
         .route("/admins", post(admin::create_admin))
@@ -326,6 +331,9 @@ mod admin_handler_tests;
 
 #[cfg(test)]
 mod body_after_auth_tests;
+
+#[cfg(test)]
+mod body_revocation_tests;
 
 #[cfg(test)]
 pub(crate) mod create_cached_created_at_tests;

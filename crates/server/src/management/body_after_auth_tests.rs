@@ -5,9 +5,12 @@
 //! the body.
 //!
 //! A request without credentials gets the 401 of the routes without a body,
-//! whatever its body, and the server does not read that body. A caller that
+//! whatever its body, and the handler does not read that body. A caller that
 //! is authenticated but not allowed gets its 403, also for a body that does
 //! not parse. An admin still gets the answer of the body's parse error.
+//!
+//! These tests call the routes without the layer that reads and drops the
+//! body of a refused request; `body_revocation_tests` covers that layer.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -197,7 +200,7 @@ struct Answer {
     body_read: bool,
 }
 
-/// Send `body` to `method path` through the management router, from `ip`,
+/// Send `body` to `method path` through the management routes, from `ip`,
 /// with `authorization` when it is given.
 async fn send(
     f: &Fixture,
@@ -219,7 +222,7 @@ async fn send(
     let addr: SocketAddr = peer(ip);
     request.extensions_mut().insert(ConnectInfo(addr));
     let state = f.management_state_over(f.catalog.clone()).await;
-    let response = super::router()
+    let response = super::routes()
         .with_state(state)
         .oneshot(request)
         .await

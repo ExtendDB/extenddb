@@ -81,7 +81,7 @@ pub async fn assume_role(
     {
         return e;
     }
-    let body = match super::body::bytes(request).await {
+    let body = match super::body::bytes(&*state.catalog_store, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };

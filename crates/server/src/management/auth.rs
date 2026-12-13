@@ -23,7 +23,7 @@ const MAX_AUTH_HEADER_LEN: usize = 8 * 1024;
 const WWW_AUTHENTICATE_BASIC: &str = "Basic realm=\"extenddb\"";
 
 /// The 401 answered to a wrong password or an unknown principal.
-fn invalid_credentials() -> Response {
+pub(crate) fn invalid_credentials() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(axum::http::header::WWW_AUTHENTICATE, WWW_AUTHENTICATE_BASIC)],

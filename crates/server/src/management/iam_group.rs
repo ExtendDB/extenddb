@@ -45,7 +45,7 @@ pub async fn create_group(
     {
         return e;
     }
-    let body: CreateGroupRequest = match super::body::json(request).await {
+    let body: CreateGroupRequest = match super::body::json(&*state.catalog_store, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
@@ -168,7 +168,7 @@ pub async fn add_member(
     {
         return e;
     }
-    let body: AddMemberRequest = match super::body::json(request).await {
+    let body: AddMemberRequest = match super::body::json(&*state.catalog_store, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };

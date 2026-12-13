@@ -60,7 +60,7 @@ pub async fn create_role(
     {
         return e;
     }
-    let body: CreateRoleRequest = match super::body::json(request).await {
+    let body: CreateRoleRequest = match super::body::json(&*state.catalog_store, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
@@ -210,7 +210,7 @@ pub async fn tag_role(
     {
         return e;
     }
-    let body: TagRequest = match super::body::json(request).await {
+    let body: TagRequest = match super::body::json(&*state.catalog_store, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
@@ -273,7 +273,7 @@ pub async fn untag_role(
     {
         return e;
     }
-    let body: UntagRequest = match super::body::json(request).await {
+    let body: UntagRequest = match super::body::json(&*state.catalog_store, request).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
