@@ -15,14 +15,14 @@ groups ahead of it must hold base64 characters only. A last character with
 bits past the last byte is invalid, and any other value gets no message.
 An item and an expression attribute value may leave the "=" padding out or
 cut it short; a PartiQL parameter may not. Every answer below was measured
-against the service in us-east-1 on 2026-11-20, 2026-11-21 and 2026-11-25,
-each request twice. The table does not exist, so a value the service reads
-gets ResourceNotFoundException. On 2026-11-21 each value with "=" or another
-byte inside, or with more "=" at the end than the padding, went out as
-PutItem both to this missing table and to a table that exists. Each got
-the same answer from both, apart from ResourceNotFoundException for a value
-the service reads. boto3 encodes a binary value itself, so the bodies go
-out as written.
+against the service in us-east-1 on 2026-11-20, 2026-11-21, 2026-11-25 and
+2026-12-13, each request twice. The table does not exist, so a value the
+service reads gets ResourceNotFoundException. On 2026-11-21 each value with
+"=" or another byte inside, or with more "=" at the end than the padding,
+went out as PutItem both to this missing table and to a table that exists.
+Each got the same answer from both, apart from ResourceNotFoundException for
+a value the service reads. boto3 encodes a binary value itself, so the
+bodies go out as written.
 
 Dual-target: runs against the service and against extenddb with the same
 assertions, except the last test, which runs against extenddb only.
@@ -67,6 +67,12 @@ def query(value: dict, **extra) -> tuple[str, str, dict]:
     return f"Query {json.dumps(value)} {json.dumps(extra)}", "Query", body
 
 
+def update(value: dict) -> tuple[str, str, dict]:
+    body = {"TableName": MISSING, "Key": {"pk": {"S": "k"}}, "UpdateExpression": "SET x = :c",
+            "ExpressionAttributeValues": {":c": value}}
+    return f"UpdateItem {json.dumps(value)}", "UpdateItem", body
+
+
 def statement(value: dict) -> tuple[str, str, dict]:
     body = {"Statement": f'SELECT * FROM "{MISSING}" WHERE pk = ?', "Parameters": [value]}
     return f"ExecuteStatement {json.dumps(value)}", "ExecuteStatement", body
@@ -83,6 +89,10 @@ ROWS = [
     (put({"B": "YWJjZA="}), NOT_FOUND),
     (put({"B": "YWJ"}), length(3)),
     (query({"B": "YQ"}), NOT_FOUND),
+    # Measured 2026-12-13: an UpdateItem value without its padding, in an M
+    # and in a BS.
+    (update({"M": {"y": {"B": "YQ"}}}), NOT_FOUND),
+    (update({"BS": ["YQ"]}), NOT_FOUND),
     (statement({"B": "YQ"}), length(2)),
     (put({"B": "a"}), SHORT),
     (put({"B": "Y"}), SHORT),

@@ -7,6 +7,7 @@
 //! and `WorkerStore` traits using RPITIT for async methods. Account-scoped
 //! methods receive `account_id` from the authenticated identity.
 
+pub mod admin_credentials;
 pub mod authorization_store;
 pub mod backend;
 pub mod backup_catalog;

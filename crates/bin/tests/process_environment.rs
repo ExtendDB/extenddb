@@ -9,6 +9,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 /// A variable without the `EXTENDDB__` prefix may hold bytes that are not
 /// UTF-8, in its name or in its value: both loaders leave it out and apply
@@ -33,11 +34,38 @@ fn loaders_skip_other_variables_and_refuse_extenddb_variables_that_are_not_utf8(
     let defaults = extenddb_config::load_builtin_defaults().expect("load_builtin_defaults");
     assert_eq!(defaults.server.port, 18977, "load_builtin_defaults");
 
-    let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("process_environment.toml");
-    std::fs::write(&file, section).expect("write the config file");
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("process_environment.toml");
+    std::fs::write(&file, &section).expect("write the config file");
     let path = file.to_str().expect("a UTF-8 path");
     let loaded = extenddb_config::load(path);
     assert_eq!(loaded.expect("load").server.port, 18977, "load");
+
+    // `load` puts the environment over the file: `EXTENDDB__SERVER__FOREGROUND`
+    // of `0` turns off the file's `server.foreground = true`.
+    let foreground =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("process_environment_foreground.toml");
+    std::fs::write(
+        &foreground,
+        format!("[server]\nforeground = true\n{section}"),
+    )
+    .expect("write the config file");
+    let foreground_path = foreground.to_str().expect("a UTF-8 path");
+    let from_file = extenddb_config::load(foreground_path).expect("load the file");
+    assert!(from_file.server.foreground, "the file alone");
+    // SAFETY: as above.
+    unsafe {
+        std::env::set_var("EXTENDDB__SERVER__FOREGROUND", "0");
+    }
+    let over_file = extenddb_config::load(foreground_path).expect("load the file");
+    // SAFETY: as above.
+    unsafe {
+        std::env::remove_var("EXTENDDB__SERVER__FOREGROUND");
+    }
+    std::fs::remove_file(&foreground).expect("remove the config file");
+    assert!(
+        !over_file.server.foreground,
+        "the environment over the file"
+    );
 
     // An `EXTENDDB__` variable that is not UTF-8: both loaders refuse it, and
     // the error names it and leaves out its value.

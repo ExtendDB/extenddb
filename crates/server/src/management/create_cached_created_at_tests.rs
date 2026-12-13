@@ -133,6 +133,7 @@ impl Fixture {
             )),
             region: Arc::from("us-east-1"),
             secure_transport: false,
+            max_policy_document_bytes: extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
         })
     }
 

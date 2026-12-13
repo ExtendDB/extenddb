@@ -4,8 +4,8 @@
 # Publishes the `extenddb-dev` container image (SQLite + dev-mode) to ALL
 # THREE registries, for linux/amd64 and linux/arm64, in a SINGLE dispatch:
 # gate, build, smoke test, vulnerability scan, SBOM, push, sign (dockerhub
-# environment approval), then
-# propagate to GHCR and ECR Public (ghcr environment approval) via the
+# environment), then
+# propagate to GHCR and ECR Public (ghcr environment) via the
 # promote-registry composite action — signature verified at each destination
 # before any tag is placed, forward-only latest per destination. The attest
 # job runs beside propagate and attests the build provenance and the SBOMs
@@ -26,10 +26,11 @@
 #
 # Why one dispatch where the Postgres image splits build and promotion:
 # extenddb-dev is explicitly a development image (plain HTTP, open
-# authorization, distroless). The two-person build-then-promote split guards a
-# production artifact; here the reviewer-gated `dockerhub` environment approval
-# on the publish job is the single human step, by release-owner decision
-# (2026-08-15). Everything before that approval runs credential-free.
+# authorization, distroless). The build-then-promote split guards a
+# production artifact; here the image is published in one run, by
+# release-owner decision (2026-08-15). A run that a person dispatches waits for
+# one approval (the approval job) before the gate; a run that release-publish
+# calls does not. Everything before the publish job runs credential-free.
 #
 # Structure mirrors release-image.yml deliberately — same gate rules, same
 # native-runner-per-arch build, same tested-artifact-is-published-artifact
@@ -80,9 +81,14 @@ on:
       commit:
         description: 'With dry_run only: rehearse this commit (full SHA) before it is tagged. It must be on main or be the head of the release PR. The tag is the one it will get.'
         default: ''
-  # release-rehearsal.yml calls this workflow with the same inputs.
+  # release-publish.yml and release-rehearsal.yml call this workflow with
+  # the same inputs.
   workflow_call:
     inputs:
+      called:
+        description: 'Set by release-publish.yml and release-rehearsal.yml. A dispatch cannot set it, so a dispatched run always takes the approval job.'
+        type: boolean
+        default: false
       tag:
         type: string
         required: true
@@ -92,6 +98,11 @@ on:
       commit:
         type: string
         default: ''
+    # release-publish.yml verifies the published image with this.
+    outputs:
+      digest:
+        description: 'Index digest of extenddb-dev:X.Y.Z (empty for a dry run)'
+        value: ${{ jobs.publish.outputs.digest }}
 
 permissions:
   contents: read
@@ -108,7 +119,33 @@ env:
   AWSCLI_SHA256_AARCH64: 517dec4ce83fabe7ace6164bb6189cdb686ef816332ccf83e81999e3fb57cad5
 
 jobs:
+  # One approval for a run that a person starts: a required reviewer of
+  # release-approval, other than the person who started it
+  # (packaging/README.md, "Approvals"). A run that release-publish or release-
+  # rehearsal calls, and a dry run, need none. The job always runs, in
+  # release-auto (no protection rules) when no approval is needed, because a
+  # skipped job would skip every job after it.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ (!inputs.called && !inputs.dry_run) && 'release-approval' || 'release-auto' }}
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: ./.github/actions/second-person-approval
+
   gate:
+    needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -358,7 +395,7 @@ jobs:
     if: ${{ !inputs.dry_run && inputs.commit == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: dockerhub       # approval 1: publish + sign (Docker Hub credential lives here)
+    environment: dockerhub       # publish + sign (Docker Hub credential lives here)
     outputs:
       digest: ${{ steps.push.outputs.digest }}
       already-published: ${{ steps.push.outputs.already-published }}
@@ -413,13 +450,16 @@ jobs:
           skopeo --version
           jq --version
 
+      # The re-entry check below verifies an existing signature; sign-image
+      # then finds this cosign installed.
+      - name: Install pinned cosign
+        uses: ./.github/actions/install-cosign
+
       - name: Push version tag and latest, guarded
         id: push
         env:
           SHA: ${{ needs.gate.outputs.sha }}
           VERSION: ${{ needs.gate.outputs.version }}
-          COSIGN_VERSION: v3.1.3
-          COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
         run: |
           set -euo pipefail
           REPO='${{ env.IMAGE_REPO }}'
@@ -445,12 +485,6 @@ jobs:
             if skopeo inspect --no-creds --format '{{.Digest}}' "docker://${REPO}:${SIG_TAG}" >/dev/null 2>&1; then
               # The signature must VERIFY, not merely exist: a wrong-identity
               # or garbage manifest at the tag name must abort, not skip.
-              if ! command -v cosign >/dev/null || [[ "$(cosign version 2>/dev/null | awk '/GitVersion/{print $2}')" != "$COSIGN_VERSION" ]]; then
-                curl -sSfL -o /tmp/cosign \
-                  "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
-                echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum --check --strict
-                sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
-              fi
               if ! cosign verify \
                    --certificate-identity-regexp '^https://github\.com/ExtendDB/extenddb/\.github/workflows/(release-dev-image|sign-image)\.yml@refs/heads/main$' \
                    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
@@ -557,7 +591,7 @@ jobs:
             echo "| commit | \`${{ needs.gate.outputs.sha }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Approval 2 (ghcr environment): propagate version, guarded latest, and the
+  # The ghcr environment: propagate version, guarded latest, and the
   # signature to GHCR and ECR Public. move-latest is derived from Docker Hub
   # state (latest points at this digest), so a backfill dispatch mirrors
   # exactly what the canonical registry serves; each destination re-guards

@@ -245,6 +245,26 @@ def cli_env(tmp_path):
     # Also drop the data database (catalog name minus _catalog suffix)
     if db_name.endswith("_catalog"):
         _drop_database(db_name[:-len("_catalog")])
+    # Roles a test made: dropped after the databases they may own, so a role
+    # left by a failed test does not stay behind.
+    for role in env.get("roles", []):
+        _drop_role(role)
+
+
+def _drop_role(role):
+    """Drop a role a test made. A failure is a warning, not hidden."""
+    import warnings
+
+    import psycopg2
+
+    try:
+        conn = psycopg2.connect(PG_ADMIN_CONN + "/postgres")
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute(f'DROP ROLE IF EXISTS "{role}"')
+        conn.close()
+    except Exception as e:
+        warnings.warn(f"could not drop the test role {role}: {type(e).__name__}")
 
 
 def _find_free_port():
