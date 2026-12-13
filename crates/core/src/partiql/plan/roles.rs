@@ -118,14 +118,7 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
         // begins_with(sk, 1) OR samesk = sk)` gets the operand type refusal of
         // begins_with).
         WhereExpr::Or(..) => match named_key(expr, keys) {
-            Some(key)
-                if first_role(expr, keys, |role| {
-                    matches!(role, Role::PathAndKey(_)).then_some(())
-                })
-                .is_some()
-                    && first_role(expr, keys, |role| matches!(role, Role::OnKey).then_some(()))
-                        .is_none() =>
-            {
+            Some(key) if kept_whole(expr, keys) => {
                 path_into_key(expr, keys).map_or(Role::KeyAndPath(key), Role::IntoKey)
             }
             _ => other_role(expr, keys),
@@ -140,7 +133,7 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
 pub(super) fn first_role<'a, T>(
     expr: &'a WhereExpr,
     keys: KeyNames<'_>,
-    pick: impl Fn(Role<'a>) -> Option<T>,
+    mut pick: impl FnMut(Role<'a>) -> Option<T>,
 ) -> Option<T> {
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
@@ -157,6 +150,20 @@ pub(super) fn first_role<'a, T>(
         }
     }
     None
+}
+
+/// Whether an OR holds, through AND and OR, a condition with a key attribute
+/// after another attribute (`Role::PathAndKey`) and no other predicate on a
+/// key attribute. One walk asks each condition its role once: an OR nested
+/// in it as `(...) = true` is asked again at each level, and two walks would
+/// double the cost with each level.
+fn kept_whole(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
+    let mut path_and_key = false;
+    let on_key = first_role(expr, keys, |role| {
+        path_and_key |= matches!(role, Role::PathAndKey(_));
+        matches!(role, Role::OnKey).then_some(())
+    });
+    path_and_key && on_key.is_none()
 }
 
 /// Whether a condition is a key condition, or an AND of key conditions: an
