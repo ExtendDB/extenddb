@@ -11,6 +11,12 @@
 //! query password after a raw `&` (which it reads as the next key). The
 //! filter drops every event of the target that logs it, at every level, on
 //! every writer (stderr and syslog), whatever the configured log levels.
+//!
+//! The driver also logs a line of the password file (`.pgpass`) that it
+//! cannot parse whole, password included, in the `line` field of its
+//! "Malformed line in pgpass file" event. The filter drops that event too,
+//! and keeps the other events of the same target, such as the warning that
+//! the file's permissions are not strict enough.
 
 use tracing::Metadata;
 use tracing_subscriber::filter::FilterFn;
@@ -19,15 +25,29 @@ use tracing_subscriber::filter::FilterFn;
 /// The target holds no other event.
 pub const DRIVER_PARAMETER_TARGET: &str = "sqlx_postgres::options::parse";
 
-/// A global filter that drops the events of [`DRIVER_PARAMETER_TARGET`].
-/// Add it to a subscriber with `SubscriberExt::with`; it decides per
-/// callsite, so it costs nothing per event.
-pub fn driver_parameter_filter() -> FilterFn<fn(&Metadata<'_>) -> bool> {
-    FilterFn::new(not_driver_parameter)
+/// The target of the driver's events about the password file.
+pub const DRIVER_PGPASS_TARGET: &str = "sqlx_postgres::options::pgpass";
+
+/// The field that holds the whole line in the driver's event for a
+/// malformed line of the password file. No other event of
+/// [`DRIVER_PGPASS_TARGET`] has it.
+pub const DRIVER_PGPASS_LINE_FIELD: &str = "line";
+
+/// A global filter that drops the events of [`DRIVER_PARAMETER_TARGET`] and
+/// the events of [`DRIVER_PGPASS_TARGET`] that have a
+/// [`DRIVER_PGPASS_LINE_FIELD`] field. Add it to a subscriber with
+/// `SubscriberExt::with`; it decides per callsite, so it costs nothing per
+/// event.
+pub fn driver_secret_filter() -> FilterFn<fn(&Metadata<'_>) -> bool> {
+    FilterFn::new(prints_no_driver_secret)
 }
 
-fn not_driver_parameter(metadata: &Metadata<'_>) -> bool {
-    metadata.target() != DRIVER_PARAMETER_TARGET
+fn prints_no_driver_secret(metadata: &Metadata<'_>) -> bool {
+    match metadata.target() {
+        DRIVER_PARAMETER_TARGET => false,
+        DRIVER_PGPASS_TARGET => metadata.fields().field(DRIVER_PGPASS_LINE_FIELD).is_none(),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -93,7 +113,7 @@ mod tests {
             tracing::warn!(target: "extenddb_server", "kept as well");
         };
         if filtered {
-            tracing::subscriber::with_default(fmt.with(driver_parameter_filter()), emit);
+            tracing::subscriber::with_default(fmt.with(driver_secret_filter()), emit);
         } else {
             tracing::subscriber::with_default(fmt, emit);
         }
@@ -130,7 +150,7 @@ mod tests {
             let fmt = tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(buffer.clone());
-            let filter = beside.then(driver_parameter_filter);
+            let filter = beside.then(driver_secret_filter);
             let subscriber = tracing_subscriber::registry()
                 .with(level)
                 .with(filter)
@@ -152,6 +172,56 @@ mod tests {
                 "beside={beside}:\n{out}"
             );
         }
+    }
+
+    /// What a subscriber at TRACE prints for the driver's password file
+    /// events, as the driver emits them, with or without the filter.
+    fn printed_pgpass(filtered: bool) -> String {
+        let buffer = Buffer::default();
+        let fmt = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish();
+        let emit = || {
+            let line = "h:5432:d:Zq7PgpassPassword".to_owned();
+            tracing::warn!(
+                target: "sqlx_postgres::options::pgpass",
+                line = line,
+                "Malformed line in pgpass file: Unexpected end of line"
+            );
+            tracing::warn!(
+                target: "sqlx_postgres::options::pgpass",
+                path = "/home/u/.pgpass",
+                permissions = "100644",
+                "Ignoring path. Permissions are not strict enough",
+            );
+            tracing::warn!(
+                target: "sqlx_postgres::options::pgpass",
+                "Superfluous escape in pgpass file"
+            );
+        };
+        if filtered {
+            tracing::subscriber::with_default(fmt.with(driver_secret_filter()), emit);
+        } else {
+            tracing::subscriber::with_default(fmt, emit);
+        }
+        buffer.text()
+    }
+
+    /// The malformed line event is dropped; the other events of the same
+    /// target, the permissions warning among them, are kept. The control
+    /// is the same subscriber without the filter, which prints the line.
+    #[test]
+    fn the_malformed_pgpass_line_event_is_dropped_and_the_others_kept() {
+        let out = printed_pgpass(true);
+        assert!(!out.contains("Zq7"), "a pgpass line was printed:\n{out}");
+        assert!(!out.contains("Malformed line"), "{out}");
+        assert!(out.contains("Permissions are not strict enough"), "{out}");
+        assert!(out.contains("/home/u/.pgpass"), "{out}");
+        assert!(out.contains("Superfluous escape in pgpass file"), "{out}");
+        let control = printed_pgpass(false);
+        assert!(control.contains("h:5432:d:Zq7PgpassPassword"), "{control}");
     }
 
     /// Control: the same subscriber without the filter prints the values,

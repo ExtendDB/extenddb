@@ -2022,6 +2022,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "crc32fast",
+ "etcetera",
  "extenddb-auth",
  "extenddb-backup-store",
  "extenddb-core",

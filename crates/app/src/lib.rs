@@ -229,7 +229,7 @@ fn run_interactive<T>(
     use tracing_subscriber::util::SubscriberInitExt;
     tracing_subscriber::fmt()
         .finish()
-        .with(extenddb_server::log_filter::driver_parameter_filter())
+        .with(extenddb_server::log_filter::driver_secret_filter())
         .try_init()
         .unwrap_or_else(|e| eprintln!("Warning: logging init failed: {e}"));
     let runtime = tokio::runtime::Builder::new_current_thread()

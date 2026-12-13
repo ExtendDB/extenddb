@@ -325,6 +325,7 @@ async fn data_connection_row(
 /// drop that waits out its lock timeout does not print a slow-statement line
 /// in the middle of the command's report.
 async fn connect_data(conn: &str) -> DiagResult<PgPool> {
+    crate::pgpass_lines::warn_once(conn);
     let options = conn
         .parse::<sqlx::postgres::PgConnectOptions>()
         .map_err(|e| DiagError::ConnectionFailed(e.to_string()))?;
