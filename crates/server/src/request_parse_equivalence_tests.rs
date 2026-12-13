@@ -5,10 +5,9 @@
 //! after authentication refuses (#1416).
 //!
 //! `check_request_value` reads a body without a tree. These tests compare it
-//! with `parse_request_value` over mutated bodies, pin the answer of the
-//! handler to a body the two once disagreed on (an object whose first key is
-//! `serde_json`'s raw value key), and pin the depth at which the handler stops
-//! using the check.
+//! with `parse_request_value` over mutated bodies, pin that both read
+//! `serde_json`'s raw value key as an ordinary member, as the service does
+//! (#2076), and pin the depth at which the handler stops using the check.
 
 use std::sync::Arc;
 
@@ -22,13 +21,37 @@ use crate::request_parse::{
     UNAUTHENTICATED_PARSE_DEPTH, check_before_authentication, check_request_value, nesting_depth,
     parse_request_value,
 };
-use crate::request_parse_memory_tests::{NoCaller, raw_wrapped, server_with};
+use crate::request_parse_memory_tests::{NoCaller, server_with};
 
 /// The key `serde_json` reserves for a raw value, as a JSON string.
 const RAW: &str = r#""$serde_json::private::RawValue""#;
 
 /// [`RAW`] escaped for use inside a JSON string.
 const RAW_IN_STRING: &str = r#"\"$serde_json::private::RawValue\""#;
+
+/// `leaf` as the string of `levels` raw value keys, one inside the other:
+/// `{"$serde_json::private::RawValue":"<text>"}`, where `<text>` is the level
+/// below as a JSON string. Each level escapes the quotes and backslashes of
+/// every level below it.
+fn raw_wrapped(levels: usize, leaf: &[u8]) -> Vec<u8> {
+    let mut text = leaf.to_vec();
+    for _ in 0..levels {
+        let mut escaped = Vec::with_capacity(text.len() + 64);
+        for &b in &text {
+            if b == b'"' || b == b'\\' {
+                escaped.push(b'\\');
+            }
+            escaped.push(b);
+        }
+        text = [
+            br#"{"$serde_json::private::RawValue":""#.as_slice(),
+            &escaped,
+            br#""}"#,
+        ]
+        .concat();
+    }
+    text
+}
 
 #[test]
 fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
@@ -108,58 +131,79 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
 }
 
 #[test]
-fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
-    // Rows: a body, and whether the parse accepts it. The check gives the
-    // same answer for each.
-    let rows: Vec<(String, bool)> = vec![
-        (format!(r#"{{{RAW}:"x"}}"#), false),
-        (format!(r#"{{{RAW}:"[1,2]"}}"#), true),
-        (format!(r"{{{RAW}:1}}"), false),
-        (format!(r#"{{{RAW}:"1","y":2}}"#), false),
-        (format!(r#"{{"y":1,{RAW}:"[1]"}}"#), true),
-        (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#), true),
-        (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"x\"}}"}}"#), false),
+fn the_raw_value_key_is_an_ordinary_member_in_the_check_and_the_parse() {
+    // Rows: a body, and the tree the parse builds, or `None` where the parse
+    // refuses the body. The check accepts and refuses the same bodies, and
+    // the parse keeps the key as a member. The service reads the key as an
+    // ordinary member (measured 2026-12-13, us-east-1, signed ListTables,
+    // twice each): `{<key>:"x"}`, `{<key>:1}`, `{<key>:"{\"Limit\":0}"}`,
+    // `{<key>:"{"}`, the escaped key and the key nested in `x` are a 200, and
+    // `{"Limit":{<key>:"0"}}` is the `SerializationException` of an object
+    // where a number belongs.
+    let raw = "$serde_json::private::RawValue";
+    let rows: Vec<(String, Option<serde_json::Value>)> = vec![
+        (
+            format!(r#"{{{RAW}:"x"}}"#),
+            Some(serde_json::json!({ raw: "x" })),
+        ),
+        (format!(r"{{{RAW}:1}}"), Some(serde_json::json!({ raw: 1 }))),
+        (
+            format!(r#"{{{RAW}:"{{\"Limit\":0}}"}}"#),
+            Some(serde_json::json!({ raw: "{\"Limit\":0}" })),
+        ),
+        (
+            format!(r#"{{{RAW}:"1","y":2}}"#),
+            Some(serde_json::json!({ raw: "1", "y": 2 })),
+        ),
+        (
+            format!(r#"{{"Limit":{{{RAW}:"0"}}}}"#),
+            Some(serde_json::json!({ "Limit": { raw: "0" } })),
+        ),
+        (
+            r#"{"\u0024serde_json::private::RawValue":"x"}"#.to_owned(),
+            Some(serde_json::json!({ raw: "x" })),
+        ),
+        (
+            r#"{"x":{"$serde_json::private::RawValu\u0065":"{}"}}"#.to_owned(),
+            Some(serde_json::json!({ "x": { raw: "{}" } })),
+        ),
+        (
+            format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"x\"}}"}}"#),
+            Some(serde_json::json!({ raw: format!("{{\"{raw}\":\"x\"}}") })),
+        ),
+        (
+            format!(r#"{{{RAW}:"{{"}}"#),
+            Some(serde_json::json!({ raw: "{" })),
+        ),
+        (
+            format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"x"}}]"#),
+            Some(serde_json::json!([{ raw: "[1]" }, { raw: "x" }])),
+        ),
+        // A string the parser refuses is refused under the key too.
+        (format!(r#"{{{RAW}:"\ud800"}}"#), None),
+        (format!(r#"{{{RAW}:"x",}}"#), None),
     ];
-    let mut rows = rows;
-    rows.extend([
-        (
-            String::from_utf8(raw_wrapped(5, b"[1,\"a\\n\"]")).unwrap(),
-            true,
-        ),
-        (String::from_utf8(raw_wrapped(5, b"[1,01]")).unwrap(), false),
-        (
-            String::from_utf8(raw_wrapped(5, b"[1,\"\\ud800\"]")).unwrap(),
-            false,
-        ),
-        (format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"x"}}]"#), false),
-        (format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"{{}}"}}]"#), true),
-        // The text of a raw value is read with `serde_json`'s default
-        // recursion limit of 128 levels, by the check as by the parse. This
-        // fails when the check disables the limit on that reader.
-        (
-            String::from_utf8(raw_wrapped(1, &nested(127, b"1"))).unwrap(),
-            true,
-        ),
-        (
-            String::from_utf8(raw_wrapped(1, &nested(128, b"1"))).unwrap(),
-            false,
-        ),
-    ]);
-    for (body, accepted) in &rows {
+    for (body, tree) in &rows {
         let body = body.as_bytes();
         let depth = nesting_depth(body);
-        assert_eq!(
-            parse_request_value(body, depth).is_ok(),
-            *accepted,
-            "parse of {}",
-            String::from_utf8_lossy(body)
-        );
+        let parsed = parse_request_value(body, depth).ok();
+        assert_eq!(&parsed, tree, "parse of {}", String::from_utf8_lossy(body));
         assert_eq!(
             check_request_value(body, depth).is_ok(),
-            *accepted,
+            tree.is_some(),
             "check of {}",
             String::from_utf8_lossy(body)
         );
+    }
+    // The text of a raw value key nested five levels, around a body the
+    // service refuses as a member of its own, is one string: both accept it.
+    let deep = nested(200, b"1");
+    for leaf in [b"[1,01]".as_slice(), br#"[1,"a\n"]"#, &deep] {
+        let body = raw_wrapped(5, leaf);
+        let depth = nesting_depth(&body);
+        assert_eq!(depth, 1);
+        assert!(parse_request_value(&body, depth).is_ok());
+        assert!(check_request_value(&body, depth).is_ok());
     }
 }
 
@@ -241,23 +285,39 @@ async fn answer(state: &Arc<AppState>, body: &[u8]) -> (StatusCode, String) {
 }
 
 #[tokio::test]
-async fn the_raw_value_key_is_refused_before_and_after_authentication() {
-    // The body the check once accepted and the parse refused. Where the
-    // caller is refused, the answer is the serialization fault, as on a build
-    // without the check; where the caller is accepted, the parse after
-    // authentication refuses it the same way. A body the parse accepts keeps
-    // the answer of the caller's authentication.
-    let refused = format!(r#"{{{RAW}:"x"}}"#);
-    let accepted = format!(r#"{{{RAW}:"[1]"}}"#);
+async fn the_raw_value_key_is_a_member_before_and_after_authentication() {
+    // An unknown caller is refused at authentication, as for any body the
+    // service reads (measured 2026-12-13, us-east-1, unsigned ListTables:
+    // `MissingAuthenticationTokenException` for each body here). For a known
+    // caller the service lists the tables for the first two bodies and
+    // refuses the third with the serialization fault of a map where `Limit`
+    // is a number (signed ListTables, the same day: 200, 200 and
+    // `SerializationException`). The caller here holds no policy, so each
+    // body the parse reads goes on to authorization and is refused there; the
+    // `Limit` member is read by the operation, after authorization.
+    let ignored = format!(r#"{{{RAW}:"x"}}"#);
+    let replaced = format!(r#"{{{RAW}:"{{\"Limit\":0}}"}}"#);
+    let nested_limit = format!(r#"{{"Limit":{{{RAW}:"0"}}}}"#);
     let unknown = server_with(Arc::new(NoCaller)).await;
     let known = server_with(Arc::new(AnyCaller)).await;
-    for (state, body, expected) in [
-        (&unknown, &refused, "SerializationException"),
-        (&known, &refused, "SerializationException"),
-        (&unknown, &accepted, "MissingAuthenticationTokenException"),
-    ] {
-        let (status, error) = answer(state, body.as_bytes()).await;
+    for body in [&ignored, &replaced, &nested_limit] {
+        let (status, error) = answer(&unknown, body.as_bytes()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(error, expected, "{body}");
+        assert_eq!(error, "MissingAuthenticationTokenException", "{body}");
+    }
+    for (body, status, error) in [
+        (&ignored, StatusCode::BAD_REQUEST, "AccessDeniedException"),
+        (&replaced, StatusCode::BAD_REQUEST, "AccessDeniedException"),
+        (
+            &nested_limit,
+            StatusCode::BAD_REQUEST,
+            "AccessDeniedException",
+        ),
+    ] {
+        assert_eq!(
+            answer(&known, body.as_bytes()).await,
+            (status, error.to_owned()),
+            "{body}"
+        );
     }
 }

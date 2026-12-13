@@ -339,7 +339,12 @@ impl SqliteEngine {
             global_secondary_indexes: gsis,
             local_secondary_indexes: lsis,
             table_class,
-            sse_specification: sse.as_deref().map(|s| parse_json(s, "sse")).transpose()?,
+            // Every key an ordinary member, only the members DynamoDB reads (#2076).
+            sse_specification: sse
+                .as_deref()
+                .map(extenddb_core::types::sse_specification::from_stored_str)
+                .transpose()
+                .map_err(|e| StorageError::Internal(format!("sse: {e}")))?,
             on_demand_throughput: on_demand
                 .as_deref()
                 .map(|s| parse_json(s, "on-demand throughput"))
@@ -1379,10 +1384,10 @@ impl LegacyBackupReader for SqliteEngine {
             // An unknown definition version is an error, never a legacy backup.
             let definition = definition
                 .map(|d| {
-                    BackupTableDefinition::from_json(
-                        parse_json(&d, "table definition")?,
-                        &backup_arn,
-                    )
+                    // Every key an ordinary member (#2076).
+                    let value = extenddb_core::plain_json::from_str(&d)
+                        .map_err(|e| StorageError::Internal(format!("table definition: {e}")))?;
+                    BackupTableDefinition::from_json(value, &backup_arn)
                 })
                 .transpose()?;
             let provisioned_throughput = match &definition {

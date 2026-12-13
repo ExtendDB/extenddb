@@ -157,7 +157,7 @@ async fn offer_page(
     for batch in page.chunks(ITEM_BATCH) {
         let rids: Vec<&str> = batch.iter().map(|(_, rid)| rid.as_str()).collect();
         let mut items =
-            sqlx::query_as::<_, (i64, serde_json::Value)>(sqlx::AssertSqlSafe(sql.as_str()))
+            sqlx::query_as::<_, (i64, crate::data::ItemJson)>(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(rids)
                 .fetch(scan.connection());
         let mut position = 0usize;

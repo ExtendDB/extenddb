@@ -102,31 +102,6 @@ fn wide_object(bytes: usize) -> Vec<u8> {
     body
 }
 
-/// `leaf` as the text of `levels` raw values, one inside the other:
-/// `{"$serde_json::private::RawValue":"<text>"}`, where `<text>` is the level
-/// below as a JSON string. Each level escapes the quotes and backslashes of
-/// every level below it, so the wrappers double in size at each level and the
-/// leaf is written once, as it is.
-pub(crate) fn raw_wrapped(levels: usize, leaf: &[u8]) -> Vec<u8> {
-    let mut text = leaf.to_vec();
-    for _ in 0..levels {
-        let mut escaped = Vec::with_capacity(text.len() + 64);
-        for &b in &text {
-            if b == b'"' || b == b'\\' {
-                escaped.push(b'\\');
-            }
-            escaped.push(b);
-        }
-        text = [
-            br#"{"$serde_json::private::RawValue":""#.as_slice(),
-            &escaped,
-            br#""}"#,
-        ]
-        .concat();
-    }
-    text
-}
-
 /// The check holds under 1% of the body. Measured: 0 bytes for both bodies
 /// below.
 const CHECK_BOUND_DIVISOR: usize = 100;
@@ -175,23 +150,19 @@ fn a_wide_object_costs_no_tree_before_authentication() {
     assert_no_tree_before_authentication("wide object", &wide_object(2 * 1024 * 1024));
 }
 
-/// The most the check holds for a body that has raw values, as a multiple of
-/// the body, when no retry runs. The caller holds the body and it is not
-/// counted. A string with escapes fills the parser's scratch buffer, which
-/// grows by doubling and so can hold up to twice the string, and the text of a
-/// raw value is copied out of the buffer. That is about three copies, and the
-/// factor leaves room for the buffer's spare room. It does not grow with the
-/// levels of raw values.
-const RAW_TEXT_FACTOR: usize = 4;
+/// The most the check holds for a body with a string that has escapes, as a
+/// multiple of the body, when no retry runs. The caller holds the body and it
+/// is not counted. The string fills the parser's scratch buffer, which grows
+/// by doubling and so can hold up to twice the string. Measured: 2.00 times
+/// the body.
+const STRING_FACTOR: usize = 3;
 
 /// The most the check holds, as a multiple of the body, when the retry of
-/// `rewrite_numbers` runs on a text that also fills the scratch buffer. The
-/// retry copies the text and the scratch buffer holds a string with escapes,
-/// and the copy and the buffer each grow by doubling, so this is about six
-/// copies. Measured: 5.00 times the body at 1 level, 6.00 at 2 and 3 levels,
-/// and 5.43 for 16 levels around an array with a body that needs the retry.
-/// It does not grow with the levels of raw values.
-const RETRY_FACTOR: usize = 7;
+/// `rewrite_numbers` runs on a body that also fills the scratch buffer. The
+/// retry copies the body and the scratch buffer holds the string, and the copy
+/// and the buffer each grow by doubling, so this is about four copies.
+/// Measured: 4.00 times the body.
+const RETRY_FACTOR: usize = 5;
 
 /// Check that the check holds at most `factor` copies of `body`.
 fn assert_copies_within(label: &str, body: &[u8], factor: usize) -> usize {
@@ -211,94 +182,34 @@ fn assert_copies_within(label: &str, body: &[u8], factor: usize) -> usize {
     peak
 }
 
-/// Check that the check holds at most [`RAW_TEXT_FACTOR`] copies of `body`.
-fn assert_bounded_copies(label: &str, body: &[u8]) {
-    assert_copies_within(label, body, RAW_TEXT_FACTOR);
-}
-
-#[test]
-fn an_escaped_raw_value_text_costs_no_tree() {
-    // One level: the text of a raw value that is a 2 MiB array of numbers and
-    // ends in a string, so the quotes of the string are escapes in the body.
-    // The scratch buffer holds the text once and the owned text is a second
-    // copy. A tree of this array is 16 times its text, so a check that builds
-    // one fails the bound.
-    let mut leaf = wide_array(2 * 1024 * 1024);
-    leaf.truncate(leaf.len() - 1);
-    leaf.extend_from_slice(b",\"a\"]");
-    let body = raw_wrapped(1, &leaf);
-    assert_bounded_copies("one raw value", &body);
-}
-
-#[test]
-fn raw_values_inside_raw_values_cost_no_copy_for_each_level() {
-    // 16 levels around a 1 MiB array. The wrappers double in size at each
-    // level, so the body is about 3.4 MiB. Each level used to hold the text
-    // of the level below while it read it, so the peak grew with the levels.
-    let body = raw_wrapped(16, &wide_array(1024 * 1024));
-    assert_bounded_copies("16 raw values in each other", &body);
-}
-
-#[test]
-fn many_raw_values_in_one_array_cost_no_more_than_the_body() {
-    // The texts wait for their turn, so 1 MiB of small raw values holds the
-    // texts and the list that holds them, each a small allocation. Each text
-    // is an array of 16 numbers, so a check that builds a tree holds several
-    // times the body and fails the bound.
-    let mut body = b"[".to_vec();
-    while body.len() < 1024 * 1024 {
-        body.extend_from_slice(
-            br#"{"$serde_json::private::RawValue":"[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]"},"#,
-        );
+/// An array of a 2 MiB string that ends in an escape, then `tail`.
+fn long_escaped_string(tail: &[u8]) -> Vec<u8> {
+    let mut body = b"[\"".to_vec();
+    while body.len() < 2 * 1024 * 1024 {
+        body.extend_from_slice(b"aaaaaaaa");
     }
-    body.extend_from_slice(b"1]");
-    assert_bounded_copies("a raw value in an array, many times", &body);
-}
-
-/// An array of `levels` raw values around a 2 MiB string that ends in an
-/// escape, followed by the number `01`. The body needs the retry of
-/// `rewrite_numbers`, and the string fills the scratch buffer.
-fn retry_raw_text(levels: usize) -> Vec<u8> {
-    let mut leaf = b"[\"".to_vec();
-    while leaf.len() < 2 * 1024 * 1024 {
-        leaf.extend_from_slice(b"aaaaaaaa");
-    }
-    leaf.extend_from_slice(b"\\n\"]");
-    let mut body = b"[".to_vec();
-    body.extend_from_slice(&raw_wrapped(levels, &leaf));
-    body.extend_from_slice(b",01]");
+    body.extend_from_slice(b"\\n\"");
+    body.extend_from_slice(tail);
+    body.push(b']');
     body
 }
 
 #[test]
-fn the_retry_of_a_raw_value_text_holds_at_most_six_copies() {
-    // The body has a leading zero, so it is read twice: the retry copies it,
-    // and the raw value's string has an escape near the end, so the scratch
-    // buffer holds the whole string. The copy and the buffer each grow by
-    // doubling.
-    for levels in [1, 2, 3] {
-        let body = retry_raw_text(levels);
-        let peak =
-            assert_copies_within(&format!("{levels} raw values, retry"), &body, RETRY_FACTOR);
-        // The case must stay one that goes past the four copies of
-        // `RAW_TEXT_FACTOR`, or the sentences would not need six.
-        assert!(
-            peak > RAW_TEXT_FACTOR * body.len(),
-            "the retry case held {peak} bytes for a {} byte body",
-            body.len()
-        );
-    }
+fn a_string_with_escapes_costs_no_tree() {
+    assert_copies_within(
+        "a string with escapes",
+        &long_escaped_string(b""),
+        STRING_FACTOR,
+    );
 }
 
 #[test]
-fn the_retry_of_a_body_around_raw_values_holds_at_most_six_copies() {
-    // 16 levels around a 1 MiB array, and a second member `01` in the outer
-    // array, so the whole body is read, refused and read again after the
-    // rewrite.
-    let mut body = raw_wrapped(16, &wide_array(1024 * 1024));
-    body.insert(0, b'[');
-    body.extend_from_slice(b",01]");
-    assert_copies_within("16 raw values, retry of the body", &body, RETRY_FACTOR);
+fn the_retry_of_a_body_with_a_long_string_holds_at_most_four_copies() {
+    // The body has a leading zero, so it is read twice: the retry copies it,
+    // and the string has an escape near the end, so the scratch buffer holds
+    // the whole string on each read.
+    let body = long_escaped_string(b",01");
+    assert_copies_within("a string with escapes, retry", &body, RETRY_FACTOR);
 }
 
 /// An authentication provider that knows no caller.

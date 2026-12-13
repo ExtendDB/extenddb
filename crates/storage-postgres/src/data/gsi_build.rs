@@ -806,7 +806,7 @@ async fn write_page(
     let mut done: Vec<BaseKey> = Vec::with_capacity(locked.len());
     for row in &locked {
         let key = read_key(row, base_sks)?;
-        let json: serde_json::Value = row.try_get("item_data").map_err(db_error)?;
+        let json: crate::data::ItemJson = row.try_get("item_data").map_err(db_error)?;
         let item = json_to_item(json)?;
         if write_state(
             &mut tx,
@@ -872,7 +872,7 @@ async fn resync_key(
         .map_err(db_error)?;
     match current {
         Some(row) => {
-            let json: serde_json::Value = row.try_get("item_data").map_err(db_error)?;
+            let json: crate::data::ItemJson = row.try_get("item_data").map_err(db_error)?;
             let item = json_to_item(json)?;
             write_state(
                 tx,

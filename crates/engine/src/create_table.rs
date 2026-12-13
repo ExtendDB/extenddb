@@ -59,6 +59,16 @@ pub async fn handle_create_table(
         }
         parsed => parsed,
     };
+    // An object or array as an SSESpecification member's value is a type
+    // fault too (#2076).
+    if let Some(refusal) = parsed.as_ref().ok().and_then(|input| {
+        input
+            .sse_specification
+            .as_ref()
+            .and_then(extenddb_core::types::SseSpecification::refusal)
+    }) {
+        return Err(refusal);
+    }
 
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
         validate_table_name(name, &ctx.limits)?;
@@ -319,6 +329,10 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
         other => storage_err_to_dynamo(other),
     }
 }
+
+#[cfg(test)]
+#[path = "create_table_sse_tests.rs"]
+mod sse_tests;
 
 #[cfg(test)]
 mod input_error_tests {

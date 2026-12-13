@@ -117,8 +117,12 @@ pub(crate) fn item_data_to_json(
     value: &bson::Bson,
     escaped: bool,
 ) -> Result<serde_json::Value, StorageError> {
-    let json: serde_json::Value = bson::from_bson(value.clone())
-        .map_err(|e| StorageError::Internal(format!("BSON to JSON conversion error: {e}")))?;
+    // Every name is read as an ordinary member, the name
+    // `$serde_json::private::RawValue` included (see
+    // `extenddb_core::plain_json`).
+    let json = bson::from_bson::<extenddb_core::plain_json::PlainValue>(value.clone())
+        .map_err(|e| StorageError::Internal(format!("BSON to JSON conversion error: {e}")))?
+        .into_inner();
     Ok(if escaped {
         unescape_json_keys(json)
     } else {

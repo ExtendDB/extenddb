@@ -1074,7 +1074,8 @@ pub struct CreateTableInput {
     pub vector_indexes: Option<Vec<VectorIndexSpecification>>,
     #[serde(rename = "StreamSpecification")]
     pub stream_specification: Option<StreamSpecification>,
-    #[serde(rename = "SSESpecification")]
+    #[serde(rename = "SSESpecification", default)]
+    #[serde(deserialize_with = "super::sse_specification::option")]
     pub sse_specification: Option<serde_json::Value>,
     #[serde(rename = "Tags")]
     pub tags: Option<Vec<Tag>>,
@@ -1212,8 +1213,10 @@ pub struct UpdateGsiAction {
     #[serde(rename = "WarmThroughput", default)]
     pub warm_throughput: Option<super::WarmThroughput>,
     #[serde(rename = "ProvisionedThroughput", default)]
+    #[serde(deserialize_with = "crate::plain_json::option")]
     pub provisioned_throughput: Option<serde_json::Value>,
     #[serde(rename = "OnDemandThroughput", default)]
+    #[serde(deserialize_with = "crate::plain_json::option")]
     pub on_demand_throughput: Option<serde_json::Value>,
 }
 
@@ -1260,6 +1263,7 @@ pub struct UpdateTableInput {
     /// does not act on it (as before), but a table-level `WarmThroughput`
     /// beside it is refused with the service's sentence.
     #[serde(rename = "SSESpecification", default)]
+    #[serde(deserialize_with = "crate::plain_json::option")]
     pub sse_specification: Option<serde_json::Value>,
 }
 

@@ -1249,7 +1249,11 @@ fn backup_definition_from_doc(
     if let Ok(table_class) = doc.get_str("table_class") {
         definition.insert("TableClass".to_owned(), table_class.into());
     }
-    if let Some(sse) = decode_optional::<serde_json::Value>(doc, "sse_specification")? {
+    // Every key an ordinary member, only the members DynamoDB reads (#2076).
+    if let Some(sse) =
+        decode_optional::<extenddb_core::plain_json::PlainValue>(doc, "sse_specification")?
+    {
+        let sse = extenddb_core::types::SseSpecification::normalize(sse.into_inner());
         definition.insert("SSESpecification".to_owned(), sse);
     }
     if let Some(on_demand) =

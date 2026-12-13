@@ -240,8 +240,8 @@ impl PendingApplyContext {
 type ClaimedRow = (
     i64,
     String,
-    Option<serde_json::Value>,
-    Option<serde_json::Value>,
+    Option<crate::data::ItemJson>,
+    Option<crate::data::ItemJson>,
     serde_json::Value,
 );
 
@@ -580,8 +580,8 @@ async fn process_batch(
 
 /// Decode a claimed row's images and apply context.
 fn decode_row(
-    old_json: Option<serde_json::Value>,
-    new_json: Option<serde_json::Value>,
+    old_json: Option<crate::data::ItemJson>,
+    new_json: Option<crate::data::ItemJson>,
     ctx_json: serde_json::Value,
 ) -> Result<(Option<Item>, Option<Item>, PendingApplyContext), StorageError> {
     let old_item: Option<Item> = old_json.map(crate::data::json_to_item).transpose()?;

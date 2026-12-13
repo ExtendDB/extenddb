@@ -1096,7 +1096,15 @@ fn parse_restore_table_overrides(body: &Value) -> Result<RestoreTableOverrides, 
         .map_err(crate::deserialize_error)?;
     let sse_specification = match field("SSESpecificationOverride") {
         None => None,
-        Some(v @ Value::Object(_)) => Some(v),
+        // An object or array member value is refused, and only the members
+        // DynamoDB reads are kept, so the restored table stores and reports
+        // what the service does (#2076).
+        Some(v @ Value::Object(_)) => {
+            if let Some(refusal) = extenddb_core::types::SseSpecification::refusal(&v) {
+                return Err(refusal);
+            }
+            Some(extenddb_core::types::SseSpecification::normalize(v))
+        }
         Some(_) => {
             return Err(DynamoDbError::SerializationException(
                 "Start of structure or map found where not expected: SSESpecificationOverride"

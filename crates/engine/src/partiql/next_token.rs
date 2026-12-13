@@ -51,7 +51,9 @@ pub(super) fn decode_next_token(
 ) -> Result<Value, DynamoDbError> {
     let invalid = || DynamoDbError::ValidationException(INVALID_NEXT_TOKEN.to_owned());
     let bytes = BASE64.decode(token).map_err(|_| invalid())?;
-    let decoded: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    // A key attribute may be named `$serde_json::private::RawValue`, so every
+    // key is read as an ordinary member (see `extenddb_core::plain_json`).
+    let decoded = extenddb_core::plain_json::from_slice(&bytes).map_err(|_| invalid())?;
     let (Some(issued_for), Some(key)) =
         (decoded.get("s").and_then(Value::as_str), decoded.get("k"))
     else {
@@ -82,6 +84,17 @@ fn parameters_digest(parameters: &[AttributeValue]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_attribute_named_the_raw_value_key_round_trips() {
+        // The token's `k` object then starts with the key; it is a member,
+        // not the JSON text of its value (#2076).
+        let raw = "$serde_json::private::RawValue";
+        let statement = "SELECT * FROM \"t\"";
+        let lek = serde_json::json!({ raw: {"S": "p1"}, "sk": {"S": "s"} });
+        let token = encode_next_token(statement, &[], &lek);
+        assert_eq!(decode_next_token(&token, statement, &[]).unwrap(), lek);
+    }
 
     fn message(err: DynamoDbError) -> String {
         match err {

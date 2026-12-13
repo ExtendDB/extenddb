@@ -4893,6 +4893,40 @@ fn vector_index_override_is_refused() {
     );
 }
 
+/// `SSESpecificationOverride` keeps only the members DynamoDB reads, and an
+/// object or array member value is refused as DynamoDB refuses it (measured
+/// 2026-12-13: live/r1 R1 to R3 once, live/r2 O1 to O12 twice).
+#[test]
+fn an_sse_override_keeps_only_the_members_dynamodb_reads() {
+    const RAW: &str = "$serde_json::private::RawValue";
+    let read = |sse: &str| {
+        let text = format!(r#"{{"SSESpecificationOverride":{sse}}}"#);
+        parse_restore_table_overrides(&extenddb_core::plain_json::from_str(&text).unwrap())
+    };
+    for (sse, kept) in [
+        (format!(r#"{{"{RAW}":"{{\"Enabled\":true}}"}}"#), json!({})),
+        (format!(r#"{{"{RAW}":"x"}}"#), json!({})),
+        (
+            format!(r#"{{"Enabled":true,"Zz":{{"{RAW}":"y"}}}}"#),
+            json!({"Enabled": true}),
+        ),
+    ] {
+        assert_eq!(read(&sse).unwrap().sse_specification, Some(kept), "{sse}");
+    }
+    for (sse, message) in [
+        (
+            format!(r#"{{"Enabled":true,"KMSMasterKeyId":{{"{RAW}":"x"}}}}"#),
+            "Start of structure or map found where not expected",
+        ),
+        (format!(r#"{{"Enabled":[{{"{RAW}":"x"}}]}}"#), ""),
+    ] {
+        match read(&sse) {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, message, "{sse}"),
+            other => panic!("{sse}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn null_override_members_are_absent() {
     let body = restore_body(json!({

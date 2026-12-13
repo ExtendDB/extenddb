@@ -130,7 +130,13 @@ impl<'de> serde::de::Visitor<'de> for OneDescriptor<'_> {
     where
         A: MapAccess<'de>,
     {
-        let Some((descriptor, payload)) = map.next_entry::<String, serde_json::Value>()? else {
+        // Every key of the payload is an ordinary member (see
+        // `crate::plain_json`).
+        let Some((descriptor, payload)) = map.next_entry_seed(
+            std::marker::PhantomData::<String>,
+            crate::plain_json::PlainSeed,
+        )?
+        else {
             return Err(serde::de::Error::custom(format!(
                 "attribute {:?} value has no type descriptor",
                 truncated(self.name)

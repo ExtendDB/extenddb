@@ -484,25 +484,25 @@ impl StreamEngine for PostgresEngine {
             self.number_before_read_or_log(&shard_id, Some(&table_id))
                 .await;
 
-            let rows: Vec<(String, Option<serde_json::Value>)> = if let Some(after) = after_sequence
-            {
-                sqlx::query_as(STREAM_RECORDS_AFTER)
-                    .bind(&shard_id)
-                    .bind(&table_id)
-                    .bind(&after)
-                    .bind(limit)
-                    .fetch_all(&self.data_pool)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?
-            } else {
-                sqlx::query_as(STREAM_RECORDS_FROM_START)
-                    .bind(&shard_id)
-                    .bind(&table_id)
-                    .bind(limit)
-                    .fetch_all(&self.data_pool)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?
-            };
+            let rows: Vec<(String, Option<crate::data::ItemJson>)> =
+                if let Some(after) = after_sequence {
+                    sqlx::query_as(STREAM_RECORDS_AFTER)
+                        .bind(&shard_id)
+                        .bind(&table_id)
+                        .bind(&after)
+                        .bind(limit)
+                        .fetch_all(&self.data_pool)
+                        .await
+                        .map_err(|e| StorageError::Internal(e.to_string()))?
+                } else {
+                    sqlx::query_as(STREAM_RECORDS_FROM_START)
+                        .bind(&shard_id)
+                        .bind(&table_id)
+                        .bind(limit)
+                        .fetch_all(&self.data_pool)
+                        .await
+                        .map_err(|e| StorageError::Internal(e.to_string()))?
+                };
             let Some((row_shard_id, _)) = rows.first() else {
                 return Err(extenddb_storage::util::stream_does_not_exist());
             };
@@ -521,7 +521,7 @@ impl StreamEngine for PostgresEngine {
             let records: Vec<StreamRecord> = rows
                 .into_iter()
                 .filter_map(|(_, data)| data)
-                .map(crate::catalog_json::from_catalog_json)
+                .map(|data| crate::catalog_json::from_catalog_json(data.into()))
                 .collect::<Result<Vec<_>, _>>()?;
 
             let last_seq = records.last().map(|r| r.dynamodb.sequence_number.clone());

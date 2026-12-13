@@ -36,7 +36,8 @@ pub(crate) struct TableRow {
     pub deletion_protection_enabled: bool,
     pub stream_label: Option<String>,
     pub table_class: Option<String>,
-    pub sse_specification: Option<serde_json::Value>,
+    /// Read with every key an ordinary member (#2076).
+    pub sse_specification: Option<crate::data::ItemJson>,
     pub on_demand_throughput: Option<serde_json::Value>,
     pub warm_throughput: Option<serde_json::Value>,
     /// Seconds from `NOW()` to `status_transition_at`.
@@ -340,24 +341,28 @@ impl PostgresEngine {
             latest_stream_arn,
             latest_stream_label: row.stream_label,
             deletion_protection_enabled: row.deletion_protection_enabled,
-            sse_description: row.sse_specification.as_ref().and_then(|spec| {
-                let enabled = spec
-                    .get("Enabled")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                if enabled {
-                    Some(SseDescription {
-                        status: "ENABLED".to_string(),
-                        sse_type: Some(SseType::KMS),
-                        kms_master_key_arn: Some(format!(
-                            "arn:aws:kms:{}:{}:key/default",
-                            self.region, account_id
-                        )),
-                    })
-                } else {
-                    None
-                }
-            }),
+            sse_description: row
+                .sse_specification
+                .as_ref()
+                .map(|spec| &spec.0)
+                .and_then(|spec| {
+                    let enabled = spec
+                        .get("Enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if enabled {
+                        Some(SseDescription {
+                            status: "ENABLED".to_string(),
+                            sse_type: Some(SseType::KMS),
+                            kms_master_key_arn: Some(format!(
+                                "arn:aws:kms:{}:{}:key/default",
+                                self.region, account_id
+                            )),
+                        })
+                    } else {
+                        None
+                    }
+                }),
             table_class_summary: row
                 .table_class
                 .as_ref()
