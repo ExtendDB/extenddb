@@ -459,11 +459,38 @@ class TestScanEdgeCases:
 
 
 # Index start keys of the wrong type, measured on Amazon DynamoDB in
-# us-east-1 on 2026-11-14, 2026-11-16 and 2026-11-19.
+# us-east-1 on 2026-11-14, 2026-11-16 and 2026-11-19, and start keys with an
+# empty key value, measured there on 2026-12-13.
 INVALID_START_KEY = "The provided starting key is invalid"
-INDEX_HASH_KEY = {"gsi2": "lsi1sk", "lsi1": "pk"}
-GSI2, LSI1 = ("lsi1sk", "lsi2sk", "pk", "sk"), ("pk", "sk", "lsi1sk")
-A, SS = {"S": "a"}, {"SS": ["a"]}
+# The key condition of a Query: the partition key of what it reads (None is
+# the table) and its value.
+INDEX_HASH_KEY = {
+    None: ("pk", {"S": "a"}),
+    "gsi2": ("lsi1sk", {"S": "a"}),
+    "lsi1": ("pk", {"S": "a"}),
+    "gsib": ("bk", {"B": b"a"}),
+    "gma": ("h", {"S": "a"}),
+}
+TABLE, GSI2, LSI1 = ("pk", "sk"), ("lsi1sk", "lsi2sk", "pk", "sk"), ("pk", "sk", "lsi1sk")
+GSIB, GMA = ("bk", "pk", "sk"), ("h", "a", "b", "pk", "sk")
+A, SS, E, EB = {"S": "a"}, {"SS": ["a"]}, {"S": ""}, {"B": b""}
+
+
+def _empty_key(key, kind="string"):
+    """The empty key value sentence of a Query or a table Scan."""
+    return (
+        "One or more parameter values are not valid. The AttributeValue for a key "
+        f"attribute cannot contain an empty {kind} value. Key: {key}"
+    )
+
+
+def _empty_index_key(index, key, kind="string"):
+    """The empty key value sentence of an index Scan."""
+    return (
+        "One or more parameter values are not valid. A value specified for a secondary "
+        "index key is not supported. The AttributeValue for a key attribute cannot "
+        f"contain an empty {kind} value. IndexName: {index}, IndexKey: {key}"
+    )
 
 
 def _key(keys, **changes):
@@ -473,7 +500,7 @@ def _key(keys, **changes):
 
 
 # (operation, index, ExclusiveStartKey, expected): the key and sent type that the
-# index key type sentence names, the short sentence, or the count of an accepted read.
+# index key type sentence names, the sentence, or the count of an accepted read.
 INDEX_START_KEY_ROWS = [
     # The rows first measured on 2026-11-14 and 2026-11-16.
     ("scan", "gsi2", _key(GSI2, lsi2sk=SS), ("lsi2sk", "SS")),
@@ -504,25 +531,62 @@ INDEX_START_KEY_ROWS = [
     # Every key of its declared type.
     ("scan", "gsi2", _key(GSI2), 0),
     ("scan", "lsi1", _key(LSI1), 0),
+    # Measured on 2026-12-13: an empty key value, ahead of a key left out or an
+    # extra attribute. A Query or a table Scan reads the keys in order, the
+    # index key ahead of the table key, and the start key's values in the same
+    # order, so a key left out moves each later value up by one key.
+    ("query", None, {"sk": E, "pk": E, "other": {"S": "x"}}, _empty_key("pk")),
+    ("query", None, _key(TABLE, sk=E), _empty_key("sk")),
+    ("query", None, {"sk": E}, _empty_key("pk")),
+    ("query", None, {"pk": {"N": "1"}, "sk": E}, INVALID_START_KEY),
+    # An empty value of another type than the key's: the type check comes first.
+    ("query", None, {"pk": EB, "sk": A}, INVALID_START_KEY),
+    ("scan", None, {"pk": EB, "sk": A}, INVALID_START_KEY),
+    ("scan", None, _key(TABLE, pk=E), _empty_key("pk")),
+    ("scan", None, {"pk": E}, _empty_key("pk")),
+    ("scan", None, _key(TABLE, other=E), INVALID_START_KEY),
+    ("query", "lsi1", _key(LSI1, sk=E, lsi1sk=E), _empty_key("lsi1sk")),
+    ("query", "lsi1", _key(LSI1, pk=E, lsi1sk=E), _empty_key("pk")),
+    ("query", "gsi2", _key(GSI2, lsi2sk=E), _empty_key("lsi2sk")),
+    ("query", "gsi2", _key(GSI2, lsi1sk=None, lsi2sk=E), _empty_key("lsi1sk")),
+    ("query", "gsi2", _key(GSI2, lsi1sk=SS, lsi2sk=E), INVALID_START_KEY),
+    ("query", "gsib", _key(GSIB, bk=EB), _empty_key("bk", "binary")),
+    ("scan", "lsi1", _key(LSI1, lsi1sk=E), _empty_index_key("lsi1", "lsi1sk")),
+    ("scan", "lsi1", _key(LSI1, lsi1sk=E, other=A), _empty_index_key("lsi1", "lsi1sk")),
+    ("scan", "gsi2", _key(GSI2, lsi1sk=E, sk=None), _empty_index_key("gsi2", "lsi1sk")),
+    ("scan", "gsi2", _key(GSI2, lsi1sk=None, pk=E), _empty_index_key("gsi2", "pk")),
+    ("scan", "gsib", _key(GSIB, bk=EB), _empty_index_key("gsib", "bk", "binary")),
+    # A GSI with two RANGE attributes, a and b.
+    ("query", "gma", _key(GMA, a=E), _empty_key("a")),
+    ("scan", "gma", _key(GMA, a=E), _empty_index_key("gma", "a")),
+    ("query", "gma", _key(GMA, a=None, pk=E), _empty_key("b")),
+    ("scan", "gma", _key(GMA, a=None, pk=E), _empty_index_key("gma", "pk")),
 ]
+
+
+def _type(value):
+    """The type of a start key value, with an empty string or binary marked."""
+    ((type_tag, inner),) = value.items()
+    return f"{type_tag}-empty" if inner in ("", b"") else type_tag
 
 
 def _row_id(row):
     operation, index, key, _ = row
-    types = "-".join(f"{name}:{next(iter(value))}" for name, value in key.items())
+    types = "-".join(f"{name}:{_type(value)}" for name, value in key.items())
     return f"{operation}-{index}-{types or 'empty'}"
 
 
 @pytest.fixture(scope="module")
 def index_type_table(dynamodb_client):
-    """Keys pk and sk, the LSI lsi1 on (pk, lsi1sk), the GSI gsi2 on (lsi1sk, lsi2sk)."""
+    """Keys pk and sk, the LSI lsi1 on (pk, lsi1sk), the GSI gsi2 on (lsi1sk, lsi2sk),
+    the GSI gsib on the binary bk and the GSI gma on h with the RANGE attributes a and b."""
     def keys(*names):
-        return [{"AttributeName": n, "KeyType": t} for n, t in zip(names, ("HASH", "RANGE"))]
+        return [{"AttributeName": n, "KeyType": "RANGE" if i else "HASH"} for i, n in enumerate(names)]
 
-    def index(index_name, hash_key, range_key):
+    def index(index_name, *key):
         return {
             "IndexName": index_name,
-            "KeySchema": keys(hash_key, range_key),
+            "KeySchema": keys(*key),
             "Projection": {"ProjectionType": "ALL"},
         }
 
@@ -530,11 +594,17 @@ def index_type_table(dynamodb_client):
     dynamodb_client.create_table(
         TableName=name,
         AttributeDefinitions=[
-            {"AttributeName": a, "AttributeType": "S"} for a in ("pk", "sk", "lsi1sk", "lsi2sk")
-        ],
+            {"AttributeName": a, "AttributeType": "S"}
+            for a in ("pk", "sk", "lsi1sk", "lsi2sk", "h", "a", "b")
+        ]
+        + [{"AttributeName": "bk", "AttributeType": "B"}],
         KeySchema=keys("pk", "sk"),
         LocalSecondaryIndexes=[index("lsi1", "pk", "lsi1sk")],
-        GlobalSecondaryIndexes=[index("gsi2", "lsi1sk", "lsi2sk")],
+        GlobalSecondaryIndexes=[
+            index("gsi2", "lsi1sk", "lsi2sk"),
+            index("gsib", "bk"),
+            index("gma", "h", "a", "b"),
+        ],
         BillingMode="PAY_PER_REQUEST",
     )
     try:
@@ -550,13 +620,16 @@ def index_type_table(dynamodb_client):
     INDEX_START_KEY_ROWS,
     ids=[_row_id(row) for row in INDEX_START_KEY_ROWS],
 )
-def test_index_start_key_types(
+def test_start_key_rows(
     index_type_table, dynamodb_client, operation, index, start_key, expected
 ):
-    request = {"TableName": index_type_table, "IndexName": index, "ExclusiveStartKey": start_key}
+    request = {"TableName": index_type_table, "ExclusiveStartKey": start_key}
+    if index:
+        request["IndexName"] = index
     if operation == "query":
-        request["KeyConditionExpression"] = f"{INDEX_HASH_KEY[index]} = :p"
-        request["ExpressionAttributeValues"] = {":p": A}
+        hash_key, value = INDEX_HASH_KEY[index]
+        request["KeyConditionExpression"] = f"{hash_key} = :p"
+        request["ExpressionAttributeValues"] = {":p": value}
     read = getattr(dynamodb_client, operation)
     if isinstance(expected, int):
         assert read(**request)["Count"] == expected

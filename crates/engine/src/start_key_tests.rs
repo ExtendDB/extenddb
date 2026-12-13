@@ -339,6 +339,8 @@ enum Edit {
     Set(&'static str, &'static str),
     /// The key is left out.
     Omit(&'static str),
+    /// The attribute is sent as the empty string.
+    Empty(&'static str),
 }
 
 /// What `DynamoDB` answers.
@@ -349,6 +351,17 @@ enum Answer {
     Invalid,
     /// The index key type sentence, which names this key and this sent type.
     Names(&'static str, &'static str),
+    /// The empty key value sentence naming this key: the secondary index
+    /// sentence on a Scan, the key sentence on a Query.
+    EmptyKey(&'static str),
+}
+
+/// The empty key value sentence of a Query or a table Scan.
+fn empty_key_text(name: &str) -> String {
+    format!(
+        "One or more parameter values are not valid. The AttributeValue for a key attribute \
+         cannot contain an empty string value. Key: {name}"
+    )
 }
 
 /// The measured table, every key a string.
@@ -427,6 +440,90 @@ fn index_start_key_faults_answer_as_dynamodb_does() {
         // Every key of its declared type.
         (Scan, gsi2, &[], Accepted),
     ];
+    check_index_rows(&table, rows);
+}
+
+/// Measured on 2026-12-13: an empty key value. A Query reads the keys in
+/// order, the index key ahead of the table key, and the start key's values in
+/// the same order, so a key left out moves each later value up by one key.
+#[test]
+fn index_start_key_empty_values_answer_as_dynamodb_does() {
+    use Answer::{EmptyKey, Invalid, Names};
+    use Edit::{Empty, Omit, Set};
+    use Read::{Query, Scan};
+    let (table, lsi1, gsi2) = measured_table();
+    let (lsi1, gsi2) = (&lsi1, &gsi2);
+    let rows: &[(Read, &IndexInfo, &[Edit], Answer)] = &[
+        (Scan, lsi1, &[Empty("lsi1sk")], EmptyKey("lsi1sk")),
+        (
+            Scan,
+            lsi1,
+            &[Empty("lsi1sk"), Set("other", "S")],
+            EmptyKey("lsi1sk"),
+        ),
+        (
+            Scan,
+            gsi2,
+            &[Empty("lsi1sk"), Omit("sk")],
+            EmptyKey("lsi1sk"),
+        ),
+        (Scan, gsi2, &[Empty("pk"), Omit("lsi1sk")], EmptyKey("pk")),
+        // The service names either key of this one; ExtendDB checks the
+        // types first.
+        (
+            Scan,
+            gsi2,
+            &[Empty("lsi1sk"), Set("lsi2sk", "SS")],
+            Names("lsi2sk", "SS"),
+        ),
+        (
+            Query,
+            lsi1,
+            &[Empty("sk"), Empty("lsi1sk")],
+            EmptyKey("lsi1sk"),
+        ),
+        (Query, lsi1, &[Empty("pk"), Empty("lsi1sk")], EmptyKey("pk")),
+        (
+            Query,
+            lsi1,
+            &[Empty("sk"), Omit("lsi1sk")],
+            EmptyKey("lsi1sk"),
+        ),
+        (Query, gsi2, &[Empty("lsi2sk")], EmptyKey("lsi2sk")),
+        (
+            Query,
+            gsi2,
+            &[Empty("lsi1sk"), Omit("sk")],
+            EmptyKey("lsi1sk"),
+        ),
+        (
+            Query,
+            gsi2,
+            &[Empty("lsi2sk"), Omit("lsi1sk")],
+            EmptyKey("lsi1sk"),
+        ),
+        (
+            Query,
+            gsi2,
+            &[Empty("pk"), Omit("lsi2sk")],
+            EmptyKey("lsi2sk"),
+        ),
+        (
+            Query,
+            gsi2,
+            &[Set("lsi1sk", "SS"), Empty("lsi2sk")],
+            Invalid,
+        ),
+    ];
+    check_index_rows(&table, rows);
+}
+
+/// Each row's start key holds every key of the read set to `a`, changed by
+/// the row's edits. The read answers as the row says.
+fn check_index_rows(table: &TableKeyInfo, rows: &[(Read, &IndexInfo, &[Edit], Answer)]) {
+    use Answer::{Accepted, EmptyKey, Invalid, Names};
+    use Edit::{Empty, Omit, Set};
+    use Read::{Query, Scan};
     for &(read, index, edits, answer) in rows {
         let mut key: Item = combined_lek_key_schema(&table.key_schema, Some(index))
             .into_iter()
@@ -440,6 +537,9 @@ fn index_start_key_faults_answer_as_dynamodb_does() {
                 Omit(name) => {
                     key.remove(name);
                 }
+                Empty(name) => {
+                    key.insert(name.to_owned(), s(""));
+                }
             }
         }
         let expected = match answer {
@@ -450,10 +550,20 @@ fn index_start_key_faults_answer_as_dynamodb_does() {
                  Expected: S Actual: {sent} IndexName: {}",
                 index.index_name
             )),
+            EmptyKey(name) => Some(match read {
+                Scan => format!(
+                    "One or more parameter values are not valid. A value specified for a \
+                     secondary index key is not supported. The AttributeValue for a key \
+                     attribute cannot contain an empty string value. IndexName: {}, \
+                     IndexKey: {name}",
+                    index.index_name
+                ),
+                Query => empty_key_text(name),
+            }),
         };
         let result = match read {
-            Scan => validate_scan_exclusive_start_key(&key, &table, Some(index)),
-            Query => validate_query_exclusive_start_key(&key, &table, Some(index)),
+            Scan => validate_scan_exclusive_start_key(&key, table, Some(index)),
+            Query => validate_query_exclusive_start_key(&key, table, Some(index)),
         };
         let row = format!("{read:?} {} with {key:?}", index.index_name);
         assert_eq!(message(result), expected, "{row}");
@@ -470,6 +580,8 @@ fn table_scan_start_key_faults_answer_as_dynamodb_does() {
         ..b.clone()
     };
     let invalid = Some("The provided starting key is invalid");
+    let (empty_hash, empty_range) = (empty_key_text("pk"), empty_key_text("sk"));
+    let (empty_hash, empty_range) = (Some(empty_hash.as_str()), Some(empty_range.as_str()));
     let set = AttributeValue::SS(["a".to_owned()].into());
     let rows = [
         (&a, start_key(&[("bad", s("p"))]), invalid),
@@ -486,6 +598,32 @@ fn table_scan_start_key_faults_answer_as_dynamodb_does() {
         (&b, start_key(&[("pk", s("P"))]), invalid),
         (&b, start_key(&[]), invalid),
         (&b, start_key(&[("pk", s("P")), ("sk", s("S"))]), None),
+        // Measured on 2026-12-13: an empty key value is named ahead of a key
+        // left out or an extra attribute, and after a key of another type
+        // ahead of it. With `pk` left out, the value of `sk` is read as `pk`.
+        (&b, start_key(&[("pk", s("")), ("sk", s("a"))]), empty_hash),
+        (&b, start_key(&[("pk", s("P")), ("sk", s(""))]), empty_range),
+        (
+            &b,
+            start_key(&[("pk", s("")), ("sk", s("a")), ("other", s("a"))]),
+            empty_hash,
+        ),
+        (&b, start_key(&[("pk", s(""))]), empty_hash),
+        (&b, start_key(&[("sk", s(""))]), empty_hash),
+        (&b, start_key(&[("pk", n("1")), ("sk", s(""))]), invalid),
+        // An empty value of another type than the key's: the type check
+        // comes first.
+        (
+            &b,
+            start_key(&[("pk", AttributeValue::B(Vec::new())), ("sk", s("a"))]),
+            invalid,
+        ),
+        (
+            &b,
+            start_key(&[("pk", s("a")), ("sk", s("a")), ("other", s(""))]),
+            invalid,
+        ),
+        (&b, start_key(&[("pk", s("a")), ("other", s(""))]), invalid),
     ];
     for (table, key, expected) in rows {
         let result = validate_scan_exclusive_start_key(&key, table, None);
