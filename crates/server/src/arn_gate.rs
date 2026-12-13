@@ -7,7 +7,10 @@
 //! A `TableName` may be a table ARN. On the item operations the service checks
 //! the shape, the vendor, the region, the table segment's length, its pattern
 //! and the account, in that order (measured 2026-11-07, and 2026-11-20 for the
-//! length, except the region before the pattern, which is derived):
+//! length, except the region before the pattern, which is derived). An empty
+//! account comes before the length (measured 2026-12-13). For a table segment
+//! of 3 to 255 characters outside the pattern, the gate answers the pattern
+//! first. The service answers `Invalid subscriber ID` (measured 2026-12-13):
 //!
 //! | `TableName` | sentence at `'tableName'` |
 //! |---|---|
@@ -24,7 +27,13 @@
 //! | an account segment that is not 12 ASCII digits, the empty one included | `Invalid subscriber ID` |
 //!
 //! The item operations count the table segment's length in UTF-8 bytes, the
-//! control-plane operations in UTF-16 code units (measured 2026-11-20).
+//! control-plane operations in UTF-16 code units (measured 2026-11-20). An
+//! empty table segment with an empty partition or region keeps the frame, and
+//! a `TableName` (not a transaction member or a `RequestItems` key) whose table
+//! segment has a bad length in an ARN of another region is passed on to the
+//! handlers: CreateBackup and ListBackups answer `Invalid AWS region in
+//! '<arn>'` for it, as the service does (measured 2026-12-13), and the other
+//! operations' answers are #794.
 //!
 //! The control-plane operations in [`CONTROL_PLANE`] check the account first
 //! (measured 2026-11-07): an ARN whose account segment is not the caller's
@@ -113,7 +122,7 @@ pub(crate) enum ArnFault {
     /// type: too few fields, a resource without a `/`, a `table/<name>`
     /// with an index, stream or backup suffix, an ARN of another service whose
     /// resource is not `table/<name>`, or a shape `arn::parse` rejects other
-    /// than an empty table segment.
+    /// than an empty table segment with a partition and a region.
     NotPlainTable,
     /// A `dynamodb` ARN with a region whose resource type, the part of the
     /// resource before its only `/`, is not `table` (`backup`, `import`,
@@ -145,8 +154,11 @@ pub(crate) fn table_arn_fault(arn: &str, control_plane: bool) -> Option<ArnFault
     };
     let table = match parse(arn) {
         Some(res) if res.sub.is_none() => res.table,
-        // `parse` reads no empty table segment.
-        None if f.resource == "table/" => String::new(),
+        // `parse` reads no empty table segment. With an empty partition or
+        // region it keeps the frame (measured 2026-12-13).
+        None if f.resource == "table/" && !f.partition.is_empty() && !f.region.is_empty() => {
+            String::new()
+        }
         _ => return Some(foreign_type_fault(arn).unwrap_or(ArnFault::NotPlainTable)),
     };
     if f.service != "dynamodb" {
@@ -161,9 +173,11 @@ pub(crate) fn table_arn_fault(arn: &str, control_plane: bool) -> Option<ArnFault
         table.len()
     };
     match length {
+        3..=255 => {}
+        // An empty account comes before the length (measured 2026-12-13).
+        _ if f.account.is_empty() => return Some(ArnFault::Account),
         ..3 => return Some(ArnFault::ShortTable),
-        256.. => return Some(ArnFault::LongTable),
-        _ => {}
+        _ => return Some(ArnFault::LongTable),
     }
     if !in_pattern(&table) {
         return Some(ArnFault::TableSegment);
@@ -226,14 +240,17 @@ fn arn_constraint(fault: ArnFault) -> &'static str {
     }
 }
 
-/// A `TableName` that is an ARN, for `operation` called from `account_id`.
-/// `Ok` passes the value on: a well-formed table ARN to the handlers, which
-/// resolve it, and on a control-plane operation an ARN of another account
-/// that `arn::parse` reads to `authz_resource::cross_account`.
+/// A `TableName` that is an ARN, for `operation` called from `account_id` on
+/// a server in `region`. `Ok` passes the value on: a well-formed table ARN to
+/// the handlers, which resolve it, a table ARN of another region whose table
+/// segment has a bad length to the same handlers (see the module docs), and
+/// on a control-plane operation an ARN of another account that `arn::parse`
+/// reads to `authz_resource::cross_account`.
 pub(crate) fn check_table_name_arn(
     operation: &str,
     arn: &str,
     account_id: &str,
+    region: &str,
 ) -> Result<(), DynamoDbError> {
     let control_plane = CONTROL_PLANE.contains(&operation);
     if control_plane && fields(arn).is_some_and(|f| f.account != account_id) {
@@ -249,6 +266,11 @@ pub(crate) fn check_table_name_arn(
     let Some(fault) = table_arn_fault(arn, control_plane) else {
         return Ok(());
     };
+    if matches!(fault, ArnFault::ShortTable | ArnFault::LongTable)
+        && parse(arn).is_some_and(|res| res.region != region)
+    {
+        return Ok(());
+    }
     if control_plane {
         let segment = match fault {
             ArnFault::Vendor => Some("vendor code"),
@@ -362,9 +384,9 @@ mod tests {
         }
     }
 
-    /// The gate's answer for `arn` on `op`, called from `ACCT`.
+    /// The gate's answer for `arn` on `op`, called from `ACCT` in us-east-1.
     fn arn_check(op: &str, arn: &str) -> Result<(), DynamoDbError> {
-        check_table_name_arn(op, arn, ACCT)
+        check_table_name_arn(op, arn, ACCT, "us-east-1")
     }
     fn access_denied(r: Result<(), DynamoDbError>) -> bool {
         matches!(r, Err(DynamoDbError::AccessDeniedException(m)) if m == "Access is denied")
@@ -435,6 +457,7 @@ mod tests {
     /// then the vendor, the region, the table segment and the account.
     #[test]
     fn item_operations_check_the_shape_and_vendor_before_the_segments() {
+        let long = format!("arn:aws:dynamodb:us-east-1::table/{}", "x".repeat(256));
         let cases = [
             ("arn:aws:dynamodb:us-east-1:1234\u{0}:tbl", FRAME),
             ("arn:aws:dynamodb:us-east-1:12345678901:table/t/", FRAME),
@@ -469,8 +492,8 @@ mod tests {
                 "Invalid subscriber ID",
             ),
             // Measured 2026-11-20 with GetItem: an empty table segment gets
-            // the vendor and region faults, the length comes before the
-            // account, and a sub-resource keeps the frame.
+            // the vendor and region faults, the length comes before an
+            // account that is not empty, and a sub-resource keeps the frame.
             (
                 "arn:aws:s3:us-east-1:123456789012:table/",
                 "Invalid vendor code",
@@ -486,6 +509,24 @@ mod tests {
                 "arn:aws:dynamodb:us-east-1:123456789012:table/ab/index/gsi",
                 FRAME,
             ),
+            // Measured 2026-12-13: an empty account comes before the length,
+            // and an empty table segment with an empty partition or region
+            // keeps the frame.
+            (
+                "arn:aws:dynamodb:us-east-1::table/",
+                "Invalid subscriber ID",
+            ),
+            (
+                "arn:aws:dynamodb:us-east-1::table/ab",
+                "Invalid subscriber ID",
+            ),
+            (
+                "arn:aws:dynamodb:us-east-1::table/a*",
+                "Invalid subscriber ID",
+            ),
+            (long.as_str(), "Invalid subscriber ID"),
+            ("arn::dynamodb:us-east-1:123456789012:table/", FRAME),
+            ("arn:aws:dynamodb::123456789012:table/", FRAME),
         ];
         for (arn, constraint) in cases {
             assert_eq!(
@@ -540,6 +581,15 @@ mod tests {
                 at(item).map(|m| m.replace("'tableName'", &format!("'{get}'"))),
                 "{segment:?}"
             );
+        }
+        // Measured 2026-12-13: CreateBackup and ListBackups answer an ARN of
+        // another region with `Invalid AWS region in '<arn>'` before the
+        // length, so the gate passes it on to them.
+        for segment in ["ab".to_owned(), "x".repeat(256)] {
+            let arn = format!("arn:aws:dynamodb:us-west-2:{ACCT}:table/{segment}");
+            for op in ["CreateBackup", "ListBackups"] {
+                assert!(arn_check(op, &arn).is_ok(), "{op} {arn}");
+            }
         }
     }
 
@@ -609,11 +659,14 @@ mod tests {
                 );
             }
             // The shape and the table segment are the item operations' answers.
+            // The empty partition was measured 2026-12-13 on DescribeTable and
+            // CreateBackup.
             for arn in [
                 format!("arn:aws:dynamodb:us-ea\u{0}st-1:{ACCT}:tbl"),
                 format!("arn:aws:s3:us-east-1:{ACCT}:t"),
                 format!("{}/index/gsi1", table("t367name")),
                 format!("{}/", table("t367name")),
+                format!("arn::dynamodb:us-east-1:{ACCT}:table/"),
             ] {
                 assert_eq!(
                     message(arn_check(op, &arn)).unwrap(),

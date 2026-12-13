@@ -110,14 +110,16 @@ const LIST_STREAMS_NAME: &str =
 /// the operation carries one, before the name is used in any lookup. A
 /// missing, non-string or empty name passes, except a RestoreTableFromBackup
 /// `TargetTableName` that is neither a string nor null. `account_id` is the
-/// caller's account, which the control-plane ARN rules compare with the ARN's.
+/// caller's account, which the ARN rules compare with the ARN's, and `region`
+/// the server's.
 pub(crate) fn check_table_name_chars(
     operation: &str,
     input: &Value,
     account_id: &str,
+    region: &str,
 ) -> Result<(), DynamoDbError> {
     match operation {
-        "BatchGetItem" | "BatchWriteItem" => check_request_items_keys(operation, input),
+        "BatchGetItem" | "BatchWriteItem" => check_request_items_keys(operation, input, account_id),
         "TransactGetItems" => check_transact_items(input, &["Get"]),
         "TransactWriteItems" => {
             check_transact_items(input, &["Put", "Delete", "Update", "ConditionCheck"])
@@ -198,7 +200,13 @@ pub(crate) fn check_table_name_chars(
         }
         _ if has_no_table_member(operation) => Ok(()),
         "Query" | "Scan" | "SearchVectors" => {
-            check_name(input.get("TableName"), "tableName", operation, account_id)?;
+            check_name(
+                input.get("TableName"),
+                "tableName",
+                operation,
+                account_id,
+                region,
+            )?;
             match input.get("IndexName").and_then(Value::as_str) {
                 // Pattern only: the length clauses for an index name are unmeasured.
                 Some(index) if !index.is_empty() && !in_pattern(index) => {
@@ -207,7 +215,13 @@ pub(crate) fn check_table_name_chars(
                 _ => Ok(()),
             }
         }
-        _ => check_name(input.get("TableName"), "tableName", operation, account_id),
+        _ => check_name(
+            input.get("TableName"),
+            "tableName",
+            operation,
+            account_id,
+            region,
+        ),
     }
 }
 
@@ -256,12 +270,13 @@ fn check_name(
     location: &str,
     operation: &str,
     account_id: &str,
+    region: &str,
 ) -> Result<(), DynamoDbError> {
     let Some(name) = value.and_then(Value::as_str) else {
         return Ok(());
     };
     if name.starts_with("arn:") {
-        return arn_gate::check_table_name_arn(operation, name, account_id);
+        return arn_gate::check_table_name_arn(operation, name, account_id, region);
     }
     if name.is_empty() || in_pattern(name) {
         return Ok(());
@@ -320,8 +335,15 @@ fn bare_name_error(name: &str, location: &str) -> DynamoDbError {
 /// constraint from one request to the next. `BatchGetItem` refused all four
 /// here on every request. A key of another resource type (`backup/`,
 /// `Table/`, `global-table/`) is always refused with the map-key text, as on
-/// main, whatever its account.
-fn check_request_items_keys(operation: &str, input: &Value) -> Result<(), DynamoDbError> {
+/// main, whatever its account. A `BatchWriteItem` key whose table segment
+/// has a bad length is passed on in the same way when its account is not the
+/// caller's, and refused when it is (measured 2026-12-13, five times each);
+/// the empty table segment, which `arn::parse` does not read, is refused.
+fn check_request_items_keys(
+    operation: &str,
+    input: &Value,
+    account_id: &str,
+) -> Result<(), DynamoDbError> {
     let Some(map) = input.get("RequestItems").and_then(Value::as_object) else {
         return Ok(());
     };
@@ -335,11 +357,12 @@ fn check_request_items_keys(operation: &str, input: &Value) -> Result<(), Dynamo
                 // Only a table ARN that `arn::parse` reads goes on to the
                 // cross-account answer; a key of another resource type
                 // (`backup/`, `Table/`, `global-table/`) keeps this refusal.
-                Some(arn_gate::ArnFault::Account) if operation == "BatchWriteItem" => {
-                    extenddb_core::arn::parse(key).is_none()
-                        || extenddb_core::arn::fields(key)
-                            .is_some_and(|f| f.account.contains('\u{0}'))
-                }
+                Some(
+                    arn_gate::ArnFault::Account
+                    | arn_gate::ArnFault::ShortTable
+                    | arn_gate::ArnFault::LongTable,
+                ) if operation == "BatchWriteItem" => extenddb_core::arn::parse(key)
+                    .is_none_or(|res| res.account == account_id || res.account.contains('\u{0}')),
                 Some(_) => true,
             };
             if refused {
@@ -402,8 +425,12 @@ mod tests {
     const ARN: &str = "arn:aws:dynamodb:us-east-1:123456789012:table/t367\u{0}name";
     const PAT: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
 
+    fn chars(op: &str, input: &Value) -> Result<(), DynamoDbError> {
+        check_table_name_chars(op, input, "123456789012", "us-east-1")
+    }
+
     fn message(operation: &str, input: Value) -> Option<String> {
-        match check_table_name_chars(operation, &input, "123456789012") {
+        match chars(operation, &input) {
             Ok(()) => None,
             Err(DynamoDbError::ValidationException(m)) => Some(m),
             Err(other) => panic!("unexpected error {other:?}"),
@@ -748,7 +775,7 @@ mod tests {
         let refused_arn = format!("{ARN}/backup/01700000000000-abcdef12");
         for target in [json!(5), json!(true), json!({}), json!([])] {
             let input = json!({ "BackupArn": refused_arn, "TargetTableName": target });
-            match check_table_name_chars("RestoreTableFromBackup", &input, "123456789012") {
+            match chars("RestoreTableFromBackup", &input) {
                 Err(DynamoDbError::SerializationException(m)) => assert_eq!(
                     m, "Start of structure or map found where not expected: TargetTableName",
                     "{input}"
@@ -858,13 +885,12 @@ mod tests {
             for (member, value) in members.as_object().unwrap() {
                 input[member] = value.clone();
             }
-            let answer =
-                match check_table_name_chars("RestoreTableFromBackup", &input, "123456789012") {
-                    Ok(()) => "passed".to_owned(),
-                    Err(DynamoDbError::SerializationException(_)) => ser.to_owned(),
-                    Err(DynamoDbError::ValidationException(m)) => m,
-                    Err(other) => panic!("unexpected error {other:?}"),
-                };
+            let answer = match chars("RestoreTableFromBackup", &input) {
+                Ok(()) => "passed".to_owned(),
+                Err(DynamoDbError::SerializationException(_)) => ser.to_owned(),
+                Err(DynamoDbError::ValidationException(m)) => m,
+                Err(other) => panic!("unexpected error {other:?}"),
+            };
             assert_eq!(answer, expected, "{input}");
         }
     }
@@ -964,6 +990,40 @@ mod tests {
             assert_eq!(m, one(ARN, "requestItems", arn_gate::MAP_KEYS_ARN));
             assert!(message(op, json!({ "RequestItems": { "ok": {} } })).is_none());
             assert!(message(op, json!({ "RequestItems": [] })).is_none());
+        }
+    }
+
+    /// Measured 2026-11-20 and 2026-11-21 for the caller's account, and
+    /// 2026-12-13 for every row: `BatchGetItem` refuses a key whose table
+    /// segment has a bad length with the map-key text, and `BatchWriteItem`
+    /// does so for a key of the caller's account only. A key of another, an
+    /// empty or a malformed account goes on to the cross-account answer,
+    /// `Access is denied`.
+    #[test]
+    fn batch_keys_with_a_table_segment_of_a_bad_length() {
+        let long = "x".repeat(256);
+        // (account, table segment, refused by BatchWriteItem)
+        let rows = [
+            ("123456789012", "ab", true),
+            ("123456789012", long.as_str(), true),
+            ("123456789012", "", true),
+            ("111122223333", "ab", false),
+            ("111122223333", long.as_str(), false),
+            ("12345", "ab", false),
+            ("12345", long.as_str(), false),
+            ("", "ab", false),
+            ("", long.as_str(), false),
+        ];
+        for (account, segment, write_refused) in rows {
+            let key = format!("arn:aws:dynamodb:us-east-1:{account}:table/{segment}");
+            let refused = Some(one(&key, "requestItems", arn_gate::MAP_KEYS_ARN));
+            let input = json!({ "RequestItems": { key.as_str(): {} } });
+            assert_eq!(message("BatchGetItem", input.clone()), refused, "{key}");
+            assert_eq!(
+                message("BatchWriteItem", input),
+                refused.filter(|_| write_refused),
+                "{key}"
+            );
         }
     }
 
