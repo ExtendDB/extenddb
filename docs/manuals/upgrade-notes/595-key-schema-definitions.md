@@ -7,6 +7,6 @@
 - A table key schema or an UpdateTable GSI `Create` whose HASH and RANGE elements name one attribute, in either order, gets `Both the Hash Key and the Range Key element in the KeySchema have the same name`. For the table key schema, 1.1.0 answered another text. It did not refuse the GSI `Create` in validation.
 - A key with no definition gets a list of every key of the key schema and every definition, in DynamoDB's order. 1.1.0 named only the first key with no definition.
 
-A request with more than one fault can get another error than from 1.1.0, in the order DynamoDB reports the faults.
+A request with more than one fault can get another error than from 1.1.0, in the order DynamoDB reports the faults. ImportTable checks its `TableCreationParameters` with the checks of CreateTable, so it gets the same answers. DynamoDB's answers to these ImportTable requests are not measured.
 
 **Who is affected.** A client that sends one of these requests gets the new answer after the upgrade. A table that 1.1.0 created with a name defined twice, or with more index keys than definitions, keeps working, and RestoreTableFromBackup restores its backups. No catalog migration or configuration change is required.
