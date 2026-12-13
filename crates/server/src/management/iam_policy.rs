@@ -65,7 +65,7 @@ pub async fn put_user_policy(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, user_name, policy_name)): Path<(String, String, String)>,
-    axum::Json(document): axum::Json<Value>,
+    request: axum::extract::Request,
 ) -> Response {
     put_policy(
         &state,
@@ -75,7 +75,7 @@ pub async fn put_user_policy(
         "user",
         &user_name,
         &policy_name,
-        &document,
+        request,
     )
     .await
 }
@@ -112,7 +112,7 @@ pub async fn put_group_policy(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, group_name, policy_name)): Path<(String, String, String)>,
-    axum::Json(document): axum::Json<Value>,
+    request: axum::extract::Request,
 ) -> Response {
     put_policy(
         &state,
@@ -122,7 +122,7 @@ pub async fn put_group_policy(
         "group",
         &group_name,
         &policy_name,
-        &document,
+        request,
     )
     .await
 }
@@ -159,7 +159,7 @@ pub async fn put_role_policy(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, role_name, policy_name)): Path<(String, String, String)>,
-    axum::Json(document): axum::Json<Value>,
+    request: axum::extract::Request,
 ) -> Response {
     put_policy(
         &state,
@@ -169,7 +169,7 @@ pub async fn put_role_policy(
         "role",
         &role_name,
         &policy_name,
-        &document,
+        request,
     )
     .await
 }
@@ -214,13 +214,17 @@ async fn put_policy(
     principal_type: &str,
     principal_name: &str,
     policy_name: &str,
-    document: &Value,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(headers, &*state.catalog_store, &*state.catalog_store, peer).await
     {
         return e;
     }
+    let document: Value = match super::body::json(request).await {
+        Ok(document) => document,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     if !is_valid_path_name(policy_name) {
         return op_err_to_response(OpError::Validation(
@@ -267,7 +271,7 @@ async fn put_policy(
             principal_type,
             principal_name,
             policy_name,
-            document,
+            &document,
         )
         .await
     {

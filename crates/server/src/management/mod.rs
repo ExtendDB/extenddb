@@ -12,6 +12,7 @@ mod account;
 pub(crate) use account::generate_account_id;
 mod admin;
 mod assume_role;
+mod body;
 /// Shared with the web console so both write surfaces validate a trust
 /// policy the same way.
 pub(crate) use assume_role::validate_trust_policy;
@@ -322,6 +323,9 @@ fn is_iam_tag_char(c: char) -> bool {
 
 #[cfg(test)]
 mod admin_handler_tests;
+
+#[cfg(test)]
+mod body_after_auth_tests;
 
 #[cfg(test)]
 pub(crate) mod create_cached_created_at_tests;

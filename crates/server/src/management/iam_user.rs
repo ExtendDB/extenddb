@@ -52,13 +52,17 @@ pub async fn create_user(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path(account_id): Path<String>,
-    axum::Json(body): axum::Json<CreateUserRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return e;
     }
+    let body: CreateUserRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     // Validation stays in the server layer.
     if !super::is_valid_path_name(&body.user_name) {
@@ -237,13 +241,17 @@ pub async fn tag_user(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, user_name)): Path<(String, String)>,
-    axum::Json(body): axum::Json<TagRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return e;
     }
+    let body: TagRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     for tag in &body.tags {
         if tag.key.is_empty() {
@@ -296,13 +304,17 @@ pub async fn untag_user(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, user_name)): Path<(String, String)>,
-    axum::Json(body): axum::Json<UntagRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return e;
     }
+    let body: UntagRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     match state
         .catalog_store

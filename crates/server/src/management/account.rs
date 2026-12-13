@@ -41,13 +41,17 @@ pub async fn create_account(
     State(state): State<Arc<ManagementState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    axum::Json(body): axum::Json<CreateAccountRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return e;
     }
+    let body: CreateAccountRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     let account_id = body.account_id.unwrap_or_else(generate_account_id);
 

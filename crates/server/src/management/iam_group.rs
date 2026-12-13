@@ -38,13 +38,17 @@ pub async fn create_group(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path(account_id): Path<String>,
-    axum::Json(body): axum::Json<CreateGroupRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return e;
     }
+    let body: CreateGroupRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     if !super::is_valid_path_name(&body.group_name) {
         return op_err_to_response(OpError::Validation(
@@ -157,13 +161,17 @@ pub async fn add_member(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, group_name)): Path<(String, String)>,
-    axum::Json(body): axum::Json<AddMemberRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return e;
     }
+    let body: AddMemberRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     match state
         .catalog_store

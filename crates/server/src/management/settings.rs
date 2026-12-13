@@ -103,13 +103,17 @@ pub async fn set_setting(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path(key): Path<String>,
-    Json(body): Json<SetSettingRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(r) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return r;
     }
+    let body: SetSettingRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     match ops_settings::set_setting(&*state.catalog_store, &key, &body.value).await {
         Ok(()) => Json(SettingEntry {

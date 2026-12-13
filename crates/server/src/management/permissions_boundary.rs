@@ -20,7 +20,7 @@ pub async fn set_user_boundary(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, user_name)): Path<(String, String)>,
-    axum::Json(document): axum::Json<Value>,
+    request: axum::extract::Request,
 ) -> Response {
     set_boundary(
         &state,
@@ -29,7 +29,7 @@ pub async fn set_user_boundary(
         &account_id,
         "user",
         &user_name,
-        &document,
+        request,
     )
     .await
 }
@@ -57,7 +57,7 @@ pub async fn set_role_boundary(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, role_name)): Path<(String, String)>,
-    axum::Json(document): axum::Json<Value>,
+    request: axum::extract::Request,
 ) -> Response {
     set_boundary(
         &state,
@@ -66,7 +66,7 @@ pub async fn set_role_boundary(
         &account_id,
         "role",
         &role_name,
-        &document,
+        request,
     )
     .await
 }
@@ -96,13 +96,17 @@ async fn set_boundary(
     account_id: &str,
     principal_type: &str,
     principal_name: &str,
-    document: &Value,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(headers, &*state.catalog_store, &*state.catalog_store, peer).await
     {
         return e;
     }
+    let document: Value = match super::body::json(request).await {
+        Ok(document) => document,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     if !is_valid_iam_name(principal_name) {
         return (
@@ -153,13 +157,13 @@ async fn set_boundary(
         "user" => {
             state
                 .catalog_store
-                .set_user_boundary(account_id, principal_name, document)
+                .set_user_boundary(account_id, principal_name, &document)
                 .await
         }
         "role" => {
             state
                 .catalog_store
-                .set_role_boundary(account_id, principal_name, document)
+                .set_role_boundary(account_id, principal_name, &document)
                 .await
         }
         _ => unreachable!(),

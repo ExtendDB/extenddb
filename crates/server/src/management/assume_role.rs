@@ -73,7 +73,7 @@ pub async fn assume_role(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, role_name)): Path<(String, String)>,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> Response {
     // Authenticate via Basic auth — admin only.
     if let Err(e) =
@@ -81,6 +81,10 @@ pub async fn assume_role(
     {
         return e;
     }
+    let body = match super::body::bytes(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     // Parse request body.
     let request: AssumeRoleRequest = match serde_json::from_slice(&body) {

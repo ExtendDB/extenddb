@@ -102,7 +102,7 @@ pub async fn invalidate(
     State(state): State<Arc<ManagementState>>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    body: Result<axum::Json<InvalidateRequest>, axum::extract::rejection::JsonRejection>,
+    request: axum::extract::Request,
 ) -> Response {
     let admin_name = match authenticate_admin(
         &headers,
@@ -116,8 +116,8 @@ pub async fn invalidate(
         Err(e) => return e,
     };
 
-    let body = match body {
-        Ok(axum::Json(b)) => b,
+    let body: InvalidateRequest = match super::body::json(request).await {
+        Ok(b) => b,
         Err(e) => return (StatusCode::BAD_REQUEST, e.body_text()).into_response(),
     };
 

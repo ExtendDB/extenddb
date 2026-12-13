@@ -53,13 +53,17 @@ pub async fn create_role(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path(account_id): Path<String>,
-    axum::Json(body): axum::Json<CreateRoleRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return e;
     }
+    let body: CreateRoleRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     if !is_valid_path_name(&body.role_name) {
         return op_err_to_response(OpError::Validation(
@@ -199,13 +203,17 @@ pub async fn tag_role(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, role_name)): Path<(String, String)>,
-    axum::Json(body): axum::Json<TagRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return e;
     }
+    let body: TagRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     for tag in &body.tags {
         if tag.key.is_empty() {
@@ -258,13 +266,17 @@ pub async fn untag_role(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Path((account_id, role_name)): Path<(String, String)>,
-    axum::Json(body): axum::Json<UntagRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     if let Err(e) =
         authenticate_admin(&headers, &*state.catalog_store, &*state.catalog_store, addr).await
     {
         return e;
     }
+    let body: UntagRequest = match super::body::json(request).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     match state
         .catalog_store
