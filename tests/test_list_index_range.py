@@ -10,7 +10,11 @@ as a syntax error. A syntax error anywhere in the expression comes first. In
 an update or condition expression, DynamoDB refuses the index where its
 semantic checks read the path, in written order: a function name, an
 undefined name or value, or a repeated section written ahead of the index
-comes first. In the update and condition expressions of UpdateItem, PutItem
+comes first. In a projection, DynamoDB reads one path at a time in written
+order: the names and list indexes of the path, then its overlap with an
+earlier path. So an undefined name or an overlap written ahead of the index
+comes first, and an overlap comes ahead of a later undefined name. In the
+update and condition expressions of UpdateItem, PutItem
 and DeleteItem the refusal starts with "1 validation error detected: ". In the
 expressions of TransactWriteItems and of the reads it does not.
 
@@ -59,9 +63,11 @@ def _req(
 def _transact(
     action: str, key: str, text: str, values: dict | None = None, **extra
 ) -> tuple[str, dict]:
-    """A TransactWriteItems request of one `action`, built as `_req` builds it."""
+    """A TransactWriteItems request of one `action` (TransactGetItems for
+    `Get`), built as `_req` builds it."""
     _, params = _req(action, key, text, values, **extra)
-    return ("transact_write_items", {"TransactItems": [{action: params}]})
+    operation = "transact_get_items" if action == "Get" else "transact_write_items"
+    return (operation, {"TransactItems": [{action: params}]})
 
 
 _get = partial(_req, "get_item", "ProjectionExpression", Key=NO_ITEM)
@@ -70,6 +76,13 @@ _put = partial(_req, "put_item", "ConditionExpression", Item=ITEM)
 _delete = partial(_req, "delete_item", "ConditionExpression", Key=KEY)
 _scan = partial(_req, "scan", "FilterExpression", values=V)
 _query = partial(_req, "query", "KeyConditionExpression", values={":p": {"S": "k"}, **V})
+_query_projection = partial(
+    _req, "query", "ProjectionExpression", values={":p": {"S": "k"}},
+    KeyConditionExpression="pk = :p",
+)
+_scan_projection = partial(_req, "scan", "ProjectionExpression")
+_batch_get = partial(_req, "batch_get_item", "ProjectionExpression", Keys=[NO_ITEM])
+_transact_get = partial(_transact, "Get", "ProjectionExpression", Key=NO_ITEM)
 
 PROJECTION = "Invalid ProjectionExpression: "
 UPDATE = COUNT + "Invalid UpdateExpression: "
@@ -83,6 +96,14 @@ SS = {":ss": {"SS": ["x"]}}
 FOO = "Invalid function name; function: foo"
 NO_W = "An expression attribute value used in expression is not defined; attribute value: :w"
 NO_N = "An expression attribute name used in the document path is not defined; attribute name: #n"
+
+
+def _overlap(one: str, two: str) -> str:
+    return (
+        "Two document paths overlap with each other; must remove or rewrite one of these"
+        f" paths; path one: [{one}], path two: [{two}]"
+    )
+
 
 REFUSED = [
     (_get("l[4294967294]", Key=KEY), PROJECTION + _range("4294967294")),
@@ -206,6 +227,26 @@ REFUSED = [
         _transact("Update", "UpdateExpression", "SET a = foo(:v), l[2147483648] = :v", V, Key=KEY),
         TRANSACT_UPDATE + FOO,
     ),
+    (_get("#n[2147483648]"), PROJECTION + NO_N),
+    (_get("#n, l[2147483648]"), PROJECTION + NO_N),
+    (_get("#n[99999999999999999999]"), PROJECTION + NO_N),
+    (_get("l[2147483648].#n"), PROJECTION + _range("2147483648")),
+    (_get("l[2147483648], #n"), PROJECTION + _range("2147483648")),
+    (_get("a, a, l[2147483648]"), PROJECTION + _overlap("a", "a")),
+    # The same order with no index: an overlap ahead of a later name, and the first overlap.
+    (_get("a, a, #n"), PROJECTION + _overlap("a", "a")),
+    (_get("a, b, b, a.x"), PROJECTION + _overlap("b", "b")),
+    (_query_projection("#n[2147483648]"), PROJECTION + NO_N),
+    (
+        _query_projection("l[99999999999999999999]"),
+        PROJECTION + _range("99999999999999999999"),
+    ),
+    (_scan_projection("#n[2147483648]"), PROJECTION + NO_N),
+    (_scan_projection("l[99999999999999999999]"), PROJECTION + _range("99999999999999999999")),
+    (_batch_get("#n[2147483648]"), PROJECTION + NO_N),
+    (_batch_get("l[99999999999999999999]"), PROJECTION + _range("99999999999999999999")),
+    (_transact_get("#n[2147483648]"), PROJECTION + NO_N),
+    (_transact_get("l[99999999999999999999]"), PROJECTION + _range("99999999999999999999")),
 ]
 
 BIG = "99999999999999999999"
@@ -231,19 +272,22 @@ PARTIQL = [
 
 def _label(operation: str, params: dict) -> str:
     """The operation, the action of a transaction, and the expression `_req` put first."""
-    if operation == "transact_write_items":
+    if operation.startswith("transact_"):
         ((action, params),) = params["TransactItems"][0].items()
         operation = f"{operation}:{action}"
     return f"{operation}:{next(iter(params.values()))}"
 
 
 def _send(client, table: str, operation: str, params: dict):
-    """Send the request to `table`, named at the top or in each action of a transaction."""
-    if operation == "transact_write_items":
+    """Send the request to `table`, named at the top, in each action of a
+    transaction, or as the one key of a BatchGetItem."""
+    if operation.startswith("transact_"):
         items = [
             {a: {"TableName": table, **p}} for e in params["TransactItems"] for a, p in e.items()
         ]
-        return client.transact_write_items(TransactItems=items)
+        return getattr(client, operation)(TransactItems=items)
+    if operation == "batch_get_item":
+        return client.batch_get_item(RequestItems={table: params})
     return getattr(client, operation)(TableName=table, **params)
 
 

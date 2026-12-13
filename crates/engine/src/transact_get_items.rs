@@ -57,9 +57,9 @@ pub async fn handle_transact_get_items(
     for tgi in &input.transact_items {
         if let Some(ref proj_str) = tgi.get.projection_expression {
             let maps = build_expression_maps(tgi.get.expression_attribute_names.as_ref(), None);
-            let projection =
+            let (projection, list_index) =
                 crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
-            let compiled = Projection::compile(&projection, &maps, true)?;
+            let compiled = Projection::compile(&projection, list_index.as_deref(), &maps, true)?;
             let mut extra_names = HashSet::new();
             for path in &projection {
                 for el in path {

@@ -320,7 +320,9 @@ pub fn resolve_condition(
     Ok((condition, maps))
 }
 
-/// Tokenize, reserved-word check, and parse a `ProjectionExpression`.
+/// Tokenize, reserved-word check, and parse a `ProjectionExpression`. Also
+/// returns the first list index of the expression above 2147483647, which
+/// `Projection::compile` refuses.
 ///
 /// Errors carry the `ProjectionExpression` prefix, matching Amazon `DynamoDB`.
 ///
@@ -330,7 +332,7 @@ pub fn resolve_condition(
 pub fn parse_projection_expr(
     proj_str: &str,
     limits: &LimitsConfig,
-) -> Result<Vec<Vec<PathElement>>, DynamoDbError> {
+) -> Result<(Vec<Vec<PathElement>>, Option<String>), DynamoDbError> {
     check_expression_size(proj_str, ExpressionKind::Projection, limits)?;
     let result = tokenize_for(
         proj_str,
@@ -341,7 +343,8 @@ pub fn parse_projection_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&tokens)?;
         }
-        parse_projection(&tokens)
+        let paths = parse_projection(&tokens)?;
+        Ok((paths, list_index_out_of_range(&tokens).map(str::to_owned)))
     });
     result.map_err(|e| prefix_expression_error(e, ExpressionKind::Projection))
 }

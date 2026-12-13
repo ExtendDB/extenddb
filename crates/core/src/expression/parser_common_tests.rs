@@ -5,14 +5,19 @@
 //! (measured in us-east-1 on 2026-11-13, 2026-11-14, 2026-11-17 and
 //! 2026-12-13).
 
+use std::collections::HashMap;
+
+use super::list_index_out_of_range;
 use crate::error::DynamoDbError;
 use crate::expression::key_condition::parse_key_condition;
 use crate::expression::parser::parse_condition;
-use crate::expression::projection::parse_projection;
+use crate::expression::projection::{self, parse_projection};
+use crate::expression::resolver::ExpressionMaps;
 use crate::expression::tokenizer::tokenize;
 use crate::expression::update_parser::parse_update;
 
-/// A parser whose paths `parse_path` reads.
+/// A parser whose paths `parse_path` reads. A projection is also compiled
+/// with no names, as its paths are resolved.
 #[derive(Debug, Clone, Copy)]
 enum Grammar {
     Projection,
@@ -27,7 +32,11 @@ use Grammar::{Condition, KeyCondition, Projection, Update};
 fn refusal(grammar: Grammar, text: &str) -> Option<String> {
     let tokens = tokenize(text).expect("tokens");
     let parsed = match grammar {
-        Projection => parse_projection(&tokens).map(drop),
+        Projection => parse_projection(&tokens).and_then(|paths| {
+            let maps = ExpressionMaps::new(HashMap::new(), HashMap::new());
+            let index = list_index_out_of_range(&tokens);
+            projection::Projection::compile(&paths, index, &maps, true).map(drop)
+        }),
         Update => parse_update(&tokens).map(drop),
         Condition => parse_condition(&tokens).map(drop),
         KeyCondition => parse_key_condition(&tokens).map(drop),
@@ -40,7 +49,8 @@ fn refusal(grammar: Grammar, text: &str) -> Option<String> {
 }
 
 /// An index up to 2147483647 parses. A larger one is refused with the index as
-/// written, the first one of the expression. The semantic pass refuses it in
+/// written, the first one of the expression: as the projection's paths are
+/// resolved, and in the key condition parse. The semantic pass refuses it in
 /// an update or condition expression (see `semantics/tests.rs`).
 #[test]
 fn an_index_above_2147483647_is_refused() {
@@ -66,9 +76,13 @@ fn an_index_above_2147483647_is_refused() {
         ),
     ];
     for (grammar, text, index) in rows {
+        let kind = match grammar {
+            Projection => "ProjectionExpression",
+            _ => "expression",
+        };
         let expected = index.map(|index| {
             format!(
-                "Invalid expression: List index is not within the allowable range; index: [{index}]"
+                "Invalid {kind}: List index is not within the allowable range; index: [{index}]"
             )
         });
         assert_eq!(refusal(grammar, text), expected, "{grammar:?} {text}");

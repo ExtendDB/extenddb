@@ -16,8 +16,9 @@ use crate::error::DynamoDbError;
 /// list index of the expression above 2147483647 as the request wrote it
 /// (`list_index_out_of_range` of its tokens). The walk meets the indexes in
 /// written order, so the first one it refuses is that one. Without the text,
-/// the refusal names the parsed value.
-pub(super) fn check_path_refs(
+/// the refusal names the parsed value. `Projection::compile` checks each
+/// projection path with it too.
+pub(crate) fn check_path_refs(
     path: &[PathElement],
     list_index: Option<&str>,
     maps: &ExpressionMaps,

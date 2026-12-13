@@ -126,4 +126,5 @@ mod tests;
 mod update_rules;
 
 pub use condition_rules::validate_condition_semantics;
+pub(crate) use refs::check_path_refs;
 pub use update_rules::validate_update_semantics;

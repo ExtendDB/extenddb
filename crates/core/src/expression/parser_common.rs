@@ -15,8 +15,9 @@ use crate::error::DynamoDbError;
 ///
 /// An index of two or more digits that starts with `0` is a syntax error (see
 /// [`leading_zero_error`]). An index above 2147483647 parses here. The
-/// semantic pass refuses it in an update or condition expression, and
-/// [`check_list_indexes`] refuses it in a projection or key condition.
+/// semantic pass refuses it in an update or condition expression,
+/// `Projection::compile` in a projection, and [`check_list_indexes`] in a key
+/// condition.
 pub fn parse_path(tokens: &[Token], pos: &mut usize) -> Result<Vec<PathElement>, DynamoDbError> {
     let mut elements = Vec::new();
 
@@ -84,10 +85,10 @@ pub fn list_index_out_of_range(tokens: &[Token]) -> Option<&str> {
     })
 }
 
-/// Refuse [`list_index_out_of_range`] in a projection or key condition. Run
-/// it once the expression parses: DynamoDB answers a syntax error anywhere in
-/// the expression first (measured 2026-11-17: `l[99999999999], l[01]` gets
-/// the syntax error of `l[01]`).
+/// Refuse [`list_index_out_of_range`] in a key condition. Run it once the
+/// expression parses: DynamoDB answers a syntax error anywhere in the
+/// expression first (measured 2026-11-17: `l[99999999999], l[01]` gets the
+/// syntax error of `l[01]`).
 pub fn check_list_indexes(tokens: &[Token]) -> Result<(), DynamoDbError> {
     list_index_out_of_range(tokens).map_or(Ok(()), |index| {
         Err(validation_err(&list_index_range_refusal(index)))
