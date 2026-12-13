@@ -712,3 +712,7 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
 mod request_scope_tests;
 #[cfg(test)]
 mod throttle_wire_tests;
+
+#[cfg(test)]
+#[path = "handler_member_order_tests.rs"]
+mod member_order_tests;

@@ -212,11 +212,16 @@ pub async fn handle_update_table(
     // A switch to PAY_PER_REQUEST stores the on-demand minimum as the warm
     // throughput of a provisioned table that is below it, so it needs the table.
     let switches_to_on_demand = matches!(input.billing_mode, Some(BillingMode::PayPerRequest));
+    // The provisioned-capacity maxima are checked against what the table holds
+    // now, so they need the table too. One read serves every check below.
+    let raises_capacity =
+        extenddb_core::validation::provisioned_limits::changes_provisioned_capacity(&input);
     if companion.is_some()
         || projects_attributes
         || touches_warm
         || bare_update
         || switches_to_on_demand
+        || raises_capacity
     {
         let existing = ctx
             .storage
@@ -265,6 +270,10 @@ pub async fn handle_update_table(
             // beside BillingMode, so this is the only way both reach a backend.
             input.warm_throughput =
                 crate::warm_throughput::on_demand_switch_warm_throughput(&existing);
+        }
+        if raises_capacity {
+            refuse_ahead_of_the_maxima(&input, &existing)?;
+            crate::table_limits::enforce_update_table(ctx, &input, &existing).await?;
         }
     }
 
@@ -358,6 +367,76 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
         return Some(DELETION_PROTECTION_MUST_BE_ONLY_OPERATION);
     }
     None
+}
+
+/// The refusals that the service answers ahead of the provisioned-capacity
+/// maxima, with the backend's texts. One is `ResourceInUseException` on a
+/// table that is not `ACTIVE` (measured 2026-11-27 on CREATING, DELETING and
+/// UPDATING tables). The other is an index `Create` naming an index the table
+/// holds. The backend makes its own checks again when it applies the change.
+///
+/// - A CREATING table gets `TableNotActive` and a DELETING table gets
+///   `TableBeingDeleted`, the backend's answers to those stored statuses.
+/// - An UPDATING table is inside the window of an earlier change, and storage
+///   keeps it `ACTIVE`. An index `Create` with no table `ProvisionedThroughput`
+///   or `BillingMode` beside it gets the text that the service gave it while
+///   the table's throughput was updating (#1091, measured 2026-11-17, and
+///   2026-12-07 at 1/1 and at 80001 units). Every other request that sets a
+///   provisioned throughput gets `capacity_change_in_window`, the backend's
+///   answer to a capacity change in the window, whose text the service gave
+///   there (measured 2026-11-13 to 2026-11-17), where the backend refuses
+///   only a change of the billing mode or the units. The service's text over
+///   a maximum is not measured, and neither is its text for an index `Create`
+///   beside a table capacity member or after a change other than a throughput
+///   change.
+fn refuse_ahead_of_the_maxima(
+    input: &UpdateTableInput,
+    existing: &extenddb_core::types::TableDescription,
+) -> Result<(), DynamoDbError> {
+    use extenddb_core::types::TableStatus;
+    use extenddb_storage::error::StorageError;
+    let table = &input.table_name;
+    let creates = || {
+        input
+            .global_secondary_index_updates
+            .iter()
+            .flatten()
+            .filter_map(|u| u.create.as_ref())
+    };
+    let refusal = match existing.table_status {
+        TableStatus::Active => None,
+        TableStatus::Updating
+            if input.provisioned_throughput.is_none()
+                && input.billing_mode.is_none()
+                && creates().next().is_some() =>
+        {
+            Some(StorageError::IndexesInUse(format!(
+                "Attempt to change a resource which is still in use: Can't create or delete \
+                 indexes while table IOPS are being updated. Table: {table}"
+            )))
+        }
+        TableStatus::Updating => Some(extenddb_storage::util::capacity_change_in_window(table)),
+        TableStatus::Creating => Some(StorageError::TableNotActive(table.clone())),
+        TableStatus::Deleting => Some(StorageError::TableBeingDeleted(table.clone())),
+    };
+    if let Some(refusal) = refusal {
+        return Err(update_table_err_to_dynamo(refusal, table));
+    }
+    let held = |name: &str| {
+        let gsis = existing.global_secondary_indexes.iter().flatten();
+        let lsis = existing.local_secondary_indexes.iter().flatten();
+        gsis.map(|g| &g.index_name)
+            .chain(lsis.map(|l| &l.index_name))
+            .any(|n| n == name)
+    };
+    let taken = creates().find(|c| held(&c.index_name));
+    match taken {
+        Some(create) => Err(update_table_err_to_dynamo(
+            StorageError::IndexAlreadyExists(create.index_name.clone()),
+            table,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The table's projected `NonKeyAttributes` once `updates` apply: its LSIs,

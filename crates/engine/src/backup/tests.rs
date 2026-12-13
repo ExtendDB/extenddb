@@ -6176,6 +6176,38 @@ async fn a_legacy_backup_restores_with_its_old_defaults() {
     assert!(input.local_secondary_indexes.is_none());
 }
 
+/// The service's `RestoreTableFromBackup` answer carries each vector index with
+/// no `IndexStatus` (measured in us-east-1 on 2026-12-12, two restores of a
+/// table with one vector index).
+#[test]
+fn the_response_carries_no_vector_index_status() {
+    let mut index = vector_index();
+    index.index_status = extenddb_core::types::IndexStatus::Creating;
+    let desc = TableDescription {
+        table_name: "MusicRestored".to_owned(),
+        vector_indexes: Some(vec![index]),
+        ..Default::default()
+    };
+    let source = RestoreSource {
+        backup_arn: arn(ACCOUNT),
+        source_table_arn: source_arn(),
+        backup_creation_date_time: CREATED,
+    };
+    let out = restore_response(desc, &source, true).unwrap();
+    assert_eq!(
+        out["TableDescription"]["VectorIndexes"],
+        json!([{
+            "IndexName": "v",
+            "VectorAttribute": { "AttributeName": "emb" },
+            "Dimensions": 3,
+            "DistanceFunction": "COSINE",
+            "IndexSizeBytes": 0,
+            "ItemCount": 0,
+            "IndexArn": ""
+        }])
+    );
+}
+
 #[tokio::test]
 async fn the_response_matches_the_service_shape() {
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
