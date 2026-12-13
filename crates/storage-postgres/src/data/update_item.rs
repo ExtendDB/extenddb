@@ -210,8 +210,8 @@ impl PostgresEngine {
             )
             .map_err(|e| StorageError::Validation(e.to_string()))?;
 
-            // Size the update the way the service does: what the statement
-            // writes plus a fixed cost per clause, against the item limit.
+            // Size the update the way the service does: the statement and the
+            // finished item, each against the item limit.
             validation::validate_update_item_size(&item, actions, maps, self.max_item_size_bytes)
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
 
