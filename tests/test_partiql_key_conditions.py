@@ -127,9 +127,11 @@ def _keyed_table(client, sort_type: str):
 
 @pytest.fixture(scope="module")
 def htable(dynamodb_client):
-    """A table keyed on a string pk, holding the item pk = 'a'."""
+    """A table keyed on a string pk, holding the items pk = 'a' and pk =
+    'h'."""
     with scoped_table(dynamodb_client) as name:
         dynamodb_client.put_item(TableName=name, Item={"pk": {"S": "a"}, "a": {"N": "1"}})
+        dynamodb_client.put_item(TableName=name, Item={"pk": {"S": "h"}, "b": {"S": "a"}})
         yield name
 
 
@@ -189,7 +191,8 @@ def _index_holds(client, table, index, count):
 
 @pytest.fixture(scope="module")
 def gtable(dynamodb_client):
-    """A table with an index keyed on a number g and a string gs."""
+    """A table with an index keyed on a number g and a string gs, holding
+    p1 (g 1, gs x, b 0, c x)."""
     with scoped_table(
         dynamodb_client,
         attribute_definitions=[
@@ -208,6 +211,17 @@ def gtable(dynamodb_client):
             }
         ],
     ) as name:
+        dynamodb_client.put_item(
+            TableName=name,
+            Item={
+                "pk": {"S": "p1"},
+                "g": {"N": "1"},
+                "gs": {"S": "x"},
+                "b": {"N": "0"},
+                "c": {"S": "x"},
+            },
+        )
+        _index_holds(dynamodb_client, name, "gix", 1)
         yield name
 
 
@@ -800,9 +814,10 @@ G_ORS = " AND ".join(["(gk = 'g' OR gk = 'g')"] * 11)
         ("pqtable", "pk = 'p' AND (a = b OR begins_with(pk, samepk))", ["p/r1"]),
         ("pqtable", "(pk = 'p' AND pk < samesk) OR pk = 'q'", ["p/r1", "p/r2", "q/r1"]),
         ("pqtable", "pk = 'q' OR (pk = 'p' AND sk <> samesk)", ["p/r2", "p/r3", "q/r1"]),
-        ("gtable.gix", "g = 1 AND g < a", []),
-        ("gtable.gix", "g = 1 AND gs <> a", []),
-        ("htable", "pk = 'a' AND pk < b", []),
+        # A read by key that left these predicates out would return p1 or h.
+        ("gtable.gix", "g = 1 AND g < b", []),
+        ("gtable.gix", "g = 1 AND gs <> c", []),
+        ("htable", "pk = 'h' AND pk < b", []),
         ("htable", "pk = 'a' AND pk <> b", ["a"]),
         # Beside a key attribute the filter would refuse, inside or outside an
         # OR, and in either disjunct of a statement.
