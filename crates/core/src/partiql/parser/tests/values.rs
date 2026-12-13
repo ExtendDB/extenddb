@@ -472,6 +472,21 @@ fn other_contents_of_brackets_are_refused() {
                 .to_owned(),
         ),
         (
+            "m[99999999999999999999] = 1",
+            "List index is not within the allowable range; index: [99999999999999999999] at 1:40:20"
+                .to_owned(),
+        ),
+        (
+            "m[02147483648] = 1",
+            "List index is not within the allowable range; index: [2147483648] at 1:40:11"
+                .to_owned(),
+        ),
+        (
+            "m[099999999999999999999] = 1",
+            "List index is not within the allowable range; index: [99999999999999999999] at 1:40:21"
+                .to_owned(),
+        ),
+        (
             "m[-1.5] = 1",
             "Unexpected path component at 1:41:3".to_owned(),
         ),

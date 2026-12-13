@@ -14,6 +14,10 @@ comes first. In the update and condition expressions of UpdateItem, PutItem
 and DeleteItem the refusal starts with "1 validation error detected: ". In the
 expressions of TransactWriteItems and of the reads it does not.
 
+PartiQL refuses the first index above 2147483647 of a statement with the same
+sentence, followed by the line, column and length of the index as written. It
+takes a leading zero, and the sentence names the index without it.
+
 Every expected answer was measured on Amazon DynamoDB in us-east-1 on 13, 14
 and 17 Nov 2026 and 13 Dec 2026, each request sent twice. Dual-target.
 """
@@ -204,6 +208,26 @@ REFUSED = [
     ),
 ]
 
+BIG = "99999999999999999999"
+# ExecuteStatement on the table "t", and the refused index as the statement writes it.
+PARTIQL = [
+    (f"SELECT l[{BIG}] FROM \"t\" WHERE pk = 'k'", BIG),
+    (f"SELECT * FROM \"t\" WHERE pk = 'k' AND l[{BIG}] = 1", BIG),
+    (f"UPDATE \"t\" SET l[{BIG}] = 1 WHERE pk = 'k'", BIG),
+    (f"UPDATE \"t\" SET a = l[{BIG}] WHERE pk = 'k'", BIG),
+    (f"UPDATE \"t\" REMOVE l[{BIG}] WHERE pk = 'k'", BIG),
+    (f"SELECT l[2147483648], l[{BIG}] FROM \"t\" WHERE pk = 'k'", "2147483648"),
+    (f"SELECT l[{BIG}], l[2147483648] FROM \"t\" WHERE pk = 'k'", BIG),
+    (f"SELECT * FROM \"t\" WHERE pk = 'k' AND l[{BIG}] = 1 AND l[2147483648] = 1", BIG),
+    (f"SELECT * FROM \"t\" WHERE pk = 'k' AND l[2147483648] = 1 AND l[{BIG}] = 1", "2147483648"),
+    ("SELECT l[18446744073709551616] FROM \"t\" WHERE pk = 'k'", "18446744073709551616"),
+    (f"SELECT l[{BIG}{BIG}] FROM \"t\" WHERE pk = 'k'", BIG + BIG),
+    (f"SELECT l[0{BIG}] FROM \"t\" WHERE pk = 'k'", "0" + BIG),
+    ("SELECT l[02147483648] FROM \"t\" WHERE pk = 'k'", "02147483648"),
+    (f"SELECT * FROM \"t\" WHERE pk = 'k' AND l[0{BIG}] = 1", "0" + BIG),
+    ("SELECT * FROM \"t\" WHERE pk = 'k' AND l[02147483648] = 1", "02147483648"),
+]
+
 
 def _label(operation: str, params: dict) -> str:
     """The operation, the action of a transaction, and the expression `_req` put first."""
@@ -248,6 +272,18 @@ def test_the_index_is_refused(dynamodb_client, item, request_, message):
     with pytest.raises(ClientError) as exc_info:
         _send(dynamodb_client, item, operation, params)
     error = exc_info.value.response["Error"]
+    assert (error["Code"], error["Message"]) == ("ValidationException", message)
+    assert _stored(dynamodb_client, item) == ITEM
+
+
+@pytest.mark.parametrize(("statement", "index"), PARTIQL)
+def test_partiql_refuses_the_first_index_at_its_place(dynamodb_client, item, statement, index):
+    statement = statement.replace('"t"', f'"{item}"')
+    with pytest.raises(ClientError) as exc_info:
+        dynamodb_client.execute_statement(Statement=statement)
+    error = exc_info.value.response["Error"]
+    at = f"1:{statement.index(f'[{index}]') + 2}:{len(index)}"
+    message = f"{_range(index.lstrip('0'))} at {at}"
     assert (error["Code"], error["Message"]) == ("ValidationException", message)
     assert _stored(dynamodb_client, item) == ITEM
 

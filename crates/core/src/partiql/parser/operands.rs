@@ -183,11 +183,13 @@ impl Parser {
                 self.bump();
                 match n.parse::<usize>() {
                     Ok(index) if i32::try_from(index).is_ok() => Ok((PathStep::Index(index), true)),
-                    Ok(_) => {
-                        self.defer_bracket(&format!("{} at {at}", list_index_range_refusal(&n)));
+                    _ if n.bytes().all(|b| b.is_ascii_digit()) => {
+                        // Named without its leading zeros (measured 2026-12-13: `l[02147483648]`).
+                        let index = n.trim_start_matches('0');
+                        self.defer_bracket(&format!("{} at {at}", list_index_range_refusal(index)));
                         Ok((PathStep::Index(0), true))
                     }
-                    Err(_) => Ok(self.refuse_bracket(&at)),
+                    _ => Ok(self.refuse_bracket(&at)),
                 }
             }
             TokenKind::String(name) | TokenKind::QuotedIdent(name) => {
