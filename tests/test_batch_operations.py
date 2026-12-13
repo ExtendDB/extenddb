@@ -674,3 +674,91 @@ class TestBatchGetItemExpressionParamMix:
         )
         assert resp["Responses"][hash_table] == [{"pk": {"S": "a"}}]
         assert resp["Responses"][second_table] == [{"id": {"S": "b"}}]
+
+
+# ── BatchGetItem: a key value of type NULL ────────────────────────────
+_NULL_AV = "The supplied Item contains a null AttributeValue"
+_DUPLICATES = "Provided list of item keys contains duplicates"
+_NOT_A_NUMBER = "The parameter cannot be converted to a numeric value: abc"
+_NULL_NOT_TRUE = (
+    "One or more parameter values were invalid: "
+    "Null attribute value types must have the value of true"
+)
+_NUL = {"NULL": True}
+_NUL_FALSE = {"NULL": False}
+_ABC = {"N": "abc"}
+_A = {"S": "a"}
+
+# (keys, whether the table exists, error code, message, tables ahead). The
+# table that exists is hash_range_table (pk S, sk S). Tables ahead are listed
+# before the table under test, by name suffix, and do not exist. In the last
+# row the suffix "-a" sorts ahead of "-absent", so the table with the valid key
+# is first in the body and in name order: a {"NULL": false} rewrite that reads
+# only the first table fails the row. Measured in us-east-1 on 2026-12-13, each
+# body twice with the same answer both times.
+_NULL_KEY_ROWS = [
+    pytest.param([{"pk": _ABC}, {"pk": _NUL}], False, "ValidationException", _NULL_AV,
+                 {}, id="number_then_null"),
+    pytest.param([{"pk": _NUL}, {"pk": _ABC}], False, "ValidationException", _NULL_AV,
+                 {}, id="null_then_number"),
+    pytest.param([{"pk": _NUL}, {"pk": _NUL}], False, "ValidationException", _NULL_AV,
+                 {}, id="null_twice"),
+    pytest.param([{"pk": _NUL}], False, "ValidationException", _NULL_AV,
+                 {}, id="null_on_a_table_that_does_not_exist"),
+    pytest.param([{"pk": _A}, {"pk": _A}, {"pk": _NUL}], False, "ValidationException",
+                 _DUPLICATES, {}, id="duplicate_then_null"),
+    pytest.param([{"pk": _NUL}, {"pk": _A}, {"pk": _A}], False, "ValidationException",
+                 _NULL_AV, {}, id="null_then_duplicate"),
+    pytest.param([{"pk": _ABC}], False, "ValidationException", _NOT_A_NUMBER,
+                 {}, id="number_alone"),
+    pytest.param([{"pk": _ABC, "sk": _NUL}], False, "ValidationException", _NULL_AV,
+                 {}, id="number_and_null_in_one_key"),
+    pytest.param([{"pk": _NUL_FALSE}], False, "ValidationException", _NULL_AV,
+                 {}, id="null_false"),
+    pytest.param([{"pk": _ABC}, {"pk": _NUL_FALSE}], False, "ValidationException",
+                 _NULL_AV, {}, id="number_then_null_false"),
+    pytest.param([{"pk": _A}, {"pk": _A}, {"pk": _NUL_FALSE}], False,
+                 "ValidationException", _DUPLICATES, {}, id="duplicate_then_null_false"),
+    pytest.param([{"pk": {"L": [_NUL]}}], False, "ResourceNotFoundException",
+                 "Requested resource not found", {}, id="null_in_a_list"),
+    pytest.param([{"pk": {"M": {"a": _NUL}}}], False, "ResourceNotFoundException",
+                 "Requested resource not found", {}, id="null_in_a_map"),
+    pytest.param([{"pk": {"L": [_NUL_FALSE]}}], False, "ValidationException",
+                 _NULL_NOT_TRUE, {}, id="null_false_in_a_list"),
+    pytest.param([{"pk": {"M": {"a": _NUL_FALSE}}}], False, "ValidationException",
+                 _NULL_NOT_TRUE, {}, id="null_false_in_a_map"),
+    pytest.param([{"pk": _A, "sk": _NUL}], True, "ValidationException", _NULL_AV,
+                 {}, id="null_sort_key"),
+    pytest.param([{"pk": _NUL, "sk": _A}], True, "ValidationException", _NULL_AV,
+                 {}, id="null_partition_key"),
+    pytest.param([{"pk": _A, "sk": _A, "x": _NUL}], True, "ValidationException", _NULL_AV,
+                 {}, id="null_in_an_attribute_outside_the_key"),
+    pytest.param([{"pk": _NUL_FALSE}], False, "ValidationException", _NULL_AV,
+                 {"-a": [{"pk": _A}]}, id="null_false_in_the_second_table"),
+]
+
+
+class TestBatchGetItemNullKeyValue:
+    """BatchGetItem refuses a key value of type NULL as it compares a table's
+    keys: after a duplicate earlier in the list, and ahead of a malformed
+    number in any key of the table and of the table lookup. The check does not
+    read a NULL inside an L or M key value."""
+
+    @pytest.mark.parametrize(("keys", "exists", "code", "message", "ahead"), _NULL_KEY_ROWS)
+    def test_null_key_value(
+        self, dynamodb_client_no_validation, hash_range_table, keys, exists, code, message,
+        ahead,
+    ):
+        table = hash_range_table if exists else f"{hash_range_table}-absent"
+        request_items = {
+            f"{hash_range_table}{suffix}": {"Keys": other} for suffix, other in ahead.items()
+        }
+        request_items[table] = {"Keys": keys}
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client_no_validation.batch_get_item(RequestItems=request_items)
+        response = exc_info.value.response
+        assert (
+            response["ResponseMetadata"]["HTTPStatusCode"],
+            response["Error"]["Code"],
+            response["Error"]["Message"],
+        ) == (400, code, message)

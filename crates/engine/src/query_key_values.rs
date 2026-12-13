@@ -53,7 +53,7 @@ pub const LIMIT_BELOW_ONE: &str = "1 validation error detected: Value at 'Limit'
 /// The service's text for a null value. Core's copy is a private constant of
 /// its `partiql` module, which a build without the `partiql` feature leaves
 /// out.
-const NULL_VALUE: &str = "The supplied Item contains a null AttributeValue";
+pub(crate) const NULL_VALUE: &str = "The supplied Item contains a null AttributeValue";
 
 /// The type descriptors of an AttributeValue, in the order the service checks
 /// the payloads of a value with several type descriptors (see

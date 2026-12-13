@@ -34,7 +34,7 @@ pub async fn handle_batch_get_item(
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     let input: BatchGetItemInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
+        serde_json::from_value(null_false_keys_as_null(body)).map_err(crate::deserialize_error)?;
 
     // Validate the table and key counts: RequestItems not empty, at most 100
     // tables, at most 100 keys per table and in total, at least one key per
@@ -144,6 +144,19 @@ pub async fn handle_batch_get_item(
             if !seen_keys.insert(serialize_key_for_dedup(key)) {
                 return Err(DynamoDbError::ValidationException(
                     "Provided list of item keys contains duplicates".to_owned(),
+                ));
+            }
+            // A key value of type NULL is refused as the keys are compared:
+            // after a duplicate earlier in the list, and ahead of the key
+            // numbers and the table lookup (measured 2026-12-13). A key that
+            // repeats an earlier one was checked as that one, so this check
+            // can follow the duplicate check.
+            if key
+                .values()
+                .any(|value| matches!(value, extenddb_core::types::AttributeValue::Null))
+            {
+                return Err(DynamoDbError::ValidationException(
+                    crate::query_key_values::NULL_VALUE.to_owned(),
                 ));
             }
         }
@@ -264,6 +277,27 @@ pub async fn handle_batch_get_item(
             ..Default::default()
         },
     })
+}
+
+/// `body` with each key value `{"NULL": false}` made `{"NULL": true}`, so the
+/// duplicate key loop refuses it as a key value of type NULL. The service
+/// answers the two values with the same text, at the same step (measured
+/// 2026-12-13). Inside an `L` or `M` it stays as it is, and the deserializer
+/// refuses it with the service's text for that value. #2143 covers its order
+/// against a duplicate key.
+fn null_false_keys_as_null(mut body: Value) -> Value {
+    let tables = body.get_mut("RequestItems").and_then(Value::as_object_mut);
+    for table in tables.into_iter().flat_map(|tables| tables.values_mut()) {
+        let keys = table.get_mut("Keys").and_then(Value::as_array_mut);
+        for key in keys.into_iter().flatten().filter_map(Value::as_object_mut) {
+            for value in key.values_mut().filter_map(Value::as_object_mut) {
+                if value.len() == 1 && value.get("NULL") == Some(&Value::Bool(false)) {
+                    value.insert("NULL".to_owned(), Value::Bool(true));
+                }
+            }
+        }
+    }
+    body
 }
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
