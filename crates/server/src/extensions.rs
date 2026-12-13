@@ -96,7 +96,9 @@ impl Extensions {
 /// [`crate::console::require_console_session`]), and one that passes carries
 /// a [`crate::console::ConsoleIdentity`] request extension, so the
 /// page can render the console's navigation bar and layout through
-/// [`crate::console::html`]. Every path under the slug meets the session
+/// [`crate::console::html`]. Its HTML responses get the console's
+/// Content-Security-Policy, so a page runs no inline script and applies no
+/// inline style. Every path under the slug meets the session
 /// check, including paths the router has no route for: the server installs a
 /// plain 404 fallback on the tab router inside the check, and a fallback the
 /// extension set on its router is replaced by it. `/console/<slug>/` redirects
@@ -128,6 +130,7 @@ const CONSOLE_RESERVED_SLUGS: &[&str] = &[
     "settings",
     "cache",
     "accounts",
+    "assets",
 ];
 
 /// Check one tab slug against the rule and the slugs already taken.
