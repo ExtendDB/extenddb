@@ -587,3 +587,7 @@ pub(crate) async fn handle_request(
 
 #[cfg(test)]
 mod throttle_wire_tests;
+
+#[cfg(test)]
+#[path = "handler_member_order_tests.rs"]
+mod member_order_tests;
