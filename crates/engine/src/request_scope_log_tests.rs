@@ -283,6 +283,7 @@ async fn scoped_fault_lines<F: std::future::Future>(
 /// Runs `RestoreTableFromBackup` through its detached entry point inside a
 /// scope for `request_id`, checks that the client gets a redacted 500, and
 /// returns the error and warn lines written meanwhile.
+#[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
 async fn detached_restore_fault_lines(
     backups: Arc<crate::backup::tests::Fake>,
     runtime: crate::backup::BackupRuntime,
@@ -309,6 +310,7 @@ async fn detached_restore_fault_lines(
 /// `RestoreTableFromBackup` runs its restore in a task of its own. The task
 /// does not inherit the request scope, so the engine carries it across; the
 /// `backup storage error` line written inside the task names the request.
+#[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn the_detached_restore_carries_the_scope_into_its_task() {
     let body = serde_json::json!({
@@ -342,6 +344,7 @@ async fn the_detached_restore_carries_the_scope_into_its_task() {
 /// Inside the same task, the restore request reads the manifest's checksum
 /// sidecar and the manifest from the backup store. A read that fails answers
 /// the client a redacted 500, and its line names the request.
+#[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn the_restore_tasks_failed_store_read_names_the_request() {
     let (backups, runtime, body) = crate::backup::tests::restore_from_an_unreadable_store();
@@ -365,6 +368,7 @@ async fn the_restore_tasks_failed_store_read_names_the_request() {
 /// DeleteBackup runs its deletion fence on the request task. When the
 /// catalog's id cannot be read, the client gets a redacted 500 and the line
 /// names the request.
+#[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn the_delete_backup_line_for_an_unreadable_catalog_names_the_request() {
     let logged = scoped_fault_lines("req-delete", "DeleteBackup", async {
