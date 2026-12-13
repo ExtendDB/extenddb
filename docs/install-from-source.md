@@ -215,6 +215,7 @@ Check the build:
 ./target/release/extenddb version
 ```
 
+<!-- x-release-please-start-version -->
 ```
 extenddb 1.1.0
 catalog migration 13 (postgres)
@@ -222,6 +223,7 @@ commit ceb6a63a
 built 2026-10-24T08:37:05Z
 test-hooks disabled
 ```
+<!-- x-release-please-end -->
 
 `extenddb -V` prints the same.
 
@@ -431,10 +433,17 @@ Catalog database: extenddb_catalog
 
 The banner follows an ASCII wordmark:
 
+<!-- x-release-please-start-version -->
 ```
 extenddb 1.1.0 (catalog migration 13) starting on 127.0.0.1:18443
   storage: postgres (postgresql://extenddb:***@localhost:5432/extenddb_catalog)
   backup store: none ([backup.store] is absent); CreateBackup writes in-catalog backups
+```
+<!-- x-release-please-end -->
+
+It then prints:
+
+```
 extenddb server started (pid 8644, 127.0.0.1:18443)
 ```
 
@@ -546,7 +555,7 @@ The server is ready. [First requests](first-requests.md) walks through tables, i
 
 ## Upgrading after a `git pull`
 
-When the new binary carries catalog migrations the deployment has not applied, `serve --foreground` and `verify` exit 3 and name the pending migrations; a daemon `serve` exits 1 with `Server failed to start: daemon process <pid> exited during startup` and writes the refusal to syslog. Stop the server before you migrate: `migrate --yes` waits up to 60 seconds (`--lock-timeout`) for a server of release 0.1.15 or later to stop and then exits 6, and it does not detect a server of an earlier release.
+When the new binary carries catalog migrations the deployment has not applied, `serve` and `verify` exit 3 and name the pending migrations. A daemon `serve` reads the catalog before it forks, so the shell gets the same exit code and message as from `serve --foreground`. Stop the server before you migrate: `migrate --yes` waits up to 60 seconds (`--lock-timeout`) for a server of release 0.1.15 or later to stop and then exits 6, and it does not detect a server of an earlier release.
 
 ```bash
 ./target/release/extenddb stop --config extenddb.toml
@@ -592,13 +601,13 @@ docker exec extenddb-cassandra cqlsh -u cassandra -p cassandra \
 | Symptom | Fix |
 |---|---|
 | `connection refused` on port 18443 | The server is not running: `./target/release/extenddb serve --config extenddb.toml` |
-| A daemon `serve` exits 1 with `Server failed to start: daemon process <pid> exited during startup` and syslog names pending catalog migrations (`serve --foreground` exits 3 and prints them) | Stop any running server, then `./target/release/extenddb migrate --config extenddb.toml --yes`, then start the server |
+| `serve` exits 3 and names pending catalog migrations | Stop any running server, then `./target/release/extenddb migrate --config extenddb.toml --yes`, then start the server |
 | `role "postgres" does not exist` | PostgreSQL runs as your user: omit `--pg-user` |
 | `password authentication failed for user "postgres"` or `Peer authentication failed for user "postgres"` | Give the `postgres` role a password and pass it in `EXTENDDB_PG_PASSWORD` ([Initialize on PostgreSQL](#initialize-on-postgresql)) |
 | `Ident authentication failed for user "postgres"` | The same, and switch the `host` lines of `pg_hba.conf` from `ident` to `scram-sha-256` as [Initialize on PostgreSQL](#initialize-on-postgresql) shows |
 | `Database '<name>' already exists` from `init` | `./target/release/extenddb destroy --config extenddb.toml --yes`, with the same `--pg-user` as `init`, then `init` again |
 | `destroy` exits 1 after about 5 s with `database "extenddb" is being accessed by other users` | A server or another client still has a session on the database. Stop the server (`./target/release/extenddb stop --config extenddb.toml`) and close the other sessions, then run `destroy` again |
-| `UnrecognizedClientException` from the AWS CLI | The access key ID is unknown or inactive: check the ID `create-access-key` returned |
+| `UnrecognizedClientException` from the AWS CLI | The access key ID is unknown or inactive. Or the request carries a session token with a long-term key, or its date is more than 15 minutes from the server's clock. Check the ID `create-access-key` returned, remove any session token (such as `AWS_SESSION_TOKEN`) from the client's credentials, and check the client's clock |
 | `InvalidSignatureException` from the AWS CLI | The secret does not match the access key ID, or the client signs for another region than the server's `[server] region` |
 | `AccessDeniedException` | The user's policy does not allow the operation |
 | `ResourceNotFoundException` right after `create-table` | The table is still `CREATING`; `aws dynamodb wait table-exists --table-name <name>` |

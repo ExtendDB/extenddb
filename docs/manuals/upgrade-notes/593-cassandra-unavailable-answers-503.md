@@ -1,0 +1,5 @@
+### on Cassandra, a request whose read no replica can run answers 503
+
+**What changed** (#593). On Cassandra, a request whose read fails because too few replicas are up, or because no node takes it, answers 503 `ServiceUnavailable` with `Service is temporarily unavailable`. 1.1.0 answered 500 `InternalServerError`. This covers GetItem, Query, Scan, BatchGetItem, TransactGetItems and the credential lookup, and PutItem, UpdateItem and DeleteItem when the read before their write fails. BatchWriteItem returns such a request in `UnprocessedItems`, and a batch that applied none of its requests answers 503. A request that fails on a write, or on a read after it wrote, still answers 500, because its write can have applied. A TransactWriteItems answers 500 once its ledger row is COMMITTING. The authorization reads still answer 500, and ListTables does too (#1717).
+
+**Who is affected.** Clients, alarms and dashboards that read the status of answers from a Cassandra deployment while replicas are down. No catalog migration or configuration change is required. The other backends are not affected.

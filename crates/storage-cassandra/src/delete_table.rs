@@ -75,9 +75,23 @@ impl CassandraEngine {
             .first()
             .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
 
-        let table_id: String = table_row
-            .get_r_by_name("table_id")
-            .map_err(|e| StorageError::Internal(format!("Parse table_id: {e}")))?;
+        let table_id: Option<String> = table_row.get_by_name("table_id").ok().flatten();
+        let Some(table_id) = table_id else {
+            // A row with no `table_id` is no table: `drop_ttl_index` wrote it
+            // for a deleted table before the fix for #912. Remove it, so that
+            // the name can be created again.
+            let delete_row_query = format!(
+                "DELETE FROM {catalog_keyspace}.tables WHERE account_id = ? AND table_name = ? IF table_id = null"
+            );
+            crate::cassandra_util::query_lwt(
+                &self.session,
+                &delete_row_query,
+                cdrs_tokio::query_values!(account_id, input.table_name.as_str()),
+            )
+            .await
+            .map_err(|e| StorageError::Internal(format!("Delete table: {e}")))?;
+            return Err(StorageError::TableNotFound(input.table_name));
+        };
 
         match caller {
             DeleteTableCaller::Client => {

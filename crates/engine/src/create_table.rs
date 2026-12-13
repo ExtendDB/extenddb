@@ -110,6 +110,10 @@ pub async fn handle_create_table(
         ctx.storage.as_vector_search(),
     )?;
 
+    // After the definition checks, as the service orders it: the table quota
+    // and the provisioned-capacity maxima.
+    crate::table_limits::enforce_create_table(ctx, &input).await?;
+
     let table_name = input.table_name.clone();
     // Kept for the post-condition check below, since `input` is moved into the
     // backend call.
@@ -192,6 +196,10 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
         }
         StorageError::IndexNotFound(name) => DynamoDbError::ValidationException(format!(
             "The table does not have the specified index: {name}"
+        )),
+        StorageError::IndexBackfilling(name) => DynamoDbError::ValidationException(format!(
+            "{}{name}",
+            extenddb_core::types::VECTOR_INDEX_BACKFILLING_SCAN_PREFIX
         )),
         StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: Index already exists: {name}"

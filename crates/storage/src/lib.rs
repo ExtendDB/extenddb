@@ -7,6 +7,7 @@
 //! and `WorkerStore` traits using RPITIT for async methods. Account-scoped
 //! methods receive `account_id` from the authenticated identity.
 
+pub mod admin_credentials;
 pub mod authorization_store;
 pub mod backend;
 pub mod backup_catalog;
@@ -40,6 +41,7 @@ pub mod migrations;
 pub mod operations;
 pub mod password;
 pub mod policy_migration;
+pub mod read_rows;
 pub mod restore_engine;
 pub mod secret_cipher;
 pub mod secret_keys;
@@ -74,6 +76,7 @@ pub use backup_definition::{
 pub use restore_engine::{BulkLoadFile, Finished, RestoreEngine};
 pub use snapshot::{SnapshotEngine, SnapshotInfo, TableSnapshot};
 
+pub use read_rows::{ReadRow, ReadRowsResult};
 pub use transact::{
     IdempotencyKey, StoredToken, TransactGetOp, TransactWriteImages, TransactWriteOp,
     cancelled_token_fingerprint, transact_first_empty_literal, transact_key_check_pass,
@@ -289,6 +292,8 @@ pub trait TableEngine: Send + Sync {
     ///
     /// Returns [`StorageError::IndexNotFound`] if the index does not exist.
     /// Returns [`StorageError::TableNotFound`] if the table does not exist.
+    /// Returns [`StorageError::IndexBackfilling`] if the index is a GSI that
+    /// `UpdateTable` added and is still building (PostgreSQL).
     fn index_info(
         &self,
         account_id: &str,
@@ -300,7 +305,8 @@ pub trait TableEngine: Send + Sync {
     ///
     /// Saves one catalog roundtrip vs `index_info` when the caller already
     /// has `TableKeyInfo` (P118 optimization #4). Backends that don't override
-    /// this will fall back to the standard `index_info` path.
+    /// this will fall back to the standard `index_info` path. The errors are
+    /// those of `index_info`.
     fn index_info_by_table_id(
         &self,
         table_id: &str,
@@ -436,6 +442,62 @@ pub trait DataEngine: Send + Sync {
         total_segments: Option<i64>,
         index_name: Option<&str>,
     ) -> BoxFuture<'_, QueryResult>;
+
+    /// [`query`](Self::query), with the keys a transaction holds that it read
+    /// past as [`ReadRow::Held`], each a row of the `limit`, so the engine can
+    /// read on after them (see [`read_rows`]). A backend whose reads never
+    /// meet such a key keeps this default.
+    #[allow(clippy::too_many_arguments)]
+    fn query_rows(
+        &self,
+        key_info: &TableKeyInfo,
+        key_condition: &KeyCondition,
+        maps: &ExpressionMaps,
+        forward: bool,
+        limit: Option<i64>,
+        exclusive_start_key: Option<&Item>,
+        index_name: Option<&str>,
+    ) -> BoxFuture<'_, ReadRowsResult> {
+        let read = self.query(
+            key_info,
+            key_condition,
+            maps,
+            forward,
+            limit,
+            exclusive_start_key,
+            index_name,
+        );
+        Box::pin(async move {
+            let (items, last) = read.await?;
+            Ok((items.into_iter().map(ReadRow::Item).collect(), last))
+        })
+    }
+
+    /// [`scan`](Self::scan), with held keys as in
+    /// [`query_rows`](Self::query_rows).
+    #[allow(clippy::too_many_arguments)]
+    fn scan_rows(
+        &self,
+        key_info: &TableKeyInfo,
+        limit: Option<i64>,
+        exclusive_start_key: Option<&Item>,
+        segment: Option<i64>,
+        total_segments: Option<i64>,
+        index_name: Option<&str>,
+    ) -> BoxFuture<'_, ReadRowsResult> {
+        let read = self.scan(
+            key_info,
+            limit,
+            exclusive_start_key,
+            segment,
+            total_segments,
+            index_name,
+        );
+        Box::pin(async move {
+            let (items, last) = read.await?;
+            Ok((items.into_iter().map(ReadRow::Item).collect(), last))
+        })
+    }
 
     /// Whether `key` belongs to `segment` of a `total_segments`-way parallel
     /// scan, under this backend's own segment-assignment function.
@@ -720,14 +782,15 @@ pub trait StreamEngine: Send + Sync {
 
     /// Validate that a shard exists for the given stream ARN.
     ///
-    /// Returns `Ok(())` if the shard exists and belongs to the stream.
+    /// Returns the shard's `EndingSequenceNumber` if the shard exists and
+    /// belongs to the stream: `None` while it is open.
     /// Returns `Err(StorageError::TableNotFound)` if the stream or shard does not exist.
     fn validate_shard(
         &self,
         account_id: &str,
         stream_arn: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>>;
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>>;
 
     /// Return the latest sequence number in a shard, or `None` if the shard is empty.
     ///

@@ -172,14 +172,33 @@ pub(crate) fn timestamp_to_millis(secs: f64) -> Option<i64> {
     })
 }
 
+/// A sequence number as a number, or "Invalid SequenceNumber".
+pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
+    raw.parse::<u128>()
+        .map_err(|_| DynamoDbError::ValidationException("Invalid SequenceNumber".to_owned()))
+}
+
 /// Convert an AT_SEQUENCE_NUMBER position to the AFTER position the token
 /// carries: `n - 1`, zero-padded to the backend's stored width so lexicographic
 /// order matches numeric order. `n == 0` is the first possible record, so
 /// "at 0" reads from the beginning, the same as TRIM_HORIZON.
-pub(crate) fn at_sequence_to_after(raw: &str, width: usize) -> Result<String, DynamoDbError> {
-    let n = raw
-        .parse::<u128>()
-        .map_err(|_| DynamoDbError::ValidationException("Invalid SequenceNumber".to_owned()))?;
+///
+/// `last` is a closed shard's last record number (`None` while the shard is
+/// open). A number above it positions at it: the service answers AT the
+/// ending number plus 1 to plus 10^18 on a closed shard with the last record
+/// (measured 2026-12-04 and 2026-12-08, us-east-1). It refuses a number far
+/// above the ending, such as plus 10^20, with "Invalid SequenceNumber for the
+/// shard"; ExtendDB has no position buckets and positions every number that
+/// fits in 128 bits at the end.
+pub(crate) fn at_sequence_to_after(
+    raw: &str,
+    width: usize,
+    last: Option<&str>,
+) -> Result<String, DynamoDbError> {
+    let mut n = parse_sequence_number(raw)?;
+    if let Some(end) = last.and_then(|e| e.parse::<u128>().ok()) {
+        n = n.min(end);
+    }
     Ok(if n > 0 {
         format!("{:0>width$}", n - 1)
     } else {
@@ -208,10 +227,31 @@ mod tests {
             ("1", 21, "000000000000000000000"),
         ];
         for (input, width, expected) in cases {
-            let result = super::at_sequence_to_after(input, *width).unwrap();
+            let result = super::at_sequence_to_after(input, *width, None).unwrap();
             assert_eq!(&result, expected, "input={input} width={width}");
         }
-        assert!(super::at_sequence_to_after("abc", 21).is_err());
+        assert!(super::at_sequence_to_after("abc", 21, None).is_err());
+    }
+
+    /// On a closed shard a number above its `EndingSequenceNumber` positions
+    /// at the ending number, compared as numbers whatever the padding; a
+    /// number at or below it is unchanged. Measured 2026-12-04 (us-east-1):
+    /// AT ending + 1 and AT ending + 10^15 return the last record.
+    #[test]
+    fn at_sequence_number_past_a_closed_shard_positions_at_its_end() {
+        const SEVEN: &str = "000000000000000000007";
+        let cases: &[(&str, usize, Option<&str>, &str)] = &[
+            ("8", 21, Some(SEVEN), "000000000000000000006"),
+            ("1000000000000007", 21, Some("7"), "000000000000000000006"),
+            ("7", 21, Some(SEVEN), "000000000000000000006"),
+            ("3", 21, Some(SEVEN), "000000000000000000002"),
+            ("8", 23, Some("7"), "00000000000000000000006"),
+            ("8", 21, None, "000000000000000000007"),
+        ];
+        for (input, width, ending, expected) in cases {
+            let result = super::at_sequence_to_after(input, *width, *ending).unwrap();
+            assert_eq!(&result, expected, "input={input} ending={ending:?}");
+        }
     }
 
     /// Epoch seconds round half up to whole milliseconds, as the service
@@ -450,6 +490,149 @@ mod tests {
         );
     }
 
+    use std::sync::Mutex;
+
+    use extenddb_storage::BoxedFuture as BoxFuture;
+    use extenddb_storage::error::StorageError;
+    use extenddb_storage::{StreamEngine, StreamListResult, StreamRecordsResult};
+
+    struct RacingShard {
+        /// Sequence numbers in the shard, with their creation ms.
+        records: Mutex<Vec<(String, i64)>>,
+        /// The record the racing writer adds during the tip read.
+        late: (String, i64),
+    }
+    impl StreamEngine for RacingShard {
+        fn write_stream_record(
+            &self,
+            _: &str,
+            _: &extenddb_core::types::StreamRecord,
+            _: &str,
+            _: &str,
+        ) -> BoxFuture<'_, Result<(), StorageError>> {
+            unreachable!()
+        }
+        fn get_stream_records(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: i64,
+        ) -> BoxFuture<'_, StreamRecordsResult> {
+            unreachable!()
+        }
+        fn describe_stream(
+            &self,
+            _: &str,
+            _: &extenddb_core::types::DescribeStreamInput,
+        ) -> BoxFuture<'_, Result<extenddb_core::types::StreamDescription, StorageError>> {
+            unreachable!()
+        }
+        fn list_streams(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: i64,
+            _: Option<&str>,
+        ) -> BoxFuture<'_, StreamListResult> {
+            unreachable!()
+        }
+        fn cleanup_expired_stream_records(
+            &self,
+            _: i64,
+        ) -> BoxFuture<'_, Result<u64, StorageError>> {
+            unreachable!()
+        }
+        fn assign_shard(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> BoxFuture<'_, Result<String, StorageError>> {
+            unreachable!()
+        }
+        fn next_sequence_number(&self, _: &str) -> BoxFuture<'_, Result<String, StorageError>> {
+            unreachable!()
+        }
+        fn validate_shard(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn latest_sequence_number(
+            &self,
+            _: &str,
+        ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+            Box::pin(async move {
+                let mut recs = self.records.lock().unwrap();
+                // The racing write lands while this read runs; the store
+                // reports the tip as it stands, which includes it.
+                recs.push(self.late.clone());
+                Ok(recs.last().map(|(s, _)| s.clone()))
+            })
+        }
+        fn first_sequence_number_at_or_after(
+            &self,
+            _: &str,
+            at_ms: i64,
+        ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+            Box::pin(async move {
+                let recs = self.records.lock().unwrap();
+                Ok(recs
+                    .iter()
+                    .filter(|(_, ms)| *ms >= at_ms)
+                    .map(|(s, _)| s.clone())
+                    .min())
+            })
+        }
+    }
+
+    /// On a closed shard a write that raced the close can sit past the stored
+    /// ending. The double holds record 5 with ending 5 and adds record 6 when
+    /// the tip is read: AT 6 positions at 6, not at the ending.
+    #[tokio::test]
+    async fn at_sequence_number_on_a_closed_shard_reaches_a_record_past_the_ending() {
+        let shard = RacingShard {
+            records: Mutex::new(vec![("000000000000000000005".to_owned(), 1_000)]),
+            late: ("000000000000000000006".to_owned(), 2_000),
+        };
+        let pos = crate::streams::resolve_at_sequence(
+            &shard,
+            "shardId-x",
+            "6",
+            21,
+            Some("000000000000000000005".to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pos, "000000000000000000005");
+    }
+
+    /// On a closed shard a malformed number is refused before the tip read,
+    /// as on an open shard.
+    #[tokio::test]
+    async fn at_sequence_number_on_a_closed_shard_parses_before_the_tip_read() {
+        let shard = RacingShard {
+            records: Mutex::new(vec![("000000000000000000005".to_owned(), 1_000)]),
+            late: ("000000000000000000006".to_owned(), 2_000),
+        };
+        let err = crate::streams::resolve_at_sequence(
+            &shard,
+            "shardId-x",
+            "abc",
+            21,
+            Some("000000000000000000005".to_owned()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message(), "Invalid SequenceNumber");
+        assert_eq!(shard.records.lock().unwrap().len(), 1);
+    }
+
     /// A write that lands while the tip is being read is still ahead of the
     /// resolved position. The double performs that write inside
     /// `latest_sequence_number` and reports the tip including it. Tip first:
@@ -458,108 +641,6 @@ mod tests {
     /// record, and the iterator starts after it, skipping it.
     #[tokio::test]
     async fn at_timestamp_positions_before_a_write_that_lands_between_the_two_reads() {
-        use std::sync::Mutex;
-
-        use extenddb_storage::BoxedFuture as BoxFuture;
-        use extenddb_storage::error::StorageError;
-        use extenddb_storage::{StreamEngine, StreamListResult, StreamRecordsResult};
-
-        struct RacingShard {
-            /// Sequence numbers in the shard, with their creation ms.
-            records: Mutex<Vec<(String, i64)>>,
-            /// The record the racing writer adds during the tip read.
-            late: (String, i64),
-        }
-        impl StreamEngine for RacingShard {
-            fn write_stream_record(
-                &self,
-                _: &str,
-                _: &extenddb_core::types::StreamRecord,
-                _: &str,
-                _: &str,
-            ) -> BoxFuture<'_, Result<(), StorageError>> {
-                unreachable!()
-            }
-            fn get_stream_records(
-                &self,
-                _: &str,
-                _: &str,
-                _: &str,
-                _: Option<&str>,
-                _: i64,
-            ) -> BoxFuture<'_, StreamRecordsResult> {
-                unreachable!()
-            }
-            fn describe_stream(
-                &self,
-                _: &str,
-                _: &extenddb_core::types::DescribeStreamInput,
-            ) -> BoxFuture<'_, Result<extenddb_core::types::StreamDescription, StorageError>>
-            {
-                unreachable!()
-            }
-            fn list_streams(
-                &self,
-                _: &str,
-                _: Option<&str>,
-                _: i64,
-                _: Option<&str>,
-            ) -> BoxFuture<'_, StreamListResult> {
-                unreachable!()
-            }
-            fn cleanup_expired_stream_records(
-                &self,
-                _: i64,
-            ) -> BoxFuture<'_, Result<u64, StorageError>> {
-                unreachable!()
-            }
-            fn assign_shard(
-                &self,
-                _: &str,
-                _: &str,
-                _: &str,
-            ) -> BoxFuture<'_, Result<String, StorageError>> {
-                unreachable!()
-            }
-            fn next_sequence_number(&self, _: &str) -> BoxFuture<'_, Result<String, StorageError>> {
-                unreachable!()
-            }
-            fn validate_shard(
-                &self,
-                _: &str,
-                _: &str,
-                _: &str,
-            ) -> BoxFuture<'_, Result<(), StorageError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn latest_sequence_number(
-                &self,
-                _: &str,
-            ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
-                Box::pin(async move {
-                    let mut recs = self.records.lock().unwrap();
-                    // The racing write lands while this read runs; the store
-                    // reports the tip as it stands, which includes it.
-                    recs.push(self.late.clone());
-                    Ok(recs.last().map(|(s, _)| s.clone()))
-                })
-            }
-            fn first_sequence_number_at_or_after(
-                &self,
-                _: &str,
-                at_ms: i64,
-            ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
-                Box::pin(async move {
-                    let recs = self.records.lock().unwrap();
-                    Ok(recs
-                        .iter()
-                        .filter(|(_, ms)| *ms >= at_ms)
-                        .map(|(s, _)| s.clone())
-                        .min())
-                })
-            }
-        }
-
         let shard = RacingShard {
             records: Mutex::new(vec![("000000000000000000005".to_owned(), 1_000)]),
             late: ("000000000000000000006".to_owned(), 2_500),

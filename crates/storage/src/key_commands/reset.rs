@@ -9,7 +9,7 @@ use crate::secret_keys::{DATA_CONNECTION_SETTING, SecretKeys, SecretTable};
 use super::{
     KekFile, KeyCommandError, KeyStores, Outcome, Preview, RunFlags, Summary, catalog_id,
     delete_catalog_key, delete_secret_rows, erase_free_space, read_kek, refuse, refused, seal,
-    write_ring,
+    with_deleted_ids, write_ring,
 };
 
 /// `extenddb encryption-key reset --key-file <path> --discard-secrets`
@@ -78,19 +78,21 @@ pub async fn reset(
     }
 
     // Every row it deletes, by table.
-    let mut doomed: Vec<(SecretTable, Vec<String>)> = Vec::new();
+    let mut doomed: Vec<(SecretTable, Vec<String>, Vec<String>)> = Vec::new();
     let mut deleted_access_key_ids = Vec::new();
     for table in SecretTable::ALL {
         let mut keys = Vec::new();
+        let mut ids = Vec::new();
         for_each_page(stores.management, table, |rows| {
             for row in rows {
-                deleted_access_key_ids.push(row.access_key_id);
+                deleted_access_key_ids.push(row.access_key_id.clone());
+                ids.push(row.access_key_id);
                 keys.push(row.key);
             }
             Ok(Vec::new())
         })
         .await?;
-        doomed.push((table, keys));
+        doomed.push((table, keys, ids));
     }
     let next_id = match &old_ring {
         Some(Ok(ring)) => ring.next_dek_id().map_err(refused)?,
@@ -99,7 +101,7 @@ pub async fn reset(
     if !flags.yes {
         let mut steps: Vec<String> = doomed
             .iter()
-            .map(|(table, keys)| format!("delete the {} rows of {}", keys.len(), table.name()))
+            .map(|(table, keys, _)| format!("delete the {} rows of {}", keys.len(), table.name()))
             .collect();
         if rows.catalog_key.is_some() {
             steps.push("delete the encryption_key row".to_owned());
@@ -125,62 +127,75 @@ pub async fn reset(
     }
 
     // Steps 2 to 4. The old ring stays until the last write.
-    for (table, keys) in &doomed {
-        delete_secret_rows(stores, *table, keys).await?;
+    // A stop after some deletes names the IDs it deleted: those of the
+    // tables that read back empty, and those of the table it stopped in
+    // whose delete it sent.
+    let mut gone_ids: Vec<String> = Vec::new();
+    for (table, keys, ids) in &doomed {
+        let mut sent = 0;
+        let result = delete_secret_rows(stores, *table, keys, &mut sent).await;
+        result.map_err(|e| with_deleted_ids(e, &gone_ids, &ids[..sent]))?;
+        gone_ids.extend_from_slice(ids);
     }
-    if rows.catalog_key.is_some() {
-        delete_catalog_key(stores, "reset").await?;
+    // Every table read back empty. A stop from here on names the IDs too,
+    // for the rows are gone and a re-run lists nothing of them.
+    let after_deletes = async {
+        if rows.catalog_key.is_some() {
+            delete_catalog_key(stores, "reset").await?;
+        }
+        let dek = new_dek(next_id, catalog_id).map_err(refuse)?;
+        if let Some(connection) = data_connection {
+            let sealed = dek
+                .encrypt_setting(connection)
+                .map_err(|reason| refuse(format!("encrypt the connection string: {reason}")))?;
+            stores
+                .settings
+                .set_setting(DATA_CONNECTION_SETTING, &sealed)
+                .await?;
+        }
+        let ring = seal(&kek, catalog_id, &[&dek], false, None)?;
+        // Conditional on the ring that this run read, when it read one: on
+        // Cassandra a plain write after a conditional one can lose to it by
+        // write time, and a `rewrap` can write the ring between the read and
+        // this write. `write_ring` refuses only for a changed ring; the deletes
+        // are done by now, so the refusal says what this run left.
+        write_ring(stores.settings, &ring, "reset", rows.ring.as_deref())
+            .await
+            .map_err(|e| match e {
+                KeyCommandError::Refused(_) => refuse(format!(
+                    "the key ring changed while `extenddb encryption-key reset` ran, so its ring \
+                     write did not happen. The access_keys and iam_sessions rows are deleted{}. The \
+                     key ring row holds the ring that the other command wrote.{} Run the command \
+                     again",
+                    if rows.catalog_key.is_some() {
+                        ", and so is the encryption_key row"
+                    } else {
+                        ""
+                    },
+                    if data_connection.is_some() {
+                        " The data_database_connection_string row is encrypted under a DEK that no \
+                         ring holds until a run finishes."
+                    } else {
+                        ""
+                    },
+                )),
+                other => other,
+            })?;
+        erase_free_space(stores, "reset").await?;
+        Ok::<_, KeyCommandError>(Outcome::Done(Summary {
+            kek_id: ring.kek.id,
+            dek_id: next_id,
+            key_names: vec![crate::key_pass::key_name(&dek)],
+            tables: SecretTable::ALL.map(|table| (table, TableCounts::default())),
+            data_connection_rewritten: data_connection.map(|_| true),
+            unopenable: Vec::new(),
+            deleted_access_key_ids,
+            deleted_catalog_key: rows.catalog_key.is_some(),
+            key_file: kek_file.path().to_owned(),
+        }))
     }
-    let dek = new_dek(next_id, catalog_id).map_err(refuse)?;
-    if let Some(connection) = data_connection {
-        let sealed = dek
-            .encrypt_setting(connection)
-            .map_err(|reason| refuse(format!("encrypt the connection string: {reason}")))?;
-        stores
-            .settings
-            .set_setting(DATA_CONNECTION_SETTING, &sealed)
-            .await?;
-    }
-    let ring = seal(&kek, catalog_id, &[&dek], false, None)?;
-    // Conditional on the ring that this run read, when it read one: on
-    // Cassandra a plain write after a conditional one can lose to it by
-    // write time, and a `rewrap` can write the ring between the read and
-    // this write. `write_ring` refuses only for a changed ring; the deletes
-    // are done by now, so the refusal says what this run left.
-    write_ring(stores.settings, &ring, "reset", rows.ring.as_deref())
-        .await
-        .map_err(|e| match e {
-            KeyCommandError::Refused(_) => refuse(format!(
-                "the key ring changed while `extenddb encryption-key reset` ran, so its ring \
-                 write did not happen. The access_keys and iam_sessions rows are deleted{}. The \
-                 key ring row holds the ring that the other command wrote.{} Run the command \
-                 again",
-                if rows.catalog_key.is_some() {
-                    ", and so is the encryption_key row"
-                } else {
-                    ""
-                },
-                if data_connection.is_some() {
-                    " The data_database_connection_string row is encrypted under a DEK that no \
-                     ring holds until a run finishes."
-                } else {
-                    ""
-                },
-            )),
-            other => other,
-        })?;
-    erase_free_space(stores, "reset").await?;
-    Ok(Outcome::Done(Summary {
-        kek_id: ring.kek.id,
-        dek_id: next_id,
-        key_names: vec![crate::key_pass::key_name(&dek)],
-        tables: SecretTable::ALL.map(|table| (table, TableCounts::default())),
-        data_connection_rewritten: data_connection.map(|_| true),
-        unopenable: Vec::new(),
-        deleted_access_key_ids,
-        deleted_catalog_key: rows.catalog_key.is_some(),
-        key_file: kek_file.path().to_owned(),
-    }))
+    .await;
+    after_deletes.map_err(|e| with_deleted_ids(e, &gone_ids, &[]))
 }
 
 /// The DEK that `set-data-connection` (section 8.7) encrypts the connection

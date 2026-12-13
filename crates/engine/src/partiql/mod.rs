@@ -94,7 +94,7 @@ impl PartiqlExecutor for OperationContext {
         // The parse refuses an EXISTS statement (see
         // `parse_for_execute_statement`), after a parameter refused for its
         // content (measured 2026-11-18).
-        let statement = parse_for_execute_statement(&req.statement, req.parameters.len())
+        let statement = parse_for_execute_statement(&req.statement, &req.parameters)
             .map_err(|e| DynamoDbError::ValidationException(e.message))?;
         match &statement {
             // A projected call (`COUNT(*)`) is reported once the target is
@@ -106,22 +106,20 @@ impl PartiqlExecutor for OperationContext {
             _ => check_statement(&statement, &req.parameters, &req.statement),
         }
         .map_err(DynamoDbError::ValidationException)?;
-        // The statement is authorized against one read of its table, at its
-        // place among the checks (see `authorize::gate`).
-        let (ctx, key_info) =
-            snapshot::pinned_context(ctx, common::statement_table(&statement)).await?;
-        let mut gate = Gate::new(
-            &ctx,
-            &statement,
-            key_info.as_ref(),
-            &req,
-            Surface::Statement,
-        );
-        let result = match &statement {
-            Statement::Select(s) => select::run(&ctx, s, &req, &mut gate).await,
-            other => write::run(&ctx, other, &req, &mut gate).await,
-        };
-        gate.settle(result).await?
+        // Key info held for a table since deleted and created again under the
+        // name misses the index, answers ResourceNotFoundException and drops
+        // the cache entry (see `index_helpers::unresolved_index_error`). The
+        // statement then runs once more on a new read of the table, so it is
+        // authorized and answered for the current table.
+        if let Some(answer) = run_statement(ctx, &statement, &req, true).await? {
+            return answer;
+        }
+        let mut snapshot = ctx.authorized_key_info.clone();
+        snapshot.remove(common::statement_table(&statement));
+        let ctx = snapshot::context_with_key_info(ctx, snapshot);
+        run_statement(&ctx, &statement, &req, false)
+            .await?
+            .expect("a statement run without a second run has an answer")
     }
 
     async fn batch_execute_statement(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
@@ -131,6 +129,34 @@ impl PartiqlExecutor for OperationContext {
     async fn execute_transaction(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
         transaction::run(&translation_context(self), &body).await
     }
+}
+
+/// Run `statement` of an `ExecuteStatement`, authorized against one read of
+/// its table at its place among the checks (see `authorize::gate`). `None`,
+/// when `may_run_again`, for a read of an index of a table that read found
+/// whose index lookup answered ResourceNotFoundException: the statement is
+/// then neither authorized nor answered, and runs once more.
+async fn run_statement(
+    ctx: &OperationContext,
+    statement: &Statement,
+    req: &SingleRequest,
+    may_run_again: bool,
+) -> Result<Option<Result<DispatchResult, DynamoDbError>>, DynamoDbError> {
+    let (ctx, key_info) = snapshot::pinned_context(ctx, common::statement_table(statement)).await?;
+    let mut gate = Gate::new(&ctx, statement, key_info.as_ref(), req, Surface::Statement);
+    let result = match statement {
+        Statement::Select(s) => select::run(&ctx, s, req, &mut gate).await,
+        other => write::run(&ctx, other, req, &mut gate).await,
+    };
+    let reads_index = matches!(statement, Statement::Select(s) if s.from.index.is_some());
+    if may_run_again
+        && reads_index
+        && key_info.is_some()
+        && matches!(result, Err(DynamoDbError::ResourceNotFoundException(_)))
+    {
+        return Ok(None);
+    }
+    Ok(Some(gate.settle(result).await?))
 }
 
 /// The size, in bytes and in tokens, an expression written for a statement

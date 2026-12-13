@@ -13,8 +13,8 @@ TableName, then the Tags, then the rest of the request. A key that reads
 ``aws:`` once U+017F is read as ``s`` comes in the middle of the rest: after
 the index names and the throughput checks, before the key schema, attribute
 definition and stream checks. Every expected response in this file was
-measured against DynamoDB in us-east-1 on 2026-10-24, 2026-11-20, 2026-11-23
-or 2026-11-24.
+measured against DynamoDB in us-east-1 on 2026-10-24, 2026-11-20, 2026-11-23,
+2026-11-24 or 2026-12-08.
 
 REQ-TEST-001
 """
@@ -116,6 +116,7 @@ ARN_BEFORE_OR_AFTER_TAGS = [
     ("stream-s3", lambda t: with_field(f"{t['arn']}/{STREAM}", 2, "s3"), "stream"),
     ("stream-bad-table-segment", lambda t: t["arn"].replace(t["name"], "bad!name") + f"/{STREAM}", "stream"),
     # The tags come before everything else.
+    ("stream-existing-table", lambda t: f"{t['arn']}/{STREAM}", "tag"),
     ("stream-absent-table", lambda t: f"{absent(t)}/{STREAM}", "tag"),
     ("absent-table", absent, "tag"),
     ("other-region", lambda t: with_field(t["arn"], 3, t["other_region"]), "tag"),
