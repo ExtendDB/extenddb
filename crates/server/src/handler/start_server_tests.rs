@@ -3,9 +3,9 @@
 //! `start_server` driven over a loopback socket: an extension router is
 //! mounted behind the security layer by the server's own wiring, the built-in
 //! routes answer the same with an extension mounted, the extension body limit
-//! is axum's default, and a request the client abandons mid-flight reaches the
-//! observer once with status 0, with the server still serving when the
-//! observer panics in that call.
+//! is axum's default, and a request whose client goes away mid-flight runs to
+//! its end and reaches the observer once, with the server still serving when
+//! the observer panics in that call.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -318,13 +318,14 @@ async fn built_in_routes_answer_the_same_with_an_extension_mounted() {
     ext.abort();
 }
 
-/// A client that goes away mid-request is recorded once with status 0, and
-/// the server answers the next request. In the second row the observer
-/// panics on that record, which the server reports from the guard's `Drop`,
-/// and the server goes on serving.
+/// A request whose client goes away before the response runs to its end on a
+/// task of its own and is recorded once, with the status of the response the
+/// client did not read, and the server answers the next request. In the
+/// second row the observer panics on every record, and the server goes on
+/// serving.
 #[tokio::test]
-async fn a_client_that_goes_away_mid_request_is_recorded_once_with_status_zero() {
-    let rows: [Option<PanicIf>; 2] = [None, Some(|r| r.status == 0)];
+async fn a_client_that_goes_away_mid_request_is_recorded_once_with_the_status_built() {
+    let rows: [Option<PanicIf>; 2] = [None, Some(|r| r.operation == "ListTables")];
     for panic_if in rows {
         let observer = Arc::new(Recording {
             panic_if,
@@ -342,9 +343,9 @@ async fn a_client_that_goes_away_mid_request_is_recorded_once_with_status_zero()
 
         let records = observer.records.lock().unwrap().clone();
         assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0].status, 0);
+        assert_eq!(records[0].status, 200);
         assert_eq!(records[0].operation, "ListTables");
-        assert_eq!(records[0].account_id, None);
+        assert!(records[0].account_id.is_some(), "{records:?}");
 
         let next = raw(addr, &list).await;
         assert_eq!(next.status, 200, "observer panics: {}", panic_if.is_some());

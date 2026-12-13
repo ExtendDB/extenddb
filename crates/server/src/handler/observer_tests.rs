@@ -5,10 +5,10 @@
 //! status and error type the client received, the request id the response
 //! carried, the table and account, the body hash and the SDK headers; a
 //! refusal before dispatch (authentication, the throttle) is recorded with its
-//! error type; a request the client abandons mid-flight is recorded with
-//! status 0; a request refused before authentication, or whose handler
-//! panics, is not recorded; the table is named only when it passes the table
-//! name rules; without an observer the handler builds no record.
+//! error type; a request whose handler future is dropped mid-flight is
+//! recorded with status 0; a request refused before authentication, or whose
+//! handler panics, is not recorded; the table is named only when it passes
+//! the table name rules; without an observer the handler builds no record.
 
 use std::sync::{Arc, Mutex};
 
@@ -210,8 +210,10 @@ async fn a_throttle_refusal_is_recorded_with_its_error_type() {
     );
 }
 
+/// The body is parsed only after authentication, so the record of a request
+/// that authentication refuses names no table.
 #[tokio::test]
-async fn an_authentication_refusal_is_recorded_with_the_table_and_no_account() {
+async fn an_authentication_refusal_is_recorded_with_no_table_and_no_account() {
     let (state, _, observer) = observed_state(true).await;
     let (status, request_id) = fire(
         &state,
@@ -225,7 +227,7 @@ async fn an_authentication_refusal_is_recorded_with_the_table_and_no_account() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].request_id, request_id);
     assert_eq!(records[0].operation, "PutItem");
-    assert_eq!(records[0].table_name.as_deref(), Some("t01"));
+    assert_eq!(records[0].table_name, None);
     assert_eq!(records[0].account_id, None);
     assert_eq!(
         records[0].error_type.as_deref(),
@@ -297,9 +299,9 @@ async fn authorization_and_point_in_time_recovery_refusals_are_recorded_with_the
             "AccessDeniedException",
         ),
         (
-            "UpdateContinuousBackups",
-            json!({"TableName": "t01", "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true}}),
-            "ContinuousBackupsUnavailableException",
+            "RestoreTableToPointInTime",
+            json!({"SourceTableName": "t01", "TargetTableName": "t02", "UseLatestRestorableTime": true}),
+            "PointInTimeRecoveryUnavailableException",
         ),
     ];
     for (i, (operation, body, error_type)) in rows.iter().enumerate() {
@@ -392,7 +394,8 @@ async fn an_observer_panic_on_the_abandon_path_is_caught_and_logged() {
 }
 
 /// Poll one ListTables once, so the handler passes the pre-auth checks and
-/// arms the guard, then drop it as hyper does when the client disconnects.
+/// arms the guard, then drop it, as the runtime drops a request that is still
+/// running when the runtime ends at a server stop.
 fn abandon(state: &Arc<AppState>) {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -409,7 +412,7 @@ fn abandon(state: &Arc<AppState>) {
         Ok(Bytes::from("{}")),
     );
     // Poll once so the handler passes the pre-auth checks and arms the guard,
-    // then drop the future as hyper does when the client disconnects.
+    // then drop the future before it ends.
     let mut fut = Box::pin(fut);
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);

@@ -31,13 +31,17 @@ pub struct Extensions {
     /// that clients send as written: not empty, not `.` or `..`, not starting
     /// with `:`, and only letters, digits and `-._~!$&'()+,;=:@`. A violation
     /// is a startup error. The server applies its response security headers
-    /// to these routes, and the layers in front of every route: a
+    /// to these routes, and the layers in front of every route: the run of
+    /// each request to its end on a task of its own, with a
+    /// `ServiceUnavailable` answer for a request that finds none of the
+    /// server's request slots free within the request timeout, a
     /// `ServiceUnavailable` answer while the serving registration is lost,
-    /// the refusal of a repeated `host` or `authorization` header, and the
-    /// request body timeout. Nothing else applies: no authentication, no
-    /// request rate limit, and axum's default 2 MB body limit for the limited
-    /// extractors (none for a raw `Body`). A route that changes state or reads
-    /// data authenticates in its own handler or layer.
+    /// the developer-mode refusal of a browser request for a host the server
+    /// does not allow, the refusal of a repeated `host` or `authorization`
+    /// header, and the request body timeout. Nothing else applies: no
+    /// authentication, no request rate limit, and axum's default 2 MB body
+    /// limit for the limited extractors (none for a raw `Body`). A route that
+    /// changes state or reads data authenticates in its own handler or layer.
     pub http: Vec<(String, Router)>,
     /// Receives one record per request that reached authentication.
     pub request_observer: Option<Arc<dyn RequestObserver>>,
@@ -66,7 +70,7 @@ impl Extensions {
 /// an observer that does more than record should hand the record to its own
 /// task. The method must not block: it runs on a worker thread of the
 /// server's tokio runtime, and a blocking call holds that worker from every
-/// route. Calls for different requests arrive concurrently from the connection
+/// route. Calls for different requests arrive concurrently from the request
 /// tasks, in no defined order.
 ///
 /// `main` builds the observer before `extenddb_app::run_with` starts the
@@ -81,11 +85,12 @@ impl Extensions {
 /// The server catches a panic in `on_response`, logs it at error level with
 /// the request id, and sends the response as usual: the request may have
 /// applied a write, and a connection closed without a response makes an SDK
-/// send that write again. For an abandoned request (status 0) the call comes
-/// from a destructor, when hyper drops the request's future before it
-/// completes (the client went away), and a panic there is caught the same
-/// way. The server does not call the observer while the thread unwinds from a
-/// panic in the handler, so a request whose handler panics gets no record.
+/// send that write again. For a request that ends without a response
+/// (status 0) the call comes from a destructor, when the server drops the
+/// request's future before it completes, and a panic there is caught the
+/// same way. The server does not call the observer while the thread unwinds
+/// from a panic in the handler, so a request whose handler panics gets no
+/// record.
 /// Under `panic = "abort"`, a panic in `on_response` ends the process.
 pub trait RequestObserver: Send + Sync {
     /// One request's outcome.
@@ -97,7 +102,8 @@ pub trait RequestObserver: Send + Sync {
 /// Three fields hold text the client sent: `table_name`, `sdk_invocation_id`
 /// and `sdk_request`. The server keeps each only when it passes a shape
 /// check, and does not check that it is true: a request that authentication
-/// refuses carries them too.
+/// refuses carries the two SDK headers too. It carries no table name,
+/// because the server parses the body only after authentication.
 ///
 /// Built through the server only; the struct may gain fields in a minor
 /// release.
@@ -114,16 +120,20 @@ pub struct RequestRecord {
     /// `[a-zA-Z0-9_.-]` under the default limits), for `ListBackups` and
     /// `ListStreams`, whose `TableName` is a filter, and for the batch,
     /// transaction, PartiQL and stream operations, whose tables are inside
-    /// the request body.
+    /// the request body. Also `None` on an authentication refusal, on a body
+    /// that does not parse after authentication, and on a record with
+    /// status 0.
     pub table_name: Option<String>,
     /// The authenticated account: `Some` on every recorded request that got a
     /// response after authentication, `None` on an authentication refusal and
-    /// on an abandoned request (status 0).
+    /// on a record with status 0.
     pub account_id: Option<String>,
-    /// The HTTP status the client received, or 0 when no response was built
-    /// because the client went away while the request was in flight. A server
-    /// stop also gives 0, for a request still in flight when the connection
-    /// drain of `CONNECTION_DRAIN_TIMEOUT` ends.
+    /// The HTTP status of the response the server built, or 0 when it built
+    /// none: a server stop drops a request that is still running when the
+    /// server's runtime ends, which is after the request drain of
+    /// `REQUEST_DRAIN_TIMEOUT`. A request whose client goes away runs to its
+    /// end on a task of its own, so its record has the status of the
+    /// response the client did not read.
     pub status: u16,
     /// The `__type` of the error the client received, without its namespace,
     /// or `None` on success.

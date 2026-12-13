@@ -140,12 +140,15 @@ pub(crate) async fn handle_request(
     // can name the x-amzn-RequestId the client received. The early returns
     // above touch no storage and the response building below runs outside it.
     // One record per observed request, built here once with everything known
-    // before authentication. The guard holds it: if the client goes away
-    // while the request is in flight, hyper drops this future and the guard's
-    // Drop reports the record with status 0. On the normal path the guard
-    // hands the record back, the exit completes it (account, table, status,
-    // error type, latency) and reports it once. The table comes from the
-    // parsed body, and the body is parsed only after authentication.
+    // before authentication. The guard holds it: if this future is dropped
+    // while the request is in flight, the guard's Drop reports the record
+    // with status 0. A server stop drops a request still running when the
+    // runtime ends. A client that goes away leaves the request running,
+    // because each request runs to its end on a task of its own
+    // (`run_to_completion`). On the normal path the guard hands the record
+    // back, the exit completes it (account, table, status, error type,
+    // latency) and reports it once. The table comes from the parsed body, and
+    // the body is parsed only after authentication.
     let mut abandon_guard = state
         .request_observer
         .as_ref()
@@ -401,10 +404,10 @@ fn observe(
 }
 
 /// Holds the one record of an observed request while `serve_request` runs.
-/// If the handler future is dropped before its normal exit (the client went
-/// away while the request was in flight), `Drop` reports the record with
-/// status 0, so a record of attempts includes the request the client gave up
-/// on. On the normal path `disarm` hands the record back for the exit to
+/// If the handler future is dropped before its normal exit (a server stop
+/// dropped the request while it was still running), `Drop` reports the
+/// record with status 0, so every request that reached authentication gets a
+/// record. On the normal path `disarm` hands the record back for the exit to
 /// complete and report. A handler that panics drops the guard during
 /// unwinding; the guard does not call the observer then, so a request whose
 /// handler panics gets no record. `observe` catches a panic in the observer
