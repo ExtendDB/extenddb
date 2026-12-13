@@ -274,7 +274,15 @@ async fn an_endless_refused_body_is_read_up_to_the_limit() {
     let f = Fixture::new().await;
     let read = Arc::new(AtomicUsize::new(0));
     let counted = read.clone();
-    let body = Body::from_stream(futures::stream::poll_fn(move |_| {
+    // The stream is pending every other poll, as a socket is, so the
+    // timers of the server run.
+    let mut ready = false;
+    let body = Body::from_stream(futures::stream::poll_fn(move |cx| {
+        ready = !ready;
+        if !ready {
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
         counted.fetch_add(64 * 1024, Ordering::SeqCst);
         std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from(vec![
             b'a';
