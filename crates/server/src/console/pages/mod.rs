@@ -43,8 +43,10 @@ pub use user_pages::{create_user, delete_user, new_user_form, user_detail};
 
 use std::sync::Arc;
 
+use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
+use serde::de::DeserializeOwned;
 
 use crate::console::ConsoleState;
 use crate::console::html;
@@ -88,6 +90,36 @@ async fn require_session(
         return Err(Redirect::to("/console/login").into_response());
     };
     session_response(state.sessions.validate(&token, &*state.catalog_store).await)
+}
+
+/// The session check, then the form of the request body, then the session
+/// check again.
+///
+/// A request that fails the first check gets its answer without the body
+/// being parsed: the body is read and dropped (`form::discard`). A request
+/// with a session gets the answer of `axum::Form` for a body that is not a
+/// form of type `T`. The second check refuses a session that ended while the
+/// body arrived, as the check did when it ran after the form, and only it
+/// refreshes the session's last-active time.
+#[allow(clippy::result_large_err)]
+async fn require_session_form<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    state: &Arc<ConsoleState>,
+    request: Request,
+) -> Result<(SessionData, T), Response> {
+    let check = match extract_session_token(headers) {
+        Some(token) => state.sessions.peek(&token, &*state.catalog_store).await,
+        None => SessionCheck::Invalid,
+    };
+    if let Err(refusal) = session_response(check) {
+        crate::console::form::discard(request).await;
+        return Err(refusal);
+    }
+    let form = crate::console::form::read(request)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let session = require_session(headers, state).await?;
+    Ok((session, form))
 }
 
 /// The session data for a session that passed its check, or the response a
@@ -206,6 +238,15 @@ fn op_error_message(e: extenddb_storage::management_store::OpError) -> String {
 
 #[cfg(test)]
 mod create_cached_created_at_tests;
+
+#[cfg(test)]
+mod form_after_session_tests;
+
+#[cfg(test)]
+mod refused_body_tests;
+
+#[cfg(test)]
+mod session_ends_during_form_tests;
 
 #[cfg(test)]
 mod tests {

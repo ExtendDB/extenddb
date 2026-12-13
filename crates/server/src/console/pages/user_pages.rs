@@ -6,8 +6,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -18,7 +17,7 @@ use crate::console::ConsoleState;
 use crate::console::html;
 use crate::management::CallerIdentity;
 
-use super::account_scope::{require_account_session, require_user_session};
+use super::account_scope::{require_account_form, require_account_session, require_user_session};
 use super::{CsrfOnly, SessionData, identity_label, is_admin, op_error_message, require_csrf};
 
 /// GET /console/accounts/{id}/new-user
@@ -82,9 +81,16 @@ pub async fn create_user(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path(account_id): Path<String>,
-    Form(form): Form<CreateUserForm>,
+    request: Request,
 ) -> Response {
-    let session = match require_account_session(&headers, &state, &account_id).await {
+    let (session, form) = match require_account_form::<CreateUserForm>(
+        &headers,
+        &state,
+        &account_id,
+        request,
+    )
+    .await
+    {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -378,12 +384,13 @@ pub async fn delete_user(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path((account_id, user_name)): Path<(String, String)>,
-    Form(form): Form<CsrfOnly>,
+    request: Request,
 ) -> Response {
-    let session = match require_account_session(&headers, &state, &account_id).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (session, form) =
+        match require_account_form::<CsrfOnly>(&headers, &state, &account_id, request).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
     if !is_admin(&session.identity) {
         return Redirect::to("/console").into_response();
     }

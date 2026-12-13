@@ -5,15 +5,14 @@
 
 use std::sync::Arc;
 
-use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 
 use crate::console::ConsoleState;
 use crate::console::html;
 
-use super::account_scope::require_user_session;
+use super::account_scope::require_user_form;
 use super::user_pages::user_breadcrumb;
 use super::{CsrfOnly, identity_label, op_error_message, require_csrf};
 
@@ -22,13 +21,16 @@ pub async fn create_access_key(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path((account_id, user_name)): Path<(String, String)>,
-    Form(form): Form<CsrfOnly>,
+    request: Request,
 ) -> Response {
     // Self-service (the session's own user) or admin.
-    let session = match require_user_session(&headers, &state, &account_id, &user_name).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (session, form) =
+        match require_user_form::<CsrfOnly>(&headers, &state, &account_id, &user_name, request)
+            .await
+        {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
     if let Err(r) = require_csrf(&form.csrf, &session) {
         return r;
     }
@@ -102,13 +104,16 @@ pub async fn delete_access_key(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path((account_id, user_name, key_id)): Path<(String, String, String)>,
-    Form(form): Form<CsrfOnly>,
+    request: Request,
 ) -> Response {
     // Self-service (the session's own user) or admin.
-    let session = match require_user_session(&headers, &state, &account_id, &user_name).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (session, form) =
+        match require_user_form::<CsrfOnly>(&headers, &state, &account_id, &user_name, request)
+            .await
+        {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
     if let Err(r) = require_csrf(&form.csrf, &session) {
         return r;
     }
