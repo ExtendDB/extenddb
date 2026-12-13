@@ -834,8 +834,9 @@ def test_two_writes_that_reach_one_item_are_duplicates(dynamodb_client, gtable, 
             "UPDATE {t} SET m[0] = 1 WHERE pk = '{k}' AND sk = 'b'",
             "The document path provided in the update expression is invalid for update",
         ),
-        # An index past the end of the list `l` (measured 2026-11-20 on a
-        # table keyed on pk alone, after a statement that succeeds).
+        # An index past the end of the list `l` (measured 2026-12-13 in this
+        # form, and on a table keyed on pk alone after a statement that
+        # succeeds).
         (
             "UPDATE {t} SET l[5].x = 1 WHERE pk = '{k}' AND sk = 'b'",
             "The document path provided in the update expression is invalid for update",
@@ -1011,6 +1012,9 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
          (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET a.b = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
+        # A path through an index past the end of `l` (measured 2026-12-13).
+        ([UPDATE_A, "UPDATE {t} SET l[5].x = 1 WHERE pk = '{list}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET pk = 'z' WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET g = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
@@ -1032,6 +1036,7 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         "failed-delete-condition",
         "operand-type",
         "document-path",
+        "document-path-through-an-index-past-the-end",
         "key-update-is-not-charged",
         "index-key-type-is-not-charged",
         "deletes",
@@ -1042,10 +1047,12 @@ def test_a_failed_write_is_charged_on_its_table(dynamodb_client, gtable, stateme
     put(dynamodb_client, gtable, "cap-ok")
     put(dynamodb_client, gtable, "cap-ok2")
     put(dynamodb_client, gtable, "cap-big", **BIG)
+    put(dynamodb_client, gtable, "cap-list", l={"L": [{"N": "4"}, {"N": "5"}]})
     names = {
         "ok": "cap-ok",
         "ok2": "cap-ok2",
         "big": "cap-big",
+        "list": "cap-list",
         "missing": f"cap-missing-{uuid.uuid4().hex[:6]}",
         "missing2": f"cap-missing-{uuid.uuid4().hex[:6]}",
     }
