@@ -18,11 +18,15 @@ use crate::partiql::test_context::block_on;
 const KEYS: KeyNames<'static> = KeyNames {
     partition: "pk",
     sort: Some("sk"),
+    table: None,
+    global: false,
 };
 
 const INDEX_KEYS: KeyNames<'static> = KeyNames {
     partition: "g",
     sort: None,
+    table: None,
+    global: false,
 };
 
 /// The key attributes of the table the statements name.

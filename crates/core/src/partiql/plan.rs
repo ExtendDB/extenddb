@@ -66,11 +66,42 @@ use split::{Split, key_read, split};
 pub struct KeyNames<'a> {
     pub partition: &'a str,
     pub sort: Option<&'a str>,
+    /// For a read of an index, the partition key and the sort key of its
+    /// table; `None` for a read of a table.
+    pub table: Option<(&'a str, Option<&'a str>)>,
+    /// Whether the target is a global secondary index.
+    pub global: bool,
 }
 
 impl KeyNames<'_> {
     fn is_key(&self, name: &str) -> bool {
         name == self.partition || Some(name) == self.sort
+    }
+
+    /// Whether `name` is a key attribute of the table of the index read.
+    fn is_table_key(&self, name: &str) -> bool {
+        self.table
+            .is_some_and(|(partition, sort)| name == partition || Some(name) == sort)
+    }
+
+    /// The key the filter refusal names of the keys in `named`: the index
+    /// partition key on a global index, else the sort key, when it is among
+    /// them, else the first. Measured 2026-12-13, beside `pk = 'p'` or `gk =
+    /// 'g'`: `samepk = pk AND (a = b OR samesk = sk)` names sk on a table, as
+    /// the same terms name lsk on a local index and ts on a table keyed on id
+    /// and ts, and `(samegs = gs OR samegk = gk)` names gk on a global index,
+    /// whatever the term order. On a global index keyed on the table's
+    /// partition key and gs, `(samegs = gs OR samepk = pk)` names pk.
+    fn named<'a>(&self, mut named: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
+        let first = if self.global {
+            Some(self.partition)
+        } else {
+            self.sort
+        };
+        named
+            .clone()
+            .find(|name| Some(*name) == first)
+            .or_else(|| named.next())
     }
 }
 
@@ -344,17 +375,23 @@ pub const OVERLAP_MESSAGE: &str =
     "Overlapping conditions with range keys are not supported in where clause";
 
 /// The refusal of a keyed read whose filter compares a key attribute with
-/// another path, naming the key of the first such condition (measured
-/// 2026-11-02: `pk = 'a' AND sk = a`, `a = sk`, `sk = pk` and `pk = a` name
-/// the key compared).
+/// another path, naming one key for the whole filter (see
+/// [`KeyNames::named`]; measured 2026-11-02: `pk = 'a' AND sk = a`, `a = sk`,
+/// `sk = pk` and `pk = a` name the key compared).
 #[must_use]
 pub fn filter_key_refusal(filter: &[&WhereExpr], keys: KeyNames<'_>) -> Option<String> {
-    filter.iter().find_map(|term| match role(term, keys) {
-        Role::KeyAndPath(key) | Role::PathAndKey(key) => Some(format!(
+    let named: Vec<&str> = filter
+        .iter()
+        .filter_map(|term| match role(term, keys) {
+            Role::KeyAndPath(key) | Role::PathAndKey(key) => Some(key),
+            _ => None,
+        })
+        .collect();
+    keys.named(named.into_iter()).map(|key| {
+        format!(
             "Filter Expression can only contain non-primary key attributes: Primary key \
              attribute: {key}"
-        )),
-        _ => None,
+        )
     })
 }
 

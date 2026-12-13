@@ -24,7 +24,7 @@ use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{Operand, WhereExpr};
 use extenddb_core::partiql::plan::{KeyNames, KeyRead, WhereAnalysis, read_order};
 use extenddb_core::types::{
-    AttributeValue, KeySchemaElement, TableKeyInfo, is_multipart_key_schema,
+    AttributeValue, IndexType, KeySchemaElement, TableKeyInfo, is_multipart_key_schema,
 };
 
 use super::SingleRequest;
@@ -122,7 +122,15 @@ pub(super) async fn statement(
                 .map(|key| key.attribute_name.as_str())
                 .collect()
         }),
-        keys: schema.as_deref().and_then(single_attribute_keys),
+        keys: schema.as_ref().and_then(|(schema, index)| {
+            single_attribute_keys(schema).map(|keys| KeyNames {
+                table: index
+                    .and(key_info)
+                    .and_then(|info| common::table_keys(&info.key_schema)),
+                global: *index == Some(IndexType::Gsi),
+                ..keys
+            })
+        }),
     };
     let value_of = |op: &Operand| bound_value(op, &req.parameters).cloned();
     let analysis = match (where_clause(stmt), target.keys) {
@@ -240,10 +248,11 @@ async fn each_disjunct(
     Ok(refused)
 }
 
-/// The key schema of what `stmt` reads or writes: the index's for a read of
-/// an index, the table's otherwise. `None` when the table is missing, when
-/// the index is missing, backfilling or a vector index, so that the condition
-/// keys read from the key are absent.
+/// The key schema of what `stmt` reads or writes, with the type of the index
+/// for a read of an index: the index's for a read of an index, the table's
+/// otherwise. `None` when the table is missing, when the index is missing,
+/// backfilling or a vector index, so that the condition keys read from the
+/// key are absent.
 ///
 /// # Errors
 ///
@@ -252,7 +261,7 @@ async fn target_schema(
     ctx: &OperationContext,
     stmt: &Statement,
     key_info: Option<&TableKeyInfo>,
-) -> Result<Option<Vec<KeySchemaElement>>, DynamoDbError> {
+) -> Result<Option<(Vec<KeySchemaElement>, Option<IndexType>)>, DynamoDbError> {
     let Some(key_info) = key_info else {
         return Ok(None);
     };
@@ -261,7 +270,7 @@ async fn target_schema(
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => None,
     };
     let Some(index) = index else {
-        return Ok(Some(key_info.key_schema.clone()));
+        return Ok(Some((key_info.key_schema.clone(), None)));
     };
     if key_info
         .vector_indexes
@@ -272,7 +281,7 @@ async fn target_schema(
     }
     Ok(common::statement_index(ctx, &key_info.table_id, index)
         .await?
-        .map(|info| info.key_schema))
+        .map(|info| (info.key_schema, Some(info.index_type))))
 }
 
 /// The key names of a key schema with one partition key and at most one sort
@@ -286,6 +295,8 @@ fn single_attribute_keys(schema: &[KeySchemaElement]) -> Option<KeyNames<'_>> {
     Some(KeyNames {
         partition: partition?,
         sort,
+        table: None,
+        global: false,
     })
 }
 

@@ -653,6 +653,8 @@ fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
             let keys = KeyNames {
                 partition: "pk",
                 sort: Some("sk"),
+                table: None,
+                global: false,
             };
             for (sql, statement) in statements {
                 let _ = statement.parameter_count();

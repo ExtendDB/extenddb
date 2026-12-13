@@ -17,11 +17,39 @@ fn where_of(sql: &str) -> WhereExpr {
 const KEYS: KeyNames<'static> = KeyNames {
     partition: "pk",
     sort: Some("sk"),
+    table: None,
+    global: false,
 };
 
 const HASH_ONLY: KeyNames<'static> = KeyNames {
     partition: "pk",
     sort: None,
+    table: None,
+    global: false,
+};
+
+/// A global index on gk and gs of the pk/sk table.
+const GLOBAL: KeyNames<'static> = KeyNames {
+    partition: "gk",
+    sort: Some("gs"),
+    table: Some(("pk", Some("sk"))),
+    global: true,
+};
+
+/// A global index on pk and gs of the pk/sk table.
+const PK_GLOBAL: KeyNames<'static> = KeyNames {
+    partition: "pk",
+    sort: Some("gs"),
+    table: Some(("pk", Some("sk"))),
+    global: true,
+};
+
+/// A local index on pk and lsk of the pk/sk table.
+const LOCAL: KeyNames<'static> = KeyNames {
+    partition: "pk",
+    sort: Some("lsk"),
+    table: Some(("pk", Some("sk"))),
+    global: false,
 };
 
 fn literal(op: &Operand) -> Option<AttributeValue> {
@@ -467,6 +495,45 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
     }
     assert_eq!(refusal("pk = 'a' AND a = pk", HASH_ONLY), path("pk"));
     assert_eq!(refusal("pk = 'a' AND pk.x = 1", HASH_ONLY), scalar("pk"));
+    // One key for the whole filter, whatever the term order: the sort key on
+    // a table and a local index, the partition key on a global index.
+    for (condition, keys, want) in [
+        (
+            "pk = 'a' AND b = pk AND (b = c OR a = sk)",
+            KEYS,
+            path("sk"),
+        ),
+        (
+            "pk = 'a' AND (b = c OR b = pk) AND a = sk",
+            KEYS,
+            path("sk"),
+        ),
+        ("pk = 'a' AND a BETWEEN pk AND sk", KEYS, path("sk")),
+        ("pk = 'a' AND a IN [pk, sk]", KEYS, path("sk")),
+        (
+            "pk = 'a' AND b = pk AND (b = c OR a = lsk)",
+            LOCAL,
+            path("lsk"),
+        ),
+        ("gk = 'g' AND (a = gk OR b = gs)", GLOBAL, path("gk")),
+        ("gk = 'g' AND (b = gs OR a = gk)", GLOBAL, path("gk")),
+        (
+            "gk = 'g' AND (b = c OR a = gs) AND b = gk",
+            GLOBAL,
+            path("gk"),
+        ),
+        ("gk = 'g' AND (b = c OR a IN [gk, gs])", GLOBAL, path("gk")),
+        ("gk = 'g' AND (b = c OR a = gs)", GLOBAL, path("gs")),
+        ("pk = 'a' AND (b = gs OR a = pk)", PK_GLOBAL, path("pk")),
+        ("pk = 'a' AND (b = c OR a = gs)", PK_GLOBAL, path("gs")),
+        // A key of the index compared with a path into a key of its table
+        // stays in the filter.
+        ("gk = 'g' AND gk < pk.x", GLOBAL, path("gk")),
+        ("gk = 'g' AND gs <> sk.x", GLOBAL, path("gs")),
+        ("pk = 'a' AND lsk <> sk.x", LOCAL, path("lsk")),
+    ] {
+        assert_eq!(refusal(condition, keys), want, "{condition}");
+    }
 }
 
 /// `pk = 'p' AND E`, where `E` is `samesk = sk` wrapped `depth` times by

@@ -246,9 +246,11 @@ pub(super) fn key_comparison<'a>(
 /// predicate on the key, and with a function of one (`sk <> size(a)`) or an
 /// operator of a key condition (`sk > a`, `pk = a`) the key stays in the
 /// filter. With another attribute tested (`a <> sk`, `a BETWEEN sk AND 'z'`,
-/// `a IN [sk]`) the condition is on that attribute and names the key.
+/// `a IN [sk]`) the condition is on that attribute and names the key. Of two
+/// keys it names the one [`named_key`] would (measured 2026-12-13: `a
+/// BETWEEN pk AND sk` and `a IN [pk, sk]` name sk).
 fn comparison_role<'a>(operands: &[&'a Operand], scan: bool, keys: KeyNames<'_>) -> Role<'a> {
-    if let Some(key) = operands.iter().find_map(|op| bare_key(op, keys)) {
+    if let Some(key) = keys.named(operands.iter().filter_map(|op| bare_key(op, keys))) {
         if scan
             && operands
                 .iter()
@@ -303,9 +305,12 @@ pub(super) fn is_value(op: &Operand) -> bool {
 }
 
 /// Whether the operand is an attribute, or a path into one, other than a
-/// path into a key attribute.
+/// path into a key attribute of the target or of its table (measured
+/// 2026-12-13 on an index keyed on gk and gs of a table keyed on pk and sk:
+/// `gk = 'g' AND gk < pk.x` and `gs <> sk.x` are refused).
 fn is_attribute(op: &Operand, keys: KeyNames<'_>) -> bool {
-    matches!(op, Operand::Path(path) if path.steps.is_empty() || !keys.is_key(&path.root))
+    matches!(op, Operand::Path(path)
+        if path.steps.is_empty() || !(keys.is_key(&path.root) || keys.is_table_key(&path.root)))
 }
 
 /// The key attribute of the first path into one in the operand.
@@ -385,11 +390,10 @@ fn operand_key<'a>(op: &'a Operand, keys: KeyNames<'_>) -> Option<&'a str> {
     }
 }
 
-/// The key attribute the filter refusal of a NOT over an AND or an OR names:
-/// the sort key when the condition names it, itself or as the root of a
-/// path, else the partition key (measured 2026-11-02: `pk = 'a' AND NOT
-/// (sk.q = 1 AND pk = b)` and `pk = 'a' AND NOT (pk = b AND sk.q = 1)` name
-/// sk).
+/// The key attribute the filter refusal of a NOT over an AND or an OR names,
+/// of those it names itself or as the root of a path (see
+/// [`KeyNames::named`]; measured 2026-11-02: `pk = 'a' AND NOT (sk.q = 1 AND
+/// pk = b)` and `pk = 'a' AND NOT (pk = b AND sk.q = 1)` name sk).
 fn named_key<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
     let mut named = Vec::new();
     for leaf in leaves(expr) {
@@ -399,11 +403,7 @@ fn named_key<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
             Leaf::Missing(_) => {}
         }
     }
-    named
-        .iter()
-        .find(|name| keys.sort == Some(**name))
-        .or_else(|| named.first())
-        .copied()
+    keys.named(named.into_iter())
 }
 
 /// Every key attribute an operand names, itself or as the root of a path.
