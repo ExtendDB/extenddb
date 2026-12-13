@@ -337,8 +337,8 @@ env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
 
 A relative path in `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, or
 `AWS_WEB_IDENTITY_TOKEN_FILE` resolves against the server's working
-directory: the directory `serve` was started in with `--foreground`, and `/`
-for the daemon. Give these paths as absolute paths.
+directory: the directory `serve` was started in, or `/` for a daemon when
+`serve` cannot enter that directory. Give these paths as absolute paths.
 
 The SDK renews credentials before they expire, for as long as their source
 stays valid, when they come from web identity, from container or instance

@@ -56,8 +56,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::types::{AttributeValue, Item, attribute_value_size};
+use extenddb_core::types::{AttributeValue, Item, attribute_value_size, check_binaries};
 use extenddb_core::validation::number::validate_and_normalize_number;
 use serde::Deserialize;
 
@@ -156,11 +157,12 @@ struct RawRow {
 /// for a missing or unreferenced one, so a wrong-type field is classified
 /// parse-level.
 ///
-/// An empty-string `ConditionExpression` is treated as absent, mirroring
-/// `handle_put_item` (`is_some_and(|s| !s.is_empty())`): a bare empty
-/// expression parses unconditional, and an empty expression alongside a
-/// non-empty names or values map fails item-level exactly as a missing
-/// one does.
+/// An empty-string `ConditionExpression` is a condition, as `PutItem`
+/// reads it (measured on `PutItem` 2026-12-09; not measured on the bulk
+/// service). An empty names or values map beside it fails the row with
+/// that map's message; otherwise the row parses, and the runner refuses
+/// the empty condition through `resolve_put_condition` with the record
+/// `The expression can not be empty;`.
 ///
 /// Returns [`RowError::Item`] when an attribute value decoded and failed a
 /// validation rule (an empty string, number or binary set; a duplicate set
@@ -279,17 +281,28 @@ pub(crate) fn parse_row(
     // bytes are kept for the item size check, which counts it (measured).
     let mut item_value = item_value;
     let repeated_member_bytes = dedupe_set_members(&mut item_value);
+    // A `B` value or a `BS` member that is not padded base64 abandons the
+    // file with its own message (measured on the service for text that is
+    // not base64). The shared deserializer reads a value without its full
+    // `=` padding, which ImportTable refuses (measured 2026-11-22), so the
+    // item is checked first with the decoder ImportTable's reader uses; the
+    // bulk service's answer for that form is not measured.
+    if item_value
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .any(|value| check_binaries(value, |text| BASE64.decode(text)).is_err())
+    {
+        return Err(RowError::Parse(BINARY_NOT_BASE64_MESSAGE.to_owned()));
+    }
     // A value that decoded and failed a rule (an empty set, a `NULL` that is
     // not `true`) is the row's fault alone and carries the message `PutItem`
     // answers for it; a value that did not decode (no or two type tags, an
-    // unknown tag, a binary value that is not base64) abandons the file,
-    // with the base64 case carrying its own measured message.
+    // unknown tag) abandons the file.
     let item: Item = serde_json::from_value(item_value).map_err(|e| {
         let message = e.to_string();
         if message.starts_with(VALUE_RULE_PREFIX) {
             RowError::Item(message)
-        } else if extenddb_core::types::is_base64_refusal(&message) {
-            RowError::Parse(BINARY_NOT_BASE64_MESSAGE.to_owned())
         } else {
             parse_error()
         }
@@ -297,11 +310,7 @@ pub(crate) fn parse_row(
     if !stores_nul && item_contains_nul(&item) {
         return Err(RowError::Item(NUL_IN_STRING_MESSAGE.to_owned()));
     }
-    // An empty-string expression counts as absent, like in handle_put_item.
-    let expression = raw
-        .condition_expression
-        .filter(|expression| !expression.is_empty());
-    let Some(expression) = expression else {
+    let Some(expression) = raw.condition_expression else {
         // No expression can reference the maps. Names wins when both are
         // present and empty maps are exempt, matching
         // validate_expression_param_usage.
@@ -473,15 +482,15 @@ fn dedupe_typed_value(typed: &mut serde_json::Value) -> usize {
             },
         ),
         // Binary set members are compared as the bytes they decode to, with
-        // the decoder the deserializer uses. That decoder accepts one text
-        // for each byte string, so this compares the texts; a repeated
-        // member is stored once (measured on the service). A member that
-        // does not decode is keyed by its text and left for the
-        // deserializer to refuse.
+        // the padded decoder `parse_row` checks the item with. That decoder
+        // accepts one text for each byte string, so this compares the texts;
+        // a repeated member is stored once (measured on the service). A
+        // member that does not decode is keyed by its text and left for
+        // that check to refuse.
         ("BS", serde_json::Value::Array(members)) => retain_first(
             members,
             |member| match member.as_str() {
-                Some(text) => base64::engine::general_purpose::STANDARD
+                Some(text) => BASE64
                     .decode(text)
                     .map_or_else(|_| MemberKey::Text(text.to_owned()), MemberKey::Bytes),
                 None => MemberKey::Json(member.to_string()),

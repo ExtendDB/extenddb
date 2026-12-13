@@ -163,20 +163,16 @@ fn parse_row_condition(
         extenddb_core::expression::ExpressionKind::Condition,
         limits,
     )?;
-    let (parsed, maps) = resolve_put_condition(
+    let (Some(expr), maps) = resolve_put_condition(
         Some(&condition.expression),
         condition.names.as_ref(),
         condition.values.as_ref(),
         None,
         None,
         limits,
-    )?;
-    // parse_row filters empty expressions, so this branch is not reached;
-    // the message is the tokenizer's for an empty condition expression.
-    let Some(expr) = parsed else {
-        return Err(DynamoDbError::ValidationException(
-            "Invalid ConditionExpression: The expression can not be empty;".to_owned(),
-        ));
+    )?
+    else {
+        unreachable!("resolve_condition parses every present expression")
     };
     Ok((expr, maps))
 }

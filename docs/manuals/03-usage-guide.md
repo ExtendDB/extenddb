@@ -1123,7 +1123,7 @@ record has no `itemIndex`. Its message names the cause and ends with
 | An `Item` that is not a JSON object | `Expected character {.` |
 | A top-level member given twice, or an attribute value with more than one type tag | `Expected character }.` |
 | A set tag whose value is not a JSON array | `Expected character [.` |
-| A `B` value that is not base64 | `Expected a binary value in base64-encoded format.` |
+| A `B` value or a `BS` member that is not base64 with its full `=` padding | `Expected a binary value in base64-encoded format.` |
 | An `N` value inside `Item` that is not a number | `Expected a valid numeric.` |
 | An attribute value nested 64 or more map or list levels | `Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit.` |
 | An `ExpressionAttributeValues` map whose compact JSON text is over 2,097,152 bytes | `ExpressionAttributeValues exceeds max size.` |

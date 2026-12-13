@@ -137,7 +137,7 @@ mod tests {
     }
 
     /// The dev-mode bulk root is made absolute at load, against the
-    /// directory `serve` starts in, because the daemon runs in `/`.
+    /// directory `serve` starts in.
     #[cfg(feature = "postgres")]
     #[test]
     fn builtin_defaults_make_the_dev_mode_bulk_root_absolute() {

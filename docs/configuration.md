@@ -267,7 +267,7 @@ Whoever can write beneath \{path\}/\{account id\} can feed data into any table t
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `path` | none | The filesystem store's root. Required when `store = "filesystem"`. A relative path is resolved against the working directory the server was started from (the daemon's own working directory is `/`). Example: `path = "/var/lib/extenddb/buckets"` |
+| `path` | none | The filesystem store's root. Required when `store = "filesystem"`. A relative path is resolved against the working directory the server was started from. Example: `path = "/var/lib/extenddb/buckets"` |
 
 ## `[bulk.s3]`
 

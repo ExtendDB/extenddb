@@ -21,7 +21,9 @@
 
 use std::collections::HashMap;
 
-use extenddb_core::types::AttributeValue;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use extenddb_core::types::{AttributeValue, check_binaries};
 use extenddb_core::validation::number::validate_and_normalize_number;
 use serde_json::{Map, Value};
 
@@ -74,11 +76,8 @@ pub(super) fn names_combined_len(names: &HashMap<String, String>) -> usize {
 /// decoded before the bound is judged, so a binary text that does
 /// not decode has already failed the row by then and counts nothing here.
 pub(super) fn values_content_len(values: &Map<String, Value>) -> usize {
-    use base64::Engine as _;
     fn decoded_len(text: &str) -> usize {
-        base64::engine::general_purpose::STANDARD
-            .decode(text)
-            .map_or(0, |bytes| bytes.len())
+        BASE64.decode(text).map_or(0, |bytes| bytes.len())
     }
     fn typed(value: &Value) -> usize {
         let Some(map) = value.as_object() else {
@@ -149,9 +148,14 @@ pub(super) fn decode_values(
     Ok(decoded)
 }
 
-/// Decode one entry: the deserializer first, then the number conversion it
-/// defers.
+/// Decode one entry: the padded base64 check of its binary values, then
+/// the deserializer, then the number conversion it defers. A binary value
+/// that is not padded base64 answers the type-tag text (not measured on
+/// the bulk service).
 fn decode_value(key: &str, value: Value) -> Result<AttributeValue, RowError> {
+    if check_binaries(&value, |text| BASE64.decode(text)).is_err() {
+        return Err(fault(key, TYPE_TAG_MESSAGE));
+    }
     let decoded: AttributeValue = serde_json::from_value(value).map_err(|error| {
         let message = error.to_string();
         if message.starts_with(VALUE_RULE_PREFIX) || message.starts_with(SUPPLIED_VALUE_PREFIX) {

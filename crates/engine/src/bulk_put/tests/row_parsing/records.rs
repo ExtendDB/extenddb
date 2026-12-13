@@ -27,16 +27,25 @@ fn a_null_false_expression_value_fails_the_row_with_the_wrapped_message() {
 
 #[test]
 fn an_unknown_type_tag_in_an_expression_value_fails_the_row_with_the_type_tag_text() {
-    let line = concat!(
-        r#"{"Item": {"pk": {"S": "a"}}, "#,
-        r#""ConditionExpression": "attribute_not_exists(pk)", "#,
-        r#""ExpressionAttributeValues": {":v": {"XX": "1"}}}"#
-    );
-    assert_eq!(
-        item_message(line),
-        "ExpressionAttributeValues contains invalid value: Expected DynamoDB type to be one of \
-         [S, N, B, BOOL, NULL, L, M, SS, NS, BS] for key :v"
-    );
+    // A `B` value without its full `=` padding answers the same text (not
+    // measured on the bulk service).
+    for value in [
+        serde_json::json!({"XX": "1"}),
+        serde_json::json!({"B": "YQ"}),
+        serde_json::json!({"B": "YQ="}),
+    ] {
+        let line = serde_json::json!({
+            "Item": {"pk": {"S": "a"}},
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ExpressionAttributeValues": {":v": value},
+        });
+        assert_eq!(
+            item_message(&line.to_string()),
+            "ExpressionAttributeValues contains invalid value: Expected DynamoDB type to be one of \
+             [S, N, B, BOOL, NULL, L, M, SS, NS, BS] for key :v",
+            "{value}"
+        );
+    }
 }
 
 #[test]

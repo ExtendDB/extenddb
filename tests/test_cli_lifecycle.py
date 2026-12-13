@@ -286,12 +286,9 @@ class TestCliLifecycle:
     def test_daemon_resolves_a_relative_bulk_store_path_against_the_shell(
         self, cli_env, tmp_path, monkeypatch
     ):
-        """A relative `[bulk.filesystem] path` is made absolute at config
-        load, against the directory `serve` is started in, so the daemon,
-        whose working directory is `/`, creates the store root there and one
-        StartBulkPutItems loads a row from a file beneath it."""
-        import platform
-
+        """A relative `[bulk.filesystem] path` names a directory beneath the
+        one `serve` is started in: the daemon creates the store root there,
+        and one StartBulkPutItems loads a row from a file beneath it."""
         from bulk_put import bulk_helpers as bh
         from conftest import wait_for_active
         from management_helpers import ManagementClient
@@ -313,14 +310,6 @@ class TestCliLifecycle:
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert _wait_for_server(cli_env["port"]), "Server did not become healthy"
-        if platform.system() == "Linux":
-            # The PID file is in the default run_dir, $HOME/.extenddb/run.
-            pid_file = os.path.join(
-                os.environ["HOME"], ".extenddb", "run", f"extenddb-{cli_env['port']}.pid"
-            )
-            with open(pid_file) as f:
-                daemon_pid = int(f.read().strip())
-            assert os.readlink(f"/proc/{daemon_pid}/cwd") == "/"
         root = start_dir / "relative-buckets"
         assert root.is_dir()
         assert not os.path.exists("/relative-buckets")

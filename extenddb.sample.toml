@@ -999,7 +999,7 @@
 
 # The filesystem store's root. Required when `store = "filesystem"`. A
 # relative path is resolved against the working directory the server was
-# started from (the daemon's own working directory is `/`). No default.
+# started from. No default.
 # path = "/var/lib/extenddb/buckets"
 
 # [bulk.s3]

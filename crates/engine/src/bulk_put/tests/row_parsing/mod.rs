@@ -221,12 +221,23 @@ fn empty_attribute_value_abandons_the_file() {
 
 #[test]
 fn a_binary_value_that_is_not_base64_abandons_the_file_with_its_own_message() {
-    // Measured on the service: the value did not decode and the file is
-    // abandoned, with a message naming the base64 fault.
-    assert_eq!(
-        abandon_message(r#"{"Item": {"pk": {"S": "a"}, "b": {"B": "!!!notbase64"}}}"#),
-        rows::BINARY_NOT_BASE64_MESSAGE
-    );
+    // Measured on the service for `!!!notbase64`: the value did not decode
+    // and the file is abandoned, with a message naming the base64 fault. A
+    // value or set member without its full `=` padding answers the same, as
+    // ImportTable refuses it (not measured on the bulk service).
+    for value in [
+        serde_json::json!({"B": "!!!notbase64"}),
+        serde_json::json!({"B": "YQ"}),
+        serde_json::json!({"B": "YQ="}),
+        serde_json::json!({"BS": ["YQ"]}),
+    ] {
+        let line = serde_json::json!({"Item": {"pk": {"S": "a"}, "b": value}});
+        assert_eq!(
+            abandon_message(&line.to_string()),
+            rows::BINARY_NOT_BASE64_MESSAGE,
+            "{value}"
+        );
+    }
 }
 
 #[test]
@@ -457,33 +468,6 @@ fn empty_names_map_without_an_expression_parses_unconditional() {
     let row = rows::parse_row(line, 1 << 20, true)
         .unwrap()
         .expect("an empty map references nothing and does not trip the check");
-    assert!(row.condition.is_none());
-}
-
-#[test]
-fn empty_condition_expression_with_a_names_map_fails_the_row() {
-    // handle_put_item treats an empty expression as absent, so the maps
-    // have nothing to reference and the row fails item-level exactly as it
-    // would with no ConditionExpression key at all.
-    let line = concat!(
-        r##"{"Item": {"pk": {"S": "a"}}, "ConditionExpression": "", "##,
-        r##""ExpressionAttributeNames": {"#v": "v"}}"##
-    );
-    match rows::parse_row(line, 1 << 20, true) {
-        Err(rows::RowError::Item(message)) => assert_eq!(
-            message,
-            "ExpressionAttributeNames can only be specified when using expressions"
-        ),
-        other => panic!("expected an item-level error, got {other:?}"),
-    }
-}
-
-#[test]
-fn empty_condition_expression_alone_parses_unconditional() {
-    let line = r#"{"Item": {"pk": {"S": "a"}}, "ConditionExpression": ""}"#;
-    let row = rows::parse_row(line, 1 << 20, true)
-        .unwrap()
-        .expect("an empty expression is no expression, matching PutItem");
     assert!(row.condition.is_none());
 }
 

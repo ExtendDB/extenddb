@@ -58,10 +58,11 @@ pub struct BulkConfig {
 impl BulkConfig {
     /// Make `[bulk.filesystem] path` absolute against `cwd` (`~` expanded
     /// first), so a relative value written in the config file names the
-    /// directory it does from the shell that started the server, in the
-    /// daemonized child too, whose working directory is `/`. An absolute
-    /// value is left as it is, and so is an empty one, which startup
-    /// refuses as before; made absolute, it would name `cwd` as the root.
+    /// directory it does from the shell that started the server, also in a
+    /// daemon that runs in `/` because `serve` could not enter that
+    /// directory. An absolute value is left as it is, and so is an empty
+    /// one, which startup refuses as before; made absolute, it would name
+    /// `cwd` as the root.
     pub fn make_paths_absolute(&mut self, cwd: &Path) {
         if let Some(fs) = self.filesystem.as_mut()
             && !fs.path.is_empty()

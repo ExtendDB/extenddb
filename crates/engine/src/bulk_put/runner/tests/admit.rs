@@ -144,6 +144,28 @@ fn a_row_with_a_missing_key_and_an_unparseable_condition_reports_the_condition_m
     assert_eq!(kind, None, "a condition fault carries no image kind");
 }
 
+/// A row whose `ConditionExpression` is the empty string fails with the
+/// record `The expression can not be empty;`, beside a names map too. That
+/// is the text `PutItem` refuses it with (measured 2026-12-09) without its
+/// `1 validation error detected: Invalid ConditionExpression: ` opening.
+/// The bulk service is not measured for it.
+#[test]
+fn an_empty_condition_expression_fails_the_row_with_the_put_item_text() {
+    for line in [
+        r#"{"Item": {"pk": {"S": "a"}, "sk": {"S": "b"}}, "ConditionExpression": ""}"#,
+        r##"{"Item": {"pk": {"S": "a"}, "sk": {"S": "b"}}, "ConditionExpression": "", "ExpressionAttributeNames": {"#v": "v"}}"##,
+    ] {
+        let row = rows::parse_row(line, 1 << 20, true)
+            .unwrap()
+            .expect("a row");
+        let Admission::Fault { message, kind } = admit_row(&row, &key_info(), &limits()) else {
+            panic!("{line}: the row must be refused");
+        };
+        assert_eq!(message, "The expression can not be empty;", "{line}");
+        assert_eq!(kind, None, "{line}");
+    }
+}
+
 #[test]
 fn a_row_with_a_missing_key_and_a_parseable_condition_reports_the_missing_key() {
     let row = Row {
