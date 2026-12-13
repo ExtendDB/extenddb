@@ -664,6 +664,38 @@ async fn a_console_tab_is_behind_the_session_check_and_listed_in_the_nav_bar() {
     assert_eq!(home.status, 200, "{}", home.body);
     assert!(home.body.contains(ESCAPED_LINK), "{}", home.body);
 
+    // The tab page gets the console's Content-Security-Policy, as the
+    // built-in page does.
+    let policy = home.header("content-security-policy");
+    assert!(
+        policy.is_some_and(|p| p.contains("script-src 'self'")),
+        "{policy:?}"
+    );
+    assert_eq!(page.header("content-security-policy"), policy);
+
+    // The fixture runs in developer mode, where the host guard answers a
+    // browser request for a foreign host before the session check. A tab
+    // path gets the answer a built-in console page gets.
+    let foreign = |path: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: rebind.example\r\nOrigin: http://rebind.example\r\n\
+             Cookie: {cookie}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    };
+    let tab_refused = raw(addr, &foreign("/console/chaos")).await;
+    assert_eq!(tab_refused.status, 403, "{}", tab_refused.body);
+    assert!(
+        tab_refused.body.contains("Request refused"),
+        "{}",
+        tab_refused.body
+    );
+    let built_in_refused = raw(addr, &foreign("/console/accounts")).await;
+    assert_eq!(
+        normalised(&tab_refused, addr),
+        normalised(&built_in_refused, addr)
+    );
+
     task.abort();
 }
 
