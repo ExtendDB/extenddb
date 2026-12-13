@@ -156,7 +156,7 @@ async fn sync_parent(path: &Path) -> std::io::Result<()> {
                 return Err(e);
             }
             tracing::warn!(
-                path = %dir.display(),
+                path = ?dir,
                 error = %e,
                 "could not sync the directory of an export file; the export completes without it"
             );
@@ -271,7 +271,7 @@ impl Drop for RemoveOnDrop {
             // Nothing is at the path.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(
-                path = %self.path.display(),
+                path = ?self.path,
                 error = %e,
                 "could not remove the file of a failed export"
             ),

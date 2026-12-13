@@ -219,6 +219,22 @@ fn a_write_key_equality_may_have_the_value_on_either_side() {
 }
 
 #[test]
+fn a_write_key_equal_to_itself_is_refused_before_the_key_rule() {
+    // The parse refuses a repeated first operand in a DELETE and in an
+    // UPDATE, so the key equality refusal is never reached.
+    for sql in [
+        "DELETE FROM \"t\" WHERE pk = pk",
+        "UPDATE \"t\" SET x = 1 WHERE pk = 'a' AND a = a",
+    ] {
+        let message = extenddb_core::partiql::parse(sql).unwrap_err().message;
+        assert!(
+            message.starts_with("The first operand must be distinct"),
+            "{sql}: {message}"
+        );
+    }
+}
+
+#[test]
 fn a_write_key_with_two_values_is_refused_naming_the_key() {
     let multiple = |name: &str| {
         Err(format!(

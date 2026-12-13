@@ -222,7 +222,8 @@ async fn run_on_file(location: &str, release: &str) -> Result<RunReport, Migrati
 pub(crate) fn in_memory_refusal() -> MigrationError {
     MigrationError::Refused(
         "an in-memory SQLite database exists only inside a running server, which creates its \
-         catalog when it starts; init, migrate and verify have no database to work on"
+         catalog when it starts; init, migrate, verify and catalog-check have no database to \
+         work on"
             .to_owned(),
     )
 }

@@ -114,14 +114,24 @@ pub fn validate_keys_defined(
     {
         return Ok(());
     }
+    Err(keys_not_defined(key_schema, defs))
+}
+
+/// Rule 4's `ValidationException` for `key_schema` and `defs`, for a caller
+/// that found the key with no definition itself.
+#[must_use]
+pub fn keys_not_defined(
+    key_schema: &[KeySchemaElement],
+    defs: &[AttributeDefinition],
+) -> DynamoDbError {
     let keys = listed(key_schema.iter().map(|k| k.attribute_name.as_str()));
     let names = listed(defs.iter().map(|d| d.attribute_name.as_str()));
-    Err(DynamoDbError::ValidationException(format!(
+    DynamoDbError::ValidationException(format!(
         "One or more parameter values were invalid: Some index key attributes are not defined in \
          AttributeDefinitions. Keys: [{}], AttributeDefinitions: [{}]",
         keys.join(", "),
         names.join(", ")
-    )))
+    ))
 }
 
 /// The hash a `java.util.HashMap` spreads for a `String` key: Java's

@@ -66,7 +66,7 @@ use crate::data_engine::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff
 pub(crate) const INSERT_MANY_DOCUMENTS: usize = 1000;
 
 /// The server's duplicate-key error code.
-const DUPLICATE_KEY: i32 = 11000;
+pub(crate) const DUPLICATE_KEY: i32 = 11000;
 
 fn internal(e: impl std::fmt::Display) -> StorageError {
     StorageError::Internal(e.to_string())

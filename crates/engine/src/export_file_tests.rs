@@ -355,7 +355,8 @@ mod unix {
         }
         let (warnings, _capture) = Warnings::capture();
         let dir = tempfile::tempdir().unwrap();
-        let write_only = dir.path().join("write-only");
+        // The name holds LF and ESC, which the warning must log escaped.
+        let write_only = dir.path().join("write-only\n\u{1b}[31m");
         std::fs::create_dir(&write_only).unwrap();
         std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o300)).unwrap();
         let path = write_only.join("export.json");
@@ -374,6 +375,8 @@ mod unix {
             logged.iter().any(|line| {
                 line.contains("could not sync the directory of an export file")
                     && line.contains("Permission denied")
+                    && line.contains("write-only\\n\\u{1b}[31m")
+                    && !line.contains(['\n', '\u{1b}'])
             }),
             "{logged:?}"
         );
@@ -584,7 +587,8 @@ mod unix {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
-        let path = sub.join("export.json");
+        // The name holds LF and ESC, which the warning must log escaped.
+        let path = sub.join("export\n\u{1b}[31m.json");
         let mut file = create(&path).await;
         let mut calls = 0;
         let result = write_export_file(&mut file, &path, 10, |_| {
@@ -610,6 +614,8 @@ mod unix {
             logged.iter().any(|line| {
                 line.contains("could not remove the file of a failed export")
                     && line.contains("Permission denied")
+                    && line.contains("export\\n\\u{1b}[31m.json")
+                    && !line.contains(['\n', '\u{1b}'])
             }),
             "{logged:?}"
         );

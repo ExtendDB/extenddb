@@ -17,20 +17,23 @@ from botocore.exceptions import ClientError
 from helpers import unique_name
 
 # The clause of a BatchGetItem count outside its bound: the keys of a table,
-# or the tables of RequestItems. Each test gives the path and the bound.
-# DynamoDB gave these clauses, two of them in either order, in every
-# BatchGetItem answer measured on 2026-11-20, 2026-11-25 and 2026-12-02.
+# or the tables of RequestItems. Each test gives the path and the bound. In
+# every answer measured on 2026-11-20, DynamoDB listed the table count clause
+# first when it was over the limit, then the table clauses in an order that
+# changed from one send to the next, at most MAX_CLAUSES in all. BatchGetItem
+# kept that form on 2026-11-25 and 2026-12-02.
 CLAUSE = "Value at '{}' failed to satisfy constraint: Member must have length {}"
+MAX_CLAUSES = 10
 
-# DynamoDB refuses a BatchWriteItem outside its counts in a clause at
-# 'requestItems' that quotes the whole request map: COUNT_25 for more than 25
-# tables, MAP_VALUE for a table with no request or more than 25 (measured
-# 2026-11-25, 2026-11-27, 2026-11-30 and 2026-12-02). It prints each request
-# with its fields or, on some sends, as object hashes, and it lists the tables
-# in an order of its own. Against DynamoDB the test checks the text outside
-# the quoted map byte for byte and that the map names every table. ExtendDB
-# lists the tables in name order and prints each request as the word
-# WriteRequest.
+# DynamoDB refuses a BatchWriteItem outside its counts in at most two clauses
+# at 'requestItems', each quoting the whole request map: COUNT_25 for more
+# than 25 tables, then MAP_VALUE for the tables with no request or more than
+# 25 (measured 2026-11-25, 2026-11-27, 2026-11-30 and 2026-12-02). It prints
+# each request with its fields or, on some sends, as object hashes, and it
+# lists the tables in an order of its own. Against DynamoDB the test checks
+# the text outside the quoted maps byte for byte and that each map names
+# every table. ExtendDB lists the tables in name order and prints each
+# request as the word WriteRequest.
 COUNT_25 = "Member must have length less than or equal to 25"
 MAP_VALUE = (
     "Map value must satisfy constraint: [Member must have length less than or "
@@ -38,10 +41,17 @@ MAP_VALUE = (
 )
 
 
-def _assert_clauses(message: str, clauses: list[str]) -> None:
-    """The message lists these clauses, two of them in either order."""
-    detected = f"{len(clauses)} validation error{'s' if len(clauses) > 1 else ''} detected: "
-    assert message in {detected + "; ".join(c) for c in (clauses, clauses[::-1])}
+def _assert_clauses(message: str, clauses: list[str], count: str | None = None) -> None:
+    """The message lists `count` first when given, then clauses of `clauses` in
+    any order, each once, MAX_CLAUSES in all at most."""
+    n = min(len(clauses) + (count is not None), MAX_CLAUSES)
+    head, _, rest = message.partition(": ")
+    assert head == f"{n} validation error{'s' if n > 1 else ''} detected", message
+    listed = rest.split("; ")
+    assert len(listed) == n, message
+    if count is not None:
+        assert listed.pop(0) == count, message
+    assert len(set(listed)) == len(listed) and set(listed) <= set(clauses), message
 
 
 def _assert_write_refusal(
@@ -73,6 +83,16 @@ def _assert_write_refusal(
 
 def _puts(n: int) -> list[dict]:
     return [{"PutRequest": {"Item": {"pk": {"S": f"k{i}"}}}} for i in range(n)]
+
+
+def _counts(n: int, empty: range | set[int], big: int | None = None, over: int = 101) -> list[int]:
+    """n counts of one, except none at the indexes of `empty` and `over` at `big`."""
+    return [0 if i in empty else over if i == big else 1 for i in range(n)]
+
+
+def _writes(n: int, empty: range | set[int], big: int | None = None) -> list[tuple]:
+    """n tables of one put, except none at `empty` and 26 at `big`."""
+    return [("tbl", _puts(c)) for c in _counts(n, empty, big, 26)]
 
 
 NESTED_PUT = {
@@ -182,13 +202,26 @@ class TestBatchWriteItem:
                 id="20_10_and_none",
             ),
             pytest.param([("tbl", _puts(1))] * 26, [COUNT_25], id="26_tables"),
+            pytest.param(_writes(26, {13}), [COUNT_25, MAP_VALUE], id="26_tables_1_none"),
+            pytest.param(_writes(30, {13}), [COUNT_25, MAP_VALUE], id="30_tables_1_none"),
+            pytest.param(
+                _writes(26, range(1, 10)), [COUNT_25, MAP_VALUE], id="26_tables_9_none"
+            ),
+            pytest.param(
+                _writes(26, range(1, 11)), [COUNT_25, MAP_VALUE], id="26_tables_10_none"
+            ),
+            pytest.param(
+                _writes(26, {5}, 9), [COUNT_25, MAP_VALUE], id="26_tables_1_none_1_of_26"
+            ),
         ],
     )
     def test_batch_write_too_many_items(
         self, table_factory, raw_client, is_extenddb, tables, constraints
     ):
         """A table with more than 25 requests or none, or more than 25 tables,
-        is rejected, with the request map quoted."""
+        is rejected. The refusal quotes the request map in the table count
+        clause when there are more than 25 tables, then in one clause for the
+        tables with too many requests or none."""
         # A row of more than 25 tables names tables that do not exist, as measured.
         over = len(tables) > 25
         names = [
@@ -338,12 +371,19 @@ class TestBatchGetItem:
             pytest.param([101, 101], [0, 1], id="101_and_101"),
             pytest.param([101, 0], [0, 1], id="101_and_none"),
             pytest.param([60, 41, 0], [2], id="60_41_and_none"),
+            pytest.param(_counts(101, {50}), [50], id="101_tables_1_none"),
+            pytest.param(_counts(101, range(1, 10)), range(1, 10), id="101_tables_9_none"),
+            pytest.param(_counts(101, range(1, 11)), range(1, 11), id="101_tables_10_none"),
+            pytest.param(_counts(101, {5}, 9), [5, 9], id="101_tables_1_none_1_of_101"),
         ],
     )
     def test_batch_get_too_many_keys(self, table_factory, raw_client, counts, named):
-        """A table with more than 100 keys or none is rejected, with each such
-        table named at its member path."""
-        names = [table_factory() for _ in counts]
+        """A table with more than 100 keys or none, or more than 100 tables, is
+        rejected. The refusal names the table count when it is over 100, then
+        each such table at its member path."""
+        # A row of more than 100 tables names tables that do not exist, as measured.
+        over = len(counts) > 100
+        names = [unique_name() if over else table_factory() for _ in counts]
         with pytest.raises(ClientError) as exc:
             raw_client.batch_get_item(
                 RequestItems={
@@ -360,7 +400,11 @@ class TestBatchGetItem:
             )
             for i in named
         ]
-        _assert_clauses(error["Message"], clauses)
+        _assert_clauses(
+            error["Message"],
+            clauses,
+            CLAUSE.format("RequestItems", "less than or equal to 100") if over else None,
+        )
 
     def test_batch_get_unprocessed_empty(self, table_factory, dynamodb_client):
         """Small batch returns empty UnprocessedKeys."""

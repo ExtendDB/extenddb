@@ -60,18 +60,34 @@ impl fmt::Display for Protection {
 /// text, and the two fixes. It never names a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockError {
-    /// The locked memory the store needs, `required_bytes(slots)`.
+    /// The locked memory the store needs, `required_bytes(slots)`;
+    /// `usize::MAX` for `size`, a slot count whose bytes do not fit; for
+    /// `alloc`, the bytes of the block that the allocator refused.
     pub bytes: usize,
     /// The call that failed: `memfd_secret`, `ftruncate`, `mmap`, `close`,
-    /// `mlock`, `madvise`, `VirtualAlloc`, `VirtualLock`, or `unsupported`
-    /// on a target with no lock call.
+    /// `mlock`, `madvise`, `VirtualAlloc`, `VirtualLock`, `unsupported` on a
+    /// target with no lock call, `size` for a slot count whose bytes do not
+    /// fit in the address space, or `alloc` for a heap block that the
+    /// allocator refused.
     pub call: &'static str,
-    /// The errno of that call, 0 for `unsupported`.
+    /// The errno of that call, 0 for `unsupported`, `size` and `alloc`.
     pub errno: i32,
 }
 
 impl fmt::Display for LockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.call == "alloc" {
+            return f.write_str(
+                "the key store cannot allocate memory for the configured number of 32-byte \
+                 slots; lower [auth.cache] max_entries",
+            );
+        }
+        if self.call == "size" {
+            return f.write_str(
+                "the key store cannot hold the configured number of 32-byte slots: they need \
+                 more memory than the address space holds; lower [auth.cache] max_entries",
+            );
+        }
         if self.call == "unsupported" {
             return write!(
                 f,
@@ -116,7 +132,10 @@ impl std::error::Error for StoreFull {}
 ///
 /// # Errors
 ///
-/// [`LockError`] when the platform cannot lock `required_bytes(slots)`.
+/// [`LockError`] when the platform cannot lock `required_bytes(slots)`;
+/// with call `size` when `slots` slots need more bytes than the address
+/// space holds; with call `alloc` when the free list of `slots` entries
+/// cannot be allocated.
 pub fn init(slots: usize) -> Result<Protection, LockError> {
     if let Some(store) = STORE.get() {
         return Ok(store.protection);
@@ -128,10 +147,31 @@ pub fn init(slots: usize) -> Result<Protection, LockError> {
 /// Set the store up with `slots` slots in unlocked heap memory: the
 /// warn-and-start path. Returns [`Protection::Unlocked`], or the protection
 /// in force when a store exists.
-pub fn init_unlocked(slots: usize) -> Protection {
-    STORE
-        .get_or_init(|| Arc::new(Store::unlocked(slots)))
-        .protection
+///
+/// # Errors
+///
+/// [`LockError`] with call `size` when `slots` slots need more bytes than the
+/// address space holds, or with call `alloc` when the heap region or the
+/// free list cannot be allocated.
+pub fn init_unlocked(slots: usize) -> Result<Protection, LockError> {
+    if let Some(store) = STORE.get() {
+        return Ok(store.protection);
+    }
+    let store = Store::unlocked(slots)?;
+    Ok(STORE.get_or_init(|| Arc::new(store)).protection)
+}
+
+/// Whether a store of `slots` slots in unlocked heap memory can be
+/// allocated: builds one and drops it, and sets nothing up. A caller whose
+/// [`init`] failed asks this before it gives advice that ends in the
+/// unlocked store, which the machine may not hold either.
+///
+/// # Errors
+///
+/// The [`LockError`] of [`init_unlocked`] for the same count: call `size` or
+/// `alloc`.
+pub fn check_unlocked(slots: usize) -> Result<(), LockError> {
+    Store::unlocked(slots).map(drop)
 }
 
 /// The protection in force. [`Protection::Unlocked`] before any init.
@@ -140,12 +180,29 @@ pub fn protection() -> Protection {
     STORE.get().map_or(Protection::Unlocked, |s| s.protection)
 }
 
+/// The largest region the store can ask for: an allocation may not exceed
+/// `isize::MAX` bytes.
+const MAX_REGION_BYTES: usize = usize::MAX >> 1;
+
 /// The locked memory `init(slots)` needs: `slots * 32` rounded up to whole
-/// pages, the unit that the memlock limit counts in.
+/// pages, the unit that the memlock limit counts in. `None` when that does
+/// not fit in the address space.
 #[must_use]
-pub fn required_bytes(slots: usize) -> usize {
+pub fn required_bytes(slots: usize) -> Option<usize> {
     let page = platform::page_size();
-    (slots * SLOT_BYTES).div_ceil(page) * page
+    slots
+        .checked_mul(SLOT_BYTES)?
+        .checked_next_multiple_of(page)
+        .filter(|bytes| *bytes <= MAX_REGION_BYTES)
+}
+
+/// The refusal for a slot count whose bytes do not fit.
+fn too_many_slots() -> LockError {
+    LockError {
+        bytes: usize::MAX,
+        call: "size",
+        errno: 0,
+    }
 }
 
 /// One 32-byte key in a slot of the store.
@@ -256,23 +313,42 @@ unsafe impl Sync for Store {}
 
 impl Store {
     fn locked(slots: usize) -> Result<Self, LockError> {
-        let bytes = required_bytes(slots);
+        let bytes = required_bytes(slots).ok_or_else(too_many_slots)?;
         let (region, protection) = platform::lock(bytes.max(platform::page_size()))?;
-        Ok(Self::new(region, slots, protection))
+        Self::new(region, slots, protection)
     }
 
-    fn unlocked(slots: usize) -> Self {
-        let bytes = (slots * SLOT_BYTES).max(SLOT_BYTES);
-        Self::new(platform::Region::heap(bytes), slots, Protection::Unlocked)
+    fn unlocked(slots: usize) -> Result<Self, LockError> {
+        let bytes = slots
+            .checked_mul(SLOT_BYTES)
+            .filter(|bytes| *bytes <= MAX_REGION_BYTES)
+            .ok_or_else(too_many_slots)?
+            .max(SLOT_BYTES);
+        Self::new(platform::Region::heap(bytes)?, slots, Protection::Unlocked)
     }
 
-    fn new(region: platform::Region, slots: usize, protection: Protection) -> Self {
-        Self {
+    /// The store over `region`. The free list is reserved first with
+    /// `try_reserve`, so a count that fits the size cap and not the machine
+    /// is the `alloc` refusal and not an abort of the process; `region`
+    /// drops then and releases its memory.
+    fn new(
+        region: platform::Region,
+        slots: usize,
+        protection: Protection,
+    ) -> Result<Self, LockError> {
+        let mut free = Vec::new();
+        free.try_reserve_exact(slots).map_err(|_| LockError {
+            bytes: slots.saturating_mul(std::mem::size_of::<usize>()),
+            call: "alloc",
+            errno: 0,
+        })?;
+        free.extend((0..slots).rev());
+        Ok(Self {
             region,
             slots,
             protection,
-            free: Mutex::new((0..slots).rev().collect()),
-        }
+            free: Mutex::new(free),
+        })
     }
 
     fn take(&self) -> Result<usize, StoreFull> {
