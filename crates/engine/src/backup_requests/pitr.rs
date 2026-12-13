@@ -166,7 +166,7 @@ fn pitr_unsupported_error() -> DynamoDbError {
 /// `PointInTimeRecoveryUnavailableException` is the exception the service
 /// models on this operation, with the message of every point-in-time recovery
 /// refusal.
-fn pitr_restore_unavailable_error() -> DynamoDbError {
+pub(crate) fn pitr_restore_unavailable_error() -> DynamoDbError {
     DynamoDbError::PointInTimeRecoveryUnavailableException(PITR_UNSUPPORTED_MESSAGE.to_owned())
 }
 
