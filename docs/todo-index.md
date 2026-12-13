@@ -13,7 +13,6 @@ Regenerated: v0.1.6 (BR-7085)
 
 - `crates/storage/src/lib.rs:592` — Unreachable method; engine handler returns before reaching it.
 - `crates/storage-postgres/src/backup_engine.rs:640` — Unreachable method; engine handler returns before reaching it.
-- `crates/core/src/metrics/collector.rs:124` — `#[allow(dead_code)]` on field used when console adds table-scoped latency breakdown.
 
 ## TODO (issue-tracked)
 
@@ -25,7 +24,7 @@ Regenerated: v0.1.6 (BR-7085)
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

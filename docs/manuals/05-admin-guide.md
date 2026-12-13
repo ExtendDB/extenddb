@@ -1,6 +1,12 @@
-# Admin Guide
+---
+description: "Running an ExtendDB server: lifecycle, the configuration file, IAM administration, the web console, monitoring and troubleshooting."
+---
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+# Administration
+
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
+
+This guide covers running an ExtendDB server day to day: starting and stopping it, the configuration file, IAM administration (accounts, users, access keys, groups, roles, policies), the web console, monitoring and troubleshooting.
 
 ## Server Lifecycle
 
@@ -10,7 +16,7 @@
 ./target/release/extenddb serve --config extenddb.toml
 ```
 
-extenddb always runs as a daemon. On startup it:
+ExtendDB always runs as a daemon. On startup it:
 
 1. Reads `extenddb.toml` configuration
 2. Binds the TCP socket (port conflicts are reported before forking)
@@ -20,6 +26,8 @@ extenddb always runs as a daemon. On startup it:
 6. Verifies catalog version matches the binary
 7. Starts the HTTP server
 8. Spawns background tasks (log level polling, stream cleanup, TTL expiry)
+
+The `extenddb serve` that started the daemon returns once the daemon answers `GET /health`, and exits 1 when the daemon exits first. Before it answers, the daemon connects to its storage backend and runs its startup recovery, such as an index rebuild after a crash. A daemon that has not answered within 60 seconds is reported started with a warning, and it goes on starting. `extenddb healthcheck` reports when it answers. `serve --foreground` runs the server itself and does not wait.
 
 ### Checking Status
 
@@ -40,7 +48,7 @@ Or manually:
 kill <pid>
 ```
 
-extenddb handles SIGTERM and SIGINT gracefully: it drains active connections for up to 5 seconds (the TLS listener and the plain-HTTP listener of a dev-mode build alike), then waits up to 30 seconds for its running backup jobs to end (a job the stop cancels runs its failure path, which marks its row FAILED and deletes what it wrote to the store; on a large S3 prefix that takes longer than the other bounds), then up to 10 seconds for its registration supervisor to return, up to 16 seconds to stop its background workers (5 seconds for them to return, 1 second for the ones then aborted, and 10 seconds more behind a stop the supervisor was still running), up to 10 seconds to give up its serving registration (kept, to expire by itself, while a background worker or a backup job may still run), and 5 seconds for its runtime's blocking threads, and exits. With no backup job running the job wait ends at once, and in an ordinary stop the supervisor, the workers and the release each take moments. A `CreateBackup` that is still waiting in its snapshot open or row insert when the stop begins writes no row, and its client sees the connection closed by the drain (measured: 8.2 s after the request was sent): the jobs' token, which turns such a request into `ServiceUnavailable` "The server is shutting down. Retry the request.", is cancelled after the drain, so that answer reaches a client only after a registration loss, when the token is cancelled while the listener still serves. `extenddb stop` waits up to 76 seconds, the sum of these bounds, before it reports that the server did not exit.
+ExtendDB handles SIGTERM and SIGINT gracefully: it drains active connections for up to 5 seconds (the TLS listener and the plain-HTTP listener of a dev-mode build alike), then waits up to 30 seconds for the requests still running (a request runs to its end even after its connection closed; while one may still run, the serving registration is kept, to expire by itself), then waits up to 30 seconds for its running backup jobs to end (a job the stop cancels runs its failure path, which marks its row FAILED and deletes what it wrote to the store; on a large S3 prefix that takes longer than the other bounds), then up to 10 seconds for its registration supervisor to return, up to 16 seconds to stop its background workers (5 seconds for them to return, 1 second for the ones then aborted, and 10 seconds more behind a stop the supervisor was still running), up to 10 seconds to give up its serving registration (kept, to expire by itself, while a background worker or a backup job may still run), and 5 seconds for its runtime's blocking threads, and exits. With no backup job running the job wait ends at once, and in an ordinary stop the supervisor, the workers and the release each take moments. A `CreateBackup` that is still waiting in its snapshot open or row insert when the stop begins runs on after the drain, for up to 30 seconds more, while its client sees the connection closed by the drain. If the open returns in that time, the request writes its row: an in-catalog backup is copied and becomes `AVAILABLE` (measured on PostgreSQL: an open released 10 s after SIGTERM left an `AVAILABLE` backup, 2 of 2 runs), and a store-backed backup's job is then stopped by the job drain, which marks it `FAILED` with reason `shutdown` and deletes its objects (measured on SQLite, 2 of 2 runs); if it is still waiting when the 30 seconds end, the server exits with no row written and keeps its serving registration, to expire by itself (measured: the server exited 35.0 s after SIGTERM, 6 runs). The jobs' token, which turns such a request into `ServiceUnavailable` "The server is shutting down. Retry the request.", is cancelled after these waits, so that answer reaches a client only after a registration loss, when the token is cancelled while the listener still serves. `extenddb stop` waits up to 106 seconds, the sum of these bounds, before it reports that the server did not exit.
 
 Note that `extenddb stop` reads the PID file, which a server started with
 `serve --foreground` does not write by default. Stop a foreground server through
@@ -48,6 +56,8 @@ whatever supervises it (container runtime, systemd, your shell) or send it
 SIGTERM directly. Alternatively start it with
 `serve --foreground --write-pid-file`, which writes the PID file to the usual
 `run_dir` path so `stop` and `status` work as they do in daemon mode.
+`stop`, `status` and `catalog-check` resolve a relative `run_dir` against the
+directory they run in, so run them in the directory `serve` was started in.
 
 ### Health Check
 
@@ -83,7 +93,7 @@ run bounded (5 s for a filesystem root, 30 s for a bucket, after which the
 check is abandoned and the store is `unreachable` until a later check
 answers), and the component recovers on its own.
 
-Or without `curl` — useful inside a minimal container image, and what a Docker
+Or without `curl`, useful inside a minimal container image, and what a Docker
 `HEALTHCHECK` should call:
 
 ```bash
@@ -100,77 +110,31 @@ failed on a database outage would restart every replica at once and prolong the
 outage. A database that is unreachable at startup stops the server from listening
 at all, so that case is still caught.
 
-There is no readiness endpoint yet, so nothing will currently drain traffic from
-a replica whose backend is gone. Until one exists, gate on `/health` for restarts
-only, and rely on client retries for backend failures.
+There is no readiness endpoint, so nothing drains traffic from a replica whose
+backend is gone. Gate on `/health` for restarts only, and rely on client retries
+for backend failures.
 
 ## Configuration Reference
 
-### extenddb.toml — Static Configuration
+### extenddb.toml: Static Configuration
 
-These settings require a server restart to take effect.
+Every key of `extenddb.toml`, its default and what it controls is listed on the [Configuration](../configuration.md) page, which is generated from `extenddb.sample.toml` and checked against the configuration structs by the test suite. These settings take effect at the next server start. Scalar keys, the numeric keys of `[storage.sqlite]` and `[storage.cassandra]` included, can also be set through an environment variable. Its name takes the `EXTENDDB__` prefix and `__` between levels (`EXTENDDB__SERVER__PORT=9000`). A list key (`import.paths`, `export.paths`, `storage.cassandra.contact_points`) takes one comma-delimited string (`EXTENDDB__IMPORT__PATHS="/data/in,/data/shared"`). Precedence, highest first, is environment variables, the configuration file, then the built-in defaults; `extenddb serve --port` overrides `server.port` on top of all three.
 
-#### [server]
+When the name or value of an `EXTENDDB__` variable is not UTF-8, `extenddb serve` and the other commands that load the configuration stop with an error that names the variable. `extenddb stop` and `extenddb status --port` show no error in that case, as for any other configuration error. `stop` then uses port 18443 unless `--port` gives another, and signals the process named in the default PID file of that port. `status --port`, when that port is in use, reads the default PID file of that port.
 
-| Key | Default | Description |
-|-----|---------|-------------|
-| `bind_addr` | `127.0.0.1` | Network interface to bind |
-| `port` | `18443` | HTTP port |
-| `region` | `us-east-1` | AWS region for ARN generation. Requests must carry a credential scope for this region; any other region is rejected with `InvalidSignatureException`, as the service rejects a scope for a region other than the endpoint's. Baked into every backup ARN the server issues, so it must stay within `[a-z0-9-]` (under a value outside that class `CreateBackup` is refused with a `ValidationException` naming `server.region`, since no backup ARN can be formed; backups taken before the upgrade under such a region keep an ARN `DescribeBackup`, `DeleteBackup`, and `RestoreTableFromBackup` refuse as "not valid"; the server logs a warning at startup). A backup ARN of the caller's account in another region is resolved in the server's region first, then as written; see the upgrade manual before changing this on a deployment with backups |
-| `request_timeout_secs` | `30` | Seconds a connection may take to deliver its request headers, and seconds a request body may stall without delivering data, before the server closes it (a stalled body gets HTTP 408). A connection that is accepted, or that completes the TLS handshake, and then sends no byte is closed after the same number of seconds, as is one that sends only part of the 24-byte HTTP/2 preface. The same value bounds how long an idle keep-alive connection waits for its next request, so SDK connection pools see idle connections closed after it (they reopen transparently), and it is the HTTP/2 keep-alive PING interval and timeout, so a stalled HTTP/2 connection is closed within twice the value. Must be at least 1 and at most 86400 (a day); the server refuses a larger value at startup, because the per-connection timers add it to the current instant and a value near `u64::MAX` overflows that addition |
+#### PostgreSQL connection budget and restores
 
-#### [storage]
+The `pool_size` key of `[storage.postgres]` sizes two pools, one against the catalog database and one against the data database; the Configuration page gives the connection arithmetic. Restores draw on the same pool.
 
-| Key | Default | Description |
-|-----|---------|-------------|
-| `backend` | `postgres` | Storage backend (only `postgres` supported) |
-
-ExtendDB owns the collections, tables and indexes of its catalog and data databases. A change to them, such as an added index, is not supported and can make a later migration fail.
-
-#### [storage.postgres]
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `connection_string` | `postgresql://extenddb:extenddb-local-dev@localhost:5432/extenddb_catalog` | Catalog database connection string |
-| `pool_size` | `20` | Maximum concurrent database connections (minimum: 10) |
-| `catalog_pool_size` | (= `pool_size`) | Maximum connections for management/authz pool (minimum: 10) |
-
-Backup and restore jobs are bounded per server process by `[backup] max_concurrent_jobs` (default 4, below), not per account; a request that finds every slot held waits up to 30 s for one and is then refused with `LimitExceededException`. The server raises `pool_size` and `catalog_pool_size` to at least `2 * max_concurrent_jobs + 10` and logs the raise with both numbers, so every job the bound admits has a connection. Each running restore holds one connection from this pool for its whole copy, plus one dedicated connection outside the pool for its claim.
+Backup and restore jobs are bounded per server process by `[backup] max_concurrent_jobs` (default 4, on the [Configuration](../configuration.md) page), not per account; a request that finds every slot held waits up to 30 s for one and is then refused with `LimitExceededException`. The server raises `pool_size` and `catalog_pool_size` to at least `2 * max_concurrent_jobs + 10` and logs the raise with both numbers, so every job the bound admits has a connection. Each running restore holds one connection from this pool for its whole copy, plus one dedicated connection outside the pool for its claim.
 
 `RestoreTableFromBackup` on PostgreSQL holds a session-level advisory lock (the job's claim) for the whole copy, so ExtendDB must reach the catalog database directly or through a session-mode pooler. Behind a transaction-mode pooler (for example PgBouncer with `pool_mode = transaction`) the lock lands on a pooled server connection and is not released with the job, so later jobs can be refused as already claimed; do not run backups or restores through one.
 
-#### [storage.sqlite]
+#### Backup store and the extenddb backup commands
 
-| Key | Default | Description |
-|-----|---------|-------------|
-| `path` | `extenddb.sqlite` | Database file (`init --sqlite-path` writes it); `:memory:` for an ephemeral database, whose catalog is new at every start: with `[backup.store]` configured the server adopts the root an earlier in-memory catalog owned and syncs its backups into the new catalog before it serves, within 60 s (an S3 store in the reconciler's first cycle; a sync not finished in 60 s, or one that met a store or catalog error on a prefix, runs again in the next cycle). Every run lists the root from its first key, so the startup sync completes only while listing the whole root fits in 60 s; past that it stays pending, is retried every cycle, and the backups beyond what a run reaches are not served. A run holds the whole listing of the root in memory (one entry per object) until it ends, and a listing that outlasts 60 s reaches no prefix. On a filesystem store a run abandoned at the 60 s bound does not stop its listing: the walk of the root runs to its end on the blocking pool, holding the listing it builds, and no second walk starts beside it; until it ends, every check of the store is refused at once ("an abandoned startup sync's store call has not returned") and records the store `unreachable`, so CreateBackup, DeleteBackup and restores are refused and the sync does not run; the first reconciler cycle after the walk ends finds the store healthy and runs the sync again, from the first key. A root too large to list within 60 s is never synced by an in-memory server: give it a smaller root, or a durable catalog. On a filesystem store the server does not answer, `/health` included, until the startup sync ends (a liveness probe with a short timeout restarts such a server on a large root, each start syncing from the first key), and a signal then ends the process at once. Until the log line `startup sync of the in-memory catalog: N backup(s) adopted` the earlier backups answer `BackupNotFoundException`, although `/health` may already report the store healthy; a prefix that line reports as having met a store or catalog error stays so until a later cycle's line. Each run names the prefixes it skipped for a store or catalog error at WARN; until one run has listed the whole root and logged its line of counts, each run also names every other prefix it skipped at INFO (so the reasons reach the log when the first run was cut at the bound or stopped by an error), and a later run of a sync left pending logs those at DEBUG, so a root of many backups with one that fails costs one WARN line and the line of counts per cycle. A server killed inside a DeleteBackup (between the DELETING write and the manifest's deletion), or restarted after a DeleteBackup whose manifest deletion failed, serves that backup again at its next start, since the startup sync adopts the complete prefix; a prefix a stopped server had not finished writing or deleting (a killed CreateBackup, a failed backup whose prefix deletion had not finished, a deletion cut after its manifest) stays under the root with no row to drive its deletion (the next start's sync skips a prefix without its manifest); the startup sync names each such prefix in its log line `backup store startup sync: <prefix> not adopted: not a complete backup: ...`. Delete such a prefix by hand, since every `extenddb backup` command refuses an in-memory database, but only one that has no `extenddb-manifest.json` and whose backup `ListBackups` does not return: a CreateBackup the running server is still writing has no manifest until its last put either, and its row is in `ListBackups` (status CREATING). Start a new in-memory server only after the old one has exited: one started beside it adopts the root while the old one still acts on it until a later check finds it adopted, its deletion fence (the identity paragraph) excepted. A root that an in-memory server of an earlier development build wrote has an `extenddb-store.json` without `ephemeral_catalog` (no release wrote one), which reads as a durable catalog's: the server finds the root owned by another catalog, its store stays unhealthy, and no command can adopt it. Remove that `extenddb-store.json`; the next start writes a new one (a new store id) and adopts the backups under the root. Every `extenddb backup` command refuses it |
-| `pool_size` | `10` | Maximum connections. Writes are serialized by the engine whatever the size. A file database raises `pool_size = 1` to 2 and logs it at info (`SQLite pool_size 1 raised to 2 for a file-backed database: ...`), because a backup holds one reader connection for its whole duration while its batches write through another. Use 3 or more so a running backup does not contend with ordinary requests for connections |
+The store CreateBackup writes to on PostgreSQL, SQLite and MongoDB, and the one restores and deletes of store-backed backups read. The section's keys, defaults and the refusals of a bad value are the backup store crate's (`crates/backup-store/src/config.rs`); the [Configuration](../configuration.md#backupstore) page lists the keys, and this section is what the server adds. One definition of the shape exists, so an unknown key anywhere under `[backup]` is refused at load.
 
-#### [backup]
-
-The knobs backup and restore jobs and the reconciler read; every key has a default, and the section may be left out. This section and `[backup.store]` below are the reference for the keys and the `extenddb backup` commands; the [Backup and Restore manual](14-backup-and-restore.md) covers the strategy, the recovery point and time, securing the store, the restore drill and catalog-loss recovery.
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `data_file_target_bytes` | `67108864` | Uncompressed bytes per backup data file (minimum 32 MiB, the cap on one line): a data file closes at the first item that takes it to or past this, so it exceeds it by less than one line |
-| `heartbeat_interval_secs` | `15` | The job heartbeat timer. The store-backed backup job heartbeats every `max(heartbeat_interval_secs, 15)` s and starts no store write unless a beat confirmed its claim within two periods or a beat is still in flight (on SQLite a beat waits behind any writer holding the engine write lock, a GSI backfill say, for as long as it holds it, and a backup goes on writing meanwhile; on the other backends a beat in flight does not count), the claim's insert counting as the first beat; the in-catalog backup and restore paths heartbeat every 15 s whatever this says |
-| `stale_job_after_secs` | `300` | Heartbeat age after which a job's owner is dead (on PostgreSQL, once the owner's claim session has ended as well) and the reconciler resolves the job, and after which a maintenance command that died (killed, or its catalog connection lost) no longer holds the maintenance claim, on PostgreSQL too (until then the next one fails at once, naming the holder): a dead backup job with a complete manifest under its prefix is AVAILABLE, one without is FAILED and its prefix deleted; a dead in-catalog restore job is FAILED and its target removed; a dead store-backed restore is resumed from its recorded progress (the differences document's restore-interruption row). Must be at least three heartbeat periods, where the period is the larger of `heartbeat_interval_secs` and the 15 s the in-catalog jobs heartbeat at (so 45 at the least, whatever `heartbeat_interval_secs` says); on SQLite a long write transaction delays a heartbeat, so keep a margin above that floor |
-| `failed_row_retention_secs` | `604800` | How long FAILED and DELETED backup rows of the configured store are kept once their objects are gone (7 days); `extenddb backup list --failed` prints the FAILED ones with their reason. At least `stale_job_after_secs`: the reconciler deletes a stopped job's late object only under its row, so the row outlives the window in which that job can still write; a smaller value is refused at startup |
-| `reconcile_interval_secs` | `60` | The reconciler's cycle; it also runs once at startup. Each cycle checks the store, resolves backup and restore jobs whose owner is dead, finishes deletions, deletes the objects of FAILED backups once their heartbeat is older than `stale_job_after_secs`, and removes tombstones past `failed_row_retention_secs` (the differences document's restore-interruption row lists the duties) |
-| `max_concurrent_jobs` | `4` | Backup and restore jobs this instance runs at once (at most 1024); a request over it waits up to 30 s for a slot, then `LimitExceededException`. On PostgreSQL the pool sizes are raised to `2 * max_concurrent_jobs + 10` when smaller; on SQLite `[storage.sqlite] pool_size` is raised to `2 * (max_concurrent_jobs + 1)`, at most 34, when its snapshot slots (`pool_size / 2 - 1`, between 1 and 16) would refuse a job this knob admits. Memory: a running backup holds about 490 MiB (PostgreSQL) or 650 MiB (SQLite) at most in the pipeline's own terms for a table of items at the 32 MiB line cap, a few tens of MiB for 200-byte items (the figures are for the default `max_item_size_bytes`, 400 KB, where no stored item's line exceeds the cap; on an instance that raises it the terms are at the largest line a stored item expands to, about 68 times the item's size for the worst shape); with glibc's default allocator the process's high-water mark grows with the number of large items a job reads (measured 760 MiB over idle at 48 items of 27.7 MB on a quiet host and 1,281 MiB on a loaded one, 1.39 and 2.35 times the terms at that item size) because the items' strings are allocated on one thread and freed on another and the per-thread arenas keep that memory. Set `MALLOC_ARENA_MAX=1` in the server's environment (the deployment guide's service unit carries the line, commented out) on a host that backs up large items: the peak is then the terms' and does not grow with the table (measured 452 to 481 MiB over idle at 12, 24 and 48 items of 27.7 MB on SQLite, in two series on two hosts' loads, and 340 MiB `VmHWM` (about 200 MiB over idle) at 12 items on PostgreSQL); one arena serializes the worker threads' allocations on one lock and costs the request path a few percent (measured 3.5 to 9.2% on GetItem, Query and Scan on SQLite and about 2% on PostgreSQL (the scans, 2.1%), where the request path waits on the database on PostgreSQL). Size the host for 1.2 times the terms (about 590 MiB on PostgreSQL, 780 MiB on SQLite) times this knob under `MALLOC_ARENA_MAX=1`; without it the peak grows with the large rows a job reads and no bound was measured (1,281 MiB over idle at 48 items of 27.7 MB is the largest seen). A running restore holds the parsed manifest, one decoded data-file line and its parse, the decoded items of 32 MiB of data-file text plus one line per chunk (the chunk closes with the item that reaches the bound) at four chunk positions between the decoder and the load (two in the channel, the one being filled, the one being drained; a chunk also closes at 1,000 items, and the chunks never hold more than one data file's items), and the backend's write batch: at most 32 MiB of item text on SQLite and Cassandra (10,000 items when they are smaller), held beside the decoded items of that text; 500 items (or 4 MiB) per INSERT statement inside one transaction per data file on PostgreSQL; 1,000 documents per `insert_many` on MongoDB (the driver splits the call); times this knob. For a table of large items that is the same order as the backup, not less: measured `VmHWM` over idle from a fresh start (`docs/design/15-backup-restore-bench-pr9.md`), 24 items of 27.7 MB restore with a peak of 848 MiB on SQLite and 778 MiB on PostgreSQL under the default allocator (848 and 1,013 MiB at 12 and 48 such items on SQLite: the peak grows with the large items a restore reads, as the backup's does, and no bound was measured), and 392 MiB on SQLite and 427 MiB on PostgreSQL under `MALLOC_ARENA_MAX=1`, the same setting as above; 1,200 items of 350 KB in one data file 270 MiB on SQLite and 156 MiB on PostgreSQL; 1M items of 200 bytes under a composite key with no secondary index, the backup's lines in key order as the server's own backups are, 89 MiB on SQLite (the write connection's page cache and the final `COUNT(*)`, each bounded by `cache_size`; the count's share was 22 to 28 MiB at 1M and at 3M rows) and 16 MiB on PostgreSQL, and the same 1M items as an unordered backup (every MongoDB-sourced backup and every multi-part-key table) 144 to 164 MiB on SQLite in 66 to 90 s against 27 to 56 s key-ordered (scattered inserts dirty the whole base b-tree; the restore's buffers are the same) and 16 MiB on PostgreSQL; the same items under the same key with two full-projection GSIs 143 to 225 MiB on SQLite at 100,000 items in three runs and 165 to 172 MiB at 300,000, and 23 to 34 MiB on PostgreSQL at both: the excess on SQLite is the backend's own per-connection page cache (`cache_size`, 32 MiB) holding the index tables' b-tree pages plus the allocator's arenas (about a third less under `MALLOC_ARENA_MAX=1`), not the restore's buffers, which the 32 MiB batch bound holds whatever the indexes; it is bounded by `cache_size` and grows sub-linearly with the table. Size the host for about 450 MiB per running restore of large items under `MALLOC_ARENA_MAX=1`, times this knob, plus about 32 MiB of page cache per running restore of an indexed table on SQLite, and read the 1M figure for 200-byte items as the key-ordered shape's: an unordered backup of them restores in about 1.5 to 1.8 times that on SQLite. The page-cache term is for B-tree indexes. On SQLite a restore of items of more than a few hundred bytes, of any attribute types, holds more: its write batch (up to 10,000 items or 32 MiB of item text) and the decode chunks in front of it grow with the item's size up to that bound, and lists of numbers decode larger than strings of the same size; the [Backup and Restore manual](14-backup-and-restore.md#memory-while-a-job-runs) has the measured points |
-| `spool_path` | (unset) | Restore download area for an S3 store, created `0700` with files `0600`, holding a `.lock` another instance on the host refuses. A store-backed restore from an S3 store downloads each data file here under `restore-<table id>/` (`<n>.json.gz`, `<n>` zero-padded to six digits, with a `.verified` marker holding the file's sha256, written only after the file's digests matched and trusted only while it names the digest the manifest records, plus the manifest and sidecar), reads it from there, and removes the entry when the restore ends, except when it ended because the record had become another instance's (its claim lost, a status write that matched no record), where the sweep removes it; an entry left by an earlier run of this host for a record another host then owned is removed before a new run of the same restore uses it; the reconciler sweeps the `restore-<id>` entry of a restore no longer RUNNING with this host's `spool_host`. Its disk cost is the compressed backup of the restore in flight. A filesystem store needs no spool (files are hashed in place and read again). Required with an S3 store, except on file-backed SQLite where it defaults to `backup-spool/` beside the database file. Refused inside or containing a filesystem store root, and when it is or contains the database file's directory |
-
-#### [backup.store]
-
-The store CreateBackup writes to on PostgreSQL, SQLite and MongoDB, and the one restores and deletes of store-backed backups read. The section's keys, defaults and the refusals of a bad value are the backup store crate's (`crates/backup-store/src/config.rs`); the table below is what the server adds. One definition of the shape exists, so an unknown key anywhere under `[backup]` is refused at load.
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `kind` | see below | `filesystem`, `s3`, or `disabled` |
-| `filesystem.path` | `backups/` beside a SQLite database file | The root directory of a filesystem store. It must exist, be owned by the extenddb user with mode `0700`, and sit under directories owned by root or that user which others cannot write to; `validate` refuses anything else at startup. A relative path, like a relative `spool_path`, is resolved against the working directory the server was started from (the daemon's own working directory is `/`) |
-| `s3.bucket`, `s3.prefix`, `s3.region`, `s3.endpoint`, `s3.force_path_style`, `s3.allow_insecure_endpoint`, `s3.upload_part_size_bytes`, `s3.max_concurrent_uploads` | | The S3 store; see the crate's `config` module doc. Credentials come from the AWS SDK's chain and are never in the file |
-
-When the section is absent, the backend decides: on file-backed SQLite it is a filesystem store at `backups/` beside the database file, created `0700` if missing, whose validation or identity-check failure is a logged warning that leaves the store unconfigured rather than a startup error or an unhealthy store while the catalog has no backup rows for that root (so an upgrade never stops a server that never configured backups, and CreateBackup keeps working on one); once the catalog has rows for the default root, the root has been used and is handled as a configured one: a failure of its identity check or manifest probe is an unhealthy store (reported on `/health`, its rows' restores and deletes refused, `backup purge` refusing on it rather than reporting no store), and a refusal of its `open` or validation a startup error naming the root; on PostgreSQL, MongoDB, Cassandra and an in-memory SQLite database there is no default and the store is unconfigured, logged at startup. `kind = "disabled"` leaves it unconfigured on purpose on any backend. Without a configured store, CreateBackup writes the in-catalog backup format and logs a deprecation warning naming `[backup.store]` on each call. With one configured, CreateBackup on PostgreSQL, SQLite and MongoDB writes the backup to the store: the request takes the table's snapshot (after its checks and after any wait for a job permit, up to 30 s, so the backup is the table at that open and a write acknowledged during the wait is in it), writes the catalog row and answers `CREATING`, and a job of the server uploads gzip data files and the manifest under `<account id>/<table name>/<backup id>/` below the root and marks the row `AVAILABLE` (the job's log lines carry the ARN: `backup <arn>: started, <n> items in the table as last counted by the stats pass, key-ordered` (or `unordered`, for a table whose key shape or column collation has no format order) at the start, the stats pass's count, which is 0 on a table the pass has not reached, and `backup <arn>: AVAILABLE, <n> items, <bytes> bytes written in <s> s` at the end, with the backup's own count); Cassandra, which has no table snapshot, keeps the in-catalog create with a store configured. Backups of either format stay listable, describable, deletable and restorable: a store-backed backup is restored by the restore job (the differences document's "How `RestoreTableFromBackup` runs" row; the `spool_path` row above and the `remove-target` command below are its operator surface), an in-catalog one by the previous path.
+When the section is absent, the backend decides: on file-backed SQLite it is a filesystem store at `backups/` beside the database file, created `0700` if missing, whose validation or identity-check failure is a logged warning that leaves the store unconfigured rather than a startup error or an unhealthy store while the catalog has no backup rows for that root (so an upgrade never stops a server that never configured backups, and CreateBackup keeps working on one); once the catalog has rows for the default root, the root has been used and is handled as a configured one: a failure of its identity check or manifest probe is an unhealthy store (reported on `/health`, its rows' restores and deletes refused, `backup purge` refusing on it rather than reporting no store), and a refusal of its `open` or validation a startup error naming the root; on PostgreSQL, MongoDB, Cassandra and an in-memory SQLite database there is no default and the store is unconfigured, logged at startup. `kind = "disabled"` leaves it unconfigured on purpose on any backend. Without a configured store, CreateBackup writes the in-catalog backup format and logs a deprecation warning naming `[backup.store]` on each call. With one configured, CreateBackup on PostgreSQL, SQLite and MongoDB writes the backup to the store: the request takes the table's snapshot (after its checks and after any wait for a job permit, up to 30 s, so the backup is the table at that open and a write acknowledged during the wait is in it), writes the catalog row and answers `CREATING`, and a job of the server uploads gzip data files and the manifest under `<account id>/<table name>/<backup id>/` below the root and marks the row `AVAILABLE` (the job's log lines carry the ARN: `backup <arn>: started, <n> items in the table as last counted by the stats pass, key-ordered` (or `unordered`, for a table whose key shape or column collation has no format order) at the start, the stats pass's count, which is 0 on a table the pass has not reached, and `backup <arn>: AVAILABLE, <n> items, <bytes> bytes written in <s> s` at the end, with the backup's own count); Cassandra, which has no table snapshot, keeps the in-catalog create with a store configured. Backups of either format stay listable, describable, deletable and restorable: a store-backed backup is restored by the restore job (the differences document's "How `RestoreTableFromBackup` runs" row; the `spool_path` key on the Configuration page and the `remove-target` command below are its operator surface), an in-catalog one by the previous path.
 
 Startup opens the configured store and, for a filesystem store, validates it and checks its identity before the listener is up (bounded by 5 s: a mount that stops answering after the root is opened leaves the server starting with the store `checking`; a root that does not answer at startup holds the server before the listener, as the database directory would, with the port bound and silent); an S3 store's validation and identity check are requests to the endpoint, and run after the listener is up, in the reconciler's first cycle, so an endpoint that stalls never holds the data plane down (the component is `checking` until the first result, and the operations that touch the store refuse meanwhile as they do while it is unhealthy). A configuration error, every one decided without a request to the store, stops startup with the key, path or bucket in the message: a root that does not exist or fails the owner-only rule, a filesystem root another user can reach, a filesystem root that is or contains the database directory, a bucket name the SDK routes to S3 Express, a bad part size or prefix, an insecure endpoint, an S3 store without `spool_path` on a backend with no default, a `spool_path` that breaks its placement rule, that another live instance holds or that exists with a mode other than `0700`. A transport failure (no region, no credentials, an endpoint that refuses connections or does not answer within the check's bound), a missing or denied bucket, an I/O failure of a filesystem root's probe write or resolution (a full or read-only disk, a stale network handle), or a failed identity check leaves the server running with the store unhealthy: the problem is logged once at error, `/health` reports the `backup_store` component unhealthy (status `degraded`), CreateBackup (where it writes to the store) and the restore and delete of a store-backed backup are refused with a `ValidationException` that names the store's kind and the problem's category and not its root, the reconciler acts on no row of the store, and the check runs again each `reconcile_interval_secs` until it passes, at which point the server logs `is healthy again` and resumes without a restart. Each check's store calls are bounded (5 s for a filesystem root, 30 s for a bucket); the catalog's own reads (the catalog id, the rows' store ids, the newest AVAILABLE row) run beside the calls and not under the bound, so a slow catalog costs the check time and never marks the store unhealthy. A store that has stopped answering costs a reconciler cycle that bound and nothing more, the cycle's other duties run as before, and the abandoned check is logged; on a filesystem root the abandoned check's call stays parked on one thread until the mount answers, no later cycle starts a check while it is (logged each cycle, the store staying `unreachable`), a root's calls run one at a time so that calls started before the first reached its bound (two `DeleteBackup` requests together, a `DeleteBackup` beside a check) wait for it under the bound, then have the bound for their own call (a slow call behind another finishes, where one bound over both would abandon it), and park no thread of their own, and `stop` or SIGTERM still ends the server, the runtime giving that thread 5 s before the process exits without it (after the job wait of up to 30 s when a backup job is running; see Stopping). The deletions `DeleteBackup` and the reconciler run against the store go through the same bound and rule: `DeleteBackup` answers the description with `BackupStatus` `DELETED` once its DELETING write has committed, and a deletion the store does not answer within the bound, or that leaves an object under the prefix, leaves the row DELETING for the reconciler and is logged, never an error to the client. A default SQLite root whose startup checks did not finish starts `checking` with its rule kept: a first check that fails while the catalog has no rows for it is the same warning and leaves the store unconfigured. CreateBackup on Cassandra is not refused by an unhealthy store: its in-catalog create touches no store.
 
@@ -249,30 +213,8 @@ The maintenance claim is released.
 
 The third line's tail names the record's state: `was FAILED (<reason>)` or `was RUNNING with a dead owner`, after `its store-backed restore from <arn>` or `its in-catalog restore from <arn>` for the record's kind. A refusal is one `Error:` line on stderr (`<table> (account <account>) is not a restore target: no restore record names it`; `... its restore from <arn> is DONE (the table is ACTIVE, or awaits its index backfill)`; `the restore into <table> (account <account>) from <arn> is RUNNING with a live owner (a heartbeat within stale_job_after_secs); stop it or wait for it`; on PostgreSQL, `the restore into <table> (account <account>) from <arn> is a CREATING restore target (table id <id>) whose owner's lock is still held: its owner's session is alive though its heartbeat is stale; wait for the owner to stop, or stop it, and run the command again`, the owner's claim session holding the target's advisory lock, a frozen process for instance; `the maintenance claim is held by "<holder>"; one maintenance command runs at a time, and a claim whose holder died expires after stale_job_after_secs (<n> s)`). On SQLite it opens the database as `serve` does and takes the serve lock: stop the server first, as for `purge`; under that lock every owner is dead, so a `RUNNING` record's target is removed too. After it, `DescribeTable` of the name is `ResourceNotFoundException`, `DeleteBackup` of the backup succeeds and a new restore into the name runs.
 
-#### [auth]
 
-| Key | Default | Description |
-|-----|---------|-------------|
-| `provider` | `builtin` | Auth provider: `builtin` (SigV4 + IAM). The server refuses to start with `"none"`. |
-
-#### [auth.encryption]
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `key_file` | unset | Path of the key-encryption key (KEK) file. Unset, the server encrypts stored secrets with the catalog key in the `encryption_key` row, as `extenddb init` created it. Set, it unwraps the data encryption key (DEK) from the `encryption_key_ring` row with the KEK in this file. Set it only after `extenddb encryption-key switch --yes` has run; the [Encryption Key](#encryption-key) section gives the procedure, the file format and the ownership and mode the file must have. A leading `~` expands as in the TLS key path, and the path must then be absolute: `serve` changes its working directory to `/` when it detaches, so the configuration refuses a relative path. An in-memory SQLite catalog refuses it. |
-| `require_locked_memory` | `true` | With `key_file` set, the server refuses to start when it cannot lock the memory that holds the DEK and the cached signing keys, and names the memlock limit it needs. `false` turns that refusal into a warning. Without `key_file` the server warns and starts in either case. |
-
-#### [auth.cache]
-
-In-memory stale-while-revalidate caches eliminate the per-request catalog roundtrip for credentials, IAM policies, principal/resource tags, and table key info. Self-induced changes (admin API and console mutations) propagate instantly via write-through invalidation; off-instance changes take up to `ttl_seconds` to propagate.
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `enabled` | `true` | Master kill switch. When `false`, all caches operate in pass-through mode. |
-| `ttl_seconds` | `60` | Hard TTL — entries older than this trigger a fresh, request-blocking load. |
-| `soft_ttl_seconds` | `30` | Stale-but-usable threshold; older entries still serve immediately while a background task refreshes them. |
-| `negative_ttl_seconds` | `5` | Negative-cache TTL for "not found" results. |
-| `max_entries` | `10000` | Maximum entries per cache. |
+#### Auth cache statistics and invalidation timing
 
 Statistics are exposed at `/management/auth-cache-metrics` (JSON, admin-authenticated). The per-cache `pass_through` flag distinguishes "cache disabled" from "cache cold." The report includes every authorization sub-cache, among them the two principal creation-time caches (`user_created_at`, `role_created_at`) consulted on each user and role-session request to derive `aws:userid` and `aws:TokenIssueTime`.
 
@@ -282,50 +224,19 @@ Statistics are exposed at `/management/auth-cache-metrics` (JSON, admin-authenti
 - **Fanout invalidations** (e.g. `DeleteAccount`, `DeleteRole` session sweep, `DeleteGroup` member fanout) also take effect when the API returns. The account and role sweeps register a predicate with moka, and moka's `get` applies it, so matching entries are not served once the call returns; moka removes them from its map during later cache operations. The group fanout drops each member's entries in turn. If a group change cannot list the group's members, the server logs a warning and those members' entries wait for `ttl_seconds`.
 - **Off-instance changes** (multi-node deployments, or direct catalog writes) wait up to `ttl_seconds` to be observed locally.
 
-#### [server.tls]
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `enabled` | `true` | TLS is mandatory. The server refuses to start with `enabled = false`. |
-| `cert_path` | `~/.extenddb/tls/cert.pem` | PEM certificate file |
-| `key_path` | `~/.extenddb/tls/key.pem` | PEM private key file |
-
-`extenddb init` generates a self-signed certificate. Replace with a CA-signed certificate for production.
-
-#### [limits]
-
-All defaults match real DynamoDB limits. Override only for testing edge cases.
-
-#### [logging]
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `level` | `info` | Initial log level (overridden by runtime setting) |
-| `format` | `pretty` | Log format: `pretty` or `json` |
-
-The server logs to syslog (facility: daemon, ident: extenddb) when it runs as a daemon, and to stderr with `--foreground`.
-
-### Environment Variable Overrides
-
-Any config key can be overridden via environment variables using the `EXTENDDB__` prefix with `__` as separator:
-
-```bash
-EXTENDDB__SERVER__PORT=9000
-EXTENDDB__STORAGE__POSTGRES__CONNECTION_STRING="postgresql://..."
-EXTENDDB__AUTH__PROVIDER=builtin
-```
-
-Precedence: CLI flags > environment variables > config file > defaults.
-
 ### Runtime Settings
 
-Managed via `extenddb settings set`. Changes take effect within 30 seconds without restart.
+Managed via `extenddb settings set`. Changes take effect within 30 seconds without restart. A running server logs, under no audit target, when it applies a new `log_level`, `sqlx_log_level` or `throttling_enabled` value.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `log_level` | `info` | Log level: trace, debug, info, warn, error |
+| `sqlx_log_level` | `warn` | Log level for sqlx query traces, independent of `log_level`: trace, debug, info, warn, error |
 | `control_plane_delay_seconds` | `0.25` | Delay for table status transitions, in seconds (0 = instant). PostgreSQL and SQLite write 0.25 into the catalog when it is created; MongoDB and Cassandra use 0.25 when the setting is absent. On PostgreSQL and SQLite a value below 1 makes DeleteTable remove the table in the request; on PostgreSQL, if a session holds a lock on the table's data (a reader, an open write transaction, an index build), DeleteTable returns `DELETING` instead (after at most about a second), the drop finishes in the background within about a second of that session's release, and a CreateTable of the same name is refused until then. |
 | `allow_credential_import` | `false` | Whether `import-access-key` is allowed. Only `true` enables it |
+| `index_propagation_delay_ms` | `10` | Delay before an asynchronous GSI update is applied (0 = synchronous). The pre-rename key `gsi_propagation_delay_ms` is still accepted and writes to the same row |
+| `throttling_enabled` | `false` | Enforce provisioned throughput limits with a token bucket per table and partition |
+| `search_inequality_filters` | every account | The accounts whose `SearchVectors` requests accept the extended `SearchConditionExpression` grammar, which DynamoDB accepts on the accounts and regions measured (us-east-1, eu-north-1, ap-southeast-2): `all`, `off`, or a comma-separated list of 12-digit account IDs. An absent or empty value is every account. A malformed value in the catalog, which the CLI and the management API refuse to write, is no account. With `off`, or for an account the list does not name, a search condition is an AND of equalities. A server reads the setting only for a search whose answer depends on the grammar, and at most once a second, so a change applies within about a second without a restart. When a read fails or does not end within two seconds, the server uses the value of its last read that answered; before any read has answered, such a search answers `ServiceUnavailable` (HTTP 503). The [upgrade manual](07-upgrade-manual.md) says which searches read it |
 | `vector_backfill_batch_delay_ms` | `0` | **Test-oriented.** Milliseconds to pause between batches while a vector index backfills. Zero in production. A test sets it so a write is guaranteed to land while the index is still building. The pause is outside the batch transaction, so writes are still accepted throughout, but it does extend the per-table propagation hold: no index on that table advances while the build runs, GSIs included, and the accepted range goes up to 60 s per batch. |
 | `vector_allocation_phase_delay_ms` | `0` | **Test-oriented.** Milliseconds to hold a new vector index in the resource-allocation phase (`CREATING` with `Backfilling: false`) before the scan starts. Zero in production. Without it the phase lasts only from the `UpdateTable` transaction, which inserts the row as `CREATING` with `Backfilling: false`, until the detached build task flips the flag, which is a window no client can time reliably rather than one that cannot exist. |
 
@@ -354,7 +265,147 @@ history, CI logs and pasted transcripts. `set` refuses `encryption_key` and
 `encryption_key_ring`; the [Encryption Key](#encryption-key) commands are the
 one way to change them.
 
+#### sqlx log separation
+
+sqlx query traces are suppressed by default (level `warn`) so they don't flood the main log stream. The sqlx log level is independently configurable via the `sqlx_log_level` runtime setting:
+
+```bash
+# Enable sqlx debug logging for query troubleshooting
+./target/release/extenddb settings --config extenddb.toml set sqlx_log_level debug
+
+# Restore default (suppress most sqlx output)
+./target/release/extenddb settings --config extenddb.toml set sqlx_log_level warn
+```
+
+When sqlx logging is enabled, messages appear in the `extenddb` syslog with `sqlx::query` as the target. Filter them:
+
+```bash
+# Exclude sqlx messages
+journalctl -t extenddb | grep -v sqlx
+
+# Show only sqlx messages
+journalctl -t extenddb | grep sqlx
+```
+
+#### Control plane delay
+
+By default, control plane operations (CreateTable, DeleteTable) emulate the service's asynchronous behavior: tables transition through CREATING to ACTIVE and DELETING to removed states over a configurable delay (default: 0.25 seconds). Adjust with:
+
+```bash
+# Set to 0 for instant transitions (useful for fast test cycles)
+./target/release/extenddb settings --config extenddb.toml set \
+    control_plane_delay_seconds 0
+
+# Set to 10 seconds for more realistic behavior
+./target/release/extenddb settings --config extenddb.toml set \
+    control_plane_delay_seconds 10
+```
+
+#### Warm throughput
+
+`WarmThroughput` on `CreateTable`, `UpdateTable` and `GlobalSecondaryIndexUpdates` is stored and reported on `DescribeTable` with the shape, defaults (12000 read and 4000 write units on an on-demand table, the provisioned units on a provisioned one) and validation of Amazon DynamoDB, and `Status` reads `UPDATING` for the control plane delay after a change, then `ACTIVE`. Nothing acts on the values: there is no pre-warming and no scaling at the database level, and they have no effect on throughput, throttling or storage.
+
+#### GSI propagation delay
+
+On PostgreSQL, SQLite and Cassandra, GSI updates are applied asynchronously after a configurable delay, simulating the DynamoDB service's eventually consistent GSI behavior. The system-wide default is 10 ms, and each GSI can override it with a per-index `propagation_delay_ms` stored in the catalog. MongoDB maintains GSIs in the write itself and reads no delay.
+
+```bash
+# Set system-wide default to 0 for synchronous GSI updates (fast tests)
+./target/release/extenddb settings --config extenddb.toml set \
+    index_propagation_delay_ms 0
+
+# Set to 50ms for more realistic eventual consistency
+./target/release/extenddb settings --config extenddb.toml set \
+    index_propagation_delay_ms 50
+```
+
+#### Throttling
+
+ExtendDB enforces provisioned throughput limits using a token bucket per table and partition, matching DynamoDB's burst and refill behavior. Throttling is disabled by default. The `throttling_enabled` key in the `[server]` section of `extenddb.toml` sets the value the server starts with; once the runtime setting has been written it takes precedence.
+
+```bash
+# Enable throttling (production-like behavior)
+./target/release/extenddb settings --config extenddb.toml set \
+    throttling_enabled true
+
+# Disable throttling (useful for bulk loading)
+./target/release/extenddb settings --config extenddb.toml set \
+    throttling_enabled false
+```
+
+#### TTL deletion
+
+Expired items are removed by a TTL sweeper that runs every 60 seconds. Each sweep finds expired items through the table's TTL index and deletes up to 100 per table on PostgreSQL, MongoDB and SQLite (1,000 on Cassandra), so a table with a small backlog is cleared within about a minute of expiry and a larger backlog drains at that rate per table per minute. The interval is fixed: there is no `ttl_deletion_target_seconds` runtime setting, and `extenddb settings set` rejects that key.
+
 ## IAM Management
+
+The management API is available at `/management/*` on the running ExtendDB server. The `extenddb manage` CLI subcommand is a thin client that calls these endpoints.
+
+Admin commands require admin credentials (the username and password printed during `extenddb init`). IAM user self-service commands accept `account_id/user_name` as the `--user` value.
+
+**Note:** The `--password` flag is visible in process listings (`ps aux`) and shell history. For sensitive environments, leave out `--password` and set the `EXTENDDB_PASSWORD` environment variable instead, with `read -rs EXTENDDB_PASSWORD && export EXTENDDB_PASSWORD`, which keeps the password out of shell history. `extenddb manage` reads the password from `EXTENDDB_PASSWORD`, and it prints a warning on stderr when it gets `--password`. An empty `EXTENDDB_PASSWORD` counts as unset: with no `--password`, the command stops with "No password provided" and sends nothing. `--admin-password`, `--new-password`, `--user-password` and `--secret-access-key` have no environment variable.
+
+### Using a custom endpoint
+
+By default, `extenddb manage` reads the server address from `extenddb.toml` (`--config` selects another file). To target a different server:
+
+```bash
+./target/release/extenddb manage --user admin --password <pw> \
+    --endpoint 127.0.0.1:9000 list-admins
+```
+
+### Command index
+
+Every `extenddb manage` subcommand, grouped as in the sections below.
+
+| Command | Purpose |
+|---------|---------|
+| `manage create-admin` | Create a new admin user |
+| `manage list-admins` | List admin users |
+| `manage delete-admin` | Delete an admin user |
+| `manage change-admin-password` | Change an admin user's password |
+| `manage create-account` | Create a new account |
+| `manage list-accounts` | List accounts |
+| `manage delete-account` | Delete an account |
+| `manage create-user` | Create an IAM user |
+| `manage list-users` | List IAM users in an account |
+| `manage delete-user` | Delete an IAM user |
+| `manage change-user-password` | Change an IAM user's password (self-service or admin) |
+| `manage create-access-key` | Create an access key (self-service or admin) |
+| `manage list-access-keys` | List access keys (self-service or admin) |
+| `manage delete-access-key` | Delete an access key (self-service or admin) |
+| `manage import-access-key` | Import an existing access key |
+| `manage create-group` | Create an IAM group |
+| `manage list-groups` | List IAM groups in an account |
+| `manage delete-group` | Delete an IAM group |
+| `manage add-group-member` | Add a user to a group |
+| `manage remove-group-member` | Remove a user from a group |
+| `manage create-role` | Create an IAM role |
+| `manage list-roles` | List IAM roles in an account |
+| `manage delete-role` | Delete an IAM role |
+| `manage assume-role` | Assume an IAM role and get temporary credentials |
+| `manage put-user-policy` | Put a user policy (creates or replaces) |
+| `manage list-user-policies` | List user policies |
+| `manage delete-user-policy` | Delete a user policy |
+| `manage put-group-policy` | Put a group policy (creates or replaces) |
+| `manage list-group-policies` | List group policies |
+| `manage delete-group-policy` | Delete a group policy |
+| `manage put-role-policy` | Put a role policy (creates or replaces) |
+| `manage list-role-policies` | List role policies |
+| `manage delete-role-policy` | Delete a role policy |
+| `manage set-user-boundary` | Set a user permissions boundary |
+| `manage get-user-boundary` | Get a user permissions boundary |
+| `manage delete-user-boundary` | Delete a user permissions boundary |
+| `manage set-role-boundary` | Set a role permissions boundary |
+| `manage get-role-boundary` | Get a role permissions boundary |
+| `manage delete-role-boundary` | Delete a role permissions boundary |
+| `manage tag-user` | Tag an IAM user |
+| `manage untag-user` | Untag an IAM user |
+| `manage list-user-tags` | List tags for an IAM user |
+| `manage tag-role` | Tag an IAM role |
+| `manage untag-role` | Untag an IAM role |
+| `manage list-role-tags` | List tags for an IAM role |
+| `manage cache` | Cache management (admin-only break-glass invalidation) |
 
 ### Admin Users
 
@@ -398,6 +449,8 @@ Account IDs must be 12-digit numeric strings (matching AWS format). If `--accoun
     delete-account --account-id 123456789012
 ```
 
+Deleting an account also deletes its users, groups and roles with everything they hold, so their access keys and sessions stop working and its users cannot log in. An account created later with the same ID starts empty.
+
 ### IAM Users
 
 ```bash
@@ -413,13 +466,28 @@ Account IDs must be 12-digit numeric strings (matching AWS format). If `--accoun
 # Delete (also removes its keys, memberships, tags, policies and boundary)
 ./target/release/extenddb manage --user admin --password <pw> \
     delete-user --account-id 123456789012 --user-name alice
+
+# Change password (self-service or admin)
+./target/release/extenddb manage --user 123456789012/alice --password secret \
+    change-user-password --account-id 123456789012 \
+    --user-name alice --new-password newsecret
 ```
+
+Deleting a user also removes its access keys, group memberships, tags, inline policies, permissions boundary and failed login attempts. A user created later with the same name starts with only the default `SelfServicePolicy`, and is not refused for the failed logins of the deleted one.
+
+If `--user-password` is provided, the user can authenticate to the management API for self-service operations. A default self-service policy is automatically attached, allowing the user to create and delete their own access keys and change their own password.
 
 ### Access Keys
 
+IAM users create their own access keys by authenticating with `account_id/user_name:password`. When authenticating as an IAM user, `--account-id` and `--user-name` are inferred automatically. The secret key is shown once and cannot be retrieved later.
+
 ```bash
-# Create (self-service or admin)
+# Create (self-service: account_id and user_name inferred from --user)
 ./target/release/extenddb manage --user 123456789012/alice --password secret \
+    create-access-key
+
+# Create (admin, on behalf of any user)
+./target/release/extenddb manage --user admin --password <pw> \
     create-access-key --account-id 123456789012 --user-name alice
 
 # List
@@ -440,7 +508,12 @@ Account IDs must be 12-digit numeric strings (matching AWS format). If `--accoun
     --secret-access-key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY --yes
 ```
 
-Access key prefixes: `AKIAEXTENDDB` (long-lived), `ASIAEXTENDDB` (temporary/AssumeRole).
+Generated access keys carry ExtendDB-specific prefixes that distinguish them from AWS credentials:
+- Long-lived keys: `AKIAEXTENDDB` + 8 random chars (20 total)
+- Temporary credentials (AssumeRole): `ASIAEXTENDDB` + 8 random chars (20 total)
+- Secret keys: `extenddb` + 32 random chars (40 total)
+
+`import-access-key` imports AWS credentials (or any AKIA* key) into ExtendDB. This enables the "change only the endpoint URL" workflow: the same credentials work against ExtendDB and the DynamoDB service. Both `--secret-access-key` and `--yes` are required. `--secret-access-key` and `--password` are visible in `ps` output and shell history; for sensitive environments, set the password with `read -rs EXTENDDB_PASSWORD && export EXTENDDB_PASSWORD` and leave out `--password`. `--secret-access-key` has no environment variable. Credential import is gated by the `allow_credential_import` runtime setting (default: `false`; see [Runtime Settings](#runtime-settings)): enable it before the first import, as above, and set it back to `false` to refuse further imports. Keys already imported keep working. Credential import is not audit-logged (see [Audit Logging](#audit-logging)).
 
 ### Groups
 
@@ -459,10 +532,16 @@ Access key prefixes: `AKIAEXTENDDB` (long-lived), `ASIAEXTENDDB` (temporary/Assu
     remove-group-member --account-id 123456789012 \
     --group-name developers --user-name alice
 
+# List
+./target/release/extenddb manage --user admin --password <pw> \
+    list-groups --account-id 123456789012
+
 # Delete (also removes its policies and memberships)
 ./target/release/extenddb manage --user admin --password <pw> \
     delete-group --account-id 123456789012 --group-name developers
 ```
+
+A group created later with the same name starts with no policies and no members.
 
 ### Roles
 
@@ -477,9 +556,13 @@ Access key prefixes: `AKIAEXTENDDB` (long-lived), `ASIAEXTENDDB` (temporary/Assu
         "Principal": {
           "AWS": "arn:aws:iam::123456789012:user/alice"
         },
-        "Action": "sts:AssumeRole"
+        "Action": ["sts:AssumeRole", "sts:TagSession"]
       }]
     }'
+
+# List
+./target/release/extenddb manage --user admin --password <pw> \
+    list-roles --account-id 123456789012
 
 # Assume role (generates temporary ASIA* credentials)
 ./target/release/extenddb manage --user admin --password <pw> \
@@ -487,10 +570,31 @@ Access key prefixes: `AKIAEXTENDDB` (long-lived), `ASIAEXTENDDB` (temporary/Assu
     --caller-arn arn:aws:iam::123456789012:user/alice \
     --session-name test-session
 
+# Assume role with optional session tags, session policy and duration
+# (--duration-seconds defaults to 3600)
+./target/release/extenddb manage --user admin --password <pw> \
+    assume-role --account-id 123456789012 --role-name data-reader \
+    --caller-arn arn:aws:iam::123456789012:user/alice \
+    --session-name test-session \
+    --session-tags '{"Project":"Alpha"}' \
+    --session-policy '{
+      "Version": "2012-10-17",
+      "Statement": [{
+        "Effect": "Allow",
+        "Action": "dynamodb:GetItem",
+        "Resource": "*"
+      }]
+    }' \
+    --duration-seconds 1800
+
 # Delete (also removes its policies, boundary, tags and sessions)
 ./target/release/extenddb manage --user admin --password <pw> \
     delete-role --account-id 123456789012 --role-name data-reader
 ```
+
+The trust policy must allow the caller ARN for `assume-role` to succeed.
+
+Deleting a role also removes its inline policies, permissions boundary, tags and sessions: credentials issued by `assume-role` stop working. A role created later with the same name starts with none of them.
 
 #### What a trust-policy Deny matches
 
@@ -500,8 +604,9 @@ considered, and with no matching `Allow` assumption is implicitly denied. The
 decision is made for each STS action the call exercises: `sts:AssumeRole`
 always, and `sts:TagSession` as well when the call passes session tags. Passing
 session tags to a role whose trust policy does not allow `sts:TagSession` is
-denied. ExtendDB does not implement source identity, so `sts:SetSourceIdentity`
-is never part of the decision.
+denied with 403 `Caller is not authorized to assume this role`. ExtendDB does
+not implement source identity, so `sts:SetSourceIdentity` is never part of the
+decision.
 
 A statement matches when its `Principal` matches the caller, its `Action` (or
 `NotAction`) covers the action, and all `Condition` blocks pass. `Effect` is
@@ -597,7 +702,28 @@ or `IAM role not found`), as IAM answers `NoSuchEntity`.
         "Resource": "*"
       }]
     }'
+
+# List policies
+./target/release/extenddb manage --user admin --password <pw> \
+    list-user-policies --account-id 123456789012 --user-name alice
+./target/release/extenddb manage --user admin --password <pw> \
+    list-group-policies --account-id 123456789012 --group-name developers
+./target/release/extenddb manage --user admin --password <pw> \
+    list-role-policies --account-id 123456789012 --role-name data-reader
+
+# Delete policies
+./target/release/extenddb manage --user admin --password <pw> \
+    delete-user-policy --account-id 123456789012 \
+    --user-name alice --policy-name ReadOnly
+./target/release/extenddb manage --user admin --password <pw> \
+    delete-group-policy --account-id 123456789012 \
+    --group-name developers --policy-name FullAccess
+./target/release/extenddb manage --user admin --password <pw> \
+    delete-role-policy --account-id 123456789012 \
+    --role-name data-reader --policy-name ReadOnly
 ```
+
+The policy document must be valid JSON with `Version` and `Statement` fields. `put-*-policy` creates or replaces the named policy.
 
 #### Condition keys in identity policies
 
@@ -722,7 +848,7 @@ DynamoDB. The `Resource` element of a policy is matched field by field, and a
 | GetRecords | the stream the shard iterator reads |
 | ListStreams | `table/<name>/stream/*` when a table is named, else `table/*/stream/*` |
 | DescribeBackup, DeleteBackup | the `BackupArn` |
-| CreateBackup, DescribeContinuousBackups, UpdateContinuousBackups | `table/<name>` (an `UpdateContinuousBackups` that enables point-in-time recovery is refused before authorization) |
+| CreateBackup, DescribeContinuousBackups, UpdateContinuousBackups | `table/<name>` |
 | ExportTableToPointInTime | the source `table/<name>` |
 | ImportTable | the new `table/<name>` |
 | RestoreTableFromBackup | the backup ARN, plus Scan, Query, GetItem, PutItem, UpdateItem, DeleteItem and BatchWriteItem on the target `table/<name>` |
@@ -929,6 +1055,27 @@ deny `dynamodb:PutItem` on it instead.
 # Delete boundary
 ./target/release/extenddb manage --user admin --password <pw> \
     delete-user-boundary --account-id 123456789012 --user-name alice
+
+# Set role boundary
+./target/release/extenddb manage --user admin --password <pw> \
+    set-role-boundary --account-id 123456789012 \
+    --role-name data-reader \
+    --policy-document '{
+      "Version": "2012-10-17",
+      "Statement": [{
+        "Effect": "Allow",
+        "Action": "dynamodb:GetItem",
+        "Resource": "*"
+      }]
+    }'
+
+# Get role boundary
+./target/release/extenddb manage --user admin --password <pw> \
+    get-role-boundary --account-id 123456789012 --role-name data-reader
+
+# Delete role boundary
+./target/release/extenddb manage --user admin --password <pw> \
+    delete-role-boundary --account-id 123456789012 --role-name data-reader
 ```
 
 ### Tags
@@ -946,6 +1093,37 @@ deny `dynamodb:PutItem` on it instead.
 # Untag
 ./target/release/extenddb manage --user admin --password <pw> \
     untag-user --account-id 123456789012 --user-name alice --tag-keys Department
+
+# Tag a role
+./target/release/extenddb manage --user admin --password <pw> \
+    tag-role --account-id 123456789012 --role-name data-reader \
+    --tags '[{"key":"Team","value":"Backend"}]'
+
+# List role tags
+./target/release/extenddb manage --user admin --password <pw> \
+    list-role-tags --account-id 123456789012 --role-name data-reader
+
+# Untag a role
+./target/release/extenddb manage --user admin --password <pw> \
+    untag-role --account-id 123456789012 --role-name data-reader --tag-keys Team
+```
+
+### Cache Invalidation
+
+`manage cache invalidate` is an admin-only break-glass path that evicts entries from the in-memory authorization caches described in the `[auth.cache]` configuration section above. Use it when a change made outside the management API (a direct catalog write, or a mutation on another instance) must take effect before `ttl_seconds` elapses. Scopes: `all` (requires `--yes`), `account`, `credential`, `user`, `role`, `group-members`, `table-key-info` and `resource-tags`; `cache invalidate --help` lists the flags each one takes.
+
+```bash
+# One credential
+./target/release/extenddb manage --user admin --password <pw> \
+    cache invalidate credential --access-key-id AKIAEXTENDDB...
+
+# Everything cached about a user
+./target/release/extenddb manage --user admin --password <pw> \
+    cache invalidate user --account-id 123456789012 --user-name alice
+
+# Every cache (global flush)
+./target/release/extenddb manage --user admin --password <pw> \
+    cache invalidate all --yes
 ```
 
 ## Encryption Key
@@ -1102,15 +1280,21 @@ rm conn.txt
 
 ### Memory locking
 
-The server keeps the key that opens stored secrets and the cached SigV4 signing keys in the locked key store: memory that stays out of swap and out of core dumps. On Linux it uses `memfd_secret` where the kernel offers it (enabled by default since Linux 6.5), and otherwise an anonymous mapping locked with `mlock` and marked `MADV_DONTDUMP` and `MADV_WIPEONFORK`. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. The store's size follows `[auth.cache] max_entries`: two 32-byte slots per entry, so the default 10,000 entries need 640,000 bytes, plus one 32-byte buffer per runtime worker thread.
+The server keeps the key that opens stored secrets and the cached SigV4 signing keys in the locked key store: memory that stays out of swap and out of core dumps. On Linux it uses `memfd_secret` where the kernel offers it (enabled by default since Linux 6.5) and the memlock limit covers its pages. Otherwise it uses an anonymous mapping locked with `mlock` and marked `MADV_DONTDUMP` and `MADV_WIPEONFORK`. `memfd_secret` also needs `/dev/zero` readable at startup. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. The store's size follows `[auth.cache] max_entries`: two 32-byte slots per entry, so the default 10,000 entries need 640,000 bytes, plus one 32-byte buffer per runtime worker thread.
 
-The kernel's default memlock limit is 8 MiB on kernel 5.16 and later, and 64 KiB before. Hosts on an older kernel, for example RHEL 9 and Amazon Linux 2, need `LimitMEMLOCK=16M` in the unit, `--ulimit memlock=` in Docker, or a smaller `max_entries`. When locking fails under a configuration that sets `key_file`, startup refuses, names the limit it needs and both fixes; `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. Without `key_file` the server warns and starts.
+The kernel's default memlock limit is 8 MiB on kernel 5.16 and later, and 64 KiB before. Hosts on an older kernel, for example RHEL 9 and Amazon Linux 2, need `LimitMEMLOCK=16M` in the unit, `--ulimit memlock=` in Docker, or a smaller `max_entries`. When locking fails under a configuration that sets `key_file`, startup refuses, names the limit it needs and both fixes; `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. Without `key_file` the server warns and starts. A store that does not fit in the address space, or that the machine cannot allocate in locked or in ordinary memory, is refused whatever `require_locked_memory` says; the message names `[auth.cache] max_entries`.
+
+The change "mm/secretmem: properly account locked pages" (upstream commit 97d34aa65c29) is in Linux 7.3, and stable and distribution kernels carry it as a backport. Kernels with it count `memfd_secret` pages per user. The stores of one user's processes add up, and the limit of the process that touches a page applies. `CAP_IPC_LOCK` does not lift that limit. Containers of one uid on one host without a user namespace count as one user. When the total would exceed the limit, the store uses locked pages (`key_store=locked pages`), which count per process. To keep `memfd_secret`, set each process's memlock limit to at least the sum of that user's stores on the host.
 
 Core dumps stay on: `MADV_DONTDUMP` keeps the core and excludes the key pages, so a crash can still be diagnosed. An operator who wants no core at all sets `LimitCORE=0` in the unit. On macOS the store uses `mlock` with no per-range core exclusion, and on Windows `VirtualLock`.
 
 ## Web Console
 
 The management web console is served at `/console/` on the same port as the DynamoDB API. It requires `auth.provider = "builtin"`.
+
+### Accessing the console
+
+Navigate to `https://127.0.0.1:18443/console/` in your browser (adjust the host and port to match your `extenddb.toml` configuration). Accept the self-signed certificate warning on first visit.
 
 ### Features
 
@@ -1126,10 +1310,12 @@ The management web console is served at `/console/` on the same port as the Dyna
 
 ### Authentication
 
-- Admin users: enter username and password
+- Admin users: enter username and password (the credentials printed during `extenddb init`)
 - IAM users: enter `account_id/user_name` as username, console password as password
 
-Sessions end 8 hours after login. Click "Logout" to end immediately. Deleting an admin or IAM user, or changing its password, ends its console sessions on every server at their next request.
+Admin users have full access to all management operations. IAM users open their own user page, which lists their access keys, and create and delete their own access keys there. These are the access key reads and writes the management API gives an IAM user. The console has no form to change the password or import a key.
+
+Sessions end 8 hours after login. Click "Logout" to end a session immediately. Deleting an admin or IAM user, or changing its password, ends its console sessions on every server at their next request.
 
 ## Monitoring
 
@@ -1172,10 +1358,17 @@ The server logs some management operations, and the settings changes made throug
 
 ```bash
 # View audit entries
+# Linux
 journalctl -t extenddb | grep 'extenddb::audit'
+
+# macOS
+log show --predicate 'processImagePath ENDSWITH "extenddb"' --last 1d | grep 'extenddb::audit'
+
+# Docker Compose (--foreground)
+docker compose logs extenddb | grep 'extenddb::audit'
 ```
 
-Targets: `extenddb::audit::manage` (some management operations), `extenddb::audit::settings` (settings changes made through the management API).
+Targets: `extenddb::audit::manage` (some management operations), `extenddb::audit::settings` (settings changes made through the management API). Secrets (passwords, secret keys) are never included in audit log entries.
 
 ### Metrics
 
@@ -1184,9 +1377,9 @@ Targets: `extenddb::audit::manage` (some management operations), `extenddb::audi
 curl --cacert ~/.extenddb/tls/cert.pem -u admin:<pw> https://127.0.0.1:18443/metrics
 ```
 
-JSON metrics endpoint with DynamoDB CloudWatch-style metric names and dimensions. The response shape is `{ metrics, buckets, segments, source }`. See `docs/design/06-component-server.md` §7.2 for the full schema and metric list.
+JSON metrics endpoint with DynamoDB CloudWatch-style metric names and dimensions. The response shape is `{ metrics, buckets, segments, source }`. See the [server component design](../design/06-component-server.md) section 7.2 for the full schema and metric list.
 
-### Health Check
+### Health Check Endpoint
 
 ```bash
 curl --cacert ~/.extenddb/tls/cert.pem https://127.0.0.1:18443/health
@@ -1247,7 +1440,7 @@ Check that PostgreSQL is running and the connection string in `extenddb.toml` is
 
 **The catalog has pending migrations, or is ahead of the binary:**
 
-On PostgreSQL, SQLite, Cassandra and MongoDB, `serve` reads the catalog's migration status before it opens the engine and refuses a catalog it cannot serve, printing the status and the command that resolves it. A catalog with pending migrations exits 3, for example `the catalog is at migration 11, and ExtendDB <release> needs migration 12`, followed by the pending migrations and `extenddb migrate --config extenddb.toml --yes`. A catalog that a newer release migrated with a breaking migration exits 4 and names that release's migrations; upgrade the binary rather than the catalog. The [Upgrade Manual](07-upgrade-manual.md#the-catalog-status) lists every status with its exit code and the stop / migrate / start sequence.
+On PostgreSQL, SQLite, Cassandra and MongoDB, `serve` reads the catalog's migration status before it opens the engine and refuses a catalog it cannot serve, printing the status and the command that resolves it. A catalog with pending migrations exits 3, for example `the catalog is at migration 11, and ExtendDB <release> needs migration 12`, followed by the pending migrations, `extenddb migrate --config extenddb.toml --yes` and `or start this server with --migrate`. Under `[server] catalog_upgrade = "apply"`, or started with `--migrate`, the server applies the pending migrations and serves. A catalog that a newer release migrated with a breaking migration exits 4 and names that release's migrations; upgrade the binary rather than the catalog. The [Upgrade Manual](07-upgrade-manual.md#the-catalog-status) lists every status with its exit code and the stop / migrate / start sequence.
 
 ### Authentication Errors
 
@@ -1284,6 +1477,59 @@ Table backups (`CreateBackup`) hold one table's items and definition; they do no
 | MongoDB | `extenddb_catalog` and `extenddb_data`, fixed names |
 | Cassandra | The catalog keyspace `<keyspace_prefix>_catalog` and one keyspace per account, `<keyspace_prefix>_account_<account id>` (`keyspace_prefix` defaults to `extenddb`) |
 
+Where a step in this entry needs the server stopped, confirm the stop before the step touches a file or a database. `extenddb stop` reads the PID file `<run_dir>/extenddb-<port>.pid` that the daemon writes, with the `run_dir` and port of its `--config` file. `--port` gives another port, and without a config file that it can read, the port is 18443. So it stops nothing and exits 1 for a server started with `serve --foreground` without `--write-pid-file`, which writes no PID file. With the config file of another server, it stops that server. Stop the server through whatever runs it: `sudo systemctl stop extenddb` for the Deployment Guide's systemd unit, the container runtime for a container, otherwise `extenddb stop --config /path/to/extenddb.toml`. Start it again the same way at the end of the procedure. `extenddb status` sees only the listener. The server closes its listener when its shutdown starts. It then keeps its database open for up to 76 s while it drains requests, backup jobs and workers. So go on only when the command below exits 0 and the SQLite or PostgreSQL command further below also exits 0. The command below exits 0 only when `extenddb status` reports that nothing listens on the port:
+
+```bash
+# Confirm the stop: exits 0 only when nothing listens on the port
+{ extenddb status --config /path/to/extenddb.toml || true; } | grep 'is not running' >/dev/null
+```
+
+Give the config file as an absolute path: a relative path names another file when the command runs from another directory. `extenddb status` connects to 127.0.0.1 on the port that the config file and the `EXTENDDB__` variables of your shell give. It reports `is not running` for a server that listens on another port. Such a server can be one started with `--port`, one whose `EXTENDDB__SERVER__PORT` variable your shell does not have, or a container that publishes another port. Run `extenddb status` in the server's environment, or give the server's port with `--port`, which `extenddb stop` and `extenddb status` both take. For a server whose `bind_addr` is another address, also confirm the stop through whatever runs the server.
+
+On SQLite, a running server holds an exclusive lock on the file `<database>.lock` beside the database, whatever its port, and `migrate --yes` holds the same lock. A server creates the file when it first starts and leaves it in place. On Linux, the command below waits up to 90 s for the lock and exits 0 once no ExtendDB process holds it. It exits 1 when the wait ends with the lock still held, and when the path names no lock file: check the path then.
+
+```bash
+# On SQLite: exits 0 once the lock file exists and no ExtendDB process holds its lock
+test -e /path/to/extenddb.sqlite.lock && flock -w 90 /path/to/extenddb.sqlite.lock true
+```
+
+On PostgreSQL, the query below counts the sessions of the application role on either database. This count covers servers on other hosts and servers that `extenddb status` cannot see. The block repeats it for up to 90 s. It exits 1 at once when `psql` fails, and after 90 s unless the count reaches `0`. Go on only when it exits 0. The query names the default databases and role. Put in the catalog database and the role that the config file's `[storage.postgres] connection_string` names, and the data database that the catalog's `data_database_name` setting names (the table above):
+
+```bash
+# The default names: the catalog database, the data database, the application role
+(
+n=; for i in $(seq 90); do
+  n=$(psql -At -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('extenddb_catalog', 'extenddb') AND usename = 'extenddb'" postgres) || exit 1
+  [ "$n" = 0 ] && break; sleep 1
+done
+[ "$n" = 0 ] || { echo 'database sessions still open after 90 s' >&2; exit 1; }
+)
+```
+
+On SQLite, `VACUUM INTO` copies the database while the server runs. It reads the database in one read transaction and writes a new database file with no `-wal` or `-shm` file. The copy holds the writes committed before its read transaction began, a few milliseconds after the command starts, and the server keeps serving reads and writes while it runs: on a 284 MB database the copy took 2.0 s, with a client making about 100 writes a second. `.timeout 5000` sets the shell's busy timeout (its help reads `Try opening locked tables for MS milliseconds`), so the command waits for a lock instead of failing at once. On SQLite the catalog is the database file, so keep the copy readable by its owner alone: under umask 022 `VACUUM INTO` creates a file with mode 0644, which every local user can read, and under `umask 077` with mode 0600. The commands keep each copy in a directory of its own under `/path/to/copies`, in a file named `extenddb.sqlite` like the database:
+
+```bash
+# Copy while the server runs
+umask 077
+d=/path/to/copies/$(date +%Y%m%d%H%M%S)
+mkdir -p "$d"
+sqlite3 -cmd ".timeout 5000" /path/to/extenddb.sqlite "VACUUM INTO '$d/extenddb.sqlite'"
+```
+
+SQLite's release history dates `VACUUM INTO` to version 3.27.0; the commands here were run with sqlite3 3.46.0, and the sqlite3 3.7.17 shell rejects it (`Error: near "INTO": syntax error`). Do not use the sqlite3 `.backup` command while the server takes writes. The shell copies 100 pages at a time through SQLite's online backup API, which the SQLite documentation says starts again from the first page when another connection writes to the database between two steps: with the client making about 100 writes a second to the 284 MB database, `.backup` had not finished after 300 s.
+
+A copy of the database holds the catalog's records of the table backups (`CreateBackup`) that a backup store holds. With no `[backup.store]` section, a SQLite server keeps those backups in the `backups` directory beside the database, so copy that directory with the database. A copy restored in another directory lists those backups and refuses to restore them, with `Backup <arn> is in a backup store other than the one this server is configured with`. For that case, see [Moving a store to a new root](14-backup-and-restore.md#moving-a-store-to-a-new-root).
+
+Before the copied files go in place (the SQLite row above), copy them into a work directory beside the database and check them there with `PRAGMA integrity_check`. The check reads the structure of the file's pages. It does not find writes that are missing from a copy. A database file copied without its `-wal` file can print `ok` and still lack the writes that only the `-wal` file held. So copy the database file with its `-wal` and `-shm` files, with the server stopped, or take the `VACUUM INTO` copy above, which is one file. The check writes a copied `-wal` file into the database file and removes it. So a copy taken with the server stopped goes into place as one file. Put the files in place only when the check prints `ok`:
+
+```bash
+# Check a copy before it goes in place
+mkdir /path/to/restore-new
+cp -p /path/to/copies/<copy>/extenddb.sqlite* /path/to/restore-new/
+sqlite3 /path/to/restore-new/extenddb.sqlite 'PRAGMA integrity_check'
+# ok
+```
+
 On PostgreSQL the catalog and data databases are one copy: dump both with every server of the catalog stopped, or, to back up without stopping the server, take a base backup (`pg_basebackup`) of the PostgreSQL server that holds both. Each `pg_dump` takes its own snapshot of one database, so two dumps taken while a server runs disagree when a table is created or deleted between them. Without `[auth.encryption] key_file`, the catalog dump holds the encryption key and the application role's password (in the `data_database_connection_string` setting); with a KEK file, it holds the wrapped data encryption key and that row encrypted, which open only with the KEK (the [Encryption Key](#encryption-key) section). In either case create both files readable by their owner alone, with `umask 077`. With the default names:
 
 ```bash
@@ -1311,12 +1557,42 @@ psql -c 'DROP DATABASE extenddb_catalog_before_restore' -c 'DROP DATABASE extend
 
 On a new PostgreSQL server (the old one lost with its databases) create the application role first: a dump holds no roles, and without it `createdb -O extenddb` fails, `role "extenddb" does not exist`. Give it the password that the catalog dump's `data_database_connection_string` row carries (`postgresql://extenddb:<password>@<host>:<port>/extenddb`), the one the config file's `[storage.postgres] connection_string` names as well: `psql -c "CREATE USER extenddb WITH PASSWORD '<password>'" postgres`. In a catalog with a key ring that row is encrypted and the dump no longer gives the password; take it from the config file's `connection_string`, which names the same role. That row also records the data database's host and port, and the server connects to the data database there. On a server at another address, point the config file's `connection_string` at it and, after the restore and before the server starts, set the row. For a catalog without a key ring (no `[auth.encryption] key_file`): `psql -c "UPDATE settings SET value = 'postgresql://extenddb:<password>@<new host>:<new port>/extenddb' WHERE key = 'data_database_connection_string'" extenddb_catalog`. For a catalog with a key ring, the row is encrypted under the data encryption key, so write it with `extenddb encryption-key set-data-connection`, which reads the new string on standard input and needs the KEK file on the new host (the [Encryption Key](#encryption-key) section). Without that the server connects to the old address: it fails to start once nothing answers there, and while the old server still answers, the tables created then keep their items in the old server's data database while the new catalog lists them.
 
+The base backup steps below cover a PostgreSQL server whose only tablespaces are `pg_default` and `pg_global`, the two that every server has. Before the backup, run `psql -At -c 'SELECT spcname FROM pg_tablespace' postgres`. Go on only when it prints those two names and no other. For each other tablespace, `pg_basebackup -Ft` writes one more tar, named after the tablespace's object identifier (OID), and the restore below extracts only `base.tar`. The restored server links each other tablespace to its directory at the time of the backup. Where that directory is gone, its databases and tables do not come back. Where that directory remains, the server opens the files in it as they are now. On a server with another tablespace, use the dumps above, or follow PostgreSQL's own procedure, which extracts each tar into its tablespace's directory.
+
+To back up without stopping the server, take a base backup. `init` creates both databases on one PostgreSQL server, and `pg_basebackup` copies that server as of one instant, so the two databases in the copy agree. The archive holds every database and role of that PostgreSQL server, with the write-ahead log that makes them consistent. It also holds the configuration files in the server's data directory: `postgresql.conf`, `postgresql.auto.conf`, `pg_hba.conf` and `pg_ident.conf`. A 147 MB archive took 3.0 s while a client wrote. The archive holds the catalog, so create it readable by its owner alone. The command writes `base.tar` and `backup_manifest` into a new directory. Go on only when it exits 0: a refused backup exits 1 and leaves no directory.
+
+```bash
+# Base backup, while the server runs, as a role with the REPLICATION attribute
+umask 077
+pg_basebackup -D /path/to/base-backups/$(date +%Y%m%d%H%M%S) -Ft -X fetch -c fast
+```
+
+To restore it, replace the data directory of the PostgreSQL server with the archive. This replaces every database and role of that server, and the configuration files in its data directory. Choose it only when you want all of them back. Stop the ExtendDB server and then the PostgreSQL server. Run the commands below as the operating-system user that runs PostgreSQL, on a PostgreSQL server of the same major version:
+
+```bash
+# Restore a base backup, with the ExtendDB server and the PostgreSQL server stopped
+mv /path/to/pgdata /path/to/pgdata.before-restore
+mkdir -m 0700 /path/to/pgdata
+tar -xf /path/to/base-backups/<backup>/base.tar -C /path/to/pgdata
+# Start PostgreSQL, then the ExtendDB server, and read every table
+```
+
+`/path/to/pgdata` is the server's data directory (`SHOW data_directory`). At its start PostgreSQL replays the write-ahead log of the archive, logs `consistent recovery state reached`, and accepts connections. Keep `/path/to/pgdata.before-restore` until the restored server has read every table.
+
+The PostgreSQL documentation for `pg_basebackup` sets these requirements:
+
+- The role that runs it is a superuser or has the `REPLICATION` attribute.
+- The server's `wal_level` is `replica` (the default) or `logical`.
+- `max_wal_senders` leaves a WAL sender free for the backup. The default is 10.
+- `pg_hba.conf` allows a replication connection from your host. A line for database `all` does not match a replication connection; it needs `replication` in the database column. The `pgvector/pgvector:pg16` image allows replication connections from the loopback address only: a connection from the container's own non-loopback address failed with `no pg_hba.conf entry for replication connection from host`, and worked once a `host replication all <address>/32 scram-sha-256` line was added and the server reloaded its configuration.
+- With `-X fetch`, the server must still hold all the write-ahead log written during the backup when the backup ends, or the backup fails and is unusable. Set `wal_keep_size` high enough for the log the server writes while the backup runs.
+
 ---
 
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

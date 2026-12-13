@@ -32,8 +32,11 @@
 //!   index update of a switch to PROVISIONED) is refused as not yet
 //!   supported, as before this rule existed.
 //!
-//! A `Create` has a valid name, a key schema of defined attributes, and (when
-//! given) a throughput of at least 1 unit each; a `Delete` has a valid name.
+//! A `Create` has a valid name, (when given) a throughput of at least 1 unit
+//! each, and the key schema [`crate::gsi_create_keys`] checks; a `Delete` has
+//! a valid name.
+
+use std::collections::HashSet;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{BillingMode, BillingModeSummary, UpdateTableInput};
@@ -138,29 +141,22 @@ pub(crate) fn pay_per_request_after(
     }
 }
 
-/// `validate_index_name` with the pattern clause located at the update's
-/// member path, as the service reports it (measured 2026-10-24). The length
-/// clauses keep the bare `indexName` location, which is not measured for
-/// UpdateTable.
+/// `validate_index_name` at the member path of an `action` (`create`,
+/// `update` or `delete`) in element `position` (0-based) of
+/// `GlobalSecondaryIndexUpdates`, as the service reports each clause
+/// (measured 2026-10-24 and 2026-11-18).
 fn validate_update_index_name(
     name: &str,
     position: usize,
     action: &str,
 ) -> Result<(), DynamoDbError> {
-    match extenddb_core::validation::validate_index_name(name) {
-        Err(DynamoDbError::ValidationException(m))
-            if m.contains("' at 'indexName' ") && m.contains("regular expression pattern") =>
-        {
-            Err(DynamoDbError::ValidationException(m.replace(
-                "' at 'indexName' ",
-                &format!(
-                    "' at 'globalSecondaryIndexUpdates.{}.member.{action}.indexName' ",
-                    position + 1
-                ),
-            )))
-        }
-        other => other,
-    }
+    extenddb_core::validation::validate_index_name(
+        name,
+        &format!(
+            "globalSecondaryIndexUpdates.{}.member.{action}.indexName",
+            position + 1
+        ),
+    )
 }
 
 /// Apply the element rules to `input`.
@@ -173,12 +169,34 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
     let Some(updates) = &input.global_secondary_index_updates else {
         return Ok(());
     };
+    // The member rules of every element come first, before any other rule of
+    // any element (measured 2026-12-09): an index name, a Create's throughput
+    // minimum and an empty Create key schema in a later element answer before
+    // an earlier element's two actions, undefined key or key schema length,
+    // and before the per-index rule.
+    for (position, update) in updates.iter().enumerate() {
+        if let Some(create) = &update.create {
+            validate_update_index_name(&create.index_name, position, "create")?;
+            extenddb_core::validation::validate_index_throughput_minimum(
+                &create.index_name,
+                create.provisioned_throughput.as_ref(),
+            )?;
+            crate::gsi_create_keys::refuse_empty_key_schema(create)?;
+        }
+        if let Some(upd) = &update.update {
+            validate_update_index_name(&upd.index_name, position, "update")?;
+        }
+        if let Some(delete) = &update.delete {
+            validate_update_index_name(&delete.index_name, position, "delete")?;
+        }
+    }
     // Rows T3b and V3c: the per-index rule is applied to every name in every
     // element before any element is looked at on its own, so an element that
     // names one index twice (an Update and a Delete of `gsi`, row T3b) answers
     // it rather than the one-action rule; two actions on different indexes
-    // (rows V1a, V1b) pass this and reach the one-action rule below.
-    let mut seen: Vec<&str> = Vec::new();
+    // (rows V1a, V1b) pass this and reach the one-action rule below. The names
+    // are kept in a set, so the rule costs one probe per name.
+    let mut seen: HashSet<&str> = HashSet::new();
     for update in updates {
         for name in [
             update.create.as_ref().map(|c| c.index_name.as_str()),
@@ -188,15 +206,16 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
         .into_iter()
         .flatten()
         {
-            if seen.contains(&name) {
+            if !seen.insert(name) {
                 return Err(DynamoDbError::ValidationException(one_update_per_index(
                     name,
                 )));
             }
-            seen.push(name);
         }
     }
-    for (position, update) in updates.iter().enumerate() {
+    let mut defined =
+        crate::gsi_create_keys::DefinedNames::new(input.attribute_definitions.as_deref());
+    for update in updates {
         let actions = usize::from(update.create.is_some())
             + usize::from(update.update.is_some())
             + usize::from(update.delete.is_some());
@@ -218,52 +237,14 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
             // a throughput beside it is refused here, in every billing mode;
             // one without it is refused by [`refuse_bare_updates`] once the
             // table's billing mode is known.
-            extenddb_core::validation::validate_index_name(&upd.index_name)?;
             if upd.warm_throughput.is_some() && upd.carries_throughput() {
                 return Err(DynamoDbError::ValidationException(
                     index_warm_throughput_only_operation(&upd.index_name),
                 ));
             }
         }
-        // Create and Delete names are validated the way CreateTable does,
-        // except that the pattern clause carries the member's path (measured
-        // 2026-10-24: `globalSecondaryIndexUpdates.<n>.member.create.indexName`,
-        // 1-based). The path of an Update's name is not measured.
         if let Some(create) = &update.create {
-            validate_update_index_name(&create.index_name, position, "create")?;
-            extenddb_core::validation::validate_index_throughput_minimum(
-                &create.index_name,
-                create.provisioned_throughput.as_ref(),
-            )?;
-            if create.key_schema.is_empty() {
-                return Err(DynamoDbError::ValidationException(
-                    "One or more parameter values were invalid: KeySchema must not be empty for \
-                     GSI creation"
-                        .to_owned(),
-                ));
-            }
-            let attr_defs = input.attribute_definitions.as_deref().unwrap_or(&[]);
-            for ks in &create.key_schema {
-                if !attr_defs
-                    .iter()
-                    .any(|ad| ad.attribute_name == ks.attribute_name)
-                {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "One or more parameter values were invalid: Some index key attributes \
-                         are not defined in AttributeDefinitions. Keys: [{}], \
-                         AttributeDefinitions: [{}]",
-                        ks.attribute_name,
-                        attr_defs
-                            .iter()
-                            .map(|ad| ad.attribute_name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )));
-                }
-            }
-        }
-        if let Some(delete) = &update.delete {
-            validate_update_index_name(&delete.index_name, position, "delete")?;
+            crate::gsi_create_keys::validate_create_key_schema(create, &mut defined)?;
         }
     }
     Ok(())
@@ -536,34 +517,195 @@ mod tests {
         );
     }
 
+    /// A created index whose key attribute is not in AttributeDefinitions is
+    /// refused with the sentence the service picks by the member's shape
+    /// (measured 2026-10-25 and 2026-11-25): absent names the index, fewer
+    /// definitions than the index has keys has its own sentence, and
+    /// otherwise the sentence lists every key of the index and every
+    /// definition.
     #[test]
-    fn an_index_name_outside_the_pattern_is_reported_at_its_member_path() {
+    fn a_created_gsi_on_an_undefined_key_attribute_is_refused_by_member_shape() {
+        const FEWER: &str = "Invalid KeySchema: Some index key attribute have no definition";
+        const LISTED: &str = "One or more parameter values were invalid: Some index key \
+                              attributes are not defined in AttributeDefinitions. Keys: [r, g], \
+                              AttributeDefinitions: [r, pk]";
+        const ABSENT: &str = "One or more parameter values were invalid: AttributeDefinitions \
+                              is not specified for index: gix";
+        let input = |keys: [&str; 2], defs: Option<&str>| -> UpdateTableInput {
+            let mut v = serde_json::json!({
+                "TableName": "t",
+                "GlobalSecondaryIndexUpdates": [{ "Create": {
+                    "IndexName": "gix",
+                    "KeySchema": [
+                        { "AttributeName": keys[0], "KeyType": "HASH" },
+                        { "AttributeName": keys[1], "KeyType": "RANGE" },
+                    ],
+                    "Projection": { "ProjectionType": "ALL" },
+                }}],
+            });
+            if let Some(d) = defs {
+                v["AttributeDefinitions"] = d
+                    .split_whitespace()
+                    .map(|n| serde_json::json!({ "AttributeName": n, "AttributeType": "S" }))
+                    .collect();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        // Definitions as space-separated names; `None` leaves the member out.
         let cases = [
-            (
-                json!([create("g\u{0}2")]),
-                "globalSecondaryIndexUpdates.1.member.create.indexName",
-            ),
-            (
-                json!([
-                    { "Delete": { "IndexName": "gix" } },
-                    { "Delete": { "IndexName": "g\u{0}2" } },
-                ]),
-                "globalSecondaryIndexUpdates.2.member.delete.indexName",
-            ),
+            (["g", "r"], None, ABSENT),
+            (["g", "r"], Some(""), FEWER),
+            (["g", "r"], Some("g"), FEWER),
+            (["g", "r"], Some("other"), FEWER),
+            (["r", "g"], Some("r pk"), LISTED),
         ];
-        for (updates, path) in cases {
+        for (keys, defs, expected) in cases {
             assert_eq!(
-                message(validate_gsi_updates(&input(updates))),
-                format!(
-                    "1 validation error detected: Value 'g\u{0}2' at '{path}' failed to \
-                     satisfy constraint: Member must satisfy regular expression pattern: \
-                     [a-zA-Z0-9_.-]+"
-                ),
-                "{path}"
+                message(validate_gsi_updates(&input(keys, defs))),
+                expected,
+                "keys {keys:?}, definitions {defs:?}"
             );
         }
-        // A length fault keeps the bare location, which is not measured here.
-        let m = message(validate_gsi_updates(&input(json!([create("ab")]))));
-        assert!(m.contains("' at 'indexName' "), "{m}");
+        validate_gsi_updates(&input(["g", "r"], Some("g r"))).unwrap();
+    }
+
+    #[test]
+    fn a_key_schema_naming_one_attribute_twice_is_refused_before_the_definitions_are_read() {
+        // Rows of #1509, measured in us-east-1 on 2026-11-25.
+        let key =
+            |name: &str, key_type: &str| json!({ "AttributeName": name, "KeyType": key_type });
+        let rows = [
+            (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "y"]),
+            (vec![key("g", "HASH"), key("g", "HASH")], vec!["x", "x"]),
+            (
+                vec![key("a", "HASH"), key("b", "HASH"), key("a", "RANGE")],
+                vec!["pk", "a", "b"],
+            ),
+            (
+                vec![key("g", "HASH"), key("h", "HASH"), key("g", "RANGE")],
+                vec!["x", "y", "z"],
+            ),
+        ];
+        for (keys, definitions) in rows {
+            let mut c = create("gix");
+            c["Create"]["KeySchema"] = json!(keys);
+            let defined: Vec<Value> = definitions
+                .iter()
+                .map(|n| json!({ "AttributeName": n, "AttributeType": "S" }))
+                .collect();
+            let request: UpdateTableInput = serde_json::from_value(json!({
+                "TableName": "t",
+                "AttributeDefinitions": defined,
+                "GlobalSecondaryIndexUpdates": [c],
+            }))
+            .unwrap();
+            assert_eq!(
+                message(validate_gsi_updates(&request)),
+                extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE,
+                "{keys:?} {definitions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_name_with_too_few_definitions_gets_the_count_sentence() {
+        // Rows measured by a reviewer on 2026-12-08: `[g HASH, g HASH]` with
+        // `g` defined, with `[]`, and with no `AttributeDefinitions` at all.
+        let mut c = create("gix");
+        c["Create"]["KeySchema"] = json!([
+            { "AttributeName": "g", "KeyType": "HASH" },
+            { "AttributeName": "g", "KeyType": "HASH" },
+        ]);
+        for defined in [
+            json!([{ "AttributeName": "g", "AttributeType": "S" }]),
+            json!([]),
+        ] {
+            let request: UpdateTableInput = serde_json::from_value(json!({
+                "TableName": "t",
+                "AttributeDefinitions": defined,
+                "GlobalSecondaryIndexUpdates": [c.clone()],
+            }))
+            .unwrap();
+            assert_eq!(
+                message(validate_gsi_updates(&request)),
+                extenddb_core::validation::TOO_FEW_DEFINITIONS
+            );
+        }
+        let request: UpdateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [c],
+        }))
+        .unwrap();
+        assert_eq!(
+            message(validate_gsi_updates(&request)),
+            "One or more parameter values were invalid: AttributeDefinitions is not specified for index: gix"
+        );
+    }
+
+    #[test]
+    fn an_index_name_is_refused_at_its_member_path() {
+        // One clause per failed constraint, the length first. DynamoDB's
+        // answers were measured 2026-10-24 (the U+0000 rows), 2026-11-14
+        // (#1021, the emoji rows of Create) and 2026-11-18 (the rest), and
+        // list two clauses of one member in either order.
+        const SHORT: &str = "Member must have length greater than or equal to 3";
+        const LONG: &str = "Member must have length less than or equal to 255";
+        const PATTERN: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+        let update = |name: &str| {
+            json!({ "Update": {
+                "IndexName": name,
+                "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
+            }})
+        };
+        let delete = |name: &str| json!({ "Delete": { "IndexName": name } });
+        let emoji2 = "\u{1F600}".repeat(2);
+        let emoji128 = "\u{1F600}".repeat(128);
+        let a256 = "a".repeat(256);
+        // (1-based position of the element, its action, the name, the clauses)
+        let rows: [(usize, &str, &str, &[&str]); 17] = [
+            (1, "create", "g\u{0}2", &[PATTERN]),
+            (2, "delete", "g\u{0}2", &[PATTERN]),
+            (1, "create", &emoji2, &[SHORT, PATTERN]),
+            (1, "create", &emoji128, &[PATTERN]),
+            (1, "create", "ab", &[SHORT]),
+            (1, "create", &a256, &[LONG]),
+            (1, "create", "", &[SHORT, PATTERN]),
+            (1, "update", "ab", &[SHORT]),
+            (1, "update", &a256, &[LONG]),
+            (1, "update", &emoji2, &[SHORT, PATTERN]),
+            (1, "update", &emoji128, &[PATTERN]),
+            (1, "update", "", &[SHORT, PATTERN]),
+            (1, "delete", "ab", &[SHORT]),
+            (1, "delete", &a256, &[LONG]),
+            (1, "delete", &emoji2, &[SHORT, PATTERN]),
+            (1, "delete", &emoji128, &[PATTERN]),
+            (1, "delete", "", &[SHORT, PATTERN]),
+        ];
+        for (position, action, name, clauses) in rows {
+            let mut updates = vec![delete("gix"); position - 1];
+            updates.push(match action {
+                "create" => create(name),
+                "update" => update(name),
+                _ => delete(name),
+            });
+            let path = format!("globalSecondaryIndexUpdates.{position}.member.{action}.indexName");
+            let at =
+                |c: &str| format!("Value '{name}' at '{path}' failed to satisfy constraint: {c}");
+            let expected = match clauses {
+                [one] => format!("1 validation error detected: {}", at(one)),
+                [first, second] => format!(
+                    "2 validation errors detected: {}; {}",
+                    at(first),
+                    at(second)
+                ),
+                _ => unreachable!("{clauses:?}"),
+            };
+            assert_eq!(
+                message(validate_gsi_updates(&input(Value::Array(updates)))),
+                expected,
+                "{path}, {} characters",
+                name.chars().count()
+            );
+        }
     }
 }

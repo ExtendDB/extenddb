@@ -7,8 +7,10 @@
 //! request handling: classifying operations, extracting throughput from
 //! responses, and managing bucket lifecycle.
 
+use crate::leading_keys::{NumberForm, hash_attr, pk_from_map};
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::throttle::ThrottleManager;
+use extenddb_core::types::{ScalarAttributeType, TableKeyInfo};
 use serde_json::Value;
 
 /// Convert a `TableDescription` to a `TableThroughput` for throttle registration.
@@ -20,16 +22,7 @@ pub(crate) fn table_description_to_throughput(
         .as_ref()
         .is_some_and(|bms| bms.billing_mode == extenddb_core::types::BillingMode::PayPerRequest);
     if is_on_demand {
-        // A table whose OnDemandThroughput caps are set is sized by them; the
-        // service names that limit on a throttle (MaxOnDemandThroughputExceeded,
-        // measured 2026-10-24), so the manager must know which case it is.
-        match desc.on_demand_throughput.as_ref() {
-            Some(caps) => extenddb_core::throttle::TableThroughput::on_demand_capped(
-                caps.max_read_request_units,
-                caps.max_write_request_units,
-            ),
-            None => extenddb_core::throttle::TableThroughput::on_demand(),
-        }
+        extenddb_core::throttle::TableThroughput::on_demand()
     } else {
         extenddb_core::throttle::TableThroughput::provisioned(
             desc.provisioned_throughput.read_capacity_units,
@@ -52,6 +45,9 @@ pub(crate) fn classify_data_operation(operation: &str) -> (bool, bool) {
         _ => (false, false),
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Update throttle buckets after a successful table lifecycle operation.
 ///
@@ -97,14 +93,7 @@ fn extract_throughput_from_response(
         .is_some_and(|bm| bm == "PAY_PER_REQUEST");
 
     if is_on_demand {
-        // Caps set on the table size its buckets; see table_description_to_throughput.
-        return Some(match desc.get("OnDemandThroughput") {
-            Some(caps) => extenddb_core::throttle::TableThroughput::on_demand_capped(
-                caps.get("MaxReadRequestUnits").and_then(Value::as_i64),
-                caps.get("MaxWriteRequestUnits").and_then(Value::as_i64),
-            ),
-            None => extenddb_core::throttle::TableThroughput::on_demand(),
-        });
+        return Some(extenddb_core::throttle::TableThroughput::on_demand());
     }
 
     let pt = desc.get("ProvisionedThroughput")?;
@@ -118,16 +107,16 @@ fn extract_throughput_from_response(
 /// Record the throttle events of a batch whose entries a backend throttled.
 ///
 /// A backend throttle that leaves requests or keys unprocessed returns a 200
-/// that the server's own bucket never saw. CloudWatch counts each throttled
-/// entry of a batch as a read or write throttle event, and counts the batch
-/// in `ThrottledRequests` only when every entry was throttled, which answers
-/// the throttle error (`record_error_metrics` counts that one, and the
-/// handler records the entry counts from the request for that one). So this
-/// records one data point per table in `throttled_tables`
-/// (`DispatchMetrics::throttled_tables` on a 200, `batch_entry_counts` for
-/// the error), with the number of the table's throttled entries as its value,
-/// and the account and the table as the dimensions the bucket's own records
-/// carry. The response's
+/// that the server's own bucket never saw. CloudWatch counts the throttled
+/// entries of a batch as read or write throttle events (one per request of a
+/// `BatchWriteItem`; for a `BatchGetItem`, one per started 16 throttled keys
+/// of a table), and counts the batch in `ThrottledRequests` only when every
+/// entry was throttled, which answers the throttle error
+/// (`record_error_metrics` counts that one). So this records one data point
+/// per table in `throttled_tables` (`DispatchMetrics::throttled_tables` on a
+/// 200, what `extenddb_engine::dispatch_with_throttle_events` kept for the
+/// error), with the table's events as its value, and the account and the
+/// table as the dimensions the bucket's own records carry. The response's
 /// `UnprocessedItems` is no throttle count: it also holds requests deferred
 /// for a transient, conflict or connection failure.
 pub(crate) fn record_partial_batch_throttle(
@@ -154,48 +143,54 @@ pub(crate) fn record_partial_batch_throttle(
     }
 }
 
-/// The entries of a `BatchGetItem` or `BatchWriteItem` request per table, by
-/// the name the metrics carry (a table ARN reduced to its table name by
-/// `authz_resource::table_name_only`), and `None` for another operation or a
-/// request the engine will refuse. A batch whose every entry a
-/// backend throttled answers the throttle error alone, so its throttle events
-/// are counted from the request; the engine looked every table up before it
-/// could throttle, so each name here is a catalog name.
-pub(crate) fn batch_entry_counts(
-    operation: &str,
-    input: &Value,
-) -> Option<std::collections::BTreeMap<String, u32>> {
-    let mut counts = std::collections::BTreeMap::new();
-    for (sent, entry) in input.get("RequestItems")?.as_object()? {
-        let entries = match operation {
-            "BatchGetItem" => entry.get("Keys")?.as_array()?.len(),
-            "BatchWriteItem" => entry.as_array()?.len(),
-            _ => return None,
-        };
-        *counts
-            .entry(crate::authz_resource::table_name_only(sent))
-            .or_default() += u32::try_from(entries).ok()?;
-    }
-    Some(counts)
-}
-
 /// Extract the partition key value from a request body for per-partition throttling.
 ///
 /// For item-level operations (`GetItem`, `PutItem`, `DeleteItem`, `UpdateItem`),
-/// extracts the first attribute value from `Key` or `Item` as a string.
-/// Returns `None` for batch, transact, query, scan, and control-plane operations.
-pub(crate) fn extract_partition_value(input: &Value, operation: &str) -> Option<String> {
+/// reads the attribute that `key_info` names as the partition key from `Key`
+/// or `Item`, in the form `dynamodb:LeadingKeys` uses, so `10`, `10.0` and
+/// `1E1` name one partition. Returns `None` for batch, transact, query, scan,
+/// and control-plane operations, when the table or the value is unknown, and
+/// when the key attributes do not match the key schema's names and types, so
+/// the engine's ValidationException answers that request, not a throttle.
+pub(crate) fn extract_partition_value(
+    input: &Value,
+    operation: &str,
+    key_info: Option<&TableKeyInfo>,
+) -> Option<String> {
     let map = match operation {
         "GetItem" | "DeleteItem" | "UpdateItem" => input.get("Key")?,
         "PutItem" => input.get("Item")?,
         _ => return None,
     };
-    // The first key in the map is the partition key (DynamoDB key maps are ordered).
-    let obj = map.as_object()?;
-    let (_, type_val) = obj.iter().next()?;
-    let type_obj = type_val.as_object()?;
-    let (_, val) = type_obj.iter().next()?;
-    Some(val.as_str().unwrap_or_default().to_owned())
+    let key_info = key_info?;
+    let members = map.as_object()?;
+    // A JSON copy of the core crate's `validate_key_shape_only`
+    // (`validate_item_keys` for PutItem): the throttle runs before the engine
+    // parses the body.
+    let schema_matches = key_info.key_schema.iter().all(|e| {
+        let declared = key_info
+            .attribute_definitions
+            .iter()
+            .find(|d| d.attribute_name == e.attribute_name);
+        let tag = match declared.map(|d| d.attribute_type) {
+            Some(ScalarAttributeType::S) => "S",
+            Some(ScalarAttributeType::N) => "N",
+            Some(ScalarAttributeType::B) => "B",
+            None => return false,
+        };
+        members
+            .get(&e.attribute_name)
+            .and_then(Value::as_object)
+            .is_some_and(|v| v.len() == 1 && v.contains_key(tag))
+    });
+    if !schema_matches || (operation != "PutItem" && members.len() != key_info.key_schema.len()) {
+        return None;
+    }
+    pk_from_map(
+        map,
+        hash_attr(&key_info.key_schema)?,
+        NumberForm::Normalized,
+    )
 }
 
 /// The throttle error the service sends for a refusal by `cause` on a table
@@ -205,10 +200,12 @@ pub(crate) fn extract_partition_value(input: &Value, operation: &str) -> Option<
 /// provisioned table's own capacity gives `ProvisionedThroughputExceededException`
 /// with `Table{Read|Write}ProvisionedThroughputExceeded` on every read and
 /// write operation; a hot partition key on an on-demand table gives
-/// `ThrottlingException` with `TableWriteKeyRangeThroughputExceeded` on a
-/// write and no reasons list at all on a read; an on-demand table at its
-/// `OnDemandThroughput` caps gives `ThrottlingException` with the caps
-/// message and `Table{Read|Write}MaxOnDemandThroughputExceeded`. A hot key on a
+/// `ThrottlingException` with `Table{Read|Write}KeyRangeThroughputExceeded`
+/// on a write and on a `GetItem`, `BatchGetItem` or `TransactGetItems` read
+/// (the reads measured 2026-12-05), and no reasons list on a `Query`. The
+/// server reads a key only from the `Key` or `Item` of `GetItem`, `PutItem`,
+/// `UpdateItem` and `DeleteItem`. It never checks a `Query` or `Scan` against
+/// a key's bucket, so a hot-key `Query` is not refused here. A hot key on a
 /// provisioned table was captured once on 2026-10-20 (a `BatchWriteItem`):
 /// the provisioned class, the table message and
 /// `TableWriteKeyRangeThroughputExceeded`; the read form follows the
@@ -223,8 +220,8 @@ pub(crate) fn throttle_error(
     table_arn: &str,
 ) -> DynamoDbError {
     use extenddb_core::error::{
-        MAX_ON_DEMAND_THROUGHPUT_MESSAGE, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-        REQUEST_LIMIT_EXCEEDED_MESSAGE, THROTTLING_EXCEPTION_MESSAGE, ThrottlingReason,
+        PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
+        THROTTLING_EXCEPTION_MESSAGE, ThrottlingReason,
     };
     use extenddb_core::throttle::ThrottleCause;
     let op = if read { "Read" } else { "Write" };
@@ -235,40 +232,23 @@ pub(crate) fn throttle_error(
         }]
     };
     match cause {
-        ThrottleCause::Table {
-            on_demand: false, ..
-        } => DynamoDbError::provisioned_throughput_exceeded(
-            PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-            reason("ProvisionedThroughputExceeded"),
-        ),
+        ThrottleCause::Table { on_demand: false } => {
+            DynamoDbError::provisioned_throughput_exceeded(
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                reason("ProvisionedThroughputExceeded"),
+            )
+        }
         ThrottleCause::Partition { on_demand: false } => {
             DynamoDbError::provisioned_throughput_exceeded(
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
                 reason("KeyRangeThroughputExceeded"),
             )
         }
-        // A hot-key read on an on-demand table carries no reasons list
-        // (5,615 of 5,615 captures); the write form names the key range.
-        ThrottleCause::Partition { on_demand: true } if read => {
-            DynamoDbError::throttling(THROTTLING_EXCEPTION_MESSAGE, vec![])
-        }
         ThrottleCause::Partition { on_demand: true } => DynamoDbError::throttling(
             THROTTLING_EXCEPTION_MESSAGE,
             reason("KeyRangeThroughputExceeded"),
         ),
-        // `capped` is the refusing direction's own cap, so a table capped in
-        // one direction sends the default-ceiling body for the other.
-        ThrottleCause::Table {
-            on_demand: true,
-            capped: true,
-        } => DynamoDbError::throttling(
-            MAX_ON_DEMAND_THROUGHPUT_MESSAGE,
-            reason("MaxOnDemandThroughputExceeded"),
-        ),
-        ThrottleCause::Table {
-            on_demand: true,
-            capped: false,
-        } => {
+        ThrottleCause::Table { on_demand: true } => {
             DynamoDbError::throttling(THROTTLING_EXCEPTION_MESSAGE, reason("AccountLimitExceeded"))
         }
         ThrottleCause::Account => DynamoDbError::request_limit_exceeded(
@@ -279,93 +259,10 @@ pub(crate) fn throttle_error(
 }
 
 #[cfg(test)]
-mod extract_throughput_tests {
-    use extenddb_core::types::{
-        BillingMode, BillingModeSummary, OnDemandThroughput, TableDescription,
-    };
-    use serde_json::json;
-
-    use super::{extract_throughput_from_response, table_description_to_throughput};
-
-    fn on_demand_description(caps: Option<OnDemandThroughput>) -> TableDescription {
-        TableDescription {
-            billing_mode_summary: Some(BillingModeSummary {
-                billing_mode: BillingMode::PayPerRequest,
-                last_update_to_pay_per_request_date_time: None,
-            }),
-            on_demand_throughput: caps,
-            ..TableDescription::default()
-        }
-    }
-
-    // The typed path registers a table lazily after a restart; it reads the
-    // caps the same way the response-body path does.
-    #[test]
-    fn typed_on_demand_description_with_caps_is_sized_by_them() {
-        let t = table_description_to_throughput(&on_demand_description(Some(OnDemandThroughput {
-            max_read_request_units: Some(1),
-            max_write_request_units: Some(2),
-        })));
-        assert_eq!((t.rcu, t.wcu, t.on_demand), (1.0, 2.0, true));
-        assert!(t.read_capped && t.write_capped);
-    }
-
-    #[test]
-    fn typed_on_demand_description_without_caps_or_with_removed_caps_keeps_the_defaults() {
-        let defaults = extenddb_core::throttle::TableThroughput::on_demand();
-        for caps in [
-            None,
-            Some(OnDemandThroughput {
-                max_read_request_units: Some(-1),
-                max_write_request_units: None,
-            }),
-        ] {
-            let t = table_description_to_throughput(&on_demand_description(caps));
-            assert!(t.on_demand && !t.read_capped && !t.write_capped);
-            assert_eq!((t.rcu, t.wcu), (defaults.rcu, defaults.wcu));
-        }
-    }
-
-    #[test]
-    fn provisioned_description_gives_its_units() {
-        let t = extract_throughput_from_response(&json!({
-            "TableDescription": {"ProvisionedThroughput": {"ReadCapacityUnits": 7, "WriteCapacityUnits": 3}}
-        }))
-        .expect("throughput");
-        assert_eq!((t.rcu, t.wcu, t.on_demand), (7.0, 3.0, false));
-        assert!(!t.read_capped && !t.write_capped);
-    }
-
-    #[test]
-    fn on_demand_description_without_caps_gives_the_default_ceilings() {
-        let t = extract_throughput_from_response(&json!({
-            "Table": {"BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}}
-        }))
-        .expect("throughput");
-        assert!(t.on_demand && !t.read_capped && !t.write_capped);
-        let defaults = extenddb_core::throttle::TableThroughput::on_demand();
-        assert_eq!((t.rcu, t.wcu), (defaults.rcu, defaults.wcu));
-    }
-
-    #[test]
-    fn on_demand_description_with_caps_is_sized_by_them() {
-        let t = extract_throughput_from_response(&json!({
-            "Table": {
-                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
-                "OnDemandThroughput": {"MaxReadRequestUnits": 1, "MaxWriteRequestUnits": 2}
-            }
-        }))
-        .expect("throughput");
-        assert_eq!((t.rcu, t.wcu, t.on_demand), (1.0, 2.0, true));
-        assert!(t.read_capped && t.write_capped);
-    }
-}
-
-#[cfg(test)]
 mod throttle_error_tests {
     use extenddb_core::error::{
-        DynamoDbError, MAX_ON_DEMAND_THROUGHPUT_MESSAGE, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
-        REQUEST_LIMIT_EXCEEDED_MESSAGE, THROTTLING_EXCEPTION_MESSAGE,
+        DynamoDbError, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
+        THROTTLING_EXCEPTION_MESSAGE,
     };
     use extenddb_core::throttle::ThrottleCause;
 
@@ -393,7 +290,7 @@ mod throttle_error_tests {
     /// message, the reason and the resource.
     #[test]
     fn maps_every_cause_and_direction() {
-        let table = |on_demand, capped| ThrottleCause::Table { on_demand, capped };
+        let table = |on_demand| ThrottleCause::Table { on_demand };
         let one = |limit: &str| vec![(limit.to_owned(), ARN.to_owned())];
         // (cause, read, class, message, reasons)
         type Case = (
@@ -405,14 +302,14 @@ mod throttle_error_tests {
         );
         let cases: Vec<Case> = vec![
             (
-                table(false, false),
+                table(false),
                 true,
                 "provisioned",
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
                 one("TableReadProvisionedThroughputExceeded"),
             ),
             (
-                table(false, false),
+                table(false),
                 false,
                 "provisioned",
                 PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
@@ -437,7 +334,7 @@ mod throttle_error_tests {
                 true,
                 "throttling",
                 THROTTLING_EXCEPTION_MESSAGE,
-                vec![],
+                one("TableReadKeyRangeThroughputExceeded"),
             ),
             (
                 ThrottleCause::Partition { on_demand: true },
@@ -447,28 +344,14 @@ mod throttle_error_tests {
                 one("TableWriteKeyRangeThroughputExceeded"),
             ),
             (
-                table(true, true),
-                true,
-                "throttling",
-                MAX_ON_DEMAND_THROUGHPUT_MESSAGE,
-                one("TableReadMaxOnDemandThroughputExceeded"),
-            ),
-            (
-                table(true, true),
-                false,
-                "throttling",
-                MAX_ON_DEMAND_THROUGHPUT_MESSAGE,
-                one("TableWriteMaxOnDemandThroughputExceeded"),
-            ),
-            (
-                table(true, false),
+                table(true),
                 true,
                 "throttling",
                 THROTTLING_EXCEPTION_MESSAGE,
                 one("TableReadAccountLimitExceeded"),
             ),
             (
-                table(true, false),
+                table(true),
                 false,
                 "throttling",
                 THROTTLING_EXCEPTION_MESSAGE,
@@ -527,19 +410,17 @@ mod partial_batch_throttle_tests {
 
     use extenddb_core::metrics::{MetricName, MetricsCollector};
 
-    use serde_json::json;
-
-    use super::{batch_entry_counts, points, record_partial_batch_throttle};
+    use super::{points, record_partial_batch_throttle};
 
     const ACCOUNT: &str = "111111111111";
 
-    /// CloudWatch counts each throttled entry of a batch as a read or write
-    /// throttle event and leaves a partly served batch out of
-    /// `ThrottledRequests`. Each row: the operation, the throttled entries per
-    /// table, and the read and write events expected per table as (sum, data
-    /// points), one point per table carrying its entry count.
+    /// A batch's throttle events are recorded as read or write throttle
+    /// events, and a partly served batch is left out of `ThrottledRequests`.
+    /// Each row: the operation, the throttle events per table, and the read
+    /// and write events expected per table as (sum, data points), one point
+    /// per table carrying its events.
     #[test]
-    fn a_partial_batch_records_one_throttle_event_per_throttled_entry() {
+    fn a_partial_batch_records_one_throttle_event_point_per_table() {
         type Events<'a> = &'a [(&'a str, (f64, u64))];
         type Row<'a> = (&'a str, &'a [(&'a str, u32)], Events<'a>, Events<'a>);
         let rows: [Row; 4] = [
@@ -582,50 +463,6 @@ mod partial_batch_throttle_tests {
                     );
                 }
             }
-        }
-    }
-
-    /// The entries of each table of a batch request, by the table name an ARN
-    /// names, and `None` for another operation. Each row: the operation, the
-    /// request and the expected counts.
-    #[test]
-    fn batch_entry_counts_counts_the_entries_of_each_table() {
-        let arn = "arn:aws:dynamodb:us-east-1:111111111111:table/Orders";
-        let key = json!({"pk": {"S": "k"}});
-        let put = json!({"PutRequest": {"Item": {"pk": {"S": "k"}}}});
-        let rows = [
-            (
-                "BatchGetItem",
-                json!({"RequestItems": {arn: {"Keys": [key, key, key]}}}),
-                Some(vec![("Orders", 3)]),
-            ),
-            (
-                "BatchGetItem",
-                json!({"RequestItems": {
-                    "T": {"Keys": [key, key], "ConsistentRead": true},
-                    "U": {"Keys": [key]}
-                }}),
-                Some(vec![("T", 2), ("U", 1)]),
-            ),
-            (
-                "BatchWriteItem",
-                json!({"RequestItems": {"T": [put, put], arn: [put]}}),
-                Some(vec![("Orders", 1), ("T", 2)]),
-            ),
-            (
-                "GetItem",
-                json!({"RequestItems": {"T": {"Keys": [key]}}}),
-                None,
-            ),
-        ];
-        for (operation, input, expected) in rows {
-            let expected: Option<BTreeMap<String, u32>> =
-                expected.map(|rows| rows.into_iter().map(|(t, n)| (t.to_owned(), n)).collect());
-            assert_eq!(
-                batch_entry_counts(operation, &input),
-                expected,
-                "{operation} {input}"
-            );
         }
     }
 }

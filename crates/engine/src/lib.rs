@@ -9,6 +9,7 @@
 
 #[macro_use]
 mod fault_log;
+mod attribute_updates;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
 // compiled only off wasm; on wasm32 `dispatch` refuses its four operations
@@ -21,23 +22,30 @@ pub use backup::{
     BackupRuntime, ConfiguredStore, HeldClaim, JobSettings, KillPoint, LOCAL_CHECK_TIMEOUT,
     OTHER_STORE, RESTORE_REGISTRATION_TIMEOUT, S3_CHECK_TIMEOUT, STORE_IDENTITY_KEY, Spool,
     StoreFence, StoreHealth, StoreHealthReport, StoreIdentityFile, StoreProblem, TARGET_NOT_EMPTY,
-    check_configured_store, check_configured_store_read_only, maintenance, migrate_legacy,
-    read_identity_bounded, reconciler, store_identity, store_maintenance, sync,
+    check_configured_store, check_configured_store_read_only, check_restore_override_kinds,
+    maintenance, migrate_legacy, read_identity_bounded, reconciler, store_identity,
+    store_maintenance, sync,
 };
 mod backup_requests;
-pub use backup_requests::refuse_point_in_time_recovery;
+pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
 mod create_table;
+mod decimal_digits;
 mod delete_item;
 mod delete_table;
 mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+// The export file writer of `import_export`'s file I/O, which the WebAssembly
+// build does not compile.
+#[cfg(not(target_arch = "wasm32"))]
+mod export_file;
 mod expression_helpers;
 mod get_item;
+mod gsi_create_keys;
 mod gsi_updates;
 mod import_export;
 // The filesystem helpers of import/export; the WebAssembly build has no
@@ -45,14 +53,20 @@ mod import_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
 mod index_helpers;
+#[cfg(test)]
+mod index_read_stale_key_info_tests;
 mod int32_member;
 mod item_authorizer;
+mod java_hash_order;
 mod legacy_filter;
 mod list_tables;
 #[cfg(feature = "partiql")]
 mod partiql;
+mod per_table_capacity;
 mod pre_dispatch;
-pub use pre_dispatch::{ParsedRequest, parse_request};
+#[cfg(test)]
+mod test_context;
+pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_request};
 // `private_fs` creates the private directories the filesystem-backed
 // import/export use; it has no wasm32 consumer and uses unix/windows file
 // APIs, so it is compiled only off wasm.
@@ -60,18 +74,24 @@ pub use pre_dispatch::{ParsedRequest, parse_request};
 pub mod private_fs;
 mod put_item;
 mod query;
+#[cfg(test)]
+mod query_key_size_tests;
+pub mod query_key_values;
 mod read_helpers;
 mod request_limits;
 #[cfg(test)]
 mod request_scope_log_tests;
 mod scan;
 mod search_vectors;
+mod search_vectors_extended;
+mod search_vectors_params;
 #[cfg(test)]
 mod service_error_log_tests;
 mod start_key;
 pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
+mod table_lifecycle;
 mod tagging;
 #[cfg(test)]
 mod test_tracing;
@@ -96,14 +116,19 @@ pub use describe_endpoints::handle_describe_endpoints;
 pub use describe_limits::handle_describe_limits;
 pub use describe_table::handle_describe_table;
 pub use get_item::handle_get_item;
-pub use import_export::{handle_export_table, handle_import_table};
+pub use import_export::{check_import_table_name, handle_export_table, handle_import_table};
 pub use item_authorizer::{ItemAccess, ItemAuthorization, ItemAuthorizer};
 pub use list_tables::handle_list_tables;
 pub use put_item::handle_put_item;
-pub use query::handle_query;
+pub use query::{handle_query, refuse_duplicate_key_condition};
 pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
-pub use search_vectors::handle_search_vectors;
+pub use search_vectors::{
+    CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
+    handle_search_vectors, search_vectors_lacks_required_member,
+};
+#[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
+pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
@@ -127,8 +152,8 @@ use extenddb_core::types::TableKeyInfo;
 ///
 /// Real `DynamoDB` validates the operation name before checking authentication.
 /// An unknown operation with no auth headers returns `UnknownOperationException`,
-/// not `MissingAuthenticationToken`. `parse_request` applies this check, and
-/// the server calls it before auth.
+/// not `MissingAuthenticationToken`. `check_operation` applies this check:
+/// the server calls it before auth, and `parse_request` calls it first.
 #[must_use]
 pub fn is_known_operation(operation: &str) -> bool {
     matches!(
@@ -243,7 +268,8 @@ pub(crate) fn require_stream_enabled_member(body: &serde_json::Value) -> Result<
 ///
 /// Enum validation errors (produced by custom Deserialize impls) contain
 /// "validation error detected" and should be returned as `ValidationException`.
-/// All other deserialization failures are `SerializationException`.
+/// All other deserialization failures are `SerializationException` (see
+/// [`serialization_exception`]).
 pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     let msg = e.to_string();
     if msg.contains("validation error detected")
@@ -259,8 +285,20 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     {
         DynamoDbError::ValidationException(msg)
     } else {
+        serialization_exception(msg)
+    }
+}
+
+/// The `SerializationException` for a deserializer's text. The text of a `B`
+/// value that does not decode is the service's own and goes out as it is, an
+/// empty one as no message (see `extenddb_core::types::decode_base64`). Any
+/// other text follows the service's prefix.
+pub(crate) fn serialization_exception(msg: String) -> DynamoDbError {
+    if extenddb_core::types::is_base64_refusal(&msg) {
+        DynamoDbError::SerializationException(msg)
+    } else {
         DynamoDbError::SerializationException(format!(
-            "Start of structure or map found where not expected: {e}"
+            "Start of structure or map found where not expected: {msg}"
         ))
     }
 }
@@ -309,8 +347,20 @@ pub(crate) fn validate_enum_fields(
     body: &serde_json::Value,
     fields: &[EnumField<'_>],
 ) -> Result<(), DynamoDbError> {
-    let Some(obj) = body.as_object() else {
+    let errors = enum_clauses(body, fields);
+    if errors.is_empty() {
         return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        extenddb_core::error::validation_errors_detected(&errors),
+    ))
+}
+
+/// The violation clauses of [`validate_enum_fields`], in the order of
+/// `fields`, for a caller that joins them with the clauses of other members.
+pub(crate) fn enum_clauses(body: &serde_json::Value, fields: &[EnumField<'_>]) -> Vec<String> {
+    let Some(obj) = body.as_object() else {
+        return Vec::new();
     };
     let mut errors: Vec<String> = Vec::new();
     for field in fields {
@@ -328,12 +378,7 @@ pub(crate) fn validate_enum_fields(
             });
         }
     }
-    if errors.is_empty() {
-        return Ok(());
-    }
-    Err(DynamoDbError::ValidationException(
-        extenddb_core::error::validation_errors_detected(&errors),
-    ))
+    errors
 }
 
 /// Validate the `ReturnValues` field for `PutItem` / `DeleteItem`, which accept
@@ -384,9 +429,12 @@ pub struct DispatchMetrics {
     /// GSI/LSI name when the operation targets a secondary index.
     /// Used to attribute metrics to the specific index.
     pub index_name: Option<String>,
-    /// The requests or keys a backend throttled in a batch that answered 200,
-    /// counted per table by its catalog name. The server records each count
-    /// as read or write throttle events: its own bucket never saw them.
+    /// The throttle events of each table, by its catalog name, of a batch
+    /// that answered 200 with entries a backend throttled: one per throttled
+    /// request of a `BatchWriteItem`, and for a `BatchGetItem` one per started
+    /// 16 throttled keys of the table (`batch_get_item`'s
+    /// `read_throttle_events`). The server records each count as read or
+    /// write throttle events: its own bucket never saw them.
     pub throttled_tables: std::collections::BTreeMap<String, u32>,
 }
 
@@ -528,19 +576,48 @@ impl OperationContext {
 /// Dispatch an operation by name.
 ///
 /// Returns the JSON response body and sideband metrics for the metrics collector.
-///
-/// The server calls this inside the request scope
-/// (`extenddb_storage::request_scope`), so everything reached from here on the
-/// same task, including the storage backend and the error mappers, can read
-/// the request id and operation. The trace event at entry, under the target
-/// `extenddb_engine::dispatch`, is written inside that scope too.
 pub async fn dispatch(
     operation: &str,
     body: serde_json::Value,
     ctx: &OperationContext,
     server_addr: &str,
 ) -> Result<DispatchResult, DynamoDbError> {
-    tracing::trace!(target: "extenddb_engine::dispatch", operation, "dispatch");
+    dispatch_with_throttle_events(
+        operation,
+        body,
+        ctx,
+        server_addr,
+        &mut std::collections::BTreeMap::new(),
+    )
+    .await
+}
+
+/// [`dispatch`], keeping the throttle events of a `BatchGetItem` or
+/// `BatchWriteItem` whose every entry a backend throttled in
+/// `throttled_tables`. Such a batch answers the throttle error alone; its
+/// events are those `DispatchMetrics::throttled_tables` carries on a 200.
+///
+/// The server calls this inside the request scope
+/// (`extenddb_storage::request_scope`), so everything reached from here on the
+/// same task, including the storage backend and the error mappers, can read
+/// the request id and operation. The trace event at entry, under the target
+/// `extenddb_engine::dispatch`, is written inside that scope too. The engine
+/// writes it once for each request that reaches dispatch, here or in
+/// [`handle_checked_search_vectors`], and a second time for a Query or Scan
+/// of an index that the server dispatches again because its key info was
+/// older than the table. A request refused before dispatch writes none.
+///
+/// # Errors
+///
+/// The error of the operation's handler.
+pub async fn dispatch_with_throttle_events(
+    operation: &str,
+    body: serde_json::Value,
+    ctx: &OperationContext,
+    server_addr: &str,
+    throttled_tables: &mut std::collections::BTreeMap<String, u32>,
+) -> Result<DispatchResult, DynamoDbError> {
+    trace_dispatch_entry(operation);
     match operation {
         "CreateTable" => handle_create_table(body, ctx)
             .await
@@ -568,8 +645,8 @@ pub async fn dispatch(
         "Query" => handle_query(body, ctx).await,
         "Scan" => handle_scan(body, ctx).await,
         "SearchVectors" => handle_search_vectors(body, ctx).await,
-        "BatchGetItem" => handle_batch_get_item(body, ctx).await,
-        "BatchWriteItem" => handle_batch_write_item(body, ctx).await,
+        "BatchGetItem" => batch_get_item::batch_get_item(body, ctx, throttled_tables).await,
+        "BatchWriteItem" => batch_write_item::batch_write_item(body, ctx, throttled_tables).await,
         "TransactGetItems" => handle_transact_get_items(body, ctx).await,
         "TransactWriteItems" => handle_transact_write_items(body, ctx).await,
         "DescribeTimeToLive" => handle_describe_time_to_live(body, ctx)
@@ -664,6 +741,15 @@ pub async fn dispatch(
         )),
         _ => Err(DynamoDbError::UnknownOperationException(String::new())),
     }
+}
+
+/// The trace event at dispatch entry, under the target
+/// `extenddb_engine::dispatch`, with the operation. The server reaches an
+/// operation's handler through [`dispatch_with_throttle_events`] or, for a
+/// `SearchVectors` request it checked, [`handle_checked_search_vectors`];
+/// each writes this event once.
+fn trace_dispatch_entry(operation: &str) {
+    tracing::trace!(target: "extenddb_engine::dispatch", operation, "dispatch");
 }
 
 #[cfg(test)]

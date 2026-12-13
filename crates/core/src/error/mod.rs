@@ -3,9 +3,12 @@
 mod messages;
 
 pub use messages::{
-    ErrorMessageKey, INVALID_STREAM_ARN, error_message, validation_error, validation_errors,
-    validation_errors_detected,
+    ErrorMessageKey, INVALID_START_KEY, INVALID_STREAM_ARN, QUERY_KEY_CONDITION_NOT_SUPPORTED,
+    error_message, hash_attributes_without_equality, missed_key_schema_element, validation_error,
+    validation_errors, validation_errors_detected,
 };
+
+use serde::ser::{SerializeMap as _, Serializer as _};
 
 use crate::types::{CancellationReason, Item};
 
@@ -40,18 +43,39 @@ pub const PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE: &str = "The level of configur
 /// (7,070 of 7,070, two Regions). No trailing period.
 pub const THROTTLING_EXCEPTION_MESSAGE: &str = "Throughput exceeds the current capacity of your table or index. DynamoDB is automatically scaling your table or index so please try again shortly. If exceptions persist, check if you have a hot key: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html";
 
-/// The `ThrottlingException` message the service sends when an on-demand
-/// table reaches the `OnDemandThroughput` caps set on it. Measured
-/// 2026-10-24 (100 of 100: 52 `Query` reads, 48 `BatchWriteItem` writes). No
-/// trailing period.
-pub const MAX_ON_DEMAND_THROUGHPUT_MESSAGE: &str =
-    "Throughput exceeds the maximum OnDemandThroughput configured on table or index";
-
 /// `RequestLimitExceeded` wording. The API Reference (PutItem Errors, read
 /// 2026-10-20) describes the error as throughput exceeding the account's
 /// quota and points at Support for an increase; the wire `message` field has
 /// not been measured, so this text is the documented description.
 pub const REQUEST_LIMIT_EXCEEDED_MESSAGE: &str = "Throughput exceeds the current throughput quota for your account. Please contact Amazon Web Services Support to request a quota increase.";
+
+/// The `ExpiredIteratorException` message for a shard iterator older than its
+/// 15-minute lifetime. The lifetime is documented under `GetShardIterator` in
+/// the API Reference ("A shard iterator expires 15 minutes after it is
+/// returned to the requester",
+/// <https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_streams_GetShardIterator.html>).
+///
+/// The message was measured on 2026-10-22 in us-east-1: two iterators, read
+/// with `GetRecords` 15 min 20 s and 16 min 30 s after `GetShardIterator`
+/// returned them, both answered HTTP 400 `ExpiredIteratorException` with
+/// this text. The first response is quoted in the
+/// `stream_errors_use_the_streams_namespace` test.
+pub const EXPIRED_ITERATOR_MESSAGE: &str = "Shard iterator has expired";
+
+/// The `TrimmedDataAccessException` message: the exception's description
+/// under Errors for `GetRecords` and `GetShardIterator` in the API Reference
+/// (<https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_streams_GetRecords.html>).
+/// It is not a captured response. No read below a shard's trim horizon was
+/// provoked on the service, so the text the service sends is unmeasured, and
+/// the same Errors entries give a different `message` text, "The data you
+/// are trying to access has been trimmed." The one measured Streams error
+/// whose Errors entry documents a `message` member,
+/// `ExpiredIteratorException`, sent "Shard iterator has expired", where the
+/// `GetRecords` entry documents "The provided iterator exceeds the maximum
+/// age allowed.", so a documented `message` member is not taken as the wire
+/// text.
+pub const TRIMMED_DATA_ACCESS_MESSAGE: &str =
+    "The operation attempted to read past the oldest stream record in a shard.";
 
 /// All Virtual `DynamoDB` error types with HTTP status codes.
 ///
@@ -130,7 +154,7 @@ pub enum DynamoDbError {
     InternalServerError(String),
     #[error("{0}")]
     AccessDeniedException(String),
-    /// SP-ERR-002: HTTP 403.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     MissingAuthenticationToken(String),
     /// SP-ERR-002: HTTP 403.
@@ -142,14 +166,27 @@ pub enum DynamoDbError {
     /// Returned when session credentials (ASIA*) have expired.
     #[error("{0}")]
     ExpiredTokenException(String),
-    /// Returned when a shard iterator has expired (older than 15 minutes).
+    /// Returned when a shard iterator has expired (older than the iterator
+    /// lifetime, 15 minutes on the service). Measured 2026-10-22: HTTP 400,
+    /// type `com.amazonaws.dynamodb.streams.v20120810#ExpiredIteratorException`,
+    /// message [`EXPIRED_ITERATOR_MESSAGE`]; the raw response is quoted in the
+    /// `stream_errors_use_the_streams_namespace` test.
     #[error("{0}")]
     ExpiredIteratorException(String),
+    /// Returned when a `GetRecords` iterator points before the shard's trim
+    /// horizon (records past the 24-hour retention period). HTTP 400, as the
+    /// API Reference gives it. The type is placed in the Streams namespace on
+    /// the assumption that it matches the measured `ExpiredIteratorException`;
+    /// the API Reference does not give the namespace and a trimmed read was
+    /// not provoked on the service. The message is the API Reference's
+    /// description ([`TRIMMED_DATA_ACCESS_MESSAGE`]), not a captured response.
+    #[error("{0}")]
+    TrimmedDataAccessException(String),
     /// SP-ERR-002: HTTP 400. Returned when continuous backups (point-in-time
     /// recovery) cannot be enabled. The service models this exception on
     /// `UpdateContinuousBackups`; ExtendDB returns it there for
-    /// `PointInTimeRecoveryEnabled: true`, because no storage backend
-    /// implements point-in-time recovery.
+    /// `PointInTimeRecoveryEnabled: true` on a table that exists, because no
+    /// storage backend implements point-in-time recovery.
     #[error("{0}")]
     ContinuousBackupsUnavailableException(String),
     /// SP-ERR-002: HTTP 400. Returned by `RestoreTableToPointInTime` when
@@ -180,11 +217,12 @@ pub enum DynamoDbError {
     /// `com.amazon.coral.availability#` and the reasons list is rendered as
     /// `throttlingReasons` (lower t), both measured 2026-10-20 and
     /// 2026-10-24. The list is omitted when empty, which is what the service
-    /// sends for a hot-key read on an on-demand table (5,615 of 5,615).
+    /// sends for a hot-key `Query` on an on-demand table (5,615 of 5,615
+    /// `Query` refusals); a hot-key `GetItem` carries the list.
     #[error("{message}")]
     ThrottlingException {
         /// Human-readable message; [`THROTTLING_EXCEPTION_MESSAGE`] for a hot
-        /// key, [`MAX_ON_DEMAND_THROUGHPUT_MESSAGE`] at the table's caps.
+        /// key.
         message: String,
         /// One entry per throttled resource.
         reasons: Vec<ThrottlingReason>,
@@ -222,6 +260,12 @@ pub enum DynamoDbError {
 }
 
 impl DynamoDbError {
+    /// The error for a request with no `Authorization` header (measured 2026-11-21).
+    #[must_use]
+    pub fn missing_authentication_token() -> Self {
+        Self::MissingAuthenticationToken("Request is missing Authentication Token".to_owned())
+    }
+
     /// HTTP status code for this error.
     ///
     /// SP-ERR-002: status codes match the real `DynamoDB` error catalog.
@@ -245,6 +289,7 @@ impl DynamoDbError {
             | Self::AccessDeniedException(_)
             | Self::ExpiredTokenException(_)
             | Self::ExpiredIteratorException(_)
+            | Self::TrimmedDataAccessException(_)
             | Self::ContinuousBackupsUnavailableException(_)
             | Self::PointInTimeRecoveryUnavailableException(_)
             | Self::TransactionConflictException(_)
@@ -293,11 +338,12 @@ impl DynamoDbError {
             Self::UnknownOperationException(_) => "UnknownOperationException",
             Self::InternalServerError(_) => "InternalServerError",
             Self::AccessDeniedException(_) => "AccessDeniedException",
-            Self::MissingAuthenticationToken(_) => "MissingAuthenticationToken",
+            Self::MissingAuthenticationToken(_) => "MissingAuthenticationTokenException",
             Self::IncompleteSignature(_) => "IncompleteSignatureException",
             Self::UnrecognizedClientException(_) => "UnrecognizedClientException",
             Self::ExpiredTokenException(_) => "ExpiredTokenException",
             Self::ExpiredIteratorException(_) => "ExpiredIteratorException",
+            Self::TrimmedDataAccessException(_) => "TrimmedDataAccessException",
             Self::ContinuousBackupsUnavailableException(_) => {
                 "ContinuousBackupsUnavailableException"
             }
@@ -335,9 +381,14 @@ impl DynamoDbError {
     /// - `ThrottlingException` → `com.amazon.coral.availability#` (measured
     ///   2026-10-20, 11 of 11, and 2026-10-24, 7,170 of 7,170 on-demand
     ///   throttles)
+    /// - `ExpiredIteratorException`, `TrimmedDataAccessException` →
+    ///   `com.amazonaws.dynamodb.streams.v20120810#` (the expiry measured
+    ///   2026-10-22, quoted in `stream_errors_use_the_streams_namespace`; the
+    ///   trimmed read assumed to match it, neither measured nor documented)
     /// - All other `DynamoDB` errors → `com.amazonaws.dynamodb.v20120810#`
     ///
-    /// Verified against the service 2026-05-04 and 2026-10-24.
+    /// The other rules were verified against the service 2026-05-04 and
+    /// 2026-10-24.
     #[must_use]
     pub fn full_error_type(&self) -> String {
         let prefix = match self {
@@ -348,6 +399,9 @@ impl DynamoDbError {
             | Self::IncompleteSignature(_)
             | Self::InvalidSignatureException(_) => "com.amazon.coral.service#",
             Self::ThrottlingException { .. } => "com.amazon.coral.availability#",
+            Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
+                "com.amazonaws.dynamodb.streams.v20120810#"
+            }
             _ => "com.amazonaws.dynamodb.v20120810#",
         };
         format!("{prefix}{}", self.error_type())
@@ -378,6 +432,7 @@ impl DynamoDbError {
             | Self::UnrecognizedClientException(m)
             | Self::ExpiredTokenException(m)
             | Self::ExpiredIteratorException(m)
+            | Self::TrimmedDataAccessException(m)
             | Self::ContinuousBackupsUnavailableException(m)
             | Self::PointInTimeRecoveryUnavailableException(m)
             | Self::ServiceUnavailable(m)
@@ -481,62 +536,85 @@ impl DynamoDbError {
 pub const SERIALIZATION_FAILURE_BODY: &[u8] =
     br#"{"__type":"com.amazonaws.dynamodb.v20120810#InternalServerError","message":"Internal error"}"#;
 
-/// Build the DynamoDB-shaped error document for `error`.
+/// Build the DynamoDB-shaped error document for `error`, as JSON bytes.
 ///
-/// Returns the JSON body a client receives for a failed request: `__type` with
-/// its namespace prefix (REQ-ERR-001), an optional message under the key
-/// `message_key` picks (REQ-ERR-002), omitted when empty
-/// (REQ-ERR-003 — real DynamoDB omits it for `UnknownOperationException` and
-/// other messageless errors), the `CancellationReasons` /`Item` members
-/// that `TransactionCanceledException` and `ConditionalCheckFailedException`
-/// carry, and the reasons list of the three throttle errors. This is only the
-/// body; the HTTP status line and headers belong to a
-/// transport and stay with the caller that has one. Error responses are part of
-/// the observable contract, so every entry point builds this body the same way.
+/// Returns the JSON body a client receives for a failed request, with its
+/// members in the order DynamoDB writes them (us-east-1, raw bodies,
+/// 2026-11-20 and 2026-12-05): `__type` with its namespace prefix
+/// (REQ-ERR-001), then the `CancellationReasons` of a
+/// `TransactionCanceledException`, the `Item` of a
+/// `ConditionalCheckFailedException` or the `ThrottlingReasons` of a
+/// `ProvisionedThroughputExceededException`, then the message under the key
+/// `message_key` picks (REQ-ERR-002), omitted when empty (REQ-ERR-003:
+/// DynamoDB omits it for `UnknownOperationException` and other messageless
+/// errors), then the `throttlingReasons` of a `ThrottlingException`. A
+/// `RequestLimitExceeded`, whose order is not measured, writes its
+/// `ThrottlingReasons` where `ProvisionedThroughputExceededException` does.
+/// The top-level members are written one by one, so their order does not
+/// depend on serde_json's `preserve_order` feature, which bson turns on in any
+/// build that includes the MongoDB backend. If the body cannot be serialized,
+/// the bytes are [`SERIALIZATION_FAILURE_BODY`]. This is only the body; the
+/// HTTP status line and headers belong to a transport and stay with the caller
+/// that has one. Error responses are part of the observable contract, so every
+/// entry point builds this body the same way.
 #[doc(hidden)]
 #[must_use]
-pub fn error_document(error: &DynamoDbError) -> serde_json::Value {
-    let mut body = serde_json::json!({ "__type": error.full_error_type() });
-    let message = error.message();
-    if !message.is_empty() {
-        body[message_key(error)] = serde_json::Value::String(message.to_owned());
-    }
+pub fn error_document(error: &DynamoDbError) -> Vec<u8> {
+    error_body(error).unwrap_or_else(|_| SERIALIZATION_FAILURE_BODY.to_vec())
+}
+
+/// The members of [`error_document`], in its order.
+fn error_body(error: &DynamoDbError) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut bytes);
+    let mut body = serializer.serialize_map(None)?;
+    body.serialize_entry("__type", &error.full_error_type())?;
+    // Each reason writes `Code`, `Item`, `Message`, the field order of
+    // `CancellationReason` and the order `DynamoDB` writes.
     if let Some(reasons) = error.cancellation_reasons() {
-        body["CancellationReasons"] = serde_json::to_value(reasons).unwrap_or_default();
+        body.serialize_entry("CancellationReasons", reasons)?;
     }
     // Throttle errors carry one reason per throttled resource. The field name
     // differs by error class: `ThrottlingReasons` on
     // ProvisionedThroughputExceededException and RequestLimitExceeded,
     // `throttlingReasons` on ThrottlingException (measured against the service
-    // 2026-10-20 and 2026-10-24). Omitted when the list is empty, which is what
-    // the service sends for a hot-key read on an on-demand table.
-    if let Some(reasons) = error.throttling_reasons()
-        && !reasons.is_empty()
-    {
-        let field = match error {
-            DynamoDbError::ThrottlingException { .. } => "throttlingReasons",
-            _ => "ThrottlingReasons",
-        };
-        body[field] = serde_json::to_value(reasons).unwrap_or_default();
+    // 2026-10-20, 2026-10-24 and 2026-12-05). Omitted when the list is empty,
+    // which is what the service sends for a hot-key Query on an on-demand
+    // table. The service writes `ThrottlingReasons` before the message and
+    // `throttlingReasons` after it (raw bodies, us-east-1, 2026-12-05).
+    // RequestLimitExceeded, whose order is not measured, follows
+    // ProvisionedThroughputExceededException.
+    let throttling = error.throttling_reasons().filter(|r| !r.is_empty());
+    let availability = matches!(error, DynamoDbError::ThrottlingException { .. });
+    if let Some(reasons) = throttling.filter(|_| !availability) {
+        body.serialize_entry("ThrottlingReasons", reasons)?;
     }
     if let Some(item) = error.condition_check_item() {
-        body["Item"] = serde_json::to_value(item).unwrap_or_default();
+        body.serialize_entry("Item", item)?;
     }
-    body
+    let msg = error.message();
+    if !msg.is_empty() {
+        body.serialize_entry(message_key(error), msg)?;
+    }
+    if let Some(reasons) = throttling.filter(|_| availability) {
+        body.serialize_entry("throttlingReasons", reasons)?;
+    }
+    body.end()?;
+    Ok(bytes)
 }
 
-/// The key that carries the error message. `DynamoDB` sends `Message` on
-/// `TransactionCanceledException` and `IdempotentParameterMismatchException`
-/// (us-east-1, raw bodies, 2026-10-29, 2026-11-03 and 2026-11-19). It also
-/// sends `Message` on `TransactionInProgressException`, which ExtendDB does
-/// not raise, and on `AccessDeniedException` and `SerializationException`
-/// (2026-11-12 and 2026-11-19), which keep `message` here. The other errors
-/// measured carry `message`. REQ-ERR-002 in `docs/design/01-requirements.md`
-/// lists them.
+/// The key that carries the error message: `Message` on the errors matched
+/// below, as `DynamoDB` sends them (us-east-1, raw bodies, 2026-10-29 to
+/// 2026-11-20), `message` on the others. `DynamoDB` also sends `Message` on
+/// `TransactionInProgressException`, which ExtendDB does not raise, and on
+/// `AccessDeniedException` (2026-11-12 and 2026-11-19), which keeps `message`
+/// here. REQ-ERR-002 in `docs/design/01-requirements.md` lists the errors
+/// measured.
 fn message_key(error: &DynamoDbError) -> &'static str {
     match error {
         DynamoDbError::TransactionCanceledException { .. }
-        | DynamoDbError::IdempotentParameterMismatchException(_) => "Message",
+        | DynamoDbError::IdempotentParameterMismatchException(_)
+        | DynamoDbError::SerializationException(_) => "Message",
         _ => "message",
     }
 }
@@ -545,9 +623,10 @@ fn message_key(error: &DynamoDbError) -> &'static str {
 ///
 /// Real DynamoDB validates request format before authentication. The message
 /// is `Start of structure or map found where not expected: ` followed by the
-/// `Display` text of the `serde_json` parse error. Every entry point that
-/// parses a raw request body builds the error from this helper so a malformed
-/// request gets the same answer on every transport.
+/// `Display` text of the `serde_json` parse error. The engine's
+/// `parse_request` builds its error from this helper. The HTTP server parses
+/// a request body with its own parser (`crates/server/src/request_parse.rs`),
+/// whose answer to a body can differ.
 #[doc(hidden)]
 #[must_use]
 pub fn malformed_body_error(error: &serde_json::Error) -> DynamoDbError {
@@ -571,6 +650,7 @@ pub fn webassembly_unsupported_message(subject: &str, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::AttributeValue;
 
     /// SP-ERR-002: verify every variant returns the correct HTTP status code.
     #[test]
@@ -648,6 +728,10 @@ mod tests {
             (DynamoDbError::ExpiredTokenException(String::new()), 400),
             (DynamoDbError::ExpiredIteratorException(String::new()), 400),
             (
+                DynamoDbError::TrimmedDataAccessException(String::new()),
+                400,
+            ),
+            (
                 DynamoDbError::ContinuousBackupsUnavailableException(String::new()),
                 400,
             ),
@@ -679,46 +763,90 @@ mod tests {
         assert_eq!(err.message(), "Table already exists: t");
     }
 
+    /// The two Streams errors carry the Streams API namespace, HTTP 400 and
+    /// the message the variant holds.
+    ///
+    /// The expired-iterator assertions pin a measured response. On
+    /// 2026-10-22 in us-east-1, `GetRecords` (`X-Amz-Target:
+    /// DynamoDBStreams_20120810.GetRecords`) with an iterator read 15 min
+    /// 20 s after `GetShardIterator` returned it answered, at 20:13:59 GMT:
+    ///
+    /// ```text
+    /// 400 {"__type":"com.amazonaws.dynamodb.streams.v20120810#ExpiredIteratorException","message":"Shard iterator has expired"}
+    /// ```
+    ///
+    /// The same iterator was served 14 min 30 s after it was returned. The
+    /// trimmed-read assertions pin an assumption instead: the namespace
+    /// follows the expired iterator's, and the message is the API
+    /// Reference's description of the exception.
     #[test]
-    fn error_document_carries_type_and_message() {
-        let doc = error_document(&DynamoDbError::ValidationException("bad input".to_owned()));
+    fn stream_errors_use_the_streams_namespace() {
+        let expired = DynamoDbError::ExpiredIteratorException(EXPIRED_ITERATOR_MESSAGE.to_owned());
         assert_eq!(
-            doc["__type"],
-            serde_json::json!("com.amazon.coral.validate#ValidationException")
+            expired.full_error_type(),
+            "com.amazonaws.dynamodb.streams.v20120810#ExpiredIteratorException"
         );
-        assert_eq!(doc["message"], serde_json::json!("bad input"));
+        assert_eq!(expired.status_code(), 400);
+        assert_eq!(expired.message(), "Shard iterator has expired");
+
+        let trimmed =
+            DynamoDbError::TrimmedDataAccessException(TRIMMED_DATA_ACCESS_MESSAGE.to_owned());
+        assert_eq!(
+            trimmed.full_error_type(),
+            "com.amazonaws.dynamodb.streams.v20120810#TrimmedDataAccessException"
+        );
+        assert_eq!(trimmed.status_code(), 400);
+        assert_eq!(trimmed.error_type(), "TrimmedDataAccessException");
+        assert_eq!(
+            trimmed.message(),
+            "The operation attempted to read past the oldest stream record in a shard."
+        );
     }
 
+    /// The bytes of each body: `__type`, then `CancellationReasons` or `Item`,
+    /// then the message, which is omitted when empty (REQ-ERR-003), and a
+    /// cancellation reason as `Code`, `Item`, `Message`. DynamoDB wrote these
+    /// orders in us-east-1 on 2026-11-20 (raw bodies, each request twice). An
+    /// `Item` here holds one attribute, because DynamoDB changed the order of
+    /// the attributes inside an `Item` between two sends of one request.
     #[test]
-    fn error_document_omits_empty_message() {
-        // REQ-ERR-003: real DynamoDB omits `message` when it is empty.
-        let doc = error_document(&DynamoDbError::UnknownOperationException(String::new()));
-        assert_eq!(
-            doc["__type"],
-            serde_json::json!("com.amazon.coral.service#UnknownOperationException")
-        );
-        assert!(doc.get("message").is_none(), "{doc}");
-    }
-
-    #[test]
-    fn error_document_includes_cancellation_reasons() {
-        let doc = error_document(&DynamoDbError::TransactionCanceledException {
-            message: "Transaction cancelled".to_owned(),
-            cancellation_reasons: vec![CancellationReason {
-                code: "ConditionalCheckFailed".to_owned(),
-                message: Some("The conditional request failed".to_owned()),
-                item: None,
-            }],
-        });
-        assert_eq!(doc["Message"], serde_json::json!("Transaction cancelled"));
-        let reasons = doc["CancellationReasons"]
-            .as_array()
-            .expect("CancellationReasons is an array");
-        assert_eq!(reasons.len(), 1);
-        assert_eq!(
-            reasons[0]["Code"],
-            serde_json::json!("ConditionalCheckFailed")
-        );
+    fn error_document_writes_the_members_in_the_service_order() {
+        let item = Item::from([("pk".to_owned(), AttributeValue::S("e1222".to_owned()))]);
+        let failed = "The conditional request failed";
+        let rows = [
+            (
+                DynamoDbError::ValidationException("bad input".to_owned()),
+                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"bad input"}"#,
+            ),
+            (
+                DynamoDbError::UnknownOperationException(String::new()),
+                r#"{"__type":"com.amazon.coral.service#UnknownOperationException"}"#,
+            ),
+            (
+                DynamoDbError::TransactionCanceledException {
+                    message:
+                        "Transaction cancelled, please refer cancellation reasons for specific \
+                         reasons [ConditionalCheckFailed]"
+                            .to_owned(),
+                    cancellation_reasons: vec![CancellationReason {
+                        code: "ConditionalCheckFailed".to_owned(),
+                        item: Some(item.clone()),
+                        message: Some(failed.to_owned()),
+                    }],
+                },
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Item":{"pk":{"S":"e1222"}},"Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
+            ),
+            (
+                DynamoDbError::ConditionalCheckFailedException(failed.to_owned(), Some(item)),
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"e1222"}},"message":"The conditional request failed"}"#,
+            ),
+        ];
+        let got: Vec<String> = rows
+            .iter()
+            .map(|(error, _)| String::from_utf8(error_document(error)).expect("UTF-8 body"))
+            .collect();
+        let want: Vec<&str> = rows.iter().map(|(_, body)| *body).collect();
+        assert_eq!(got, want);
     }
 
     #[test]
