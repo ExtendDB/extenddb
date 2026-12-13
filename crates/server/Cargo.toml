@@ -39,9 +39,10 @@ extenddb-cache = { workspace = true }
 extenddb-core = { workspace = true }
 extenddb-config = { workspace = true }
 # The workspace entry turns the engine's default features off; the server
-# serves the store-backed backup operations and runs the backup jobs, so it
-# names `backup` as well as `partiql`.
-extenddb-engine = { workspace = true, features = ["backup", "partiql"] }
+# serves the store-backed backup operations and runs the backup jobs, and
+# opens the S3 bulk store (src/bulk_store.rs), so it names `backup` and
+# `bulk-s3` as well as `partiql`.
+extenddb-engine = { workspace = true, features = ["backup", "bulk-s3", "partiql"] }
 extenddb-storage = { workspace = true }
 extenddb-backup-store = { workspace = true }
 extenddb-auth = { workspace = true }

@@ -8,10 +8,38 @@ mod worker;
 use crate::bulk_put::{arn, fingerprint, rows};
 
 use std::collections::HashMap;
+use std::io::Read;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::AttributeValue;
 use serde_json::json;
+
+pub(crate) fn gunzip(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    flate2::read::MultiGzDecoder::new(bytes)
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+/// Report records whose gzip stream is close to their size, so 9 MiB of
+/// them fill more than one 8 MiB part.
+pub(crate) fn noisy_records(count: usize, seed: u64) -> Vec<serde_json::Value> {
+    let mut state = seed;
+    (0..count)
+        .map(|i| {
+            let noise: String = (0..16)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    format!("{state:016x}")
+                })
+                .collect();
+            json!({"itemLocation": {"itemIndex": i}, "errorMessages": [noise]})
+        })
+        .collect()
+}
 
 const REGION: &str = "us-east-1";
 const ACCOUNT: &str = "123456789012";

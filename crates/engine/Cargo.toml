@@ -11,7 +11,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["backup", "partiql", "search-inequality-filters"]
+default = ["backup", "bulk-s3", "partiql", "search-inequality-filters"]
 # The store-backed backup subsystem (`backup` in src/lib.rs): CreateBackup,
 # DescribeBackup, DeleteBackup and RestoreTableFromBackup, the backup jobs,
 # the store identity, sync and maintenance, and the `BackupRuntime` of the
@@ -40,6 +40,8 @@ backup = ["dep:extenddb-backup-store", "dep:tokio-util", "dep:bytes"]
 # Kill-point pauses in the backup job (`EXTENDDB_BACKUP_PAUSE`), for the
 # binary-level crash tests; never enabled in a release build.
 backup-test-hooks = ["backup"]
+# The S3 bulk store (`bulk_put::s3`) and the AWS SDK crates it takes.
+bulk-s3 = ["dep:extenddb-s3", "dep:aws-sdk-s3"]
 # PartiQL surface (ExecuteStatement, BatchExecuteStatement, ExecuteTransaction),
 # a pure translation over the existing data-plane handlers. Removable: with this
 # off, the three operations are not known and the server answers them with
@@ -97,9 +99,10 @@ ruzstd = "0.9.1"
 md-5 = "0.10"
 rand = { workspace = true }
 # The bulk put S3 store: the shared S3 clients and the server's AWS
-# credentials, and the S3 client types the store's calls use.
-extenddb-s3 = { workspace = true }
-aws-sdk-s3 = { workspace = true }
+# credentials, and the S3 client types the store's calls use. Optional: the
+# `bulk-s3` feature turns them on.
+extenddb-s3 = { workspace = true, optional = true }
+aws-sdk-s3 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # The bulk input and report layout is POSIX-only: the component walk and
@@ -137,7 +140,8 @@ sqlx = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 # The S3 store's fault tests answer canned S3 responses through the SDK's
 # replay HTTP client, and build SDK configurations without reading the
-# environment.
+# environment. Those tests need the `bulk-s3` feature; a test build without
+# it compiles these three crates unused.
 aws-smithy-http-client = { workspace = true, features = ["test-util"] }
 aws-config = { workspace = true }
 # The test hooks of the shared S3 clients (`S3Clients::new`, `with_retry`,

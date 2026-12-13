@@ -10,8 +10,6 @@
 //! rotated object, a manifest, and a writer dropped without `finish`, and
 //! reads every object back.
 
-use std::io::Read;
-
 use aws_sdk_s3::primitives::ByteStream;
 use serde_json::json;
 
@@ -21,6 +19,7 @@ use super::*;
 use crate::bulk_put::s3::{S3Sink, S3Source, connect};
 use crate::bulk_put::source::{BucketRef, BulkSink, BulkSource, InputCodec, OutputSse};
 use crate::bulk_put::store::S3StoreSettings;
+use crate::bulk_put::tests::{gunzip, noisy_records};
 
 const ACCOUNT: &str = "000000000001";
 
@@ -36,33 +35,6 @@ async fn get(clients: &S3Clients, bucket: &str, key: &str) -> Vec<u8> {
         .await
         .unwrap()
         .to_vec()
-}
-
-pub(crate) fn gunzip(bytes: &[u8]) -> String {
-    let mut text = String::new();
-    flate2::read::MultiGzDecoder::new(bytes)
-        .read_to_string(&mut text)
-        .unwrap();
-    text
-}
-
-/// Report records whose gzip stream is close to their size, so 9 MiB of
-/// them fill more than one 8 MiB part.
-pub(crate) fn noisy_records(count: usize, seed: u64) -> Vec<serde_json::Value> {
-    let mut state = seed;
-    (0..count)
-        .map(|i| {
-            let noise: String = (0..16)
-                .map(|_| {
-                    state = state
-                        .wrapping_mul(6_364_136_223_846_793_005)
-                        .wrapping_add(1_442_695_040_888_963_407);
-                    format!("{state:016x}")
-                })
-                .collect();
-            json!({"itemLocation": {"itemIndex": i}, "errorMessages": [noise]})
-        })
-        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

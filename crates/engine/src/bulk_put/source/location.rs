@@ -72,6 +72,7 @@ pub(crate) struct StoreUnavailable(pub(crate) String);
 
 impl StoreUnavailable {
     /// The I/O error that carries the failure, `detail` its text.
+    #[cfg(any(test, feature = "bulk-s3"))]
     pub(crate) fn io(detail: String) -> std::io::Error {
         std::io::Error::other(Self(detail))
     }

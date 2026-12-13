@@ -18,12 +18,15 @@
 //! it passes, so a failed case leaves its buckets for inspection.
 //!
 //! A case that holds on one store only names that store and prints a SKIP
-//! line on the other.
+//! line on the other. Without the `bulk-s3` feature only the filesystem
+//! half runs, and the S3-only cases are compiled unused.
+#![cfg_attr(not(feature = "bulk-s3"), allow(dead_code, unused_imports))]
 
 mod fs_fixture;
 mod list;
 mod owner;
 mod read;
+#[cfg(feature = "bulk-s3")]
 mod s3_fixture;
 mod sink;
 
@@ -32,6 +35,7 @@ use extenddb_storage::InputFile;
 use super::tests::{LEASE_OWNER, OP_ID, OWNER};
 use super::{BucketRef, BulkSink, BulkSource, SinkError, SourceError, SourceFile, StoreFault};
 use fs_fixture::FsFixture;
+#[cfg(feature = "bulk-s3")]
 use s3_fixture::S3Fixture;
 
 /// The caller's account in every case.
@@ -223,6 +227,7 @@ macro_rules! store_contract {
             )*
         }
 
+        #[cfg(feature = "bulk-s3")]
         mod s3 {
             $(
                 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

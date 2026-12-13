@@ -13,6 +13,7 @@ use extenddb_core::types::{OutputS3Configuration, S3SseAlgorithm};
 use extenddb_storage::BulkOperationRecord;
 
 use crate::bulk_put::run_context::{RecordedRunContext, store_kind};
+#[cfg(feature = "bulk-s3")]
 use crate::bulk_put::s3::{S3Sink, S3Source, connect};
 use crate::bulk_put::source::{
     BucketRef, BulkSink, BulkSource, FsSink, FsSource, OutputSse, StoreFault,
@@ -25,7 +26,9 @@ enum StoreKind {
     /// startup.
     Filesystem { root: Arc<PathBuf> },
     /// The S3 store: the buckets the requests name, in AWS S3 or an
-    /// S3-compatible service.
+    /// S3-compatible service. Present with the `bulk-s3` feature, and in
+    /// test builds, whose handler tests build it over fake parts.
+    #[cfg(any(test, feature = "bulk-s3"))]
     S3 {
         /// Whether `endpoint_url` names an S3-compatible service, which
         /// resolves `..` key segments (see `source::stored_form`).
@@ -37,9 +40,11 @@ enum StoreKind {
 }
 
 /// The name the S3 store's startup lines give it.
+#[cfg(feature = "bulk-s3")]
 pub const S3_STORE_LABEL: &str = "S3 bulk store";
 
 /// The settings of the S3 store, from `[bulk.s3]`.
+#[cfg(feature = "bulk-s3")]
 pub use extenddb_s3::S3StoreSettings;
 
 /// The bulk store: inputs are read through `source` and reports written
@@ -69,6 +74,7 @@ impl BulkStore {
 
     /// The S3 store with `settings`, its clients built from the standard
     /// AWS credential chain (see [`crate::bulk_put::s3::connect`]).
+    #[cfg(feature = "bulk-s3")]
     pub async fn s3(settings: &S3StoreSettings) -> Self {
         let clients = Arc::new(connect(settings).await);
         Self {
@@ -90,6 +96,7 @@ impl BulkStore {
     #[must_use]
     pub fn s3_access_key_id(&self) -> Option<&str> {
         match &self.kind {
+            #[cfg(any(test, feature = "bulk-s3"))]
             StoreKind::S3 { access_key_id, .. } => access_key_id.as_deref(),
             StoreKind::Filesystem { .. } => None,
         }
@@ -109,6 +116,7 @@ impl BulkStore {
     pub fn filesystem_root(&self) -> Option<&Arc<PathBuf>> {
         match &self.kind {
             StoreKind::Filesystem { root } => Some(root),
+            #[cfg(any(test, feature = "bulk-s3"))]
             StoreKind::S3 { .. } => None,
         }
     }
@@ -118,7 +126,11 @@ impl BulkStore {
     /// such a key as given, and the filesystem store refuses it at Start.
     #[must_use]
     pub fn resolves_parent(&self) -> bool {
-        matches!(self.kind, StoreKind::S3 { endpoint: true, .. })
+        match self.kind {
+            #[cfg(any(test, feature = "bulk-s3"))]
+            StoreKind::S3 { endpoint, .. } => endpoint,
+            StoreKind::Filesystem { .. } => false,
+        }
     }
 
     /// Test hook: a filesystem store under `root` whose source and sink are

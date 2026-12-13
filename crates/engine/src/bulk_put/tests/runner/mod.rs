@@ -258,6 +258,7 @@ mod service_etags;
 mod sink_faults;
 mod source_faults;
 mod store_outage;
+#[cfg(feature = "bulk-s3")]
 mod stored_key;
 mod table_binding;
 mod takeover;

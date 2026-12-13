@@ -72,6 +72,7 @@ pub(super) async fn on_the_filesystem_store_an_expected_owner_is_access_denied<F
 
 /// Every call the store makes for one bucket, input and output, each
 /// answer ignored.
+#[cfg(feature = "bulk-s3")]
 async fn every_call(f: &S3Fixture, at: &BucketRef<'_>, file: &InputFile) {
     let _ = f.source().check_bucket(at, "in/").await;
     let _ = f.source().list(at, "in/", 10).await;
@@ -121,6 +122,7 @@ async fn every_call(f: &S3Fixture, at: &BucketRef<'_>, file: &InputFile) {
 /// the header when none is set. A service may ignore the header or refuse
 /// the request, so the requests are read as sent, whatever the service
 /// answered.
+#[cfg(feature = "bulk-s3")]
 pub(super) async fn on_s3_every_request_carries_the_expected_owner_when_one_is_set(f: &S3Fixture) {
     let bucket = f.bucket().await;
     let body = rows(0, 2);

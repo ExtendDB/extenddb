@@ -17,7 +17,7 @@ mod logs;
 mod read;
 mod redirect;
 mod replaced;
-pub(crate) mod smoke;
+mod smoke;
 mod startup;
 mod stub;
 mod transient;

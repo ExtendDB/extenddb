@@ -58,11 +58,15 @@ mod contract;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use chain::{ChainLineReader, line_reader};
+#[cfg(feature = "bulk-s3")]
+pub(crate) use chain::ChainLineReader;
+#[cfg(any(test, feature = "bulk-s3"))]
+pub(crate) use chain::line_reader;
 use jail::bucket_exists_blocking;
 pub(crate) use key_form::{climbs_above_start, stored_form};
 pub(crate) use location::{BucketRef, OutputSse, StoreFault, StoreUnavailable};
 use reader::{etag_blocking, open_blocking};
+#[cfg(feature = "bulk-s3")]
 pub(crate) use sink::ROTATION_THRESHOLD_BYTES;
 use walk::list_blocking;
 

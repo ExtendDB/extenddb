@@ -18,6 +18,9 @@ pub(crate) mod report;
 pub(crate) mod rows;
 pub(crate) mod run_context;
 pub(crate) mod runner;
+// The S3 store, with the AWS SDK crates it takes. Without the `bulk-s3`
+// feature the filesystem store is the only one.
+#[cfg(feature = "bulk-s3")]
 pub(crate) mod s3;
 pub(crate) mod source;
 pub mod store;

@@ -12,7 +12,7 @@ use extenddb_storage::ReportKind;
 use super::super::{OutputSse, ReportWriter};
 use super::*;
 use crate::bulk_put::report::{FileProcessingStatus, manifest_key, manifest_line, report_key};
-use crate::bulk_put::s3::tests::smoke::{gunzip, noisy_records};
+use crate::bulk_put::tests::{gunzip, noisy_records};
 
 /// Error report records `first` to `first + count - 1`.
 fn records(first: usize, count: usize) -> Vec<Value> {

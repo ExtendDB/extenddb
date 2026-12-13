@@ -58,10 +58,10 @@ extenddb-core = { path = "crates/core", version = "=1.1.0" }
 extenddb-cache = { path = "crates/cache", version = "=1.1.0" }
 extenddb-backup-store = { path = "crates/backup-store", version = "=1.1.0" }
 # The engine entry turns default features off so that each member names the
-# features it uses in its own entry: the server names `backup` and `partiql`,
-# the app names `backup`, and the WebAssembly adapter names `backup` in its
-# native entry only. `search-inequality-filters` reaches the engine through
-# the members' own features of that name.
+# features it uses in its own entry: the server names `backup`, `bulk-s3` and
+# `partiql`, the app names `backup`, and the WebAssembly adapter names
+# `backup` in its native entry only. `search-inequality-filters` reaches the
+# engine through the members' own features of that name.
 # Cargo unifies features over everything one command builds, so a member
 # gets a feature it does not name whenever the build includes a package
 # that names it, as the server does: with `--workspace`, with

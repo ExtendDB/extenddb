@@ -319,6 +319,7 @@ pub(crate) struct ChainLineReader {
 impl ChainLineReader {
     /// The decoded stream, for a caller that counts its lines rather than
     /// reading them; `None` once the reader reached its end or a fault.
+    #[cfg(feature = "bulk-s3")]
     pub(crate) fn into_inner(mut self) -> Option<Box<dyn BufRead + Send>> {
         self.inner.take()
     }
