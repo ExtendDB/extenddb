@@ -533,7 +533,11 @@ pub(crate) async fn backfill_gsi(
                 continue;
             };
 
-            if !item_has_index_keys(&item, index_key_schema) {
+            // The service leaves an item whose key for the index is over the
+            // index key size limits out of the index it builds.
+            if !item_has_index_keys(&item, index_key_schema)
+                || !extenddb_core::validation::index_key_sizes_fit(&item, index_key_schema)
+            {
                 continue;
             }
 

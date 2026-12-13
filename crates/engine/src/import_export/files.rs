@@ -27,8 +27,8 @@ use extenddb_core::types::{
 };
 use extenddb_core::validation::number::operations::{ImportRowFault, import_row};
 use extenddb_core::validation::{
-    validate_attribute_name_sizes, validate_item_keys, validate_item_nesting_depth,
-    validate_item_size, validate_key_sizes,
+    validate_attribute_name_sizes, validate_index_key_sizes, validate_item_keys,
+    validate_item_nesting_depth, validate_item_size, validate_key_sizes,
 };
 
 mod creation_parameters;
@@ -230,6 +230,23 @@ pub(super) async fn import_table(
                 item_number = processed_count,
                 error = ?e.to_string(),
                 "import: skipping item with oversized key"
+            );
+            error_count += 1;
+            continue;
+        }
+        // A row whose secondary index key value is over the size limit is
+        // refused like the rows above, and the import goes on with the next
+        // row (the storage layer would refuse it and end the import).
+        if let Err(e) = validate_index_key_sizes(
+            &item,
+            &crate::batch_write_item::secondary_index_keys(&key_info),
+        ) {
+            tracing::warn!(
+                import_arn = ?import_arn,
+                table_name = ?table_name,
+                item_number = processed_count,
+                error = ?e.to_string(),
+                "import: skipping item with an oversized secondary index key"
             );
             error_count += 1;
             continue;

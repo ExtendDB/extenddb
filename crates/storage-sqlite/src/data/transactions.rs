@@ -309,6 +309,8 @@ fn transact_op_key_checks(
             )
             .map_err(|e| CancellationReason::key_type_mismatch(e.to_string()))?;
             let idx_refs = index_key_refs(indexes);
+            validation::validate_index_key_sizes(item, &idx_refs)
+                .map_err(|e| CancellationReason::key_type_mismatch(e.to_string()))?;
             validation::validate_index_key_types(
                 item,
                 &idx_refs,
@@ -505,6 +507,9 @@ async fn execute_transact_write_op(
             )
             .map_err(|e| {
                 TxnOpError::Cancel(CancellationReason::index_key_empty_abort(e.to_string()))
+            })?;
+            validation::validate_index_key_sizes_after_update(&item, &idx_refs).map_err(|e| {
+                TxnOpError::Cancel(CancellationReason::key_type_mismatch(e.to_string()))
             })?;
             // REMOVE and DELETE on a key that holds no item change nothing: the
             // service writes no item and emits no stream record (issue #510).

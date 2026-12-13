@@ -235,6 +235,11 @@ impl PostgresEngine {
                     validation::SecondaryIndexEmptyContext::UpdateExpression,
                 )
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
+                // An update that writes nothing is served whatever the item holds.
+                if validation::update_writes_item(actions, old_json.is_some()) {
+                    validation::validate_index_key_sizes_after_update(&item, &idx_refs)
+                        .map_err(|e| StorageError::Validation(e.to_string()))?;
+                }
                 refuse_nul_index_keys(&item, &indexes)?;
             }
 

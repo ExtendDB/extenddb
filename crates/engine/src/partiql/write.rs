@@ -352,6 +352,17 @@ fn index_keys(key_info: &TableKeyInfo) -> Vec<IndexKeyRef<'_>> {
         .collect()
 }
 
+/// Whether `e` is the refusal of a secondary index key value over the size
+/// limits (see `validation::validate_index_key_sizes`).
+fn is_index_key_size_fault(e: &DynamoDbError) -> bool {
+    const PREFIX: &str = "One or more parameter values were invalid: ";
+    matches!(e, DynamoDbError::ValidationException(m)
+    if m.strip_prefix(PREFIX).is_some_and(|rest| {
+        rest.starts_with("Size limit exceeded for Index Key ")
+            || rest.starts_with("Aggregate size for ")
+    }))
+}
+
 /// Read back a map the translation built in wire form. The map holds values
 /// a statement gave, and the statement checks refuse those the attribute
 /// value deserializer refuses (see `values`), so this fails only on a value

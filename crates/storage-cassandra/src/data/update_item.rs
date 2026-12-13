@@ -188,6 +188,11 @@ impl CassandraEngine {
                     validation::SecondaryIndexEmptyContext::UpdateExpression,
                 )
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
+                // An update that writes nothing is served whatever the item holds.
+                if validation::update_writes_item(actions, item_existed) {
+                    validation::validate_index_key_sizes_after_update(&item, &idx_refs)
+                        .map_err(|e| StorageError::Validation(e.to_string()))?;
+                }
             }
 
             // REMOVE and DELETE on a key that holds no item change nothing: the

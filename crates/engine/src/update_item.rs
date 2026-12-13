@@ -16,6 +16,7 @@ use extenddb_core::types::{
     AttributeValue, Item, ReturnValues, TableKeyInfo, UpdateItemInput, UpdateItemOutput,
     item_size_bytes,
 };
+use extenddb_core::validation::INDEX_KEY_BEYOND_SIZE_LIMITS;
 
 use crate::OperationContext;
 use crate::capacity_helpers;
@@ -272,6 +273,13 @@ pub(crate) async fn handle_update_item_with(
                 key_schema: &idx.key_schema,
             })
             .collect();
+        // A legacy AttributeUpdates PUT over an index key limit is refused
+        // with the table key sentences (measured 2026-12-13).
+        if let Some(updates) = &input.attribute_updates {
+            extenddb_core::validation::validate_attribute_updates_index_key_sizes(
+                updates, &idx_refs,
+            )?;
+        }
         extenddb_core::validation::validate_index_key_literal_operands(
             &actions,
             &idx_refs,
@@ -310,7 +318,8 @@ pub(crate) async fn handle_update_item_with(
         .await
         .map_err(|e| {
             storage_err_to_dynamo_with_ccf(e, input.return_values_on_condition_check_failure)
-        })?;
+        })
+        .map_err(|e| legacy_index_key_size_error(e, input.update_expression.is_none()))?;
 
     // Stream records are now captured atomically within the storage transaction.
 
@@ -366,6 +375,22 @@ pub(crate) async fn handle_update_item_with(
             ..Default::default()
         },
     })
+}
+
+/// The refusal of an update without an `UpdateExpression` (the legacy
+/// `AttributeUpdates` form, or no update at all) whose finished item holds a
+/// secondary index key value over the size limit. The service answers it
+/// with `Schema violation` where the expression form gets the sentence of
+/// [`INDEX_KEY_BEYOND_SIZE_LIMITS`] (measured 2026-12-13, us-east-1, two
+/// runs: a `PUT`, an `ADD` or no update on an item whose table key is a
+/// 1500-byte GSI RANGE key, and on an item an index backfill left out).
+fn legacy_index_key_size_error(e: DynamoDbError, legacy: bool) -> DynamoDbError {
+    match e {
+        DynamoDbError::ValidationException(m) if legacy && m == INDEX_KEY_BEYOND_SIZE_LIMITS => {
+            DynamoDbError::ValidationException("Schema violation".to_owned())
+        }
+        other => other,
+    }
 }
 
 /// Validate that no update action targets a key attribute.

@@ -351,8 +351,9 @@ fn params(start: usize, n: usize) -> String {
 }
 
 /// Whether an item belongs in the index: every key attribute present, of the
-/// declared type, and not empty, and no string key holding U+0000, which the
-/// key columns cannot hold.
+/// declared type, not empty and within the index key size limits
+/// (`validation::index_key_sizes_fit`), and no string key holding U+0000,
+/// which the key columns cannot hold.
 ///
 /// An item that fails is left out of the index rather than failing the build or
 /// stalling a queue partition. It can only be an item written before the index
@@ -368,25 +369,26 @@ pub(crate) fn indexable(
     index_ks: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
 ) -> bool {
-    index_ks.iter().all(|ks| {
-        let Some(value) = item.get(&ks.attribute_name) else {
-            return false;
-        };
-        let declared = attr_defs
-            .iter()
-            .find(|ad| ad.attribute_name == ks.attribute_name)
-            .map(|ad| ad.attribute_type);
-        match (declared, value) {
-            (Some(ScalarAttributeType::S), AttributeValue::S(s)) => {
-                !s.is_empty() && !s.contains('\0')
+    extenddb_core::validation::index_key_sizes_fit(item, index_ks)
+        && index_ks.iter().all(|ks| {
+            let Some(value) = item.get(&ks.attribute_name) else {
+                return false;
+            };
+            let declared = attr_defs
+                .iter()
+                .find(|ad| ad.attribute_name == ks.attribute_name)
+                .map(|ad| ad.attribute_type);
+            match (declared, value) {
+                (Some(ScalarAttributeType::S), AttributeValue::S(s)) => {
+                    !s.is_empty() && !s.contains('\0')
+                }
+                (Some(ScalarAttributeType::N), AttributeValue::N(n)) => {
+                    n.parse::<sqlx::types::BigDecimal>().is_ok()
+                }
+                (Some(ScalarAttributeType::B), AttributeValue::B(b)) => !b.is_empty(),
+                _ => false,
             }
-            (Some(ScalarAttributeType::N), AttributeValue::N(n)) => {
-                n.parse::<sqlx::types::BigDecimal>().is_ok()
-            }
-            (Some(ScalarAttributeType::B), AttributeValue::B(b)) => !b.is_empty(),
-            _ => false,
-        }
-    })
+        })
 }
 
 /// Make one index's rows for one base item equal to `current`, the item's state
@@ -1548,6 +1550,16 @@ mod tests {
         );
         item.insert("g".into(), AttributeValue::S("a\u{1}".into()));
         assert!(indexable(&item, &index_ks, &defs), "U+0001 in a string key");
+        item.insert("g".into(), AttributeValue::S("x".repeat(2048)));
+        assert!(
+            indexable(&item, &index_ks, &defs),
+            "a hash key of 2048 bytes"
+        );
+        item.insert("g".into(), AttributeValue::S("x".repeat(2049)));
+        assert!(
+            !indexable(&item, &index_ks, &defs),
+            "a hash key of 2049 bytes"
+        );
     }
 
     #[test]

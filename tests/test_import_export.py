@@ -612,22 +612,30 @@ class TestImportTableNumbers:
     lines it cannot read."""
 
     @staticmethod
-    def _import(table: str, rows: list, key_type: str = "S") -> dict:
+    def _import(table: str, rows: list, key_type: str = "S", gsi_key: str | None = None) -> dict:
         # A row given as text is written as it is; a dict is an item.
         lines = [row if isinstance(row, str) else json.dumps({"Item": row}) for row in rows]
         path = import_source("".join(line + "\n" for line in lines))
+        params = {
+            "TableName": table,
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": key_type},
+            ],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST",
+        }
+        if gsi_key is not None:
+            params["AttributeDefinitions"].append({"AttributeName": gsi_key, "AttributeType": "S"})
+            params["GlobalSecondaryIndexes"] = [{
+                "IndexName": "gsiH",
+                "KeySchema": [{"AttributeName": gsi_key, "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"},
+            }]
         try:
             return extenddb_request("ImportTable", {
                 "FileSource": {"Path": path},
                 "InputFormat": "DYNAMODB_JSON",
-                "TableCreationParameters": {
-                    "TableName": table,
-                    "AttributeDefinitions": [
-                        {"AttributeName": "pk", "AttributeType": key_type},
-                    ],
-                    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-                    "BillingMode": "PAY_PER_REQUEST",
-                },
+                "TableCreationParameters": params,
             })["ImportTableDescription"]
         finally:
             discard(path)
@@ -744,6 +752,31 @@ class TestImportTableNumbers:
         assert self._counts(desc) == (3, 2, 1)
         self._assert_failed(desc)
         assert sorted(self._items(dynamodb_client, unique_table_name)) == ["after", "before"]
+
+    def test_a_row_over_an_index_key_size_limit_is_skipped(
+        self, dynamodb_client, unique_table_name, cleanup_table
+    ):
+        """A row whose GSI HASH key value is 2049 bytes, between good rows.
+
+        Not measured against an S3 import. Every write path of the service
+        refuses an item holding a secondary index key value over the size
+        limit (2048 bytes for a HASH key), and the import treats a row it
+        refuses as the measured rows above: one error, the next row read, and
+        the import FAILED with ItemValidationError.
+        """
+        cleanup_table(unique_table_name)
+        desc = self._import(unique_table_name, [
+            {"pk": {"S": "before"}, "g": {"S": "v"}},
+            {"pk": {"S": "over"}, "g": {"S": "x" * 2049}},
+            {"pk": {"S": "at-limit"}, "g": {"S": "y" * 2048}},
+            {"pk": {"S": "after"}, "g": {"S": "w"}},
+        ], gsi_key="g")
+        assert self._counts(desc) == (4, 3, 1)
+        self._assert_failed(desc)
+        assert sorted(self._items(dynamodb_client, unique_table_name)) == [
+            "after", "at-limit", "before"]
+        indexed = dynamodb_client.scan(TableName=unique_table_name, IndexName="gsiH")["Items"]
+        assert sorted(item["pk"]["S"] for item in indexed) == ["after", "at-limit", "before"]
 
     def test_numbers_are_stored_as_the_service_spells_them(
         self, dynamodb_client, unique_table_name, cleanup_table

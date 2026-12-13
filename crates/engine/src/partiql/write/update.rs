@@ -14,12 +14,12 @@ use extenddb_core::partiql::ast::{
     Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
 };
 use extenddb_core::types::{AttributeValue, TableKeyInfo};
-use extenddb_core::validation::validate_index_key_literal_operands;
+use extenddb_core::validation::{IndexKeyOrder, validate_index_key_literal_operands_in};
 
 use super::expr_builder::ExprBuilder;
 use super::{
-    build_condition, from_wire, full_key_error, index_keys, key_names, reshape, resolve_av,
-    returning_to_return_values, split_key_where,
+    build_condition, from_wire, full_key_error, index_keys, is_index_key_size_fault, key_names,
+    reshape, resolve_av, returning_to_return_values, split_key_where,
 };
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::{build_expression_maps, parse_update_expr};
@@ -62,15 +62,15 @@ pub(super) async fn run_update(
 
     let mut body = json!({
         "TableName": parts.table,
-        "Key": Value::Object(parts.key),
+        "Key": Value::Object(parts.key.clone()),
         "UpdateExpression": parts.update_expression,
         "ConditionExpression": parts.condition,
     });
     if !parts.names.is_empty() {
-        body["ExpressionAttributeNames"] = Value::Object(parts.names);
+        body["ExpressionAttributeNames"] = Value::Object(parts.names.clone());
     }
     if !parts.values.is_empty() {
-        body["ExpressionAttributeValues"] = Value::Object(parts.values);
+        body["ExpressionAttributeValues"] = Value::Object(parts.values.clone());
     }
     if let Some(rv) = returning_to_return_values(update.returning) {
         body["ReturnValues"] = json!(rv);
@@ -85,9 +85,21 @@ pub(super) async fn run_update(
     // The service sizes an UPDATE by its finished item alone, not by the
     // statement as it sizes UpdateItem (measured 2026-11-04).
     let finished_item_sizing = true;
-    let mut result = handle_update_item_with(body, ctx, finished_item_sizing)
-        .await
-        .map_err(crate::partiql::bare_expression_error)?;
+    let result = match handle_update_item_with(body, ctx, finished_item_sizing).await {
+        // An UPDATE visits the indexes in name-hash order for the sizes of
+        // its literal operands, where UpdateItem goes in name order (measured
+        // 2026-12-13). The size check is the last literal check, so its
+        // fault is swapped for the statement's own.
+        Err(e) if is_index_key_size_fault(&e) => {
+            let key_info = ctx
+                .table_key_info(&update.table)
+                .await
+                .map_err(storage_err_to_dynamo)?;
+            Err(update_index_key_refusal(&ctx.limits, &parts, &key_info)?.unwrap_or(e))
+        }
+        other => other,
+    };
+    let mut result = result.map_err(crate::partiql::bare_expression_error)?;
     crate::partiql::returning::project_modified(&mut result.body, update)?;
     Ok(reshape(result))
 }
@@ -159,17 +171,20 @@ fn request_actions(
 }
 
 /// Refuse an action that gives a secondary index key of the table a value
-/// of the wrong type as a literal operand, as `UpdateItem` does.
+/// of the wrong type, or a value over the size limits, as a literal operand,
+/// as `UpdateItem` does but with the indexes visited in name-hash order for
+/// the sizes (measured 2026-12-13, see `validation::IndexKeyOrder`).
 fn check_index_keys(
     actions: &[UpdateAction],
     key_info: &TableKeyInfo,
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    validate_index_key_literal_operands(
+    validate_index_key_literal_operands_in(
         actions,
         &index_keys(key_info),
         &key_info.attribute_definitions,
         maps,
+        IndexKeyOrder::NameHash,
     )
 }
 
