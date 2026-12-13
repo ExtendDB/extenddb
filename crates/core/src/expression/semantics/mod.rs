@@ -11,7 +11,11 @@
 //! the service on 2026-10-14; each rule names the request that pinned it.
 //!
 //! Update expression, per node:
-//! - a document path: every `#name` element is defined;
+//! - a document path: its elements in written order, every `#name` element
+//!   is defined and every list index is at most 2147483647 (measured
+//!   2026-12-13: `SET #n[2147483648] = :v` reports `#n`, `SET
+//!   l[2147483648].#n = :v` reports the index, and `SET a = :w,
+//!   l[2147483648] = :v` reports `:w`);
 //! - a `:value` placeholder: defined;
 //! - `+` and `-`: after both operands, a placeholder operand must be a
 //!   number (`SET a = :s + :n` with a string `:s`);
@@ -29,6 +33,8 @@
 //!   reports the repeated `SET`).
 //!
 //! Condition expression, per node:
+//! - a document path: as in an update expression (measured 2026-12-13:
+//!   `foo(a) AND l[2147483648] = :v` reports `foo`);
 //! - operands of a comparison, `BETWEEN`, or `IN` are walked first; a
 //!   function in operand position must be `size`, and `size` in condition
 //!   position is refused (`attribute_exists(pk) = :v`, `size(pk)`);

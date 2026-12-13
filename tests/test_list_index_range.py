@@ -7,12 +7,15 @@ Amazon DynamoDB takes a list index from 0 to 2147483647. It refuses a larger
 index with the index as the request wrote it, the first one of the
 expression, and it refuses an index of two or more digits that starts with 0
 as a syntax error. A syntax error anywhere in the expression comes first. In
-the update and condition expressions of UpdateItem, PutItem and DeleteItem the
-refusal starts with "1 validation error detected: ". In the expressions of
-TransactWriteItems and of the reads it does not.
+an update or condition expression, DynamoDB refuses the index where its
+semantic checks read the path, in written order: a function name, an
+undefined name or value, or a repeated section written ahead of the index
+comes first. In the update and condition expressions of UpdateItem, PutItem
+and DeleteItem the refusal starts with "1 validation error detected: ". In the
+expressions of TransactWriteItems and of the reads it does not.
 
 Every expected answer was measured on Amazon DynamoDB in us-east-1 on 13, 14
-and 17 Nov 2026, each request sent twice. Dual-target.
+and 17 Nov 2026 and 13 Dec 2026, each request sent twice. Dual-target.
 """
 
 from __future__ import annotations
@@ -73,6 +76,9 @@ TRANSACT_UPDATE = "Invalid UpdateExpression: "
 TRANSACT_CONDITION = "Invalid ConditionExpression: "
 N = {":n": {"N": "1"}}
 SS = {":ss": {"SS": ["x"]}}
+FOO = "Invalid function name; function: foo"
+NO_W = "An expression attribute value used in expression is not defined; attribute value: :w"
+NO_N = "An expression attribute name used in the document path is not defined; attribute name: #n"
 
 REFUSED = [
     (_get("l[4294967294]", Key=KEY), PROJECTION + _range("4294967294")),
@@ -168,6 +174,33 @@ REFUSED = [
         _transact("Update", "ConditionExpression", "attribute_exists(l[2147483648])", V,
                   Key=KEY, UpdateExpression="SET x = :v"),
         TRANSACT_CONDITION + _range("2147483648"),
+    ),
+    (_update("SET a = foo(:v), l[2147483648] = :v", V), UPDATE + FOO),
+    (_update("SET a = foo(:v), l[99999999999999999999] = :v", V), UPDATE + FOO),
+    (
+        _update("SET a = :v SET b = :v REMOVE l[2147483648]", V),
+        UPDATE + 'The "SET" section can only be used once in an update expression;',
+    ),
+    (_update("SET a = :w, l[2147483648] = :v", V), UPDATE + NO_W),
+    (_update("SET #n[2147483648] = :v", V), UPDATE + NO_N),
+    (_update("SET l[2147483648].#n = :v", V), UPDATE + _range("2147483648")),
+    (_update("SET l[2147483648] = foo(:v)", V), UPDATE + _range("2147483648")),
+    (_update("SET l[2147483648] = :v, a = foo(:v)", V), UPDATE + _range("2147483648")),
+    (_update("SET l[2147483648] = :v SET a = :v", V), UPDATE + _range("2147483648")),
+    (_update("REMOVE l[2147483648] SET a = :v SET b = :v", V), UPDATE + _range("2147483648")),
+    (_update("SET a = list_append(l[2147483648], :v)", V), UPDATE + _range("2147483648")),
+    (_update("SET a = foo(l[2147483648])"), UPDATE + _range("2147483648")),
+    (_update("SET l[99999999999999999999] = :v, m[01] = :v", V), UPDATE + _syntax("1", "01]")),
+    (_put("foo(a) AND l[2147483648] = :v", V), CONDITION + FOO),
+    (_put("#n[2147483648] = :v", V), CONDITION + NO_N),
+    (_put(":w = l[2147483648]", V), CONDITION + NO_W),
+    (_put("l[2147483648] = :v AND foo(a)", V), CONDITION + _range("2147483648")),
+    (_put("attribute_exists(l[2147483648]) AND :w = :v", V), CONDITION + _range("2147483648")),
+    (_put("foo(l[2147483648])"), CONDITION + _range("2147483648")),
+    (_scan("foo(a) AND l[2147483648] = :v"), FILTER + FOO),
+    (
+        _transact("Update", "UpdateExpression", "SET a = foo(:v), l[2147483648] = :v", V, Key=KEY),
+        TRANSACT_UPDATE + FOO,
     ),
 ]
 

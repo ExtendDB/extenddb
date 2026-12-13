@@ -130,9 +130,6 @@ pub fn parse_update_from(
 /// `source`, when given, enables the service's `Syntax error; token: ...,
 /// near: ...` wording for an unexpected token at section level.
 ///
-/// Once the whole expression parses, `parser_common::check_list_indexes`
-/// refuses a list index above 2147483647, ahead of the semantic rules.
-///
 /// The parse nests at most `max_depth` levels of parentheses and function
 /// calls.
 ///
@@ -203,7 +200,6 @@ pub fn parse_update_sections(
         ));
     }
 
-    parser_common::check_list_indexes(tokens)?;
     Ok(ParsedUpdate { actions, sections })
 }
 

@@ -14,8 +14,9 @@ use crate::error::DynamoDbError;
 /// Used by both the condition expression parser and the update expression parser.
 ///
 /// An index of two or more digits that starts with `0` is a syntax error (see
-/// [`leading_zero_error`]). An index above 2147483647 parses here, and
-/// [`check_list_indexes`] refuses it once the whole expression parses.
+/// [`leading_zero_error`]). An index above 2147483647 parses here. The
+/// semantic pass refuses it in an update or condition expression, and
+/// [`check_list_indexes`] refuses it in a projection or key condition.
 pub fn parse_path(tokens: &[Token], pos: &mut usize) -> Result<Vec<PathElement>, DynamoDbError> {
     let mut elements = Vec::new();
 
@@ -70,21 +71,25 @@ pub fn parse_path(tokens: &[Token], pos: &mut usize) -> Result<Vec<PathElement>,
     Ok(elements)
 }
 
-/// Refuse the first list index of an expression above 2147483647, the largest
-/// one Amazon DynamoDB takes, with the index as the request wrote it. Run it
-/// once the expression parses: DynamoDB answers a syntax error anywhere in the
-/// expression first (measured 2026-11-17: `l[99999999999], l[01]` gets the
-/// syntax error of `l[01]`).
-pub fn check_list_indexes(tokens: &[Token]) -> Result<(), DynamoDbError> {
-    let refused = tokens.windows(3).find_map(|window| match window {
+/// The first list index of an expression above 2147483647, the largest one
+/// Amazon DynamoDB takes, as the request wrote it.
+pub fn list_index_out_of_range(tokens: &[Token]) -> Option<&str> {
+    tokens.windows(3).find_map(|window| match window {
         [Token::LBracket, Token::Ident(index), Token::RBracket]
             if index.parse::<i32>().is_err() =>
         {
-            Some(index)
+            Some(index.as_str())
         }
         _ => None,
-    });
-    refused.map_or(Ok(()), |index| {
+    })
+}
+
+/// Refuse [`list_index_out_of_range`] in a projection or key condition. Run
+/// it once the expression parses: DynamoDB answers a syntax error anywhere in
+/// the expression first (measured 2026-11-17: `l[99999999999], l[01]` gets
+/// the syntax error of `l[01]`).
+pub fn check_list_indexes(tokens: &[Token]) -> Result<(), DynamoDbError> {
+    list_index_out_of_range(tokens).map_or(Ok(()), |index| {
         Err(validation_err(&list_index_range_refusal(index)))
     })
 }
