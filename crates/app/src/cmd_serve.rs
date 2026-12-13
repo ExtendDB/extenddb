@@ -87,6 +87,12 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         );
     };
 
+    // Foreground mode: the `--foreground` flag, or `server.foreground` from
+    // the file or `EXTENDDB__SERVER__FOREGROUND`. The flag has no negative
+    // form, so it can only turn the mode on, and its absence leaves the
+    // choice to the configuration.
+    let foreground = args.foreground || app_config.server.foreground;
+
     // D5: TLS is mandatory — except in a dev-mode build, which deliberately
     // serves plain HTTP on loopback for frictionless local/CI use.
     if !cfg!(feature = "dev-mode") && !app_config.server.tls.enabled {
@@ -134,10 +140,10 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     // always passes `--foreground`). Refused before the catalog is read, so
     // a server that cannot start migrates nothing.
     #[cfg(not(unix))]
-    if !args.foreground {
+    if !foreground {
         anyhow::bail!(
             "daemon mode is not supported on this platform; \
-             run `extenddb serve --foreground`"
+             run `extenddb serve --foreground` or set `[server] foreground = true`"
         );
     }
 
@@ -171,6 +177,9 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         // `tracing::warn!` here would print nothing: no subscriber is installed
         // until `serve_inner` runs.
     }
+    let ignore_clock_skew = ignore_clock_skew(std::env::var_os(
+        extenddb_server::dev_credentials::ENV_IGNORE_CLOCK_SKEW,
+    ))?;
 
     let bind_addr = format!("{}:{}", app_config.server.bind_addr, port);
 
@@ -190,7 +199,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         migrate: args.migrate,
         release: build.version,
         config_file: config_exists.then_some(args.config.as_str()),
-        daemonizes: !args.foreground,
+        daemonizes: !foreground,
         key_source,
     })?;
     if code != extenddb_storage::migrations::exit::OK {
@@ -203,6 +212,9 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     std_listener
         .set_nonblocking(true)
         .map_err(|e| anyhow::anyhow!("Failed to set listener non-blocking: {e}"))?;
+    // With port 0 the system picks the port: the banner, the PID file and the
+    // start check name the bound one.
+    let bound = std_listener.local_addr()?;
 
     // D-2: Print startup banner before daemonizing so the user gets
     // confirmation the server is starting. P57 Bug 4 fix: say "starting" not
@@ -220,10 +232,10 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     // Color is applied only when the destination stream is an interactive
     // terminal (and NO_COLOR/TERM=dumb are respected), so pipes, `docker
     // logs`, and supervisors always receive the plain form.
-    let wordmark = render_wordmark(banner_colors_enabled(args.foreground));
+    let wordmark = render_wordmark(banner_colors_enabled(foreground));
     let banner_line1 = format!(
         "extenddb {} (catalog {}) starting on {}",
-        build.version, catalog_version, bind_addr,
+        build.version, catalog_version, bound,
     );
     let banner_line2 = format!(
         "  storage: {} ({})",
@@ -240,7 +252,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     let mut warnings = app_config.storage.startup_warnings();
     warnings.extend(app_config.server.startup_warnings());
     let startup_warnings = render_startup_warnings(&warnings);
-    if args.foreground {
+    if foreground {
         eprint!("{wordmark}");
         eprintln!("{banner_line1}");
         eprintln!("{banner_line2}");
@@ -254,7 +266,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         print!("{startup_warnings}");
     }
     if cfg!(feature = "dev-mode") {
-        print_dev_mode_banner(&app_config, port, args.foreground)?;
+        print_dev_mode_banner(&app_config, port, foreground, ignore_clock_skew)?;
     }
 
     // D-3: A PID file lets `extenddb status` and `extenddb stop` find the
@@ -262,22 +274,23 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     // request, so by default it needs no run directory at all and the container
     // can use a read-only root filesystem.
     let run_dir = config::expand_tilde(&app_config.server.run_dir);
-    let pid_file = if args.foreground && !args.write_pid_file {
+    let pid_file = if foreground && !args.write_pid_file {
         None
     } else {
         std::fs::create_dir_all(&run_dir)
             .map_err(|e| anyhow::anyhow!("Failed to create run directory {run_dir}: {e}"))?;
-        Some(pid_file_path(&run_dir, port))
+        Some(pid_file_path(&run_dir, bound.port()))
     };
 
     // P57 Bug 7 fix: Use execute() instead of start() so the parent can
     // verify the daemon child is healthy before exiting. start() exits the
     // parent immediately after fork, hiding child startup failures.
     //
-    // When --foreground is set, skip daemonization entirely so the process
-    // can be supervised by Docker, Kubernetes, systemd Type=simple, etc.
+    // In foreground mode (the flag or `server.foreground`), skip
+    // daemonization entirely so the process can be supervised by Docker,
+    // Kubernetes, systemd Type=simple, etc.
     // Graceful shutdown on SIGINT/SIGTERM still works.
-    if !args.foreground {
+    if !foreground {
         // Daemon mode is POSIX-only; other platforms were refused above.
         #[cfg(unix)]
         {
@@ -290,14 +303,36 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
             // before daemonizing so startup verification reads the new daemon's
             // PID rather than a dead one from a previous run.
             let _ = std::fs::remove_file(pid_file);
-            let daemon = Daemonize::new().pid_file(pid_file);
+            // daemonize moves the daemon to / unless told otherwise. Keep the
+            // directory `serve` was started in, so relative paths in the
+            // config and in requests resolve as they do with --foreground.
+            // When this process cannot enter that directory, the daemon runs
+            // in / as before, and serve says so.
+            let workdir = match std::env::set_current_dir(".") {
+                Ok(()) => ".",
+                Err(e) => {
+                    eprintln!(
+                        "WARNING: serve cannot enter the directory it was started in ({e}), so \
+                         the daemon runs in / and resolves relative paths against /. Start serve \
+                         from a directory this user can enter, or make the paths absolute."
+                    );
+                    "/"
+                }
+            };
+            let daemon = Daemonize::new()
+                .pid_file(pid_file)
+                .working_directory(workdir);
             match daemon.execute() {
                 daemonize::Outcome::Parent(Ok(_)) => {
                     // Parent process: wait for the PID file to appear (written by
-                    // the grandchild after the double-fork), then verify the daemon
-                    // is still alive. This catches crashes during early startup
-                    // (bad config, missing tables, TLS cert errors).
-                    return verify_daemon_started(pid_file, &bind_addr);
+                    // the grandchild after the double-fork), then for the daemon
+                    // to answer /health. This catches a daemon that exits during
+                    // startup (bad config, missing tables, TLS cert errors). The
+                    // daemon has its own copy of the socket. Without this one, a
+                    // probe after the daemon exits is refused at once and does
+                    // not wait for an answer in the socket's queue.
+                    drop(std_listener);
+                    return verify_daemon_started(pid_file, bound);
                 }
                 daemonize::Outcome::Parent(Err(e)) => {
                     return Err(anyhow::anyhow!("Failed to daemonize: {e}"));
@@ -322,12 +357,13 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     }
 
     let mut params = ServeParams::new(app_config, std_listener, pid_file, build)
-        .with_log_target(if args.foreground {
+        .with_log_target(if foreground {
             LogTarget::Stderr
         } else {
             LogTarget::Syslog
         })
-        .with_dev_mode(cfg!(feature = "dev-mode"));
+        .with_dev_mode(cfg!(feature = "dev-mode"))
+        .with_ignore_clock_skew(ignore_clock_skew);
     if config_exists {
         params = params.with_config_path(&args.config);
     }
@@ -438,6 +474,18 @@ fn render_startup_warnings(warnings: &[extenddb_storage::config::StartupWarning]
     out
 }
 
+/// Read `EXTENDDB_DEV_IGNORE_CLOCK_SKEW` from `value`. Only a dev-mode build
+/// reads it; any other build keeps the clock skew check on.
+fn ignore_clock_skew(value: Option<std::ffi::OsString>) -> anyhow::Result<bool> {
+    use extenddb_server::dev_credentials::{ENV_IGNORE_CLOCK_SKEW, read_switch};
+    Ok(cfg!(feature = "dev-mode")
+        && read_switch(
+            ENV_IGNORE_CLOCK_SKEW,
+            "turn off the X-Amz-Date clock skew check",
+            value,
+        )?)
+}
+
 /// True for a bind address that only this host can reach.
 fn is_loopback_host(host: &str) -> bool {
     host == "localhost"
@@ -451,7 +499,8 @@ fn is_loopback_host(host: &str) -> bool {
 /// sign with, the bulk store when dev mode substitutes the default or an S3
 /// store is configured, a warning block when the server is not bound to
 /// loopback, and an advisory when an ambient `AWS_ACCESS_KEY_ID` would not
-/// verify.
+/// verify. The banner ends with the browser host rule and a note for each
+/// entry dropped from `server.dev_allowed_hosts`.
 ///
 /// Resolving here (not just in `serve()`) fails fast on a misconfigured
 /// `EXTENDDB_DEV_*` pair before daemonizing, and gives the invoking user the
@@ -462,6 +511,7 @@ fn print_dev_mode_banner(
     app_config: &config::AppConfig,
     port: u16,
     foreground: bool,
+    ignore_clock_skew: bool,
 ) -> anyhow::Result<()> {
     use extenddb_server::dev_credentials;
 
@@ -478,6 +528,9 @@ fn print_dev_mode_banner(
     } else {
         dev_mode_s3_line(app_config.bulk.as_ref(), &app_config.server.region)?
     };
+    let dev_hosts = extenddb_server::parse_dev_allowed_hosts(
+        app_config.server.dev_allowed_hosts.as_deref().unwrap_or(""),
+    );
     let lines = dev_mode_banner_lines(
         &config::redact_password(app_config.storage.connection_config()),
         app_config.server.bind_addr.trim(),
@@ -485,6 +538,8 @@ fn print_dev_mode_banner(
         &dev_creds,
         bulk_store.as_deref(),
         dev_credentials::ignored_aws_env_key(&dev_creds).as_deref(),
+        &dev_hosts,
+        ignore_clock_skew,
     );
     // Same stream split as the main banner: stdout for the daemon parent,
     // stderr in foreground mode so supervisors capture one stream.
@@ -536,6 +591,7 @@ fn dev_mode_s3_line(
 /// for port publishing to work), and whether that is safe depends on the
 /// host's `-p` mapping, which the server cannot see. So the block cannot say
 /// "you are exposed", only what exposure would mean and how to avoid it.
+#[allow(clippy::too_many_arguments)] // one caller, `print_dev_mode_banner`, and the tests
 fn dev_mode_banner_lines(
     storage: &str,
     host: &str,
@@ -543,6 +599,8 @@ fn dev_mode_banner_lines(
     dev_creds: &[extenddb_server::dev_credentials::DevCredential],
     bulk_store: Option<&str>,
     ignored_aws_key: Option<&str>,
+    dev_hosts: &(Vec<String>, Vec<String>),
+    ignore_clock_skew: bool,
 ) -> Vec<String> {
     use extenddb_server::dev_credentials;
 
@@ -565,6 +623,13 @@ fn dev_mode_banner_lines(
     ];
     if let Some(bulk_store) = bulk_store {
         lines.push(bulk_store.to_owned());
+    }
+    if ignore_clock_skew {
+        lines.push(format!(
+            "  WARNING: {} is set: the 15-minute X-Amz-Date window is off, so a captured \
+             signed request can be replayed at any time. Keep this server on loopback.",
+            dev_credentials::ENV_IGNORE_CLOCK_SKEW,
+        ));
     }
     if !loopback {
         let credential = if example_active {
@@ -601,6 +666,16 @@ fn dev_mode_banner_lines(
             "  Note: AWS_ACCESS_KEY_ID is set but not adopted; requests signed with \
              '{ignored}' will be rejected.{switch_note} Set EXTENDDB_DEV_ACCESS_KEY_ID and \
              EXTENDDB_DEV_SECRET_ACCESS_KEY to seed an additional credential."
+        ));
+    }
+    // The host rule the server enforces, so the operator sees it without
+    // reading the log. Dropped entries are named too.
+    let (kept, dropped) = dev_hosts;
+    lines.push(format!("  {}", extenddb_server::dev_host_rule_line(kept)));
+    for entry in dropped {
+        lines.push(format!(
+            "  Note: {}",
+            extenddb_server::dev_host_dropped_entry_note(entry)
         ));
     }
     lines

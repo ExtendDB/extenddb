@@ -242,6 +242,7 @@ pub(super) async fn state_with_policies(
         tls_enabled: false,
         request_timeout: std::time::Duration::from_secs(30),
         dev_mode,
+        dev_allowed_hosts: Vec::new().into(),
         import_paths: Vec::new().into(),
         export_paths: Vec::new().into(),
         bulk: None,

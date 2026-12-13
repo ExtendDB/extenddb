@@ -112,7 +112,7 @@ per_table_rps = 0       # 0 = disabled
 backend = "postgres"     # "postgres" | future: "sqlite", "mysql"
 
 [storage.postgres]
-connection_string = "postgresql://localhost:5432/extenddb"  # Set credentials via env var in production
+connection_string = "postgresql://extenddb@localhost:5432/extenddb"  # Set credentials via env var in production
 pool_size = 20
 # catalog_pool_size = 20   # management pool, defaults to pool_size; minimum 10
 

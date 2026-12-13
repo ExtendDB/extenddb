@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    ServeArgs, dev_mode_banner_lines, dev_mode_s3_line, is_loopback_host, render_startup_warnings,
+    ServeArgs, dev_mode_banner_lines, dev_mode_s3_line, ignore_clock_skew, is_loopback_host,
+    render_startup_warnings,
 };
 use clap::Parser;
 use extenddb_server::dev_credentials::{
-    DevCredential, ENV_DISABLE_EXAMPLE, EXAMPLE_ACCESS_KEY_ID, EXAMPLE_SECRET_ACCESS_KEY,
+    DevCredential, ENV_DISABLE_EXAMPLE, ENV_IGNORE_CLOCK_SKEW, EXAMPLE_ACCESS_KEY_ID,
+    EXAMPLE_SECRET_ACCESS_KEY,
 };
 use extenddb_storage::config::StartupWarning;
 
@@ -26,6 +28,22 @@ fn team() -> DevCredential {
     }
 }
 
+/// The banner of a server with no bulk store line and no listed hosts, as one
+/// string.
+fn banner(host: &str, port: u16, creds: &[DevCredential], ignored: Option<&str>) -> String {
+    dev_mode_banner_lines(
+        ":memory:",
+        host,
+        port,
+        creds,
+        None,
+        ignored,
+        &Default::default(),
+        false,
+    )
+    .join("\n")
+}
+
 #[test]
 fn loopback_hosts_are_recognised() {
     for host in ["127.0.0.1", "127.1.2.3", "::1", "localhost"] {
@@ -38,16 +56,14 @@ fn loopback_hosts_are_recognised() {
 
 #[test]
 fn loopback_dev_banner_has_no_exposure_warning() {
-    let text =
-        dev_mode_banner_lines(":memory:", "127.0.0.1", 18080, &[example()], None, None).join("\n");
+    let text = banner("127.0.0.1", 18080, &[example()], None);
     assert!(text.contains("plain HTTP on loopback"), "{text}");
     assert!(!text.contains("WARNING"), "{text}");
 }
 
 #[test]
 fn non_loopback_dev_banner_warns_with_the_publish_command() {
-    let text =
-        dev_mode_banner_lines(":memory:", "0.0.0.0", 18080, &[example()], None, None).join("\n");
+    let text = banner("0.0.0.0", 18080, &[example()], None);
     // The banner used to say "on loopback" whatever the bind was.
     assert!(!text.contains("plain HTTP on loopback"), "{text}");
     assert!(text.contains("plain HTTP on 0.0.0.0"), "{text}");
@@ -62,7 +78,7 @@ fn non_loopback_dev_banner_warns_with_the_publish_command() {
 
 #[test]
 fn non_loopback_dev_banner_without_the_example_pair_drops_the_public_wording() {
-    let text = dev_mode_banner_lines(":memory:", "0.0.0.0", 9000, &[team()], None, None).join("\n");
+    let text = banner("0.0.0.0", 9000, &[team()], None);
     assert!(
         text.contains("WARNING: dev mode is listening on 0.0.0.0:9000"),
         "{text}"
@@ -80,15 +96,12 @@ fn non_loopback_dev_banner_without_the_example_pair_drops_the_public_wording() {
 
 #[test]
 fn dev_banner_keeps_the_ignored_aws_key_note() {
-    let text = dev_mode_banner_lines(
-        ":memory:",
+    let text = banner(
         "127.0.0.1",
         18080,
         &[example()],
-        None,
         Some("ASIAFOREIGNSESSION01"),
-    )
-    .join("\n");
+    );
     assert!(
         text.contains("'ASIAFOREIGNSESSION01' will be rejected"),
         "{text}"
@@ -98,15 +111,7 @@ fn dev_banner_keeps_the_ignored_aws_key_note() {
 
 #[test]
 fn dev_banner_names_the_switch_when_it_removed_the_ignored_example_key() {
-    let text = dev_mode_banner_lines(
-        ":memory:",
-        "127.0.0.1",
-        18080,
-        &[team()],
-        None,
-        Some(EXAMPLE_ACCESS_KEY_ID),
-    )
-    .join("\n");
+    let text = banner("127.0.0.1", 18080, &[team()], Some(EXAMPLE_ACCESS_KEY_ID));
     assert!(
         text.contains(&format!("'{EXAMPLE_ACCESS_KEY_ID}' will be rejected")),
         "{text}"
@@ -115,6 +120,61 @@ fn dev_banner_names_the_switch_when_it_removed_the_ignored_example_key() {
         text.contains(&format!("because {ENV_DISABLE_EXAMPLE} is set")),
         "{text}"
     );
+}
+
+#[test]
+fn dev_banner_ends_with_the_host_rule_and_each_dropped_entry() {
+    let hosts = extenddb_server::parse_dev_allowed_hosts("app.test, bad host");
+    let lines = dev_mode_banner_lines(
+        ":memory:",
+        "127.0.0.1",
+        18080,
+        &[example()],
+        None,
+        None,
+        &hosts,
+        false,
+    );
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            "  ExtendDB serves a browser request, and any request to /management or \
+             /metrics, only when its host is an IP address, localhost, a name ending in \
+             .localhost, or a name in server.dev_allowed_hosts (environment variable \
+             EXTENDDB__SERVER__DEV_ALLOWED_HOSTS). Listed hosts: app.test",
+            "  Note: dev_allowed_hosts entry 'bad host' was ignored: list a bare host name \
+             with no port, scheme or wildcard, such as app.test.",
+        ]
+    );
+}
+
+/// The Test job builds without dev mode, so this fails if the `cfg!` goes.
+#[test]
+fn only_a_dev_mode_build_ignores_clock_skew() {
+    assert_eq!(
+        ignore_clock_skew(Some("1".into())).unwrap(),
+        cfg!(feature = "dev-mode")
+    );
+}
+
+#[test]
+fn dev_banner_warns_when_clock_skew_is_ignored() {
+    let text = dev_mode_banner_lines(
+        ":memory:",
+        "127.0.0.1",
+        18080,
+        &[example()],
+        None,
+        None,
+        &Default::default(),
+        true,
+    )
+    .join("\n");
+    assert!(
+        text.contains(&format!("WARNING: {ENV_IGNORE_CLOCK_SKEW} is set")),
+        "{text}"
+    );
+    assert!(text.contains("replayed at any time"), "{text}");
 }
 
 /// Test wrapper so clap has a top-level `Parser` to drive `ServeArgs`.

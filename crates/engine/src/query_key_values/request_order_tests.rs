@@ -4,9 +4,9 @@
 //! fault reported ahead of them.
 
 use extenddb_core::error::DynamoDbError;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::tests::{LIMIT_ZERO, NUMERIC_BOB, RCC_BAD, message, one_error};
+use super::tests::{LIMIT_ZERO, NUMERIC_BOB, RCC_BAD, SELECT_BAD, message, one_error};
 use super::{LIMIT_BELOW_ONE, validate_query_request_body, validate_query_select};
 
 #[test]
@@ -383,4 +383,125 @@ fn a_shape_fault_in_another_field_is_reported_ahead_of_the_checks() {
         "ExpressionAttributeValues": "x",
     });
     assert!(validate_query_request_body(&shape_fault_only).is_ok());
+}
+
+#[test]
+fn legacy_condition_values_get_the_number_check() {
+    // Rows K1 to K16, measured 2026-11-22, each request twice: table `n` has
+    // `pk` (N) and `sk` (N) keys and a GSI `ngsi` on `n` (N), and table `s` a
+    // `pk` (S) key. K12 (a value of the wrong key type) and K13 (two values
+    // for EQ) also fail checks the handler makes after these.
+    //
+    // Each row holds the row, the members beside `"TableName": "n"`, and the
+    // answer (null when the request passes these checks).
+    let cond =
+        |op: &str, values: Value| json!({"ComparisonOperator": op, "AttributeValueList": values});
+    let eq = |n: &str| cond("EQ", json!([{"N": n}]));
+    let num = |v: &str| format!("The parameter cannot be converted to a numeric value: {v}");
+    let overflow =
+        "Number overflow. Attempting to store a number with magnitude larger than supported range";
+    let rcc = one_error(&RCC_BAD.replace("'bad'", "'BAD'"));
+    let (k1, bob) = (json!({"pk": eq("abc")}), json!({"a": eq("bob")}));
+    let between = cond("BETWEEN", json!([{"N": "1"}, {"N": "x"}]));
+    let gt = cond("GT", json!([{"N": "1e200"}]));
+    let two = cond("EQ", json!([{"N": "abc"}, {"N": "1"}]));
+    let sx = cond("EQ", json!([{"S": "x"}]));
+    let sy = cond("EQ", json!([{"S": "y"}]));
+    let several = cond("EQ", json!([{"S": "x", "N": "1"}]));
+    let (foo, foo_bob) = (
+        cond("FOO", json!([{"S": "x"}])),
+        cond("FOO", json!([{"N": "bob"}])),
+    );
+    let (empty, between_one) = (
+        cond("EQ", json!([{}])),
+        cond("BETWEEN", json!([{"N": "1"}])),
+    );
+    let (values, names) = (json!({":v": {"S": "x"}}), json!({"#a": "a"}));
+    let long_key = json!({ format!(":{}", "a".repeat(300)): {"S": "x"} });
+    let kx = json!({"pk": sx});
+    let select = one_error(&SELECT_BAD.replace("'bad'", "'BAD'"));
+    let rows = [
+        json!(["K1", {"KeyConditions": k1}, num("abc")]),
+        json!(["K2", {"KeyConditions": {"pk": eq("")}}, num("")]),
+        json!(["K9", {"KeyConditions": {"pk": eq(" 5")}}, num(" 5")]),
+        json!(["K3", {"KeyConditions": {"pk": eq("1"), "sk": between}}, num("x")]),
+        json!(["K4", {"KeyConditions": {"pk": eq("1"), "sk": gt}}, overflow]),
+        json!(["K10", {"KeyConditions": {"pk": eq("1")}}, null]),
+        json!(["K14", {"IndexName": "ngsi", "KeyConditions": {"n": eq("abc")}}, num("abc")]),
+        json!(["K15", {"IndexName": "ngsi", "KeyConditions": {"n": eq("")}}, num("")]),
+        json!(["K12", {"TableName": "s", "KeyConditions": k1}, num("abc")]),
+        json!(["K13", {"KeyConditions": {"pk": two}}, num("abc")]),
+        json!(["K5", {"KeyConditions": k1, "Select": "BAD"}, num("abc")]),
+        json!(["K6", {"KeyConditions": k1, "ReturnConsumedCapacity": "BAD"}, rcc]),
+        json!(["K8", {"KeyConditions": k1, "Limit": 0}, LIMIT_BELOW_ONE]),
+        json!(["K11", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": {":v": {"N": "bob"}}}, NUMERIC_BOB]),
+        json!(["K7", {"KeyConditions": k1, "QueryFilter": bob}, NUMERIC_BOB]),
+        json!(["K16", {"KeyConditions": {"pk": eq("1")}, "QueryFilter": bob}, NUMERIC_BOB]),
+        // Rows P1 to P25, measured 2026-12-03 on a table that does not exist,
+        // each request twice. A null row passes these checks. On a table that
+        // exists, the handler then gives the service's text to P1 to P6, P11,
+        // P12, P16 and P17, and its own text to P7, P8, P9 and P21.
+        json!(["P1", {"KeyConditions": k1, "QueryFilter": {"a": sx},
+            "ConditionalOperator": "OR"}, null]),
+        json!(["P2", {"KeyConditions": k1, "ConditionalOperator": "OR"}, null]),
+        json!(["P3", {"KeyConditions": k1, "ExpressionAttributeValues": values}, null]),
+        json!(["P4", {"KeyConditions": k1, "ExpressionAttributeNames": names}, null]),
+        json!(["P5", {"KeyConditions": k1, "QueryFilter": {"a": several}}, null]),
+        json!(["P6", {"KeyConditions": k1, "QueryFilter": {"a": empty}}, null]),
+        json!(["P7", {"KeyConditions": k1, "QueryFilter": {"a": foo}}, null]),
+        json!(["P8", {"KeyConditions": k1, "QueryFilter": {"a": between_one}}, null]),
+        json!(["P9", {"KeyConditions": k1, "QueryFilter": {"a": sx, "b": sy},
+            "ConditionalOperator": "XOR"}, null]),
+        json!(["P23", {"KeyConditions": k1, "QueryFilter": {"a": sx, "b": sy},
+            "ConditionalOperator": "AND"}, num("abc")]),
+        json!(["P25", {"KeyConditions": k1, "QueryFilter": {"a": sx}}, num("abc")]),
+        json!(["P13", {"KeyConditions": k1, "QueryFilter": {"a": several}, "Select": "BAD"},
+            select]),
+        json!(["P11", {"KeyConditions": kx, "QueryFilter": bob,
+            "ExpressionAttributeValues": values}, null]),
+        json!(["P12", {"KeyConditions": kx, "QueryFilter": bob, "ConditionalOperator": "OR"},
+            null]),
+        json!(["P16", {"KeyConditions": kx, "QueryFilter": bob,
+            "ExpressionAttributeNames": names}, null]),
+        json!(["P15", {"KeyConditions": kx, "QueryFilter": {"a": foo_bob}}, NUMERIC_BOB]),
+        json!(["P17", {"KeyConditions": kx, "QueryFilter": {"a": several, "b": eq("bob")}}, null]),
+        json!(["P18", {"KeyConditions": kx, "QueryFilter": {"a": eq("bob"), "b": several}},
+            NUMERIC_BOB]),
+        json!(["P21", {"KeyConditions": kx, "QueryFilter": {"a": eq("bob"), "b": sy},
+            "ConditionalOperator": "XOR"}, null]),
+        // Rows P28 to P30, measured 2026-12-07 in the same way: the handler's
+        // deserializer then answers `ExpressionAttributeValues must not be
+        // empty`, as the service does.
+        json!(["P28", {"KeyConditions": k1, "ExpressionAttributeValues": {}}, null]),
+        json!(["P29", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": {}}, null]),
+        json!(["P30", {"KeyConditions": {"pk": eq("1")}, "QueryFilter": bob,
+            "ExpressionAttributeValues": {}}, null]),
+        // Not measured on the service. X1 to X4 hold a map that the
+        // `ExpressionAttributeValues` deserializer refuses: a key that is not
+        // `:` and a name, a key over 255 bytes, `{"NULL": false}` and an empty
+        // set. The deserializer then answers them with main's texts. X0 holds
+        // a map that it reads.
+        json!(["X1", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": {"v": {"S": "x"}}}, null]),
+        json!(["X2", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": long_key}, null]),
+        json!(["X3", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": {":v": {"NULL": false}}}, null]),
+        json!(["X4", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": {":v": {"SS": []}}}, null]),
+        json!(["X0", {"KeyConditions": k1, "FilterExpression": "a = :v",
+            "ExpressionAttributeValues": values}, num("abc")]),
+    ];
+    for row in rows {
+        let mut body = json!({"TableName": "n"});
+        for (member, value) in row[1].as_object().into_iter().flatten() {
+            body[member] = value.clone();
+        }
+        // The raw-body checks, then the Select check, as check_request runs
+        // them.
+        let got = validate_query_request_body(&body).and_then(|()| validate_query_select(&body));
+        assert_eq!(message(got).as_deref(), row[2].as_str(), "{}", row[0]);
+    }
 }

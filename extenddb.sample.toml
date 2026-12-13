@@ -119,9 +119,12 @@
 # waits for its next request, so SDK connection pools see idle connections
 # closed after it (they reopen transparently), and it is the HTTP/2 keep-alive
 # PING interval and timeout, so a stalled HTTP/2 connection is closed within
-# twice the value. Must be at least 1 and at most 86400 (a day); the server
-# refuses a larger value at startup, because the per-connection timers add it
-# to the current instant and a value near `u64::MAX` overflows that addition.
+# twice the value. The server runs up to 4096 requests at once, and the same
+# value bounds how long a request beyond those waits for a slot before it is
+# answered HTTP 503 ServiceUnavailable without running. Must be at least 1 and
+# at most 86400 (a day); the server refuses a larger value at startup, because
+# the per-connection timers add it to the current instant and a value near
+# `u64::MAX` overflows that addition.
 # request_timeout_secs = 30
 
 # What `serve` does with a catalog behind the binary: `refuse` exits 3 and
@@ -139,6 +142,44 @@
 # earlier migrator's statements) before it exits 6; 0 makes one attempt; at
 # most 86400.
 # catalog_upgrade_lock_timeout = 60
+
+# Developer-mode builds only. A single string of comma-separated bare host
+# names (no port, scheme or wildcard) a browser request may use, beyond an IP
+# address, `localhost` and any `.localhost` name. A dev-mode server refuses a
+# browser request (one carrying an `Origin` or `Sec-Fetch-Site` header) whose
+# host is none of these, and checks every request to `/management` and
+# `/metrics` the same way whether or not it carries either header. This keeps
+# a page whose name resolves to the loopback address from driving the local
+# server. A listed name is trusted for browser requests as `localhost` is.
+# List a name that resolves to the loopback address only when you control
+# that resolution where the browser runs, such as a hosts-file entry, and do
+# not list a single-label Compose service name for a browser on the host. A
+# client in another container needs no listed name for the management routes
+# or `/metrics` if it uses an IP address, such as the dev container's
+# address, or runs `extenddb manage --endpoint http://127.0.0.1:18080` in the
+# dev container with `docker exec`. Entries that are not bare host names are
+# dropped with a startup warning. A production build does not use the value,
+# but an array or a table still stops it at startup. Environment override:
+# `EXTENDDB__SERVER__DEV_ALLOWED_HOSTS`. No default.
+# dev_allowed_hosts = "app.test,api.test"
+
+# Run `extenddb serve` in the foreground, as `serve --foreground` (alias
+# `--no-daemon`) does: the process does not daemonize, logs go to stderr
+# instead of syslog, and no PID file is written unless `serve` is given
+# `--write-pid-file`. Use it under Docker, Kubernetes, systemd `Type=simple`
+# or another supervisor when the command line is fixed. The flag turns
+# foreground mode on whatever this key says; without the flag, this key
+# decides. Environment override: `EXTENDDB__SERVER__FOREGROUND`, which wins
+# over this key. It takes `true`, `1`, `yes` or `on` to turn the mode on and
+# `false`, `0`, `no` or `off` to turn it off, in any letter case; an empty or
+# other value stops `serve` at startup. The flag has no negative form, so
+# `EXTENDDB__SERVER__FOREGROUND=0` is the only way to turn off a `true` set
+# here. A systemd unit with `Type=forking` (as in the deployment guide) needs
+# this key unset or `false`, or `Environment=EXTENDDB__SERVER__FOREGROUND=0`
+# in the unit: a server that does not fork never completes a forking start,
+# so systemd times the start out and stops it. On a platform without daemon
+# mode (Windows), `serve` refuses to start unless the flag or this key is set.
+# foreground = false
 
 [server.tls]
 # Transport Layer Security (TLS) is mandatory. `extenddb init` generates a
@@ -416,8 +457,8 @@
 # settings row with the KEK in this file. Set it only after
 # `extenddb encryption-key switch --yes` completes. A leading `~` expands as
 # in the TLS key path. The configuration refuses a path that is relative
-# after that expansion, because `serve` changes its working directory to `/`
-# when it detaches. An in-memory SQLite catalog refuses this key. No default.
+# after that expansion. An in-memory SQLite catalog refuses this key. No
+# default.
 # key_file = "/etc/extenddb/kek"
 
 # With `key_file` set, refuse to start when the locked key store that holds
@@ -446,8 +487,9 @@
 # Maximum size of a sort key value in bytes.
 # max_sort_key_size_bytes = 1024
 
-# Shown on the console settings page. Not enforced: CreateTable does not
-# count the account's tables.
+# Shown on the console settings page. CreateTable and ImportTable refuse a new
+# table with LimitExceededException when the account already holds this many
+# tables. RestoreTableFromBackup does not check it.
 # max_tables_per_account = 2500
 
 # Maximum number of global secondary indexes per table.
@@ -466,20 +508,26 @@
 # Minimum length of a table name in characters.
 # min_table_name_length = 3
 
-# Value DescribeLimits reports as TableMaxReadCapacityUnits. CreateTable and
-# UpdateTable do not enforce it.
+# Value DescribeLimits reports as TableMaxReadCapacityUnits. CreateTable,
+# ImportTable and UpdateTable check it. RestoreTableFromBackup does not check
+# it.
 # per_table_max_rcu = 40000
 
-# Value DescribeLimits reports as TableMaxWriteCapacityUnits. CreateTable and
-# UpdateTable do not enforce it.
+# Value DescribeLimits reports as TableMaxWriteCapacityUnits. CreateTable,
+# ImportTable and UpdateTable check it. RestoreTableFromBackup does not check
+# it.
 # per_table_max_wcu = 40000
 
 # Maximum aggregate read capacity units across the account, enforced when
-# throttling is enabled and reported by DescribeLimits.
+# throttling is enabled and reported by DescribeLimits. CreateTable,
+# ImportTable and UpdateTable check it against the provisioned units of the
+# account's tables. RestoreTableFromBackup does not check it.
 # per_account_max_rcu = 80000
 
 # Maximum aggregate write capacity units across the account, enforced when
-# throttling is enabled and reported by DescribeLimits.
+# throttling is enabled and reported by DescribeLimits. CreateTable,
+# ImportTable and UpdateTable check it against the provisioned units of the
+# account's tables. RestoreTableFromBackup does not check it.
 # per_account_max_wcu = 80000
 
 # Preview extension: allow multi-part (composite) keys on base tables. When
@@ -634,8 +682,11 @@
 # and a function call each nest one level.
 # max_expression_depth = 150
 
-# Accepted but not read. The policy document size limit is fixed at 6,144
-# bytes, measured before JSON parsing.
+# Maximum size of a policy document in bytes, measured before JSON parsing.
+# The management API, the console and AssumeRole refuse a new policy above
+# it. The server loads a stored policy with the same limit. A stored policy
+# above it does not load, and requests of its principal get
+# AccessDeniedException.
 # max_policy_document_bytes = 6144
 
 # Maximum import file size in bytes (10 GB). The top-level `max_import_bytes`
@@ -853,8 +904,7 @@
 # user with mode 0700, and sit under directories owned by root or by that
 # user which others cannot write to; the server refuses anything else at
 # startup. A relative path, like a relative `spool_path`, is resolved against
-# the working directory the server was started from (the daemon's own working
-# directory is `/`). No default.
+# the working directory the server was started from. No default.
 # path = "/var/lib/extenddb/backups"
 
 # [backup.store.s3]

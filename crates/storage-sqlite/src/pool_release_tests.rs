@@ -102,7 +102,7 @@ async fn a_begin_dropped_after_its_statement_ran_leaves_no_transaction_open() {
     let engine = SqliteEngine::new(path, 2, "us-east-1", 400 * 1024)
         .await
         .expect("engine");
-    let catalog = crate::server_backend::catalog_pool(path)
+    let catalog = crate::server_backend::catalog_pool(path, true)
         .await
         .expect("catalog pool");
     let mut probe = SqliteConnectOptions::new()
