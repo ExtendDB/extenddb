@@ -23,14 +23,14 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    Expr, ExpressionKind, ExpressionMaps, apply_update_validated, evaluate_condition,
+    Expr, ExpressionKind, ExpressionMaps, apply_update_validated_changes, evaluate_condition,
 };
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{Operand, UpdateStatement};
 use extenddb_core::partiql::params::NESTING_MESSAGE;
 use extenddb_core::types::{
     AttributeValue, CancellationReason, Item, ReturnValuesOnConditionCheckFailure, TableKeyInfo,
-    extract_key,
+    extract_key, item_size_bytes,
 };
 use extenddb_core::validation::{
     validate_attribute_values_nesting_depth, validate_item_nesting_depth, validate_key_only,
@@ -166,7 +166,10 @@ async fn evaluate_without_writing(
     let stored =
         stored_item_if_condition_holds(ctx, &key_info, &key, &condition, &maps, on_failure).await?;
     let mut item = stored.unwrap_or(key);
-    apply_update_validated(
+    // The item nesting refusal comes before the refusal of an update that
+    // leaves a stored non-vector in place (measured 2026-12-13), and an update
+    // the nesting check passes goes on to `UpdateItem`, which makes that one.
+    apply_update_validated_changes(
         &actions,
         &mut item,
         &maps,
@@ -174,6 +177,35 @@ async fn evaluate_without_writing(
         &key_info.attribute_definitions,
     )?;
     Ok(item)
+}
+
+/// The write units `BatchExecuteStatement` charges an `UPDATE` refused for
+/// leaving a stored non-vector in place: twice the units the update uses when
+/// it is served, which are those of the larger of the stored and the updated
+/// item (measured 2026-12-13 on items of 1 and 3 units, grown and shrunk,
+/// with one and two vector indexes and with a secondary index).
+pub(super) async fn refused_stored_vector_units(
+    ctx: &OperationContext,
+    update: &UpdateStatement,
+    req: &SingleRequest,
+) -> Result<f64, DynamoDbError> {
+    let parts = build_update_parts(ctx, update, &req.parameters).await?;
+    let key_info = ctx
+        .table_key_info(&parts.table)
+        .await
+        .map_err(storage_err_to_dynamo)?;
+    let key: Item = from_wire(&parts.key)?;
+    let stored = ctx
+        .storage
+        .get_item(&key_info, &key)
+        .await
+        .map_err(storage_err_to_dynamo)?;
+    let updated = evaluate_without_writing(ctx, &parts, req).await?;
+    let bytes = stored
+        .as_ref()
+        .map_or(0, item_size_bytes)
+        .max(item_size_bytes(&updated));
+    Ok(2.0 * crate::capacity_helpers::write_capacity_units(bytes))
 }
 
 /// The stored item, or `None` when there is none, once `condition` holds

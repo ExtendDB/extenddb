@@ -59,14 +59,13 @@ pub fn validate_vector_write(
 /// Validate only the vector-relevant attributes whose value CHANGED relative
 /// to `before`.
 ///
-/// This is the UpdateItem semantics, measured live 2026-08-14 (probe table
-/// vixdelta-1786706774): the service does not re-reject a pre-existing
-/// invalid value when an unrelated attribute is updated; it validates what
-/// the write changes. Whole-image validation here would make items the
-/// backfill deliberately skipped (poison rows) permanently un-updatable,
-/// which the service does not do. The changed-only rule for the vector
-/// attribute itself follows the same measured principle; the search-schema
-/// half is the one the probe exercised directly.
+/// This is the UpdateItem semantics for search-schema attributes, measured
+/// live 2026-08-14 (probe table vixdelta-1786706774): the service does not
+/// re-reject a pre-existing invalid value when an unrelated attribute is
+/// updated; it validates what the write changes. A vector attribute left
+/// unchanged is not checked here either; an update that changes the item
+/// around a stored value that is not a vector is refused by
+/// [`super::vector_stored::validate_stored_vectors_kept`] instead.
 ///
 /// Put paths validate the full image by passing an empty `before` (a put
 /// writes every value), which is what [`validate_vector_write`] does.
@@ -196,7 +195,7 @@ pub fn vector_norm(components: &[f32]) -> f32 {
 }
 
 /// Validate a single vector-valued attribute against an index definition.
-fn validate_vector_attribute(
+pub(super) fn validate_vector_attribute(
     value: &AttributeValue,
     index: &VectorIndexKeyInfo,
 ) -> Result<(), DynamoDbError> {

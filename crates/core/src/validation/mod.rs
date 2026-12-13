@@ -9,6 +9,7 @@ pub mod restorable_item;
 pub mod tag;
 pub mod vector_item;
 mod vector_members;
+pub mod vector_stored;
 pub mod warm_throughput;
 
 pub use key_attribute_names::{

@@ -87,9 +87,27 @@ pub(super) async fn run_update(
     let finished_item_sizing = true;
     let mut result = handle_update_item_with(body, ctx, finished_item_sizing)
         .await
-        .map_err(crate::partiql::bare_expression_error)?;
+        .map_err(|err| stored_vector_error(crate::partiql::bare_expression_error(err)))?;
     crate::partiql::returning::project_modified(&mut result.body, update)?;
     Ok(reshape(result))
+}
+
+/// The refusal of an `UPDATE` that changes an item whose stored vector
+/// attribute is not a vector.
+pub(crate) const STORED_VECTOR_MESSAGE: &str =
+    "One or more parameter values were invalid: Schema violation against backfilling index";
+
+/// The text an `UPDATE` gets where `UpdateItem` answers `Schema violation`:
+/// the update changes an item whose stored vector attribute is not a vector
+/// (measured 2026-12-13).
+fn stored_vector_error(err: DynamoDbError) -> DynamoDbError {
+    use extenddb_core::validation::vector_stored::STORED_VECTOR_SCHEMA_VIOLATION;
+    match err {
+        DynamoDbError::ValidationException(m) if m == STORED_VECTOR_SCHEMA_VIOLATION => {
+            DynamoDbError::ValidationException(STORED_VECTOR_MESSAGE.to_owned())
+        }
+        other => other,
+    }
 }
 
 /// The translated classic `UpdateItem` pieces for an `UPDATE`: the key, the

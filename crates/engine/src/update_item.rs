@@ -230,15 +230,16 @@ pub(crate) async fn handle_update_item_with(
         &key_info.attribute_definitions,
     )?;
 
-    // Vector and search-schema attributes are deliberately NOT validated here.
-    // Their validity is a property of the stored value, and the stored value
-    // does not exist until the actions have been evaluated against the
-    // pre-update image, which only the storage layer holds. Validating
-    // expression forms here instead would silently miss every RHS that is not
-    // a bare placeholder (`list_append`, `if_not_exists`, attribute copies, and
-    // anything added later). The authoritative check is
-    // `expression::apply_update_validated`, which every backend applies to the
-    // evaluated image and which no expression form can bypass.
+    // A value placeholder assigned to a vector attribute is checked here, as
+    // DynamoDB checks it ahead of the condition (measured 2026-12-13). Every
+    // other vector or search-schema value exists only once the actions have
+    // been evaluated against the stored item, so
+    // `expression::apply_update_validated` checks the evaluated item instead.
+    extenddb_core::validation::vector_stored::validate_vector_literal_operands(
+        &actions,
+        &maps,
+        &key_info.vector_indexes,
+    )?;
 
     // Amazon DynamoDB enforces the nesting-depth limit on EVERY
     // ExpressionAttributeValue, condition-only placeholders included: a
