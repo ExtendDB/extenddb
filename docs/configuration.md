@@ -154,6 +154,8 @@ The defaults match the DynamoDB service quotas. Override them only to test edge 
 | `max_attribute_name_bytes` | `65535` | Maximum attribute name size in bytes. |
 | `max_expression_tokens` | `4096` | Maximum number of tokens in one expression (condition, update, projection or key condition). |
 | `max_expression_length_bytes` | `4096` | Maximum size of one expression string in bytes, measured on the text before #name and :value substitution. |
+| `max_expression_values_bytes` | `2097152` | Maximum size of a request's ExpressionAttributeValues in bytes: each placeholder's bytes plus its value's size as an item counts it. |
+| `max_resolved_expression_bytes` | `1048576` | Maximum size of one ConditionExpression or FilterExpression in bytes: its text plus, for each use of a #name or :value, the bytes of the name or the size of the value. |
 | `max_expression_depth` | `150` | Maximum nesting depth of one expression. In a ConditionExpression or FilterExpression a parenthesized group, a NOT and a `size` operand each nest one level. AND and OR do not. In an UpdateExpression a parenthesized value and a function call each nest one level. |
 | `max_expression_operators` | `300` | Maximum operators in one ConditionExpression, FilterExpression or KeyConditionExpression. Each comparison, AND, OR, NOT, BETWEEN, IN and function call counts one. |
 | `max_policy_document_bytes` | `6144` | Maximum size of a policy document in bytes, measured before JSON parsing. The management API, the console and AssumeRole refuse a new policy above it. The server loads a stored policy with the same limit. A stored policy above it does not load, and requests of its principal get AccessDeniedException. |

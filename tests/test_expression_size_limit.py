@@ -47,6 +47,274 @@ def _name_of_len(total: int) -> str:
     return "a" + "z" * (total - 1)
 
 
+# A request's ExpressionAttributeValues may hold 2 MiB, sized as an item whose
+# attribute names are the placeholders (``:a`` is 2 bytes). A condition or
+# filter may hold 1 MiB: its text plus, once per use, each name and value it
+# holds. A PartiQL statement's parameters have neither limit. Measured on
+# Amazon DynamoDB (us-east-1, 2026-12-13), each request twice.
+VALUES_MAX = 2 * 1024 * 1024
+RESOLVED_MAX = 1024 * 1024
+BIG = VALUES_MAX + 1
+COND = "attribute_exists(pk) OR foo = :a"
+N = RESOLVED_MAX - len(COND)
+ENVELOPE = "1 validation error detected: "
+VALUES_TOO_LARGE = "ExpressionAttributeValues exceeds max size"
+VALUES_REFUSED = ("ValidationException", ENVELOPE + VALUES_TOO_LARGE)
+VALUES_REFUSED_BARE = ("ValidationException", VALUES_TOO_LARGE)
+CONDITION_REFUSED = ("ValidationException", f"{ENVELOPE}Invalid ConditionExpression: {PREFIX}")
+# A number the service cannot read in the values comes ahead of their size.
+NUMBER_COND = "foo = :big OR foo = :n"
+NOT_A_NUMBER = "The parameter cannot be converted to a numeric value: abc"
+NUMBER_REFUSED = ("ValidationException", ENVELOPE + NOT_A_NUMBER)
+NUMBER_REFUSED_BARE = ("ValidationException", NOT_A_NUMBER)
+# The operator count comes ahead of the size of a condition or filter with its
+# values (measured 2026-12-15).
+OPERATORS_301 = "foo = :a" + " OR foo = :b" * 150
+TOO_MANY_OPERATORS = "The expression contains too many operators; operator count: 301"
+
+
+def _s(length: int, char: str = "x") -> dict:
+    return {"S": char * length}
+
+
+def _number_values() -> dict:
+    return {":big": _s(BIG), ":n": {"N": "abc"}}
+
+
+def _operator_values() -> dict:
+    return {":a": _s(RESOLVED_MAX), ":b": _s(1)}
+
+
+def _update(cond, values, names=None):
+    """UpdateItem of k1 with a condition and no update."""
+
+    def build(table):
+        kwargs = {
+            "TableName": table,
+            "Key": {"pk": {"S": "k1"}},
+            "ConditionExpression": cond,
+            "ExpressionAttributeValues": values(),
+        }
+        if names:
+            kwargs["ExpressionAttributeNames"] = names
+        return "update_item", kwargs
+
+    return build
+
+
+def _put(values, cond=None):
+    def build(table):
+        kwargs = {
+            "TableName": table,
+            "Item": {"pk": {"S": "sz-new"}},
+            "ExpressionAttributeValues": values(),
+        }
+        if cond:
+            kwargs["ConditionExpression"] = cond
+        return "put_item", kwargs
+
+    return build
+
+
+def _delete(cond, values):
+    def build(table):
+        return "delete_item", {
+            "TableName": table,
+            "Key": {"pk": {"S": "k1"}},
+            "ConditionExpression": cond,
+            "ExpressionAttributeValues": values(),
+        }
+
+    return build
+
+
+def _query(filt, values):
+    def build(table):
+        return "query", {
+            "TableName": table,
+            "KeyConditionExpression": "pk = :p",
+            "FilterExpression": filt,
+            "ExpressionAttributeValues": {":p": {"S": "k1"}, **values()},
+        }
+
+    return build
+
+
+def _scan(filt, values):
+    def build(table):
+        return "scan", {
+            "TableName": table,
+            "FilterExpression": filt,
+            "ExpressionAttributeValues": values(),
+        }
+
+    return build
+
+
+def _transact(member, body):
+    def build(table):
+        return "transact_write_items", {"TransactItems": [{member: {"TableName": table, **body()}}]}
+
+    return build
+
+
+def _statement(text, parameter):
+    def build(table):
+        return "execute_statement", {
+            "Statement": text.format(table=table),
+            "Parameters": [parameter()],
+        }
+
+    return build
+
+
+SUBSTITUTED_ROWS = {
+    "condition-at-bound": (_update(COND, lambda: {":a": _s(N)}), None),
+    "condition-past-bound": (_update(COND, lambda: {":a": _s(N + 1)}), CONDITION_REFUSED),
+    "condition-set-members": (
+        _update(COND, lambda: {":a": {"SS": ["x" * 524_271, "y" * (N + 1 - 524_271)]}}),
+        CONDITION_REFUSED,
+    ),
+    "condition-value-read-twice": (
+        _update(COND + " OR foo = :a", lambda: {":a": _s(600_000)}),
+        CONDITION_REFUSED,
+    ),
+    "condition-name-at-bound": (
+        _update("attribute_exists(pk) OR #f = :a", lambda: {":a": _s(N - 2)}, {"#f": "foo"}),
+        None,
+    ),
+    "condition-name-past-bound": (
+        _update("attribute_exists(pk) OR #f = :a", lambda: {":a": _s(N - 1)}, {"#f": "foo"}),
+        CONDITION_REFUSED,
+    ),
+    "values-at-bound": (_update(COND, lambda: {":a": _s(VALUES_MAX - 2)}), CONDITION_REFUSED),
+    "values-past-bound": (_update(COND, lambda: {":a": _s(VALUES_MAX - 1)}), VALUES_REFUSED),
+    "values-long-placeholder": (
+        _update("attribute_exists(pk) OR foo = :abcd", lambda: {":abcd": _s(VALUES_MAX - 4)}),
+        VALUES_REFUSED,
+    ),
+    "values-map": (
+        _update(COND, lambda: {":a": {"M": {"x": _s(VALUES_MAX - 6)}}}),
+        VALUES_REFUSED,
+    ),
+    "values-before-empty-condition": (_update("", lambda: {":big": _s(BIG)}), VALUES_REFUSED),
+    # Query and Scan size the values ahead of an empty filter or key condition
+    # too (measured 2026-12-15).
+    "query-values-before-empty-filter": (
+        _query("", lambda: {":big": _s(BIG)}),
+        VALUES_REFUSED_BARE,
+    ),
+    "scan-values-before-empty-filter": (_scan("", lambda: {":big": _s(BIG)}), VALUES_REFUSED_BARE),
+    "query-values-before-empty-key-condition": (
+        lambda table: (
+            "query",
+            {
+                "TableName": table,
+                "KeyConditionExpression": "",
+                "ExpressionAttributeValues": {":big": _s(BIG)},
+            },
+        ),
+        VALUES_REFUSED_BARE,
+    ),
+    "values-number-first": (_update(NUMBER_COND, _number_values), NUMBER_REFUSED),
+    "values-number-overflow": (
+        _update("attribute_exists(pk) OR foo = :n", lambda: {":n": {"N": "1e999999999999999"}}),
+        (
+            "ValidationException",
+            ENVELOPE + "Number overflow. Attempting to store a number with magnitude larger "
+            "than supported range",
+        ),
+    ),
+    "put-values-number-first": (_put(_number_values, NUMBER_COND), NUMBER_REFUSED),
+    "delete-values-number-first": (_delete(NUMBER_COND, _number_values), NUMBER_REFUSED),
+    "query-values-number-first": (_query(NUMBER_COND, _number_values), NUMBER_REFUSED_BARE),
+    "transact-values-number-first": (
+        _transact(
+            "ConditionCheck",
+            lambda: {
+                "Key": {"pk": {"S": "k1"}},
+                "ConditionExpression": NUMBER_COND,
+                "ExpressionAttributeValues": _number_values(),
+            },
+        ),
+        NUMBER_REFUSED_BARE,
+    ),
+    "put-values-no-condition": (_put(lambda: {":big": _s(BIG)}), VALUES_REFUSED),
+    "delete-values": (_delete("foo = :big", lambda: {":big": _s(BIG)}), VALUES_REFUSED),
+    "query-values": (_query("foo = :big", lambda: {":big": _s(BIG)}), VALUES_REFUSED_BARE),
+    "scan-values": (_scan("foo = :big", lambda: {":big": _s(BIG)}), VALUES_REFUSED_BARE),
+    "transact-values": (
+        _transact(
+            "ConditionCheck",
+            lambda: {
+                "Key": {"pk": {"S": "k1"}},
+                "ConditionExpression": "foo = :big",
+                "ExpressionAttributeValues": {":big": _s(BIG)},
+            },
+        ),
+        VALUES_REFUSED_BARE,
+    ),
+    "transact-put-values-no-expression": (
+        _transact(
+            "Put",
+            lambda: {"Item": {"pk": {"S": "sz-put"}}, "ExpressionAttributeValues": {":big": _s(BIG)}},
+        ),
+        None,
+    ),
+    "query-filter-past-bound": (
+        _query("foo = :a", lambda: {":a": _s(RESOLVED_MAX - 7)}),
+        ("ValidationException", f"Invalid FilterExpression: {PREFIX}"),
+    ),
+    "scan-filter-at-bound": (_scan("foo = :a", lambda: {":a": _s(RESOLVED_MAX - 8)}), None),
+    "scan-filter-past-bound": (
+        _scan("foo = :a", lambda: {":a": _s(RESOLVED_MAX - 7)}),
+        ("ValidationException", f"Invalid FilterExpression: {PREFIX}"),
+    ),
+    "transact-condition-past-bound": (
+        _transact(
+            "ConditionCheck",
+            lambda: {
+                "Key": {"pk": {"S": "k1"}},
+                "ConditionExpression": COND,
+                "ExpressionAttributeValues": {":a": _s(N + 1)},
+            },
+        ),
+        ("ValidationException", f"Invalid ConditionExpression: {PREFIX}"),
+    ),
+    "condition-undefined-value-first": (
+        _update("foo = :a OR foo = :zz", lambda: {":a": _s(RESOLVED_MAX)}),
+        (
+            "ValidationException",
+            ENVELOPE + "Invalid ConditionExpression: An expression attribute value used in "
+            "expression is not defined; attribute value: :zz",
+        ),
+    ),
+    "put-operator-count-first": (
+        _put(_operator_values, OPERATORS_301),
+        ("ValidationException", f"{ENVELOPE}Invalid ConditionExpression: {TOO_MANY_OPERATORS}"),
+    ),
+    "query-operator-count-first": (
+        _query(OPERATORS_301, _operator_values),
+        ("ValidationException", f"Invalid FilterExpression: {TOO_MANY_OPERATORS}"),
+    ),
+    "scan-operator-count-first": (
+        _scan(OPERATORS_301, _operator_values),
+        ("ValidationException", f"Invalid FilterExpression: {TOO_MANY_OPERATORS}"),
+    ),
+    "partiql-select-parameter": (
+        _statement("SELECT * FROM \"{table}\" WHERE pk = 'k1' AND foo = ?", lambda: _s(BIG)),
+        None,
+    ),
+    "partiql-update-parameter": (
+        _statement(
+            "UPDATE \"{table}\" SET bar = 'x' WHERE pk = 'k1' AND foo = ?",
+            lambda: _s(1_048_600),
+        ),
+        ("ConditionalCheckFailedException", "The conditional request failed"),
+    ),
+}
+
+
 class TestExpressionSizeLimit:
     """Each expression string is capped at 4096 raw bytes."""
 
@@ -151,6 +419,22 @@ class TestExpressionSizeLimit:
         assert err["Message"] == (
             f"1 validation error detected: Invalid UpdateExpression: {PREFIX}"
         )
+
+    @pytest.mark.parametrize(
+        "build,expected", list(SUBSTITUTED_ROWS.values()), ids=list(SUBSTITUTED_ROWS)
+    )
+    def test_values_and_resolved_condition_size(
+        self, dynamodb_client, hash_table, build, expected
+    ):
+        operation, kwargs = build(hash_table)
+        call = getattr(dynamodb_client, operation)
+        if expected is None:
+            call(**kwargs)
+            return
+        with pytest.raises(ClientError) as exc_info:
+            call(**kwargs)
+        err = exc_info.value.response["Error"]
+        assert (err["Code"], err["Message"]) == expected
 
     def test_size_measured_on_raw_text_not_substituted(self, dynamodb_client, hash_table):
         # 686 short #aN placeholders => raw ~4005 bytes (under limit) even though
