@@ -39,6 +39,9 @@ fn basic(user: &str) -> String {
 enum Revoke {
     Nothing,
     AdminPassword,
+    /// The admin's password changed, and the admin over the failed-login
+    /// limit from the request's address.
+    AdminPasswordOverLimit,
     AdminSamePassword,
     AdminDeleted,
     UserPassword,
@@ -90,6 +93,15 @@ async fn send_revoking(
             .change_admin_password("ops", &other)
             .await
             .expect("change the admin's password"),
+        Revoke::AdminPasswordOverLimit => {
+            f.catalog
+                .change_admin_password("ops", &other)
+                .await
+                .expect("change the admin's password");
+            for _ in 0..MAX_FAILURES_PER_PRINCIPAL {
+                f.catalog.record_failed_login("ops", Some(ip)).await;
+            }
+        }
         Revoke::AdminSamePassword => f
             .catalog
             .change_admin_password("ops", &same)
@@ -577,4 +589,36 @@ async fn a_revoked_request_counts_toward_the_failed_login_limit() {
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+}
+
+/// A caller whose password changed while its body arrived is checked as a
+/// new login attempt, which the failed-login limits admit first: over the
+/// limit, it gets 429, and nothing more is checked or counted.
+#[tokio::test]
+async fn a_revoked_request_over_the_failed_login_limit_gets_429() {
+    let f = fixture().await;
+    let ip = "198.51.100.91";
+    let (status, text) = send_revoking(
+        &f,
+        ip,
+        ("POST", "/accounts"),
+        "ops",
+        &json!({"account_id": "210987654321", "account_name": "revoked"}),
+        Revoke::AdminPasswordOverLimit,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    assert_eq!(text, crate::rate_limit::PRINCIPAL_LIMITED);
+    assert_eq!(
+        failures(&f, "ops", ip).await,
+        MAX_FAILURES_PER_PRINCIPAL,
+        "failures recorded"
+    );
+    let created = f
+        .catalog
+        .get_account_detail("210987654321")
+        .await
+        .expect("read")
+        .is_some();
+    assert!(!created, "the account was written");
 }
