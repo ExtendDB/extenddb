@@ -90,23 +90,6 @@ class TestAuthErrorFidelity:
         assert err["ResponseMetadata"]["HTTPStatusCode"] == 400
         assert err["Error"]["Code"] == "UnrecognizedClientException"
 
-    def test_invalid_access_key_message_structure(self):
-        """Error message for invalid access key mentions the key ID.
-
-        Real DynamoDB: "The security token included in the request is invalid."
-        """
-        client = _make_client(
-            self.endpoint_url,
-            "AKIAIOSFODNN7EXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        )
-        with pytest.raises(ClientError) as exc_info:
-            client.list_tables()
-
-        msg = exc_info.value.response["Error"].get("Message", "")
-        # Real DynamoDB says "The security token included in the request is invalid."
-        assert "security token" in msg.lower() or "invalid" in msg.lower()
-
     def test_wrong_secret_key_returns_unrecognized_client(self):
         """Valid-format access key with wrong secret returns expected error.
 
@@ -349,6 +332,18 @@ class TestRequestChecks:
         assert resp.status_code == 400, resp.text
         assert resp.json()["__type"].endswith("InvalidSignatureException"), resp.text
         assert resp.json()["message"] == "Credential should be scoped to a valid region. "
+
+    def test_unknown_key_gets_the_coral_service_namespace(self, monkeypatch):
+        # Measured against the service on 2026-12-13, twice: the whole body,
+        # with the `__type` namespace that the SDKs remove.
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+        resp = self._post({}, token=None)
+        assert resp.status_code == 400, resp.text
+        assert resp.json() == {
+            "__type": "com.amazon.coral.service#UnrecognizedClientException",
+            "message": "The security token included in the request is invalid.",
+        }
 
     def test_duplicate_host_header_is_refused(self):
         # The service's front end refuses a request with two host headers

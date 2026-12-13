@@ -257,7 +257,7 @@ impl DynamoDbError {
     /// - Infrastructure/auth errors → `com.amazon.coral.service#`
     ///   (`SerializationException`, `UnknownOperationException`,
     ///   `MissingAuthenticationToken`, `IncompleteSignature`,
-    ///   `UnrecognizedClientException`,
+    ///   `UnrecognizedClientException` (measured 2026-11-21),
     ///   `InvalidSignatureException`)
     /// - All other `DynamoDB` errors → `com.amazonaws.dynamodb.v20120810#`
     ///
