@@ -23,7 +23,9 @@ checked as a vector whatever the item holds, so ``SET emb = :s`` with the
 stored value gets the vector type, size or range error, alone or beside a
 change. A failing condition and an expression evaluation error are answered
 first. An update that removes ``emb`` or gives it a vector is served, and so
-is one that changes nothing. A TransactWriteItems Update is cancelled with a
+is one that changes nothing. SearchVectors does not return an item whose
+stored value the index cannot hold, and returns it once an update gives it a
+vector. A TransactWriteItems Update is cancelled with a
 ``ValidationError`` reason whose message is ``One or more parameter values
 were invalid``, and every member reports its own reason. A PartiQL UPDATE
 gets ``One or more parameter values were invalid: Schema violation against
@@ -38,9 +40,12 @@ The module skips when the target backend does not support vector indexes.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from search_vectors_wire import (
+    ENDPOINT_VAR,
     INDEX_NOT_SUPPORTED,
     delete_table,
     expect_vectors,
@@ -66,6 +71,8 @@ PARTIQL_MESSAGE = "One or more parameter values were invalid: Schema violation a
 CANCELLED = "Transaction cancelled, please refer cancellation reasons for specific reasons [{}]"
 CCF = {"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}
 X = {":o": {"S": "x"}}
+# The updates that change nothing: each is served whatever the item stores.
+NO_OPS = (("SET emb = emb", None), ("REMOVE nope", None), ("SET extra = :o", X))
 INVALID = "One or more parameter values were invalid. "
 TYPE_ERROR = INVALID + "Invalid type for parameter emb, Expected: 32-bit floating point number list IndexName: vix"
 # The answer to a value placeholder that assigns each stored value to emb.
@@ -85,13 +92,14 @@ LITERAL_ERRORS = {
 # Every item the module writes before the index exists: (name, emb or None).
 ITEMS = [(f"{kind}-{use}", value) for kind, value in NOT_VECTORS.items() for use in ("set", "tx")]
 ITEMS += [(f"string-{use}", NOT_VECTORS["string"]) for use in (
-    "allnew", "allold", "condpass", "condfail", "remove", "setvalid", "self", "noop", "same",
+    "allnew", "allold", "condpass", "condfail", "remove", "setvalid", "same",
     "selfchange", "legacy", "partiql", "partiqlbatch", "partiqltx", "txcond", "txtwo", "put", "delete", "batchput",
     "batchdelete", "txput", "txdelete", "txcheck", "ifne", "copied", "evalerr", "deep", "deepbatch", "deeptx",
     "literalccf", "cap1", "cap2", "cap3", "cap4",
 )]
 ITEMS += [(f"{kind}-same", value) for kind, value in NOT_VECTORS.items()]
 ITEMS += [(f"{kind}-sameplus", value) for kind, value in NOT_VECTORS.items()]
+ITEMS += [(f"{kind}-{use}", value) for kind, value in NOT_VECTORS.items() for use in ("noop", "search")]
 ITEMS += [("vector", VECTOR), ("vector-tx", VECTOR), ("absent", None)]
 ITEMS += [(f"vector-cap{i}", VECTOR) for i in range(1, 4)]
 
@@ -112,6 +120,25 @@ def original(pk: str) -> dict:
     if value is not None:
         item["emb"] = value
     return item
+
+
+def found(name: str) -> set[str]:
+    """The keys SearchVectors returns from ``vix`` for a search at VECTOR."""
+    body = {"TableName": name, "IndexName": "vix", "SearchVector": VECTOR["L"], "TopK": 50}
+    resp = signed_post("SearchVectors", body)
+    assert resp.status_code == 200, resp.text
+    return {result["Item"]["pk"]["S"] for result in resp.json()["SearchResults"]}
+
+
+def found_with(name: str, pk: str) -> set[str]:
+    """Search until the result holds ``pk`` or the deadline passes, because the
+    index is eventually consistent."""
+    deadline = time.monotonic() + (10.0 if ENDPOINT_VAR else 120.0)
+    keys = found(name)
+    while pk not in keys and time.monotonic() < deadline:
+        time.sleep(0.2 if ENDPOINT_VAR else 2.0)
+        keys = found(name)
+    return keys
 
 
 def refused(resp, text: str) -> None:
@@ -281,9 +308,6 @@ def test_an_update_that_writes_the_vector_attribute_is_served(name):
     resp = update(name, "string-setvalid", "SET emb = :v", {":v": VECTOR})
     assert (resp.status_code, resp.json()) == (200, {}), resp.text
     assert stored(name, "string-setvalid") == {**original("string-setvalid"), "emb": VECTOR}
-    resp = update(name, "string-self", "SET emb = emb")
-    assert (resp.status_code, resp.json()) == (200, {}), resp.text
-    assert stored(name, "string-self") == original("string-self")
 
 
 def test_naming_the_vector_attribute_beside_a_change_does_not_exempt_it(name):
@@ -310,11 +334,26 @@ def test_an_evaluation_error_is_answered_first(name):
     assert stored(name, pk) == original(pk)
 
 
-def test_an_update_that_changes_nothing_is_served(name):
-    for expression, values in (("REMOVE nope", None), ("SET extra = :o", X)):
-        resp = update(name, "string-noop", expression, values)
+@pytest.mark.parametrize("kind", NOT_VECTORS)
+def test_an_update_that_changes_nothing_is_served(name, kind):
+    pk = f"{kind}-noop"
+    for expression, values in NO_OPS:
+        resp = update(name, pk, expression, values)
         assert (resp.status_code, resp.json()) == (200, {}), resp.text
-    assert stored(name, "string-noop") == original("string-noop")
+    assert stored(name, pk) == original(pk)
+
+
+@pytest.mark.parametrize("kind", NOT_VECTORS)
+def test_an_item_out_of_the_index_is_found_once_it_holds_a_vector(name, kind):
+    pk = f"{kind}-search"
+    for expression, values in NO_OPS:
+        resp = update(name, pk, expression, values)
+        assert (resp.status_code, resp.json()) == (200, {}), resp.text
+    keys = found_with(name, "vector")
+    assert "vector" in keys and pk not in keys, keys
+    resp = update(name, pk, "SET emb = :v", {":v": VECTOR})
+    assert (resp.status_code, resp.json()) == (200, {}), resp.text
+    assert pk in found_with(name, pk)
 
 
 def test_a_stored_vector_and_an_absent_attribute_are_served(name):

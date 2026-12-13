@@ -76,7 +76,7 @@ fn store() -> StoreIdentity {
 
 /// An AVAILABLE `backup_index` row of a backup of `table`, written through
 /// the claim as a backup job writes it.
-async fn available_backup(engine: &SqliteEngine, table: &str) -> BackupRow {
+pub(crate) async fn available_backup(engine: &SqliteEngine, table: &str) -> BackupRow {
     let backup_id = extenddb_storage::util::new_backup_id();
     let backup_arn = extenddb_storage::util::backup_arn(REGION, ACCOUNT, table, &backup_id);
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
@@ -207,11 +207,11 @@ fn items(range: std::ops::Range<usize>) -> Vec<Item> {
     range.map(item).collect()
 }
 
-fn stream(items: Vec<Item>) -> BoxStream<'static, Result<Item, StorageError>> {
+pub(crate) fn stream(items: Vec<Item>) -> BoxStream<'static, Result<Item, StorageError>> {
     Box::pin(futures::stream::iter(items.into_iter().map(Ok)))
 }
 
-fn file(index: u32, start_at: u64) -> BulkLoadFile {
+pub(crate) fn file(index: u32, start_at: u64) -> BulkLoadFile {
     BulkLoadFile {
         file_index: index,
         start_at,
@@ -229,7 +229,7 @@ fn key_of(desc: &TableDescription) -> RestoreTargetKey {
 
 /// Register a restore of `row` into `target` and return the description, its
 /// key and the claim.
-async fn register(
+pub(crate) async fn register(
     engine: &SqliteEngine,
     row: &BackupRow,
     target: &str,
@@ -256,7 +256,7 @@ fn stale_claim(engine: &SqliteEngine, table_id: &str, generation: u64) -> Sqlite
 
 // --- reads --------------------------------------------------------------------
 
-async fn table_status(engine: &SqliteEngine, name: &str) -> Option<String> {
+pub(crate) async fn table_status(engine: &SqliteEngine, name: &str) -> Option<String> {
     sqlx::query_scalar("SELECT table_status FROM tables WHERE account_id = ? AND table_name = ?")
         .bind(ACCOUNT)
         .bind(name)
@@ -306,7 +306,7 @@ async fn rows_in(engine: &SqliteEngine, physical: &str) -> i64 {
     .expect("count rows")
 }
 
-async fn base_rows(engine: &SqliteEngine, table_id: &str) -> i64 {
+pub(crate) async fn base_rows(engine: &SqliteEngine, table_id: &str) -> i64 {
     rows_in(engine, &crate::data::data_table_name(table_id)).await
 }
 
@@ -333,7 +333,7 @@ async fn index_rows(engine: &SqliteEngine, table_id: &str, name: &str) -> i64 {
 }
 
 /// `(index_id, index_status, backfilling)` of the table's vector indexes.
-async fn vector_indexes(
+pub(crate) async fn vector_indexes(
     engine: &SqliteEngine,
     table_id: &str,
 ) -> Vec<(String, String, Option<bool>)> {
@@ -346,7 +346,7 @@ async fn vector_indexes(
     .expect("read vector_indexes")
 }
 
-async fn vector_rows(engine: &SqliteEngine, table_id: &str) -> i64 {
+pub(crate) async fn vector_rows(engine: &SqliteEngine, table_id: &str) -> i64 {
     let (id, _, _) = vector_indexes(engine, table_id)
         .await
         .pop()

@@ -40,6 +40,8 @@ mod transactions;
 mod tx_helpers;
 mod update_item;
 pub(crate) mod vector_index;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod vector_index_unindexed_tests;
 
 pub(crate) use index::{insert_index_row_multi, item_has_index_keys, project_item_for_index};
 // The GSI propagation worker's entry point; no worker runs in the browser build.

@@ -111,9 +111,12 @@ pub fn validate_vector_write_changed(
 /// should use this rather than reading the attribute itself.
 ///
 /// Returns `None` when the value is not a list of numbers each parsing to a finite
-/// `f32`, which is exactly the condition `validate_vector_write` rejects. A caller
-/// that has already validated can treat `None` as an internal inconsistency rather
-/// than as bad input.
+/// `f32`, which is exactly the condition `validate_vector_write` rejects. Validation
+/// covers the values a write sets, not a value it leaves in place: an item written
+/// before its vector index existed keeps whatever it stored through an update that
+/// changes nothing, and a restore carries it as stored. A storage caller therefore
+/// treats `None` as an item that stays out of the index, not as an internal
+/// inconsistency.
 ///
 /// The narrowing to `f32` is deliberate and lossy for a caller supplying more
 /// precision: the wire type is arbitrary-precision decimal, embedding models emit
