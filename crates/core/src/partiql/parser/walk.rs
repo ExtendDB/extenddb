@@ -132,9 +132,10 @@ pub(super) struct Findings {
     /// give this refusal; a number overflow, a missing parameter and a
     /// projection refusal keep their own; measured 2026-12-07).
     pub(super) distinct_operand: Option<String>,
-    /// Set once a predicate holds an operand an ordering operator refuses
-    /// before any repeat is found: the service reports that refusal, so no
-    /// repeat is kept after it (see `Parser::refuse_repeated_first_operand`).
+    /// Set once a predicate holds an operand an ordering operator refuses,
+    /// or a `begins_with` prefix of a refused type, before any repeat is
+    /// found: the service reports that refusal, so no repeat is kept after
+    /// it (see `Parser::refuse_repeated_first_operand`).
     pub(super) ordering_fault_first: bool,
     /// The first refusal found after the WHERE condition.
     after_where: Option<String>,

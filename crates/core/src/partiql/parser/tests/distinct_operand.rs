@@ -311,11 +311,16 @@ fn a_repeat_in_a_call_taken_as_an_operand_is_refused_first() {
             "{condition}"
         );
     }
-    // An ordering operand written first, a call that is not compared and
-    // operands that differ: the parse passes.
+    // An ordering operand or a refused `begins_with` prefix written first, a
+    // call that is not compared and operands that differ: the parse passes.
     for condition in [
         "c < attribute_exists(x) AND b = contains(a, a)",
         "c < true AND b = contains(a, a)",
+        "begins_with(c, 1) AND b = contains(a, a)",
+        "c = begins_with(yy, 1) AND b = begins_with(zz, zz)",
+        "begins_with(c, 1) AND contains(a, a)",
+        "begins_with(c, 1) AND d = d",
+        "b = begins_with(c, 1) AND d = d",
         "b = contains(a, size(a))",
         "b = contains(a, b)",
     ] {

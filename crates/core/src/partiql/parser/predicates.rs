@@ -75,7 +75,12 @@ impl Parser {
     /// The three functions taken as an operand of a comparison, `BETWEEN` or
     /// `IN` get the refusal too, ahead of the predicate that takes them
     /// (measured 2026-12-13: `b = contains(a, a)`, `b IN [b, contains(a,
-    /// a)]` and `c < contains(a, a)` name `contains`).
+    /// a)]` and `c < contains(a, a)` name `contains`). A `begins_with`
+    /// whose prefix is a literal of a type other than S and B is refused for
+    /// that type, and like an ordering operand it replaces a repeat written
+    /// after it (measured 2026-12-13: `begins_with(c, 1) AND d = d` and `c =
+    /// begins_with(yy, 1) AND b = begins_with(zz, zz)` name `begins_with`
+    /// and N).
     pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
         if !self.in_where
             || self.found.distinct_operand.is_some()
@@ -95,13 +100,19 @@ impl Parser {
                 && let [first, other] = args.as_slice()
             {
                 self.keep_repeat(name, first, other == first);
+                if self.found.distinct_operand.is_some() {
+                    return;
+                }
+                if name == "begins_with" && refused_prefix(other) {
+                    self.found.ordering_fault_first = true;
+                    return;
+                }
             }
         }
-        if self.found.distinct_operand.is_some() {
-            return;
-        }
         let types = |index: usize| self.parameter_types.get(index).copied().flatten();
-        if ordering_fault(expr, &types) {
+        if ordering_fault(expr, &types)
+            || matches!(expr, WhereExpr::BeginsWith(_, prefix) if refused_prefix(prefix))
+        {
             self.found.ordering_fault_first = true;
             return;
         }
@@ -132,10 +143,9 @@ impl Parser {
     }
 
     /// Keep the refusal of `operator` when its first operand is a repeated
-    /// name and no repeat is kept yet: a literal or a call is not compared.
+    /// name: a literal or a call is not compared.
     fn keep_repeat(&mut self, operator: &str, first: &Operand, repeated: bool) {
-        if self.found.distinct_operand.is_none()
-            && let Operand::Path(path) = first
+        if let Operand::Path(path) = first
             && repeated
         {
             self.found.distinct_operand = Some(crate::expression::distinct_first_operand_text(
@@ -515,6 +525,13 @@ impl Parser {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether the prefix of a `begins_with` is a literal that the condition's
+/// checks refuse for its type: anything but a string or a binary.
+fn refused_prefix(prefix: &Operand) -> bool {
+    matches!(prefix, Operand::Literal(value)
+        if !matches!(value, AttributeValue::S(_) | AttributeValue::B(_)))
+}
 
 /// A path as the service prints it in the refusal of a repeated first
 /// operand: `[a]`, `[a, b]`, `[a, [0]]`.

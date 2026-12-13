@@ -70,6 +70,10 @@ REPEAT_ITEM = {
     "l": {"L": [{"S": "q"}]},
 }
 NOT_ALLOWED = "The function is not allowed to be used this way in an expression; function: {}"
+BEGINS_WITH_N = (
+    "Incorrect operand type for operator or function; operator or function: begins_with, "
+    "operand type: N"
+)
 KEY_FILTER = "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
 
 
@@ -317,6 +321,19 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
         (
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND d = d AND b = contains(a, a)",
             REPEAT.format("=", "[d]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, 1) AND b = contains(a, a)",
+            BEGINS_WITH_N,
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND c = begins_with(yy, 1) "
+            "AND b = begins_with(zz, zz)",
+            BEGINS_WITH_N,
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, 1) AND d = d",
+            BEGINS_WITH_N,
         ),
         (
             "SELECT * FROM \"{t}-none\" WHERE pk = '{k}' AND b = contains(a, a)",
