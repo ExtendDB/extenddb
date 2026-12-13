@@ -1394,11 +1394,14 @@ async fn finish_restore_flips_the_table_and_every_index_and_clears_the_progress(
     .await
     .expect("set an index CREATING");
     if s.vector {
-        assert!(
-            vector_indexes(&s, &key.table_id)
-                .await
-                .iter()
-                .all(|(_, status)| status == "CREATING"),
+        let statuses: Vec<String> = vector_indexes(&s, &key.table_id)
+            .await
+            .into_iter()
+            .map(|(_, status)| status)
+            .collect();
+        assert_eq!(
+            statuses,
+            ["CREATING"],
             "the vector index is CREATING with its target"
         );
     }
