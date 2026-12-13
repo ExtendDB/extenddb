@@ -14,7 +14,10 @@ still answers a body that is not its form with the form's error.
 
 The server reads and drops the body of a request without a session, so a
 client that sends the whole body before it reads gets the redirect, and the
-connection serves the next request.
+connection serves the next request. A body over the 2 MiB limit is answered
+once the server has read past the limit, and the server then closes the
+connection; a client still sending can see the connection end before the
+answer. The tests of that body send only the first 2 MiB and 1 byte of it.
 
 The tests call the server at EXTENDDB_TEST_ENDPOINT as the admin in
 EXTENDDB_ADMIN_USER and EXTENDDB_ADMIN_PASSWORD. They create an account with
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import socket
 import ssl
 import urllib.parse
 import uuid
@@ -39,7 +43,8 @@ FORM = "application/x-www-form-urlencoded"
 NO_FORM_TYPE = "Form requests must have `Content-Type: application/x-www-form-urlencoded`"
 TOO_LARGE = "Failed to buffer the request body: length limit exceeded"
 DUPLICATE_CSRF = ("_csrf=a&_csrf=b", "duplicate field `_csrf`")
-BIG = "a=" + "b" * (3 * 1024 * 1024)
+LIMIT = 2 * 1024 * 1024
+BIG = 3 * 1024 * 1024
 POLICY = "policy_name=p&policy_document=%7B%7D"
 
 
@@ -125,7 +130,6 @@ def _bodies(valid: str, wrong: str) -> list[tuple[str, str, str | None]]:
         ("wrong shape", wrong, FORM),
         ("text/plain", valid, "text/plain"),
         ("no Content-Type", valid, None),
-        ("3 MiB", BIG, FORM),
         ("no CSRF value", valid, FORM),
         ("wrong CSRF value", f"{valid}&_csrf=wrong" if valid else "_csrf=wrong", FORM),
     ]
@@ -137,8 +141,6 @@ def _after_session(shape: str, error: str, refused: tuple[int, str | None, str])
         return 422, None, f"Failed to deserialize form body: {error}"
     if shape in ("text/plain", "no Content-Type"):
         return 415, None, NO_FORM_TYPE
-    if shape == "3 MiB":
-        return 413, None, TOO_LARGE
     return refused
 
 
@@ -252,3 +254,92 @@ def test_a_client_that_sends_the_body_first_gets_the_redirect(world, size):
             second.read()
         finally:
             conn.close()
+
+
+def _open(url: urllib.parse.SplitResult) -> socket.socket:
+    """A connection to the server, over TLS when `url` is https.
+
+    A TLS handshake that fails is tried again, up to four attempts, and
+    printed: no byte of the request has been sent then. Each call opens a
+    new connection, because the server closes the connection of a body over
+    the limit.
+    """
+    for attempt in range(4):
+        raw = socket.create_connection((url.hostname, url.port), timeout=60)
+        if url.scheme != "https":
+            return raw
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        try:
+            return context.wrap_socket(raw, server_hostname=url.hostname)
+        except ssl.SSLError as e:
+            raw.close()
+            if attempt == 3:
+                raise
+            print(f"retrying after a TLS handshake failure: {e!r}")
+    raise AssertionError("unreachable")
+
+
+def _post_over_the_limit(endpoint: str, path: str, cookie: str | None):
+    """POST a form declared as 3 MiB, send its first 2 MiB and 1 byte, and
+    return the (status, Location, text) of the answer.
+
+    The server answers once it has read past the 2 MiB limit and then
+    closes the connection. Sending only what it reads keeps the answer from
+    being lost to a connection the server has closed while the client still
+    sends.
+    """
+    url = urllib.parse.urlsplit(endpoint)
+    sock = _open(url)
+    try:
+        head = (f"POST /console{path} HTTP/1.1\r\nHost: {url.netloc}\r\n"
+                f"Content-Type: {FORM}\r\nContent-Length: {BIG}\r\n")
+        if cookie is not None:
+            head += f"Cookie: {cookie}\r\n"
+        sock.sendall((head + "\r\n").encode())
+        # The server answers once it has read this last byte past the limit.
+        sock.sendall(b"a=" + b"b" * (LIMIT - 1))
+        answer = b""
+        while b"\r\n\r\n" not in answer:
+            data = sock.recv(65536)
+            assert data, f"POST {path}: connection closed before the answer"
+            answer += data
+        header_block, _, rest = answer.partition(b"\r\n\r\n")
+        lines = header_block.decode("latin-1").split("\r\n")
+        status = int(lines[0].split(" ")[1])
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        length = int(headers.get("content-length", "0"))
+        while len(rest) < length:
+            data = sock.recv(65536)
+            assert data, f"POST {path}: connection closed in the answer body"
+            rest += data
+        return status, headers.get("location"), rest[:length].decode()
+    finally:
+        sock.close()
+
+
+def test_a_body_over_the_limit_gets_the_redirect_or_the_form_error(world):
+    """A form over 2 MiB: the login redirect without a session, the form's
+    413 with one."""
+    unknown = "extenddb_session=" + "0" * 64
+    admin = world["admin"].http.cookies.get("extenddb_session")
+    iam = world["iam"].http.cookies.get("extenddb_session")
+    assert admin and iam, "the session cookies of the admin and the IAM user"
+    callers = [
+        ("no cookie", None, (303, "/console/login", "")),
+        ("an unknown session", unknown, (303, "/console/login", "")),
+        ("an admin session", f"extenddb_session={admin}", (413, None, TOO_LARGE)),
+        ("an IAM-user session", f"extenddb_session={iam}", (413, None, TOO_LARGE)),
+    ]
+    seen = set()
+    for _, path, _, _, _, _, _ in _cases(world):
+        if path in seen:
+            continue
+        seen.add(path)
+        for caller, cookie, expected in callers:
+            got = _post_over_the_limit(world["endpoint"], path, cookie)
+            assert got == expected, f"POST {path} over 2 MiB with {caller}"
