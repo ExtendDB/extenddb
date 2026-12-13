@@ -98,7 +98,9 @@ ENTRYPOINT ["tini", "--"]
 CMD ["/usr/local/bin/entrypoint.sh"]
 ```
 
-Run the server with `serve --foreground` (alias `--no-daemon`) so it stays PID 1's
+Run the server with `serve --foreground` (alias `--no-daemon`), or with
+`[server] foreground = true` in its configuration or
+`EXTENDDB__SERVER__FOREGROUND=1` in its environment, so it stays PID 1's
 child and receives `SIGTERM` directly. In foreground mode ExtendDB writes no PID
 file and never creates `run_dir`, so the root filesystem can be read-only. Use
 `tini` as PID 1 to reap any stray children and forward signals:
@@ -270,7 +272,12 @@ Behind a connection pooler in transaction mode (PgBouncer with `pool_mode = tran
 
 ## systemd Service
 
-Example unit file for Linux:
+Example unit file for Linux. `Type=forking` expects `serve` to daemonize, so
+leave `[server] foreground` unset or `false` in the file the unit names. The
+`serve` flag has no negative form; when that file must set the key to `true`
+for another use, add `Environment=EXTENDDB__SERVER__FOREGROUND=0` under
+`[Service]`, which overrides it. Otherwise the server does not fork, systemd
+times the start out and stops it, and `Restart=on-failure` repeats that.
 
 ```ini
 [Unit]
