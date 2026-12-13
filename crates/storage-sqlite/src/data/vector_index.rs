@@ -353,20 +353,19 @@ pub(crate) async fn insert_vector_row(
     let value = item.get(&meta.vector_attribute_name).ok_or_else(|| {
         StorageError::Internal("indexable check passed but the vector is absent".to_owned())
     })?;
-    let components = vector_components(value).ok_or_else(|| {
-        // Core validates the write before it reaches storage, so a malformed
-        // vector here means validation was bypassed rather than that a caller
-        // sent bad input.
-        StorageError::Internal(
-            "vector attribute reached storage without passing validation".to_owned(),
-        )
-    })?;
+    // An item written before the index existed can hold a value that is not a
+    // vector of this index, and an update that leaves it in place is served.
+    // Such an item stays out of the index, as on PostgreSQL.
+    let Some(components) = vector_components(value) else {
+        tracing::warn!(index_id = %meta.index_id, attribute = ?meta.vector_attribute_name,
+            "stored vector attribute cannot be read as a vector; leaving the item unindexed");
+        return Ok(());
+    };
     if components.len() != meta.dimensions {
-        return Err(StorageError::Internal(format!(
-            "vector has {} components, index declares {}",
-            components.len(),
-            meta.dimensions
-        )));
+        tracing::warn!(index_id = %meta.index_id, found = components.len(),
+            declared = meta.dimensions,
+            "stored vector has the wrong dimension count; leaving the item unindexed");
+        return Ok(());
     }
 
     let mut blob = Vec::with_capacity(components.len() * 4);
