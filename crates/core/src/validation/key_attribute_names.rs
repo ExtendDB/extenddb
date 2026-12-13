@@ -256,6 +256,17 @@ mod tests {
                     vec!["pk", "x"],
                     sentence(),
                 ),
+                // Beside `pk` defined twice the table's rule still answers
+                // first, where a GSI's answers after the duplicate rule
+                // (measured 2026-12-13).
+                row(
+                    "table_pk_twice_definitions_pk_twice",
+                    hash_hash("pk"),
+                    vec![],
+                    vec![],
+                    vec!["pk", "pk"],
+                    sentence(),
+                ),
                 // GSI key schemas.
                 row(
                     "gsi_g_twice",
@@ -698,6 +709,14 @@ mod tests {
                 allow_multipart_table_keys: true,
                 ..LimitsConfig::default()
             };
+            assert!(matches!(
+                validate_create_table(&input, &limits),
+                Err(DynamoDbError::ValidationException(m)) if m == DUPLICATE_KEY_ATTRIBUTE
+            ));
+            // The rule answers ahead of the multi-part shape checks, which
+            // refuse a HASH after a RANGE.
+            let keys = json!([key("a", "HASH"), key("b", "RANGE"), key("a", "HASH")]);
+            let input = table(keys, &[], &[], &["a", "b", "x"]);
             assert!(matches!(
                 validate_create_table(&input, &limits),
                 Err(DynamoDbError::ValidationException(m)) if m == DUPLICATE_KEY_ATTRIBUTE

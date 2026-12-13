@@ -14,6 +14,9 @@ Create:
   KeySchema: Some index key attribute have no definition``, and a HASH and a
   RANGE element on one name, in either order, answers ``Both the Hash Key and
   the Range Key element in the KeySchema have the same name``.
+- Then a table key schema that names one attribute in two elements, other
+  than a HASH and RANGE pair, answers ``The KeySchema contains multiple key
+  attributes with the same name``.
 - Then a name defined twice answers ``Attribute Name is duplicated: <name>``,
   naming the name whose second definition comes first.
 - On CreateTable each key schema follows in turn, the table's, each LSI's and
@@ -178,6 +181,11 @@ CREATE_TABLE = [
      [keys("g:HASH g:HASH g:RANGE")], [], REPEATED),
     # A name defined twice, naming the name whose second definition comes first.
     ("duplicate_table_key", "pk:S pk:S", keys("pk:HASH"), [], [], "Attribute Name is duplicated: pk"),
+    # A table key schema that repeats a name answers ahead of a name defined
+    # twice (measured 2026-12-13).
+    ("table_repeated_key_before_duplicate", "pk:S pk:S", keys("pk:HASH pk:HASH"), [], [], REPEATED),
+    ("table_repeated_range_before_duplicate", "pk:S pk:S", keys("pk:RANGE pk:RANGE"), [], [], REPEATED),
+    ("table_repeated_range_before_shape", "pk:S x:S", keys("pk:RANGE pk:RANGE"), [], [], REPEATED),
     ("duplicate_two_types", "pk:S pk:N", keys("pk:HASH"), [], [], "Attribute Name is duplicated: pk"),
     ("duplicate_and_a_missing_key", "pk:S pk:S", keys("pk:HASH sk:RANGE"), [], [], "Attribute Name is duplicated: pk"),
     ("duplicate_index_key", "pk:S g:S g:S", keys("pk:HASH"), [keys("g:HASH")], [], "Attribute Name is duplicated: g"),

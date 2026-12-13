@@ -269,13 +269,18 @@ fn validate_create_table_definition_with(
     if !limits.allow_multipart_table_keys {
         validate_hash_and_range_differ(&input.key_schema)?;
     }
+    // A table key schema that repeats a name answers ahead of a name defined
+    // twice, where an index key schema answers after it (measured
+    // 2026-12-13).
     if !recorded {
+        validate_distinct_key_attributes(&input.key_schema)?;
         validate_unique_attribute_definitions(&input.attribute_definitions)?;
     }
     // Order of the new rule, from rows measured against the service
     // (us-east-1, 2026-12-05 and 2026-12-08): the table's billing check is
-    // in `validate_create_table_constraints`, which runs first. Then comes the
-    // table's own rule, inside `validate_key_schema`. Each index follows in
+    // in `validate_create_table_constraints`, which runs first. The table's
+    // own rule runs above, ahead of the duplicate definition check and the
+    // shape checks of `validate_key_schema`. Each index follows in
     // turn, and an index whose key schema repeats a name answers the rule
     // before its own shape checks. A GSI runs its billing checks first, then
     // the table's key definitions, then the rule. An LSI runs no billing
@@ -288,7 +293,7 @@ fn validate_create_table_definition_with(
     // keep main's place. The GSI billing check stays before the attribute
     // definition checks, as measured on 2026-12-05 (2 of 2). Main always
     // checked the definitions first; this branch moves the billing check ahead.
-    validate_key_schema(input, limits.allow_multipart_table_keys, !recorded)?;
+    validate_key_schema(input, limits.allow_multipart_table_keys)?;
     gsi_throughput::validate_gsi_throughput_specified(input, limits, !recorded)?;
     validate_gsi_key_schemas(input, !recorded)?;
     validate_lsi_key_schemas(input, !recorded)?;
@@ -946,7 +951,6 @@ fn validate_key_schema_size(
 fn validate_key_schema(
     input: &CreateTableInput,
     allow_multipart: bool,
-    refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
     if input
         .key_schema
@@ -961,10 +965,6 @@ fn validate_key_schema(
 
     if allow_multipart {
         validate_multipart_key_schema(&input.key_schema, "table")?;
-    }
-    // The definition count of this key schema ran before this function.
-    if refuse_repeated_key_attribute {
-        validate_distinct_key_attributes(&input.key_schema)?;
     }
     if !allow_multipart
         && input
