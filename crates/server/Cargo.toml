@@ -38,7 +38,10 @@ search-inequality-filters = ["extenddb-core/search-inequality-filters", "extendd
 extenddb-cache = { workspace = true }
 extenddb-core = { workspace = true }
 extenddb-config = { workspace = true }
-extenddb-engine = { workspace = true, features = ["partiql"] }
+# The workspace entry turns the engine's default features off; the server
+# serves the store-backed backup operations and runs the backup jobs, so it
+# names `backup` as well as `partiql`.
+extenddb-engine = { workspace = true, features = ["backup", "partiql"] }
 extenddb-storage = { workspace = true }
 extenddb-backup-store = { workspace = true }
 extenddb-auth = { workspace = true }
