@@ -18,8 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::error::INVALID_START_KEY;
 use crate::types::{
-    AttributeValue, EMPTY_ATTRIBUTE_VALUE, Item, MULTI_ATTRIBUTE_VALUE, decode_base64,
-    decode_padded_base64,
+    AttributeValue, EMPTY_ATTRIBUTE_VALUE, Item, MULTI_ATTRIBUTE_VALUE, decode_padded_base64,
 };
 
 /// Maximum placeholder key length in bytes, including the `#` / `:` prefix.
@@ -70,8 +69,10 @@ enum MapKind {
     /// that is too long gives the size of the key.
     Names,
     /// `ExpressionAttributeValues`. A value the attribute value model cannot
-    /// read is refused first, and a malformed key ahead of an empty value. A
-    /// JSON null is not such a value: an empty value beside it is refused.
+    /// read is refused first, and so is a value with an unpadded `B` that the
+    /// model refuses (see [`check_types`]). Then a malformed key comes ahead
+    /// of an empty value. A JSON null is not such a value: an empty value
+    /// beside it is refused.
     Values,
 }
 
@@ -88,6 +89,10 @@ enum MapKind {
 /// the type fault. For a value with another problem ahead of it, such as an
 /// empty member of an `M` ahead of a member of the wrong type, it is the
 /// other refusal, where the service refuses the type (measured 2026-11-23).
+/// A value with an unpadded `B` and another fault is refused in the same
+/// pass. Of such a value and a value of the wrong JSON type, the one written
+/// first is refused, as on the service (measured 2026-12-13). Its text is
+/// the other fault's, where the service gives its base64 text (#2173).
 ///
 /// Then come the keys and the values, the values first in
 /// `ExpressionAttributeNames`. Both are visited in the order a Java `HashMap`
@@ -113,7 +118,7 @@ where
     }
     let wrong_type = |value: &Value| match kind {
         MapKind::Names => !value.is_string() && !value.is_null(),
-        MapKind::Values => !value.is_null() && check_types(value, decode_base64).is_err(),
+        MapKind::Values => !value.is_null() && check_types(value).is_err(),
     };
     for value in raw.values().filter(|value| wrong_type(value)) {
         convert(value.clone()).map_err(de::Error::custom)?;
@@ -210,8 +215,7 @@ where
 /// values), the first of the two passes of the PartiQL parameter checks.
 /// The caller checks every statement of the request this way before it
 /// checks anything else of the request. [`deserialize_expression_values`]
-/// checks its values the same way, with the decoder of an expression
-/// attribute value, before it checks their keys.
+/// checks its values the same way before it checks their keys.
 ///
 /// The walk visits every map and list. The request body's JSON nesting
 /// limit bounds its depth, at most one level for each two JSON levels.
@@ -222,15 +226,15 @@ where
 /// model cannot read: a value that is not a JSON object, or a member with a
 /// payload of the wrong JSON type.
 pub fn check_parameter_types(parameters: &[Value]) -> Result<(), String> {
-    parameters
-        .iter()
-        .try_for_each(|value| check_types(value, decode_padded_base64))
+    parameters.iter().try_for_each(check_types)
 }
 
-/// `decode` reads the text of a `B` value and of each `BS` member. A PartiQL
-/// parameter must carry its `=` padding, and an expression attribute value
-/// may leave it out (measured 2026-11-21).
-fn check_types(value: &Value, decode: fn(&str) -> Result<Vec<u8>, String>) -> Result<(), String> {
+/// A `B` text and each `BS` member must carry their `=` padding. A PartiQL
+/// parameter without it is refused (measured 2026-11-21). An expression
+/// attribute value without it is readable, but it goes to the attribute value
+/// model ahead of the key checks, so a second fault in the same value, such as
+/// a `BS` whose members decode alike, is refused first (measured 2026-12-13).
+fn check_types(value: &Value) -> Result<(), String> {
     let Value::Object(members) = value else {
         return Err(AttributeValue::deserialize(value).err().map_or_else(
             || "an attribute value must be a JSON object".to_owned(),
@@ -240,7 +244,7 @@ fn check_types(value: &Value, decode: fn(&str) -> Result<Vec<u8>, String>) -> Re
     for (tag, payload) in typed_members(members) {
         match (tag, payload) {
             ("S" | "N", Value::String(_)) | ("NULL" | "BOOL", Value::Bool(_)) => {}
-            ("B", Value::String(text)) => drop(decode(text)?),
+            ("B", Value::String(text)) => drop(decode_padded_base64(text)?),
             ("SS" | "NS", Value::Array(items)) => {
                 if items
                     .iter()
@@ -252,7 +256,7 @@ fn check_types(value: &Value, decode: fn(&str) -> Result<Vec<u8>, String>) -> Re
             ("BS", Value::Array(items)) => {
                 for item in items {
                     match item {
-                        Value::String(text) => drop(decode(text)?),
+                        Value::String(text) => drop(decode_padded_base64(text)?),
                         Value::Null => {}
                         _ => return Err("BS member must be a base64 string".to_owned()),
                     }
@@ -260,12 +264,12 @@ fn check_types(value: &Value, decode: fn(&str) -> Result<Vec<u8>, String>) -> Re
             }
             ("M", Value::Object(entries)) => {
                 for member in entries.values().filter(|member| !member.is_null()) {
-                    check_types(member, decode)?;
+                    check_types(member)?;
                 }
             }
             ("L", Value::Array(items)) => {
                 for item in items.iter().filter(|item| !item.is_null()) {
-                    check_types(item, decode)?;
+                    check_types(item)?;
                 }
             }
             (tag, _) => return Err(wrong_payload(tag)),
@@ -669,7 +673,12 @@ mod tests {
             ),
             // A value of the wrong JSON type, wherever it stands.
             ("values", r#"":b":{}"#, r#"":a":{"S":5}"#, s_number.clone()),
-            ("values", r#""b":{"S":"p"}"#, r#"":c":{"S":5}"#, s_number),
+            (
+                "values",
+                r#""b":{"S":"p"}"#,
+                r#"":c":{"S":5}"#,
+                s_number.clone(),
+            ),
             ("names", r##""#c":"""##, r##""#b":5"##, name_number.clone()),
             ("names", r#""b":"x""#, r##""#c":5"##, name_number),
             // A malformed key ahead of an empty value, but an empty name
@@ -698,6 +707,25 @@ mod tests {
                 "One or more parameter values were invalid: Null attribute value types \
                  must have the value of true"
                     .to_owned(),
+            ),
+            // A `BS` whose members decode alike once a missing padding is
+            // read, ahead of a malformed key (2026-12-13). The service writes
+            // the members padded and quoted (#1312).
+            (
+                "values",
+                r#""b":{"S":"p"}"#,
+                r#"":c":{"BS":["YQ","YQ=="]}"#,
+                "One or more parameter values were invalid: Input collection [YQ, YQ==]of \
+                 type BS contains duplicates."
+                    .to_owned(),
+            ),
+            // A value of the wrong JSON type ahead of a `BS` whose members
+            // are alike (2026-12-13).
+            (
+                "values",
+                r#"":a":{"BS":["YQ==","YQ=="]}"#,
+                r#"":b":{"S":5}"#,
+                s_number,
             ),
             // A JSON null is not a value of the wrong type.
             ("values", r#"":b":{}"#, r#"":a":null"#, empty_value(":b")),
