@@ -10,7 +10,7 @@
 //! justified by a measurement against the live service, cited where it is
 //! implemented.
 //!
-//! The executor composes the engine's atomic multi-item handlers:
+//! The executor composes the engine's atomic multi-item handlers: the read of
 //! `handle_transact_get_items` for the read form and `handle_transact_write_items`
 //! for the write form (which already enforces atomicity, conflicting-key
 //! rejection, and `ClientRequestToken` idempotency). It translates each
@@ -28,6 +28,7 @@
 //! that may not run them). For these two refusals of a read transaction the
 //! order against authorization is not measured.
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
@@ -41,9 +42,8 @@ use super::common;
 use super::expr_bridge::ExprBridge;
 use super::{SingleRequest, authorize, item_depth, write};
 use crate::expression_helpers::{build_expression_maps, parse_projection_expr};
-use crate::{
-    DispatchResult, OperationContext, handle_transact_get_items, handle_transact_write_items,
-};
+use crate::transact_get_items::{check_response_size, transact_get};
+use crate::{DispatchResult, OperationContext, handle_transact_write_items};
 
 use members::{build_write_member, check_exists_form, member_reason};
 
@@ -314,8 +314,24 @@ async fn run_read(
     // The handler's output is the transaction read shape: Responses as a
     // positional list of `{Item}` / `{}`, plus a ConsumedCapacity list. The
     // items are read whole and projected here, since `TransactGetItems` drops
-    // an item that its projection leaves empty.
-    project_items(handle_transact_get_items(tbody, ctx).await?, &projections)
+    // an item that its projection leaves empty. The response size counts the
+    // projected items, as it does for `TransactGetItems` (measured 2026-12-13:
+    // `SELECT pk` of sixteen 256 KiB items is served).
+    let result = project_items(transact_get(tbody, ctx, false).await?, &projections)?;
+    let items = result
+        .body
+        .get("Responses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.get("Item").map(Item::deserialize).transpose())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            tracing::error!(internal_error = %e, "failed to size a transaction read");
+            DynamoDbError::InternalServerError("Internal server error".to_owned())
+        })?;
+    check_response_size(items.iter().map(Option::as_ref))?;
+    Ok(result)
 }
 
 /// The projection a read member's projection list makes, or `None` for

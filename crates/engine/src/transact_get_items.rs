@@ -10,8 +10,8 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
 use extenddb_core::types::{
-    CancellationReason, ItemResponse, TransactGetItemsInput, TransactGetItemsOutput,
-    item_size_bytes,
+    AttributeValue, CancellationReason, Item, ItemResponse, TransactGetItemsInput,
+    TransactGetItemsOutput, attribute_value_size, item_size_bytes,
 };
 use extenddb_core::validation;
 use extenddb_storage::TransactGetOp;
@@ -37,6 +37,17 @@ use crate::{DispatchMetrics, DispatchResult};
 pub async fn handle_transact_get_items(
     body: Value,
     ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    transact_get(body, ctx, true).await
+}
+
+/// The read of [`handle_transact_get_items`]. With `check_size` false the
+/// caller checks the size of the response: the `PartiQL` read form projects
+/// the items after this read and checks the projected items.
+pub(crate) async fn transact_get(
+    body: Value,
+    ctx: &OperationContext,
+    check_size: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
     let input: TransactGetItemsInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
@@ -207,6 +218,9 @@ pub async fn handle_transact_get_items(
             ItemResponse { item }
         })
         .collect();
+    if check_size {
+        check_response_size(responses.iter().map(|r| r.item.as_ref()))?;
+    }
 
     let consumed_capacity = capacity_helpers::transact_read_capacity(
         input.return_consumed_capacity,
@@ -227,4 +241,105 @@ pub async fn handle_transact_get_items(
             ..Default::default()
         },
     })
+}
+
+/// Refuse a transaction read whose returned items are too large together.
+///
+/// Each returned item counts 8 bytes, and each of its attributes 1 byte, its
+/// name after the varint of the name's length, and its value as
+/// [`encoded_len`] counts it. An entry with no item, or with an item of no
+/// attribute (a `PartiQL` `SELECT` of attributes the item does not hold),
+/// counts 4 bytes. A projection makes the total count only what it returns.
+/// A total over 4 MiB is refused after the read, so every earlier check of
+/// the request comes first. Measured on `DynamoDB` on 2026-12-13 for
+/// `TransactGetItems` and `ExecuteTransaction` reads: this count gives the
+/// bound to the byte on 29 configurations of every attribute type.
+///
+/// # Errors
+///
+/// `ValidationException` "Payload in response is too large." for a total
+/// over 4 MiB.
+pub(crate) fn check_response_size<'a>(
+    items: impl IntoIterator<Item = Option<&'a Item>>,
+) -> Result<(), DynamoDbError> {
+    let total: usize = items
+        .into_iter()
+        .map(|item| match item {
+            Some(item) if !item.is_empty() => {
+                8 + item
+                    .iter()
+                    .map(|(name, value)| 1 + with_len(name.len()) + encoded_len(value))
+                    .sum::<usize>()
+            }
+            _ => 4,
+        })
+        .sum();
+    if total > 4 * 1024 * 1024 {
+        return Err(DynamoDbError::ValidationException(
+            "Payload in response is too large.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes of `n` as a base-128 varint.
+fn varint_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// `n` bytes after their base-128 varint length.
+fn with_len(n: usize) -> usize {
+    varint_len(n) + n
+}
+
+/// What a value counts in the response size of [`check_response_size`].
+///
+/// A string, number or binary value counts its size (by the item size rules)
+/// after the varint of that size. `BOOL` counts 1 byte and `NULL` none. A set
+/// counts the varint of its element count, and each element its size after
+/// the varint of that size. A list or a map counts `P` bytes after the varint
+/// of `P`, where `P` is the varint of the element count, the varint of `E`
+/// and `E`, and `E` gives each element 1 byte and its encoded value (a map
+/// entry also its name after the varint of the name's length).
+///
+/// shortcut: measured on sets, lists and maps of up to 200 elements; measure
+/// one of 16,384 elements or more (a 3-byte varint count) before relying on
+/// its count.
+fn encoded_len(value: &AttributeValue) -> usize {
+    match value {
+        AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_) => {
+            with_len(attribute_value_size(value))
+        }
+        AttributeValue::Bool(_) => 1,
+        AttributeValue::Null => 0,
+        AttributeValue::SS(set) => {
+            varint_len(set.len()) + set.iter().map(|s| with_len(s.len())).sum::<usize>()
+        }
+        AttributeValue::BS(set) => {
+            varint_len(set.len()) + set.iter().map(|b| with_len(b.len())).sum::<usize>()
+        }
+        AttributeValue::NS(set) => {
+            varint_len(set.len())
+                + set
+                    .iter()
+                    .map(|n| with_len(attribute_value_size(&AttributeValue::N(n.clone()))))
+                    .sum::<usize>()
+        }
+        AttributeValue::L(list) => {
+            let e: usize = list.iter().map(|v| 1 + encoded_len(v)).sum();
+            with_len(varint_len(list.len()) + with_len(e))
+        }
+        AttributeValue::M(map) => {
+            let e: usize = map
+                .iter()
+                .map(|(k, v)| 1 + with_len(k.len()) + encoded_len(v))
+                .sum();
+            with_len(varint_len(map.len()) + with_len(e))
+        }
+    }
 }
