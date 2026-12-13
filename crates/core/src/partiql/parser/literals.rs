@@ -173,6 +173,8 @@ impl Parser {
         // Members in source order, for the service's duplicate message which
         // echoes the whole collection ("Input collection [a, a] ...").
         let mut members: Vec<String> = Vec::new();
+        // Each number member as the statement carries it on and as written.
+        let mut written: Vec<(String, String)> = Vec::new();
         if !matches!(self.peek().kind, TokenKind::RDoubleAngle) {
             loop {
                 // A parameter as a member parses and is refused at its
@@ -183,6 +185,7 @@ impl Parser {
                     self.take_param_index();
                     self.defer(&format!("{BAG_MEMBER_TYPES} at {at}"));
                 } else {
+                    self.written_number = None;
                     match self.literal_value(path)? {
                         AttributeValue::S(s) => {
                             saw_string = true;
@@ -191,6 +194,8 @@ impl Parser {
                         }
                         AttributeValue::N(n) => {
                             saw_number = true;
+                            let as_written = self.written_number.take();
+                            written.push((n.clone(), as_written.unwrap_or_else(|| n.clone())));
                             numbers.insert(n.clone());
                             members.push(n);
                         }
@@ -211,6 +216,29 @@ impl Parser {
         }
         if saw_string && saw_number {
             return Err(ParseError::new(BAG_MEMBER_TYPES));
+        }
+        // A set that holds two zeros is refused as a duplicate whatever
+        // their spelling, so no zero past the scale reaches a write. The
+        // refusal lists its members as written, so they stay as written here
+        // (measured 2026-12-08: `<<0, 00000000000000E-131>>` lists `[0,
+        // 0E-131]`).
+        if saw_number
+            && written
+                .iter()
+                .filter(|(n, _)| {
+                    crate::validation::number::normalize_number(n).is_ok_and(|n| n == "0")
+                })
+                .count()
+                > 1
+        {
+            numbers = written
+                .iter()
+                .map(|(_, as_written)| as_written.clone())
+                .collect();
+            members = written
+                .into_iter()
+                .map(|(_, as_written)| as_written)
+                .collect();
         }
         let distinct = if saw_number {
             numbers.len()
@@ -242,6 +270,7 @@ impl Parser {
         }
         if let Some(number) = self.signed_number() {
             self.note_number(&number, path);
+            self.written_number = number.written;
             return Ok(AttributeValue::N(number.text));
         }
         match self.peek().kind.clone() {

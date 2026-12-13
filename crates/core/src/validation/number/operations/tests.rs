@@ -406,6 +406,108 @@ fn batch_write_item_checks_put_items_and_delete_keys() {
     .unwrap();
 }
 
+// A zero of 19 or more characters is stored as `0` on `BatchWriteItem`, and one
+// of 18 is refused (measured 2026-12-07, us-east-1, each request twice).
+#[test]
+fn batch_write_item_accepts_a_zero_of_19_characters_and_refuses_one_of_18() {
+    let batch = |n: &str| -> BatchWriteItemInput {
+        serde_json::from_value(json!({"RequestItems": {"t": [
+            {"PutRequest": {"Item": {"pk": {"S": "a"}, "n": {"N": n}}}},
+            {"DeleteRequest": {"Key": {"pk": {"N": n}}}},
+        ]}}))
+        .unwrap()
+    };
+    for (n, want) in [
+        ("0000000000000E-131", UNDERFLOW),
+        ("0.000000000000E140", OVERFLOW),
+    ] {
+        assert_eq!(n.len(), 18, "{n}");
+        assert_eq!(refused(batch_write_item(&batch(n))), want, "{n}");
+    }
+    for n in [
+        "00000000000000E-131",
+        "0.0000000000000E140",
+        "0.0000000000E-12345",
+        "0.000000000000E-119",
+        &format!("0.{}", "0".repeat(131)),
+        &format!("0.{}", "0".repeat(200)),
+    ] {
+        assert!(n.len() >= 19, "{n}");
+        let mut input = batch(n);
+        batch_write_item(&input).unwrap();
+        batch_write_item_long_zeros(&mut input);
+        let requests = &input.request_items["t"];
+        let put = requests[0].put_request.as_ref().unwrap();
+        assert_eq!(put.item["n"], AttributeValue::N("0".to_owned()), "{n}");
+        let delete = requests[1].delete_request.as_ref().unwrap();
+        assert_eq!(delete.key["pk"], AttributeValue::N("0".to_owned()), "{n}");
+    }
+}
+
+#[test]
+fn batch_write_item_long_zeros_are_read_inside_sets_lists_and_maps() {
+    let long = "0".repeat(19);
+    let mut input: BatchWriteItemInput = serde_json::from_value(json!({"RequestItems": {"t": [
+        {"PutRequest": {"Item": {
+            "pk": {"S": "a"},
+            "s": {"NS": [long, "1"]},
+            "l": {"L": [{"N": format!("0.{}", "0".repeat(200))}]},
+            "m": {"M": {"x": {"N": format!("0E-{}1", "0".repeat(20))}}},
+        }}},
+    ]}}))
+    .unwrap();
+    batch_write_item(&input).unwrap();
+    batch_write_item_long_zeros(&mut input);
+    let item = &input.request_items["t"][0]
+        .put_request
+        .as_ref()
+        .unwrap()
+        .item;
+    assert_eq!(
+        item["s"],
+        AttributeValue::NS(["0".to_owned(), "1".to_owned()].into())
+    );
+    assert_eq!(
+        item["l"],
+        AttributeValue::L(vec![AttributeValue::N("0".to_owned())])
+    );
+}
+
+// Measured 2026-12-07 (us-east-1, each request twice).
+#[test]
+fn batch_write_item_cannot_convert_a_zero_whose_scale_is_over_32_bits() {
+    for n in ["0E-2147483648", "0.0E-2147483647", "0.0E-2147483648"] {
+        let input: BatchWriteItemInput = serde_json::from_value(json!({"RequestItems": {"t": [
+            {"PutRequest": {"Item": {"pk": {"S": "a"}, "n": {"N": n}}}},
+        ]}}))
+        .unwrap();
+        assert_eq!(
+            refused(batch_write_item(&input)),
+            format!("{NUMERIC}: {n}"),
+            "{n}"
+        );
+        // `PutItem` answers `Number underflow` for the same zero.
+        // An exponent that does not fit in 32 bits is read as on `PutItem`.
+        assert_eq!(four_paths(n)[0], Err(UNDERFLOW.to_owned()), "PutItem {n}");
+    }
+    // The head's answer. The service answers `The parameter cannot be
+    // converted to a numeric value: 0E-2147483649` on BatchWriteItem (measured
+    // 2026-12-08); #1628 tracks the difference.
+    assert_eq!(four_paths("0E-2147483649")[1], Err(UNDERFLOW.to_owned()));
+}
+
+// The largest scale that fits in 32 bits is not the unconvertible case. The
+// answer here is the code's, not measured on the service: it separates the
+// rule `scale > i32::MAX` from `scale >= i32::MAX`.
+#[test]
+fn batch_write_item_reads_a_zero_of_the_largest_32_bit_scale_as_an_underflow() {
+    let input: BatchWriteItemInput = serde_json::from_value(json!({"RequestItems": {"t": [
+        {"PutRequest": {"Item": {"pk": {"S": "a"}, "n": {"N": "0E-2147483647"}}}},
+    ]}}))
+    .unwrap();
+    assert_eq!(refused(batch_write_item(&input)), UNDERFLOW);
+}
+
 fn transact(action: Value) -> TransactWriteItem {
     serde_json::from_value(action).unwrap()
 }
@@ -768,6 +870,16 @@ fn import_row_refuses_a_number_out_of_range() {
             json!({"pk": {"S": "a"}, "n": {"N": "1E999999999"}}),
             NumberFault::Overflow,
         ),
+        // A zero is read as a number of its magnitude: `0E126` overflows and
+        // `0E-131` underflows. Either skips the row; the import goes on.
+        (
+            json!({"pk": {"S": "a"}, "n": {"N": "0E126"}}),
+            NumberFault::Overflow,
+        ),
+        (
+            json!({"pk": {"S": "a"}, "n": {"N": "0E-131"}}),
+            NumberFault::Underflow,
+        ),
         (
             json!({"pk": {"S": "a"}, "n": {"N": "1E-131"}}),
             NumberFault::Underflow,
@@ -833,8 +945,44 @@ fn import_row_accepts_what_the_service_imports() {
     ] {
         assert_eq!(import_row(&import_item(&row)), Ok(()), "{row}");
     }
-    // The service refuses `0E126` as `Number overflow`; the row's value is
-    // `0` until the 64-bit reader range checks every zero (#618).
-    let zero = json!({"pk": {"S": "a"}, "n": {"N": "0E126"}});
-    assert_eq!(import_row(&import_item(&zero)), Ok(()));
+}
+
+// `BatchWriteItem` stores a zero of 19 or more characters as `0`, so a set
+// holding it and another zero is a duplicate there (measured 2026-12-08:
+// `Input collection contains duplicates`). `PutItem`, `UpdateItem` and
+// `TransactWriteItems` refuse the long zero as out of range instead.
+#[test]
+fn a_number_set_of_a_long_zero_and_a_zero_is_a_duplicate_only_on_batch_write_item() {
+    let long = "00000000000000E-131";
+    for members in [
+        json!(["0", long]),
+        json!([long, "0"]),
+        json!([long, "0".repeat(19)]),
+    ] {
+        let item = json!({"pk": {"S": "a"}, "s": {"NS": members}});
+        let batch: BatchWriteItemInput = serde_json::from_value(
+            json!({"RequestItems": {"t": [{"PutRequest": {"Item": item.clone()}}]}}),
+        )
+        .unwrap();
+        assert!(
+            refused(batch_write_item(&batch)) == NUMBER_SET_DUPLICATES,
+            "{members}"
+        );
+        let put: PutItemInput =
+            serde_json::from_value(json!({"TableName": "t", "Item": item.clone()})).unwrap();
+        assert_eq!(refused(put_item_item(&put)), UNDERFLOW, "{members}");
+        let transact: TransactWriteItem =
+            serde_json::from_value(json!({"Put": {"TableName": "t", "Item": item}})).unwrap();
+        assert_eq!(
+            refused(transact_write_item(&transact)),
+            UNDERFLOW,
+            "{members}"
+        );
+    }
+    // A set with one zero and a number is not a duplicate.
+    let ok: BatchWriteItemInput = serde_json::from_value(json!({"RequestItems": {"t": [
+        {"PutRequest": {"Item": {"pk": {"S": "a"}, "s": {"NS": [long, "1"]}}}},
+    ]}}))
+    .unwrap();
+    batch_write_item(&ok).unwrap();
 }
