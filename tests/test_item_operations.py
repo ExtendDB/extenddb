@@ -1206,6 +1206,8 @@ class TestDuplicateSetRejection:
 # Reject SET into path with missing parent attribute (342612e)
 # ---------------------------------------------------------------------------
 
+_INVALID_PATH = "The document path provided in the update expression is invalid for update"
+
 
 class TestSetMissingParentPath:
     """SET into a nested path where the parent attribute doesn't exist is rejected."""
@@ -1260,6 +1262,52 @@ class TestSetMissingParentPath:
                 ExpressionAttributeValues={":v": {"S": "x"}},
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+
+    # A SET path that goes on through an index past the end of a list is
+    # invalid for update. The item holds k = [4, 5] (measured in us-east-1 on
+    # 2026-12-13, each request sent twice).
+    @pytest.mark.parametrize(
+        ("operation", "error", "reasons"),
+        [
+            ("execute-statement", {"Code": "ValidationException", "Message": _INVALID_PATH}, None),
+            (
+                "transact-write",
+                {
+                    "Code": "TransactionCanceledException",
+                    "Message": "Transaction cancelled, please refer cancellation reasons for "
+                    "specific reasons [ValidationError]",
+                },
+                [{"Code": "ValidationError", "Message": _INVALID_PATH}],
+            ),
+        ],
+        ids=["execute-statement", "transact-write"],
+    )
+    def test_set_through_an_index_past_the_end_rejected(
+        self, dynamodb_client, path_table, operation, error, reasons
+    ):
+        key = {"pk": {"S": f"past-end-{operation}"}}
+        item = {**key, "k": {"L": [{"N": "4"}, {"N": "5"}]}}
+        dynamodb_client.put_item(TableName=path_table, Item=item)
+        with pytest.raises(ClientError) as exc_info:
+            if operation == "execute-statement":
+                dynamodb_client.execute_statement(
+                    Statement=f"UPDATE \"{path_table}\" SET k[5].x = 1 "
+                    f"WHERE pk = '{key['pk']['S']}'"
+                )
+            else:
+                update = {
+                    "TableName": path_table,
+                    "Key": key,
+                    "UpdateExpression": "SET k[5].x = :v",
+                    "ExpressionAttributeValues": {":v": {"N": "1"}},
+                }
+                dynamodb_client.transact_write_items(TransactItems=[{"Update": update}])
+        response = exc_info.value.response
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert response["Error"] == error
+        assert response.get("CancellationReasons") == reasons
+        stored = dynamodb_client.get_item(TableName=path_table, Key=key, ConsistentRead=True)
+        assert stored["Item"] == item
 
 
 # ---------------------------------------------------------------------------
