@@ -29,10 +29,10 @@
 //! shape sentence here. A restore runs `CreateTable`'s checks without rules 1
 //! and 3, which earlier releases did not apply (`validate_recorded_table`).
 //!
-//! A key schema that names one attribute in two elements gets `The KeySchema
-//! contains multiple key attributes with the same name`
-//! (`key_attribute_names.rs`, #1509) after rule 1 of that key schema and
-//! before rule 4. On an `UpdateTable` GSI `Create` it also comes before rule
+//! A key schema that names one attribute in two elements, other than a HASH
+//! and RANGE pair, gets `The KeySchema contains multiple key attributes with
+//! the same name` (`key_attribute_names.rs`, #1509) after rule 1 of a table
+//! or GSI key schema and before rule 4. On an `UpdateTable` GSI `Create` it also comes before rule
 //! 3 (measured 2026-11-25 and 2026-12-13).
 
 use std::collections::HashSet;

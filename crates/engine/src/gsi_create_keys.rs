@@ -127,7 +127,7 @@ pub(crate) fn validate_create_key_schema(
             extenddb_core::validation::format_key_schema_value(&create.key_schema)
         )));
     }
-    // A repeated name answers before the definitions are read. An absent
+    // A repeated name answers before the definitions' names are read. An absent
     // member answers first (measured by a reviewer on 2026-12-08). A key schema
     // over the length limit (above) also answers first; #1801 measured that
     // limit with distinct names only, so its order against a repeat is not
