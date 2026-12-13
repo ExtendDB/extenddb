@@ -603,8 +603,9 @@ pub async fn dispatch(
 /// the request id and operation. The trace event at entry, under the target
 /// `extenddb_engine::dispatch`, is written inside that scope too. The engine
 /// writes it once for each request that reaches dispatch, here or in
-/// [`handle_checked_search_vectors`]. A request refused before dispatch
-/// writes none.
+/// [`handle_checked_search_vectors`], and a second time for a Query or Scan
+/// of an index that the server dispatches again because its key info was
+/// older than the table. A request refused before dispatch writes none.
 ///
 /// # Errors
 ///
