@@ -257,26 +257,9 @@ async fn the_router_serves_the_stylesheet_without_a_session() {
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
-    use extenddb_core::metrics::MetricsCollector;
     use tower::ServiceExt;
 
-    use super::ConsoleState;
-    use super::session::SessionStore;
-    use crate::management::create_cached_created_at_tests::Fixture;
-
-    let f = Fixture::new().await;
-    let state = Arc::new(ConsoleState {
-        sessions: SessionStore::new(),
-        tabs: Arc::from(Vec::new()),
-        version_info: Arc::from("test-version"),
-        listen_url: "https://127.0.0.1:8000".to_owned(),
-        config_entries: Vec::new(),
-        catalog_store: f.catalog.clone(),
-        docs_store: None,
-        auth_cache: f.auth_cache.clone(),
-        metrics: Arc::new(MetricsCollector::new()),
-        secure_cookies: false,
-    });
+    let state = super::test_catalog::console_state(Arc::default());
     let app = Router::new().nest("/console", super::router().with_state(state));
     let request = |path: &str| Request::get(path).body(Body::empty()).expect("request");
 

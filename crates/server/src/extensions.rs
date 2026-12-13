@@ -118,8 +118,8 @@ pub struct ConsoleTab {
 }
 
 /// The first path segments of the console router
-/// ([`crate::console::router`]), each a built-in route under `/console/`; a
-/// tab may not take one. A test reads the router's routes and checks that
+/// ([`crate::console::router`]), each the first segment of one or more
+/// built-in routes under `/console/`. A tab may not take one. A test reads the router's routes and checks that
 /// this list is their first segments.
 const CONSOLE_RESERVED_SLUGS: &[&str] = &[
     "login",

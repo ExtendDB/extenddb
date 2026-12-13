@@ -747,17 +747,7 @@ async fn start_server_refuses_a_reserved_slug_and_a_reserved_prefix_before_servi
             "extension router prefix '/health/live' collides with '/health'",
         ),
     ] {
-        let (state, _) = build_state_with(
-            None,
-            |account_id| {
-                Arc::new(SlowAuth {
-                    account_id,
-                    delay_ms: 0,
-                })
-            },
-            None,
-        )
-        .await;
+        let state = fixture(None, 0).await;
         let state = Arc::try_unwrap(state)
             .ok()
             .expect("the fixture holds the only reference");
