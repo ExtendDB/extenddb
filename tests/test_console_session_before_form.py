@@ -225,6 +225,7 @@ def _connection(endpoint: str) -> http.client.HTTPConnection:
     url = urllib.parse.urlsplit(endpoint)
     if url.scheme == "https":
         context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
         return http.client.HTTPSConnection(url.hostname, url.port, timeout=60, context=context)
@@ -269,6 +270,7 @@ def _open(url: urllib.parse.SplitResult) -> socket.socket:
         if url.scheme != "https":
             return raw
         context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
         try:
