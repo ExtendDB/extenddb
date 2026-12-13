@@ -25,6 +25,12 @@ pub struct IdempotencyKey<'a> {
     pub fingerprint: &'a str,
 }
 
+/// The images one `TransactWriteItems` member left behind, as `(old, new)`:
+/// the item before the member ran and the item after. A `ConditionCheck`, and
+/// a member that wrote nothing, report `(None, None)`. The engine rates the
+/// index writes of each member from these.
+pub type TransactWriteImages = Vec<(Option<Item>, Option<Item>)>;
+
 /// A single get operation within a transactional read.
 pub struct TransactGetOp<'a> {
     /// Table metadata.

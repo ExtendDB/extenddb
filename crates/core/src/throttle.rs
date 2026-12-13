@@ -167,7 +167,8 @@ struct TableBuckets {
     on_demand: bool,
 }
 
-/// Account-level aggregate bucket pair.
+/// A read and write bucket pair with no billing mode: the account
+/// aggregate, and each partition key value of a table.
 struct AccountBuckets {
     read: TokenBucket,
     write: TokenBucket,
@@ -223,7 +224,7 @@ pub enum ThrottleCause {
 /// for `TokenBucket`, we use the write lock for all operations).
 pub struct ThrottleManager {
     tables: RwLock<HashMap<TableKey, TableBuckets>>,
-    partitions: RwLock<HashMap<PartitionKey, TableBuckets>>,
+    partitions: RwLock<HashMap<PartitionKey, AccountBuckets>>,
     accounts: RwLock<HashMap<String, AccountBuckets>>,
     account_rcu_limit: f64,
     account_wcu_limit: f64,
@@ -366,10 +367,9 @@ impl ThrottleManager {
                 table_name: table_name.to_owned(),
                 partition_value: pv.to_owned(),
             };
-            let buckets = partitions.entry(pk).or_insert_with(|| TableBuckets {
+            let buckets = partitions.entry(pk).or_insert_with(|| AccountBuckets {
                 read: TokenBucket::new(PARTITION_RCU_LIMIT),
                 write: TokenBucket::new(PARTITION_WCU_LIMIT),
-                on_demand,
             });
             let cause = ThrottleCause::Partition { on_demand };
             if is_read && !buckets.read.has_capacity(now) {
@@ -445,12 +445,9 @@ impl ThrottleManager {
                 table_name: table_name.to_owned(),
                 partition_value: pv.to_owned(),
             };
-            let buckets = partitions.entry(pk).or_insert_with(|| TableBuckets {
+            let buckets = partitions.entry(pk).or_insert_with(|| AccountBuckets {
                 read: TokenBucket::new(PARTITION_RCU_LIMIT),
                 write: TokenBucket::new(PARTITION_WCU_LIMIT),
-                // Partition buckets take their limits from the constants; the
-                // billing mode is read from the table's bucket at check time.
-                on_demand: false,
             });
             if read_units > 0.0 {
                 buckets.read.consume(read_units, now);

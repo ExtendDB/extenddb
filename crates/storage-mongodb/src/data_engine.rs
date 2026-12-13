@@ -28,8 +28,9 @@ use extenddb_storage::{
 use crate::MongoEngine;
 use crate::condition::condition_to_filter;
 use crate::data::{
-    binary_sk_to_hex, composite_id, data_collection_name, document_to_item, index_document,
-    index_entry_filter, item_to_document, pk_filter, sk_field_name, sk_suffix,
+    NAMES_ESCAPED, binary_sk_to_hex, composite_id, data_collection_name, document_to_item,
+    index_document, index_entry_filter, item_to_document, json_to_item_data, names_need_escape,
+    pk_filter, sk_field_name, sk_suffix,
 };
 use crate::pushdown::{Pushable, is_pushable};
 
@@ -37,8 +38,10 @@ use extenddb_core::types::{Projection, ProjectionType};
 
 /// Resolve a single-component update path for the native MongoDB fast path.
 /// Literal attribute names containing dots or beginning with `$` cannot be
-/// represented safely by MongoDB's ordinary update paths, so they must use
-/// the Rust/session path.
+/// represented safely by MongoDB's ordinary update paths, and a name
+/// containing U+0000 or U+0001 is stored escaped in a document marked
+/// `names_escaped` and as it is in another, which this path does not read,
+/// so they must use the Rust/session path.
 fn native_attribute_name(path: &[PathElement], maps: &ExpressionMaps) -> Option<String> {
     if path.len() != 1 {
         return None;
@@ -341,7 +344,7 @@ impl DataEngine for MongoEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         let ops_owned: Vec<_> = ops.iter().map(clone_transact_write_op).collect();
         let idempotency_owned = idempotency.map(|k| {
             (
@@ -383,12 +386,7 @@ impl DataEngine for MongoEngine {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GsiBackfillMode {
     Live,
-    #[allow(dead_code)]
     Restore,
-}
-
-fn uses_live_backfill_transaction(mode: GsiBackfillMode) -> bool {
-    matches!(mode, GsiBackfillMode::Live)
 }
 
 /// Invariants shared by every item in one GSI backfill batch.
@@ -402,13 +400,6 @@ pub(crate) struct GsiBackfillContext<'a> {
 
 #[async_trait::async_trait]
 trait GsiIndexWriter: Send + Sync {
-    async fn replace(
-        &self,
-        filter: Document,
-        replacement: Document,
-        options: mongodb::options::ReplaceOptions,
-    ) -> Result<(), StorageError>;
-
     async fn replace_in_session(
         &self,
         filter: Document,
@@ -420,19 +411,6 @@ trait GsiIndexWriter: Send + Sync {
 
 #[async_trait::async_trait]
 impl GsiIndexWriter for mongodb::Collection<Document> {
-    async fn replace(
-        &self,
-        filter: Document,
-        replacement: Document,
-        options: mongodb::options::ReplaceOptions,
-    ) -> Result<(), StorageError> {
-        self.replace_one(filter, replacement)
-            .with_options(options)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-        Ok(())
-    }
-
     async fn replace_in_session(
         &self,
         filter: Document,
@@ -487,7 +465,24 @@ impl MongoEngine {
         // single-document atomicity instead. Two concurrent writes
         // serialize at the storage engine level; one wins the last-
         // writer-wins race and the other's version is overwritten.
-        // No txn, no retry loop, no possible 500 from contention.
+        //
+        // The one exception is two puts that both create the item: each
+        // finds no document and each inserts, and the second insert fails
+        // with a duplicate-key error. The collection has two unique
+        // indexes: `_id_`, and one on the key fields (`pk`, plus the sort
+        // key field on a table with a sort key). MongoDB retries such an
+        // upsert itself only when the filter is an equality on the fields
+        // of the index that raised the error. This filter names `pk` and,
+        // on a table with a sort key, the sort key field, so the server
+        // would retry a collision on the key-field index. Every
+        // duplicate-key error measured on MongoDB 7.0 names `_id_`, which
+        // the filter does not name, so the server does not retry it and
+        // this loop does. The error means another put's item is already in
+        // the collection, so the next attempt finds that item, replaces it
+        // and returns it as the old image; if a delete removed that item
+        // first, the next attempt inserts. Attempts share the transient
+        // retry budget and back off between them, as the transaction path
+        // below does.
         if condition.is_none()
             && stream.is_none()
             && self.gsi_cache_get_fresh(&key_info.table_id) == Some(false)
@@ -498,13 +493,23 @@ impl MongoEngine {
                 .upsert(true)
                 .return_document(ReturnDocument::Before)
                 .build();
-            let old_doc = coll
-                .find_one_and_replace(key_filter, new_doc)
-                .with_options(opts)
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let old_item = old_doc.as_ref().map(document_to_item).transpose()?;
-            return Ok(if return_old { old_item } else { None });
+            for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+                match coll
+                    .find_one_and_replace(key_filter.clone(), &new_doc)
+                    .with_options(opts.clone())
+                    .await
+                {
+                    Ok(old_doc) => {
+                        let old_item = old_doc.as_ref().map(document_to_item).transpose()?;
+                        return Ok(if return_old { old_item } else { None });
+                    }
+                    Err(e) if is_duplicate_key(&e) => {
+                        backoff_sleep(attempt).await;
+                    }
+                    Err(e) => return Err(StorageError::Internal(e.to_string())),
+                }
+            }
+            return Err(create_race_exhausted(TRANSIENT_RETRY_ATTEMPTS));
         }
 
         let mut session = self
@@ -514,6 +519,7 @@ impl MongoEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let tx_options = self.write_transaction_options();
+        let mut lost_create_races = 0;
 
         let mut last_cause = String::new();
         for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
@@ -530,6 +536,9 @@ impl MongoEngine {
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
 
+            // Set when the unconditional upsert below hit a duplicate key on
+            // `_id`.
+            let mut lost_create_race = false;
             let attempt_res: Result<Option<Item>, TxErr> = async {
                 let old_item: Option<Item>;
 
@@ -596,12 +605,34 @@ impl MongoEngine {
                         .upsert(true)
                         .return_document(ReturnDocument::Before)
                         .build();
-                    let old_doc = coll
+                    // A put that loses the create race to another put does
+                    // not reach the duplicate-key arm here. Inside a
+                    // snapshot transaction MongoDB 7.0 reports that
+                    // collision as WriteConflict (code 112,
+                    // `WiredTigerIdIndex::_insert: index: _id_`) with the
+                    // TransientTransactionError label, whether the other
+                    // put is still open or committed after this
+                    // transaction's snapshot, and `TxErr::from` retries it.
+                    // The arm is a defence: a duplicate-key error here means
+                    // a document in this transaction's snapshot holds the
+                    // item's `_id` without matching the key filter. It runs
+                    // the transaction again with the retry budget and
+                    // backoff of a write conflict, and the put gives up with
+                    // the create race error when every attempt meets that
+                    // document.
+                    let old_doc = match coll
                         .find_one_and_replace(key_filter.clone(), new_doc)
                         .with_options(opts)
                         .session(&mut session)
                         .await
-                        .map_err(TxErr::from)?;
+                    {
+                        Ok(old_doc) => old_doc,
+                        Err(e) if is_duplicate_key(&e) => {
+                            lost_create_race = true;
+                            return Err(TxErr::Transient(e.to_string()));
+                        }
+                        Err(e) => return Err(TxErr::from(e)),
+                    };
                     old_item = old_doc.as_ref().map(document_to_item).transpose()?;
                 }
 
@@ -641,6 +672,9 @@ impl MongoEngine {
                 Err(TxErr::Transient(cause)) => {
                     last_cause = crate::write_conflict::retrying("PutItem", attempt, cause);
                     let _ = session.abort_transaction().await;
+                    if lost_create_race {
+                        lost_create_races += 1;
+                    }
                     backoff_sleep(attempt).await;
                     continue;
                 }
@@ -649,6 +683,12 @@ impl MongoEngine {
                     return Err(e);
                 }
             }
+        }
+
+        // Every attempt met a document that holds the item's `_id`: give up
+        // with the create race error the sessionless path returns.
+        if lost_create_races == TRANSIENT_RETRY_ATTEMPTS {
+            return Err(create_race_exhausted(lost_create_races));
         }
 
         // Retry ceiling exhausted: see `write_conflict::retry_budget_exhausted`.
@@ -884,8 +924,9 @@ impl MongoEngine {
         // common (no-GSI) case; when the cache is stale-or-unknown
         // we fall through to the slow path which is authoritative. Key
         // attribute names that are not plain path names (a dot, a leading
-        // `$`) also take the slow path, because the upsert writes the key
-        // attributes as `item_data.<name>` (see `update_create`).
+        // `$`, U+0000 or U+0001) also take the slow path, because the
+        // upsert writes the key attributes as `item_data.<name>` (see
+        // `update_create`).
         if condition.is_none()
             && !return_old
             && stream.is_none()
@@ -1819,7 +1860,15 @@ impl MongoEngine {
                         _ => return None, // complex expressions (if_not_exists, list_append, arithmetic)
                     };
                     let field = format!("item_data.{attr_name}");
+                    // The value lands inside item_data. A nested field name
+                    // holding U+0000 or U+0001 is stored escaped in a marked
+                    // document and as it is in another, and this path does
+                    // not read the document, so such a value takes the slow
+                    // path; any other value is stored the same in both.
                     let val_json = serde_json::to_value(val).ok()?;
+                    if names_need_escape(&val_json) {
+                        return None;
+                    }
                     let val_bson = bson::to_bson(&val_json).ok()?;
                     set_doc.insert(field, val_bson);
                 }
@@ -2239,8 +2288,10 @@ impl MongoEngine {
 
         let record_json =
             serde_json::to_value(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
-        let record_bson =
-            bson::to_bson(&record_json).map_err(|e| StorageError::Internal(e.to_string()))?;
+        // The record's key and image maps carry attribute names as object
+        // keys, which become BSON field names; convert through the same
+        // helper as item_data, and mark the record when it escaped them.
+        let (record_bson, escaped) = json_to_item_data(record_json)?;
 
         // key_info already carries table_id — no need to re-read the catalog
         // just to resolve it, and re-reading inside the session against the
@@ -2248,16 +2299,20 @@ impl MongoEngine {
         // needlessly.
         let table_id = &key_info.table_id;
 
+        let mut record_doc = doc! {
+            "sequence_number": &record.dynamodb.sequence_number,
+            "shard_id": &shard_id,
+            "table_id": table_id,
+            "event_name": crate::stream_engine::event_name_ddb_str(record.event_name),
+            "record_data": record_bson,
+            "created_at": created_at,
+        };
+        if escaped {
+            record_doc.insert(NAMES_ESCAPED, true);
+        }
         let records_coll = self.data_db.collection::<Document>("stream_records");
         records_coll
-            .insert_one(doc! {
-                "sequence_number": &record.dynamodb.sequence_number,
-                "shard_id": &shard_id,
-                "table_id": table_id,
-                "event_name": crate::stream_engine::event_name_ddb_str(record.event_name),
-                "record_data": record_bson,
-                "created_at": created_at,
-            })
+            .insert_one(record_doc)
             .session(&mut *session)
             .await
             .map_err(crate::write_conflict::transaction_error)?;
@@ -2335,7 +2390,7 @@ impl MongoEngine {
         &self,
         ops: &[OwnedTransactWriteOp],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<extenddb_storage::TransactWriteImages, StorageError> {
         use extenddb_core::types::CancellationReason;
 
         // Start a MongoDB multi-document transaction
@@ -2351,7 +2406,8 @@ impl MongoEngine {
         // + op fan-out + commit. `Retry` means MongoDB aborted the txn
         // as a transient conflict; the caller should re-run from the top.
         enum AttemptOutcome {
-            Committed,
+            /// Carries the `(old, new)` image of each member.
+            Committed(extenddb_storage::TransactWriteImages),
             CanceledReasons(Vec<CancellationReason>),
             /// Carries the error text of the conflict that ended the attempt.
             Retry(String),
@@ -2495,6 +2551,7 @@ impl MongoEngine {
                 }
 
                 let mut reasons: Vec<CancellationReason> = Vec::with_capacity(ops.len());
+                let mut images = Vec::with_capacity(ops.len());
                 let mut any_failed = false;
 
                 for (op, cache_generation) in ops.iter().zip(cache_generations.iter().copied()) {
@@ -2502,7 +2559,10 @@ impl MongoEngine {
                         .execute_transact_write_op_in_session(op, cache_generation, &mut session)
                         .await
                     {
-                        Ok(()) => reasons.push(CancellationReason::none()),
+                        Ok(pair) => {
+                            images.push(pair);
+                            reasons.push(CancellationReason::none());
+                        }
                         Err(TransactOpError::Cancel(r)) => {
                             any_failed = true;
                             reasons.push(r);
@@ -2517,14 +2577,14 @@ impl MongoEngine {
                 if any_failed {
                     return Ok(AttemptOutcome::CanceledReasons(reasons));
                 }
-                Ok(AttemptOutcome::Committed)
+                Ok(AttemptOutcome::Committed(images))
             }
             .await;
 
             match outcome {
-                Ok(AttemptOutcome::Committed) => {
+                Ok(AttemptOutcome::Committed(images)) => {
                     match self.commit_write_transaction(&mut session, None).await? {
-                        CommitOutcome::Committed => return Ok(()),
+                        CommitOutcome::Committed => return Ok(images),
                         CommitOutcome::RerunBody(cause) => {
                             last_cause = crate::write_conflict::retrying(
                                 "TransactWriteItems",
@@ -2588,7 +2648,7 @@ impl MongoEngine {
         op: &OwnedTransactWriteOp,
         cache_generation: u64,
         session: &mut mongodb::ClientSession,
-    ) -> Result<(), TransactOpError> {
+    ) -> Result<(Option<Item>, Option<Item>), TransactOpError> {
         use extenddb_core::types::CancellationReason;
         use extenddb_core::validation;
 
@@ -2728,7 +2788,7 @@ impl MongoEngine {
                     .map_err(TransactOpError::from)?;
                 }
 
-                Ok(())
+                Ok((existing_item, Some(item.clone())))
             }
             OwnedTransactWriteOp::Delete {
                 key_info,
@@ -2819,7 +2879,7 @@ impl MongoEngine {
                     }
                 }
 
-                Ok(())
+                Ok((existing_item, None))
             }
             OwnedTransactWriteOp::Update {
                 key_info,
@@ -2952,7 +3012,7 @@ impl MongoEngine {
                 // document, and the condition was evaluated above, so a
                 // failing condition still cancels the transaction.
                 if is_creating && expression::removes_only(actions) {
-                    return Ok(());
+                    return Ok((None, None));
                 }
 
                 let new_doc =
@@ -2999,7 +3059,7 @@ impl MongoEngine {
                     .map_err(TransactOpError::from)?;
                 }
 
-                Ok(())
+                Ok((existing_item, Some(item)))
             }
             OwnedTransactWriteOp::ConditionCheck {
                 key_info,
@@ -3049,7 +3109,7 @@ impl MongoEngine {
                     ));
                 }
 
-                Ok(())
+                Ok((None, None))
             }
         }
     }
@@ -3286,8 +3346,7 @@ impl MongoEngine {
         cursor: Option<&bson::Bson>,
         batch_size: i64,
     ) -> Result<GsiBackfillProgress, StorageError> {
-        use futures::TryStreamExt;
-
+        let internal_error = |e: mongodb::error::Error| StorageError::Internal(e.to_string());
         let base_coll_name = data_collection_name(&context.key_info.table_id);
         let base_coll = self.data_db.collection::<Document>(&base_coll_name);
         let idx_coll_name = data_collection_name(context.index_id);
@@ -3311,23 +3370,34 @@ impl MongoEngine {
         // cursor batch is only a bounded work list; each live item gets its
         // own short transaction below, so a backfill cannot hold write locks
         // across hundreds of base documents.
-        let mut base_cursor = base_coll
+        let mut base_cursor = self
+            .data_db
+            .collection::<bson::RawDocumentBuf>(&base_coll_name)
             .find(filter)
             .with_options(opts)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let mut docs = Vec::new();
-        while let Some(result) = base_cursor
-            .try_next()
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
-        {
-            docs.push(result);
+        // The batch is held encoded, and each document is decoded only while
+        // it is converted, so what the batch holds is its encoded size. A
+        // restore batch also ends at `restore_backfill::BATCH_BYTES` of it.
+        let restore = context.mode == GsiBackfillMode::Restore;
+        let (mut docs, mut bytes, mut cut_short) = (Vec::new(), 0usize, false);
+        while base_cursor.advance().await.map_err(internal_error)? {
+            bytes += base_cursor.current().as_bytes().len();
+            docs.push(base_cursor.current().to_raw_document_buf());
+            restore_backfill::pace(restore, docs.len()).await;
+            if restore && bytes >= restore_backfill::BATCH_BYTES {
+                cut_short = true;
+                break;
+            }
         }
 
         let scanned = docs.len();
-        let last_id = docs.last().and_then(|d| d.get("_id").cloned());
+        let last_id = docs
+            .last()
+            .and_then(|d| d.get("_id").ok().flatten())
+            .and_then(|id| bson::Bson::try_from(id.to_raw_bson()).ok());
 
         // The test gate is outside any transaction. It lets an API test commit
         // a DeleteItem after this batch has been read but before the per-item
@@ -3338,8 +3408,16 @@ impl MongoEngine {
         }
 
         let mut skipped_items = 0usize;
-        for doc in &docs {
-            let item = match document_to_item(doc) {
+        let mut restore_rows = restore_backfill::RestoreRows::new(&self.data_db, &idx_coll_name);
+        for (n, raw) in docs.iter().enumerate() {
+            restore_backfill::pace(restore, n).await;
+            // A stored document that does not decode fails the batch, as a
+            // read of it fails; one that decodes but is not an item is
+            // skipped below.
+            let doc = raw
+                .to_document()
+                .map_err(|e| StorageError::Internal(format!("GSI backfill: base document: {e}")))?;
+            let item = match document_to_item(&doc) {
                 Ok(item) => item,
                 Err(error) => {
                     skipped_items += 1;
@@ -3373,10 +3451,18 @@ impl MongoEngine {
                 continue;
             }
 
-            match self
-                .backfill_gsi_item(&base_coll, &idx_coll, context, doc, &item)
-                .await
-            {
+            // A restore's rows are written in bulk (`restore_backfill`); a
+            // live backfill writes each in its own claim transaction.
+            let written = if context.mode == GsiBackfillMode::Restore {
+                match restore_backfill::restore_index_row(context, &item) {
+                    Ok(row) => restore_rows.push(row),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.backfill_gsi_item(&base_coll, &idx_coll, context, &doc, &item)
+                    .await
+            };
+            match written {
                 Ok(()) => {}
                 Err(StorageError::Validation(error)) => {
                     skipped_items += 1;
@@ -3390,6 +3476,8 @@ impl MongoEngine {
             }
         }
 
+        restore_rows.flush().await?;
+
         if skipped_items > 0 {
             tracing::warn!(
                 index_id = %context.index_id,
@@ -3401,19 +3489,18 @@ impl MongoEngine {
         let progress = GsiBackfillProgress {
             scanned,
             last_id,
-            done: (scanned as i64) < batch_size,
+            done: !cut_short && (scanned as i64) < batch_size,
         };
 
-        // A short-read (fewer docs than the batch size) means we've
-        // reached the end of the base collection. Upstream flips the
-        // index to ACTIVE when that happens.
+        // `done` means the base collection has been read to its end: the
+        // read returned fewer documents than the batch size and was not cut
+        // at the restore byte bound. Upstream flips the index to ACTIVE then.
         Ok(progress)
     }
 
-    /// Backfill one item. Live backfills claim the exact base snapshot and
-    /// write its index row in one short transaction. Restore backfills skip
-    /// the claim because the target table remains unavailable until the copy
-    /// and all index rows are complete.
+    /// Backfill one item of a live backfill: claim the exact base snapshot
+    /// and write its index row in one short transaction. A restore backfill
+    /// writes its batch in bulk instead (`restore_backfill`).
     async fn backfill_gsi_item<W: GsiIndexWriter>(
         &self,
         base_coll: &mongodb::Collection<Document>,
@@ -3452,13 +3539,6 @@ impl MongoEngine {
         let replace_opts = mongodb::options::ReplaceOptions::builder()
             .upsert(true)
             .build();
-
-        if !uses_live_backfill_transaction(context.mode) {
-            idx_coll
-                .replace(index_filter, idx_doc, replace_opts)
-                .await?;
-            return Ok(());
-        }
 
         let mut session = self
             .client
@@ -3876,17 +3956,38 @@ pub(crate) enum CommitOutcome {
     RerunBody(String),
 }
 
-/// Detect a duplicate-key error (E11000, code 11000). Used at
-/// conditional-insert sites — a duplicate is the manifestation of a
-/// conditional-put race, so it must be surfaced as
-/// `ConditionalCheckFailedException` rather than a 500.
+/// Detect a duplicate-key error (E11000, code 11000).
+///
+/// The driver reports it in two forms: `insert_one` returns it as a write
+/// error, and `findAndModify` (`find_one_and_replace` with upsert) returns
+/// it as a command error. At conditional-insert sites a duplicate is the
+/// manifestation of a conditional-put race, so it must be surfaced as
+/// `ConditionalCheckFailedException` rather than a 500. At unconditional
+/// upsert sites it means another put created the item first, and the put
+/// is retried so that it replaces that item.
 pub(crate) fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
-    matches!(
-        *e.kind,
-        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
-            mongodb::error::WriteError { code: 11000, .. }
-        ))
-    )
+    matches!(*e.kind, mongodb::error::ErrorKind::Command(ref c) if c.code == 11000)
+        || matches!(
+            *e.kind,
+            mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
+                mongodb::error::WriteError { code: 11000, .. }
+            ))
+        )
+}
+
+/// The error when every attempt of an unconditional PutItem lost the create
+/// race: on the sessionless path, each attempt found no item, and its insert
+/// hit an item another writer created, which was deleted again before the
+/// next attempt read it; on the transaction path, every attempt met a
+/// document that holds the item's `_id` without matching the key filter.
+/// `attempt` is the number of attempts made. The message is the internal
+/// error (HTTP 500) the PostgreSQL backend returns when its own retries of
+/// this race run out.
+fn create_race_exhausted(attempt: u32) -> StorageError {
+    StorageError::Internal(format!(
+        "PutItem could not create the item after {attempt} attempts: each insert lost the \
+         create race to a concurrent writer"
+    ))
 }
 
 /// Build a `mongodb::error::Error` carrying the given error labels.
@@ -4332,6 +4433,9 @@ fn project_item(
 #[path = "data_engine_key_repair.rs"]
 pub(crate) mod key_repair;
 
+#[path = "data_engine_restore_backfill.rs"]
+mod restore_backfill;
+
 #[path = "data_engine_update_create.rs"]
 mod update_create;
 
@@ -4342,7 +4446,6 @@ mod live_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Build a labelless server command error with the given code.
     fn command_error(code: i32) -> mongodb::error::Error {
@@ -4447,101 +4550,29 @@ mod tests {
         assert!(!is_transient_write_conflict(&e));
     }
 
-    #[derive(Default)]
-    struct RecordingGsiIndexWriter {
-        direct_writes: AtomicUsize,
-        transactional_writes: AtomicUsize,
+    /// Build a write error with the given code, the form `insert_one`
+    /// returns.
+    fn write_error(code: i32) -> mongodb::error::Error {
+        let write_error: mongodb::error::WriteError = bson::from_document(doc! {
+            "code": code,
+            "codeName": "SyntheticTestError",
+            "errmsg": "synthetic write error",
+        })
+        .expect("static WriteError document deserializes");
+        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(write_error))
+            .into()
     }
 
-    #[async_trait::async_trait]
-    impl GsiIndexWriter for RecordingGsiIndexWriter {
-        async fn replace(
-            &self,
-            _filter: Document,
-            _replacement: Document,
-            _options: mongodb::options::ReplaceOptions,
-        ) -> Result<(), StorageError> {
-            self.direct_writes.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-
-        async fn replace_in_session(
-            &self,
-            _filter: Document,
-            _replacement: Document,
-            _options: mongodb::options::ReplaceOptions,
-            _session: &mut mongodb::ClientSession,
-        ) -> Result<(), StorageError> {
-            self.transactional_writes.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn restore_backfill_writes_index_without_live_claim_transaction() {
-        let client = mongodb::Client::with_uri_str("mongodb://localhost:27017")
-            .await
-            .expect("MongoDB URI must parse without connecting");
-        let engine = MongoEngine {
-            client: client.clone(),
-            catalog_db: client.database("extenddb_catalog"),
-            data_db: client.database("extenddb_data"),
-            region: "us-east-1".to_owned(),
-            gsi_cache: Default::default(),
-            tx_read_concern: mongodb::options::ReadConcern::snapshot(),
-            backup_liveness: Default::default(),
-        };
-        let base_coll = engine.data_db.collection::<Document>("base");
-        let key_schema = vec![KeySchemaElement {
-            attribute_name: "pk".to_owned(),
-            key_type: extenddb_core::types::KeyType::Hash,
-        }];
-        let idx_key_schema = vec![KeySchemaElement {
-            attribute_name: "gsi".to_owned(),
-            key_type: extenddb_core::types::KeyType::Hash,
-        }];
-        let key_info = TableKeyInfo {
-            table_id: "restore-test-table".to_owned(),
-            key_schema: key_schema.clone(),
-            base_key_schema: key_schema.clone(),
-            attribute_definitions: vec![
-                extenddb_core::types::AttributeDefinition {
-                    attribute_name: "pk".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                },
-                extenddb_core::types::AttributeDefinition {
-                    attribute_name: "gsi".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                },
-            ],
-            ..Default::default()
-        };
-        let mut item = Item::new();
-        item.insert("pk".to_owned(), AttributeValue::S("partition-1".to_owned()));
-        item.insert("gsi".to_owned(), AttributeValue::S("index-1".to_owned()));
-        let base_doc =
-            item_to_document(&item, &key_info.key_schema, &key_info.attribute_definitions)
-                .expect("test item must convert to a base document");
-        let projection = Projection {
-            projection_type: ProjectionType::All,
-            non_key_attributes: None,
-        };
-        let context = GsiBackfillContext {
-            key_info: &key_info,
-            index_id: "restore-test-index",
-            idx_key_schema: &idx_key_schema,
-            projection: &projection,
-            mode: GsiBackfillMode::Restore,
-        };
-        let writer = RecordingGsiIndexWriter::default();
-
-        engine
-            .backfill_gsi_item(&base_coll, &writer, &context, &base_doc, &item)
-            .await
-            .expect("Restore backfill must write through the direct path");
-
-        assert_eq!(writer.direct_writes.load(Ordering::Relaxed), 1);
-        assert_eq!(writer.transactional_writes.load(Ordering::Relaxed), 0);
+    #[test]
+    fn duplicate_key_is_recognized_as_a_command_error_and_as_a_write_error() {
+        // findAndModify, which an upserting find_one_and_replace sends,
+        // reports E11000 as a command error.
+        assert!(is_duplicate_key(&command_error(11000)));
+        // insert_one reports it as a write error.
+        assert!(is_duplicate_key(&write_error(11000)));
+        assert!(!is_duplicate_key(&command_error(112)));
+        assert!(!is_duplicate_key(&write_error(112)));
+        assert!(!is_transient_write_conflict(&command_error(11000)));
     }
 
     #[test]
@@ -4575,12 +4606,6 @@ transaction_read_concern = "majority""#,
                     .build()
             )
         );
-    }
-
-    #[test]
-    fn restore_backfill_skips_live_claim_transaction() {
-        assert!(!uses_live_backfill_transaction(GsiBackfillMode::Restore));
-        assert!(uses_live_backfill_transaction(GsiBackfillMode::Live));
     }
 
     #[test]
@@ -4724,6 +4749,43 @@ transaction_read_concern = "majority""#,
         let path = vec![PathElement::Attribute("#name".to_owned())];
 
         assert_eq!(native_attribute_name(&path, &maps), None);
+    }
+
+    #[test]
+    fn native_update_rejects_control_character_literal_attribute_names() {
+        // A marked document stores the escaped form of U+0000 and U+0001
+        // in field names, so a native update path built from the raw name
+        // would target a different field there; these names must use the
+        // Rust/session path.
+        for name in ["a\u{0}b", "a\u{1}b"] {
+            let mut names = std::collections::HashMap::new();
+            names.insert("name".to_owned(), name.to_owned());
+            let maps = ExpressionMaps::new(names, std::collections::HashMap::new());
+            let path = vec![PathElement::Attribute("#name".to_owned())];
+
+            assert_eq!(native_attribute_name(&path, &maps), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn native_update_leaves_a_value_with_control_character_field_names() {
+        // A marked document stores such a nested name escaped and another
+        // document stores it as it is, and the native path reads neither, so
+        // the update takes the session path. A plain nested name stays native.
+        for (key, native) in [("k\u{0}", false), ("k\u{1}", false), ("k\u{2}", true)] {
+            let inner =
+                std::collections::BTreeMap::from([(key.to_owned(), AttributeValue::S("v".into()))]);
+            let values =
+                std::collections::HashMap::from([("m".to_owned(), AttributeValue::M(inner))]);
+            let maps = ExpressionMaps::new(std::collections::HashMap::new(), values);
+            let tokens = expression::tokenize("SET a = :m").unwrap();
+            let actions = expression::parse_update(&tokens).unwrap();
+            assert_eq!(
+                MongoEngine::try_build_native_update(&actions, &maps).is_some(),
+                native,
+                "{key:?}"
+            );
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::console::html;
 use super::account_scope::require_account_session;
 use super::{CsrfOnly, identity_label, is_admin, op_error_message, require_csrf};
 
-/// GET /console/accounts/{id}/roles/new
+/// GET /console/accounts/{id}/new-role
 pub async fn new_role_form(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
@@ -40,11 +40,17 @@ pub async fn new_role_form(
         (&account_id, Some(&format!("/console/accounts/{eid}"))),
         ("New Role", None),
     ]);
+    // The default principal is the account's root, which every principal of
+    // the account matches. `create_role` refuses a principal ARN that holds a
+    // wildcard, so the default must not carry one.
+    let root_principal = html::escape(
+        &serde_json::Value::String(format!("arn:aws:iam::{account_id}:root")).to_string(),
+    );
 
     let content = format!(
         r#"{crumbs}<h1>Create Role</h1>
 <div class="card">
-<form method="post" action="/console/accounts/{eid}/roles/new">
+<form method="post" action="/console/accounts/{eid}/new-role">
 <label for="role_name">Role Name</label>
 <input id="role_name" name="role_name" type="text" required>
 <label for="trust_policy">Trust Policy (JSON)</label>
@@ -52,11 +58,11 @@ pub async fn new_role_form(
   "Version": "2012-10-17",
   "Statement": [{{
     "Effect": "Allow",
-    "Principal": {{"AWS": "arn:aws:iam::*:user/*"}},
+    "Principal": {{"AWS": {root_principal}}},
     "Action": "sts:AssumeRole"
   }}]
 }}</textarea>
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts/{eid}" class="btn">Cancel</a>
 </div>
@@ -73,7 +79,7 @@ pub async fn new_role_form(
     .into_response()
 }
 
-/// POST /console/accounts/{id}/roles/new
+/// POST /console/accounts/{id}/new-role
 #[derive(Deserialize)]
 pub struct CreateRoleForm {
     #[serde(rename = "_csrf", default)]
@@ -100,12 +106,12 @@ pub async fn create_role(
     }
 
     // Same name rule as the management API (`management::iam_role::create_role`).
-    if !crate::management::is_valid_iam_name(&form.role_name) {
+    if !crate::management::is_valid_path_name(&form.role_name) {
         let nav = html::nav_bar(&identity_label(&session.identity));
         let content = format!(
             "<h1>Create Role</h1>{}",
             html::alert_error(
-                "role_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at"
+                "role_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or .."
             )
         );
         return Html(html::layout_csrf(
@@ -156,11 +162,22 @@ pub async fn create_role(
         .into_response();
     }
 
-    match state
+    let result = state
         .catalog_store
         .create_role(&account_id, &form.role_name, &tp)
-        .await
-    {
+        .await;
+    // Drop the cached creation time on every outcome, after the store call
+    // returns. A cached "no such role" left by a request signed before a
+    // delete would otherwise hide the new role's creation time in
+    // `aws:userid`. The store can answer an error after the row is committed
+    // (#1841 measured it on MongoDB), so an `Err` must drop it too.
+    // The drop must come after the create: a read that lands between a
+    // drop above the create and the commit would cache the miss again.
+    state
+        .auth_cache
+        .invalidate_role_created_at(&account_id, &form.role_name)
+        .await;
+    match result {
         Ok(()) => Redirect::to(&format!(
             "/console/accounts/{}/roles/{}",
             account_id, form.role_name
@@ -244,7 +261,7 @@ pub async fn role_detail(
     let _ = write!(
         content,
         r#"<h2>Trust Policy</h2>
-<div class="card"><pre style="white-space:pre-wrap;word-break:break-word">{}</pre></div>"#,
+<div class="card"><pre class="con-pre-wrap">{}</pre></div>"#,
         html::escape(&tp_pretty)
     );
 
@@ -253,19 +270,14 @@ pub async fn role_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/roles/{ern}/policies/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">Add Policy</a>"#
+            r#"<a href="/console/accounts/{eid}/roles/{ern}/policies/new" class="btn btn-primary btn-sm con-btn-add">Add Policy</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Policy Name</th><th></th></tr></thead><tbody>");
     for pname in &detail.policies {
         let ep = html::escape(pname);
         let delete_btn = if is_admin(&session.identity) {
-            format!(
-                r#"<form class="inline" method="post" action="/console/accounts/{eid}/roles/{ern}/policies/{ep}/delete"
-                      data-confirm="Delete policy {ep}?">
-<button class="btn btn-danger btn-sm" type="submit">Delete</button>
-</form>"#
-            )
+            super::policy_delete_form("role", &eid, &ern, pname)
         } else {
             String::new()
         };
@@ -341,6 +353,12 @@ pub async fn delete_role(
             state
                 .auth_cache
                 .invalidate_role_sessions(&account_id, &role_name)
+                .await;
+            // The creation time is an input to the role's aws:userid (#787),
+            // as in management::iam_role::delete_role.
+            state
+                .auth_cache
+                .invalidate_role_created_at(&account_id, &role_name)
                 .await;
             Redirect::to(&format!("/console/accounts/{account_id}")).into_response()
         }

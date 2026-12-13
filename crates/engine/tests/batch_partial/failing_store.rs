@@ -33,7 +33,7 @@ use extenddb_storage::{
     IdempotencyKey, ItemPairResult, JobClaim, JobPermit, LegacyBackupReader, MaintenanceClaim,
     MetadataEngine, QueryResult, RestoreEngine, RestoreRequest, SnapshotEngine, StreamCapture,
     StreamEngine, StreamListResult, StreamRecordsResult, TableEngine, TableSnapshot, TransactGetOp,
-    TransactWriteOp, TtlTableInfo, WorkerStore,
+    TransactWriteImages, TransactWriteOp, TtlTableInfo, WorkerStore,
 };
 use futures::stream::BoxStream;
 
@@ -202,6 +202,7 @@ pub fn key_info(table: &str, has_lsi: bool) -> TableKeyInfo {
         local_secondary_indexes: Vec::new(),
         stream_specification: None,
         vector_indexes: Vec::new(),
+        creation_date_time: 0.0,
     }
 }
 
@@ -386,7 +387,7 @@ impl DataEngine for FailingStore {
         &self,
         _ops: &[TransactWriteOp<'_>],
         _idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<TransactWriteImages, StorageError>> {
         unimplemented!("not exercised")
     }
 
@@ -546,7 +547,7 @@ impl StreamEngine for FailingStore {
         _account_id: &str,
         _stream_arn: &str,
         _shard_id: &str,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
         unimplemented!("not exercised")
     }
     fn latest_sequence_number(
