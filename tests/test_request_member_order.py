@@ -13,9 +13,10 @@ between two members that share a bucket, such as `:a` and `:e`. For two
 malformed keys in ExpressionAttributeValues and for two empty names, the
 service named either member from one send to the next, so no row pins them.
 Measured in us-east-1 on 2026-11-12 (Query, Scan, TransactWriteItems,
-ExecuteStatement), 2026-11-16 (GetItem, PutItem, UpdateItem) and 2026-11-19
-(UpdateItem and ExecuteStatement). Each row pins the service's status, error
-type and message for one body in one member order.
+ExecuteStatement), 2026-11-16 (GetItem, PutItem, UpdateItem), 2026-11-19
+(UpdateItem and ExecuteStatement) and 2026-12-13 (UpdateItem). Each row pins
+the service's status, error type and message for one body in one member
+order.
 
 ExtendDB words a type fault with serde_json's text or with its own (#1012),
 so on ExtendDB a type-fault row checks that text instead. For two type faults
@@ -359,6 +360,15 @@ ROWS = [
         lambda t, v: _update(t, "SET x = :c", v),
         [("b", P)],
         [(":c", {})],
+        BAD_VALUES_KEY_B,
+    ),
+    # The empty value in an M, beside a B with its padding (2026-12-13).
+    *_one_map(
+        "update_key_b_empty_in_m_c",
+        "UpdateItem",
+        lambda t, v: _update(t, "SET x = :c", v),
+        [("b", P)],
+        [(":c", {"M": {"x": {}, "y": {"B": "YQ=="}}})],
         BAD_VALUES_KEY_B,
     ),
     *_one_map(
