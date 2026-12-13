@@ -20,6 +20,7 @@ pub(super) fn context_with_key_info(
 ) -> OperationContext {
     OperationContext {
         storage: Arc::clone(&ctx.storage),
+        #[cfg(not(target_arch = "wasm32"))]
         backup: Arc::clone(&ctx.backup),
         limits: Arc::clone(&ctx.limits),
         region: Arc::clone(&ctx.region),
@@ -28,8 +29,11 @@ pub(super) fn context_with_key_info(
         export_paths: Arc::clone(&ctx.export_paths),
         authorized_key_info,
         auth_cache: ctx.auth_cache.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
         bulk: ctx.bulk.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
         bulk_authorizer: ctx.bulk_authorizer.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
         bulk_principal: ctx.bulk_principal.clone(),
         table_key_info_lookup: ctx.table_key_info_lookup.clone(),
         metrics: Arc::clone(&ctx.metrics),

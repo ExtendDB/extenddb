@@ -170,7 +170,8 @@ async fn each_change_answers_updating_until_the_window_ends() {
 /// Inside a capacity change's window: another capacity change is refused
 /// with the service's IOPS sentence; a `DeletionProtectionEnabled` change
 /// answers ACTIVE while DescribeTable still says UPDATING; the item
-/// operations, UpdateTimeToLive and CreateBackup are served.
+/// operations, `UpdateTimeToLive` and (with the `backup` feature) `CreateBackup`
+/// are served.
 #[tokio::test]
 async fn inside_a_window_a_capacity_change_is_refused_and_the_table_is_served() {
     let (ctx, settings) = context().await;
@@ -226,6 +227,8 @@ async fn inside_a_window_a_capacity_change_is_refused_and_the_table_is_served() 
             "/TimeToLiveSpecification/AttributeName",
             json!("ttl"),
         ),
+        // Served only by a build with the `backup` feature.
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         (
             "CreateBackup",
             json!({"TableName": "tbl", "BackupName": "bkp"}),
