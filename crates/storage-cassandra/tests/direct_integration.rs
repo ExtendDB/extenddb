@@ -38,6 +38,8 @@ mod delete_item;
 mod deleting_window;
 #[path = "direct/groups.rs"]
 mod groups;
+#[path = "direct/gsi_left_out_rows.rs"]
+mod gsi_left_out_rows;
 #[path = "direct/gsi_worker_pass.rs"]
 mod gsi_worker_pass;
 #[path = "direct/iam_leftovers.rs"]

@@ -109,14 +109,9 @@ impl CassandraEngine {
         let item_text = serde_json::to_value(item)
             .map_err(|e| StorageError::Internal(e.to_string()))?
             .to_string();
-        if !indexes.is_empty() {
-            extenddb_core::validation::validate_index_keys(
-                item,
-                &super::index::index_key_refs(indexes),
-                &key_info.attribute_definitions,
-            )
-            .map_err(|e| StorageError::Validation(e.to_string()))?;
-        }
+        // An item whose key for an index is absent, of another type than
+        // declared, or empty is restored without a row in that index
+        // (`sync_indexes_at` checks `item_fits_index`), as the service does.
         let (cql, values) = if let Some((sk_name, sk_type)) =
             sk_info(&key_info.key_schema, &key_info.attribute_definitions)
         {
