@@ -75,7 +75,7 @@ These mechanisms failed in the following ways:
 - No test started from a catalog that a released binary created, and no test
   compared an upgraded catalog with a fresh one.
 
-v1.0 supports one serving instance per catalog (`README.md:141`). Upgrades
+v1.0 supports one serving instance per catalog (`README.md`, "What ExtendDB is not"). Upgrades
 have to run in place: `destroy` drops the databases with their items, and
 ADR-0003 accepted that only while no deployment depended on a catalog.
 
@@ -279,11 +279,16 @@ that each backend implements, as follows.
    server that outlasted the timeout. `serve` reads the status before the
    backend creates its engine, because creating the engine writes to the
    catalog on several backends. It serves `Current` and `AheadCompatible`.
-   It refuses every other status with that status's exit code and a message
-   that lists the pending migrations with their kinds, says what to back up
-   on that backend, and gives the `migrate` command. A dev build applies an
-   `Uninitialized` or `Behind` catalog at startup through the same runner and
-   refuses the other statuses as a production build does.
+   What it does with a `Behind` catalog is its startup policy,
+   `[server] catalog_upgrade`. Under `refuse`, the default in a production
+   build, it exits 3 with a message that lists the pending migrations with
+   their kinds, says what to back up on that backend, and gives the
+   `migrate` command. Under `apply`, the default in a dev build, and for one
+   run under `serve --migrate` in any build, it applies them through the run
+   `migrate --yes` makes, under the migration lock, and then serves. Under
+   both values it refuses every other status with that status's exit code,
+   except that a dev build creates the catalog through the same runner in a
+   missing or empty database file.
 
    A binary serves a catalog ahead of it only when every id it does not know
    is additive, so a binary can be rolled back across additive migrations
@@ -351,7 +356,7 @@ that each backend implements, as follows.
   per-table objects also changes the DDL that creates new ones, in the same
   PR, and is breaking. Released bodies are not edited, and the release PR
   pastes the checksum literals. The procedure is in the
-  [catalog migration section of CONTRIBUTING.md](../../CONTRIBUTING.md#adding-a-catalog-migration).
+  [catalog migration section of CONTRIBUTING.md](https://github.com/ExtendDB/extenddb/blob/main/CONTRIBUTING.md#adding-a-catalog-migration).
 - An operator upgrades by stopping the server, backing up the stores the
   backend uses, running `extenddb migrate` to see what is pending (exit 3
   when something is), running `extenddb migrate --yes`, and starting `serve`.
@@ -421,7 +426,7 @@ that each backend implements, as follows.
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

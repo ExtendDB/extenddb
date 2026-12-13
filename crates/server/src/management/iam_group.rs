@@ -46,9 +46,9 @@ pub async fn create_group(
         return e;
     }
 
-    if !super::is_valid_iam_name(&body.group_name) {
+    if !super::is_valid_path_name(&body.group_name) {
         return op_err_to_response(OpError::Validation(
-            "group_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at".to_owned(),
+            "group_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or ..".to_owned(),
         ));
     }
 

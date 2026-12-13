@@ -49,6 +49,12 @@ const GATE: i64 = 0x5374_4f72;
 /// A page size larger than any test writes.
 const PAGE: i64 = 1_000;
 
+/// The least time a read waits for another transaction's numbering of its
+/// shard before it reads the shard: `NUMBER_WAIT` (1 s) less `NUMBER_PAUSE`
+/// (16 ms), both in `src/stream_engine.rs`. The read stops once its next
+/// pause would pass the deadline. Change this with those constants.
+const READ_GIVES_UP: Duration = Duration::from_millis(1_000 - 16);
+
 struct Scratch {
     engine: PostgresEngine,
     db: PgPool,
@@ -66,9 +72,9 @@ impl Scratch {
         } = self;
         drop(engine);
         db.close().await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("drop the scratch database");
@@ -234,10 +240,12 @@ async fn scratch(default_isolation: Option<&str>, pool_size: u32) -> Scratch {
         .connect(&format!("{base}/postgres"))
         .await
         .expect("connect to the postgres maintenance database");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&admin)
-        .await
-        .expect("create the scratch database");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
     let db = PgPoolOptions::new()
         .max_connections(4)
@@ -248,7 +256,7 @@ async fn scratch(default_isolation: Option<&str>, pool_size: u32) -> Scratch {
     // database, so every shipped migration file from both directories is
     // applied to it, in filename order.
     for sql in shipped_migrations() {
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&db)
             .await
             .expect("apply a shipped migration");
@@ -275,9 +283,9 @@ async fn scratch(default_isolation: Option<&str>, pool_size: u32) -> Scratch {
         .expect("seed the account row");
     if let Some(level) = default_isolation {
         // Sessions opened from here on, the engine's among them, take it.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER DATABASE \"{db_name}\" SET default_transaction_isolation = '{level}'"
-        ))
+        )))
         .execute(&admin)
         .await
         .expect("set the default isolation level");
@@ -356,14 +364,14 @@ async fn connect(s: &Scratch) -> (PgConnection, i32) {
 /// statement of the transaction, so the write has stored its stream record
 /// by then.
 async fn install_commit_gate(s: &Scratch, relation: &str, condition: &str) {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION hold_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
            IF {condition} THEN PERFORM pg_advisory_xact_lock_shared({GATE}); END IF; \
            RETURN NULL; \
          END $$; \
          CREATE CONSTRAINT TRIGGER hold_at_commit AFTER INSERT OR UPDATE ON {relation} \
            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_at_commit();"
-    ))
+    )))
     .execute(&s.db)
     .await
     .expect("install the gate trigger");
@@ -578,10 +586,10 @@ async fn concurrent_writers_lose_no_record_and_keep_each_items_order() {
         last_image.insert(pk, new_image);
     }
     for pk in ITEMS {
-        let stored: serde_json::Value = sqlx::query_scalar(&format!(
+        let stored: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT item_data FROM {} WHERE pk = $1",
             data_table(&table_id)
-        ))
+        )))
         .bind(pk)
         .fetch_one(&s.db)
         .await
@@ -769,6 +777,17 @@ async fn the_worker_numbers_unread_shards_and_skips_a_locked_one() {
 /// another transaction numbers must succeed and return what that numbering
 /// commits. The read waits for the numbering with no connection held, and its
 /// own numbering transaction is READ COMMITTED whatever the default.
+///
+/// The read waits for the numbering for a bounded time, [`READ_GIVES_UP`] at
+/// least. A read may return no record only when it waited that long and the
+/// numbering finished after that wait ran out, and then the next read returns
+/// the numbered record. The test does not control how long the server takes
+/// to commit the numbering once the gate opens.
+///
+/// "Finished" is when this client saw the commit acknowledged, not when the
+/// server committed, so a stall between the two can hide a read that ignored
+/// the commit. A commit in the last pause before the engine gives up also
+/// counts as late. Both gaps make the test more lenient, never stricter.
 #[tokio::test]
 async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
     let test = "a_read_during_a_numbering_succeeds_under_repeatable_read";
@@ -788,7 +807,10 @@ async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
     s.put(&key_info, "p", "1", "held").await;
     let (mut gate, gate_pid) = close_gate(&s).await;
 
-    let numbering = s.engine.number_pending_stream_records_for_tests();
+    let numbering = async {
+        let numbered = s.engine.number_pending_stream_records_for_tests().await;
+        (numbered, std::time::Instant::now())
+    };
     let read = async {
         wait_until_blocked_by(&s.db, gate_pid, "advisory").await?;
         let started = std::time::Instant::now();
@@ -796,7 +818,7 @@ async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
             .engine
             .get_stream_records(ACCOUNT, &arn, &shard, None, PAGE)
             .await;
-        Ok::<_, String>((read, started.elapsed()))
+        Ok::<_, String>((read, started, started.elapsed()))
     };
     let release = async {
         let parked = wait_until_blocked_by(&s.db, gate_pid, "advisory").await;
@@ -805,22 +827,46 @@ async fn a_read_during_a_numbering_succeeds_under_repeatable_read() {
         open_gate(&mut gate).await;
         parked
     };
-    let (numbered, read, parked) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(numbering, read, release)
-    })
-    .await
-    .expect("the numbering and the read finished");
-    let (read, waited) = read.unwrap_or_else(|e| panic!("{e}"));
+    let ((numbered, numbered_at), read, parked) =
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(numbering, read, release)
+        })
+        .await
+        .expect("the numbering and the read finished");
+    let (read, read_started, waited) = read.unwrap_or_else(|e| panic!("{e}"));
     if let Err(e) = parked {
         panic!("{e}; the read returned {read:?}");
     }
     assert_eq!(numbered.expect("the first numbering commits"), 1);
     let (records, _) = read.expect("the read during the numbering succeeds");
-    assert_eq!(values(&records), ["held"]);
-    assert!(
-        waited >= Duration::from_millis(150),
-        "the read returned after {waited:?}, before the numbering committed"
-    );
+    if records.is_empty() {
+        // A read gives up on the numbering only after its wait ran out.
+        assert!(
+            waited >= READ_GIVES_UP,
+            "the read returned no record after {waited:?}, before its wait of \
+             {READ_GIVES_UP:?} ran out"
+        );
+        // It reads the shard after that wait, so it misses the record only
+        // when the numbering finished later still.
+        let committed_after = numbered_at.saturating_duration_since(read_started);
+        assert!(
+            committed_after >= READ_GIVES_UP,
+            "the read returned no record, though the numbering finished {committed_after:?} \
+             after the read started, before the read's wait of {READ_GIVES_UP:?} ran out"
+        );
+        let (next, _) = s.read(&arn, &shard, None).await;
+        assert_eq!(
+            values(&next),
+            ["held"],
+            "the next read returns the numbered record"
+        );
+    } else {
+        assert_eq!(values(&records), ["held"]);
+        assert!(
+            waited >= Duration::from_millis(150),
+            "the read returned after {waited:?}, before the numbering committed"
+        );
+    }
 
     drop(gate);
     s.cleanup().await;

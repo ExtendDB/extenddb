@@ -152,7 +152,7 @@ the ledger's image.
   before. On one Cassandra 4.1 node that added 10 to 20 percent at the median,
   put the 99th percentile under 16 concurrent writers at about 1.5 to 2 times
   the plain DELETE's, and a delete on a hot key can now answer
-  `TransactionConflictException` after its nine attempts, where the plain DELETE
+  `TransactionConflictException` after its 21 attempts, where the plain DELETE
   never failed. Each Paxos round makes four round trips from the coordinator to
   a quorum, so on a multi-node cluster the cost grows with the distance between
   replicas. A delete of an absent item writes nothing and reads once more at
@@ -210,7 +210,7 @@ the ledger's image.
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

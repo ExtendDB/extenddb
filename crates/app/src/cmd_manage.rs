@@ -19,11 +19,15 @@ const PASSWORD_FLAG_WARNING: &str = "Warning: --password is visible in process l
                                      shell history. Omit it and set EXTENDDB_PASSWORD instead.";
 
 /// Choose the password from the `--password` value and the `EXTENDDB_PASSWORD`
-/// value. The flag takes precedence when both are set.
+/// value. The flag takes precedence when both are set. An empty variable counts
+/// as unset: a script whose variable expands to nothing gets the error below
+/// and sends no request, and so makes no failed login. An empty `--password ''`
+/// is still used, so an admin that has an empty password can log in.
 fn choose_password(flag: Option<String>, env: Option<String>) -> anyhow::Result<String> {
-    flag.or(env).ok_or_else(|| {
-        anyhow::anyhow!("No password provided. Use --password VALUE or set EXTENDDB_PASSWORD.")
-    })
+    flag.or(env.filter(|value| !value.is_empty()))
+        .ok_or_else(|| {
+            anyhow::anyhow!("No password provided. Use --password VALUE or set EXTENDDB_PASSWORD.")
+        })
 }
 
 /// The warning to print on stderr: `Some` when `--password` was given, `None`
@@ -132,6 +136,41 @@ mod tests {
         let (password, warnings) = resolve(value("from-flag"), value("from-env"));
         assert_eq!(password.unwrap(), "from-flag");
         assert_eq!(warnings, format!("{PASSWORD_FLAG_WARNING}\n"));
+    }
+
+    const NO_PASSWORD: &str =
+        "No password provided. Use --password VALUE or set EXTENDDB_PASSWORD.";
+
+    #[test]
+    fn an_empty_variable_with_no_flag_is_an_error_with_no_warning() {
+        let (password, warnings) = resolve(None, value(""));
+        assert_eq!(password.unwrap_err().to_string(), NO_PASSWORD);
+        assert_eq!(warnings, "");
+    }
+
+    #[test]
+    fn an_empty_variable_does_not_replace_the_flag() {
+        let (password, warnings) = resolve(value("from-flag"), value(""));
+        assert_eq!(password.unwrap(), "from-flag");
+        assert_eq!(warnings, format!("{PASSWORD_FLAG_WARNING}\n"));
+    }
+
+    #[test]
+    fn an_empty_flag_is_used_as_given() {
+        let (password, warnings) = resolve(value(""), value("from-env"));
+        assert_eq!(password.unwrap(), "");
+        assert_eq!(warnings, format!("{PASSWORD_FLAG_WARNING}\n"));
+    }
+
+    /// Only the empty string counts as unset: a value of whitespace is a
+    /// password the server accepts, so it is sent.
+    #[test]
+    fn a_variable_of_only_whitespace_is_used() {
+        for blank in [" ", "\n", " \t "] {
+            let (password, warnings) = resolve(None, value(blank));
+            assert_eq!(password.unwrap(), blank);
+            assert_eq!(warnings, "");
+        }
     }
 
     #[test]
