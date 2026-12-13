@@ -3,7 +3,7 @@
 **What changed** (#595, fixes #554 and #555). CreateTable and an UpdateTable GSI `Create` now answer `ValidationException` with DynamoDB's texts for these requests:
 
 - A name defined twice in `AttributeDefinitions` gets `Attribute Name is duplicated: <name>`. 1.1.0 accepted it, or answered another check.
-- A key schema with more keys than there are definitions gets `Invalid KeySchema: Some index key attribute have no definition`. 1.1.0 accepted it when the keys repeat a name, and answered another text otherwise.
+- A key schema with more keys than there are definitions gets `Invalid KeySchema: Some index key attribute have no definition`. 1.1.0 accepted it in a global secondary index key schema that repeats a name, and answered another text when no name repeats.
 - A table key schema or an UpdateTable GSI `Create` whose HASH and RANGE elements name one attribute, in either order, gets `Both the Hash Key and the Range Key element in the KeySchema have the same name`. For the table key schema, 1.1.0 answered another text. It did not refuse the GSI `Create` in validation.
 - A key with no definition gets a list of every key of the key schema and every definition, in DynamoDB's order. 1.1.0 named only the first key with no definition.
 
