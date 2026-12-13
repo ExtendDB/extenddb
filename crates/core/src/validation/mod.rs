@@ -180,8 +180,8 @@ pub fn validate_create_table(
 /// It applies the rules of [`validate_create_table`] except three, which
 /// earlier releases did not apply at `CreateTable`, so that their backups
 /// restore: the one that refuses a key schema naming an attribute twice
-/// (1.0.0's CreateTable accepted three such global secondary index rows and
-/// an UpdateTable index `Create` accepted them too; the table's own
+/// (1.0.0's `CreateTable` accepted three such global secondary index rows
+/// and an `UpdateTable` index `Create` accepted them too; the table's own
 /// repeated-name rule is skipped as well), a name defined twice in
 /// `AttributeDefinitions`, and a key schema with more keys than there are
 /// definitions. Every key of each key schema still needs a definition.
