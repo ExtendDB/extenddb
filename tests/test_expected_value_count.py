@@ -8,9 +8,10 @@ Amazon DynamoDB refuses them with a ``ValidationException`` whose text starts
 with ``1 validation error detected: `` on PutItem, UpdateItem and DeleteItem,
 and leaves the item as it was. Measured in us-east-1 on 13 and 14 November
 2026 (EQ, NE, IN, BETWEEN, the two-entry request, and the entry with neither
-field) and on 17 November 2026 (LE, LT, GE, GT, BEGINS_WITH, CONTAINS,
+field), on 17 November 2026 (LE, LT, GE, GT, BEGINS_WITH, CONTAINS,
 NOT_CONTAINS, BETWEEN with three values, NULL and NOT_NULL with a value, and
-the entry with both fields), each request sent twice.
+the entry with both fields) and on 13 December 2026 (NOT_NULL with a
+one-value list), each request sent twice.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -64,6 +65,7 @@ REFUSED_ROWS = [
     (_entry("NULL", value=READY), _count_msg("NULL")),
     (_entry("NULL", [READY]), _count_msg("NULL")),
     (_entry("NOT_NULL", value=READY), _count_msg("NOT_NULL")),
+    (_entry("NOT_NULL", [READY]), _count_msg("NOT_NULL")),
     (_entry("EQ", [READY], value=READY), BOTH_MSG),
     (_entry("EQ", [], value=READY), BOTH_MSG),
     (_entry("NOT_NULL", [READY], value=READY), BOTH_MSG),
@@ -113,13 +115,18 @@ def _read(client, table: str) -> dict | None:
 
 @pytest.fixture(scope="module")
 def table(dynamodb_client):
-    """Hash-only table with the measured item, deleted on teardown."""
+    """Hash-only table, deleted on teardown."""
     with scoped_table(dynamodb_client) as name:
-        dynamodb_client.put_item(TableName=name, Item=BASE_ITEM)
         yield name
 
 
 class TestExpectedValueCount:
+    @pytest.fixture(autouse=True)
+    def base_item(self, dynamodb_client, table):
+        """Each test starts from BASE_ITEM, so a write that one row runs does
+        not change the item that the next row reads."""
+        dynamodb_client.put_item(TableName=table, Item=BASE_ITEM)
+
     @pytest.mark.parametrize("operation", OPERATIONS)
     @pytest.mark.parametrize("entry,message", REFUSED_ROWS, ids=REFUSED_IDS)
     def test_refused_entry_gets_the_measured_text(
@@ -155,4 +162,3 @@ class TestExpectedValueCount:
             assert item is None
         else:
             assert item == {**BASE_ITEM, "marker": {"S": "after"}}
-        dynamodb_client.put_item(TableName=table, Item=BASE_ITEM)

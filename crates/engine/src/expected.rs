@@ -313,8 +313,9 @@ mod tests {
 
     /// The texts measured in us-east-1 for an entry `tested` of a PutItem,
     /// UpdateItem or DeleteItem: a wrong number of values (2026-11-13,
-    /// 2026-11-14 and 2026-11-17), both `Value` and `AttributeValueList`
-    /// (2026-11-17), and neither (2026-11-14).
+    /// 2026-11-14 and 2026-11-17, and NOT_NULL with a one-value list on
+    /// 2026-12-13), both `Value` and `AttributeValueList` (2026-11-17), and
+    /// neither (2026-11-14).
     #[test]
     fn refused_entries_get_the_measured_text() {
         const PREFIX: &str =
@@ -352,6 +353,10 @@ mod tests {
             ),
             (
                 make_expected(Some("NOT_NULL"), None, Some(s("READY"))),
+                count("NOT_NULL"),
+            ),
+            (
+                make_expected(Some("NOT_NULL"), Some(vec![s("READY")]), None),
                 count("NOT_NULL"),
             ),
             (
@@ -422,9 +427,10 @@ mod tests {
     /// The shapes that desugar. The service applied EQ, NE and IN with a
     /// `Value` and BETWEEN with two values on 2026-11-14, and NOT_NULL with an
     /// empty list or no field on 2026-11-17; NULL with no field was refused by
-    /// its condition on the seeded item (2026-11-17). One value with the other
-    /// operators, a list with IN and a one-value list with EQ are the operators'
-    /// documented shape.
+    /// its condition on the seeded item (2026-11-17). NULL with an empty list
+    /// passed the value checks to the table lookup on 2026-12-13. One value
+    /// with the other operators, a list with IN and a one-value list with EQ
+    /// are the operators' documented shape.
     #[test]
     fn accepted_entries_desugar() {
         let one = |v: &str| Some(vec![s(v)]);
@@ -443,6 +449,7 @@ mod tests {
             make_expected(Some("CONTAINS"), one("R"), None),
             make_expected(Some("NOT_CONTAINS"), one("x"), None),
             make_expected(Some("NULL"), None, None),
+            make_expected(Some("NULL"), Some(vec![]), None),
             make_expected(Some("NOT_NULL"), None, None),
             make_expected(Some("NOT_NULL"), Some(vec![]), None),
         ];
