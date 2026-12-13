@@ -2062,10 +2062,12 @@ def test_vector_table_backup_refused_in_catalog_and_restored_from_store(dynamodb
     CREATING, DescribeBackup reaches AVAILABLE with the table's features,
     ListBackups lists it, and RestoreTableFromBackup of it restores the
     table with its vector index: the response is CREATING with a
-    RestoreSummary, the target reaches ACTIVE, DescribeTable shows the
-    vector index ACTIVE, and SearchVectors on it answers the item. The test
-    fails rather than accept either outcome when the variable is unset (the
-    fixture fails first), and prints which branch ran.
+    RestoreSummary and the vector index with no IndexStatus, as the service
+    answers (measured in us-east-1 on 2026-12-12), the target reaches
+    ACTIVE, DescribeTable shows the vector index ACTIVE, and SearchVectors
+    on it answers the item. The test fails rather than accept either
+    outcome when the variable is unset (the fixture fails first), and
+    prints which branch ran.
     """
     from test_vector_index_query_scan import _error_message, _signed_post
 
@@ -2155,6 +2157,7 @@ def test_vector_table_backup_refused_in_catalog_and_restored_from_store(dynamodb
         assert table["TableStatus"] == "CREATING", table
         assert table["RestoreSummary"]["SourceBackupArn"] == backup_arn, table
         assert table["RestoreSummary"]["RestoreInProgress"] is True, table
+        assert [v.get("IndexStatus") for v in table["VectorIndexes"]] == [None], table
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
         desc = _signed_post("DescribeTable", {"TableName": restored}).json()["Table"]
         assert "RestoreSummary" not in desc, desc
