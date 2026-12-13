@@ -348,30 +348,7 @@ fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<Ca
     let mut reasons = Vec::with_capacity(prepared.len());
     let mut any_error = false;
     for op in prepared {
-        let result = match op {
-            PreparedOp::Put { key_info, item, .. } => {
-                extenddb_core::validation::validate_vector_write(
-                    item,
-                    &key_info.vector_indexes,
-                    &key_info.attribute_definitions,
-                )
-            }
-            PreparedOp::Update {
-                key_info,
-                actions,
-                maps,
-                ..
-            } => {
-                let assigned = assigned_vector_attributes(actions, maps);
-                extenddb_core::validation::validate_vector_write(
-                    &assigned,
-                    &key_info.vector_indexes,
-                    &key_info.attribute_definitions,
-                )
-            }
-            _ => Ok(()),
-        };
-        match result {
+        match vector_write_check(op) {
             Ok(()) => reasons.push(CancellationReason::none()),
             Err(DynamoDbError::ValidationException(message)) => {
                 any_error = true;
@@ -386,6 +363,29 @@ fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<Ca
     any_error.then_some(reasons)
 }
 
+/// The vector-valued and search-schema check of one prepared write: a `Put`'s
+/// item, or the attributes an `Update` assigns from a bare placeholder.
+pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
+    match op {
+        PreparedOp::Put { key_info, item, .. } => extenddb_core::validation::validate_vector_write(
+            item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        ),
+        PreparedOp::Update {
+            key_info,
+            actions,
+            maps,
+            ..
+        } => extenddb_core::validation::validate_vector_write(
+            &assigned_vector_attributes(actions, maps),
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Collect direct `SET attr = :value` assignments into a partial item for
 /// vector validation.
 ///
@@ -398,7 +398,7 @@ fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<Ca
 /// is invisible here and is caught instead by
 /// `expression::apply_update_validated` on the evaluated image inside the
 /// transaction, which every backend applies.
-fn assigned_vector_attributes(actions: &[UpdateAction], maps: &ExpressionMaps) -> Item {
+pub(crate) fn assigned_vector_attributes(actions: &[UpdateAction], maps: &ExpressionMaps) -> Item {
     let mut assigned = Item::new();
     for action in actions {
         if let UpdateAction::Set {

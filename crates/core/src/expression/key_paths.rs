@@ -8,12 +8,25 @@
 use super::ast::{Expr, PathElement, UpdateAction};
 use super::resolver::{ExpressionMaps, resolve_name_ref};
 use crate::error::DynamoDbError;
-use crate::types::{KeySchemaElement, TableKeyInfo};
-use crate::validation::{index_key_refs, ordered_indexes};
+use crate::types::{KeySchemaElement, SearchSchemaElementType, TableKeyInfo};
+use crate::validation::index_key_refs;
+
+macro_rules! key_path_refusal {
+    ($label:literal) => {
+        concat!(
+            "Key attributes must be scalars; list random access '[]' and map lookup '.' are not \
+             allowed: ",
+            $label
+        )
+    };
+}
 
 /// The refusal of a path into a key attribute, before the key's name.
-pub const CONDITION_KEY_REFUSAL: &str = "Key attributes must be scalars; list random access '[]' and map lookup '.' are \
-     not allowed: Key: ";
+pub const CONDITION_KEY_REFUSAL: &str = key_path_refusal!("Key: ");
+
+/// The refusal of an update operand path into a secondary index key, before
+/// the key's name.
+const INDEX_KEY_REFUSAL: &str = key_path_refusal!("IndexKey: ");
 
 /// The document paths of `expr`, in the order they stand in the text.
 #[must_use]
@@ -53,23 +66,41 @@ pub fn expression_paths(expr: &Expr) -> Vec<&[PathElement]> {
     out
 }
 
-/// The document paths of `actions`, in order: each action's path, then the
-/// paths its value reads.
+/// The document paths of `actions` that are checked against every key, in
+/// order: each action's path, and a value that is a path.
 #[must_use]
 pub fn update_paths(actions: &[UpdateAction]) -> Vec<&[PathElement]> {
     let mut out = Vec::new();
     for action in actions {
-        match action {
-            UpdateAction::Set { path, value }
-            | UpdateAction::Add { path, value }
-            | UpdateAction::Delete { path, value } => {
-                out.push(path.as_slice());
-                out.extend(expression_paths(value));
-            }
-            UpdateAction::Remove { path } => out.push(path),
+        let (path, value) = action_parts(action);
+        out.push(path);
+        if let Some(Expr::Path(read)) = value {
+            out.push(read);
         }
     }
     out
+}
+
+/// The document paths inside the function and arithmetic operands of the
+/// values of `actions`, in order, which are checked against the secondary
+/// index keys only.
+#[must_use]
+pub fn update_operand_paths(actions: &[UpdateAction]) -> Vec<&[PathElement]> {
+    actions
+        .iter()
+        .filter_map(|action| action_parts(action).1)
+        .filter(|value| !matches!(value, Expr::Path(_)))
+        .flat_map(expression_paths)
+        .collect()
+}
+
+fn action_parts(action: &UpdateAction) -> (&[PathElement], Option<&Expr>) {
+    match action {
+        UpdateAction::Set { path, value }
+        | UpdateAction::Add { path, value }
+        | UpdateAction::Delete { path, value } => (path, Some(value)),
+        UpdateAction::Remove { path } => (path, None),
+    }
 }
 
 /// The attribute that each of `paths` starts at, `#name` references resolved,
@@ -107,13 +138,17 @@ pub fn refuse_read_path_into_key(
 ) -> Result<(), DynamoDbError> {
     let read = |root: &str| names(&key_info.key_schema, root);
     let base = |root: &str| names(&key_info.base_key_schema, root);
-    refuse_first(roots, |root| {
-        if skip_read_keys {
-            base(root) && !read(root)
-        } else {
-            base(root) || read(root)
-        }
-    })
+    refuse_first(
+        roots,
+        |root| {
+            if skip_read_keys {
+                base(root) && !read(root)
+            } else {
+                base(root) || read(root)
+            }
+        },
+        CONDITION_KEY_REFUSAL,
+    )
 }
 
 /// Refuse a condition or an update path into a key attribute of the table or
@@ -132,10 +167,62 @@ pub fn refuse_write_path_into_key<'a>(
     key_info: &TableKeyInfo,
 ) -> Result<(), DynamoDbError> {
     let roots = deep_path_roots(paths, maps)?;
-    refuse_first(&roots, |root| names(&key_info.key_schema, root))?;
-    let indexes = index_key_refs(key_info);
-    for index in ordered_indexes(&indexes) {
-        refuse_first(&roots, |root| names(index.key_schema, root))?;
+    refuse_first(
+        &roots,
+        |root| names(&key_info.key_schema, root),
+        CONDITION_KEY_REFUSAL,
+    )?;
+    refuse_index_paths(&roots, key_info, CONDITION_KEY_REFUSAL)
+}
+
+/// Refuse a path of [`update_operand_paths`] into a key attribute of a
+/// secondary index, the indexes in index name order. The table's own keys
+/// count only as the key of an index (measured 2026-12-13:
+/// `if_not_exists(pk.leaf, :v)` is served on a table with no index and
+/// answers `IndexKey: pk` on a table with a local index).
+///
+/// # Errors
+///
+/// Returns `ValidationException` with the `IndexKey:` text and the key.
+pub fn refuse_operand_path_into_index_key<'a>(
+    paths: impl IntoIterator<Item = &'a [PathElement]>,
+    maps: &ExpressionMaps,
+    key_info: &TableKeyInfo,
+) -> Result<(), DynamoDbError> {
+    refuse_index_paths(&deep_path_roots(paths, maps)?, key_info, INDEX_KEY_REFUSAL)
+}
+
+/// Refuse the first of `roots` that is a key of a secondary index of
+/// `key_info`, the indexes in index name order. The key of a vector index is
+/// the `HASH` attribute of its search schema (measured 2026-12-13: beside a
+/// global index `zz-gsi` on `aaa`, a vector index `aa-vix` on `Country` is
+/// named first).
+fn refuse_index_paths(
+    roots: &[String],
+    key_info: &TableKeyInfo,
+    refusal: &str,
+) -> Result<(), DynamoDbError> {
+    let mut indexes: Vec<(&str, Vec<&str>)> = index_key_refs(key_info)
+        .into_iter()
+        .map(|index| {
+            let keys = index.key_schema.iter();
+            (
+                index.index_name,
+                keys.map(|e| e.attribute_name.as_str()).collect(),
+            )
+        })
+        .collect();
+    indexes.extend(key_info.vector_indexes.iter().map(|index| {
+        let keys = index.search_schema.iter();
+        let hash = keys.filter(|e| e.element_type == SearchSchemaElementType::Hash);
+        (
+            index.index_name.as_str(),
+            hash.map(|e| e.attribute_name.as_str()).collect(),
+        )
+    }));
+    indexes.sort_by_key(|(name, _)| *name);
+    for (_, keys) in indexes {
+        refuse_first(roots, |root| keys.contains(&root), refusal)?;
     }
     Ok(())
 }
@@ -144,10 +231,14 @@ fn names(schema: &[KeySchemaElement], root: &str) -> bool {
     schema.iter().any(|element| element.attribute_name == root)
 }
 
-fn refuse_first(roots: &[String], is_key: impl Fn(&str) -> bool) -> Result<(), DynamoDbError> {
+fn refuse_first(
+    roots: &[String],
+    is_key: impl Fn(&str) -> bool,
+    refusal: &str,
+) -> Result<(), DynamoDbError> {
     match roots.iter().find(|root| is_key(root)) {
         Some(key) => Err(DynamoDbError::ValidationException(format!(
-            "{CONDITION_KEY_REFUSAL}{key}"
+            "{refusal}{key}"
         ))),
         None => Ok(()),
     }

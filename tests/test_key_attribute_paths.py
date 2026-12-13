@@ -4,37 +4,59 @@
 """A document path into a key attribute: a map member or a list element of a
 key in a projection, a filter, a condition or an update.
 
-The table has ``pk`` (S) HASH and ``sk`` (S) RANGE, the local secondary
+The table ``T`` has ``pk`` (S) HASH and ``sk`` (S) RANGE, the local secondary
 indexes ``lsi1`` (sort key ``lsi1sk``), ``lsi2`` (``lsi2sk``) and ``a-lsi``
 (``la``), and the global secondary indexes ``gsi1`` (``lsi1sk``), ``gsi2``
 (``lsi1sk``, ``lsi2sk``), ``z-gsi`` (``gz``) and ``b-gsi`` (``gb``). It holds
 one item, ``pk`` ``key-paths``, ``sk`` ``1``, ``lsi1sk`` ``g``, ``lsi2sk``
-``h`` and the map ``note`` ``{leaf: n}``.
+``h`` and the map ``note`` ``{leaf: n}``. The table ``PLAIN`` has the same key
+and no index. The table ``VEC`` has the same key, the global secondary index
+``zz-gsi`` (``aaa``) and the vector index ``aa-vix`` on ``emb`` (4
+dimensions), with ``Country`` (S) HASH and ``Price`` (N) INLINE_FILTER in its
+search schema. Its rows skip on a backend without vector indexes.
 
-Every answer in ROWS was measured against Amazon DynamoDB on 2026-12-12 in
-us-east-1, each request twice with the same answer both times. DynamoDB
-refuses a path into a key of the table, or of the index a read goes through,
-in a projection or a filter, and a path into a key of the table or of any of
-its indexes in a condition or an update, naming the key. In a condition or an
-update the table's key is named first, then the key of each index in index
-name order; a projection or a filter names the first such path. A filter path
-into a key of the table or index a Query reads is refused with another
-message and is not covered here. The rows that put another fault in the same
-request show which one is reported.
+Every answer in ROWS was measured against Amazon DynamoDB on 2026-12-12 or
+2026-12-13 in us-east-1, each request twice with the same answer both times.
+DynamoDB refuses a path into a key of the table, or of the index a read goes
+through, in a projection or a filter, and a path into a key of the table or
+of any of its indexes in a condition or an update, naming the key. The key of
+a vector index is the HASH attribute of its search schema. In a condition or
+an update the table's key is named first, then the key of each index in index
+name order; a projection or a filter names the first such path. A path inside
+a function or arithmetic operand of an update is checked after the other
+paths, against the index keys only, and the refusal names an ``IndexKey``.
+Which of two such paths into keys of different indexes DynamoDB names depends
+on the table, and the file has no row of that kind. A filter path into a key
+of the table or index a Query reads is refused with another message and is
+not covered here. The rows that put another fault in
+the same request show which one is reported.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+
 import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
+from search_vectors_wire import INDEX_NOT_SUPPORTED, expect_vectors, signed_post, wait_active
 
 SCALAR = (
     "Key attributes must be scalars; list random access '[]' and map lookup '.' "
     "are not allowed: Key: "
+)
+INDEX_KEY = SCALAR.replace("Key: ", "IndexKey: ")
+NOT_IN_ITEM = "The provided expression refers to an attribute that does not exist in the item"
+VECTOR_SIZE = (
+    "One or more parameter values were invalid. Invalid size for parameter emb, Expected: 4, "
+    "Actual: 3 IndexName: aa-vix"
+)
+COUNTRY_TYPE = (
+    "One or more parameter values were invalid. Attribute 'Country' type mismatch. Expected: S, "
+    "Actual: N. IndexName: aa-vix"
 )
 MISMATCH = "The provided key element does not match the schema"
 TYPE_MISMATCH = (
@@ -43,7 +65,11 @@ TYPE_MISMATCH = (
 )
 
 T = "{table}"
+PLAIN = "{plain}"
+VEC = "{vector}"
 ABSENT = "{absent}"
+# The fixture of each table placeholder; a row asks only for the tables it names.
+TABLES = {T: "table", PLAIN: "plain_table", VEC: "vector_table"}
 KEY = {"pk": {"S": "key-paths"}, "sk": {"S": "1"}}
 OTHER_KEY = {"pk": {"S": "key-paths"}, "sk": {"S": "2"}}
 HASH_ONLY = {"pk": {"S": "key-paths"}}
@@ -57,11 +83,36 @@ V = {":v": {"S": "x"}}
 P = {":p": {"S": "key-paths"}}
 G = {":g": {"S": "g"}}
 N = {":n": {"N": "1"}}
+L = {":l": {"L": [{"S": "x"}]}}
+V3 = {":v3": {"L": [{"N": "0.5"}] * 3}}
 NOT_FOUND = ("error", "ResourceNotFoundException", "Requested resource not found")
+VECTOR_ITEM = {
+    **KEY,
+    "aaa": {"S": "a"},
+    "Country": {"S": "c"},
+    "Price": {"N": "1"},
+    "emb": {"L": [{"N": "0.5"}] * 4},
+    "note": {"M": {"leaf": {"S": "n"}}},
+}
+SHORT_VECTOR_ITEM = {**KEY, "emb": V3[":v3"]}
+
+
+def deep(levels: int) -> dict:
+    value = {"S": "leaf"}
+    for _ in range(levels - 1):
+        value = {"L": [value]}
+    return value
+
+
+D33 = {":d": deep(33)}
 
 
 def refused(key: str) -> tuple:
     return ("error", "ValidationException", SCALAR + key)
+
+
+def index_refused(key: str) -> tuple:
+    return ("error", "ValidationException", INDEX_KEY + key)
 
 
 def error(message: str) -> tuple:
@@ -87,16 +138,16 @@ def query(**request) -> tuple:
     return ("query", {"TableName": T, **request})
 
 
-def put(condition: str, item: dict = KEY, values: dict | None = None) -> tuple:
-    request = {"TableName": T, "Item": item, "ConditionExpression": condition}
+def put(condition: str, item: dict = KEY, values: dict | None = None, table: str = T) -> tuple:
+    request = {"TableName": table, "Item": item, "ConditionExpression": condition}
     if values:
         request["ExpressionAttributeValues"] = values
     return ("put_item", request)
 
 
 def update(expression: str, condition: str | None = None, values: dict | None = V, key: dict = KEY,
-           names: dict | None = None) -> tuple:
-    request = {"TableName": T, "Key": key, "UpdateExpression": expression}
+           names: dict | None = None, table: str = T) -> tuple:
+    request = {"TableName": table, "Key": key, "UpdateExpression": expression}
     if condition:
         request["ConditionExpression"] = condition
     if values:
@@ -106,9 +157,14 @@ def update(expression: str, condition: str | None = None, values: dict | None = 
     return ("update_item", request)
 
 
-def delete(condition: str, key: dict = KEY) -> tuple:
-    return ("delete_item", {"TableName": T, "Key": key, "ConditionExpression": condition,
-                            "ExpressionAttributeValues": V})
+def delete(condition: str, key: dict = KEY, values: dict = V, table: str = T) -> tuple:
+    return ("delete_item", {"TableName": table, "Key": key, "ConditionExpression": condition,
+                            "ExpressionAttributeValues": values})
+
+
+def transact_update(*args, **kwargs) -> tuple:
+    """The request of `update` as the one Update of a TransactWriteItems."""
+    return transact_write(("Update", update(*args, **kwargs)[1]))
 
 
 def transact_get(*gets: dict) -> tuple:
@@ -192,6 +248,8 @@ ROWS = [
     pytest.param(*update("SET gb.leaf = :v"), refused("gb"), id="update-set-global-index-key"),
     pytest.param(*update("SET note = lsi1sk.leaf", values=None), refused("lsi1sk"), id="update-operand-index-key"),
     pytest.param(*update("SET note = pk.leaf", values=None), refused("pk"), id="update-operand-table-key"),
+    pytest.param(*update("SET note = pk.leaf", "attribute_exists(nope)", values=None, table=PLAIN), refused("pk"),
+                 id="update-operand-table-key-no-index"),
     pytest.param(*update("SET lsi1sk.leaf = :v, note = pk.leaf"), refused("pk"), id="update-table-key-first"),
     pytest.param(*update("SET lsi2sk.leaf = :v, lsi1sk.leaf = :v"), refused("lsi1sk"), id="update-index-name-order"),
     pytest.param(*update("SET lsi1sk.leaf = :v", "sk[0] = :v"), refused("sk"), id="update-condition-first"),
@@ -199,6 +257,74 @@ ROWS = [
                  id="update-condition-index-key-first"),
     pytest.param(*update("SET note = pk.leaf", "lsi1sk.leaf = :v"), refused("lsi1sk"),
                  id="update-condition-before-update-table-key"),
+    # A path inside a function or arithmetic operand of an update: checked
+    # against the index keys only, after the other paths, as an IndexKey.
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v)", table=PLAIN), ("ok", {}),
+                 id="operand-pk-no-index"),
+    pytest.param(*update("SET note = if_not_exists(sk.leaf, :v)", table=PLAIN), ("ok", {}),
+                 id="operand-sk-no-index"),
+    pytest.param(*update("SET note = sk.x + :n", values=N, table=PLAIN), error(NOT_IN_ITEM),
+                 id="operand-sk-arithmetic-no-index"),
+    pytest.param(*update("SET note = list_append(sk.x, :l)", values=L, table=PLAIN), error(NOT_IN_ITEM),
+                 id="operand-sk-list-append-no-index"),
+    pytest.param(*update("SET note = pk.x + :n", values=N, table=PLAIN), error(NOT_IN_ITEM),
+                 id="operand-pk-arithmetic-no-index"),
+    pytest.param(*transact_update("SET note = if_not_exists(pk.leaf, :v)", table=PLAIN), ("ok", {}),
+                 id="transact-operand-pk-no-index"),
+    pytest.param(*transact_update("SET note = pk.x + :n", values=N, table=PLAIN), cancelled(NOT_IN_ITEM),
+                 id="transact-operand-pk-arithmetic-no-index"),
+    pytest.param(*update("SET note = if_not_exists(sk.leaf, :v)"), ("ok", {}), id="operand-sk"),
+    pytest.param(*update("SET note = sk.x + :n", values=N), error(NOT_IN_ITEM), id="operand-sk-arithmetic"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v)"), index_refused("pk"),
+                 id="operand-pk-local-index-key"),
+    pytest.param(*update("SET note = list_append(lsi1sk.leaf, :l)", values=L), index_refused("lsi1sk"),
+                 id="operand-list-append-index-key"),
+    pytest.param(*update("SET note = :n + lsi1sk.x", values=N), index_refused("lsi1sk"),
+                 id="operand-arithmetic-index-key"),
+    pytest.param(*update("SET note = gz.x + :n", values=N), index_refused("gz"), id="operand-global-index-key"),
+    pytest.param(*transact_update("SET note = if_not_exists(pk.leaf, :v)"), cancelled(INDEX_KEY + "pk"),
+                 id="transact-operand-pk-local-index-key"),
+    pytest.param(*transact_update("SET note = list_append(lsi1sk.leaf, :l)", values=L),
+                 cancelled(INDEX_KEY + "lsi1sk"), id="transact-operand-list-append-index-key"),
+    pytest.param(*transact_update("SET note = :n + lsi1sk.x", values=N), cancelled(INDEX_KEY + "lsi1sk"),
+                 id="transact-operand-arithmetic-index-key"),
+    pytest.param(*transact_update("SET note = gz.x + :n", values=N), cancelled(INDEX_KEY + "gz"),
+                 id="transact-operand-global-index-key"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v), lsi1sk.x = :v"), refused("lsi1sk"),
+                 id="update-path-before-operand"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v) REMOVE gz.leaf"), refused("gz"),
+                 id="update-remove-before-operand"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v)", "attribute_exists(sk.leaf)"), refused("sk"),
+                 id="update-condition-before-operand"),
+    pytest.param(*transact_update("SET note = if_not_exists(pk.leaf, :v)", "attribute_exists(sk.leaf)"),
+                 cancelled(SCALAR + "sk"), id="transact-condition-before-operand"),
+    # The HASH attribute of a vector index's search schema is an index key.
+    pytest.param(*put("attribute_exists(Country.leaf)", item=VECTOR_ITEM, table=VEC), refused("Country"),
+                 id="put-condition-vector-index-key"),
+    pytest.param(*delete("Country.leaf = :v", table=VEC), refused("Country"), id="delete-condition-vector-index-key"),
+    pytest.param(*transact_write(("ConditionCheck", {"TableName": VEC, "Key": KEY,
+                                                     "ConditionExpression": "attribute_exists(Country.leaf)"})),
+                 cancelled(SCALAR + "Country"), id="transact-condition-vector-index-key"),
+    pytest.param(*update("REMOVE Country.leaf", values=None, table=VEC), refused("Country"),
+                 id="update-remove-vector-index-key"),
+    pytest.param(*put("attribute_exists(aaa.leaf) AND attribute_exists(Country.leaf)", item=VECTOR_ITEM, table=VEC),
+                 refused("Country"), id="put-condition-vector-index-name-order"),
+    pytest.param(*update("SET note = if_not_exists(Country.leaf, :v)", table=VEC), index_refused("Country"),
+                 id="operand-vector-index-key"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v)", "attribute_exists(nope)", table=VEC),
+                 ("error", "ConditionalCheckFailedException", "The conditional request failed"),
+                 id="served-operand-pk-not-an-index-key"),
+    pytest.param(*put("attribute_not_exists(Price.leaf)", item=VECTOR_ITEM, table=VEC), ("ok", {}),
+                 id="served-put-condition-inline-filter"),
+    pytest.param(*put("attribute_not_exists(emb.leaf)", item=VECTOR_ITEM, table=VEC), ("ok", {}),
+                 id="served-put-condition-vector-attribute"),
+    pytest.param("get_item", {"TableName": VEC, "Key": KEY, "ProjectionExpression": "Country.leaf",
+                              "ConsistentRead": True}, ("ok", {"Item": {}}), id="served-get-vector-index-key"),
+    pytest.param("search_vectors", {"TableName": VEC, "IndexName": "aa-vix", "SearchVector": VECTOR_ITEM["emb"]["L"],
+                                    "TopK": 1, "SearchConditionExpression": "Country = :c",
+                                    "ExpressionAttributeValues": {":c": {"S": "c"}},
+                                    "ProjectionExpression": "Country.leaf"}, ("ok", {}),
+                 id="served-search-vectors-projection-vector-index-key"),
     # Another fault of the same request.
     pytest.param(*get("pk.leaf, #missing"), error(
         "Invalid ProjectionExpression: An expression attribute name used in the document path is not defined; "
@@ -242,6 +368,20 @@ ROWS = [
     pytest.param(*update("SET lsi1sk.leaf = :v", "attribute_exists(#missing)"), error(
         "1 validation error detected: Invalid ConditionExpression: An expression attribute name used in the "
         "document path is not defined; attribute name: #missing"), id="order-update-undefined-name"),
+    pytest.param(*put("attribute_exists(pk.leaf)", item=SHORT_VECTOR_ITEM, table=VEC), error(VECTOR_SIZE),
+                 id="order-put-vector-size-first"),
+    pytest.param(*put("attribute_exists(pk.leaf)", item={**KEY, "Country": {"N": "1"}}, table=VEC),
+                 error(COUNTRY_TYPE), id="order-put-search-key-type-first"),
+    pytest.param(*update("SET emb = :v3", "attribute_exists(pk.leaf)", values=V3, table=VEC), error(VECTOR_SIZE),
+                 id="order-update-vector-size-first"),
+    pytest.param(*update("SET Country = :n", "attribute_exists(pk.leaf)", values=N, table=VEC),
+                 error(COUNTRY_TYPE), id="order-update-search-key-type-first"),
+    pytest.param(*put("attribute_exists(pk.leaf) OR note = :d", values=D33), refused("pk"),
+                 id="order-put-path-before-value-nesting"),
+    pytest.param(*delete("attribute_exists(pk.leaf) OR note = :d", values=D33), refused("pk"),
+                 id="order-delete-path-before-value-nesting"),
+    pytest.param(*update("SET n2 = :v", "attribute_exists(pk.leaf) OR note = :d", values={**V, **D33}),
+                 refused("pk"), id="order-update-path-before-value-nesting"),
     # Transactions: a ValidationError reason on the item.
     pytest.param(*transact_get({"Key": KEY, "ProjectionExpression": "pk.leaf"}), cancelled(SCALAR + "pk"),
                  id="transact-get-pk"),
@@ -291,6 +431,14 @@ ROWS = [
                  id="transact-earlier-put-index-key-type-first"),
     pytest.param(*transact_write(PATH_CHECK, BAD_PUT), cancelled(SCALAR + "pk", None),
                  id="transact-path-before-later-put-index-key-type"),
+    pytest.param(*transact_write(("Put", {"TableName": VEC, "Item": SHORT_VECTOR_ITEM}),
+                                 ("ConditionCheck", {**PATH_CHECK[1], "TableName": VEC})),
+                 cancelled(VECTOR_SIZE, None), id="transact-earlier-vector-size-first"),
+    pytest.param(*transact_update("SET emb = :v3", "attribute_exists(pk.leaf)", values=V3, table=VEC),
+                 cancelled(VECTOR_SIZE), id="transact-update-vector-size-first"),
+    pytest.param(*transact_write(("Put", {"TableName": VEC, "Item": SHORT_VECTOR_ITEM,
+                                          "ConditionExpression": "attribute_exists(pk.leaf)"})),
+                 cancelled(SCALAR + "pk"), id="transact-put-path-before-own-vector-size"),
     # Served: a path into a key the request does not check.
     pytest.param(*get("lsi1sk.leaf", ConsistentRead=True), ("ok", {"Item": {}}), id="served-get-index-key"),
     pytest.param(*get("lsi2sk[1].leaf", ConsistentRead=True), ("ok", {"Item": {}}), id="served-get-index-key-list"),
@@ -313,57 +461,123 @@ ROWS = [
     pytest.param(*update("SET pk.leaf = :v"), error(
         "One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key"),
         id="table-key-update"),
+    # A Query filter on a key that the Query reads gets another refusal (#489).
+    pytest.param(*query(KeyConditionExpression="pk = :p", FilterExpression="sk.leaf = :v",
+                        ExpressionAttributeValues={**P, **V}), ("other", SCALAR + "sk"),
+                 id="query-filter-read-key-not-this-refusal"),
+    pytest.param("execute_statement", {"Statement": f"SELECT * FROM \"{T}\".\"gsi1\" WHERE pk.leaf = 'x'"},
+                 refused("pk"), id="partiql-select-index-table-key"),
 ]
 
 
-def _fill(value, table: str):
-    """`value` with every `T` replaced by the table name and every `ABSENT` by
-    the name of a table that does not exist, keys included."""
+def _fill(value, names: dict[str, str]):
+    """`value` with each table placeholder of `names` replaced by its table
+    name, and `ABSENT` by the name of a table that does not exist, in keys and
+    inside strings."""
     if isinstance(value, dict):
-        return {_fill(k, table): _fill(v, table) for k, v in value.items()}
+        return {_fill(k, names): _fill(v, names) for k, v in value.items()}
     if isinstance(value, list):
-        return [_fill(v, table) for v in value]
+        return [_fill(v, names) for v in value]
     if isinstance(value, str):
-        return {T: table, ABSENT: f"{table}-absent"}.get(value, value)
+        value = value.replace(ABSENT, f"{names.get(T)}-absent")
+        for placeholder, name in names.items():
+            value = value.replace(placeholder, name)
     return value
+
+
+def _keys(hash_key: str, range_key: str | None = None) -> list[dict]:
+    out = [{"AttributeName": hash_key, "KeyType": "HASH"}]
+    if range_key:
+        out.append({"AttributeName": range_key, "KeyType": "RANGE"})
+    return out
+
+
+def _index(name: str, *key: str) -> dict:
+    return {"IndexName": name, "KeySchema": _keys(*key), "Projection": {"ProjectionType": "ALL"}}
+
+
+def _attributes(**types: str) -> list[dict]:
+    return [{"AttributeName": a, "AttributeType": t} for a, t in types.items()]
+
+
+@pytest.fixture(scope="module")
+def plain_table(dynamodb_client):
+    with scoped_table(dynamodb_client, attribute_definitions=_attributes(pk="S", sk="S"),
+                      key_schema=_keys("pk", "sk")) as name:
+        dynamodb_client.put_item(TableName=name, Item={**KEY, "note": ITEM["note"]})
+        yield name
+
+
+@pytest.fixture(scope="module")
+def vector_table(dynamodb_client):
+    with ExitStack() as stack:
+        try:
+            name = stack.enter_context(scoped_table(
+                dynamodb_client,
+                attribute_definitions=_attributes(pk="S", sk="S", aaa="S", Country="S", Price="N"),
+                key_schema=_keys("pk", "sk"),
+                GlobalSecondaryIndexes=[_index("zz-gsi", "aaa")],
+                VectorIndexes=[{
+                    "IndexName": "aa-vix", "Dimensions": 4, "DistanceFunction": "COSINE",
+                    "VectorAttribute": {"AttributeName": "emb"},
+                    "SearchSchema": [{"AttributeName": "Country", "SearchSchemaElementType": "HASH"},
+                                     {"AttributeName": "Price", "SearchSchemaElementType": "INLINE_FILTER"}],
+                    "Projection": {"ProjectionType": "ALL"},
+                }],
+            ))
+        except ClientError as error:
+            if error.response["Error"]["Message"] != INDEX_NOT_SUPPORTED or expect_vectors():
+                raise
+            pytest.skip("target backend does not support vector indexes")
+        wait_active(name)
+        dynamodb_client.put_item(TableName=name, Item=VECTOR_ITEM)
+        yield name
 
 
 @pytest.fixture(scope="module")
 def table(dynamodb_client):
-    def keys(hash_key: str, range_key: str | None = None) -> list[dict]:
-        out = [{"AttributeName": hash_key, "KeyType": "HASH"}]
-        if range_key:
-            out.append({"AttributeName": range_key, "KeyType": "RANGE"})
-        return out
-
-    def index(name: str, *key: str) -> dict:
-        return {"IndexName": name, "KeySchema": keys(*key), "Projection": {"ProjectionType": "ALL"}}
-
     with scoped_table(
         dynamodb_client,
-        attribute_definitions=[
-            {"AttributeName": a, "AttributeType": "S"}
-            for a in ("pk", "sk", "lsi1sk", "lsi2sk", "la", "gz", "gb")
-        ],
-        key_schema=keys("pk", "sk"),
-        LocalSecondaryIndexes=[index("lsi1", "pk", "lsi1sk"), index("lsi2", "pk", "lsi2sk"),
-                               index("a-lsi", "pk", "la")],
-        GlobalSecondaryIndexes=[index("gsi1", "lsi1sk"), index("gsi2", "lsi1sk", "lsi2sk"),
-                                index("z-gsi", "gz"), index("b-gsi", "gb")],
+        attribute_definitions=_attributes(**dict.fromkeys(("pk", "sk", "lsi1sk", "lsi2sk", "la", "gz", "gb"), "S")),
+        key_schema=_keys("pk", "sk"),
+        LocalSecondaryIndexes=[_index("lsi1", "pk", "lsi1sk"), _index("lsi2", "pk", "lsi2sk"),
+                               _index("a-lsi", "pk", "la")],
+        GlobalSecondaryIndexes=[_index("gsi1", "lsi1sk"), _index("gsi2", "lsi1sk", "lsi2sk"),
+                                _index("z-gsi", "gz"), _index("b-gsi", "gb")],
     ) as name:
         dynamodb_client.put_item(TableName=name, Item=ITEM)
         yield name
 
 
 @pytest.mark.parametrize("operation, request_shape, expected", ROWS)
-def test_document_path_into_key_attribute(dynamodb_client, table, operation, request_shape, expected):
+def test_document_path_into_key_attribute(request, dynamodb_client, operation, request_shape, expected):
+    text = repr(request_shape)
+    names = {p: request.getfixturevalue(f) for p, f in TABLES.items() if p in text}
+    request_shape = _fill(request_shape, names)
+    # BatchGetItem reads its tables in hash map order, so each of its rows is
+    # sent 20 times.
+    for _ in range(20 if operation == "batch_get_item" else 1):
+        _check(dynamodb_client, operation, request_shape, expected)
+
+
+def _check(dynamodb_client, operation: str, request_shape: dict, expected: tuple) -> None:
     kind = expected[0]
+    if operation == "search_vectors":
+        response = signed_post("SearchVectors", request_shape)
+        assert (kind, response.status_code) == ("ok", 200), response.text
+        return
     if kind == "ok":
-        response = getattr(dynamodb_client, operation)(**_fill(request_shape, table))
+        response = getattr(dynamodb_client, operation)(**request_shape)
         assert {k: response.get(k) for k in expected[1]} == expected[1]
         return
+    if kind == "other":
+        try:
+            getattr(dynamodb_client, operation)(**request_shape)
+        except ClientError as raised:
+            assert raised.response["Error"]["Message"] != expected[1]
+        return
     with pytest.raises(ClientError) as raised:
-        getattr(dynamodb_client, operation)(**_fill(request_shape, table))
+        getattr(dynamodb_client, operation)(**request_shape)
     err = raised.value.response
     assert err["ResponseMetadata"]["HTTPStatusCode"] == 400
     if kind == "error":

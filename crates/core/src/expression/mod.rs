@@ -38,8 +38,8 @@ pub use key_condition::{
     key_condition_clause_operands, parse_key_condition, parse_key_condition_with_maps,
 };
 pub use key_paths::{
-    CONDITION_KEY_REFUSAL, deep_path_roots, expression_paths, refuse_read_path_into_key,
-    refuse_write_path_into_key, update_paths,
+    CONDITION_KEY_REFUSAL, deep_path_roots, expression_paths, refuse_operand_path_into_index_key,
+    refuse_read_path_into_key, refuse_write_path_into_key, update_operand_paths, update_paths,
 };
 pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
 pub use parser::{parse_condition, parse_condition_with_depth_limit};

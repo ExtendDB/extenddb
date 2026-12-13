@@ -12,7 +12,8 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    ExpressionMaps, PathElement, UpdateAction, expression_paths, refuse_write_path_into_key,
+    ExpressionMaps, PathElement, UpdateAction, expression_paths,
+    refuse_operand_path_into_index_key, refuse_write_path_into_key, update_operand_paths,
     update_paths,
 };
 use extenddb_core::types::{
@@ -243,19 +244,6 @@ pub(crate) async fn handle_update_item_with(
     // `expression::apply_update_validated`, which every backend applies to the
     // evaluated image and which no expression form can bypass.
 
-    // Amazon DynamoDB enforces the nesting-depth limit on EVERY
-    // ExpressionAttributeValue, condition-only placeholders included: a
-    // 32-level value referenced solely by a ConditionExpression answers the
-    // nesting ValidationException rather than evaluating the condition.
-    // An earlier measurement had condition-only values exempt, and some
-    // regions did behave that way; re-measured 2026-08-24, both us-east-1 and
-    // eu-west-2 apply the limit to the whole map, so the per-placeholder walk
-    // this replaced is gone. A 31-level value still passes and the condition
-    // evaluates normally.
-    if let Some(values) = &input.expression_attribute_values {
-        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
-    }
-
     // Validate that no update action targets a key attribute (REQ-DATA-003)
     validate_no_key_updates(&actions, &key_info, &maps)?;
 
@@ -272,13 +260,41 @@ pub(crate) async fn handle_update_item_with(
         &maps,
     )?;
 
-    // A path into a key attribute in the condition, then in the update
-    // (measured 2026-12-12: `SET note = pk.leaf` with the condition
-    // `lsi1sk.leaf = :v` names lsi1sk).
-    if let Some(ref condition) = condition {
-        refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)?;
+    // A path into a key attribute in the condition, then in the update, then
+    // in a function or arithmetic operand of the update (measured 2026-12-12:
+    // `SET note = pk.leaf` with the condition `lsi1sk.leaf = :v` names
+    // lsi1sk; 2026-12-13: `SET note = if_not_exists(pk.leaf, :v), lsi1sk.x =
+    // :v` names lsi1sk). A vector or search schema fault of a value that the
+    // update assigns comes first (measured 2026-12-13).
+    let path_refusal = condition
+        .iter()
+        .try_for_each(|c| refuse_write_path_into_key(expression_paths(c), &maps, &key_info))
+        .and_then(|()| refuse_write_path_into_key(update_paths(&actions), &maps, &key_info))
+        .and_then(|()| {
+            refuse_operand_path_into_index_key(update_operand_paths(&actions), &maps, &key_info)
+        });
+    if let Err(refusal) = path_refusal {
+        extenddb_core::validation::validate_vector_write(
+            &crate::transact_write_items::assigned_vector_attributes(&actions, &maps),
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+        return Err(refusal);
     }
-    refuse_write_path_into_key(update_paths(&actions), &maps, &key_info)?;
+
+    // Amazon DynamoDB enforces the nesting-depth limit on EVERY
+    // ExpressionAttributeValue, condition-only placeholders included: a
+    // 32-level value referenced solely by a ConditionExpression answers the
+    // nesting ValidationException rather than evaluating the condition.
+    // An earlier measurement had condition-only values exempt, and some
+    // regions did behave that way; re-measured 2026-08-24, both us-east-1 and
+    // eu-west-2 apply the limit to the whole map, so the per-placeholder walk
+    // this replaced is gone. A 31-level value still passes and the condition
+    // evaluates normally. A condition path into a key attribute comes first
+    // (measured 2026-12-13).
+    if let Some(values) = &input.expression_attribute_values {
+        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
+    }
 
     let return_old = matches!(
         input.return_values,

@@ -2125,7 +2125,7 @@ pub fn validate_index_keys(
 
 /// Indexes sorted by name, so the alphabetically-first index that uses a
 /// violating attribute is the one reported.
-pub(crate) fn ordered_indexes<'b, 'a>(indexes: &'b [IndexKeyRef<'a>]) -> Vec<&'b IndexKeyRef<'a>> {
+fn ordered_indexes<'b, 'a>(indexes: &'b [IndexKeyRef<'a>]) -> Vec<&'b IndexKeyRef<'a>> {
     let mut ordered: Vec<&IndexKeyRef<'_>> = indexes.iter().collect();
     ordered.sort_by(|a, b| a.index_name.cmp(b.index_name));
     ordered

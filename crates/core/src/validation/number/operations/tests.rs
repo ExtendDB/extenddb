@@ -639,9 +639,9 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
     // A BatchWriteItem put item holding both a 33-level value and a number
     // the service cannot read answers the nesting message, whichever comes
     // first in the item (measured 2026-10-27, the same on both sends). The
-    // PutItem and DeleteItem condition values answer it too, the order they
-    // answered before this check; the service answered the nesting on one
-    // send and the number on the other there.
+    // PutItem and DeleteItem condition values answer the number: their
+    // nesting is checked after the table lookup. The service answered the
+    // nesting on one send and the number on the other there.
     let batch = |requests: Value| -> BatchWriteItemInput {
         serde_json::from_value(json!({"RequestItems": {"t": requests}})).unwrap()
     };
@@ -654,6 +654,15 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
     }));
     assert_eq!(
         refused(put_item_values(&values)),
+        format!("1 validation error detected: {NUMERIC}: abc")
+    );
+    assert_eq!(
+        refused(single_write_values_nesting(
+            values
+                .expression_attribute_values
+                .iter()
+                .flat_map(HashMap::values)
+        )),
         format!("1 validation error detected: {NESTING}")
     );
 

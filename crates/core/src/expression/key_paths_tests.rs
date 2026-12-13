@@ -5,7 +5,10 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::expression::{parse_condition, parse_projection, parse_update, tokenize};
-use crate::types::{IndexInfo, IndexType, KeyType, Projection, ProjectionType};
+use crate::types::{
+    IndexInfo, IndexType, KeyType, Projection, ProjectionType, SearchSchemaElement,
+    VectorIndexKeyInfo,
+};
 
 fn schema(names: &[&str]) -> Vec<KeySchemaElement> {
     names
@@ -31,10 +34,12 @@ fn index(name: &str, index_type: IndexType, keys: &[&str]) -> IndexInfo {
     }
 }
 
-/// The tables measured on 2026-12-12: `t1` with the indexes `lsi1` (sort key
-/// `lsi1sk`), `lsi2` (`lsi2sk`), `gsi1` (`lsi1sk`) and `gsi2` (`lsi1sk`,
-/// `lsi2sk`); `t3` with `a-lsi` (sort key `la`), `z-gsi` (`gz`) and `b-gsi`
-/// (`gb`), the global ones created in that order.
+/// The tables measured on 2026-12-12 and 2026-12-13: `t1` with the indexes
+/// `lsi1` (sort key `lsi1sk`), `lsi2` (`lsi2sk`), `gsi1` (`lsi1sk`) and
+/// `gsi2` (`lsi1sk`, `lsi2sk`); `t3` with `a-lsi` (sort key `la`), `z-gsi`
+/// (`gz`) and `b-gsi` (`gb`), the global ones created in that order; `vec`
+/// with `zz-gsi` (`aaa`) and the vector index `aa-vix` (search schema
+/// `Country` `HASH`, `Price` `INLINE_FILTER`); `plain` with no index.
 fn table(name: &str) -> TableKeyInfo {
     use IndexType::{Gsi, Lsi};
     let (gsis, lsis) = match name {
@@ -48,16 +53,39 @@ fn table(name: &str) -> TableKeyInfo {
                 index("lsi2", Lsi, &["pk", "lsi2sk"]),
             ],
         ),
-        _ => (
+        "t3" => (
             vec![index("z-gsi", Gsi, &["gz"]), index("b-gsi", Gsi, &["gb"])],
             vec![index("a-lsi", Lsi, &["pk", "la"])],
         ),
+        "vec" => (vec![index("zz-gsi", Gsi, &["aaa"])], Vec::new()),
+        _ => (Vec::new(), Vec::new()),
     };
+    let search = |attribute_name: &str, element_type| SearchSchemaElement {
+        attribute_name: attribute_name.to_owned(),
+        element_type,
+    };
+    let vector_indexes = (name == "vec")
+        .then(|| VectorIndexKeyInfo {
+            index_name: "aa-vix".to_owned(),
+            dimensions: 4,
+            vector_attribute_name: "emb".to_owned(),
+            search_schema: vec![
+                search("Country", SearchSchemaElementType::Hash),
+                search("Price", SearchSchemaElementType::InlineFilter),
+            ],
+            projection: Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            },
+        })
+        .into_iter()
+        .collect();
     TableKeyInfo {
         key_schema: schema(&["pk", "sk"]),
         base_key_schema: schema(&["pk", "sk"]),
         global_secondary_indexes: gsis,
         local_secondary_indexes: lsis,
+        vector_indexes,
         ..TableKeyInfo::default()
     }
 }
@@ -136,6 +164,16 @@ const WRITE_ROWS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("t3", "SET gz.leaf = :v, la.leaf = :v", Some("la")),
     ("t1", "SET note.leaf = :v", None),
+    ("t1", "SET note = if_not_exists(pk.leaf, :v)", None),
+    ("vec", "attribute_exists(Country.leaf)", Some("Country")),
+    (
+        "vec",
+        "attribute_exists(aaa.leaf) AND attribute_exists(Country.leaf)",
+        Some("Country"),
+    ),
+    ("vec", "REMOVE Country.leaf", Some("Country")),
+    ("vec", "attribute_exists(Price.leaf)", None),
+    ("vec", "attribute_exists(emb.leaf)", None),
 ];
 
 #[test]
@@ -156,6 +194,45 @@ fn write_paths_into_keys_are_refused_with_the_key_the_service_names() {
         let outcome =
             refuse_write_path_into_key(paths.iter().map(Vec::as_slice), &maps(), &table(name));
         assert_eq!(message(outcome), refusal(*key), "{name}: {text}");
+    }
+}
+
+/// An update with a path inside a function or arithmetic operand, and the
+/// index key that the refusal names, by the rule measured on `DynamoDB` on
+/// 2026-12-13. `None` stands for no such refusal.
+const OPERAND_ROWS: &[(&str, &str, Option<&str>)] = &[
+    ("plain", "SET note = if_not_exists(pk.leaf, :v)", None),
+    ("plain", "SET note = pk.x + :n", None),
+    ("t1", "SET note = if_not_exists(sk.leaf, :v)", None),
+    ("t1", "SET note = sk.x + :n", None),
+    ("t1", "SET note = list_append(sk.x, :l)", None),
+    ("t1", "SET note = if_not_exists(pk.leaf, :v)", Some("pk")),
+    (
+        "t1",
+        "SET note = list_append(lsi1sk.leaf, :l)",
+        Some("lsi1sk"),
+    ),
+    ("t1", "SET note = :n + lsi1sk.x", Some("lsi1sk")),
+    ("t1", "SET note = lsi1sk.leaf", None),
+    ("t3", "SET note = gz.x + :n", Some("gz")),
+    (
+        "vec",
+        "SET note = if_not_exists(Country.leaf, :v)",
+        Some("Country"),
+    ),
+];
+
+#[test]
+fn operand_paths_into_index_keys_are_refused_with_the_index_key_text() {
+    for (name, text, key) in OPERAND_ROWS {
+        let actions = parse_update(&tokenize(text).unwrap()).unwrap();
+        let outcome = refuse_operand_path_into_index_key(
+            update_operand_paths(&actions),
+            &maps(),
+            &table(name),
+        );
+        let expected = key.map(|key| format!("{INDEX_KEY_REFUSAL}{key}"));
+        assert_eq!(message(outcome), expected, "{name}: {text}");
     }
 }
 

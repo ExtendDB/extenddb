@@ -99,15 +99,18 @@ pub fn delete_item_key(input: &DeleteItemInput) -> Result<(), DynamoDbError> {
     item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)
 }
 
-/// Refuse `DeleteItem` `ExpressionAttributeValues` holding a value nested too
-/// deep or a number the service cannot read, whether or not an expression
-/// reads the value.
+/// Refuse `DeleteItem` `ExpressionAttributeValues` holding a number the
+/// service cannot read, whether or not an expression reads the value.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn delete_item_values(input: &DeleteItemInput) -> Result<(), DynamoDbError> {
-    values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
+    value_numbers(
+        EmptyText::WithColon,
+        input.expression_attribute_values.as_ref(),
+    )
+    .map_err(single_write)
 }
 
 /// Refuse an `UpdateItem` key holding a number the service cannot read.
@@ -119,15 +122,33 @@ pub fn update_item_key(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
     item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)
 }
 
-/// Refuse `PutItem` `ExpressionAttributeValues` holding a value nested too
-/// deep or a number the service cannot read, whether or not an expression
-/// reads the value.
+/// Refuse `PutItem` `ExpressionAttributeValues` holding a number the service
+/// cannot read, whether or not an expression reads the value.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn put_item_values(input: &PutItemInput) -> Result<(), DynamoDbError> {
-    values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
+    value_numbers(
+        EmptyText::WithColon,
+        input.expression_attribute_values.as_ref(),
+    )
+    .map_err(single_write)
+}
+
+/// Refuse `PutItem` or `DeleteItem` `ExpressionAttributeValues` holding a
+/// value nested too deep, whether or not an expression reads the value. The
+/// handlers run this after a condition path into a key attribute (measured
+/// 2026-12-13).
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the service's text.
+pub fn single_write_values_nesting<'a>(
+    values: impl IntoIterator<Item = &'a AttributeValue>,
+) -> Result<(), DynamoDbError> {
+    crate::validation::validate_attribute_values_nesting_depth(values)
+        .map_err(|err| single_write(message(err)))
 }
 
 /// Refuse a legacy `Expected` map of `PutItem`, `DeleteItem` or `UpdateItem`
@@ -405,20 +426,6 @@ fn collect_numbers<'a>(value: &'a AttributeValue, numbers: &mut Vec<&'a str>) {
         AttributeValue::M(map) => map.values().for_each(|v| collect_numbers(v, numbers)),
         _ => {}
     }
-}
-
-/// The first fault in an `ExpressionAttributeValues` map: a value nested too
-/// deep, then a number the service cannot read. That is the order `PutItem`
-/// and `DeleteItem` answered before these checks; the service answered the
-/// nesting on one send and the number on the other (measured 2026-10-27).
-fn values_nesting_then_numbers(
-    values: Option<&HashMap<String, AttributeValue>>,
-) -> Result<(), String> {
-    let Some(values) = values else {
-        return Ok(());
-    };
-    crate::validation::validate_attribute_values_nesting_depth(values.values()).map_err(message)?;
-    value_numbers(EmptyText::WithColon, Some(values))
 }
 
 /// The first number in `item` the service cannot read, as its message.

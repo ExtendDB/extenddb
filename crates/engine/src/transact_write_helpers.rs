@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     ExpressionMaps, PathElement, UpdateAction, collect_value_placeholders, expression_paths,
-    refuse_write_path_into_key, update_paths,
+    refuse_operand_path_into_index_key, refuse_write_path_into_key, update_operand_paths,
+    update_paths,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
@@ -300,7 +301,9 @@ impl PreparedOp {
 
     /// The per-item cancellation reason for a path into a key attribute in
     /// the item's expressions, or `None`. An `Update`'s update is checked
-    /// before its condition (measured 2026-12-12).
+    /// before its condition (measured 2026-12-12), and the function and
+    /// arithmetic operands of its update after the condition (measured
+    /// 2026-12-13).
     fn key_path_reason(&self) -> Option<CancellationReason> {
         let (condition, maps, actions) = match self {
             Self::Put {
@@ -324,6 +327,9 @@ impl PreparedOp {
             .and_then(|()| {
                 let paths = condition.into_iter().flat_map(expression_paths);
                 refuse_write_path_into_key(paths, maps, key_info)
+            })
+            .and_then(|()| {
+                refuse_operand_path_into_index_key(update_operand_paths(actions), maps, key_info)
             })
             .err()
             .map(|e| CancellationReason::validation_error(e.to_string()))
@@ -368,9 +374,11 @@ impl PreparedOp {
 /// each returned as the cancellation reasons of the transaction (the failing
 /// item's reason, `None` for every other item), then an empty key value,
 /// returned as a top-level `ValidationException`. An index key that an item
-/// supplies with the wrong type comes before the paths of every later item,
-/// and an `Update`'s before its own paths. The storage layer reports it, so
-/// the pass checks no path from that item on (measured 2026-12-12).
+/// supplies with the wrong type, or a vector or search schema fault of the
+/// item, comes before the paths of every later item, and an `Update`'s before
+/// its own paths. A `Put` reports its own paths first. A later pass reports
+/// these faults, so the pass checks no path of a later item (measured
+/// 2026-12-12 and 2026-12-13).
 pub(crate) fn key_pass_failure(
     prepared: &[PreparedOp],
     limits: &LimitsConfig,
@@ -378,9 +386,12 @@ pub(crate) fn key_pass_failure(
     let mut check_paths = true;
     for (index, op) in prepared.iter().enumerate() {
         let bad_index_key = check_paths && op.supplies_bad_index_key();
+        let bad_vector =
+            check_paths && crate::transact_write_items::vector_write_check(op).is_err();
         let path_reason = || {
-            let update_fault_first = bad_index_key && matches!(op, PreparedOp::Update { .. });
-            (check_paths && !update_fault_first)
+            let own_fault_first =
+                (bad_index_key || bad_vector) && matches!(op, PreparedOp::Update { .. });
+            (check_paths && !own_fault_first)
                 .then(|| op.key_path_reason())
                 .flatten()
         };
@@ -402,7 +413,7 @@ pub(crate) fn key_pass_failure(
             ));
         }
         op.validate_key_value_not_empty()?;
-        check_paths &= !bad_index_key;
+        check_paths &= !(bad_index_key || bad_vector);
     }
     Ok(None)
 }

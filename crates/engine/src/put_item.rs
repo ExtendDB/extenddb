@@ -131,11 +131,10 @@ pub async fn handle_put_item(
         ],
         &[("ConditionExpression", has_expression)],
     )?;
-    // The ExpressionAttributeValues follow the mixed-parameter check and
-    // precede the other expression checks and the table lookup (measured
-    // 2026-10-27). A value nested too deep comes ahead of a malformed number,
-    // as before this check; the service answered either on two sends.
-    // The later nesting check repeats this one and cannot fail after it.
+    // The numbers of the ExpressionAttributeValues follow the mixed-parameter
+    // check and precede the other expression checks and the table lookup
+    // (measured 2026-10-27). Their nesting is checked after a condition path
+    // into a key attribute, below.
     extenddb_core::validation::number::operations::put_item_values(&input)?;
     // A legacy Expected value's number is read ahead of the condition
     // (measured 2026-11-11).
@@ -208,12 +207,19 @@ pub async fn handle_put_item(
         &key_info.attribute_definitions,
     )?;
 
-    // A condition path into a key attribute comes after the item's index key
-    // checks, which the storage layer runs (measured 2026-12-12).
+    // A condition path into a key attribute comes after the vector and
+    // search schema checks and the item's index key checks, which the storage
+    // layer runs, and before the nesting of the ExpressionAttributeValues
+    // (measured 2026-12-12 and 2026-12-13).
     if let Some(ref condition) = condition
         && let Err(refusal) =
             refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)
     {
+        extenddb_core::validation::validate_vector_write(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
         extenddb_core::validation::validate_index_keys(
             &input.item,
             &extenddb_core::validation::index_key_refs(&key_info),
@@ -229,9 +235,12 @@ pub async fn handle_put_item(
     // alike, while 31 levels is accepted. TransactWriteItems deliberately does
     // NOT get this check: the same 32-level condition-only value is accepted
     // inside a transaction on every sub-op shape (also measured).
-    if let Some(values) = &input.expression_attribute_values {
-        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
-    }
+    extenddb_core::validation::number::operations::single_write_values_nesting(
+        input
+            .expression_attribute_values
+            .iter()
+            .flat_map(std::collections::HashMap::values),
+    )?;
 
     extenddb_core::validation::validate_vector_write(
         &input.item,
