@@ -22,6 +22,9 @@ Create:
   in AttributeDefinitions`` listing every key of that schema and every
   definition. The service checks an index's definitions before its shape, and
   ExtendDB checks every shape first. No row here has both faults in one index.
+- A GSI key schema that names one attribute in two elements answers ``The
+  KeySchema contains multiple key attributes with the same name`` (#1509)
+  before that listing (measured 2026-12-13), so no listing repeats a key.
 
 The service lists both in the order of a Java HashMap, which
 crates/core/src/validation/key_definitions.rs models, so the rows compare the
@@ -49,6 +52,7 @@ from conftest import scoped_table
 NEVER_CREATED = "never-created-key-definitions"
 INVALID = "Invalid KeySchema: Some index key attribute have no definition"
 SAME_NAME = "Both the Hash Key and the Range Key element in the KeySchema have the same name"
+REPEATED = "The KeySchema contains multiple key attributes with the same name"
 
 
 def listed(keys: str, names: str) -> str:
@@ -167,6 +171,11 @@ CREATE_TABLE = [
      listed("l, pk", "sk, pk, g")),
     ("first_gsi_first", "pk:S g:S h:S", keys("pk:HASH"), [keys("g:HASH r:RANGE"), keys("h:HASH q:RANGE")], [],
      listed("r, g", "h, pk, g")),
+    # A GSI that names its undefined key twice gets the #1509 sentence, not
+    # the listing (measured 2026-12-13).
+    ("gsi_repeated_key_before_listing", "pk:S x:S y:S", keys("pk:HASH"), [keys("g:HASH g:HASH")], [], REPEATED),
+    ("gsi_repeated_key_of_three_before_listing", "pk:S x:S y:S z:S", keys("pk:HASH"),
+     [keys("g:HASH g:HASH g:RANGE")], [], REPEATED),
     # A name defined twice, naming the name whose second definition comes first.
     ("duplicate_table_key", "pk:S pk:S", keys("pk:HASH"), [], [], "Attribute Name is duplicated: pk"),
     ("duplicate_two_types", "pk:S pk:N", keys("pk:HASH"), [], [], "Attribute Name is duplicated: pk"),

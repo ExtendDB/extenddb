@@ -314,6 +314,28 @@ mod tests {
                     vec!["x", "y"],
                     sentence(),
                 ),
+                // A GSI key `g` named twice and not defined answers the rule
+                // before the listing of `key_definitions.rs` (measured
+                // 2026-12-13).
+                row(
+                    "gsi_g_twice_undefined",
+                    pk(),
+                    gsi_g(),
+                    vec![],
+                    vec!["pk", "x", "y"],
+                    sentence(),
+                ),
+                row(
+                    "gsi_g_twice_then_range_undefined",
+                    pk(),
+                    vec![(
+                        "gsi1509",
+                        json!([key("g", "HASH"), key("g", "HASH"), key("g", "RANGE")]),
+                    )],
+                    vec![],
+                    vec!["pk", "x", "y", "z"],
+                    sentence(),
+                ),
                 // A GSI that repeats a name answers before its shape checks.
                 row(
                     "gsi_range_twice",

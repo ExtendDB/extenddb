@@ -28,6 +28,12 @@
 //! (measured 2026-11-25), so a request with both faults in one index gets the
 //! shape sentence here. A restore runs `CreateTable`'s checks without rules 1
 //! and 3, which earlier releases did not apply (`validate_recorded_table`).
+//!
+//! A key schema that names one attribute in two elements gets `The KeySchema
+//! contains multiple key attributes with the same name`
+//! (`key_attribute_names.rs`, #1509) after rule 1 of that key schema and
+//! before rule 4. On an `UpdateTable` GSI `Create` it also comes before rule
+//! 3 (measured 2026-11-25 and 2026-12-13).
 
 use std::collections::HashSet;
 
@@ -160,8 +166,12 @@ pub fn presized_buckets(n: usize) -> usize {
 /// that holds eight or more names takes another while the table has fewer
 /// than 64 buckets. The names come out bucket by bucket, in insertion order
 /// within a bucket (measured 2026-11-25, with lists of up to 21 names and up
-/// to ten names in one bucket). A repeated name keeps its first position, as
-/// `HashMap::put` does. No measured list repeats a name.
+/// to ten names in one bucket). A name is listed each time it appears. No
+/// measured answer lists a name twice: the service refuses a key schema that
+/// names one attribute twice, and a name defined twice, with their own
+/// sentences first (measured 2026-11-25 and 2026-12-13). Here a `CreateTable`
+/// index whose HASH and RANGE elements name one undefined attribute still
+/// reaches the listing (#1073).
 ///
 /// Not modelled: a bucket that holds eight or more names and takes another
 /// while the table has 64 or more buckets. `HashMap` turns that bucket into a
@@ -171,12 +181,8 @@ pub fn presized_buckets(n: usize) -> usize {
 /// one for 13 with 32 (measured 2026-11-25).
 fn listed<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Vec<&'a str> {
     let mut buckets = presized_buckets(names.len());
-    let mut seen = HashSet::new();
     let mut entries: Vec<(&str, usize)> = Vec::new();
     for name in names {
-        if !seen.insert(name) {
-            continue;
-        }
         let spread = spread_hash(name) as usize;
         let mask = buckets - 1;
         let crowded = buckets < 64
