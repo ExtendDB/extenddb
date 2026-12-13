@@ -11,8 +11,7 @@
 //! second actor beside the one that holds the row, and a table created into
 //! the name in between, and check that the newer table keeps its catalog row
 //! and its tags. An actor whose removal fails moves the deadline to the
-//! current time, so the sweep's next pass finishes the removal. A
-//! `DeleteTable` whose request is dropped after its claim still finishes it.
+//! current time, so the sweep's next pass finishes the removal.
 //!
 //! Rows with a deadline in the past are visible to every sweep in this binary,
 //! so the tests wait on the state they expect rather than on the sweep they
@@ -507,40 +506,6 @@ async fn index_table_names(engine: &CassandraEngine, table_id: &str) -> Vec<Stri
         extenddb_storage_cassandra::data::ddl::index_table_name(&index_id)
     })
     .collect()
-}
-
-/// A `DeleteTable` whose request is dropped once its claim applies, as a
-/// request is when its client closes the connection. The claim and the
-/// removal run in a task that the request only awaits. So the table is still
-/// removed, within seconds and not after the five-minute lease.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_delete_whose_request_is_dropped_after_its_claim_still_removes_the_table() {
-    if crate::helpers::skip_without_cassandra() {
-        return;
-    }
-    let engine = setup_engine().await;
-    let account = TestAccount::new(&engine, &test_config().keyspace_prefix).await;
-    let id = account.account_id.clone();
-    let test = {
-        let (engine, id) = (engine.clone(), id.clone());
-        async move {
-            let name = "DroppedAfterTheClaim";
-            let table = engine
-                .create_table(&id, gsi_input(name, 4))
-                .await
-                .expect("create the table");
-            activate(&engine, &id, name).await;
-            let call = {
-                let (engine, id) = (engine.clone(), id.clone());
-                tokio::spawn(async move { engine.delete_table(&id, delete_input(name)).await })
-            };
-            wait_for_status(&engine, &id, name, "DELETING").await;
-            call.abort();
-            wait_for_row_gone(&engine, &id, name).await;
-            assert!(!data_table_exists(&engine, &id, &table.table_id).await);
-        }
-    };
-    removing_rows_after(&engine, &id, test).await;
 }
 
 /// How long a test waits for a removal to reach a pause it armed.

@@ -8,6 +8,6 @@
 
 DynamoDB answered 500 `InternalServerError` for an index of a deleted table, and for the table, from 3 s before to about 21 s after `DescribeTable` stopped finding it, and `ResourceNotFoundException` after that (us-east-1, 2026-12-09, two tables). ExtendDB answers `ResourceNotFoundException` at once.
 
-On Cassandra, a read during a `DeleteTable` can still answer the index refusal. `DeleteTable` there removes the index rows before the table row. This stops when `DeleteTable` marks the table before it removes the rows (#598).
+On Cassandra, `DeleteTable` marks the table `DELETING` before it removes the index rows (#598).
 
 **Who is affected.** A client that reads `The table does not have the specified index` as the sign that a table was deleted or created again gets `ResourceNotFoundException` or the answer of the new table. No catalog migration or configuration change is required.
