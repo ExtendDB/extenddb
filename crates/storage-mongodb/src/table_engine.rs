@@ -1043,9 +1043,10 @@ impl MongoEngine {
         // An index Delete naming no index of the table, or a Create naming
         // one, is refused before the first write, in the order of the index
         // loop below. This backend has no transaction around UpdateTable, so
-        // a refusal in that loop would leave the table changes written before
-        // it in place. The loop's own refusals remain for an index created or
-        // deleted between this read and its write.
+        // a refusal in that loop leaves the table changes written before it
+        // in place. The loop still refuses an index that another request
+        // creates or deletes between this read and the loop's write, and the
+        // table changes of this request then stay (#2150).
         if let Some(updates) = &input.global_secondary_index_updates {
             let table_id = table_doc
                 .get_str("table_id")

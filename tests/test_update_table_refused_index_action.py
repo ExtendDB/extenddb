@@ -7,7 +7,10 @@ and neither does another index action of the same request.
 
 Measured in us-east-1 on 2026-12-12 on a PAY_PER_REQUEST table keyed on pk,
 with the GSIs GsiOne and GsiTwo on gsiPk and gsiSk: each request twice, the
-same answer both times, and DescribeTable unchanged after each.
+same answer both times, and DescribeTable unchanged after each. The rows added
+on 2026-12-13 were measured the same way, the pay-per-request row on a
+PROVISIONED table of the same shape with 5 and 5 on the table and each GSI.
+The last row runs on ExtendDB only.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ GSI_KEYS = [
 GSI_DEFINITIONS = [
     {"AttributeName": name, "AttributeType": "S"} for name in ("pk", "gsiPk", "gsiSk")
 ]
+FIVE_AND_FIVE = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
 
 
 def _create(name: str) -> dict:
@@ -42,6 +46,9 @@ ONE_INDEX_ACTION = (
     "simultaneously per table"
 )
 ONE_INDEX_ACTION_OTHERWISE = "#1742: ExtendDB answers the refused action, not the limit"
+ONLY_OPERATION_OTHERWISE = (
+    "#2119: ExtendDB answers the missing index, not the only-operation sentence"
+)
 
 # Each row: the members, the service's code and message ({table} is the
 # table's name), and what ExtendDB answers when it refuses with another text.
@@ -82,7 +89,7 @@ REFUSED_INDEX_ACTIONS = {
     "billing-mode": (
         {
             "BillingMode": "PROVISIONED",
-            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5},
+            "ProvisionedThroughput": FIVE_AND_FIVE,
             "GlobalSecondaryIndexUpdates": [DELETE_MISSING_INDEX],
         },
         "ValidationException",
@@ -129,43 +136,107 @@ REFUSED_INDEX_ACTIONS = {
         ONE_INDEX_ACTION,
         ONE_INDEX_ACTION_OTHERWISE,
     ),
+    "deletion-protection": (
+        {
+            "DeletionProtectionEnabled": True,
+            "GlobalSecondaryIndexUpdates": [DELETE_MISSING_INDEX],
+        },
+        "ValidationException",
+        "One or more parameter values were invalid: "
+        "DeletionProtection modification must be the only operation in the request",
+        ONLY_OPERATION_OTHERWISE,
+    ),
+    "table-class": (
+        {
+            "TableClass": "STANDARD_INFREQUENT_ACCESS",
+            "GlobalSecondaryIndexUpdates": [DELETE_MISSING_INDEX],
+        },
+        "ValidationException",
+        "One or more parameter values were invalid: "
+        "TableClass modification must be the only operation in the request",
+        ONLY_OPERATION_OTHERWISE,
+    ),
+    "pay-per-request-on-the-provisioned-table": (
+        {
+            "BillingMode": "PAY_PER_REQUEST",
+            "GlobalSecondaryIndexUpdates": [DELETE_MISSING_INDEX],
+        },
+        "ResourceNotFoundException",
+        MISSING_INDEX,
+        None,
+    ),
+    # Only the code is asserted: the service's message for this row was not
+    # measured. Where the fix is missing, the row deletes GsiTwo, so it stays
+    # the last row of its table.
+    "deletes-of-an-existing-and-a-missing-index": (
+        {
+            "OnDemandThroughput": {"MaxReadRequestUnits": 400, "MaxWriteRequestUnits": 400},
+            "GlobalSecondaryIndexUpdates": [
+                {"Delete": {"IndexName": "GsiTwo"}},
+                DELETE_MISSING_INDEX,
+            ],
+        },
+        "LimitExceededException",
+        None,
+        ONE_INDEX_ACTION_OTHERWISE,
+    ),
 }
 ON_EXTENDDB = not _is_real_dynamodb()
+# The row sent to the PROVISIONED table. The other rows go to the
+# PAY_PER_REQUEST table.
+ON_THE_PROVISIONED_TABLE = {"pay-per-request-on-the-provisioned-table"}
+# The rows that send a Delete of an index the table has.
+DELETES_AN_EXISTING_INDEX = {"deletes-of-an-existing-and-a-missing-index"}
+EXTENDDB_ONLY = pytest.mark.skipif(
+    _is_real_dynamodb(),
+    reason="sends a Delete of an existing index, which this file does not send to the service",
+)
+# Members of a description that can change while the table does not: the
+# service refreshes the item counts and the sizes about every six hours.
+VOLATILE = {"ItemCount", "TableSizeBytes", "IndexSizeBytes"}
 
 
-def _table_settings(desc: dict) -> dict:
-    """The members of a description that the rows above would change."""
-    throughput = desc["ProvisionedThroughput"]
-    return {
-        "BillingMode": desc.get("BillingModeSummary", {}).get("BillingMode"),
-        "ProvisionedThroughput": (
-            throughput["ReadCapacityUnits"],
-            throughput["WriteCapacityUnits"],
-        ),
-        "OnDemandThroughput": desc.get("OnDemandThroughput"),
-        "AttributeDefinitions": sorted(
-            (d["AttributeName"], d["AttributeType"]) for d in desc["AttributeDefinitions"]
-        ),
-        "GlobalSecondaryIndexes": sorted(
-            g["IndexName"] for g in desc.get("GlobalSecondaryIndexes", [])
-        ),
-    }
+def _settled(value):
+    """A description, or a member of one, without its VOLATILE members."""
+    if isinstance(value, dict):
+        return {k: _settled(v) for k, v in value.items() if k not in VOLATILE}
+    if isinstance(value, list):
+        return [_settled(v) for v in value]
+    return value
+
+
+def _marks(row: str, otherwise: str | None = None) -> list:
+    """EXTENDDB_ONLY for a row that deletes an existing index, and a strict
+    xfail on ExtendDB when ExtendDB answers `otherwise`."""
+    marks = [EXTENDDB_ONLY] if row in DELETES_AN_EXISTING_INDEX else []
+    if otherwise:
+        marks.append(pytest.mark.xfail(ON_EXTENDDB, strict=True, reason=otherwise))
+    return marks
 
 
 @pytest.fixture(scope="module")
 def answers(dynamodb_client):
-    """Each row of REFUSED_INDEX_ACTIONS sent once, in order, to one table: the
-    answer, and the table's settings before and after."""
+    """Each row of REFUSED_INDEX_ACTIONS sent once, in order, to its table: the
+    answer, and the table's description before and after. The rows of
+    DELETES_AN_EXISTING_INDEX are sent to ExtendDB only."""
+    gsis = [
+        {"IndexName": name, "KeySchema": GSI_KEYS, "Projection": {"ProjectionType": "ALL"}}
+        for name in ("GsiOne", "GsiTwo")
+    ]
     with scoped_table(
+        dynamodb_client, attribute_definitions=GSI_DEFINITIONS, GlobalSecondaryIndexes=gsis
+    ) as on_demand, scoped_table(
         dynamodb_client,
         attribute_definitions=GSI_DEFINITIONS,
-        GlobalSecondaryIndexes=[
-            {"IndexName": name, "KeySchema": GSI_KEYS, "Projection": {"ProjectionType": "ALL"}}
-            for name in ("GsiOne", "GsiTwo")
-        ],
-    ) as table:
+        BillingMode="PROVISIONED",
+        ProvisionedThroughput=FIVE_AND_FIVE,
+        GlobalSecondaryIndexes=[dict(gsi, ProvisionedThroughput=FIVE_AND_FIVE) for gsi in gsis],
+    ) as provisioned:
         recorded = {}
         for row, (members, _code, _message, _otherwise) in REFUSED_INDEX_ACTIONS.items():
+            if row in DELETES_AN_EXISTING_INDEX and not ON_EXTENDDB:
+                continue
+            table = provisioned if row in ON_THE_PROVISIONED_TABLE else on_demand
             before = dynamodb_client.describe_table(TableName=table)["Table"]
             try:
                 dynamodb_client.update_table(TableName=table, **members)
@@ -178,11 +249,13 @@ def answers(dynamodb_client):
                 )
             wait_for_active(dynamodb_client, table)
             after = dynamodb_client.describe_table(TableName=table)["Table"]
-            recorded[row] = (answer, _table_settings(before), _table_settings(after), table)
+            recorded[row] = (answer, _settled(before), _settled(after), table)
         yield recorded
 
 
-@pytest.mark.parametrize("row", list(REFUSED_INDEX_ACTIONS))
+@pytest.mark.parametrize(
+    "row", [pytest.param(row, marks=_marks(row)) for row in REFUSED_INDEX_ACTIONS]
+)
 def test_the_refused_request_changes_nothing(answers, row):
     answer, before, after, _table = answers[row]
     assert answer[0] == 400, answer
@@ -192,16 +265,13 @@ def test_the_refused_request_changes_nothing(answers, row):
 @pytest.mark.parametrize(
     "row",
     [
-        pytest.param(
-            row,
-            marks=pytest.mark.xfail(ON_EXTENDDB, strict=True, reason=otherwise)
-            if otherwise
-            else (),
-        )
+        pytest.param(row, marks=_marks(row, otherwise))
         for row, (_members, _code, _message, otherwise) in REFUSED_INDEX_ACTIONS.items()
     ],
 )
 def test_the_answer_is_the_services(answers, row):
     answer, _before, _after, table = answers[row]
     _members, code, message, _otherwise = REFUSED_INDEX_ACTIONS[row]
-    assert answer == (400, code, message.format(table=table))
+    assert answer[:2] == (400, code), answer
+    if message is not None:
+        assert answer[2] == message.format(table=table)
