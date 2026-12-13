@@ -14,10 +14,11 @@ use crate::types::KeySchemaElement;
 pub const DUPLICATE_KEY_ATTRIBUTE: &str =
     "The KeySchema contains multiple key attributes with the same name";
 
-/// The sentence the service answers when a key schema that names one
-/// attribute twice has more elements than the request has attribute
-/// definitions. Measured by a reviewer on 2026-12-08 for a table key schema,
-/// a GSI key schema and an `UpdateTable` index `Create`.
+/// The sentence the service answers when a key schema has more elements than
+/// the request has attribute definitions (rule 1 of `key_definitions.rs`),
+/// also when the schema names one attribute twice. Measured by a reviewer on
+/// 2026-12-08 for such a table key schema, GSI key schema and `UpdateTable`
+/// index `Create`.
 pub const TOO_FEW_DEFINITIONS: &str =
     "Invalid KeySchema: Some index key attribute have no definition";
 
@@ -58,27 +59,6 @@ pub fn validate_distinct_key_attributes(
         ));
     }
     Ok(())
-}
-
-/// [`validate_distinct_key_attributes`] for a table, a GSI or an `UpdateTable`
-/// index `Create`: a schema that repeats a name and has more elements than
-/// the request has attribute definitions is answered with
-/// [`TOO_FEW_DEFINITIONS`] first.
-///
-/// # Errors
-///
-/// `ValidationException` with [`TOO_FEW_DEFINITIONS`] or
-/// [`DUPLICATE_KEY_ATTRIBUTE`].
-pub fn validate_distinct_key_attributes_defined(
-    key_schema: &[KeySchemaElement],
-    definition_count: usize,
-) -> Result<(), DynamoDbError> {
-    if repeats_a_key_attribute(key_schema) && key_schema.len() > definition_count {
-        return Err(DynamoDbError::ValidationException(
-            TOO_FEW_DEFINITIONS.to_owned(),
-        ));
-    }
-    validate_distinct_key_attributes(key_schema)
 }
 
 #[cfg(test)]

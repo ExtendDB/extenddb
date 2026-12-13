@@ -14,7 +14,7 @@ pub mod warm_throughput;
 
 pub use key_attribute_names::{
     DUPLICATE_KEY_ATTRIBUTE, TOO_FEW_DEFINITIONS, repeats_a_key_attribute,
-    validate_distinct_key_attributes, validate_distinct_key_attributes_defined,
+    validate_distinct_key_attributes,
 };
 pub use key_definitions::{
     keys_not_defined, presized_buckets, spread_hash, validate_definition_count,
@@ -962,11 +962,9 @@ fn validate_key_schema(
     if allow_multipart {
         validate_multipart_key_schema(&input.key_schema, "table")?;
     }
+    // The definition count of this key schema ran before this function.
     if refuse_repeated_key_attribute {
-        validate_distinct_key_attributes_defined(
-            &input.key_schema,
-            input.attribute_definitions.len(),
-        )?;
+        validate_distinct_key_attributes(&input.key_schema)?;
     }
     if !allow_multipart
         && input
@@ -1058,10 +1056,8 @@ fn validate_gsi_key_schema_list(
         if refuse_repeated_key_attribute && repeats_a_key_attribute(&gsi.key_schema) {
             validate_gsi_provisioned_throughput(input)?;
             validate_table_key_definitions(input)?;
-            validate_distinct_key_attributes_defined(
-                &gsi.key_schema,
-                input.attribute_definitions.len(),
-            )?;
+            validate_definition_count(&gsi.key_schema, &input.attribute_definitions)?;
+            validate_distinct_key_attributes(&gsi.key_schema)?;
         }
         if gsi.key_schema.is_empty() {
             return Err(DynamoDbError::ValidationException(format!(

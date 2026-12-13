@@ -31,12 +31,9 @@
 
 use std::collections::HashSet;
 
+use super::TOO_FEW_DEFINITIONS;
 use crate::error::DynamoDbError;
 use crate::types::{AttributeDefinition, KeySchemaElement};
-
-/// Rule 1's sentence.
-const KEY_SCHEMA_WITHOUT_DEFINITION: &str =
-    "Invalid KeySchema: Some index key attribute have no definition";
 
 /// Rule 1: refuse a key schema with more keys than `defs` has entries.
 ///
@@ -50,7 +47,7 @@ pub fn validate_definition_count(
 ) -> Result<(), DynamoDbError> {
     if defs.len() < key_schema.len() {
         return Err(DynamoDbError::ValidationException(
-            KEY_SCHEMA_WITHOUT_DEFINITION.to_owned(),
+            TOO_FEW_DEFINITIONS.to_owned(),
         ));
     }
     Ok(())
