@@ -173,12 +173,12 @@ On every backend, run one ExtendDB server for each catalog. Only SQLite enforces
 
 ## GitHub Actions
 
-This repository is also a GitHub Action. Release tags up to v1.1.0 have no `action.yml`. CHANGELOG.md names the first release that has the action, under Features. The action starts the dev server of its own release on 127.0.0.1, with memory storage, on Linux and macOS runners (x64 and arm64) and on x64 Windows runners. The server runs until the job ends:
+This repository is also a GitHub Action. Release tags up to v1.1.0 have no `action.yml`. Until a release carries it, use the commit SHA of a main commit that has `action.yml`. The action starts the dev server of its own release on 127.0.0.1, with memory storage, on Linux and macOS runners (x64 and arm64) and on x64 Windows runners. The server runs until the job ends:
 
 ```yaml
 steps:
   - uses: actions/checkout@<commit SHA>
-  - uses: ExtendDB/extenddb@<release tag that has action.yml, or its commit SHA>
+  - uses: ExtendDB/extenddb@<release tag or commit SHA that has action.yml>
   - run: pytest
 ```
 
