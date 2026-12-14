@@ -328,3 +328,21 @@ def test_other_operands_are_evaluated(dynamodb_client, table, expr, values, coun
     _, params = scan(expr, values=values)
     response = dynamodb_client.scan(TableName=table, ConsistentRead=True, **params)
     assert (response["Count"], response["ScannedCount"]) == (count, 1)
+
+
+def test_a_key_condition_over_the_operator_cap_names_reversed_bounds(
+    dynamodb_client, unique_table_name
+):
+    # 303 operators. The service names the bounds, not the count, and does so
+    # before the table lookup: no table carries the name.
+    with pytest.raises(ClientError) as exc:
+        dynamodb_client.query(
+            TableName=unique_table_name,
+            KeyConditionExpression="pk = :k AND sk BETWEEN :hi AND :lo"
+            + " AND pk = :k" * 150,
+            ExpressionAttributeValues={":k": {"S": "k"}, **BOUNDS},
+        )
+    response = exc.value.response
+    assert response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert response["Error"]["Code"] == "ValidationException"
+    assert response["Error"]["Message"] == "Invalid KeyConditionExpression: " + ORDER
