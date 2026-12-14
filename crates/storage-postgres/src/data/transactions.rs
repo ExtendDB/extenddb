@@ -803,9 +803,15 @@ async fn execute_transact_write_op(
                 .map_err(|e| {
                     TxnOpError::Cancel(CancellationReason::index_key_empty_abort(e.to_string()))
                 })?;
-                validation::validate_index_key_sizes_after_update(&item, &idx_refs).map_err(
-                    |e| TxnOpError::Cancel(CancellationReason::key_type_mismatch(e.to_string())),
-                )?;
+                // An update that writes nothing is served whatever the item
+                // holds.
+                if validation::update_writes_item(actions, base.is_some()) {
+                    validation::validate_index_key_sizes_after_update(&item, &idx_refs).map_err(
+                        |e| {
+                            TxnOpError::Cancel(CancellationReason::key_type_mismatch(e.to_string()))
+                        },
+                    )?;
+                }
                 // An index key this backend cannot store, computed by the
                 // update.
                 if refuse_nul_index_keys(&item, indexes).is_err() {
