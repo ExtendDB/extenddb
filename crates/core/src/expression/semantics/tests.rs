@@ -526,9 +526,9 @@ fn condition_operand_counts_and_types() {
 // us-east-1, 2026-12-12 and 2026-12-14, each sent twice: a first operand that
 // is a document path repeated among the other operands once each `#name` is
 // resolved, after the operands, their types, the operand count and the
-// position of a function, in written order with two BETWEEN value bounds out
-// of order. A value, a call, a prefix and a repeat among the other operands
-// are evaluated.
+// position of a function, in written order with two BETWEEN value bounds of
+// two types or out of order. A value, a call, a prefix and a repeat among the
+// other operands are evaluated.
 #[test]
 fn repeated_first_operand() {
     let m = maps(
@@ -538,6 +538,7 @@ fn repeated_first_operand() {
             (":t", AttributeValue::Bool(true)),
             (":hi", AttributeValue::N("9".to_owned())),
             (":lo", n()),
+            (":s", AttributeValue::S("z".to_owned())),
         ],
     );
     let repeat = |op: &str, path: &str| {
@@ -595,6 +596,12 @@ fn repeated_first_operand() {
         ("score BETWEEN :hi AND :lo AND a = a", order.clone()),
         ("score BETWEEN :hi AND :lo OR a = a", order.clone()),
         ("score BETWEEN :hi AND :lo AND b = :zz", order.clone()),
+        (
+            "score BETWEEN :s AND :lo AND a = a",
+            format!(
+                "{C}The BETWEEN operator requires same data type for lower and upper bounds; lower bound operand: AttributeValue: {{S:z}}, upper bound operand: AttributeValue: {{N:1}}"
+            ),
+        ),
         ("a = a AND score BETWEEN :hi AND :lo", repeat("=", "[a]")),
         ("size(a) = size(a)", "OK".to_owned()),
         ("contains(:v, :v)", "OK".to_owned()),

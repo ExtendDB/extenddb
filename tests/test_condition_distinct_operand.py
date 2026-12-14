@@ -11,15 +11,15 @@ operator and the path's steps (``[m, child, [1]]``). A Scan or Query filter
 gets ``Invalid FilterExpression:``, PutItem, DeleteItem and UpdateItem
 ``1 validation error detected: Invalid ConditionExpression:`` and
 TransactWriteItems ``Invalid ConditionExpression:``. The first fault in the
-written order is the one reported: a BETWEEN with two value bounds out of
-order, written before the repeat, gets the bounds refusal. An undefined value
-or an operand type of the same node comes first, and so do the operand count
-and the position of a function used as an operand. A value or a call is never
-compared, and neither are the other operands with each other. Runs against
-real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and against an
-extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical assertions. The
-expected values were measured on the service in us-east-1 on 2026-12-12 and
-2026-12-14, each request twice.
+written order is the one reported: a BETWEEN with two value bounds of two
+types or out of order, written before the repeat, gets the bounds refusal. An
+undefined value or an operand type of the same node comes first, and so do the
+operand count and the position of a function used as an operand. A value or a
+call is never compared, and neither are the other operands with each other.
+Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
+against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
+assertions. The expected values were measured on the service in us-east-1 on
+2026-12-12 and 2026-12-14, each request twice.
 """
 
 from __future__ import annotations
@@ -59,6 +59,13 @@ ORDER = (
     "The BETWEEN operator requires upper bound to be greater than or equal to "
     "lower bound; lower bound operand: AttributeValue: {N:9}, upper bound "
     "operand: AttributeValue: {N:1}"
+)
+MIXED = "score BETWEEN :s AND :n"
+MIXED_BOUNDS = {":s": {"S": "z"}, ":n": {"N": "1"}}
+TYPES = (
+    "The BETWEEN operator requires same data type for lower and upper bounds; "
+    "lower bound operand: AttributeValue: {S:z}, upper bound operand: "
+    "AttributeValue: {N:1}"
 )
 W = {":w": {"S": "w"}}
 
@@ -123,6 +130,7 @@ REFUSED = [
     (*scan("begins_with(a, a, a)"), FILTER + COUNT.format(fn="begins_with")),
     (*scan("attribute_type(a, a, a)"), FILTER + COUNT.format(fn="attribute_type")),
     (*scan(f"{REVERSED} AND a = a", values=BOUNDS), FILTER + ORDER),
+    (*scan(f"{MIXED} AND a = a", values=MIXED_BOUNDS), FILTER + TYPES),
     (*scan(f"{REVERSED} OR a = a", values=BOUNDS), FILTER + ORDER),
     (*scan(f"{REVERSED} AND b = :zz", values=BOUNDS), FILTER + ORDER),
     (*scan(f"a = a AND {REVERSED}", values=BOUNDS), repeat(FILTER, "=")),
@@ -152,6 +160,15 @@ REFUSED = [
             "ExpressionAttributeValues": BOUNDS,
         },
         WRITE + ORDER,
+    ),
+    (
+        "put_item",
+        {
+            "Item": KEY,
+            "ConditionExpression": f"{MIXED} AND a = a",
+            "ExpressionAttributeValues": MIXED_BOUNDS,
+        },
+        WRITE + TYPES,
     ),
     (
         "put_item",
