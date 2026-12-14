@@ -28,8 +28,8 @@ use extenddb_core::types::{
     DeleteTableInput, DeleteVectorIndexAction, DescribeTableInput, DistanceFunction,
     GlobalSecondaryIndexUpdate, GsiInput, IndexStatus, Item, KeySchemaElement, KeyType, Projection,
     ProjectionType, ProvisionedThroughput, ScalarAttributeType, SearchSchemaElement,
-    SearchSchemaElementType, UpdateTableInput, VectorAttribute, VectorIndexSpecification,
-    VectorIndexUpdate,
+    SearchSchemaElementType, TableStatus, UpdateTableInput, VectorAttribute,
+    VectorIndexSpecification, VectorIndexUpdate,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{
@@ -512,6 +512,119 @@ async fn create_table_records_a_vector_index_as_active_and_echoes_it() {
     assert_eq!(row.2, 4);
     assert_eq!(row.3, "COSINE");
     assert!(!row.4.is_empty(), "the index id must be assigned");
+
+    s.cleanup().await;
+}
+
+/// `table` as `DescribeTable` reports it (the table's and `vidx`'s status), and
+/// `vidx`'s catalog status. Neither carries a `backfilling` value.
+async fn with_table_states(s: &Scratch, table: &str) -> (TableStatus, IndexStatus, String) {
+    let id = table_id(&s.catalog, table).await;
+    let desc = s
+        .engine
+        .describe_table(
+            ACCOUNT,
+            DescribeTableInput {
+                table_name: table.to_owned(),
+            },
+        )
+        .await
+        .expect("describe the table");
+    let index = &desc.vector_indexes.expect("the index is reported")[0];
+    assert_eq!(index.backfilling, None);
+    let (status, backfilling): (String, Option<bool>) =
+        sqlx::query_as("SELECT index_status, backfilling FROM vector_indexes WHERE table_id = $1")
+            .bind(&id)
+            .fetch_one(&s.catalog)
+            .await
+            .expect("read the vector index row");
+    assert_eq!(backfilling, None);
+    (desc.table_status, index.index_status, status)
+}
+
+/// At a control-plane delay above zero, a vector index created with its table
+/// is CREATING while the table is: in the `CreateTable` answer, in `DescribeTable`
+/// and in its catalog row, as the service reports it (measured in us-east-1 on
+/// 2026-12-12). The stuck-build sweep, at startup and at runtime, leaves it
+/// alone, and the pass that activates the table activates the index with it
+/// and leaves a table that is not due, and its index, CREATING.
+#[tokio::test]
+async fn a_vector_index_created_with_its_table_is_active_with_the_table() {
+    let test = "a_vector_index_created_with_its_table_is_active_with_the_table";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let Some(s) = vector_scratch(test).await else {
+        return;
+    };
+    sqlx::query("UPDATE settings SET value = '60' WHERE key = 'control_plane_delay_seconds'")
+        .execute(&s.catalog)
+        .await
+        .expect("set the control-plane delay");
+
+    let desc = s
+        .engine
+        .create_table(
+            ACCOUNT,
+            create_input("t_with", vec![vector_spec("vidx", 4, Some("pk"))]),
+        )
+        .await
+        .expect("create a table with a vector index");
+    let echoed = &desc.vector_indexes.expect("the index is echoed")[0];
+    assert_eq!(
+        (desc.table_status, echoed.index_status, echoed.backfilling),
+        (TableStatus::Creating, IndexStatus::Creating, None)
+    );
+    s.engine
+        .create_table(
+            ACCOUNT,
+            create_input("t_later", vec![vector_spec("vidx", 4, Some("pk"))]),
+        )
+        .await
+        .expect("create a second table with a vector index");
+    let id = table_id(&s.catalog, "t_with").await;
+    let creating = (
+        TableStatus::Creating,
+        IndexStatus::Creating,
+        "CREATING".to_owned(),
+    );
+    assert_eq!(with_table_states(&s, "t_with").await, creating);
+
+    for stale_after in [None, Some(std::time::Duration::from_mins(5))] {
+        let rebuilt =
+            extenddb_storage_postgres::rebuild_stuck_vector_indexes(&s.engine, stale_after)
+                .await
+                .expect("sweep");
+        assert_eq!(rebuilt, 0, "{stale_after:?}: the indexes have no build");
+        assert_eq!(
+            with_table_states(&s, "t_with").await,
+            creating,
+            "{stale_after:?}"
+        );
+    }
+
+    sqlx::query("UPDATE tables SET status_transition_at = NOW() WHERE table_id = $1")
+        .bind(&id)
+        .execute(&s.catalog)
+        .await
+        .expect("make the transition due");
+    s.engine
+        .process_control_plane_transitions()
+        .await
+        .expect("a control-plane pass");
+    assert_eq!(
+        with_table_states(&s, "t_with").await,
+        (
+            TableStatus::Active,
+            IndexStatus::Active,
+            "ACTIVE".to_owned()
+        )
+    );
+    assert_eq!(
+        with_table_states(&s, "t_later").await,
+        creating,
+        "the table that is not due"
+    );
 
     s.cleanup().await;
 }

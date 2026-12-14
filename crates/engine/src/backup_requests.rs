@@ -195,18 +195,28 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
                     "Start of structure or map found where not expected: Limit".to_owned(),
                 )
             })?;
-            if limit < 1 {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "1 validation error detected: Value '{limit}' at 'limit' failed to satisfy \
-                     constraint: Member must have value greater than or equal to 1"
-                )));
-            }
-            if limit > LIST_BACKUPS_MAX_LIMIT {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "1 validation error detected: Value '{limit}' at 'limit' failed to satisfy \
-                     constraint: Member must have value less than or equal to \
-                     {LIST_BACKUPS_MAX_LIMIT}"
-                )));
+            let clause = if limit < 1 {
+                Some(format!(
+                    "Value '{limit}' at 'limit' failed to satisfy constraint: Member must \
+                     have value greater than or equal to 1"
+                ))
+            } else if limit > LIST_BACKUPS_MAX_LIMIT {
+                Some(format!(
+                    "Value '{limit}' at 'limit' failed to satisfy constraint: Member must \
+                     have value less than or equal to {LIST_BACKUPS_MAX_LIMIT}"
+                ))
+            } else {
+                None
+            };
+            if let Some(clause) = clause {
+                // The service lists the `limit` clause and then the
+                // `backupType` one (measured with `BAD` beside `Limit` 0 and
+                // 101, issue #1843). No other member's clause is joined here.
+                let mut clauses = vec![clause];
+                clauses.extend(crate::enum_clauses(body, &[backup_type_field()]));
+                return Err(DynamoDbError::ValidationException(
+                    extenddb_core::error::validation_errors_detected(&clauses),
+                ));
             }
             limit
         }
@@ -362,7 +372,19 @@ impl ListBackupsCursor {
 }
 
 /// `BackupTypeFilter` members (`ListBackupsInput.BackupType`).
-const BACKUP_TYPE_FILTERS: [&str; 4] = ["USER", "SYSTEM", "AWS_BACKUP", "ALL"];
+///
+/// The order is the one DynamoDB lists in the `backupType` refusal text; the
+/// refusal joins the values in this order.
+const BACKUP_TYPE_FILTERS: [&str; 4] = ["ALL", "AWS_BACKUP", "USER", "SYSTEM"];
+
+/// The enum check of `ListBackupsInput.BackupType`.
+fn backup_type_field() -> crate::EnumField<'static> {
+    crate::EnumField {
+        json_name: "BackupType",
+        valid: &BACKUP_TYPE_FILTERS,
+        clause: crate::EnumClause::Named("backupType"),
+    }
+}
 
 /// The `ListBackups` members that narrow the listing, applied before paging
 /// so the cursor and `Limit` count only backups that pass.
@@ -391,14 +413,7 @@ impl ListBackupsFilter {
             // The service model's default.
             None | Some(Value::Null) => Some("USER".to_owned()),
             Some(Value::String(s)) => {
-                crate::validate_enum_fields(
-                    body,
-                    &[crate::EnumField {
-                        json_name: "BackupType",
-                        valid: &BACKUP_TYPE_FILTERS,
-                        clause: crate::EnumClause::Named("backupType"),
-                    }],
-                )?;
+                crate::validate_enum_fields(body, &[backup_type_field()])?;
                 (s != "ALL").then(|| s.clone())
             }
             Some(_) => {

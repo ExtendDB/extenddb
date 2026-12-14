@@ -333,9 +333,9 @@ fn distinct_first_operand<'o>(
         if let Operand::Path(p) = other
             && resolved_path(p, maps) == resolved
         {
-            return Err(format!(
-                "The first operand must be distinct from the remaining operands for this \
-                 operator or function; operator: {operator}, first operand: [{resolved}]"
+            return Err(crate::expression::distinct_first_operand_text(
+                operator,
+                &format!("[{resolved}]"),
             ));
         }
     }
