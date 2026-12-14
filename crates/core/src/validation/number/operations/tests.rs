@@ -639,19 +639,28 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
     // A BatchWriteItem put item holding both a 33-level value and a number
     // the service cannot read answers the nesting message, whichever comes
     // first in the item (measured 2026-10-27, the same on both sends). The
-    // PutItem and DeleteItem condition values answer the number: their
-    // nesting is checked after the table lookup. The service answered the
-    // nesting on one send and the number on the other there.
+    // PutItem and DeleteItem condition values answer it too at 33 wrappers,
+    // the order they answered before this check; the service answered the
+    // nesting on one send and the number on the other there. At 32 wrappers
+    // they answer the number: the handlers check that depth after the table
+    // lookup and a condition path (measured 2026-12-14).
     let batch = |requests: Value| -> BatchWriteItemInput {
         serde_json::from_value(json!({"RequestItems": {"t": requests}})).unwrap()
     };
 
-    let values = put(json!({
-        "TableName": "t",
-        "Item": {"pk": {"S": "a"}},
-        "ConditionExpression": "n = :d OR n = :v",
-        "ExpressionAttributeValues": {":d": deep(33), ":v": {"N": "abc"}},
-    }));
+    let condition = |wrappers| {
+        put(json!({
+            "TableName": "t",
+            "Item": {"pk": {"S": "a"}},
+            "ConditionExpression": "n = :d OR n = :v",
+            "ExpressionAttributeValues": {":d": deep(wrappers), ":v": {"N": "abc"}},
+        }))
+    };
+    assert_eq!(
+        refused(put_item_values(&condition(33))),
+        format!("1 validation error detected: {NESTING}")
+    );
+    let values = condition(32);
     assert_eq!(
         refused(put_item_values(&values)),
         format!("1 validation error detected: {NUMERIC}: abc")

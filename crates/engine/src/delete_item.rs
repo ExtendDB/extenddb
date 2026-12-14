@@ -80,9 +80,11 @@ pub async fn handle_delete_item(
         ],
         &[("ConditionExpression", has_condition)],
     )?;
-    // The numbers in ExpressionAttributeValues follow the mixed-parameter
-    // check and precede the other expression checks (measured 2026-10-27).
-    // Their nesting is checked after a condition path into a key attribute.
+    // A value of 33 wrappers or more and the numbers in
+    // ExpressionAttributeValues follow the mixed-parameter check and precede
+    // the other expression checks (measured 2026-10-27 and 2026-12-14). A
+    // value of 32 wrappers is checked after a condition path into a key
+    // attribute.
     extenddb_core::validation::number::operations::delete_item_values(&input)?;
     // A legacy Expected value's number is read ahead of the condition
     // (measured 2026-11-11).
@@ -150,8 +152,8 @@ pub async fn handle_delete_item(
         &key_info.attribute_definitions,
     )?;
     // A condition path into a key attribute comes after the key checks
-    // (measured 2026-12-12) and before the nesting of the values (measured
-    // 2026-12-13).
+    // (measured 2026-12-12) and before a value of 32 wrappers (measured
+    // 2026-12-14).
     if let Some(ref condition) = condition {
         refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)?;
     }

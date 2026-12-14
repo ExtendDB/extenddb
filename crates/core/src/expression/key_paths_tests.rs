@@ -39,7 +39,9 @@ fn index(name: &str, index_type: IndexType, keys: &[&str]) -> IndexInfo {
 /// `gsi2` (`lsi1sk`, `lsi2sk`); `t3` with `a-lsi` (sort key `la`), `z-gsi`
 /// (`gz`) and `b-gsi` (`gb`), the global ones created in that order; `vec`
 /// with `zz-gsi` (`aaa`) and the vector index `aa-vix` (search schema
-/// `Country` `HASH`, `Price` `INLINE_FILTER`); `plain` with no index.
+/// `Country` `HASH`, `Price` `INLINE_FILTER`); `plain` with no index; and,
+/// measured on 2026-12-14, `t6` with `z-lsi` (sort key `lz`) and `a-gsi`
+/// (`ga`).
 fn table(name: &str) -> TableKeyInfo {
     use IndexType::{Gsi, Lsi};
     let (gsis, lsis) = match name {
@@ -56,6 +58,10 @@ fn table(name: &str) -> TableKeyInfo {
         "t3" => (
             vec![index("z-gsi", Gsi, &["gz"]), index("b-gsi", Gsi, &["gb"])],
             vec![index("a-lsi", Lsi, &["pk", "la"])],
+        ),
+        "t6" => (
+            vec![index("a-gsi", Gsi, &["ga"])],
+            vec![index("z-lsi", Lsi, &["pk", "lz"])],
         ),
         "vec" => (vec![index("zz-gsi", Gsi, &["aaa"])], Vec::new()),
         _ => (Vec::new(), Vec::new()),
@@ -222,16 +228,49 @@ const OPERAND_ROWS: &[(&str, &str, Option<&str>)] = &[
     ),
 ];
 
+/// Two operand paths into keys of different indexes, written
+/// `SET n1 = if_not_exists(<a>.leaf, :v), n2 = if_not_exists(<b>.leaf, :v)`
+/// in both text orders, and the key that `DynamoDB` named in both orders
+/// (measured 2026-12-14).
+const TWO_OPERAND_ROWS: &[(&str, &str, &str, &str)] = &[
+    ("t1", "lsi1sk", "pk", "pk"),
+    ("t1", "lsi2sk", "pk", "pk"),
+    ("t3", "gz", "pk", "pk"),
+    ("t3", "gb", "pk", "pk"),
+    ("t3", "la", "gb", "la"),
+    ("t3", "la", "gz", "la"),
+    ("t6", "lz", "ga", "lz"),
+    ("t6", "pk", "ga", "pk"),
+    ("t6", "pk", "lz", "pk"),
+];
+
 #[test]
 fn operand_paths_into_index_keys_are_refused_with_the_index_key_text() {
-    for (name, text, key) in OPERAND_ROWS {
-        let actions = parse_update(&tokenize(text).unwrap()).unwrap();
+    let two_operands = TWO_OPERAND_ROWS.iter().flat_map(|(name, a, b, key)| {
+        [(a, b), (b, a)].map(|(first, second)| {
+            let text = format!(
+                "SET n1 = if_not_exists({first}.leaf, :v), n2 = if_not_exists({second}.leaf, :v)"
+            );
+            (*name, text, Some(*key))
+        })
+    });
+    let rows = OPERAND_ROWS
+        .iter()
+        .map(|(name, text, key)| (*name, (*text).to_owned(), *key))
+        .chain(two_operands);
+    for (name, text, key) in rows {
+        let actions = parse_update(&tokenize(&text).unwrap()).unwrap();
         let outcome = refuse_operand_path_into_index_key(
             update_operand_paths(&actions),
             &maps(),
             &table(name),
         );
-        let expected = key.map(|key| format!("{INDEX_KEY_REFUSAL}{key}"));
+        let expected = key.map(|key| {
+            format!(
+                "Key attributes must be scalars; list random access '[]' and map lookup '.' are \
+                 not allowed: IndexKey: {key}"
+            )
+        });
         assert_eq!(message(outcome), expected, "{name}: {text}");
     }
 }

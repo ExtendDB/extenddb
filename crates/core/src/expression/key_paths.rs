@@ -8,8 +8,7 @@
 use super::ast::{Expr, PathElement, UpdateAction};
 use super::resolver::{ExpressionMaps, resolve_name_ref};
 use crate::error::DynamoDbError;
-use crate::types::{KeySchemaElement, SearchSchemaElementType, TableKeyInfo};
-use crate::validation::index_key_refs;
+use crate::types::{KeySchemaElement, KeyType, SearchSchemaElementType, TableKeyInfo};
 
 macro_rules! key_path_refusal {
     ($label:literal) => {
@@ -172,14 +171,19 @@ pub fn refuse_write_path_into_key<'a>(
         |root| names(&key_info.key_schema, root),
         CONDITION_KEY_REFUSAL,
     )?;
-    refuse_index_paths(&roots, key_info, CONDITION_KEY_REFUSAL)
+    refuse_index_paths(&roots, key_info, CONDITION_KEY_REFUSAL, false)
 }
 
 /// Refuse a path of [`update_operand_paths`] into a key attribute of a
-/// secondary index, the indexes in index name order. The table's own keys
-/// count only as the key of an index (measured 2026-12-13:
-/// `if_not_exists(pk.leaf, :v)` is served on a table with no index and
-/// answers `IndexKey: pk` on a table with a local index).
+/// secondary index. The table's own keys count only as the key of an index
+/// (measured 2026-12-13: `if_not_exists(pk.leaf, :v)` is served on a table
+/// with no index and answers `IndexKey: pk` on a table with a local index).
+/// Of two such paths, the partition key that the local indexes share with
+/// the table is named first, then a sort key of a local index, then a key
+/// that only global or vector indexes have, the indexes in index name order
+/// within each (measured 2026-12-14 on three tables, both text orders:
+/// `pk` over `lsi1sk` and `gz`, `la` over `gz` and `gb`, `lz` of `z-lsi` over
+/// `ga` of `a-gsi`).
 ///
 /// # Errors
 ///
@@ -189,39 +193,60 @@ pub fn refuse_operand_path_into_index_key<'a>(
     maps: &ExpressionMaps,
     key_info: &TableKeyInfo,
 ) -> Result<(), DynamoDbError> {
-    refuse_index_paths(&deep_path_roots(paths, maps)?, key_info, INDEX_KEY_REFUSAL)
+    let roots = deep_path_roots(paths, maps)?;
+    let local_hash = |root: &str| {
+        let local = key_info.local_secondary_indexes.iter();
+        local
+            .flat_map(|index| &index.key_schema)
+            .any(|element| element.key_type == KeyType::Hash && element.attribute_name == root)
+    };
+    refuse_first(&roots, local_hash, INDEX_KEY_REFUSAL)?;
+    refuse_index_paths(&roots, key_info, INDEX_KEY_REFUSAL, true)
 }
 
 /// Refuse the first of `roots` that is a key of a secondary index of
-/// `key_info`, the indexes in index name order. The key of a vector index is
-/// the `HASH` attribute of its search schema (measured 2026-12-13: beside a
-/// global index `zz-gsi` on `aaa`, a vector index `aa-vix` on `Country` is
-/// named first).
+/// `key_info`, the indexes in index name order, the local ones first when
+/// `local_first`. The key of a vector index is the `HASH` attribute of its
+/// search schema (measured 2026-12-13: beside a global index `zz-gsi` on
+/// `aaa`, a vector index `aa-vix` on `Country` is named first).
 fn refuse_index_paths(
     roots: &[String],
     key_info: &TableKeyInfo,
     refusal: &str,
+    local_first: bool,
 ) -> Result<(), DynamoDbError> {
-    let mut indexes: Vec<(&str, Vec<&str>)> = index_key_refs(key_info)
-        .into_iter()
+    fn key_names(schema: &[KeySchemaElement]) -> Vec<&str> {
+        schema.iter().map(|e| e.attribute_name.as_str()).collect()
+    }
+    let local = key_info.local_secondary_indexes.iter();
+    let global = key_info.global_secondary_indexes.iter();
+    let mut indexes: Vec<(bool, &str, Vec<&str>)> = local
         .map(|index| {
-            let keys = index.key_schema.iter();
             (
-                index.index_name,
-                keys.map(|e| e.attribute_name.as_str()).collect(),
+                false,
+                index.index_name.as_str(),
+                key_names(&index.key_schema),
             )
         })
+        .chain(global.map(|index| {
+            (
+                local_first,
+                index.index_name.as_str(),
+                key_names(&index.key_schema),
+            )
+        }))
         .collect();
     indexes.extend(key_info.vector_indexes.iter().map(|index| {
         let keys = index.search_schema.iter();
         let hash = keys.filter(|e| e.element_type == SearchSchemaElementType::Hash);
         (
+            local_first,
             index.index_name.as_str(),
             hash.map(|e| e.attribute_name.as_str()).collect(),
         )
     }));
-    indexes.sort_by_key(|(name, _)| *name);
-    for (_, keys) in indexes {
+    indexes.sort_by_key(|&(later, name, _)| (later, name));
+    for (_, _, keys) in indexes {
         refuse_first(roots, |root| keys.contains(&root), refusal)?;
     }
     Ok(())

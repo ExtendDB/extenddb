@@ -15,8 +15,9 @@ and no index. The table ``VEC`` has the same key, the global secondary index
 dimensions), with ``Country`` (S) HASH and ``Price`` (N) INLINE_FILTER in its
 search schema. Its rows skip on a backend without vector indexes.
 
-Every answer in ROWS was measured against Amazon DynamoDB on 2026-12-12 or
-2026-12-13 in us-east-1, each request twice with the same answer both times.
+Every answer in ROWS was measured against Amazon DynamoDB on 2026-12-12,
+2026-12-13 or 2026-12-14 in us-east-1, each request twice with the same
+answer both times.
 DynamoDB refuses a path into a key of the table, or of the index a read goes
 through, in a projection or a filter, and a path into a key of the table or
 of any of its indexes in a condition or an update, naming the key. The key of
@@ -25,11 +26,15 @@ an update the table's key is named first, then the key of each index in index
 name order; a projection or a filter names the first such path. A path inside
 a function or arithmetic operand of an update is checked after the other
 paths, against the index keys only, and the refusal names an ``IndexKey``.
-Which of two such paths into keys of different indexes DynamoDB names depends
-on the table, and the file has no row of that kind. A filter path into a key
-of the table or index a Query reads is refused with another message and is
-not covered here. The rows that put another fault in
-the same request show which one is reported.
+Of two such paths into keys of different indexes, DynamoDB names the table's
+partition key when a local index uses it, then a key of a local index, then a
+key that only global or vector indexes have. Between two keys of one of these
+kinds its choice depends on the table, and the file has no row of that kind.
+A filter path into a key of the table or index a Query reads is refused with
+another message and is not covered here. The rows that put another fault in
+the same request show which one is reported. A value of
+ExpressionAttributeValues 33 wrappers deep is refused ahead of the table
+lookup and of every path.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -97,14 +102,25 @@ VECTOR_ITEM = {
 SHORT_VECTOR_ITEM = {**KEY, "emb": V3[":v3"]}
 
 
-def deep(levels: int) -> dict:
+def deep(wrappers: int, kind: str = "L") -> dict:
+    """`wrappers` lists, or maps, around a string leaf."""
     value = {"S": "leaf"}
-    for _ in range(levels - 1):
-        value = {"L": [value]}
+    for _ in range(wrappers):
+        value = {"L": [value]} if kind == "L" else {"M": {"a": value}}
     return value
 
 
+D32 = {":d": deep(32)}
 D33 = {":d": deep(33)}
+M33 = {":d": deep(33, "M")}
+NESTING = (
+    "1 validation error detected: Nesting Levels have exceeded supported limits: "
+    "Attributes in the item have nested levels beyond supported limit"
+)
+KEY_UPDATE = "One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key"
+PATH_OR_D = "attribute_exists(pk.leaf) OR note = :d"
+TWO_OPERANDS = "SET n1 = if_not_exists({}.leaf, :v), n2 = if_not_exists({}.leaf, :v)"
+GB_PATH_OR_D = "attribute_exists(gb[2]) OR note = :d"
 
 
 def refused(key: str) -> tuple:
@@ -298,6 +314,19 @@ ROWS = [
                  id="update-condition-before-operand"),
     pytest.param(*transact_update("SET note = if_not_exists(pk.leaf, :v)", "attribute_exists(sk.leaf)"),
                  cancelled(SCALAR + "sk"), id="transact-condition-before-operand"),
+    # Two operand paths into keys of different indexes: the table's partition
+    # key when a local index uses it, then a local index key, then a key that
+    # only global or vector indexes have.
+    pytest.param(*update(TWO_OPERANDS.format("lsi1sk", "pk")), index_refused("pk"),
+                 id="operand-two-index-keys-table-key-first"),
+    pytest.param(*transact_update(TWO_OPERANDS.format("lsi1sk", "pk")), cancelled(INDEX_KEY + "pk"),
+                 id="transact-operand-two-index-keys-table-key-first"),
+    pytest.param(*update(TWO_OPERANDS.format("gb", "lsi1sk")), index_refused("lsi1sk"),
+                 id="operand-two-index-keys-local-index-first"),
+    pytest.param(*update(TWO_OPERANDS.format("lsi1sk", "gb")), index_refused("lsi1sk"),
+                 id="operand-two-index-keys-local-index-first-other-order"),
+    pytest.param(*transact_update(TWO_OPERANDS.format("gb", "lsi1sk")), cancelled(INDEX_KEY + "lsi1sk"),
+                 id="transact-operand-two-index-keys-local-index-first"),
     # The HASH attribute of a vector index's search schema is an index key.
     pytest.param(*put("attribute_exists(Country.leaf)", item=VECTOR_ITEM, table=VEC), refused("Country"),
                  id="put-condition-vector-index-key"),
@@ -360,9 +389,7 @@ ROWS = [
     pytest.param(*put("attribute_exists(pk.leaf)", item={**KEY, "lsi1sk": {"N": "1"}}), error(TYPE_MISMATCH),
                  id="order-put-index-key-type-first"),
     pytest.param(*delete("lsi2sk.leaf = :v", key=HASH_ONLY), error(MISMATCH), id="order-delete-key-first"),
-    pytest.param(*update("SET pk.leaf = :v", "sk[0] = :v"), error(
-        "One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key"),
-        id="order-update-key-attribute-first"),
+    pytest.param(*update("SET pk.leaf = :v", "sk[0] = :v"), error(KEY_UPDATE), id="order-update-key-attribute-first"),
     pytest.param(*update("SET lsi1sk = :n", "sk[0] = :v", values={**V, **N}), error(TYPE_MISMATCH),
                  id="order-update-index-key-type-first"),
     pytest.param(*update("SET lsi1sk.leaf = :v", "attribute_exists(#missing)"), error(
@@ -376,12 +403,32 @@ ROWS = [
                  id="order-update-vector-size-first"),
     pytest.param(*update("SET Country = :n", "attribute_exists(pk.leaf)", values=N, table=VEC),
                  error(COUNTRY_TYPE), id="order-update-search-key-type-first"),
-    pytest.param(*put("attribute_exists(pk.leaf) OR note = :d", values=D33), refused("pk"),
-                 id="order-put-path-before-value-nesting"),
-    pytest.param(*delete("attribute_exists(pk.leaf) OR note = :d", values=D33), refused("pk"),
-                 id="order-delete-path-before-value-nesting"),
-    pytest.param(*update("SET n2 = :v", "attribute_exists(pk.leaf) OR note = :d", values={**V, **D33}),
-                 refused("pk"), id="order-update-path-before-value-nesting"),
+    # A value of 33 wrappers is refused ahead of the path and of the table
+    # lookup. A value of 32 wrappers is not refused there: in a condition the
+    # service serves it, and as an update value it refuses it after the path.
+    pytest.param(*put(PATH_OR_D, values=D33), error(NESTING), id="order-put-value-nesting-before-path"),
+    pytest.param(*put(PATH_OR_D, values=M33), error(NESTING), id="order-put-map-nesting-before-path"),
+    pytest.param(*delete(GB_PATH_OR_D, values=D33), error(NESTING), id="order-delete-value-nesting-before-path"),
+    pytest.param(*delete(GB_PATH_OR_D, values=M33), error(NESTING), id="order-delete-map-nesting-before-path"),
+    pytest.param(*update("SET n2 = :v", PATH_OR_D, values={**V, **D33}), error(NESTING),
+                 id="order-update-value-nesting-before-condition-path"),
+    pytest.param(*update("SET lsi1sk.leaf = :d", values=D33), error(NESTING),
+                 id="order-update-value-nesting-before-update-path"),
+    pytest.param(*update("SET note = if_not_exists(lsi1sk.leaf, :d)", values=D33), error(NESTING),
+                 id="order-update-value-nesting-before-operand-path"),
+    pytest.param(*put("note = :d", values=D33, table=ABSENT), error(NESTING),
+                 id="order-put-value-nesting-before-missing-table"),
+    pytest.param(*update("SET pk = :v", "note = :d", values={**V, **D33}), error(NESTING),
+                 id="order-update-value-nesting-before-key-attribute"),
+    pytest.param(*put(PATH_OR_D, values=D32), refused("pk"), id="order-put-path-with-32-wrappers"),
+    pytest.param(*delete(GB_PATH_OR_D, values=D32), refused("gb"), id="order-delete-path-with-32-wrappers"),
+    pytest.param(*update("SET n2 = :v", PATH_OR_D, values={**V, **D32}), refused("pk"),
+                 id="order-update-path-with-32-wrappers"),
+    pytest.param(*update("SET n3 = :d, lsi1sk.leaf = :v", values={**V, **D32}), refused("lsi1sk"),
+                 id="order-update-path-before-value-of-32-wrappers"),
+    pytest.param(*put("note = :d", values=D32, table=ABSENT), NOT_FOUND, id="order-put-missing-table-with-32-wrappers"),
+    pytest.param(*update("SET pk = :v", "note = :d", values={**V, **D32}), error(KEY_UPDATE),
+                 id="order-update-key-attribute-with-32-wrappers"),
     # Transactions: a ValidationError reason on the item.
     pytest.param(*transact_get({"Key": KEY, "ProjectionExpression": "pk.leaf"}), cancelled(SCALAR + "pk"),
                  id="transact-get-pk"),
@@ -458,9 +505,7 @@ ROWS = [
                  ("ok", {"Items": [], "Count": 0}), id="served-scan-index-filter-other-index-key"),
     pytest.param(*scan(IndexName="lsi1", ProjectionExpression="lsi2sk.leaf", ConsistentRead=True),
                  ("ok", {"Items": [{}], "Count": 1}), id="served-scan-index-projection-other-index-key"),
-    pytest.param(*update("SET pk.leaf = :v"), error(
-        "One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key"),
-        id="table-key-update"),
+    pytest.param(*update("SET pk.leaf = :v"), error(KEY_UPDATE), id="table-key-update"),
     # A Query filter on a key that the Query reads gets another refusal (#489).
     pytest.param(*query(KeyConditionExpression="pk = :p", FilterExpression="sk.leaf = :v",
                         ExpressionAttributeValues={**P, **V}), ("other", SCALAR + "sk"),

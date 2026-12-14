@@ -117,10 +117,11 @@ pub async fn handle_put_item(
         ],
         &[("ConditionExpression", has_expression)],
     )?;
-    // The numbers of the ExpressionAttributeValues follow the mixed-parameter
-    // check and precede the other expression checks and the table lookup
-    // (measured 2026-10-27). Their nesting is checked after a condition path
-    // into a key attribute, below.
+    // A value of 33 wrappers or more and the numbers of the
+    // ExpressionAttributeValues follow the mixed-parameter check and precede
+    // the other expression checks and the table lookup (measured 2026-10-27
+    // and 2026-12-14). A value of 32 wrappers is checked after a condition
+    // path into a key attribute, below.
     extenddb_core::validation::number::operations::put_item_values(&input)?;
     // A legacy Expected value's number is read ahead of the condition
     // (measured 2026-11-11).
@@ -195,8 +196,9 @@ pub async fn handle_put_item(
 
     // A condition path into a key attribute comes after the vector and
     // search schema checks and the item's index key checks, which the storage
-    // layer runs, and before the nesting of the ExpressionAttributeValues
-    // (measured 2026-12-12 and 2026-12-13).
+    // layer runs, and before a value of 32 wrappers in the
+    // ExpressionAttributeValues (measured 2026-12-12, 2026-12-13 and
+    // 2026-12-14).
     if let Some(ref condition) = condition
         && let Err(refusal) =
             refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)

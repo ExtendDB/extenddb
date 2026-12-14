@@ -155,11 +155,12 @@ pub(crate) async fn handle_update_item_with(
         Some(merged)
     };
 
-    // The numbers of ExpressionAttributeValues, nested ones included, come
-    // ahead of an empty ConditionExpression (measured 2026-12-09), the
-    // parameter usage checks, the expressions, the undefined and unused names
-    // and values, and the table lookup (measured 2026-11-23 on a table that
-    // does not exist).
+    // A value of 33 wrappers or more, then the numbers of
+    // ExpressionAttributeValues, nested ones included, come ahead of an empty
+    // ConditionExpression (measured 2026-12-09), the parameter usage checks,
+    // the expressions, the undefined and unused names and values, and the
+    // table lookup (measured 2026-11-23 on a table that does not exist, and
+    // 2026-12-14 for the nesting).
     extenddb_core::validation::number::operations::update_item_values(&input)?;
 
     // An empty ConditionExpression comes next, with the single-item prefix.
@@ -302,8 +303,10 @@ pub(crate) async fn handle_update_item_with(
     // regions did behave that way; re-measured 2026-08-24, both us-east-1 and
     // eu-west-2 apply the limit to the whole map, so the per-placeholder walk
     // this replaced is gone. A 31-level value still passes and the condition
-    // evaluates normally. A condition path into a key attribute comes first
-    // (measured 2026-12-13).
+    // evaluates normally. A value of 33 wrappers or more is refused ahead of
+    // the table lookup (`update_item_values`). Beside a path into a key
+    // attribute, a value of 32 wrappers answers the path (measured
+    // 2026-12-14).
     if let Some(values) = &input.expression_attribute_values {
         extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
     }
