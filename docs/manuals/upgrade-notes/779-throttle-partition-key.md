@@ -15,9 +15,10 @@ schema, a request for a table that does not exist, and a request that names
 its table by ARN now take no partition bucket.
 
 **Who is affected.** Deployments with `throttling_enabled = true`. Clients
-that write or read one partition key at a high rate can now get
-`ProvisionedThroughputExceededException` where 1.1.0 keyed the bucket on the
-sort key or another attribute, and clients that spread their requests over
+that write or read one partition key at a high rate can now get a throttle
+error (`ProvisionedThroughputExceededException` on a provisioned table,
+`ThrottlingException` on an on-demand table) where 1.1.0 keyed the bucket on
+the sort key or another attribute, and clients that spread their requests over
 many partition keys no longer share a bucket because their first attribute
 holds one value. The buckets are never dropped, so the throttle manager now
 holds one bucket pair for each partition key value that a request named, about

@@ -225,7 +225,8 @@ async fn search(
 
     // Compile the projection once, if supplied.
     let compiled_projection = if let Some(ref proj_str) = input.projection_expression {
-        let paths = crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
+        let (paths, list_index) =
+            crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
         let names = input
             .expression_attribute_names
             .clone()
@@ -234,7 +235,12 @@ async fn search(
             .map(|(k, v)| (k.trim_start_matches('#').to_owned(), v))
             .collect();
         let proj_maps = ExpressionMaps::new(names, HashMap::new());
-        Some(Projection::compile(&paths, &proj_maps, true)?)
+        Some(Projection::compile(
+            &paths,
+            list_index.as_deref(),
+            &proj_maps,
+            true,
+        )?)
     } else {
         None
     };

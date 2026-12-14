@@ -31,12 +31,10 @@ pub async fn handle_put_item(
 ) -> Result<DispatchResult, DynamoDbError> {
     // Validate table name from raw body first (takes priority over enum errors)
     if let Some(table_name) = body.get("TableName").and_then(|v| v.as_str()) {
-        extenddb_core::validation::validate_table_name(table_name, &ctx.limits)?;
-    } else if body
-        .get("TableName")
-        .is_some_and(serde_json::Value::is_string)
-    {
-        // empty string — caught by validate_table_name above
+        extenddb_core::validation::table_name_length::validate_item_table_name(
+            table_name,
+            &ctx.limits,
+        )?;
     } else if body.get("TableName").is_none()
         || body
             .get("TableName")
@@ -74,23 +72,11 @@ pub async fn handle_put_item(
     )?;
     crate::validate_put_delete_return_values(&body)?;
 
-    let input: PutItemInput = serde_json::from_value(body).map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("parameter values were invalid")
-            || msg.contains("may not be empty")
-            || msg.contains("contains duplicates")
-            || msg.contains("Null attribute value")
-            || msg.contains("validation error detected")
-            || msg.contains("must not be empty")
-            || msg.contains("Syntax error; key")
-            || msg.contains("AttributeValue is empty")
-            || msg.contains("AttributeValue has more than one datatypes set")
-        {
-            DynamoDbError::ValidationException(msg)
-        } else {
-            crate::serialization_exception(msg)
-        }
-    })?;
+    // The shared classifier also recognises the placeholder map errors
+    // (`contains invalid key`, `contains invalid value`): a too-long
+    // ExpressionAttributeNames or ExpressionAttributeValues key is a
+    // ValidationException, as on every other handler (measured 2026-10-25).
+    let input: PutItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // An attribute name over the size limit is input validation: the service
     // reports it ahead of the table lookup, so a request naming a missing
