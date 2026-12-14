@@ -279,6 +279,11 @@ fn a_literal_names_the_magnitude_before_the_digit_count() {
             format!("SELECT * FROM \"t\" WHERE pk = 'k' AND n = {forty}E-200"),
             under("root"),
         ),
+        // ExtendDB's answer, not the service's: DynamoDB rounds these two
+        // literals to 38 digits, 1E-130, and accepts them (measured
+        // 2026-12-14; #1931). `main` gave them the digit count text.
+        (set(&format!("{}E-169", "9".repeat(39))), under("root")),
+        (set(&format!("{}E-170", "9".repeat(40))), under("root")),
     ] {
         assert_eq!(err(&sql), expected, "{sql}");
     }

@@ -13,7 +13,8 @@ multi-attribute key refusal and the batch and transaction envelopes.
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
 assertions. Every expected value was measured on the service (2026-11-02, the
-``DIGITS_40`` rows on 2026-11-23, the ``digits-boundary`` row on 2026-12-14).
+``DIGITS_40`` rows on 2026-11-23, the ``digits-boundary`` and ``wrap-at-max``
+rows on 2026-12-14).
 Tables use the ``extenddb-measure-pqn-`` prefix and are deleted at the end.
 """
 
@@ -448,6 +449,7 @@ class TestLiteralNumbers:
             (f"WHERE pk = {DIGITS_40}E200", f"{OVERFLOW} under root"),
             (f"WHERE pk = {DIGITS_40}E-200", f"{UNDERFLOW} under root"),
             ("WHERE pk = 1e2147483647", f"{UNDERFLOW} under root"),
+            ("WHERE pk = 1e2147483646", f"{UNDERFLOW} under root"),
             ("WHERE pk IN [1, 1e126]", f"{OVERFLOW} under root"),
         ],
         ids=[
@@ -457,6 +459,7 @@ class TestLiteralNumbers:
             "digits-overflow",
             "digits-underflow",
             "wrap",
+            "wrap-at-max",
             "in-list",
         ],
     )
