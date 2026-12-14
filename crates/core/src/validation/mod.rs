@@ -348,6 +348,31 @@ fn validate_index_lists_not_empty(
 #[cfg(test)]
 mod empty_index_list_tests;
 
+/// The table's key definitions, then the faults of the local secondary
+/// indexes in the order the service reports them before a provisioned GSI
+/// with no throughput (`gsi_throughput`): their key schema, their count, a
+/// table without a range key, an undefined key, and their projection. The
+/// service also reports the count, the range key, an undefined key and the
+/// projection before an empty `GlobalSecondaryIndexes` list.
+fn validate_local_index_faults(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    validate_table_key_definitions(input)?;
+    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
+    validate_lsi_count(input, limits)?;
+    validate_lsi_requires_range_key(input)?;
+    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
+    validate_keys_defined(
+        lsis.iter()
+            .flat_map(|l| l.key_schema.iter().map(|k| k.attribute_name.as_str())),
+        &input.attribute_definitions,
+    )?;
+    lsis.iter()
+        .try_for_each(|lsi| check_projection(&lsi.projection))
+}
+
 /// Most `NonKeyAttributes` a table may project across all of its global and
 /// local secondary indexes (the documented DynamoDB limit). An attribute
 /// projected into two indexes counts twice.
@@ -1161,31 +1186,6 @@ fn validate_table_key_definitions(input: &CreateTableInput) -> Result<(), Dynamo
         input.key_schema.iter().map(|k| k.attribute_name.as_str()),
         &input.attribute_definitions,
     )
-}
-
-/// The table's key definitions, then the faults of the local secondary
-/// indexes in the order the service reports them before a provisioned GSI
-/// with no throughput (`gsi_throughput`): their key schema, their count, a
-/// table without a range key, an undefined key, and their projection. The
-/// service also reports the count, the range key, an undefined key and the
-/// projection before an empty `GlobalSecondaryIndexes` list.
-fn validate_local_index_faults(
-    input: &CreateTableInput,
-    limits: &LimitsConfig,
-    refuse_repeated_key_attribute: bool,
-) -> Result<(), DynamoDbError> {
-    validate_table_key_definitions(input)?;
-    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
-    validate_lsi_count(input, limits)?;
-    validate_lsi_requires_range_key(input)?;
-    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
-    validate_keys_defined(
-        lsis.iter()
-            .flat_map(|l| l.key_schema.iter().map(|k| k.attribute_name.as_str())),
-        &input.attribute_definitions,
-    )?;
-    lsis.iter()
-        .try_for_each(|lsi| check_projection(&lsi.projection))
 }
 
 fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), DynamoDbError> {
