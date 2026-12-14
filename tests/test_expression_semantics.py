@@ -5,8 +5,8 @@
 After the grammar pass, the service walks the parsed expression once, in
 expression order, checking each node after its operands, and only then
 checks overlapping paths and unused names and values. Every expectation
-below was captured from the service on 2026-10-14 (issue #108), except
-the DELETE typeSet, captured on 2026-11-16.
+below was captured from the service on or after 2026-10-14 (issue #108).
+The DELETE typeSet was captured on 2026-11-16.
 
 UpdateExpression:
   - `+` and `-` take numbers; `list_append` takes lists; `ADD` takes a number
