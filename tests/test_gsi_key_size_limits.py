@@ -19,6 +19,11 @@ DynamoDB in us-east-1 on 2026-12-13, two runs or more of each shape:
   one that sets `g` within the limit, or removes `s` from S1, is served.
 - PutItem, BatchWriteItem, TransactWriteItems and PartiQL writes refuse an
   over-limit value with the sentences pinned below.
+- An UpdateItem with only `Key` on H1 is served and leaves H1 out of `gsiH`,
+  and on an item in `gsiH` leaves it in (scans at 3, 6, 9 and 12 s, two runs
+  on 2026-12-14). On an absent item it creates the key-only item, and is
+  refused with `Schema violation` when a GSI keys the 1500-byte table key as
+  its RANGE key.
 - A TransactWriteItems Update made only of `REMOVE` or `DELETE` on an absent
   item whose 1500-byte table key a GSI keys as its RANGE key is served (four
   runs on 2026-12-14); one that sets an attribute is cancelled.
@@ -526,6 +531,17 @@ def test_transact_write_items(dynamodb_client, table, keyed):
     )
     assert _reasons(err) == [("ValidationError", COMPUTED)]
     assert "Item" not in dynamodb_client.get_item(TableName=keyed, Key=key, ConsistentRead=True)
+
+
+def test_update_with_no_update_of_an_absent_item(dynamodb_client, keyed):
+    """An update with only Key creates the key-only item, so its key is sized."""
+    key = {"pk": _s(1500)}
+    err = _refused(dynamodb_client.update_item, TableName=keyed, Key=key)
+    assert _message(err) == ("ValidationException", "Schema violation")
+    assert "Item" not in dynamodb_client.get_item(TableName=keyed, Key=key, ConsistentRead=True)
+    key = {"pk": {"S": "kq"}}
+    dynamodb_client.update_item(TableName=keyed, Key=key)
+    assert dynamodb_client.get_item(TableName=keyed, Key=key, ConsistentRead=True)["Item"] == key
 
 
 def test_partiql_writes(dynamodb_client, table):
