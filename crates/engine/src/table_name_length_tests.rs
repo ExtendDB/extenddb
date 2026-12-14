@@ -23,6 +23,7 @@ use extenddb_storage_sqlite::SqliteConfig;
 
 use crate::OperationContext;
 use crate::partiql::test_context::{block_on, context};
+use crate::query_key_values::LIMIT_BELOW_ONE;
 
 const LEN3: &str = "Member must have length greater than or equal to 3";
 const LEN255: &str = "Member must have length less than or equal to 255";
@@ -75,8 +76,9 @@ fn member(locations: &[&str], clause: &str) -> Option<String> {
 /// of an action with no operation were measured on 2026-12-07: it comes
 /// after a name over 1024 characters and ahead of the name of 2 characters
 /// and of an action with two members, in any place of the list. The last
-/// three rows were measured in the review of 2026-12-14: the token, 101 keys
-/// and 26 write requests come ahead of the table name of a table ARN.
+/// five rows were measured in the review of 2026-12-14: the token, 101 keys,
+/// 26 write requests and a `Limit` of 0 on `Scan` and `Query` come ahead of
+/// the table name of a table ARN.
 fn order_rows() -> Vec<(&'static str, Value, Option<String>)> {
     let x65536 = "x".repeat(65536);
     let token = "t".repeat(37);
@@ -187,6 +189,17 @@ fn order_rows() -> Vec<(&'static str, Value, Option<String>)> {
                  Member must have length greater than or equal to 1]",
                 ["WriteRequest"; 26].join(", ")
             )),
+        ),
+        (
+            "Scan",
+            json!({ "TableName": ARN_AB, "Limit": 0 }),
+            Some(LIMIT_BELOW_ONE.to_owned()),
+        ),
+        (
+            "Query",
+            json!({ "TableName": ARN_AB, "Limit": 0, "KeyConditionExpression": "pk = :v",
+                "ExpressionAttributeValues": { ":v": { "S": "a" } } }),
+            Some(LIMIT_BELOW_ONE.to_owned()),
         ),
     ]
 }
@@ -304,6 +317,17 @@ fn rows() -> Vec<(&'static str, Value, Option<String>)> {
             "BatchWriteItem",
             json!({ "RequestItems": { arn_e85.as_str(): write() } }),
             one(&arn_e85, "requestItems", MAP_KEYS_ARN),
+        ),
+        (
+            "Scan",
+            json!({ "TableName": arn_e85 }),
+            one(&arn_e85, "tableName", ARN_LEN255),
+        ),
+        (
+            "Query",
+            json!({ "TableName": ARN_AB, "KeyConditionExpression": "pk = :v",
+                "ExpressionAttributeValues": { ":v": { "S": "a" } } }),
+            one(ARN_AB, "tableName", ARN_LEN3),
         ),
         (
             "BatchGetItem",

@@ -473,14 +473,18 @@ def _put_member(arn):
 
 
 SINGLE_ACCOUNT = "Invalid request! All tables in the request must be from a single account."
+LIMIT_BELOW_ONE = (
+    "1 validation error detected: Value at 'Limit' failed to satisfy constraint: "
+    "Member must have value greater than or equal to 1"
+)
 # Rows for a table ARN in the caller's account whose table name is `ab` or 256
 # `x`: the operation, the request for the ARN `a` and a table ARN `b` of
 # another account, and the end of the answer. None stands for the length text
 # at the member's location (measured 2026-11-20). The service answers 101
-# keys, 26 write requests, a 37-character `ClientRequestToken` and a second
-# account before the length (measured in the review of 2026-12-14, each
-# request twice). The BatchGetItem and BatchWriteItem keys alone are the
-# `own-` rows of BATCH_KEY_LENGTH.
+# keys, 26 write requests, a 37-character `ClientRequestToken`, a second
+# account and a `Limit` of 0 on Scan and Query before the length (measured in
+# the review of 2026-12-14, each request twice). The BatchGetItem and
+# BatchWriteItem keys alone are the `own-` rows of BATCH_KEY_LENGTH.
 AFTER_THE_MEMBERS = {
     "write": ("transact_write_items", lambda a, b: {"TransactItems": _put_member(a)}, None),
     "token": (
@@ -521,6 +525,17 @@ AFTER_THE_MEMBERS = {
             "ExpressionAttributeValues": {":v": {"S": "a"}},
         },
         None,
+    ),
+    "scan-limit0": ("scan", lambda a, b: {"TableName": a, "Limit": 0}, LIMIT_BELOW_ONE),
+    "query-limit0": (
+        "query",
+        lambda a, b: {
+            "TableName": a,
+            "Limit": 0,
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "a"}},
+        },
+        LIMIT_BELOW_ONE,
     ),
 }
 
