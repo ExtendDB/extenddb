@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token, UpdateAction,
-    check_expression_size, check_expression_size_with, parse_condition_with_depth_limit,
-    parse_key_condition_with_maps, parse_projection, parse_update_from, parse_update_sections,
-    tokenize_for, tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
-    validate_update_semantics,
+    check_expression_size, check_expression_size_with, list_index_out_of_range,
+    parse_condition_with_depth_limit, parse_key_condition_with_maps, parse_projection,
+    parse_update_from, parse_update_sections, tokenize_for, tokenize_with_limit,
+    validate_condition_semantics, validate_no_reserved_words, validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -114,7 +114,8 @@ pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
 
 /// Tokenize, reserved-word check, and parse a required `ConditionExpression`,
 /// with the size-error length suffix decided by the caller (see
-/// `check_expression_size_with`).
+/// `check_expression_size_with`). Also returns the first list index of the
+/// expression above 2147483647, which the semantic pass refuses.
 ///
 /// Errors carry the `ConditionExpression` prefix, matching Amazon DynamoDB.
 ///
@@ -126,10 +127,13 @@ pub fn parse_condition_expr_with(
     expr: &str,
     limits: &LimitsConfig,
     include_length: bool,
-) -> Result<Expr, DynamoDbError> {
+) -> Result<(Expr, Option<String>), DynamoDbError> {
     check_expression_size_with(expr, ExpressionKind::Condition, limits, include_length)?;
     tokenize_expression(expr, limits)
-        .and_then(|tokens| parse_condition_with_depth_limit(&tokens, limits.max_expression_depth))
+        .and_then(|tokens| {
+            let parsed = parse_condition_with_depth_limit(&tokens, limits.max_expression_depth)?;
+            Ok((parsed, list_index_out_of_range(&tokens).map(str::to_owned)))
+        })
         .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))
 }
 
@@ -182,7 +186,7 @@ pub fn parse_update_expr_checked(
     limits: &LimitsConfig,
 ) -> Result<Vec<UpdateAction>, DynamoDbError> {
     check_expression_size(update_expr, ExpressionKind::Update, limits)?;
-    let parsed = tokenize_for(
+    let (parsed, list_index) = tokenize_for(
         update_expr,
         limits.max_expression_tokens,
         ExpressionKind::Update,
@@ -191,14 +195,18 @@ pub fn parse_update_expr_checked(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&update_tokens)?;
         }
-        parse_update_sections(
+        let parsed = parse_update_sections(
             &update_tokens,
             Some(update_expr),
             limits.max_expression_depth,
-        )
+        )?;
+        Ok((
+            parsed,
+            list_index_out_of_range(&update_tokens).map(str::to_owned),
+        ))
     })
     .map_err(|e| prefix_expression_error(e, ExpressionKind::Update))?;
-    validate_update_semantics(&parsed, maps)?;
+    validate_update_semantics(&parsed, list_index.as_deref(), maps)?;
     Ok(parsed.actions)
 }
 
@@ -223,9 +231,9 @@ pub fn parse_condition_checked(
     kind: ExpressionKind,
 ) -> Result<Expr, DynamoDbError> {
     empty::refuse_empty_expression(Some(expr), kind)?;
-    let parsed = parse_condition_expr_with(expr, limits, include_length)
+    let (parsed, list_index) = parse_condition_expr_with(expr, limits, include_length)
         .map_err(|e| prefix_expression_error(e, kind))?;
-    validate_condition_semantics(&parsed, maps, kind)?;
+    validate_condition_semantics(&parsed, list_index.as_deref(), maps, kind)?;
     Ok(parsed)
 }
 
@@ -240,7 +248,7 @@ pub fn parse_optional_filter(
 ) -> Result<Option<Expr>, DynamoDbError> {
     match expr {
         Some(s) => parse_condition_expr_with(s, limits, include_length)
-            .map(Some)
+            .map(|(parsed, _)| Some(parsed))
             .map_err(|e| prefix_expression_error(e, ExpressionKind::Filter)),
         None => Ok(None),
     }
@@ -312,7 +320,9 @@ pub fn resolve_condition(
     Ok((condition, maps))
 }
 
-/// Tokenize, reserved-word check, and parse a `ProjectionExpression`.
+/// Tokenize, reserved-word check, and parse a `ProjectionExpression`. Also
+/// returns the first list index of the expression above 2147483647, which
+/// `Projection::compile` refuses.
 ///
 /// Errors carry the `ProjectionExpression` prefix, matching Amazon `DynamoDB`.
 ///
@@ -322,7 +332,7 @@ pub fn resolve_condition(
 pub fn parse_projection_expr(
     proj_str: &str,
     limits: &LimitsConfig,
-) -> Result<Vec<Vec<PathElement>>, DynamoDbError> {
+) -> Result<(Vec<Vec<PathElement>>, Option<String>), DynamoDbError> {
     check_expression_size(proj_str, ExpressionKind::Projection, limits)?;
     let result = tokenize_for(
         proj_str,
@@ -333,7 +343,8 @@ pub fn parse_projection_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&tokens)?;
         }
-        parse_projection(&tokens)
+        let paths = parse_projection(&tokens)?;
+        Ok((paths, list_index_out_of_range(&tokens).map(str::to_owned)))
     });
     result.map_err(|e| prefix_expression_error(e, ExpressionKind::Projection))
 }
