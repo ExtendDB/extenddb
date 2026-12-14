@@ -87,6 +87,12 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         );
     };
 
+    // Foreground mode: the `--foreground` flag, or `server.foreground` from
+    // the file or `EXTENDDB__SERVER__FOREGROUND`. The flag has no negative
+    // form, so it can only turn the mode on, and its absence leaves the
+    // choice to the configuration.
+    let foreground = args.foreground || app_config.server.foreground;
+
     // D5: TLS is mandatory — except in a dev-mode build, which deliberately
     // serves plain HTTP on loopback for frictionless local/CI use.
     if !cfg!(feature = "dev-mode") && !app_config.server.tls.enabled {
@@ -134,10 +140,10 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     // always passes `--foreground`). Refused before the catalog is read, so
     // a server that cannot start migrates nothing.
     #[cfg(not(unix))]
-    if !args.foreground {
+    if !foreground {
         anyhow::bail!(
             "daemon mode is not supported on this platform; \
-             run `extenddb serve --foreground`"
+             run `extenddb serve --foreground` or set `[server] foreground = true`"
         );
     }
 
@@ -193,7 +199,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         migrate: args.migrate,
         release: build.version,
         config_file: config_exists.then_some(args.config.as_str()),
-        daemonizes: !args.foreground,
+        daemonizes: !foreground,
         key_source,
     })?;
     if code != extenddb_storage::migrations::exit::OK {
@@ -226,7 +232,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     // Color is applied only when the destination stream is an interactive
     // terminal (and NO_COLOR/TERM=dumb are respected), so pipes, `docker
     // logs`, and supervisors always receive the plain form.
-    let wordmark = render_wordmark(banner_colors_enabled(args.foreground));
+    let wordmark = render_wordmark(banner_colors_enabled(foreground));
     let banner_line1 = format!(
         "extenddb {} (catalog {}) starting on {}",
         build.version, catalog_version, bound,
@@ -246,7 +252,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     let mut warnings = app_config.storage.startup_warnings();
     warnings.extend(app_config.server.startup_warnings());
     let startup_warnings = render_startup_warnings(&warnings);
-    if args.foreground {
+    if foreground {
         eprint!("{wordmark}");
         eprintln!("{banner_line1}");
         eprintln!("{banner_line2}");
@@ -260,7 +266,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
         print!("{startup_warnings}");
     }
     if cfg!(feature = "dev-mode") {
-        print_dev_mode_banner(&app_config, port, args.foreground, ignore_clock_skew)?;
+        print_dev_mode_banner(&app_config, port, foreground, ignore_clock_skew)?;
     }
 
     // D-3: A PID file lets `extenddb status` and `extenddb stop` find the
@@ -268,7 +274,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     // request, so by default it needs no run directory at all and the container
     // can use a read-only root filesystem.
     let run_dir = config::expand_tilde(&app_config.server.run_dir);
-    let pid_file = if args.foreground && !args.write_pid_file {
+    let pid_file = if foreground && !args.write_pid_file {
         None
     } else {
         std::fs::create_dir_all(&run_dir)
@@ -280,10 +286,11 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     // verify the daemon child is healthy before exiting. start() exits the
     // parent immediately after fork, hiding child startup failures.
     //
-    // When --foreground is set, skip daemonization entirely so the process
-    // can be supervised by Docker, Kubernetes, systemd Type=simple, etc.
+    // In foreground mode (the flag or `server.foreground`), skip
+    // daemonization entirely so the process can be supervised by Docker,
+    // Kubernetes, systemd Type=simple, etc.
     // Graceful shutdown on SIGINT/SIGTERM still works.
-    if !args.foreground {
+    if !foreground {
         // Daemon mode is POSIX-only; other platforms were refused above.
         #[cfg(unix)]
         {
@@ -350,7 +357,7 @@ pub fn run(args: &ServeArgs, build: BuildInfo) -> anyhow::Result<()> {
     }
 
     let mut params = ServeParams::new(app_config, std_listener, pid_file, build)
-        .with_log_target(if args.foreground {
+        .with_log_target(if foreground {
             LogTarget::Stderr
         } else {
             LogTarget::Syslog
