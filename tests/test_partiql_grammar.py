@@ -2267,3 +2267,14 @@ def test_the_operand_type_of_an_arithmetic_literal_comes_after_a_call_in_a_batch
     assert e.value.response["Error"]["Message"] == (
         f"Validation failed in TransactStatements[0]: {NOT_IN_UPDATE}"
     )
+
+
+def test_a_select_in_parentheses_is_the_statement(dynamodb_client, stable):
+    """Measured 2026-11-16 (ExecuteStatement): `(SELECT * FROM "t")` runs and
+    returns the table items. Two pairs, a clause after the parenthesis, a
+    write in parentheses and the other operations are not measured."""
+    pks = {f"paren-{uuid.uuid4().hex[:8]}" for _ in range(2)}
+    for pk in pks:
+        dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": pk}})
+    resp = dynamodb_client.execute_statement(Statement=f'(SELECT * FROM "{stable}")')
+    assert pks <= {i["pk"]["S"] for i in resp["Items"]}

@@ -629,3 +629,18 @@ fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
         "Invalid returning clause"
     );
 }
+
+#[test]
+fn a_select_in_parentheses_is_the_select() {
+    // Measured 2026-11-16 (ExecuteStatement): `(SELECT * FROM "t")` runs.
+    assert_eq!(
+        parse("(SELECT * FROM \"t\")").unwrap(),
+        parse("SELECT * FROM \"t\"").unwrap()
+    );
+    assert_eq!(
+        parse("(select * from t where pk = 'a');").unwrap(),
+        parse("select * from t where pk = 'a'").unwrap()
+    );
+    // Not measured: an unclosed pair keeps the answer the statement had.
+    assert_eq!(err("(SELECT * FROM \"t\""), wf("Unexpected term"));
+}
