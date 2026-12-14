@@ -88,6 +88,7 @@ function waitForStartup(child, endpoint, timeoutMs, onProgress, startedAt = Date
     // the last lines it printed; "exit" can come before them.
     const onClose = (code, signal) => {
       readStderrFile();
+      tail = (tail + decoder.end()).slice(-4000);
       const how = signal ? `signal ${signal}` : `code ${code}`;
       const error = new Error(`extenddb exited during startup (${how}): ${tail}`);
       error.exitCode = code;
