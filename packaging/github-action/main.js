@@ -20,11 +20,15 @@ function input(name) {
   return (process.env[`INPUT_${name.toUpperCase()}`] ?? "").trim();
 }
 
+// The step's environment as the runner set it. main() removes most of it
+// from process.env, which the server inherits.
+const stepEnv = { ...process.env };
+
 // Append name=value lines to a file that the runner reads after the step
 // (GITHUB_OUTPUT, GITHUB_ENV or GITHUB_STATE). No value here holds a newline.
 function append(file, values) {
   const lines = Object.entries(values).map(([name, value]) => `${name}=${value}\n`);
-  fs.appendFileSync(process.env[file], lines.join(""));
+  fs.appendFileSync(stepEnv[file], lines.join(""));
 }
 
 async function get(url) {
@@ -86,12 +90,19 @@ async function main() {
   // variable, and the Ruby SDK sends an empty token as an empty header.
   const tokens = ["AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"].filter((name) => process.env[name]);
   // The server inherits this environment and keeps it until the job ends.
-  // Keep the runner's tokens for the action (ACTIONS_*), the inputs and the
-  // job's AWS credentials out of it, keep the server on loopback whatever the
-  // job sets, and put the launcher's scratch directory and the log under
-  // RUNNER_TEMP, which the runner empties after each job.
+  // It gets only the variables of the system, RUST_LOG, the EXTENDDB_
+  // settings and RUNNER_TRACKING_ID, by which the runner finds the server
+  // when it cleans up after the job, so the job's tokens, the inputs and the
+  // job's AWS credentials stay out of it. Names of variables on Windows are
+  // case-insensitive, and PATH is often Path there. Keep the server on
+  // loopback whatever the job sets, and put the launcher's scratch directory
+  // and the log under RUNNER_TEMP, which the runner empties after each job.
+  const keep = new RegExp(
+    "^(PATH|HOME|SystemRoot|windir|TEMP|TMP|TMPDIR|RUNNER_TEMP|RUNNER_TRACKING_ID|RUST_LOG|EXTENDDB_.*)$",
+    process.platform === "win32" ? "i" : ""
+  );
   for (const name of Object.keys(process.env)) {
-    if (/^(ACTIONS_|INPUT_|AWS_)/.test(name)) delete process.env[name];
+    if (!keep.test(name)) delete process.env[name];
   }
   delete process.env.EXTENDDB_DEV_ALLOW_ANY_BIND;
   delete process.env.EXTENDDB__SERVER__BIND_ADDR;

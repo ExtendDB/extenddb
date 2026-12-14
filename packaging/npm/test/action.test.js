@@ -101,6 +101,7 @@ async function main() {
     fs.writeFileSync(files[file], "");
   }
   const hostile = {
+    GITHUB_TOKEN: "token-of-the-job",
     ACTIONS_RUNTIME_TOKEN: "token-of-the-runner",
     INPUT_X: "input-of-another-step",
     AWS_SESSION_TOKEN: "token-of-an-earlier-step",
