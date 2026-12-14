@@ -3,8 +3,10 @@
 
 //! `CreateTable` with an empty `GlobalSecondaryIndexes` or
 //! `LocalSecondaryIndexes` list, read from the request body as the handler
-//! reads it. DynamoDB refused every row in us-east-1, the first six on
-//! 2026-11-14, the next four on 2026-11-18 and the others on 2026-12-14.
+//! reads it. DynamoDB refused each row of `rows` in us-east-1, the first six
+//! on 2026-11-14, the next four on 2026-11-18 and the others on 2026-12-14.
+//! The vector index rows and the empty GSI key schema are not measured beside
+//! an empty list.
 
 use serde_json::{Value, json};
 
@@ -236,7 +238,65 @@ fn an_empty_index_list_gets_the_answer_dynamodb_gives() {
             Some("LocalSecondaryIndexes"),
         ),
     ];
-    for (body, named) in rows {
+    // Each member constraint of a vector index comes before an empty list,
+    // with the answer it gets without the list.
+    let vector = json!({
+        "IndexName": "by-embedding",
+        "Dimensions": 4,
+        "DistanceFunction": "COSINE",
+        "VectorAttribute": {"AttributeName": "emb"},
+        "Projection": {"ProjectionType": "ALL"},
+    });
+    let member = |path: &str, value: &str, constraint: &str| {
+        format!(
+            "1 validation error detected: Value {value} at \
+             'vectorIndexes.1.member.{path}' failed to satisfy constraint: \
+             Member must {constraint}"
+        )
+    };
+    let vector_faults: Vec<(Value, String)> = [
+        (
+            "Dimensions",
+            json!(0),
+            member("dimensions", "'0'", "have value greater than or equal to 1"),
+        ),
+        (
+            "Projection",
+            Value::Null,
+            member("projection", "null", "not be null"),
+        ),
+        (
+            "IndexName",
+            json!("ab"),
+            member(
+                "indexName",
+                "'ab'",
+                "have length greater than or equal to 3",
+            ),
+        ),
+        (
+            "VectorAttribute",
+            json!({"AttributeName": ""}),
+            "VectorAttribute.AttributeName must not be empty".to_owned(),
+        ),
+    ]
+    .into_iter()
+    .map(|(field, value, text)| {
+        let mut index = vector.clone();
+        index[field] = value;
+        (index, text)
+    })
+    .collect();
+    let vector_rows = vector_faults.iter().map(|(index, _)| {
+        (
+            request(
+                &two,
+                json!({"GlobalSecondaryIndexes": [], "VectorIndexes": [index]}),
+            ),
+            None,
+        )
+    });
+    for (body, named) in rows.into_iter().chain(vector_rows) {
         let expected = match named {
             Some(member) => Err(format!(
                 "One or more parameter values were invalid: List of {member} is empty"
@@ -253,6 +313,53 @@ fn an_empty_index_list_gets_the_answer_dynamodb_gives() {
             }
         };
         assert_eq!(answer(&body), expected, "{body}");
+    }
+    // These rows name their text, because the `None` form removes only
+    // `GlobalSecondaryIndexes`: an empty `LocalSecondaryIndexes` list beside
+    // each vector index fault, then a vector index fault beside a table or
+    // local index fault, which it precedes as in `gsi_throughput`.
+    let (zero, dimensions) = &vector_faults[0];
+    let lsi_rows = vector_faults.iter().map(|(index, text)| {
+        (
+            request(
+                &two,
+                json!({"LocalSecondaryIndexes": [], "VectorIndexes": [index]}),
+            ),
+            text.clone(),
+        )
+    });
+    let order_rows = [
+        // An undefined table key beside a provisioned GSI with no
+        // throughput: main answers the vector index fault here too.
+        (
+            request(
+                &["pk"],
+                json!({
+                    "LocalSecondaryIndexes": [],
+                    "GlobalSecondaryIndexes": gsi,
+                    "BillingMode": "PROVISIONED",
+                    "ProvisionedThroughput": one,
+                    "VectorIndexes": [zero],
+                }),
+            ),
+            dimensions.clone(),
+        ),
+        // A hash-only table with a local secondary index.
+        (
+            request(
+                &["pk", "stamp"],
+                json!({
+                    "GlobalSecondaryIndexes": [],
+                    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                    "LocalSecondaryIndexes": lsi,
+                    "VectorIndexes": [zero],
+                }),
+            ),
+            dimensions.clone(),
+        ),
+    ];
+    for (body, text) in lsi_rows.chain(order_rows) {
+        assert_eq!(answer(&body), Err(text), "{body}");
     }
     // An absent member is not a list: the sixth request passes without it.
     assert_eq!(answer(&request(&two, json!({}))), Ok(()));

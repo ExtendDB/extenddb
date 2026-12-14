@@ -81,12 +81,7 @@ pub(super) fn validate_gsi_throughput_specified<'a>(
         return Ok(());
     }
 
-    for (position, vi) in input.vector_indexes.iter().flatten().enumerate() {
-        validate_vector_index_member_constraints(
-            vi,
-            &format!("vectorIndexes.{}.member", position + 1),
-        )?;
-    }
+    validate_vector_index_member_constraints(input)?;
 
     validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
 

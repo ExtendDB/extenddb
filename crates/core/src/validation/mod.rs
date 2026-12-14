@@ -312,7 +312,12 @@ fn validate_create_table_definition_with(
 /// DynamoDB checks the table, then an empty `LocalSecondaryIndexes` list,
 /// then the faults of the local secondary indexes, then an empty
 /// `GlobalSecondaryIndexes` list, then the faults of each GSI (measured
-/// 2026-11-18 and 2026-12-14).
+/// 2026-11-18 and 2026-12-14). Each branch checks the member constraints of
+/// each vector index before the table and local index checks here, at the
+/// point where `gsi_throughput` checks them. The service answers them before
+/// that function's rule (measured 2026-12-09), and a table capacity of 0,
+/// also a member constraint, before an empty `GlobalSecondaryIndexes` list
+/// (measured 2026-12-14). Their order beside an empty list is not measured.
 fn validate_index_lists_not_empty(
     input: &CreateTableInput,
     limits: &LimitsConfig,
@@ -330,9 +335,11 @@ fn validate_index_lists_not_empty(
         {
             return Ok(());
         }
+        vector_members::validate_vector_index_member_constraints(input)?;
         validate_table_key_definitions(input)?;
         "LocalSecondaryIndexes"
     } else if matches!(gsis, Some([])) {
+        vector_members::validate_vector_index_member_constraints(input)?;
         validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
         validate_unique_index_names(input)?;
         "GlobalSecondaryIndexes"
