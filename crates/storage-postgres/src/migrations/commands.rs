@@ -128,31 +128,22 @@ impl CatalogMigrations for PostgresCatalogMigrations {
     async fn lock(&self, target: &Target, timeout: Duration) -> Result<HeldLock, MigrationError> {
         let catalog = catalog_options(target)?;
         let lock = MigrationLock::acquire(&catalog, timeout).await?;
-        let resolved = match resolve(target).await {
-            Ok(Some(resolved)) => Ok(resolved),
-            Ok(None) => Err(no_catalog_database(&catalog)),
-            Err(e) => Err(e),
-        };
-        let mut resolved = match resolved {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                lock.release().await;
-                return Err(e);
-            }
-        };
-        // `init` hands over the data database's connection string its
-        // bootstrapper built; migration 1 records it with the catalog rows.
-        if let Some(row) = &target.data_connection {
-            resolved = resolved.with_data_connection_row(row.clone());
+        held_lock(target, &catalog, lock).await
+    }
+
+    /// The keys taken as [`MigrationLock::acquire_unless_migrated`] takes
+    /// them, which reads the status before each try while no session holds
+    /// the migration key, and after the take.
+    async fn lock_unless_migrated(
+        &self,
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<HeldLock>, MigrationError> {
+        let catalog = catalog_options(target)?;
+        match MigrationLock::acquire_unless_migrated(&catalog, timeout, (self, target)).await? {
+            Some(lock) => held_lock(target, &catalog, lock).await.map(Some),
+            None => Ok(None),
         }
-        Ok(HeldLock::new(
-            target.location.as_str(),
-            Held {
-                lock,
-                target: resolved,
-                admin: target.admin.clone(),
-            },
-        ))
     }
 
     async fn run(
@@ -225,6 +216,41 @@ impl CatalogMigrations for PostgresCatalogMigrations {
         };
         explain_denied(target, notes.await).await
     }
+}
+
+/// The lock's value for [`CatalogMigrations::run`]: `lock`, which this
+/// backend took for `target`, with the databases the target resolves to. The
+/// lock is released when they cannot be resolved.
+async fn held_lock(
+    target: &Target,
+    catalog: &PgConnectOptions,
+    lock: MigrationLock,
+) -> Result<HeldLock, MigrationError> {
+    let resolved = match resolve(target).await {
+        Ok(Some(resolved)) => Ok(resolved),
+        Ok(None) => Err(no_catalog_database(catalog)),
+        Err(e) => Err(e),
+    };
+    let mut resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            lock.release().await;
+            return Err(e);
+        }
+    };
+    // `init` hands over the data database's connection string its
+    // bootstrapper built; migration 1 records it with the catalog rows.
+    if let Some(row) = &target.data_connection {
+        resolved = resolved.with_data_connection_row(row.clone());
+    }
+    Ok(HeldLock::new(
+        target.location.as_str(),
+        Held {
+            lock,
+            target: resolved,
+            admin: target.admin.clone(),
+        },
+    ))
 }
 
 /// A read the application role may not make (SQLSTATE 42501) answered with

@@ -26,6 +26,11 @@ mod operations;
 mod password_hash_store;
 pub mod pushdown;
 mod restore_engine;
+#[cfg(test)]
+#[path = "../../config/src/sample_toml_support.rs"]
+mod sample_toml_support;
+#[cfg(test)]
+mod sample_toml_tests;
 mod snapshot_engine;
 mod stream_at_timestamp;
 mod stream_engine;
@@ -272,10 +277,8 @@ pub fn backend() -> extenddb_storage::Backend {
             })
         },
         storage_config: |table| {
-            let config: MongoStorageConfig = table
-                .clone()
-                .try_into()
-                .map_err(|e: toml::de::Error| format!("Failed to parse mongodb config: {e}"))?;
+            let config: MongoStorageConfig =
+                extenddb_storage::config::parse_table(table, "mongodb")?;
             Ok(Box::new(config) as Box<dyn extenddb_storage::config::StorageConfig>)
         },
         operations: &operations::MongoOperationsEngine,
@@ -326,9 +329,13 @@ pub fn backend() -> extenddb_storage::Backend {
             })
         },
         server_components: server_components_factory,
-        catalog_migrations: &migrations::MongoCatalogMigrations,
+        catalog_migrations: &CATALOG_MIGRATIONS,
     }
 }
+
+/// The catalog migrations of every deployment this backend serves.
+static CATALOG_MIGRATIONS: migrations::MongoCatalogMigrations =
+    migrations::MongoCatalogMigrations::new();
 
 // ============================================================================
 // MongoEngine
@@ -429,6 +436,12 @@ pub struct MongoEngine {
     tx_read_concern: mongodb::options::ReadConcern,
     /// Heartbeat timing of a restore's job record (see [`backup_engine`]).
     pub(crate) backup_liveness: backup_engine::BackupLiveness,
+    /// Wall-clock deadline for the contention retry loop of one request; see
+    /// [`crate::data_engine::CONTENTION_DEADLINE`], which every production
+    /// construction uses. A test sets it short to make the deadline the bound
+    /// a contended write reaches, or long to make the attempt budget the
+    /// bound, instead of racing the two.
+    pub(crate) contention_deadline: std::time::Duration,
 }
 
 /// Build a MongoDB client from a connection string, applying the shared
@@ -618,7 +631,27 @@ impl MongoEngine {
         let catalog_db = catalog_database(&client);
         let data_db = client.database("extenddb_data");
 
-        Ok(Self {
+        Ok(Self::from_parts(
+            client,
+            catalog_db,
+            data_db,
+            region,
+            tx_read_concern,
+        ))
+    }
+
+    /// The engine on `catalog_db` and `data_db` of `client`, with every other
+    /// field at the value `new` gives it. `new` and [`MongoEngine::for_test`]
+    /// both build the engine here, so a field added to `MongoEngine` is set in
+    /// this function and in no test.
+    fn from_parts(
+        client: mongodb::Client,
+        catalog_db: mongodb::Database,
+        data_db: mongodb::Database,
+        region: &str,
+        tx_read_concern: mongodb::options::ReadConcern,
+    ) -> Self {
+        Self {
             client,
             catalog_db,
             data_db,
@@ -626,7 +659,27 @@ impl MongoEngine {
             gsi_cache: Arc::default(),
             tx_read_concern,
             backup_liveness: backup_engine::BackupLiveness::default(),
-        })
+            contention_deadline: data_engine::CONTENTION_DEADLINE,
+        }
+    }
+
+    /// An engine for a test, on `catalog_db` and `data_db` of `client`, in
+    /// region `us-east-1` with snapshot read concern, and every other field
+    /// as `new` sets it. A test that needs another value for a field sets it
+    /// with struct update syntax on the result.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        client: &mongodb::Client,
+        catalog_db: mongodb::Database,
+        data_db: mongodb::Database,
+    ) -> Self {
+        Self::from_parts(
+            client.clone(),
+            catalog_db,
+            data_db,
+            "us-east-1",
+            mongodb::options::ReadConcern::snapshot(),
+        )
     }
 
     /// Read concern to use for a newly-opened multi-document transaction.

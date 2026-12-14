@@ -185,31 +185,21 @@ impl SqliteEngine {
             opts = opts.idle_timeout(None).max_lifetime(None);
         }
         let connect = connect_options(&url)?;
+        // The pool connects with `connect_options` for its row buffer, so it
+        // calls `file_mode::prepare` itself. Its connect creates a missing
+        // database only when the URL carries `mode=rwc`, which `sqlite_url`
+        // adds to a plain path, and `prepare` creates that file at 0600 first.
+        crate::file_mode::prepare(path_or_url).map_err(StorageError::Connection)?;
         let pool = opts
             .after_connect(|conn, _| {
-                Box::pin(
-                    async move { crate::sqlite_util::set_connection_pragmas(conn, true).await },
-                )
+                Box::pin(async move {
+                    crate::sqlite_util::set_connection_pragmas(conn, true).await?;
+                    crate::sqlite_util::register_scan_segment(conn).await
+                })
             })
             .connect_with(connect)
             .await
             .map_err(|e| StorageError::Connection(e.to_string()))?;
-
-        // The database file stores the AES encryption key alongside the data it
-        // protects (encrypted access-key secrets, password hashes). Restrict the
-        // file and its WAL/SHM sidecars to owner read/write so other local users
-        // or processes cannot read it and decrypt secrets. In-memory databases
-        // have no file to protect.
-        #[cfg(unix)]
-        if !in_memory {
-            use std::os::unix::fs::PermissionsExt;
-            for suffix in ["", "-wal", "-shm"] {
-                let f = format!("{path_or_url}{suffix}");
-                if std::path::Path::new(&f).exists() {
-                    let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600));
-                }
-            }
-        }
 
         let initial_index_delay: u64 =
             sqlx::query_as::<_, (String,)>(INDEX_PROPAGATION_DELAY_QUERY)
@@ -275,9 +265,10 @@ impl SqliteEngine {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn bootstrap_dev_rows(
         &self,
-        admin_user: Option<&str>,
-        admin_password: Option<&str>,
-    ) -> Result<Option<String>, StorageError> {
+        admin_user: Option<std::ffi::OsString>,
+        admin_password: Option<std::ffi::OsString>,
+    ) -> Result<Option<String>, crate::server_backend::DevBootstrapError> {
+        use crate::server_backend::DevBootstrapError;
         use extenddb_storage::bootstrapper::helpers;
 
         let internal = |e: String| StorageError::Internal(e);
@@ -326,8 +317,13 @@ impl SqliteEngine {
             .await
             .map_err(|e| internal(format!("record default account id: {e}")))?;
 
-        // Admin user.
+        // Admin user. An admin that exists is left as it is, whatever the
+        // two variables hold, so a start against a database that already has
+        // its admin does not read them more strictly than it ever did. A value
+        // that is not UTF-8 names no admin here, as before.
         let username = admin_user
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("admin")
             .to_owned();
@@ -340,8 +336,16 @@ impl SqliteEngine {
         if admin_exists {
             return Ok(None);
         }
-        let (password, from_env) = match admin_password.filter(|s| !s.is_empty()) {
-            Some(p) => (p.to_owned(), true),
+        // The admin is written from here on: the variables must pass the
+        // management API's checks. A refusal keeps the rows written above
+        // (the encryption key, the default account and `default_account_id`)
+        // and writes no admin. The next start with valid variables writes it.
+        let (admin_user, admin_password) =
+            extenddb_storage::admin_credentials::from_env(admin_user, admin_password)
+                .map_err(DevBootstrapError::Refused)?;
+        let username = admin_user.unwrap_or_else(|| "admin".to_owned());
+        let (password, from_env) = match admin_password {
+            Some(p) => (p, true),
             None => (helpers::generate_random_password(), false),
         };
         let password_hash = helpers::hash_password_async(password.clone())

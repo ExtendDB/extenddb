@@ -73,10 +73,12 @@ async fn a_stream_from_before_v0_1_14_survives_the_upgrade() {
             .map(|i| format!("shardId-legacy-{i:016}"))
             .collect::<Vec<_>>()
     );
-    s.engine
+    let ending = s
+        .engine
         .validate_shard(ACCOUNT, &arn, "shardId-legacy-0000000000000001")
         .await
         .expect("a legacy shard belongs to the stream");
+    assert_eq!(ending, None, "an open shard has no ending");
     assert_eq!(record_count(&s).await, 1);
     let (listed, _) = s
         .engine

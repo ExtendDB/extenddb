@@ -10,8 +10,11 @@ REQ-TEST-001, REQ-TEST-002, REQ-TEST-003, REQ-TEST-004
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import time
 import uuid
+from decimal import Decimal
 
 import pytest
 from botocore.exceptions import ClientError
@@ -108,6 +111,93 @@ class TestDescribeTable:
             dynamodb_client.describe_table(TableName="nonexistent-table-xyz-999")
         err = exc_info.value.response["Error"]
         assert err["Code"] == "ResourceNotFoundException"
+
+
+# Date members as (operation, path in its response). DynamoDB sends each as
+# epoch seconds with at most three decimal places, measured in us-east-1: the
+# first five rows on 2026-11-14 and 2026-11-16 (each response body read as
+# text), DescribeBackup on 2026-11-20 and 2026-12-14, and
+# RestoreTableFromBackup on 2026-12-14.
+DATE_MEMBERS = [
+    ("CreateTable", ("TableDescription", "CreationDateTime")),
+    ("DescribeTable", ("Table", "CreationDateTime")),
+    ("DescribeTable", ("Table", "BillingModeSummary", "LastUpdateToPayPerRequestDateTime")),
+    ("CreateBackup", ("BackupDetails", "BackupCreationDateTime")),
+    ("UpdateTable", ("TableDescription", "CreationDateTime")),
+    ("DescribeBackup", ("BackupDescription", "SourceTableDetails", "TableCreationDateTime")),
+    ("RestoreTableFromBackup", ("TableDescription", "CreationDateTime")),
+]
+
+
+@pytest.fixture(scope="module")
+def date_member_answers(dynamodb_client):
+    """The answers DATE_MEMBERS reads, every number kept as sent: an on-demand
+    table, its backup and a table restored from it, and a provisioned table
+    raised from 5/7 to 9/11."""
+    from test_backup_restore_fidelity import (
+        _delete_backup_when_available,
+        _drop,
+        wait_for_backup_available,
+    )
+    from test_vector_index_query_scan import _signed_post
+
+    def call(operation: str, **body) -> dict:
+        deadline = time.monotonic() + 300
+        resp = _signed_post(operation, body)
+        # The service refuses a backup until backups are enabled for the table.
+        while "ContinuousBackupsUnavailable" in resp.text and time.monotonic() < deadline:
+            time.sleep(5)
+            resp = _signed_post(operation, body)
+        assert resp.status_code == 200, f"{operation} failed: {resp.text}"
+        return json.loads(resp.text, parse_float=Decimal)
+
+    key = {
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    }
+    on_demand, provisioned, restored = (f"extenddb-test-{uuid.uuid4().hex[:12]}" for _ in range(3))
+    answers: dict = {}
+    try:
+        answers["CreateTable"] = call(
+            "CreateTable", TableName=on_demand, BillingMode="PAY_PER_REQUEST", **key
+        )
+        wait_for_active(dynamodb_client, on_demand)
+        answers["DescribeTable"] = call("DescribeTable", TableName=on_demand)
+        answers["CreateBackup"] = call("CreateBackup", TableName=on_demand, BackupName="dates")
+        arn = answers["CreateBackup"]["BackupDetails"]["BackupArn"]
+        wait_for_backup_available(dynamodb_client, arn)
+        answers["DescribeBackup"] = call("DescribeBackup", BackupArn=arn)
+        answers["RestoreTableFromBackup"] = call(
+            "RestoreTableFromBackup", TargetTableName=restored, BackupArn=arn
+        )
+        pt = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 7}
+        call("CreateTable", TableName=provisioned, ProvisionedThroughput=pt, **key)
+        wait_for_active(dynamodb_client, provisioned)
+        pt = {"ReadCapacityUnits": 9, "WriteCapacityUnits": 11}
+        answers["UpdateTable"] = call("UpdateTable", TableName=provisioned, ProvisionedThroughput=pt)
+        yield answers
+    finally:
+        # The restore holds the backup until its copy ends: the target goes first.
+        with contextlib.suppress(ClientError, TimeoutError):
+            _drop(dynamodb_client, restored)
+        if "CreateBackup" in answers:
+            arn = answers["CreateBackup"]["BackupDetails"]["BackupArn"]
+            _delete_backup_when_available(dynamodb_client, arn)
+        for name in (on_demand, provisioned):
+            with contextlib.suppress(ClientError, TimeoutError):
+                wait_for_active(dynamodb_client, name)
+                dynamodb_client.delete_table(TableName=name)
+
+
+@pytest.mark.parametrize(("operation", "path"), DATE_MEMBERS)
+def test_date_member_has_at_most_three_decimal_places(date_member_answers, operation, path):
+    value = date_member_answers[operation]
+    for name in path:
+        value = value[name]
+    places = -Decimal(value).normalize().as_tuple().exponent
+    assert places <= 3, f"{operation} {'.'.join(path)} is {value}"
+
+
 class TestListTables:
     """ListTables operation tests."""
 
@@ -187,9 +277,10 @@ class TestDeleteTable:
         self, create_and_cleanup_table, dynamodb_client, unique_table_name
     ):
         """DeleteTable of a table that is already DELETING is refused with
-        ResourceInUseException, as the service refuses it (measured 2026-11-30;
-        the API reference says no error is returned), and leaves the table as
-        it was.
+        ResourceInUseException, as the service refuses it (measured 2026-10-25
+        and 2026-10-30, empty tables and tables of 300 items, 0 to 3 s into
+        the window, and 2026-11-30; the API reference says no error is
+        returned), and leaves the table as it was.
 
         On ExtendDB the DELETING state is written into the catalog directly: on
         PostgreSQL a reader or writer holding the table leaves it there, and on
@@ -514,6 +605,69 @@ class TestCreateTableValidation:
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
 
 
+# CreateTable with an empty index list.
+def _keys(*pairs):
+    return [{"AttributeName": name, "KeyType": kind} for name, kind in pairs]
+
+
+_GSI, _LSI = "GlobalSecondaryIndexes", "LocalSecondaryIndexes"
+_ALL = {"ProjectionType": "ALL"}
+_BY_LABEL = [{"IndexName": "by-label", "KeySchema": _keys(("label", "HASH")), "Projection": _ALL}]
+_BY_STAMP = [{"IndexName": "by-stamp", "KeySchema": _keys(("pk", "HASH"), ("stamp", "RANGE")),
+              "Projection": _ALL}]
+_FOUR = ["pk", "sk", "label", "stamp"]
+_TWO = ["pk", "sk"]
+# Each row has the string definitions, the members added to an on-demand
+# table keyed on pk and sk, and the member DynamoDB names. Measured in
+# us-east-1 on 14 Nov 2026. The core tests hold the order against other
+# faults.
+EMPTY_INDEX_LIST_ROWS = [
+    (_FOUR, {_GSI: []}, _GSI),
+    (_FOUR, {_LSI: []}, _LSI),
+    (_FOUR, {_GSI: [], _LSI: []}, _LSI),
+    (_FOUR, {_GSI: [], _LSI: _BY_STAMP}, _GSI),
+    (_FOUR, {_GSI: _BY_LABEL, _LSI: []}, _LSI),
+    (_TWO, {_GSI: []}, _GSI),
+]
+
+
+class TestCreateTableEmptyIndexList:
+    """CreateTable refuses an empty index list and creates no table."""
+
+    @pytest.mark.parametrize("defs,members,named", EMPTY_INDEX_LIST_ROWS)
+    def test_create_table_refuses_an_empty_index_list(
+        self, dynamodb_client_no_validation, defs, members, named
+    ):
+        client = dynamodb_client_no_validation
+        name = f"extenddb-test-{uuid.uuid4().hex[:8]}"
+
+        def refusal(members):
+            accepted = False
+            try:
+                with pytest.raises(ClientError) as exc_info:
+                    client.create_table(**{
+                        "TableName": name,
+                        "BillingMode": "PAY_PER_REQUEST",
+                        "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+                        "AttributeDefinitions": [{"AttributeName": d, "AttributeType": "S"} for d in defs],
+                        **members,
+                    })
+                    accepted = True
+            finally:
+                # A table the server created must not outlive a failed run.
+                if accepted:
+                    wait_for_active(client, name)
+                    client.delete_table(TableName=name)
+            with pytest.raises(ClientError) as described:
+                client.describe_table(TableName=name)
+            assert described.value.response["Error"]["Code"] == "ResourceNotFoundException"
+            err = exc_info.value.response["Error"]
+            return err["Code"], err["Message"]
+
+        message = f"One or more parameter values were invalid: List of {named} is empty"
+        assert refusal(members) == ("ValidationException", message)
+
+
 # ---------------------------------------------------------------------------
 # ListTables sort order
 # ---------------------------------------------------------------------------
@@ -610,6 +764,14 @@ class TestUpdateTable:
                 ProvisionedThroughput={"ReadCapacityUnits": 0, "WriteCapacityUnits": 5},
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+        # The message names the member, path and value, as DynamoDB does. The
+        # text is backend-independent (it comes from extenddb-core), so this
+        # end-to-end assertion covers every backend the suite runs against.
+        assert exc_info.value.response["Error"]["Message"] == (
+            "1 validation error detected: Value '0' at "
+            "'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1"
+        )
 
     def test_update_table_remove_nonexistent_gsi(
         self, create_and_cleanup_table, dynamodb_client, unique_table_name

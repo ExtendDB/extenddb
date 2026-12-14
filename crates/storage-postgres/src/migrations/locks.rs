@@ -36,7 +36,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use extenddb_storage::migrations::MigrationError;
+use extenddb_storage::migrations::{CatalogMigrations, MigrationError, Target, nothing_to_apply};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
 use tokio::sync::watch;
@@ -50,6 +50,18 @@ pub(crate) const NAMESPACE: i32 = 0x0045_4442;
 pub(crate) const MIGRATION_KEY: i32 = 1;
 /// `objid` of the serving registration.
 pub(crate) const SERVING_KEY: i32 = 2;
+
+/// The `application_name` of the migration lock's session, which the
+/// messages of the other side name.
+pub(crate) const MIGRATE_APPLICATION: &str = "extenddb migrate";
+
+/// The `application_name` of the migration lock's session when a server
+/// that starts under `catalog_upgrade = "apply"` holds it.
+pub(crate) const STARTUP_MIGRATION_APPLICATION: &str = "extenddb serve (startup migration)";
+
+/// How often a server that starts under `catalog_upgrade = "apply"` tries
+/// the migration key while another session holds it.
+const POLL: Duration = Duration::from_millis(250);
 
 /// How often a holder runs `SELECT 1` on its lock connection.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -148,11 +160,16 @@ async fn try_key(conn: &mut PgConnection, function: &str, key: i32) -> Result<bo
 }
 
 /// The sessions holding a key in this database (advisory keys are per
-/// database), for messages: pid, application, client and connection time.
-/// PostgreSQL shows a role the client and connection time of another role's
-/// session only with `pg_read_all_stats`; such a session is named as one of
-/// that role whose details this role cannot see.
+/// database): pid, application, client and connection time. PostgreSQL
+/// shows a role the client and connection time of another role's session
+/// only with `pg_read_all_stats`; such a session is named as one of that
+/// role whose details this role cannot see.
 async fn holders(conn: &mut PgConnection, key: i32) -> Result<Vec<String>, sqlx::Error> {
+    // In a transaction PostgreSQL keeps the first view of pg_stat_activity,
+    // and the lock's transaction reads the holders again after each sleep.
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&mut *conn)
+        .await?;
     type Row = (i32, Option<String>, String, Option<String>, Option<String>);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT a.pid, a.usename::text, coalesce(a.application_name, ''), host(a.client_addr), \
@@ -238,11 +255,45 @@ impl MigrationLock {
         keepalive: Duration,
     ) -> Result<Self, MigrationError> {
         let deadline = deadline_after(timeout);
-        let mut conn = connect(catalog, "extenddb migrate").await?;
+        let mut conn = connect(catalog, MIGRATE_APPLICATION).await?;
         if let Err(e) = take_migration_keys(&mut conn, timeout, deadline).await {
             let _ = conn.close().await;
             return Err(e);
         }
+        Ok(Self::holding(conn, deadline, keepalive))
+    }
+
+    /// [`MigrationLock::acquire`] for a server that starts under
+    /// `catalog_upgrade = "apply"`, on a session named
+    /// [`STARTUP_MIGRATION_APPLICATION`]. The sessions that hold the
+    /// migration key are read every [`POLL`], and the key is tried only after
+    /// a read that finds none and a status read, with no lock, that finds the
+    /// catalog `waiting` names still behind. `Ok(None)`, with no key held,
+    /// when that status read finds the catalog migrated: the server then
+    /// serves it.
+    ///
+    /// # Errors
+    ///
+    /// As [`MigrationLock::acquire`].
+    pub async fn acquire_unless_migrated(
+        catalog: &PgConnectOptions,
+        timeout: Duration,
+        waiting: (&dyn CatalogMigrations, &Target),
+    ) -> Result<Option<Self>, MigrationError> {
+        let deadline = deadline_after(timeout);
+        let mut conn = connect(catalog, STARTUP_MIGRATION_APPLICATION).await?;
+        match take_keys_unless_migrated(&mut conn, timeout, deadline, waiting).await {
+            Ok(true) => Ok(Some(Self::holding(conn, deadline, KEEPALIVE_INTERVAL))),
+            taken => {
+                let _ = conn.close().await;
+                taken.map(|_| None)
+            }
+        }
+    }
+
+    /// The lock over `conn`, whose transaction holds both keys, renewed
+    /// every `keepalive`.
+    fn holding(conn: PgConnection, deadline: Instant, keepalive: Duration) -> Self {
         let held = Held::new(
             conn,
             "migration lock",
@@ -250,11 +301,11 @@ impl MigrationLock {
             keepalive,
         );
         let keepalive = spawn_keepalive(Arc::clone(&held), keepalive, None);
-        Ok(Self {
+        Self {
             held,
             keepalive,
             deadline,
-        })
+        }
     }
 
     pub(crate) fn handle(&self) -> LockHandle {
@@ -321,10 +372,75 @@ async fn take_migration_keys(
     timeout: Duration,
     deadline: Instant,
 ) -> Result<(), MigrationError> {
+    begin_keys(conn).await?;
+    take_key(conn, &MIGRATION, timeout, deadline).await?;
+    take_serving_key(conn, timeout, deadline).await
+}
+
+/// The takes of [`MigrationLock::acquire_unless_migrated`], whose doc gives
+/// the reads: `Ok(false)`, rolled back, when a read finds the catalog migrated.
+async fn take_keys_unless_migrated(
+    conn: &mut PgConnection,
+    timeout: Duration,
+    deadline: Instant,
+    (migrations, target): (&dyn CatalogMigrations, &Target),
+) -> Result<bool, MigrationError> {
+    begin_keys(conn).await?;
+    let mut told = false;
+    loop {
+        if holders(conn, MIGRATION_KEY)
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            // After a failed read the key is tried, and the run reads the
+            // status again under the lock.
+            if migrations
+                .status(target)
+                .await
+                .is_ok_and(|status| nothing_to_apply(&status))
+            {
+                let _ = statement(conn, "ROLLBACK").await;
+                return Ok(false);
+            }
+            if try_key(conn, "pg_try_advisory_xact_lock", MIGRATION_KEY)
+                .await
+                .map_err(|e| MigrationError::store("take the migration lock", e))?
+            {
+                break;
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.as_millis() == 0 {
+            return Err(still_held(conn, &MIGRATION, timeout).await);
+        }
+        if !told {
+            let names = holders(conn, MIGRATION_KEY).await.unwrap_or_default();
+            println!("{}", migrator_waiting(&listed(&names), shown_secs(left)));
+            told = true;
+        }
+        tokio::time::sleep(POLL.min(left)).await;
+    }
+    take_serving_key(conn, timeout, deadline).await?;
+    Ok(true)
+}
+
+/// Open the lock's transaction, with the session timeouts that would end it
+/// turned off ([`keep_open`]).
+async fn begin_keys(conn: &mut PgConnection) -> Result<(), MigrationError> {
     let fail = |e: sqlx::Error| MigrationError::store("take the migration lock", e);
     statement(conn, "BEGIN").await.map_err(fail)?;
-    keep_open(conn).await.map_err(fail)?;
-    take_key(conn, &MIGRATION, timeout, deadline).await?;
+    keep_open(conn).await.map_err(fail)
+}
+
+/// Take the serving key exclusively, waiting for running servers until
+/// `deadline`, and check that the transaction holds both keys.
+async fn take_serving_key(
+    conn: &mut PgConnection,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<(), MigrationError> {
+    let fail = |e: sqlx::Error| MigrationError::store("take the migration lock", e);
     take_key(conn, &SERVING, timeout, deadline).await?;
     let both: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = $1 \
@@ -533,7 +649,13 @@ async fn register_on(conn: &mut PgConnection, application: &str) -> Result<(), M
         ""
     };
     let fail = |e: sqlx::Error| MigrationError::store("register the server", e);
-    statement(conn, "BEGIN").await.map_err(fail)?;
+    // The transaction lasts as long as the server or the command runs. At
+    // READ COMMITTED it holds no snapshot between statements. At a REPEATABLE
+    // READ or SERIALIZABLE default it would hold its first snapshot, and
+    // VACUUM could not remove the rows that die after it.
+    statement(conn, "BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+        .map_err(fail)?;
     // Inside the transaction that holds the key, so a transaction-mode pooler
     // applies them to the backend the key lives on; they last as long as the
     // transaction, which is the registration's life.

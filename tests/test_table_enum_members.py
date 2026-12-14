@@ -6,7 +6,9 @@
 Measured against Amazon DynamoDB in us-east-1 on 13 and 14 Nov 2026, and
 beside another such member or a member of the wrong JSON type on 17 and 18
 Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
-13, 14 and 18 Nov 2026. Each request went out twice with the same answer.
+13, 14 and 18 Nov 2026, and beside the table name, tag, enum, stream and
+capacity checks on 14 Dec 2026. Each request went out twice with the same
+answer.
 
 - The service answers ``ValidationException`` with the enum text, the member
   path and the set in its own order, at most ten faults.
@@ -17,7 +19,8 @@ Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
   sends, so these rows check the exception only.
 - A TableClass outside its set gets the service's own sentence. A member of
   the wrong JSON type and a table name of a bad length or a bad character
-  answer ahead of it, on CreateTable and on UpdateTable.
+  answer ahead of it, on CreateTable and on UpdateTable, and a refused tag
+  on CreateTable.
   It answers ahead of every member fault.
 - CreateTable refuses an SSEType outside its set and a KMSMasterKeyId of
   more than 2048 characters with the other member faults. After them it
@@ -103,6 +106,7 @@ HASH = [{"AttributeName": "pk", "KeyType": "HASH"}]
 TABLE = {"AttributeDefinitions": _defs("pk", "g"), "KeySchema": HASH,
          "BillingMode": "PAY_PER_REQUEST"}
 BAD_GSI = [_index("gsi", "g", "EVERY_ATTRIBUTE")]
+GSI_ALL = [_index("gsi", "g", "all")]
 BAD_CREATE = [{"Create": _index("gsi", "g", "ALL_ATTRIBUTES")}]
 LSI = {
     "IndexName": "lsi",
@@ -111,6 +115,7 @@ LSI = {
     "Projection": {"ProjectionType": "INCLUDES"},
 }
 GSI_FAULT = _projection("EVERY_ATTRIBUTE", "globalSecondaryIndexes.1.member")
+ALL_FAULT = _projection("all", "globalSecondaryIndexes.1.member")
 CREATE_FAULT = _projection("ALL_ATTRIBUTES", "globalSecondaryIndexUpdates.1.member.create")
 
 # (id, operation, body without TableName, the answer's message or SERIALIZATION).
@@ -181,6 +186,52 @@ ROWS = [
      {"StreamSpecification": _stream(True, view)}, _view(view))
     for view in ("NEW_AND_OLD_IMAGE", "keys_only", "", "TOTAL")
 ] + [
+    # The service skips a member that the model of its structure does not
+    # have, with all that the member holds, so the refusal of the value
+    # stands. The last two rows hold members that the model has, and their
+    # wrong JSON type answers first (measured 7 Dec 2026).
+    ("ct-unknown-key-schema", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": GSI_ALL, "XFoo": {"KeySchema": ["x"]}}, ALL_FAULT),
+    ("ct-unknown-projection", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": GSI_ALL, "Extra": {"Projection": [1]}}, ALL_FAULT),
+    ("ct-tag-update", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": GSI_ALL,
+      "Tags": [{"Key": "k", "Value": "v", "Update": 1}]}, ALL_FAULT),
+    ("ct-gsi-delete", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": [{**GSI_ALL[0], "Delete": 1}]}, ALL_FAULT),
+    ("ct-projection-unknown", "CreateTable",
+     {**TABLE, "GlobalSecondaryIndexes": [
+         {**GSI_ALL[0], "Projection": {"ProjectionType": "all", "XFoo": {"KeySchema": ["x"]}}}]},
+     ALL_FAULT),
+    ("ct-lsi-throughput", "CreateTable",
+     {**TABLE, "AttributeDefinitions": _defs("pk", "sk", "l"),
+      "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "RANGE"}],
+      "LocalSecondaryIndexes": [{**LSI, "Projection": {"ProjectionType": "all"},
+                                 "ProvisionedThroughput": [1]}]},
+     _projection("all", "localSecondaryIndexes.1.member")),
+    ("ut-create-unknown", "UpdateTable",
+     {"AttributeDefinitions": _defs("g"), "GlobalSecondaryIndexUpdates": [
+         {"Create": {**GSI_ALL[0], "Extra": {"ProvisionedThroughput": [1]}}}]},
+     _projection("all", "globalSecondaryIndexUpdates.1.member.create")),
+    ("ut-stream-projection", "UpdateTable",
+     {"StreamSpecification": {**_stream(True, "x"), "Projection": 5}}, _view("x")),
+    ("ut-key-schema", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"), "KeySchema": ["x"]}, _view("x")),
+    ("ut-replica-create-throughput", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"), "ReplicaUpdates": [
+         {"Create": {"RegionName": "us-west-2", "ProvisionedThroughput": [1]}}]},
+     _view("x")),
+    ("ut-definition-key-type", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"),
+      "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S", "KeyType": {}}]},
+     _view("x")),
+    ("ut-throughput-mode-object", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"), "TableThroughputMode": {"PROVISIONED": None}},
+     SERIALIZATION),
+    ("ut-replica-create-array", "UpdateTable",
+     {"StreamSpecification": _stream(True, "x"), "ReplicaUpdates": [{"Create": [1]}]},
+     SERIALIZATION),
+] + [
     # A member of the wrong JSON type answers first.
     ("ct-defs", "CreateTable",
      {**TABLE, "AttributeDefinitions": "x", "GlobalSecondaryIndexes": BAD_GSI},
@@ -248,6 +299,8 @@ KEY_2049 = "k" * 2049
 KEY_FAULT = _too_long(KEY_2049, "sSESpecification.kMSMasterKeyId", 2048)
 NAME_256 = "t" * 256
 KMS_REQUIRED = _invalid("SSEType KMS is required if KMSMasterKeyId is specified")
+BAD_TAG = [{"Key": "k!", "Value": "v"}]
+TAG_FAULT = "The Tag Key provided is invalid, Key: k!"
 
 
 def _sse(**spec) -> dict:
@@ -312,6 +365,32 @@ ROWS += [
      {"TableName": "tr04 bad!", "TableClass": "BOGUS"},
      ONE + _clause("tr04 bad!", "tableName",
                    "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+")),
+    # Where these checks meet the table name, tag, enum, stream and capacity
+    # checks of CreateTable (measured 14 Dec 2026). An Enabled string that the
+    # service does not read answers ahead of each, and a refused tag answers
+    # ahead of the table class and the member faults.
+    *[(f"ct-sse-on-{label}", "CreateTable", {**_sse(Enabled="on", SSEType="KMS"), **members},
+       SERIALIZATION)
+      for label, members in [
+          ("short-name", {"TableName": "ab"}),
+          ("tags", {"Tags": BAD_TAG}),
+          ("billing", {"BillingMode": "BOGUS"}),
+          ("stream", {"StreamSpecification": {}}),
+          ("table-class", {"TableClass": "BOGUS"}),
+      ]],
+    ("ct-table-class-bad-tag", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "Tags": BAD_TAG}, TAG_FAULT),
+    ("ct-sse-bogus-bad-tag", "CreateTable",
+     {**_sse(Enabled=True, SSEType="BOGUS"), "Tags": BAD_TAG}, TAG_FAULT),
+    # The tag key that reads aws: once U+017F is read as s answers first, and
+    # the provisioned-capacity maximum after.
+    ("ct-sse-aes256-long-s-tag", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"), "Tags": [{"Key": "aw\u017f:foo", "Value": "v"}]},
+     "One or more parameter values were invalid"),
+    ("ct-sse-aes256-capacity", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"), "BillingMode": "PROVISIONED",
+      "ProvisionedThroughput": {"ReadCapacityUnits": 40001, "WriteCapacityUnits": 1}},
+     _invalid("SSEType AES256 is not supported")),
 ]
 
 

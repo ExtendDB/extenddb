@@ -196,6 +196,10 @@ pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>,
     Ok(tokens)
 }
 
+pub(super) fn syntax_error(token: &str, near: &str) -> String {
+    format!("Syntax error; token: \"{token}\", near: \"{near}\"")
+}
+
 /// Tokenize with an expression type prefix for DynamoDB-compatible error messages.
 ///
 /// On invalid characters, produces: `"Invalid {expr_type}: Syntax error; token: "{tok}", near: "{near}"`
@@ -358,8 +362,12 @@ fn push_token(
     Ok(())
 }
 
+/// A name written in an expression starts with a letter. Amazon `DynamoDB`
+/// refuses a name that starts with `_` as a syntax error at the `_`, and
+/// takes `_` after the first character and in a `#name` or `:value`
+/// (measured 2026-11-14 and 2026-11-18).
 fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_'
+    c.is_ascii_alphabetic()
 }
 
 fn is_ident_char(c: u8) -> bool {
