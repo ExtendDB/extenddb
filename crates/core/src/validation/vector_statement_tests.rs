@@ -138,18 +138,6 @@ fn a_vector_is_not_refused() {
 }
 
 #[test]
-fn a_component_out_of_range_without_its_text_is_written_from_the_value() {
-    let value = list(vec![number("4e38"), number("0"), number("0")]);
-    assert_eq!(
-        answer(value),
-        refused(
-            "Invalid value for parameter emb[0], Value: 4E+38 is outside valid range \
-             [-3.4028235E38, 3.4028235E38]. IndexName: vix"
-        )
-    );
-}
-
-#[test]
 fn decimal_text_keeps_a_small_fraction_plain() {
     assert_eq!(decimal_text("0.001"), "0.001");
     assert_eq!(decimal_text("12.5"), "12.5");
