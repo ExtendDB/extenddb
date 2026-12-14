@@ -521,9 +521,7 @@ impl StreamEngine for PostgresEngine {
             let records: Vec<StreamRecord> = rows
                 .into_iter()
                 .filter_map(|(_, data)| data)
-                .map(|data| {
-                    serde_json::from_value(data).map_err(|e| StorageError::Internal(e.to_string()))
-                })
+                .map(crate::catalog_json::from_catalog_json)
                 .collect::<Result<Vec<_>, _>>()?;
 
             let last_seq = records.last().map(|r| r.dynamodb.sequence_number.clone());
@@ -672,7 +670,7 @@ impl StreamEngine for PostgresEngine {
         account_id: &str,
         stream_arn: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         let account_id = account_id.to_string();
         let stream_arn = stream_arn.to_string();
         let shard_id = shard_id.to_string();
@@ -719,6 +717,21 @@ impl StreamEngine for PostgresEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
             Ok(row.map(|(s,)| s))
+        })
+    }
+
+    fn first_sequence_number_at_or_after(
+        &self,
+        shard_id: &str,
+        at_ms: i64,
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
+        let shard_id = shard_id.to_owned();
+        Box::pin(async move {
+            // The seek reads `stream_records`, so the shard's committed writes
+            // are numbered first, as for LATEST above.
+            self.number_before_read_or_log(&shard_id, None).await;
+            self.first_sequence_number_at_or_after_impl(&shard_id, at_ms)
+                .await
         })
     }
 }

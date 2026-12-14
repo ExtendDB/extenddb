@@ -12,13 +12,13 @@ use aws_sigv4::http_request::{
     PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign as sdk_sign,
 };
 use aws_sigv4::sign::v4;
-use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use extenddb_auth::sigv4::{canonical, parse};
 use extenddb_auth::{
     AuthIdentity, AuthProvider, BuiltinAuthProvider, CachedCredentialStore, CredentialStore,
     StoredCredential,
 };
 use extenddb_core::error::DynamoDbError;
+use http::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::capture;
 
@@ -448,7 +448,7 @@ pub fn server_canonical_request(wire: &Wire) -> String {
     let value = wire
         .value("authorization")
         .expect("an authorization header");
-    let parsed = parse::parse_authorization(value).expect("the server parses the header");
+    let parsed = parse::parse_authorization(value, false).expect("the server parses the header");
     canonical::canonical_request(
         "POST",
         "/",
@@ -553,9 +553,15 @@ fn is_principal_of(identity: &AuthIdentity, key: Key) -> bool {
                 account_id,
                 role_name,
                 session_name,
+                access_key_id,
             },
             Key::Session,
-        ) => account_id == ACCOUNT_ID && role_name == ROLE_NAME && session_name == SESSION_NAME,
+        ) => {
+            account_id == ACCOUNT_ID
+                && role_name == ROLE_NAME
+                && session_name == SESSION_NAME
+                && access_key_id == Key::Session.id()
+        }
         _ => false,
     }
 }

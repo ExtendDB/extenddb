@@ -77,9 +77,11 @@ impl Scratch {
 
 async fn drop_databases(admin: &PgPool, names: &[String]) {
     for name in names {
-        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
-            .execute(admin)
-            .await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+        )))
+        .execute(admin)
+        .await;
     }
 }
 
@@ -162,7 +164,7 @@ async fn scratch() -> Scratch {
         names: vec![catalog_name.clone(), data_name.clone()],
     };
     for name in [&catalog_name, &data_name] {
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(&admin)
             .await
             .expect("create a scratch database");
@@ -456,10 +458,12 @@ async fn record_columns(
 }
 
 async fn rows_in(db: &PgPool, physical: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT count(*) FROM {physical}"))
-        .fetch_one(db)
-        .await
-        .expect("count rows")
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {physical}"
+    )))
+    .fetch_one(db)
+    .await
+    .expect("count rows")
 }
 
 async fn base_rows(s: &Scratch, table_id: &str) -> i64 {
@@ -1379,8 +1383,9 @@ async fn finish_restore_flips_the_table_and_every_index_and_clears_the_progress(
             .await
             .expect("load");
     }
-    // An index a backend left CREATING (none does on this backend; the flip
-    // states the rule once) is moved with the table.
+    // An index left CREATING is moved with the table. The vector index is
+    // CREATING from the registration, as an index created with its table is;
+    // no secondary index is, so one is set CREATING here.
     sqlx::query(
         "UPDATE indexes SET index_status = 'CREATING' WHERE table_id = $1 AND index_name = 'gix'",
     )
@@ -1389,11 +1394,16 @@ async fn finish_restore_flips_the_table_and_every_index_and_clears_the_progress(
     .await
     .expect("set an index CREATING");
     if s.vector {
-        sqlx::query("UPDATE vector_indexes SET index_status = 'CREATING' WHERE table_id = $1")
-            .bind(&key.table_id)
-            .execute(&s.catalog)
+        let statuses: Vec<String> = vector_indexes(&s, &key.table_id)
             .await
-            .expect("set the vector index CREATING");
+            .into_iter()
+            .map(|(_, status)| status)
+            .collect();
+        assert_eq!(
+            statuses,
+            ["CREATING"],
+            "the vector index is CREATING with its target"
+        );
     }
 
     // The sweep: `Still`'s rows stay while it is RUNNING; a row of a table
@@ -1795,3 +1805,8 @@ async fn sweep_keeps_a_progress_row_registered_between_the_two_reads() {
     drop(claim);
     s.cleanup().await;
 }
+
+// --- U+0000 and U+0001 in loaded items -----------------------------------------
+
+#[path = "restore_job/control_chars.rs"]
+mod control_chars;

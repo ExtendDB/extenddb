@@ -61,12 +61,12 @@ fn render_dashboard(
             let (account_count, admin_count) = counts.unwrap_or((0, 0));
             format!(
                 r#"<div class="card">
-<h2 style="margin:0">{account_count}</h2>
+<h2 class="con-m-0">{account_count}</h2>
 <p>Accounts</p>
 <a href="/console/accounts">View all &rarr;</a>
 </div>
 <div class="card">
-<h2 style="margin:0">{admin_count}</h2>
+<h2 class="con-m-0">{admin_count}</h2>
 <p>Admin Users</p>
 </div>"#
             )
@@ -79,7 +79,7 @@ fn render_dashboard(
             let eun = html::escape(user_name);
             format!(
                 r#"<div class="card">
-<h2 style="margin:0">{eun}</h2>
+<h2 class="con-m-0">{eun}</h2>
 <p>Your user in account {eid}</p>
 <a href="/console/accounts/{eid}/users/{eun}">Access keys &rarr;</a>
 </div>"#
@@ -89,7 +89,7 @@ fn render_dashboard(
 
     let content = format!(
         r#"<h1>Dashboard</h1>
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1rem">
+<div class="con-stat-grid">
 {cards}
 </div>"#
     );
@@ -139,7 +139,7 @@ pub async fn list_accounts(State(state): State<Arc<ConsoleState>>, headers: Head
     table.push_str("</tbody></table>");
 
     let new_btn = if is_admin(&session.identity) {
-        r#"<a href="/console/accounts/new" class="btn btn-primary" style="margin-bottom:1rem;display:inline-block">New Account</a>"#
+        r#"<a href="/console/accounts/new" class="btn btn-primary con-btn-top">New Account</a>"#
     } else {
         ""
     };
@@ -182,7 +182,7 @@ pub async fn new_account_form(
 <input id="account_id" name="account_id" type="text" placeholder="123456789012 (auto-generated if empty)">
 <label for="account_name">Account Name</label>
 <input id="account_name" name="account_name" type="text" required placeholder="dev-team">
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts" class="btn">Cancel</a>
 </div>
@@ -329,7 +329,7 @@ pub async fn account_detail(
     let admin_actions = if is_admin(&session.identity) {
         format!(
             r#"<form class="inline" method="post" action="/console/accounts/{eid}/delete"
-                onsubmit="return confirm('Delete account {eid}?')">
+                data-confirm="Delete account {eid}?">
 <button class="btn btn-danger btn-sm" type="submit">Delete Account</button>
 </form>"#
         )
@@ -338,7 +338,7 @@ pub async fn account_detail(
     };
 
     let mut content = format!(
-        r#"{crumbs}<h1>{} <small style="color:#666">({eid})</small></h1>
+        r#"{crumbs}<h1>{} <small class="con-dim">({eid})</small></h1>
 {admin_actions}
 <h2>Users ({count})</h2>"#,
         html::escape(&detail.account_name),
@@ -348,7 +348,7 @@ pub async fn account_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/users/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New User</a>"#
+            r#"<a href="/console/accounts/{eid}/new-user" class="btn btn-primary btn-sm con-btn-add">New User</a>"#
         );
     }
 
@@ -367,7 +367,7 @@ pub async fn account_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/groups/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New Group</a>"#
+            r#"<a href="/console/accounts/{eid}/new-group" class="btn btn-primary btn-sm con-btn-add">New Group</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Group Name</th></tr></thead><tbody>");
@@ -385,7 +385,7 @@ pub async fn account_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/roles/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New Role</a>"#
+            r#"<a href="/console/accounts/{eid}/new-role" class="btn btn-primary btn-sm con-btn-add">New Role</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Role Name</th></tr></thead><tbody>");

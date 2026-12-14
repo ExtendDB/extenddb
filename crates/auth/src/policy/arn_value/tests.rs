@@ -6,10 +6,12 @@ use serde_json::json;
 use super::*;
 use crate::policy::document::{PolicyDocument, parse_conditions};
 use crate::policy::variables::arn_value_lacks_fields;
+use extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES;
 
 /// Accepted by `CreatePolicy` (twice under each of `ArnEquals`, `ArnNotEquals`,
 /// `ArnLike`, `ArnNotLike`, `ForAnyValue:ArnLike`, `ArnNotLikeIfExists`) or
-/// by `PutRolePolicy`, 2026-10-30.
+/// by `PutRolePolicy`, 2026-10-30. The rows with 444455556666 and 4444 were
+/// sent with the account ID of the measured role (see `ROLE_ARN`).
 const IDENTITY_ACCEPTED: &[&str] = &[
     "*",
     "*:*",
@@ -34,11 +36,11 @@ const IDENTITY_ACCEPTED: &[&str] = &[
     "arn:aws:iam::123456789012:user/${aws:username}",
     "arn:aws:iam::123456789012:user/*",
     "arn:aws:iam::123456789012:user/alice",
-    "arn:aws:iam::9641",
-    "arn:aws:iam::964157134968",
-    "arn:aws:iam::964157134968:",
-    "arn:aws:iam::964157134968:role/*",
-    "arn:aws:iam::964157134968:role/extenddb-test-665-e1:x",
+    "arn:aws:iam::4444",
+    "arn:aws:iam::444455556666",
+    "arn:aws:iam::444455556666:",
+    "arn:aws:iam::444455556666:role/*",
+    "arn:aws:iam::444455556666:role/extenddb-test-665-e1:x",
 ];
 
 /// Rejected by `CreatePolicy` or `PutRolePolicy` with `MalformedPolicyDocument`
@@ -88,10 +90,13 @@ const TRUST_REJECTED: &[&str] = &[
     "arn:aws:iam:*",
 ];
 
-const ROLE_ARN: &str = "arn:aws:iam::964157134968:role/extenddb-test-665-e1";
+/// The measured role, with its account written as the example ID 444455556666.
+const ROLE_ARN: &str = "arn:aws:iam::444455556666:role/extenddb-test-665-e1";
 
 /// `ArnEquals` on `aws:PrincipalArn` for a session of `ROLE_ARN`, measured
-/// twice per pattern with `DescribeTable` on 2026-10-30.
+/// twice per pattern with `DescribeTable` on 2026-10-30. The requests named
+/// the account ID of the measured role. These rows write its 12 digits as
+/// 444455556666 and its first four digits as 4444.
 const MATCH_MEASURED: &[(&str, bool)] = &[
     ("*", false),
     ("*:*", false),
@@ -106,16 +111,16 @@ const MATCH_MEASURED: &[(&str, bool)] = &[
     ("arn:aws:iam:", true),
     ("arn:aws:iam:*", true),
     ("arn:aws:iam:us-east-1", false),
-    ("arn:aws:iam::9641", false),
-    ("arn:aws:iam::964157134968", true),
-    ("arn:aws:iam::964157134968:", false),
-    ("arn:aws:iam::964157134968:role/*", true),
-    ("arn:aws:iam::964157134968:role/extenddb-test-665-*", true),
+    ("arn:aws:iam::4444", false),
+    ("arn:aws:iam::444455556666", true),
+    ("arn:aws:iam::444455556666:", false),
+    ("arn:aws:iam::444455556666:role/*", true),
+    ("arn:aws:iam::444455556666:role/extenddb-test-665-*", true),
     (
-        "arn:aws:iam::964157134968:role/extenddb-test-665-e1:x",
+        "arn:aws:iam::444455556666:role/extenddb-test-665-e1:x",
         false,
     ),
-    ("arn:*:iam::964157134968:role/extenddb-test-665-e1", true),
+    ("arn:*:iam::444455556666:role/extenddb-test-665-e1", true),
     ("*:*:*:*:*:*", true),
 ];
 
@@ -271,7 +276,7 @@ fn matcher_needs_a_six_field_context_value() {
 fn matcher_compares_a_short_pattern_with_the_context_first_field() {
     assert!(!arn_condition_match(
         "arn:aws",
-        "foo:aws:iam::964157134968:role/r"
+        "foo:aws:iam::444455556666:role/r"
     ));
 }
 
@@ -302,7 +307,7 @@ fn the_write_check_rejects_a_bad_value_under_every_operator_form_and_effect() {
     ] {
         for effect in ["Allow", "Deny"] {
             let doc = identity_doc(effect, op, &json!(""));
-            let err = PolicyDocument::from_json_for_write(&doc)
+            let err = PolicyDocument::from_json_for_write(&doc, DEFAULT_MAX_POLICY_DOCUMENT_BYTES)
                 .expect_err("empty value must not be written");
             assert_eq!(
                 err.0,
@@ -319,7 +324,7 @@ fn the_write_check_rejects_a_bad_value_under_every_operator_form_and_effect() {
 fn the_write_check_rejects_a_list_holding_one_bad_value() {
     let value = json!(["arn:aws:iam::123456789012:user/alice", "foo:*"]);
     let doc = identity_doc("Allow", "ArnNotEquals", &value);
-    let err = PolicyDocument::from_json_for_write(&doc)
+    let err = PolicyDocument::from_json_for_write(&doc, DEFAULT_MAX_POLICY_DOCUMENT_BYTES)
         .expect_err("list with a bad value must not be written");
     assert!(err.0.contains("\"foo:*\""), "{err}");
     assert!(PolicyDocument::from_json(&doc).is_ok());
@@ -376,8 +381,11 @@ fn a_short_pattern_with_a_wildcard_first_field_is_refused_at_write() {
     for v in UNMEASURED_SHORT {
         assert!(is_valid_identity_arn_value(v), "the service accepts {v:?}");
         assert!(is_unmeasured_short_pattern(v), "{v:?}");
-        let err = PolicyDocument::from_json_for_write(&identity_doc("Deny", "ArnLike", &json!(v)))
-            .expect_err("refused at write");
+        let err = PolicyDocument::from_json_for_write(
+            &identity_doc("Deny", "ArnLike", &json!(v)),
+            DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
+        )
+        .expect_err("refused at write");
         assert_eq!(
             err.0,
             format!(
@@ -391,8 +399,11 @@ fn a_short_pattern_with_a_wildcard_first_field_is_refused_at_write() {
     for v in ["*:*", "*", "a*", "*:*:*:*:*:*", "arn:*"] {
         assert!(!is_unmeasured_short_pattern(v), "{v:?}");
         assert!(
-            PolicyDocument::from_json_for_write(&identity_doc("Deny", "ArnLike", &json!(v)))
-                .is_ok(),
+            PolicyDocument::from_json_for_write(
+                &identity_doc("Deny", "ArnLike", &json!(v)),
+                DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
+            )
+            .is_ok(),
             "{v:?}"
         );
     }
@@ -415,8 +426,11 @@ fn only_values_with_no_meaning_or_no_measurement_fail_closed() {
         }
         // Each is one the write check refuses.
         assert!(
-            PolicyDocument::from_json_for_write(&identity_doc("Deny", "ArnLike", &json!(v)))
-                .is_err(),
+            PolicyDocument::from_json_for_write(
+                &identity_doc("Deny", "ArnLike", &json!(v)),
+                DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
+            )
+            .is_err(),
             "{v:?}"
         );
     }
@@ -434,8 +448,11 @@ fn only_values_with_no_meaning_or_no_measurement_fail_closed() {
         assert!(fails_closed_at_evaluation(v, true), "{v:?}");
         assert!(!fails_closed_at_evaluation(v, false), "{v:?}");
         assert!(
-            PolicyDocument::from_json_for_write(&identity_doc("Deny", "ArnLike", &json!(v)))
-                .is_err(),
+            PolicyDocument::from_json_for_write(
+                &identity_doc("Deny", "ArnLike", &json!(v)),
+                DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
+            )
+            .is_err(),
             "{v:?}"
         );
     }
@@ -463,7 +480,13 @@ fn only_values_with_no_meaning_or_no_measurement_fail_closed() {
 fn from_json_accepts_values_the_service_accepts() {
     let value = json!(["*", "arn:aws:iam:*", "arn:aws:iam::123456789012:user/alice"]);
     assert!(PolicyDocument::from_json(&identity_doc("Allow", "ArnNotEquals", &value)).is_ok());
-    assert!(PolicyDocument::from_json_for_write(&identity_doc("Deny", "ArnLike", &value)).is_ok());
+    assert!(
+        PolicyDocument::from_json_for_write(
+            &identity_doc("Deny", "ArnLike", &value),
+            DEFAULT_MAX_POLICY_DOCUMENT_BYTES
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -504,17 +527,28 @@ fn the_session_policy_check_runs_the_arn_check_and_not_the_version_or_sid_check(
         .to_string()
     };
     let other = doc("2020-01-01", "Read-Only", "arn:aws:iam:*");
-    assert!(PolicyDocument::from_json_for_write(&other).is_err());
-    assert!(PolicyDocument::from_json_for_session_policy(&other).is_ok());
-    let err = PolicyDocument::from_json_for_session_policy(&doc("2012-10-17", "", ""))
-        .expect_err("an empty Arn value is refused");
+    assert!(
+        PolicyDocument::from_json_for_write(&other, DEFAULT_MAX_POLICY_DOCUMENT_BYTES).is_err()
+    );
+    assert!(
+        PolicyDocument::from_json_for_session_policy(&other, DEFAULT_MAX_POLICY_DOCUMENT_BYTES)
+            .is_ok()
+    );
+    let err = PolicyDocument::from_json_for_session_policy(
+        &doc("2012-10-17", "", ""),
+        DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
+    )
+    .expect_err("an empty Arn value is refused");
     assert_eq!(
         err.0,
         r#"Arn condition on aws:PrincipalArn holds "": its first field does not match arn"#
     );
     assert!(
-        PolicyDocument::from_json_for_session_policy(&doc("2012-10-17", "", "*:aws:iam:*"))
-            .is_err()
+        PolicyDocument::from_json_for_session_policy(
+            &doc("2012-10-17", "", "*:aws:iam:*"),
+            DEFAULT_MAX_POLICY_DOCUMENT_BYTES
+        )
+        .is_err()
     );
 }
 
