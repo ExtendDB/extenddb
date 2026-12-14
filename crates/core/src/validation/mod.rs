@@ -271,6 +271,7 @@ fn validate_create_table_definition_with(
         limits.allow_multipart_table_keys,
         refuse_repeated_key_attribute,
     )?;
+    validate_index_lists_not_empty(input, limits, refuse_repeated_key_attribute)?;
     gsi_throughput::validate_gsi_throughput_specified(
         input,
         limits,
@@ -308,18 +309,36 @@ fn validate_create_table_definition_with(
 /// Refuse an empty `LocalSecondaryIndexes` list, then an empty
 /// `GlobalSecondaryIndexes` list: with both empty, DynamoDB names
 /// `LocalSecondaryIndexes` (measured 2026-11-14). An absent member passes.
-/// DynamoDB answers a PROVISIONED table with no `ProvisionedThroughput` ahead
-/// of an empty list (measured 2026-11-18), so the table's throughput is
-/// checked first.
-fn validate_index_lists_not_empty(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+/// DynamoDB checks the table, then an empty `LocalSecondaryIndexes` list,
+/// then the faults of the local secondary indexes, then an empty
+/// `GlobalSecondaryIndexes` list, then the faults of each GSI (measured
+/// 2026-11-18 and 2026-12-14).
+fn validate_index_lists_not_empty(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    let gsis = input.global_secondary_indexes.as_deref();
     let member = if matches!(input.local_secondary_indexes.as_deref(), Some([])) {
+        // An empty GSI key schema keeps its answer from
+        // `validate_gsi_key_schemas`, as in `gsi_throughput`: the service
+        // reports it as a member constraint.
+        if gsis
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.key_schema.is_empty())
+        {
+            return Ok(());
+        }
+        validate_table_key_definitions(input)?;
         "LocalSecondaryIndexes"
-    } else if matches!(input.global_secondary_indexes.as_deref(), Some([])) {
+    } else if matches!(gsis, Some([])) {
+        validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+        validate_unique_index_names(input)?;
         "GlobalSecondaryIndexes"
     } else {
         return Ok(());
     };
-    validate_provisioned_throughput(input)?;
     Err(DynamoDbError::ValidationException(error_message(
         ErrorMessageKey::IndexListEmpty,
         &[member],
@@ -1144,6 +1163,31 @@ fn validate_table_key_definitions(input: &CreateTableInput) -> Result<(), Dynamo
     )
 }
 
+/// The table's key definitions, then the faults of the local secondary
+/// indexes in the order the service reports them before a provisioned GSI
+/// with no throughput (`gsi_throughput`): their key schema, their count, a
+/// table without a range key, an undefined key, and their projection. The
+/// service also reports the count, the range key, an undefined key and the
+/// projection before an empty `GlobalSecondaryIndexes` list.
+fn validate_local_index_faults(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    validate_table_key_definitions(input)?;
+    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
+    validate_lsi_count(input, limits)?;
+    validate_lsi_requires_range_key(input)?;
+    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
+    validate_keys_defined(
+        lsis.iter()
+            .flat_map(|l| l.key_schema.iter().map(|k| k.attribute_name.as_str())),
+        &input.attribute_definitions,
+    )?;
+    lsis.iter()
+        .try_for_each(|lsi| check_projection(&lsi.projection))
+}
+
 fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), DynamoDbError> {
     // A vector attribute must NOT be declared in AttributeDefinitions, and this is
     // checked before anything else here because the attribute may simultaneously be
@@ -1231,11 +1275,6 @@ fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), Dynamo
 
     // Every key attribute must have a definition
     validate_keys_defined(key_attrs.iter().copied(), &input.attribute_definitions)?;
-
-    // An empty index list is answered after a key attribute with no definition
-    // and ahead of a definition that no key uses (measured 2026-11-14 and
-    // 2026-11-18).
-    validate_index_lists_not_empty(input)?;
 
     // Every definition must be used by a key
     for def in &def_names {
