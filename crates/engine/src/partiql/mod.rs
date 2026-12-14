@@ -451,6 +451,15 @@ pub(crate) fn check_statement(
         check_parameter_count(stmt, params.len())?;
         return Err(too_many_operators());
     }
+    // After the operator count, which the parser leaves unrefused when the
+    // operand that is not a number comes before the count passes 300.
+    if let Some(message) = update
+        .sets
+        .iter()
+        .find_map(|set| write::operand_type_refusal(&set.value, params))
+    {
+        return Err(message);
+    }
     Ok(())
 }
 
@@ -684,6 +693,37 @@ mod tests {
         check_statement(&parse(sql).unwrap(), params, sql)
     }
 
+    #[test]
+    fn an_update_operand_that_is_not_a_number_is_refused_by_the_statement_checks() {
+        // The service refuses it before it reads the table (measured
+        // 2026-12-13), even beside 301 operators.
+        let many = (0..301)
+            .map(|i| format!("z{i} = 1 + {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("UPDATE \"tbl\" SET y = a + (b - 'x'), {many} WHERE pk = 'q'");
+        assert_eq!(
+            checked(&sql, &[]),
+            Err(
+                "Incorrect operand type for operator or function; operator or function: -, \
+                 operand type: S"
+                    .to_owned()
+            )
+        );
+        let params = [AttributeValue::Bool(true)];
+        assert_eq!(
+            checked(
+                "UPDATE \"tbl\" SET y = if_not_exists(a, ? + 1) WHERE pk = 'q'",
+                &params
+            ),
+            Err(
+                "Incorrect operand type for operator or function; operator or function: +, \
+                 operand type: BOOL"
+                    .to_owned()
+            )
+        );
+    }
+
     const OPERAND_TYPE: &str = "Incorrect operand type for operator or function; operator or function: <, operand type: \
          BOOL";
 
@@ -852,6 +892,16 @@ mod tests {
         };
         let update = |sets: &str| format!("UPDATE \"tbl\" SET {sets} WHERE pk = 'q'");
         let count = || Err(too_many_operators());
+        // The statements that reach the string operator, which the service
+        // refuses ahead of the table (measured 2026-12-13).
+        let refused = |symbol: &str| {
+            Err(format!(
+                "Incorrect operand type for operator or function; operator or function: \
+                 {symbol}, operand type: S"
+            ))
+        };
+        let plus_s = || refused("+");
+        let minus_s = || refused("-");
         let overflow = "Number overflow. Attempting to store a number with magnitude larger than \
                         supported range under root";
         let nesting = |step: &str| {
@@ -903,9 +953,12 @@ mod tests {
             ),
             (
                 update(&format!("{}, y = if_not_exists(c, 'x' + a)", ops(300))),
-                Ok(()),
+                plus_s(),
             ),
-            (update(&format!("{}, y = 1 + ('x' + a)", ops(300))), Ok(())),
+            (
+                update(&format!("{}, y = 1 + ('x' + a)", ops(300))),
+                plus_s(),
+            ),
             // A SET value that holds more than 301 operators round the
             // string and before it: 299 calls, each on the right of a `1+`,
             // round 300 sums and the string. The count keeps the
@@ -944,17 +997,17 @@ mod tests {
             ),
             // Arithmetic on a literal that holds no more than the 301st
             // operator, then past it.
-            (update(&format!("y = 'x' - a, {flat}")), Ok(())),
-            (update(&format!("{}, y = 'x' + a", ops(300))), Ok(())),
-            (update(&format!("{}, y = a + 'x'", ops(300))), Ok(())),
+            (update(&format!("y = 'x' - a, {flat}")), minus_s()),
+            (update(&format!("{}, y = 'x' + a", ops(300))), plus_s()),
+            (update(&format!("{}, y = a + 'x'", ops(300))), plus_s()),
             (
                 update(&format!("{}, y = 'x' + a, z = a + 1", ops(299))),
-                Ok(()),
+                plus_s(),
             ),
             (update(&format!("{}, y = (a + 1) + 'x'", ops(300))), count()),
             (
                 update(&format!("y = if_not_exists(b, 'x' + a), {flat}")),
-                Ok(()),
+                plus_s(),
             ),
             // The string in 300 groups, each closed by a `+ 1`, then in 301,
             // and in 150 and 151 levels of a call in a group, each closed by a
@@ -962,14 +1015,28 @@ mod tests {
             // levels too (measured at 301, 400 and 1000 groups, and at 151 and
             // 300 levels); the count keeps the translation within 300 groups
             // and calls (see the parser's `walk`).
-            (update(&groups(300)), Ok(())),
+            (update(&groups(300)), plus_s()),
             (update(&groups(301)), count()),
-            (update(&calls_and_groups(150)), Ok(())),
+            (update(&calls_and_groups(150)), plus_s()),
             (update(&calls_and_groups(151)), count()),
         ];
-        for literal in ["'x'", "true", "null", "[1]", "{'a': 1}", "<<1>>", "<<'a'>>"] {
+        for (literal, code) in [
+            ("'x'", "S"),
+            ("true", "BOOL"),
+            ("null", "NULL"),
+            ("[1]", "L"),
+            ("{'a': 1}", "M"),
+            ("<<1>>", "NS"),
+            ("<<'a'>>", "SS"),
+        ] {
             for value in [format!("y = {literal} + a"), format!("y = a + {literal}")] {
-                rows.push((update(&format!("{value}, {flat}")), Ok(())));
+                // First, the operand type comes ahead of the table (measured
+                // 2026-12-13); after 301 operators, the count does.
+                let operand = format!(
+                    "Incorrect operand type for operator or function; operator or function: +, \
+                     operand type: {code}"
+                );
+                rows.push((update(&format!("{value}, {flat}")), Err(operand)));
                 rows.push((update(&format!("{flat}, {value}")), count()));
             }
         }
@@ -1036,7 +1103,15 @@ mod tests {
         // A `?` bound to a value is answered as the same literal is.
         let string = AttributeValue::S("x".to_owned());
         for (sets, value, want) in [
-            (format!("y = ? + a, {flat}"), string.clone(), Ok(())),
+            (
+                format!("y = ? + a, {flat}"),
+                string.clone(),
+                Err(
+                    "Incorrect operand type for operator or function; operator or function: +, \
+                     operand type: S"
+                        .to_owned(),
+                ),
+            ),
             (format!("{flat}, y = ? + a"), string, count()),
             (
                 format!("y = ? + a, {flat}"),
