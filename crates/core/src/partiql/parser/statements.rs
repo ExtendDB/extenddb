@@ -30,6 +30,20 @@ impl Parser {
         } else if self.is_keyword("FROM") {
             self.bump();
             Ok(Statement::Update(self.update_led_by_from()?))
+        } else if matches!(self.peek().kind, TokenKind::LParen)
+            && matches!(self.nth_kind(1), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("SELECT"))
+        {
+            // The service runs `(SELECT ...)` as the statement (measured
+            // 2026-11-16, ExecuteStatement). shortcut: one pair only; two
+            // pairs, a clause after `)`, a write in parentheses and the other
+            // two operations are not measured, so they keep their answers.
+            self.bump();
+            self.bump();
+            let select = self.select(true)?;
+            if !self.eat(&TokenKind::RParen) {
+                return Err(self.term_error());
+            }
+            Ok(Statement::Select(select))
         } else if self.at_exists_statement() {
             Ok(Statement::Exists(self.exists_statement()?))
         } else {
