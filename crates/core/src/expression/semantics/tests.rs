@@ -43,12 +43,8 @@ fn l() -> AttributeValue {
 
 fn update_err(expr: &str, m: &ExpressionMaps) -> String {
     let tokens = tokenize(expr).unwrap();
-    let parsed = parse_update_sections(
-        &tokens,
-        Some(expr),
-        LimitsConfig::default().max_expression_depth,
-    )
-    .unwrap();
+    let parsed =
+        parse_update_sections(&tokens, expr, LimitsConfig::default().max_expression_depth).unwrap();
     match validate_update_semantics(&parsed, list_index_out_of_range(&tokens), m) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,
@@ -102,6 +98,12 @@ fn update_refs_in_expression_order() {
     assert_eq!(update_err("SET #u = :v, y = :q", &m), name("u"));
     assert_eq!(update_err("SET #u = #z", &m), name("u"));
     assert_eq!(update_err("SET x = :q + #z", &m), value("q"));
+    // The undefined reference of a right operand is refused before the item
+    // is read, whatever the type of the path on its left (measured for #2195,
+    // and for `list_append` in the review of #1180).
+    assert_eq!(update_err("SET a = s + :q", &m), value("q"));
+    assert_eq!(update_err("SET l = list_append(s, :q)", &m), value("q"));
+    assert_eq!(update_err("SET a = s + #z", &m), name("z"));
 }
 
 #[test]
@@ -243,13 +245,13 @@ fn add_and_delete_operand_types() {
     assert_eq!(
         update_err("DELETE s :n", &m),
         format!(
-            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: NUMBER, typeSet: ALLOWED_FOR_ADD_OPERAND"
+            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: NUMBER, typeSet: ALLOWED_FOR_DELETE_OPERAND"
         )
     );
     assert_eq!(
         update_err("DELETE s :l", &m),
         format!(
-            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: LIST, typeSet: ALLOWED_FOR_ADD_OPERAND"
+            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: LIST, typeSet: ALLOWED_FOR_DELETE_OPERAND"
         )
     );
     assert_eq!(update_err("ADD n :n, s :ss DELETE t :ss", &m), "OK");
