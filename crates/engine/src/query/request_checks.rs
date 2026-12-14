@@ -12,7 +12,7 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Projection, Token,
-    has_duplicate_key_condition, tokenize_for,
+    deep_path_roots, has_duplicate_key_condition, tokenize_for,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::QueryInput;
@@ -33,6 +33,9 @@ pub(super) struct CheckedRequest {
     /// The names of a desugared `AttributesToGet`.
     pub(super) extra_proj_names: HashMap<String, String>,
     pub(super) compiled_projection: Option<Projection>,
+    /// The attributes the projection's paths into a map member or a list
+    /// element start at (see `deep_path_roots`).
+    pub(super) projection_roots: Vec<String>,
 }
 
 /// Read a `Query` body and refuse its faults that come before the table is
@@ -127,16 +130,26 @@ pub(super) fn check_request(
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
-                Some(expr) => (
-                    Some(crate::expression_helpers::parse_condition_checked(
+                Some(expr) => {
+                    let filter = crate::expression_helpers::parse_condition_checked(
                         expr,
                         &maps,
                         limits,
                         false,
                         ExpressionKind::Filter,
-                    )?),
-                    None,
-                ),
+                    )?;
+                    // The operator count of a FilterExpression comes after its
+                    // references and operand types, and before the unused
+                    // placeholder check (measured 2026-10-25 and 2026-11-19).
+                    // A legacy QueryFilter of 160 conditions is accepted
+                    // (measured 2026-10-25), so it is not counted.
+                    extenddb_core::expression::validate_operator_count(
+                        &filter,
+                        ExpressionKind::Filter,
+                        limits.max_expression_operators,
+                    )?;
+                    (Some(filter), None)
+                }
                 None => (None, None),
             }
         };
@@ -231,6 +244,10 @@ pub(super) fn check_request(
         )?;
     }
     select_check?;
+    let projection_roots = match projection {
+        Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
+        None => Vec::new(),
+    };
     Ok(CheckedRequest {
         input,
         maps,
@@ -239,6 +256,7 @@ pub(super) fn check_request(
         key_condition_expression,
         extra_proj_names,
         compiled_projection,
+        projection_roots,
     })
 }
 

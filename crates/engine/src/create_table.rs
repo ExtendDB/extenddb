@@ -36,9 +36,10 @@ fn is_type_fault(msg: &str) -> bool {
 }
 
 pub async fn handle_create_table(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    let enum_faults = crate::nested_enums::EnumFaults::create_table(&mut body)?;
     // The service checks a member of the wrong JSON type before everything
     // else (measured 2026-11-23: TableName `ab` with a Tags string, and an
     // invalid tag with a KeySchema string, both get SerializationException).
@@ -83,6 +84,7 @@ pub async fn handle_create_table(
 
     crate::require_stream_enabled_member(&body)?;
     let mut input = parsed?;
+    enum_faults.check()?;
     input.resolve_table_throughput_mode();
 
     // A key that starts with `aws:` once U+017F is read as `s` is refused
