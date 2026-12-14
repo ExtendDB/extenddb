@@ -56,7 +56,8 @@ fn arithmetic_on_a_string_within_the_operator_count_is_translated_on_a_request_t
     // `?` 32 deep: the parser bounds the operators of the value that holds
     // the string on their own, and the translation of that value starts at
     // its root. The translation refuses the string at its operator, on a
-    // thread with the 2 MiB stack of a server worker thread.
+    // thread with the 2 MiB stack of a server worker thread; the statement
+    // checks give the refusal, ahead of the table lookup.
     let calls = |n: usize| format!("{}1{}", "if_not_exists(a,".repeat(n), ")".repeat(n));
     let beside = |string: &str| {
         format!(
@@ -119,16 +120,7 @@ fn arithmetic_on_a_string_within_the_operator_count_is_translated_on_a_request_t
                 let statement =
                     extenddb_core::partiql::parser::parse_for_execute_statement(&sql, &params)
                         .unwrap();
-                crate::partiql::check_statement(&statement, &params, &sql).unwrap();
-                let Statement::Update(update) = &statement else {
-                    panic!("expected an UPDATE");
-                };
-                let mut builder = ExprBuilder::default();
-                update
-                    .sets
-                    .iter()
-                    .try_for_each(|action| builder.operand(&action.value, &params).map(drop))
-                    .map_err(|e| e.message().to_owned())
+                crate::partiql::check_statement(&statement, &params, &sql)
             })
             .unwrap()
             .join()
