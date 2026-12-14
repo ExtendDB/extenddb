@@ -8,6 +8,7 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::expression::PathElement;
+use extenddb_core::expression::{deep_path_roots, expression_paths, refuse_read_path_into_key};
 use extenddb_core::types::{
     IndexType, KeyType, QueryOutput, Select, TableKeyInfo, VECTOR_INDEX_QUERY_NOT_SUPPORTED,
 };
@@ -59,6 +60,7 @@ pub async fn handle_query(
         key_condition_expression,
         extra_proj_names,
         compiled_projection,
+        projection_roots,
     } = request_checks::check_request(body, &ctx.limits)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
@@ -361,6 +363,17 @@ pub async fn handle_query(
             effective_maps,
             &query_key_info.attribute_definitions,
         )?;
+    }
+
+    // A projection path into a key attribute of the table or of the index
+    // queried, then a filter path into a key of the table that the index
+    // queried does not have, after the key condition value types and before
+    // the key value sizes (measured 2026-12-12). DynamoDB refuses a filter on
+    // a key of the table or index queried with another message.
+    refuse_read_path_into_key(&projection_roots, &query_key_info, false)?;
+    if let Some(ref filter) = filter {
+        let roots = deep_path_roots(expression_paths(filter), &maps)?;
+        refuse_read_path_into_key(&roots, &query_key_info, true)?;
     }
 
     // Refuse key values over the key size limits (hash 2048 bytes, all range

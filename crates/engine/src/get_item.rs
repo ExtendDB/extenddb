@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::Projection;
+use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
 use extenddb_core::types::GetItemInput;
 use extenddb_core::types::GetItemOutput;
 use extenddb_core::types::item_size_bytes;
@@ -103,6 +103,7 @@ pub async fn handle_get_item(
 
     // Parse and validate the projection once, before existence and before the
     // item fetch, so validation runs whether or not the table or item exists.
+    let mut key_path_roots = Vec::new();
     let projection = match effective_projection {
         Some(ref proj_str) => {
             let (parsed, list_index) =
@@ -126,6 +127,7 @@ pub async fn handle_get_item(
                     &parsed,
                 )?;
             }
+            key_path_roots = deep_path_roots(parsed.iter().map(Vec::as_slice), &maps)?;
             Some(compiled)
         }
         None => None,
@@ -150,6 +152,9 @@ pub async fn handle_get_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // A projection path into a key attribute comes after the key checks
+    // (measured 2026-12-12).
+    refuse_read_path_into_key(&key_path_roots, &key_info, false)?;
 
     let strongly_consistent = input.consistent_read == Some(true);
     let item = ctx

@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection};
+use extenddb_core::expression::{
+    ExpressionKind, ExpressionMaps, Projection, deep_path_roots, expression_paths,
+    refuse_read_path_into_key,
+};
 use extenddb_core::types::{
     IndexType, ProjectionType, ScanInput, ScanOutput, Select, TableKeyInfo,
     VECTOR_INDEX_BACKFILLING_SCAN_PREFIX, VECTOR_INDEX_SCAN_NOT_SUPPORTED,
@@ -89,40 +92,10 @@ pub async fn handle_scan(
     // The range checks on Limit, Segment and TotalSegments are parameter-level
     // checks the service runs ahead of every expression check (measured
     // 2026-10-14: a Scan with an undefined filter value and Limit 0 reports the
-    // limit). That Segment and TotalSegments go together, and Segment is below
-    // TotalSegments, is checked after the expressions (see below).
-    if let (Some(seg), Some(total)) = (input.segment, input.total_segments) {
-        if total < 1 {
-            return Err(DynamoDbError::ValidationException(
-                "The parameter TotalSegments should be greater than or equal to 1".to_owned(),
-            ));
-        }
-        if total > 1_000_000 {
-            return Err(DynamoDbError::ValidationException(format!(
-                "1 validation error detected: Value '{total}' at 'totalSegments' failed to satisfy constraint: Member must have value less than or equal to 1000000"
-            )));
-        }
-        if seg < 0 {
-            return Err(DynamoDbError::ValidationException(format!(
-                "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value greater than or equal to 0"
-            )));
-        }
-        if seg > 999_999 {
-            return Err(DynamoDbError::ValidationException(format!(
-                "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value less than or equal to 999999"
-            )));
-        }
-    }
-
-    // Validate Limit >= 1. The service's text carries neither the value nor a
-    // lower-case member name, for Scan as for Query (measured 2026-10-27).
-    if let Some(limit) = input.limit
-        && limit < 1
-    {
-        return Err(DynamoDbError::ValidationException(
-            "1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1".to_owned(),
-        ));
-    }
+    // limit; see `validate_scan_ranges`). That Segment and TotalSegments go
+    // together, and Segment is below TotalSegments, is checked after the
+    // expressions (see below).
+    validate_scan_ranges(&input)?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
@@ -197,6 +170,23 @@ pub async fn handle_scan(
                 None => (None, None),
             }
         };
+
+    // The operator count of a FilterExpression comes after its references and
+    // operand types, which `parse_condition_checked` checked above, and before
+    // the projection, the unused placeholder check and the table lookup
+    // (measured 2026-10-25 and 2026-11-19: the count beats an unused value, a
+    // missing table and an unknown IndexName, and an undefined placeholder or
+    // an operand of the wrong type beats the count). A legacy ScanFilter of
+    // 160 conditions is accepted (measured 2026-10-25), so it is not counted.
+    if filter_maps.is_none()
+        && let Some(ref f) = filter
+    {
+        extenddb_core::expression::validate_operator_count(
+            f,
+            ExpressionKind::Filter,
+            ctx.limits.max_expression_operators,
+        )?;
+    }
 
     // Parse ProjectionExpression or desugar legacy AttributesToGet
     let (effective_projection_str, extra_proj_names) = if input.projection_expression.is_some() {
@@ -409,6 +399,15 @@ pub async fn handle_scan(
         key_info.clone()
     };
 
+    // A projection path, then a filter path, into a key attribute of the
+    // table or of the index scanned (measured 2026-12-12).
+    let key_paths = projection
+        .iter()
+        .flat_map(|(paths, _)| paths)
+        .map(Vec::as_slice)
+        .chain(filter.iter().flat_map(expression_paths));
+    refuse_read_path_into_key(&deep_path_roots(key_paths, &maps)?, &scan_key_info, false)?;
+
     // Validate Select vs ProjectionExpression and index requirements
     if let Some(Select::AllProjectedAttributes) = input.select
         && index_info.is_none()
@@ -551,4 +550,49 @@ pub async fn handle_scan(
             ..Default::default()
         },
     })
+}
+
+/// Refuse a Limit, Segment or TotalSegments value outside its range. Each
+/// field is checked when it is present, with or without its partner
+/// (measured 2026-10-25 and 2026-11-23: `TotalSegments: 0` alone, or
+/// `Segment: -1` alone, answers that field's range, not the missing
+/// partner). For values inside the int32 range the service lists every
+/// fault of one request in the order Limit, Segment, TotalSegments; this
+/// check reports the first of them. A missing partner is reported by the
+/// pairing check in `handle_scan`.
+fn validate_scan_ranges(input: &ScanInput) -> Result<(), DynamoDbError> {
+    // The service's Limit text carries neither the value nor a lower-case
+    // member name, for Scan as for Query (measured 2026-10-27).
+    if let Some(limit) = input.limit
+        && limit < 1
+    {
+        return Err(DynamoDbError::ValidationException(
+            "1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1".to_owned(),
+        ));
+    }
+    if let Some(seg) = input.segment {
+        if seg < 0 {
+            return Err(DynamoDbError::ValidationException(format!(
+                "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value greater than or equal to 0"
+            )));
+        }
+        if seg > 999_999 {
+            return Err(DynamoDbError::ValidationException(format!(
+                "1 validation error detected: Value '{seg}' at 'segment' failed to satisfy constraint: Member must have value less than or equal to 999999"
+            )));
+        }
+    }
+    if let Some(total) = input.total_segments {
+        if total < 1 {
+            return Err(DynamoDbError::ValidationException(
+                "The parameter TotalSegments should be greater than or equal to 1".to_owned(),
+            ));
+        }
+        if total > 1_000_000 {
+            return Err(DynamoDbError::ValidationException(format!(
+                "1 validation error detected: Value '{total}' at 'totalSegments' failed to satisfy constraint: Member must have value less than or equal to 1000000"
+            )));
+        }
+    }
+    Ok(())
 }

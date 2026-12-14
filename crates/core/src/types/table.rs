@@ -147,8 +147,10 @@ pub enum SseType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProvisionedThroughput {
     #[serde(rename = "ReadCapacityUnits")]
+    #[serde(deserialize_with = "crate::serde_helpers::deserialize_capacity_units")]
     pub read_capacity_units: i64,
     #[serde(rename = "WriteCapacityUnits")]
+    #[serde(deserialize_with = "crate::serde_helpers::deserialize_capacity_units")]
     pub write_capacity_units: i64,
 }
 
@@ -1261,6 +1263,10 @@ pub struct UpdateTableInput {
     /// beside it is refused with the service's sentence.
     #[serde(rename = "SSESpecification", default)]
     pub sse_specification: Option<serde_json::Value>,
+    /// Read so that a value that is not a list of objects is refused, as the
+    /// service refuses it. `UpdateTable` does not act on it.
+    #[serde(rename = "ReplicaUpdates", default)]
+    pub replica_updates: Option<Vec<serde_json::Map<String, serde_json::Value>>>,
 }
 
 /// `UpdateTable` response body.
