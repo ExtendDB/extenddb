@@ -138,6 +138,41 @@ where
     Ok(Some(out))
 }
 
+/// Deserialize a `ReadCapacityUnits` or `WriteCapacityUnits` figure. This
+/// reader truncates a fraction toward zero and saturates a figure outside the
+/// 64-bit range. `DynamoDB` saturates an integer outside that range, and a
+/// figure whose integer part has 20 or more digits (measured 2026-11-14,
+/// 2026-11-18 and December 2026). It wraps a figure with a fraction or an
+/// exponent modulo 2^64 when its integer part has 19 digits and lies outside
+/// that range. In December 2026 `DynamoDB` read `9.3e18` as
+/// -9146744073709551616, where this reader reads 9223372036854775807. No
+/// wrapped figure lands in 1 to 1000000000000, so both refuse such a figure,
+/// with different texts.
+/// The saturation goes only as far as the largest 64-bit float, the largest
+/// number `serde_json` reads. A larger figure, such as `1e400`, gets the parse
+/// error `number out of range`, where `DynamoDB` reads it as
+/// 9223372036854775807 too (measured 2026-12-03).
+/// A figure with a fraction is read as a 64-bit float before the truncation,
+/// because the body is parsed before this reader runs. `DynamoDB` truncates
+/// the written decimal. So the answers differ where the float is the next
+/// integer up: `1.9999999999999999` reads as 2, where `DynamoDB` reads 1
+/// (measured in us-east-1 in December 2026). #1203 tracks the exact reading.
+///
+/// # Errors
+///
+/// Returns the deserializer error type when the value is not a number, or is
+/// a number past the largest 64-bit float.
+pub fn deserialize_capacity_units<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let number = serde_json::Number::deserialize(deserializer)?;
+    // `as` truncates a float toward zero and saturates it at the 64-bit bounds.
+    #[allow(clippy::cast_possible_truncation)]
+    let float = || number.as_f64().map_or(0, |v| v as i64);
+    Ok(number.as_i64().unwrap_or_else(float))
+}
+
 /// Deserialize `ExpressionAttributeNames`: keys are `#<ident>` (at most 255
 /// bytes), the map is non-empty, and each mapped attribute name is non-empty.
 ///

@@ -137,6 +137,13 @@ pub async fn handle_update_table(
     {
         return Err(e);
     }
+    // An index name answers before the capacity bound, and the bound before
+    // an empty index update (measured on a missing table). The order of a
+    // name against the other element rules beside the bound is not measured.
+    if let Some(tp) = &input.provisioned_throughput {
+        crate::gsi_updates::validate_gsi_update_names(&input)?;
+        extenddb_core::validation::provisioned_limits::check_table_capacity_bounds(tp)?;
+    }
 
     // The index rules answer before the stream rules and the table
     // WarmThroughput rule below, and after the billing mode and throughput

@@ -4853,6 +4853,35 @@ fn provisioned_override_with_throughput_is_accepted() {
     assert_eq!(overrides.provisioned_throughput, Some(throughput(5, 5)));
 }
 
+/// A restore of a backup that exists reads an override figure with the
+/// capacity reader on both paths, so `5.5` restores at 5. DynamoDB's answer
+/// to `5.5` here is not measured. An override figure
+/// past the table bound gets the CreateTable bound text. DynamoDB answers
+/// `LimitExceededException` for such a `WriteCapacityUnits` (#2175).
+#[tokio::test]
+async fn a_throughput_override_past_the_table_bound_is_refused_on_both_paths() {
+    for (write, answer) in [
+        (json!(1_000_000_000_000_i64), Ok(1_000_000_000_000)),
+        (json!(5.5), Ok(5)),
+        (
+            json!(1_000_000_000_001_i64),
+            Err("Given value 1000000000001 for WriteCapacityUnits is out of bounds"),
+        ),
+    ] {
+        let body = json!({
+            "ProvisionedThroughputOverride": { "ReadCapacityUnits": 1, "WriteCapacityUnits": write },
+        });
+        let restored = restored_input(source(Some(definition("PROVISIONED"))), body).await;
+        match answer {
+            Ok(write) => assert_eq!(
+                restored.unwrap().provisioned_throughput,
+                Some(throughput(1, write))
+            ),
+            Err(text) => assert_eq!(validation_message(restored.unwrap_err()), text),
+        }
+    }
+}
+
 #[test]
 fn invalid_provisioned_throughput_override_names_the_override_member() {
     // DynamoDB's answers, us-east-1, 2026-12-02, each request sent twice,
