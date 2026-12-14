@@ -2051,9 +2051,11 @@ pub fn validate_index_key_types(
 
 /// Validate that secondary-index key attributes present in the item an
 /// UpdateExpression produced match their declared scalar type, reporting with
-/// the wording `DynamoDB` uses for a value computed from the existing item.
+/// the wording `DynamoDB` uses for a value written from an attribute reference
+/// or from `if_not_exists`.
 ///
-/// The service checks literal operands before the condition with the
+/// The service checks an operand whose type the statement fixes (a
+/// placeholder, `list_append`, arithmetic) before the condition with the
 /// per-index `Type mismatch for Index Key` wording (see
 /// [`validate_index_key_literal_operands`]). A value that comes from an
 /// attribute reference or the fallback of `if_not_exists` is only known once
