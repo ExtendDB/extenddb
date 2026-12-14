@@ -18,12 +18,13 @@ fn temp_dir() -> tempfile::TempDir {
         .expect("dir")
 }
 
+/// The permission bits of `path`, with the setuid, setgid and sticky bits.
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .permissions()
         .mode()
-        & 0o777
+        & 0o7777
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -86,22 +87,33 @@ fn prepare_accepts_a_sqlite_url() {
     assert_eq!(mode(&wal), 0o600);
 }
 
+/// Files at 0644, and on Linux files whose only bits outside 0600 are the
+/// setuid, setgid and sticky bits, are set to 0600. macOS refuses the sticky
+/// bit on a regular file to a user other than root.
 #[test]
 fn prepare_sets_an_existing_database_and_its_sidecars_to_0600() {
-    let tmp = temp_dir();
-    let dir = tmp.path();
-    let db = dir.join("db.sqlite");
-    let files: Vec<PathBuf> = ["", "-wal", "-shm", "-journal"]
-        .iter()
-        .map(|suffix| sidecar(&db, suffix))
-        .collect();
-    for file in &files {
-        std::fs::write(file, b"").expect("create");
-        set_mode(file, 0o644);
-    }
-    prepare(&db.to_string_lossy()).expect("prepare");
-    for file in &files {
-        assert_eq!(mode(file), 0o600, "{}", file.display());
+    let start_modes: &[u32] = if cfg!(target_os = "linux") {
+        &[0o644, 0o7600]
+    } else {
+        &[0o644]
+    };
+    for &start in start_modes {
+        let tmp = temp_dir();
+        let dir = tmp.path();
+        let db = dir.join("db.sqlite");
+        let files: Vec<PathBuf> = ["", "-wal", "-shm", "-journal"]
+            .iter()
+            .map(|suffix| sidecar(&db, suffix))
+            .collect();
+        for file in &files {
+            std::fs::write(file, b"").expect("create");
+            set_mode(file, start);
+            assert_eq!(mode(file), start, "{} not set", file.display());
+        }
+        prepare(&db.to_string_lossy()).expect("prepare");
+        for file in &files {
+            assert_eq!(mode(file), 0o600, "{} from {start:o}", file.display());
+        }
     }
 }
 
@@ -381,11 +393,13 @@ fn a_file_that_cannot_be_narrowed_is_an_error() {
     let calls = read_only_calls(&fail);
     let err = super::prepare_with(&db.to_string_lossy(), false, &calls)
         .expect_err("a mode that cannot be set is accepted");
+    // The narrowing names the file by its resolved path, which differs from
+    // `db` when the temporary directory is reached through a symlink.
     assert_eq!(
         err,
         format!(
             "cannot set the mode of SQLite file {}: Read-only file system (os error 30)",
-            db.display()
+            std::fs::canonicalize(&db).expect("canonicalize").display()
         )
     );
     assert_eq!(mode(&db), 0o644);
@@ -397,6 +411,24 @@ fn a_file_that_cannot_be_narrowed_is_an_error() {
         format!(
             "cannot set the mode of SQLite database {}: Read-only file system (os error 30)",
             missing.display()
+        )
+    );
+}
+
+/// Without `/proc` mounted, the handle's name under `/proc/self/fd` does not
+/// exist, and the error names it as `docs/troubleshooting.md` quotes it. A
+/// missing name in the test's directory takes the place of that name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_handle_name_that_does_not_exist_is_not_available() {
+    let tmp = temp_dir();
+    let by_handle = tmp.path().join("7");
+    let err = super::set_existing_owner_only(&by_handle).expect_err("a missing name is accepted");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{} is not available (No such file or directory (os error 2))",
+            by_handle.display()
         )
     );
 }

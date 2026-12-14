@@ -313,6 +313,29 @@ async fn the_migration_runner_creates_the_target_of_a_dangling_symlink_owner_onl
     drop(runner);
 }
 
+/// A database file the runner cannot create is an error that names it, and
+/// SQLite opens nothing: here the target of a dangling symlink, in a
+/// directory that does not exist.
+#[tokio::test]
+async fn the_migration_runner_reports_a_database_file_it_cannot_create() {
+    let tmp = deployment_dir();
+    let dir = tmp.path();
+    let target = dir.join("missing").join("target.sqlite");
+    let link = dir.join("x.sqlite");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let err = SqliteMigrations::open(&link.to_string_lossy())
+        .await
+        .err()
+        .expect("the runner opened a database it could not create");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "create the database file {}: No such file or directory (os error 2)",
+            target.display()
+        )
+    );
+}
+
 /// Over a database an earlier version left at 0644 with no sidecars, the
 /// migration runner's open never shows a `-wal` or `-shm` file wider than
 /// 0600: the database is narrowed before SQLite opens it, so the sidecars
@@ -459,5 +482,27 @@ async fn the_catalog_pool_writes_through_a_mode_ro_url() {
         "a write through mode=ro",
         &["x.sqlite-wal", "x.sqlite-shm"],
     );
+    drop(store);
+}
+
+/// The read-only catalog pool of the diagnostics store, which `verify` and
+/// `catalog-check` open, changes no mode: over a database an earlier version
+/// left at 0644, every file is still 0644 after a read.
+#[tokio::test]
+async fn the_diagnostics_store_changes_no_mode() {
+    let tmp = deployment_dir();
+    let dir = tmp.path();
+    let path = database_path(dir);
+    init(&path).await;
+    set_every_mode(dir, 0o644);
+    let store = (extenddb_storage_sqlite::backend().diagnostics_store)(&path)
+        .await
+        .expect("diagnostics store");
+    assert_eq!(store.count_tables().await.expect("count_tables"), 0);
+    let modes = modes(dir);
+    assert!(modes.contains_key("x.sqlite"), "{modes:?}");
+    for (name, mode) in &modes {
+        assert_eq!(*mode, 0o644, "{name} is {mode:o} in {modes:?}");
+    }
     drop(store);
 }
