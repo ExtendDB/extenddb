@@ -462,7 +462,6 @@ fn error_body(error: &DynamoDbError) -> serde_json::Result<Vec<u8>> {
 /// below, as `DynamoDB` sends them (us-east-1, raw bodies, 2026-10-29 to
 /// 2026-11-20, and 2026-12-12 for `UnknownOperationException`), `message` on
 /// the others. `DynamoDB` also sends `Message` on
-/// `TransactionInProgressException`, which ExtendDB does not raise, and on
 /// `AccessDeniedException` (2026-11-12 and 2026-11-19), which keeps `message`
 /// here. An `UnknownOperationException` has a message only in an engine
 /// build without its `backup` feature; `DynamoDB` sends its message under
@@ -473,6 +472,7 @@ fn message_key(error: &DynamoDbError) -> &'static str {
     match error {
         DynamoDbError::TransactionCanceledException { .. }
         | DynamoDbError::IdempotentParameterMismatchException(_)
+        | DynamoDbError::TransactionInProgressException(_)
         | DynamoDbError::SerializationException(_)
         | DynamoDbError::UnknownOperationException(_) => "Message",
         _ => "message",

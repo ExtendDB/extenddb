@@ -1,0 +1,5 @@
+### on Cassandra, a `ClientRequestToken` row expires 10 minutes after its last write
+
+**What changed** (#852). On Cassandra, `TransactWriteItems` writes each token row with a TTL of 600 seconds. So a token stays used for 10 minutes after its last write, as on PostgreSQL, SQLite and MongoDB. 1.1.0 wrote the token rows with no TTL, so the token of a committed request never expired.
+
+**Who is affected.** Cassandra deployments whose clients send a `ClientRequestToken`. The same request sent again more than 10 minutes after its commit runs again, where 1.1.0 answered it as a replay. The token rows that 1.1.0 or an earlier release wrote keep no TTL after the upgrade, and they do not expire. So a later retry with such a token gets the answers of the [v1.1.0 token entry](#v110-a-clientrequesttoken-retry-compares-returnconsumedcapacity-and-returnitemcollectionmetrics) at any time. After a downgrade to 1.1.0, the token rows that 1.2.0 wrote expire 10 minutes after their last write. No catalog migration or configuration change is required.
