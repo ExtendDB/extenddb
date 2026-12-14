@@ -3585,9 +3585,18 @@ impl MongoEngine {
 
             let guard_token = uuid::Uuid::new_v4().to_string();
             let attempt_result: Result<bool, TxErr> = async {
+                // `$eq`, not a bare value: MongoDB reads a document whose
+                // first field name begins with `$` as an operator document,
+                // and `item_data` holds its attribute names in sorted order.
+                // When MongoDB could not read a bare value as an operator
+                // expression (`$abc` gives "unknown operator: $abc"), the
+                // filter failed and the index stayed CREATING. When it
+                // could, the expression might not match the item (`$eq`
+                // and `$ne` match nothing), and the item was left out of an
+                // ACTIVE index with no error.
                 let guard_result = base_coll
                     .update_one(
-                        doc! { "_id": &base_id, "item_data": item_data.clone() },
+                        doc! { "_id": &base_id, "item_data": { "$eq": item_data.clone() } },
                         doc! { "$set": { "_backfill_guard": &guard_token } },
                     )
                     .session(&mut session)
@@ -4464,6 +4473,10 @@ mod update_create;
 #[cfg(test)]
 #[path = "data_engine_live_tests.rs"]
 mod live_tests;
+
+#[cfg(test)]
+#[path = "data_engine_backfill_names_tests.rs"]
+mod backfill_names_tests;
 
 #[cfg(test)]
 mod tests {
