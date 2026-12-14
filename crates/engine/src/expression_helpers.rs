@@ -63,9 +63,8 @@ pub fn build_expression_maps(
 /// Amazon DynamoDB wraps the expression-stage errors of the single-item write
 /// APIs (PutItem, UpdateItem, DeleteItem) in `1 validation error detected: `:
 /// every `Invalid ConditionExpression:` and `Invalid UpdateExpression:` message,
-/// the unused-name and unused-value messages, the names-or-values-without-
-/// expression messages, and the nesting refusal of an `Expected` value
-/// (measured 2026-12-12). The read APIs, the batch APIs, and the transactions
+/// the unused-name and unused-value messages, and the names-or-values-without-
+/// expression messages. The read APIs, the batch APIs, and the transactions
 /// return the same messages bare. Apply this at the expression stage of those
 /// three handlers only; other validation messages there ("Cannot update
 /// attribute pk", key schema, item size) carry no prefix on the service.
@@ -84,20 +83,18 @@ pub fn single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
 }
 
 /// The starts of the messages [`single_item_write_prefix`] wraps.
-const SINGLE_ITEM_WRITE_WRAPPED: [&str; 6] = [
+const SINGLE_ITEM_WRITE_WRAPPED: [&str; 5] = [
     "Invalid ConditionExpression:",
     "Invalid UpdateExpression:",
     "Value provided in ExpressionAttribute",
     "ExpressionAttributeNames can only be specified",
     "ExpressionAttributeValues can only be specified",
-    "Nesting Levels have exceeded supported limits:",
 ];
 
-/// Undo [`single_item_write_prefix`] on a message that starts with one of the
-/// texts it wraps (also when the `DeleteItem` values check added the prefix),
-/// and leave every other message as it is. A `PartiQL` statement runs
-/// through the single-item write handlers and reports these messages without
-/// the wrapper (see `partiql::bare_expression_error`).
+/// Undo [`single_item_write_prefix`] on a message it wrapped, and leave every
+/// other message as it is. A PartiQL statement runs through the single-item
+/// write handlers and reports these messages without the wrapper (see
+/// `partiql::bare_expression_error`).
 #[cfg_attr(not(feature = "partiql"), allow(dead_code))]
 pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
     match err {
