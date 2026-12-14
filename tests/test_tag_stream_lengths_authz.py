@@ -12,7 +12,14 @@ with the members in bounds, for a stream ARN whose table segment is outside
 the pattern and for one with U+0000 in its label, where a principal allowed
 the action gets ``Invalid StreamArn``. ListTagsOfResource answers those two
 shapes the same way (us-east-1, 2026-12-10, a principal with no Allow on the
-table, all three operations, twice each).
+table, all three operations, twice each). A principal denied the three
+operations by the table's and the stream's resource policies got the IAM
+denial for a 129-character key on the stream ARN (2026-12-14, twice). On
+ListTagsOfResource past the 1283 bound the IAM decision also comes first: a
+stream ARN with an empty region field and 1300 more characters got the IAM
+denial, not the length refusal (2026-12-14, twice). A principal denied that
+action by its own policy was not measured on an ARN past the bound, as a
+resource policy covers only the exact ARN it is attached to.
 
 Prerequisites: extenddb with ``auth.provider = "builtin"`` on
 EXTENDDB_TEST_ENDPOINT, admin credentials in EXTENDDB_ADMIN_USER and
@@ -137,6 +144,7 @@ def test_a_denied_principal_gets_the_iam_denial_first(principals, shape):
     for op, call in (
         ("TagResource", lambda: client.tag_resource(ResourceArn=arn, Tags=[{"Key": K129, "Value": "v"}])),
         ("UntagResource", lambda: client.untag_resource(ResourceArn=arn, TagKeys=[K129])),
+        ("ListTagsOfResource", lambda: client.list_tags_of_resource(ResourceArn=arn + "x" * 1300)),
     ):
         code, message = _code(call)
         assert code == "AccessDeniedException", (op, message)

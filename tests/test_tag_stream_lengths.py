@@ -13,7 +13,7 @@ check and before the stream checks (``Invalid StreamArn``, the region, the
 table and the label), the tag grammar, the ``aws:`` prefix, a repeated key and
 the tag count. On a table ARN it applies no such check, and an over-long key
 or value gets the grammar's sentence. Every expected response in this file was
-measured against DynamoDB in us-east-1 on 2026-12-09 or 2026-12-10, twice,
+measured against DynamoDB in us-east-1 on 2026-12-09, 2026-12-10 or 2026-12-14, twice,
 as an administrator; ``test_tag_stream_lengths_authz.py`` holds the order against
 the IAM decision. ``test_a_nul_label_never_reaches_storage`` pins only the
 error class, which is the service's: its message depends on which ExtendDB
@@ -181,6 +181,8 @@ def test_a_table_arn_keeps_the_grammar_sentence(dynamodb_client_no_validation, s
 Q130, W258 = "q" * 130, "w" * 258
 ELEVEN = [f"{i:02d}" + "k" * 130 for i in range(11)]
 FIFTY = [{"Key": f"k{i}", "Value": "v"} for i in range(50)]
+FIVE_PAIRS = [{"Key": f"{i}" + "k" * 128, "Value": f"{i}" + "v" * 256} for i in range(5)]
+LONG_ARN = object()
 TAG_CASES = [
     ("key-then-value", [{"Key": K129, "Value": "v"}, {"Key": "b", "Value": V257}], [key_part(K129, 1), value_part(V257, 2)]),
     ("value-before-key", [{"Key": K129, "Value": V257}, {"Key": Q130, "Value": W258}],
@@ -199,13 +201,21 @@ TAG_CASES = [
     ("code-points-astral", [{"Key": "\U00020000" * 129, "Value": "v"}], [key_part("\U00020000" * 129, 1)]),
     ("code-points-astral-value", [{"Key": "k", "Value": "\U00020000" * 257}], [value_part("\U00020000" * 257, 1)]),
     ("quote-kept", [{"Key": "it's" + "k" * 126, "Value": "v"}], [key_part("it's" + "k" * 126, 1)]),
+    # After an over-long ARN (LONG_ARN: a stream ARN whose label is 1300 x), five tags of a 129 key
+    # and a 257 value: the tenth part is the fifth value.
+    ("ten-inside-a-tag", FIVE_PAIRS,
+     [LONG_ARN] + [p for i, t in enumerate(FIVE_PAIRS) for p in (value_part(t["Value"], i + 1), key_part(t["Key"], i + 1))][:9]),
 ]
 
 
 @pytest.mark.parametrize("tags,parts", [c[1:] for c in TAG_CASES], ids=[c[0] for c in TAG_CASES])
 def test_tag_resource_lists_every_failed_bound(dynamodb_client_no_validation, streams, tags, parts):
     client = dynamodb_client_no_validation
-    got = error_of(lambda: client.tag_resource(ResourceArn=streams["stream"], Tags=tags))
+    arn = streams["stream"]
+    if parts[0] is LONG_ARN:
+        arn = f"{streams['table']}/stream/" + "x" * 1300
+        parts = [arn_part(arn), *parts[1:]]
+    got = error_of(lambda: client.tag_resource(ResourceArn=arn, Tags=tags))
     assert got == ("ValidationException", refusal(*parts))
 
 
@@ -420,10 +430,11 @@ def test_an_empty_partition_takes_no_length_check(dynamodb_client_no_validation,
 
 
 def test_a_nul_label_never_reaches_storage(dynamodb_client_no_validation, streams):
-    """U+0000 in the label of an existing table's stream, past the ARN bound,
-    with valid tags: refused, never a server error, and nothing is stored."""
+    """U+0000 in the label of an existing table's stream, within the ARN bound
+    and with valid tags, so no length bound answers first: refused, never a
+    server error, and nothing is stored."""
     client = dynamodb_client_no_validation
-    arn = streams["stream"] + "\u0000" + "x" * 1300
+    arn = streams["stream"] + "\u0000"
     for call in (
         lambda: client.tag_resource(ResourceArn=arn, Tags=[{"Key": "nul", "Value": "v"}]),
         lambda: client.untag_resource(ResourceArn=arn, TagKeys=["nul"]),

@@ -405,6 +405,36 @@ mod tests {
         assert!(!got.contains("tags.10.member"), "{got}");
     }
 
+    #[test]
+    fn the_list_stops_at_ten_inside_a_tag() {
+        // An over-long ARN, then five tags each with a 129 key and a 257
+        // value: the tenth part is the fifth value, and the fifth key is not
+        // listed (measured 2026-12-14, twice).
+        let arn = format!("{STREAM}{}", "x".repeat(1300));
+        let tags: Vec<Tag> = (0..5)
+            .map(|i| {
+                tag(
+                    &format!("{i}{}", "k".repeat(128)),
+                    &format!("{i}{}", "v".repeat(256)),
+                )
+            })
+            .collect();
+        let mut want = vec![part(&arn, "resourceArn", AT_MOST_1283)];
+        for (i, t) in tags.iter().enumerate() {
+            want.push(part(
+                &t.value,
+                &format!("tags.{}.member.value", i + 1),
+                AT_MOST_256,
+            ));
+            want.push(key_part(&t.key, i + 1));
+        }
+        want.truncate(10);
+        assert_eq!(
+            message(check_stream_tag_lengths(&arn, &tags)),
+            format!("10 validation errors detected: {}", want.join("; "))
+        );
+    }
+
     /// `base` padded with `c` and then ASCII to `chars` code points, `multi`
     /// of them `c`.
     fn mixed(base: &str, chars: usize, multi: usize, c: char) -> String {
