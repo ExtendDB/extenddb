@@ -241,18 +241,19 @@ impl EnumFaults {
         }
     }
 
-    /// The length of the `KMSMasterKeyId`, which the service counts in
-    /// characters, then the `SSEType`.
+    /// The length of the `KMSMasterKeyId`, 1 to [`KMS_MASTER_KEY_ID_MAX`]
+    /// characters as the service counts them, then the `SSEType`.
     fn sse_specification(&mut self, body: &mut Value) {
         if let Some(key) = body
             .pointer("/SSESpecification/KMSMasterKeyId")
             .and_then(Value::as_str)
-            && key.chars().count() > KMS_MASTER_KEY_ID_MAX
+            && let Some(constraint) =
+                crate::request_limits::length_constraint(key, KMS_MASTER_KEY_ID_MAX)
         {
             self.0.push((
                 key.to_owned(),
                 "sSESpecification.kMSMasterKeyId".to_owned(),
-                format!("Member must have length less than or equal to {KMS_MASTER_KEY_ID_MAX}"),
+                constraint,
             ));
         }
         self.one_of(

@@ -154,6 +154,14 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
     let kms_key = |key: &str| json!({"Enabled": true, "KMSMasterKeyId": key});
     let key_2049 = "k".repeat(2049);
     let key_fault = too_long(&key_2049, "sSESpecification.kMSMasterKeyId", 2048);
+    let empty_key = Some(format!(
+        "{ONE}{}",
+        clause(
+            "",
+            "sSESpecification.kMSMasterKeyId",
+            "Member must have length greater than or equal to 1"
+        )
+    ));
     let name_256 = "t".repeat(256);
     let mut rows = vec![
         (
@@ -226,6 +234,21 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         (
             sse(kms_key(&"\u{1F600}".repeat(1025))),
             invalid("SSEType KMS is required if KMSMasterKeyId is specified"),
+        ),
+        // An empty key fails the minimum length, which the service lists
+        // ahead of the SSEType (measured 2026-12-14).
+        (sse(kms_key("")), empty_key.clone()),
+        (
+            sse(json!({"Enabled": false, "KMSMasterKeyId": ""})),
+            empty_key.clone(),
+        ),
+        (
+            sse(json!({"Enabled": true, "SSEType": "BOGUS", "KMSMasterKeyId": ""})),
+            both(empty_key.clone(), sse_bogus.clone()),
+        ),
+        (
+            sse(json!({"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": ""})),
+            empty_key,
         ),
         (
             create(with(
@@ -623,8 +646,8 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
     }
     // An Enabled written as a string reads as a boolean, in any ASCII case,
     // and another string is refused. The service reads these strings so on
-    // UpdateTable (measured 2026-12-02). These CreateTable rows assume the
-    // same read; no CreateTable was sent.
+    // UpdateTable (measured 2026-12-02), and on CreateTable it refused "on"
+    // on 2026-12-14. The other CreateTable rows assume the UpdateTable read.
     let disabled = invalid("SSEType can not be specified if Enabled is false");
     let aes256 = invalid("SSEType AES256 is not supported");
     for (enabled, sse_type, expected) in [

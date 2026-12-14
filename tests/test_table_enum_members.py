@@ -6,9 +6,9 @@
 Measured against Amazon DynamoDB in us-east-1 on 13 and 14 Nov 2026, and
 beside another such member or a member of the wrong JSON type on 17 and 18
 Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
-13, 14 and 18 Nov 2026, and beside the table name, tag, enum, stream and
-capacity checks on 14 Dec 2026. Each request went out twice with the same
-answer.
+13, 14 and 18 Nov 2026, and on 14 Dec 2026 an empty KMSMasterKeyId and the
+rows beside the table name, tag, enum, stream and capacity checks. Each
+request went out twice with the same answer.
 
 - The service answers ``ValidationException`` with the enum text, the member
   path and the set in its own order, at most ten faults.
@@ -22,12 +22,13 @@ answer.
   answer ahead of it, on CreateTable and on UpdateTable, and a refused tag
   on CreateTable.
   It answers ahead of every member fault.
-- CreateTable refuses an SSEType outside its set and a KMSMasterKeyId of
-  more than 2048 characters with the other member faults. After them it
-  refuses an SSESpecification whose members do not go together.
+- CreateTable refuses an SSEType outside its set and a KMSMasterKeyId that
+  is empty or of more than 2048 characters with the other member faults.
+  After them it refuses an SSESpecification whose members do not go
+  together.
   It reads an Enabled written as a string as the service's UpdateTable
-  reads one, and records that boolean. No CreateTable with such a string
-  was sent to the service, so those rows do not run against it.
+  reads one, and records that boolean. This file has no CreateTable
+  measurement of a string read as a boolean, so those rows skip the service.
 - UpdateTable refuses before it looks up the table. After a refused
   CreateTable no table exists. After a refused UpdateTable the table has no
   stream, and the same UpdateTable with ``NEW_IMAGE`` enables one.
@@ -297,6 +298,8 @@ PLAIN = {**TABLE, "AttributeDefinitions": _defs("pk")}
 SSE_BOGUS = _refused("BOGUS", SSE_TYPE, SSE_SET)
 KEY_2049 = "k" * 2049
 KEY_FAULT = _too_long(KEY_2049, "sSESpecification.kMSMasterKeyId", 2048)
+KEY_EMPTY = ONE + _clause("", "sSESpecification.kMSMasterKeyId",
+                          "Member must have length greater than or equal to 1")
 NAME_256 = "t" * 256
 KMS_REQUIRED = _invalid("SSEType KMS is required if KMSMasterKeyId is specified")
 BAD_TAG = [{"Key": "k!", "Value": "v"}]
@@ -330,6 +333,15 @@ ROWS += [
      KMS_REQUIRED),
     ("ct-sse-key-1025-emoji", "CreateTable",
      _sse(Enabled=True, KMSMasterKeyId="\U0001F600" * 1025), KMS_REQUIRED),
+    # An empty key fails the minimum length, which the service lists ahead of
+    # the SSEType (measured 14 Dec 2026).
+    ("ct-sse-key-empty", "CreateTable", _sse(Enabled=True, KMSMasterKeyId=""), KEY_EMPTY),
+    ("ct-sse-key-empty-disabled", "CreateTable", _sse(Enabled=False, KMSMasterKeyId=""),
+     KEY_EMPTY),
+    ("ct-sse-bogus-key-empty", "CreateTable",
+     _sse(Enabled=True, SSEType="BOGUS", KMSMasterKeyId=""), _both(KEY_EMPTY, SSE_BOGUS)),
+    ("ct-sse-kms-key-empty", "CreateTable",
+     _sse(Enabled=True, SSEType="KMS", KMSMasterKeyId=""), KEY_EMPTY),
     ("ct-sse-bogus-gsi", "CreateTable",
      {**TABLE, "GlobalSecondaryIndexes": BAD_GSI,
       "SSESpecification": {"Enabled": True, "SSEType": "BOGUS"}},
@@ -462,8 +474,8 @@ def test_refused_update_leaves_existing_table_without_stream(
 
 
 # ExtendDB's answers, not the service's: DynamoDB's UpdateTable reads these
-# strings as true and false (measured 2 and 3 Dec 2026), and no CreateTable
-# with them was sent to it.
+# strings as true and false (measured 2 and 3 Dec 2026). This file has no
+# CreateTable measurement of them.
 @pytest.mark.skipif(_is_real_dynamodb(), reason="extenddb_only: CreateTable not measured")
 @pytest.mark.parametrize(
     ("spec", "expected"),
