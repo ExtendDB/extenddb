@@ -7,11 +7,12 @@ use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token, UpdateAction,
-    check_expression_size, check_expression_size_with, list_index_out_of_range,
-    parse_condition_with_depth_limit, parse_key_condition_with_maps, parse_projection,
-    parse_update_from, parse_update_sections, tokenize_for, tokenize_with_limit,
-    validate_condition_semantics, validate_no_reserved_words, validate_update_semantics,
+    ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
+    UpdateAction, check_expression_size, check_expression_size_with, list_index_out_of_range,
+    parse_condition_classified, parse_condition_from, parse_key_condition_with_maps,
+    parse_projection_from, parse_update_from, parse_update_sections, tokenize_for,
+    tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
+    validate_operator_count, validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -131,7 +132,7 @@ pub fn parse_condition_expr_with(
     check_expression_size_with(expr, ExpressionKind::Condition, limits, include_length)?;
     tokenize_expression(expr, limits)
         .and_then(|tokens| {
-            let parsed = parse_condition_with_depth_limit(&tokens, limits.max_expression_depth)?;
+            let parsed = parse_condition_from(&tokens, expr, limits.max_expression_depth)?;
             Ok((parsed, list_index_out_of_range(&tokens).map(str::to_owned)))
         })
         .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))
@@ -195,11 +196,8 @@ pub fn parse_update_expr_checked(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&update_tokens)?;
         }
-        let parsed = parse_update_sections(
-            &update_tokens,
-            Some(update_expr),
-            limits.max_expression_depth,
-        )?;
+        let parsed =
+            parse_update_sections(&update_tokens, update_expr, limits.max_expression_depth)?;
         Ok((
             parsed,
             list_index_out_of_range(&update_tokens).map(str::to_owned),
@@ -306,15 +304,20 @@ pub fn resolve_condition(
     // The single-item write APIs report an over-size condition without the
     // length suffix; transactions keep it (see `check_expression_size_with`).
     // The whole condition, syntax and semantics, is checked here before the
-    // caller looks at any other expression, as the service does.
+    // caller looks at any other expression, as the service does. The operator
+    // count follows the semantic pass, before the unused placeholder check and
+    // the table lookup. TransactWriteItems has no count: it does not call this
+    // function, and the service counts it the same way (measured 2026-11-19).
     let condition = match condition_expression {
-        Some(s) => Some(parse_condition_checked(
-            s,
-            &maps,
-            limits,
-            false,
-            ExpressionKind::Condition,
-        )?),
+        Some(s) => {
+            let expr = parse_condition_checked(s, &maps, limits, false, ExpressionKind::Condition)?;
+            validate_operator_count(
+                &expr,
+                ExpressionKind::Condition,
+                limits.max_expression_operators,
+            )?;
+            Some(expr)
+        }
         _ => None,
     };
     Ok((condition, maps))
@@ -343,7 +346,7 @@ pub fn parse_projection_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&tokens)?;
         }
-        let paths = parse_projection(&tokens)?;
+        let paths = parse_projection_from(&tokens, proj_str)?;
         Ok((paths, list_index_out_of_range(&tokens).map(str::to_owned)))
     });
     result.map_err(|e| prefix_expression_error(e, ExpressionKind::Projection))
@@ -369,7 +372,8 @@ pub fn parse_projection_expr(
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
-/// reserved-word errors, and for the faults above. A fault in the key
+/// reserved-word errors, for the faults above, and for a fault of the
+/// semantic pass in a key condition over the operator cap. A fault in the key
 /// condition's shape is the `Err` inside `Ok`, as
 /// [`parse_key_condition_with_maps`] returns it.
 pub fn parse_key_condition_expr(
@@ -387,7 +391,42 @@ pub fn parse_key_condition_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&tokens)?;
         }
-        parse_key_condition_with_maps(&tokens, maps)
+        // The service reads a key condition with the condition grammar first.
+        // A syntax error in that grammar comes before the operator count and
+        // the key condition rules (measured 2026-11-19: `pk = :p OR` answers
+        // token "<EOF>", near "OR"; `pk = :p =` token "=", near ":p ="; `pk =
+        // :p sk = :s` token "sk", near ":p sk ="). The count comes next: `pk =
+        // :v OR` + 150 terms answers the count, not the operator refusal, and
+        // 151 AND-joined equalities answer the count ahead of the
+        // one-condition-per-key check (measured 2026-10-25). A key condition
+        // over the cap that also holds an undefined placeholder or an operand
+        // of the wrong type answers that fault instead (measured 2026-11-20:
+        // `#x = :p AND` 150 terms answers the undefined `#x`). The semantic
+        // pass of a condition makes that check, so its function name and
+        // operand count faults, and a list index above 2147483647, come first
+        // too (not measured on a key condition). When the condition grammar
+        // refuses the text in another way, the key condition parser reports
+        // the error in its own words.
+        match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
+            Ok(condition) => {
+                if let Err(count) = validate_operator_count(
+                    &condition,
+                    ExpressionKind::KeyCondition,
+                    limits.max_expression_operators,
+                ) {
+                    validate_condition_semantics(
+                        &condition,
+                        list_index_out_of_range(&tokens),
+                        maps,
+                        ExpressionKind::KeyCondition,
+                    )?;
+                    return Err(count);
+                }
+            }
+            Err(ConditionFault::Syntax(err)) => return Err(err),
+            Err(ConditionFault::Other(_)) => {}
+        }
+        parse_key_condition_with_maps(&tokens, expr, maps)
     })
     .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))
 }
@@ -700,3 +739,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "expression_helpers_order_tests.rs"]
+mod order_tests;

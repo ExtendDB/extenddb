@@ -45,8 +45,8 @@
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{
-    check_projection, validate_gsi_key_schema_list, validate_keys_defined, validate_lsi_count,
-    validate_lsi_key_schemas, validate_lsi_requires_range_key,
+    check_projection, validate_gsi_key_schema_list, validate_keys_defined,
+    validate_local_index_faults,
 };
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
@@ -81,30 +81,13 @@ pub(super) fn validate_gsi_throughput_specified<'a>(
         return Ok(());
     }
 
-    for (position, vi) in input.vector_indexes.iter().flatten().enumerate() {
-        validate_vector_index_member_constraints(
-            vi,
-            &format!("vectorIndexes.{}.member", position + 1),
-        )?;
-    }
+    validate_vector_index_member_constraints(input)?;
 
-    let names = |keys: &'a [KeySchemaElement]| keys.iter().map(|k| k.attribute_name.as_str());
-    validate_keys_defined(names(&input.key_schema), &input.attribute_definitions)?;
-
-    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
-    validate_lsi_count(input, limits)?;
-    validate_lsi_requires_range_key(input)?;
-    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
-    validate_keys_defined(
-        lsis.iter().flat_map(|l| names(&l.key_schema)),
-        &input.attribute_definitions,
-    )?;
-    for lsi in lsis {
-        check_projection(&lsi.projection)?;
-    }
+    validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
 
     // Each GSI listed before it, in turn: its key schema shape, its key
     // definitions, its projection.
+    let names = |keys: &'a [KeySchemaElement]| keys.iter().map(|k| k.attribute_name.as_str());
     for gsi in &gsis[..position] {
         validate_gsi_key_schema_list(
             input,
