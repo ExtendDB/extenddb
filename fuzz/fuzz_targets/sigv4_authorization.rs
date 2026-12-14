@@ -14,6 +14,8 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     // The header arrives as an HTTP header value, which is read as a string.
     if let Ok(header) = std::str::from_utf8(data) {
-        let _ = extenddb_auth::sigv4::parse::parse_authorization(header);
+        for by_position in [false, true] {
+            let _ = extenddb_auth::sigv4::parse::parse_authorization(header, by_position);
+        }
     }
 });

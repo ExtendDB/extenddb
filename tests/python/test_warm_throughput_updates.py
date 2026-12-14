@@ -282,8 +282,10 @@ class TestWarmThroughputCreateShapes:
         """Rows S8a and V5: a GSI created through GlobalSecondaryIndexUpdates with
         WarmThroughput reports the values as sent with Status UPDATING, then the
         same values ACTIVE. The service also reports the new index CREATING and the
-        table UPDATING; ExtendDB reports both ACTIVE at once (the index build is
-        immediate), so those two statuses are asserted on the service only."""
+        table UPDATING. ExtendDB reports the table ACTIVE. SQLite builds the index
+        before UpdateTable answers and reports it ACTIVE. PostgreSQL, MongoDB and
+        Cassandra build it in the background and report it CREATING until the build
+        ends. So those two statuses are asserted on the service only."""
         name = _on_demand_with_gsi(dynamodb_client, tables)
         sent = {"ReadUnitsPerSecond": 30000, "WriteUnitsPerSecond": 8000}
         t, took = _update_table(
@@ -328,8 +330,8 @@ class TestWarmThroughputAcrossBillingChanges:
     """The values a provisioned table reports around capacity and billing mode
     changes (rows S3, S7a to S7c, T7a to T7d). Statuses the service reports while
     the table is UPDATING for a capacity or billing change, and the previous
-    values it answers with, are asserted on the service only: ExtendDB changes
-    capacity and billing mode with the table ACTIVE, and answers a switch to
+    values it answers with, are asserted on the service only: ExtendDB reports
+    UPDATING for control_plane_delay_seconds only, and answers a switch to
     PAY_PER_REQUEST with the on-demand values."""
 
     def test_switch_to_on_demand_raises_a_low_warm_throughput(

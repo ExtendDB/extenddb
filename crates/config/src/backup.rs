@@ -101,8 +101,7 @@
 //!
 //! A relative `[backup.store.filesystem] path` or `spool_path` is made
 //! absolute against the working directory at config load
-//! ([`BackupConfig::make_paths_absolute`]), where `storage.path` is: `serve`
-//! daemonizes after loading, and the child's working directory is `/`.
+//! ([`BackupConfig::make_paths_absolute`]), where `storage.path` is.
 
 use std::path::{Path, PathBuf};
 
@@ -131,6 +130,7 @@ pub const DEFAULT_ROOT_DIR_NAME: &str = "backups";
 pub const DEFAULT_SPOOL_DIR_NAME: &str = "backup-spool";
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct BackupConfig {
     /// Uncompressed bytes per data file; a file closes once it reaches this,

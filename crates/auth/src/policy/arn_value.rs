@@ -66,7 +66,7 @@ pub fn arn_condition_match(pattern: &str, arn: &str) -> bool {
 /// `arn:aws:iam::<account>:role/<name>`. Matched: `arn:aws:iam:*`,
 /// `arn:aws:iam`, `arn:aws`, `arn:*`, `arn:aws:i*`, `arn:aws:iam:`,
 /// `arn:aws:iam::<account>`, `*:*:*:*:*:*`, `arn:*:iam::<account>:role/<name>`.
-/// Not matched: `*`, `a*`, `*:*`, `arn`, `arn:aws:ia`, `arn:aws:iam::9641` (a
+/// Not matched: `*`, `a*`, `*:*`, `arn`, `arn:aws:ia`, `arn:aws:iam::4444` (a
 /// prefix of the account), `arn:aws:iam:us-east-1` (the role ARN's region is
 /// empty), `arn:aws:iam::<account>:` (empty resource), `<role ARN>:x` and
 /// `arn:aws:dynamodb:*`.

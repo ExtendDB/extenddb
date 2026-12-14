@@ -4,8 +4,8 @@
 # Publishes the `extenddb-dev` container image (SQLite + dev-mode) to ALL
 # THREE registries, for linux/amd64 and linux/arm64, in a SINGLE dispatch:
 # gate, build, smoke test, vulnerability scan, SBOM, push, sign (dockerhub
-# environment approval), then
-# propagate to GHCR and ECR Public (ghcr environment approval) via the
+# environment), then
+# propagate to GHCR and ECR Public (ghcr environment) via the
 # promote-registry composite action — signature verified at each destination
 # before any tag is placed, forward-only latest per destination. The attest
 # job runs beside propagate and attests the build provenance and the SBOMs
@@ -26,10 +26,11 @@
 #
 # Why one dispatch where the Postgres image splits build and promotion:
 # extenddb-dev is explicitly a development image (plain HTTP, open
-# authorization, distroless). The two-person build-then-promote split guards a
-# production artifact; here the reviewer-gated `dockerhub` environment approval
-# on the publish job is the single human step, by release-owner decision
-# (2026-08-15). Everything before that approval runs credential-free.
+# authorization, distroless). The build-then-promote split guards a
+# production artifact; here the image is published in one run, by
+# release-owner decision (2026-08-15). A run that a person dispatches waits for
+# one approval (the approval job) before the gate; a run that release-publish
+# calls does not. Everything before the publish job runs credential-free.
 #
 # Structure mirrors release-image.yml deliberately — same gate rules, same
 # native-runner-per-arch build, same tested-artifact-is-published-artifact
@@ -46,9 +47,21 @@
 #     (keyless via GitHub OIDC, Rekor transparency log on). Requires the
 #     composite action from PR #279 to be on main.
 #
-# Trigger: manual workflow_dispatch only, same rationale as release-image.yml
-# (a tag trigger would execute the workflow definition from the tagged
-# revision rather than reviewed main).
+# Trigger: workflow_dispatch, or workflow_call from another workflow in
+# this repository (below). There is no tag trigger, for the reason in
+# release-image.yml: a tag trigger would execute the workflow definition
+# from the tagged revision rather than reviewed main.
+#
+# Another workflow can call this one (workflow_call) with the same inputs:
+# release-rehearsal.yml runs it with dry_run on the release PR's head
+# commit, which has no tag yet, by passing the commit input. The gate
+# accepts a commit only with dry_run and only if it is on main or is the
+# head of the release PR's branch; it then skips the tag checks, and the
+# publish jobs never run. A called run executes this file as it is in the
+# caller's commit and runs in the caller's repository. Any public
+# repository can call this file, and a signature made there would name
+# this file in its certificate, so the gate's first step refuses to run in
+# any repository other than ExtendDB/extenddb.
 #
 # One-time setup beyond the existing `dockerhub` environment: the Docker Hub
 # repository extenddb/extenddb-dev must exist.
@@ -65,12 +78,37 @@ on:
         description: 'Rehearse only: run the gates and both builds with their smoke tests, scans and SBOMs; publish, sign, mirror and attest nothing'
         type: boolean
         default: false
+      commit:
+        description: 'With dry_run only: rehearse this commit (full SHA) before it is tagged. It must be on main or be the head of the release PR. The tag is the one it will get.'
+        default: ''
+  # release-publish.yml and release-rehearsal.yml call this workflow with
+  # the same inputs.
+  workflow_call:
+    inputs:
+      called:
+        description: 'Set by release-publish.yml and release-rehearsal.yml. A dispatch cannot set it, so a dispatched run always takes the approval job.'
+        type: boolean
+        default: false
+      tag:
+        type: string
+        required: true
+      dry_run:
+        type: boolean
+        default: false
+      commit:
+        type: string
+        default: ''
+    # release-publish.yml verifies the published image with this.
+    outputs:
+      digest:
+        description: 'Index digest of extenddb-dev:X.Y.Z (empty for a dry run)'
+        value: ${{ jobs.publish.outputs.digest }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-image-extenddb-dev${{ inputs.dry_run && '-dry' || '' }}
+  group: release-image-extenddb-dev${{ inputs.dry_run && format('-dry-{0}', github.workflow) || '' }}
   cancel-in-progress: false
 
 env:
@@ -81,7 +119,33 @@ env:
   AWSCLI_SHA256_AARCH64: 517dec4ce83fabe7ace6164bb6189cdb686ef816332ccf83e81999e3fb57cad5
 
 jobs:
+  # One approval for a run that a person starts: a required reviewer of
+  # release-approval, other than the person who started it
+  # (packaging/README.md, "Approvals"). A run that release-publish or release-
+  # rehearsal calls, and a dry run, need none. The job always runs, in
+  # release-auto (no protection rules) when no approval is needed, because a
+  # skipped job would skip every job after it.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ (!inputs.called && !inputs.dry_run) && 'release-approval' || 'release-auto' }}
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        if: ${{ !inputs.called && !inputs.dry_run }}
+        uses: ./.github/actions/second-person-approval
+
   gate:
+    needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -89,35 +153,40 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       build_date: ${{ steps.meta.outputs.build_date }}
     steps:
+      # A called workflow runs in the caller's repository, and any public
+      # repository can call this one; refuse before any other step.
+      - name: Refuse to run outside ExtendDB/extenddb
+        run: |
+          [[ "$GITHUB_REPOSITORY" == "ExtendDB/extenddb" ]] \
+            || { echo "::error::this workflow publishes ExtendDB only; it does not run in ${GITHUB_REPOSITORY}"; exit 1; }
+
       - name: Check out main (the reviewed workflow's own ref)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
 
+      - name: Resolve the commit to build
+        id: commit
+        uses: ./.github/actions/resolve-release-commit
+        with:
+          tag: ${{ inputs.tag }}
+          commit: ${{ inputs.commit }}
+          dry-run: ${{ inputs.dry_run }}
+
       - name: Gate - the tag must identify released code
         id: meta
         env:
           RAW_TAG: ${{ inputs.tag }}
+          # resolve-release-commit has checked the tag's shape and resolved
+          # the commit; VERSION is the tag without its v.
+          RESOLVED_SHA: ${{ steps.commit.outputs.sha }}
+          VERSION: ${{ steps.commit.outputs.version }}
         run: |
           set -euo pipefail
 
-          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::input '$RAW_TAG' is not a strict semantic version tag (vMAJOR.MINOR.PATCH)"
-            exit 1
-          fi
-          VERSION="${RAW_TAG#v}"
-
-          git fetch --no-tags origin "refs/tags/${RAW_TAG}:refs/tags/${RAW_TAG}" \
-            || { echo "::error::tag ${RAW_TAG} does not exist on origin"; exit 1; }
-          SHA=$(git rev-list -n 1 "refs/tags/${RAW_TAG}")
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] \
-            || { echo "::error::could not resolve ${RAW_TAG} to a full commit SHA"; exit 1; }
-
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$SHA" origin/main; then
-            echo "::error::${RAW_TAG} (${SHA}) is not contained in origin/main"
-            exit 1
-          fi
+          # The commit: the tag's, or a rehearsal commit
+          # (.github/actions/resolve-release-commit).
+          SHA="$RESOLVED_SHA"
 
           CARGO_VERSION=$(git show "${SHA}:Cargo.toml" | grep -m1 '^version' | sed 's/.*"\(.*\)".*/\1/')
           if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
@@ -285,14 +354,14 @@ jobs:
       - name: Upload the SBOM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: sbom-${{ matrix.arch }}
+          name: sbom-extenddb-dev-${{ matrix.arch }}
           path: sbom/
           retention-days: 7      # a failed attest job can be re-run for a week
 
       - name: Upload the image artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: dev-image-${{ matrix.arch }}
+          name: image-extenddb-dev-${{ matrix.arch }}
           path: dev-image-${{ matrix.arch }}.tar.gz
           retention-days: 1
           compression-level: 0
@@ -322,10 +391,11 @@ jobs:
 
   publish:
     needs: [gate, build]
-    if: ${{ !inputs.dry_run }}
+    # The gate refuses a commit without dry_run; this is the second check.
+    if: ${{ !inputs.dry_run && inputs.commit == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: dockerhub       # approval 1: publish + sign (Docker Hub credential lives here)
+    environment: dockerhub       # publish + sign (Docker Hub credential lives here)
     outputs:
       digest: ${{ steps.push.outputs.digest }}
       already-published: ${{ steps.push.outputs.already-published }}
@@ -340,7 +410,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: images
-          pattern: dev-image-*
+          pattern: image-extenddb-dev-*
           merge-multiple: true
 
       - name: Load both images
@@ -380,13 +450,16 @@ jobs:
           skopeo --version
           jq --version
 
+      # The re-entry check below verifies an existing signature; sign-image
+      # then finds this cosign installed.
+      - name: Install pinned cosign
+        uses: ./.github/actions/install-cosign
+
       - name: Push version tag and latest, guarded
         id: push
         env:
           SHA: ${{ needs.gate.outputs.sha }}
           VERSION: ${{ needs.gate.outputs.version }}
-          COSIGN_VERSION: v3.1.3
-          COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
         run: |
           set -euo pipefail
           REPO='${{ env.IMAGE_REPO }}'
@@ -412,16 +485,11 @@ jobs:
             if skopeo inspect --no-creds --format '{{.Digest}}' "docker://${REPO}:${SIG_TAG}" >/dev/null 2>&1; then
               # The signature must VERIFY, not merely exist: a wrong-identity
               # or garbage manifest at the tag name must abort, not skip.
-              if ! command -v cosign >/dev/null || [[ "$(cosign version 2>/dev/null | awk '/GitVersion/{print $2}')" != "$COSIGN_VERSION" ]]; then
-                curl -sSfL -o /tmp/cosign \
-                  "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
-                echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum --check --strict
-                sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
-              fi
               if ! cosign verify \
                    --certificate-identity-regexp '^https://github\.com/ExtendDB/extenddb/\.github/workflows/(release-dev-image|sign-image)\.yml@refs/heads/main$' \
                    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
                    --certificate-github-workflow-trigger workflow_dispatch \
+                   --certificate-github-workflow-repository 'ExtendDB/extenddb' \
                    "${REPO}@${EXISTING}" >/dev/null; then
                 echo "::error::${REPO}:${VERSION} carries a signature artifact that does NOT verify as a keyless ExtendDB dev-image signature; refusing to skip. A key-signed version from before the keyless cutover cannot be re-released through this path; handle it manually. Investigate before re-dispatching."
                 exit 1
@@ -498,6 +566,16 @@ jobs:
           image-repo: docker.io/${{ env.IMAGE_REPO }}
           digest: ${{ steps.push.outputs.digest }}
           release-tag: v${{ needs.gate.outputs.version }}
+          signer-workflow: release-dev-image
+
+      # Docker Hub lists repositories by last push, newest first, so the pushes
+      # above moved this image to the top. ci/dockerhub-order.py puts the list
+      # back in its fixed order by pushing existing manifests again: no tag
+      # changes digest. A failure here only warns.
+      - name: Restore the Docker Hub listing order
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python3 ci/dockerhub-order.py --apply --warn-only
 
       - name: Summarise for the release checklist
         run: |
@@ -513,7 +591,7 @@ jobs:
             echo "| commit | \`${{ needs.gate.outputs.sha }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Approval 2 (ghcr environment): propagate version, guarded latest, and the
+  # The ghcr environment: propagate version, guarded latest, and the
   # signature to GHCR and ECR Public. move-latest is derived from Docker Hub
   # state (latest points at this digest), so a backfill dispatch mirrors
   # exactly what the canonical registry serves; each destination re-guards
@@ -648,7 +726,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: sbom
-          pattern: sbom-*
+          pattern: sbom-extenddb-dev-*
           merge-multiple: true
 
       - name: Resolve the subjects; refuse images this run did not build

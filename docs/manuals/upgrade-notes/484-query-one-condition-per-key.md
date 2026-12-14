@@ -1,0 +1,5 @@
+### `Query` refuses a second condition on one key attribute
+
+**What changed** (#484, fixes #430). A `Query` whose `KeyConditionExpression` has two conditions on one key attribute, such as `pk = :a AND pk = :b`, now gets `ValidationException` with DynamoDB's text: `Invalid KeyConditionExpression: KeyConditionExpressions must only contain one condition per key`. 1.1.0 ran such a request and read the second condition as the sort key condition. ExtendDB refuses such a key condition before the IAM decision. A principal whose policy does not allow the request got `AccessDeniedException` from 1.1.0 and now gets the `ValidationException`. The 0.1.15 LeadingKeys entry of the upgrade manual says that an equality on the partition key decides `dynamodb:LeadingKeys`. That no longer holds for a key condition with two conditions on one key attribute.
+
+**Who is affected.** A client that sends such a key condition gets the error where 1.1.0 returned items. A `Query` with more than one fault can get another error than from 1.1.0, in the order DynamoDB reports the faults. No catalog migration or configuration change is required.

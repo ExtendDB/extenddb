@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+"""The commit that a publishing workflow builds, and the release PR's queue entry.
+
+    devtools/release-commit resolve TAG COMMIT DRY_RUN
+    devtools/release-commit check-queue-entry HEAD_SHA AUTOMATION
+
+Run both in a clone whose `origin` is the repository, with full history.
+
+Each argument has a fixed position, so no input can pass for another. COMMIT
+may be empty. DRY_RUN and AUTOMATION are `true` or anything else for false,
+as the workflows' expressions give them.
+
+resolve prints `sha=<full SHA>` and `version=X.Y.Z` for $GITHUB_OUTPUT. TAG
+must be vMAJOR.MINOR.PATCH. Without COMMIT, the tag must exist on origin and
+its commit must be on origin's main, so a tag pushed on an unmerged branch
+cannot publish unreviewed code. With COMMIT, a rehearsal of a commit that is
+not tagged yet: it is accepted only with DRY_RUN, which publishes nothing,
+and only for a full SHA that is on main or is the head of the release PR's
+branch, whose ref name must match exactly. GitHub serves the head of every PR by SHA, a fork's included, and a
+run from main can write main's Actions cache, which every branch restores.
+.github/actions/resolve-release-commit calls it.
+
+check-queue-entry checks a merge queue entry, the merge group commit
+HEAD_SHA (release-pr.yml). Its manifest and Cargo.toml must name one version.
+An entry that changes .release-please-manifest.json against its first parent
+is the release PR's, and with AUTOMATION (RELEASE_APP_CLIENT_ID is set) its
+tree must be the tree of the release PR branch's head: that tree was
+rehearsed and checked on the PR, so nothing queued ahead of it is in the
+commit the tag goes on.
+
+Exit 0 on success. Otherwise exit 1 and write the reason to stderr as one
+`::error::` line, which the runner shows as an annotation, with detail such as
+git's own message on the lines after it. So a call site is a plain command
+under `set -e`, and has no branch of its own that could lose the verdict.
+"""
+
+import json
+import re
+import subprocess
+import sys
+
+RELEASE_BRANCH = "release-please--branches--main--components--extenddb"
+TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+CARGO_VERSION_RE = re.compile(r'^version = "(.*)"$', re.MULTILINE)
+
+
+class Refused(Exception):
+    """The reason, one sentence, and any detail lines after it."""
+
+
+def git(*args, check=True):
+    result = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+    if check and result.returncode != 0:
+        raise Refused(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+    return result
+
+
+def refused(reason, result):
+    """Refused with git's own message as detail."""
+    return Refused("\n".join([reason, *result.stderr.strip().splitlines()]))
+
+
+def release_pr_head():
+    """The head of the release PR's branch on origin, or "" when there is none.
+
+    git ls-remote matches its pattern against the end of each ref name, so a
+    branch a/refs/heads/<branch> would match too; only the exact name counts.
+    """
+    ref = f"refs/heads/{RELEASE_BRANCH}"
+    lines = git("ls-remote", "origin", ref).stdout.splitlines()
+    heads = [line.split("\t")[0] for line in lines if line.split("\t")[1:] == [ref]]
+    return heads[0] if heads else ""
+
+
+def is_ancestor(commit, ref):
+    """git merge-base --is-ancestor, which exits 1 for "no" and 128 on an error."""
+    result = git("merge-base", "--is-ancestor", commit, ref, check=False)
+    if result.returncode not in (0, 1):
+        raise Refused(f"git merge-base failed for {commit}: {result.stderr.strip()}")
+    return result.returncode == 0
+
+
+def resolve(tag, commit, dry_run):
+    # Strict shape first: anything else must not reach git as a ref.
+    if not TAG_RE.fullmatch(tag):
+        raise Refused(f"input '{tag}' is not a strict semantic version tag (vMAJOR.MINOR.PATCH)")
+    if commit:
+        if not dry_run:
+            raise Refused("the commit input is accepted only with dry_run")
+        if not SHA_RE.fullmatch(commit):
+            raise Refused(f"commit '{commit}' is not a full commit SHA")
+        git("fetch", "--no-tags", "origin", "main")
+        release_head = release_pr_head()
+        fetched = git("fetch", "--no-tags", "origin", commit, check=False)
+        if fetched.returncode != 0:
+            raise refused(f"commit {commit} is not on origin", fetched)
+        if not (is_ancestor(commit, "origin/main") or commit == release_head):
+            raise Refused(f"commit {commit} is neither on main nor the head of the release PR")
+        sha = commit
+    else:
+        # The tag must already exist; no publishing workflow creates tags.
+        fetched = git("fetch", "--no-tags", "origin", f"refs/tags/{tag}:refs/tags/{tag}", check=False)
+        if fetched.returncode != 0:
+            raise refused(f"tag {tag} does not exist on origin", fetched)
+        sha = git("rev-list", "-n", "1", f"refs/tags/{tag}").stdout.strip()
+        if not SHA_RE.fullmatch(sha):
+            raise Refused(f"could not resolve {tag} to a full commit SHA")
+        git("fetch", "--no-tags", "origin", "main")
+        if not is_ancestor(sha, "origin/main"):
+            raise Refused(f"{tag} ({sha}) is not contained in origin/main")
+    return [f"sha={sha}", f"version={tag[1:]}"]
+
+
+def versions(commit):
+    """The manifest's version and the first `version = "..."` line of Cargo.toml at commit."""
+    manifest = json.loads(git("show", f"{commit}:.release-please-manifest.json").stdout)
+    cargo = CARGO_VERSION_RE.search(git("show", f"{commit}:Cargo.toml").stdout)
+    return manifest.get("."), cargo[1] if cargo else None
+
+
+def check_queue_entry(head, automation):
+    if not SHA_RE.fullmatch(head):
+        raise Refused("the merge group event has no head_sha")
+    # The entry's own change: the merge group's head against its first
+    # parent, which is the head of the entry ahead or main.
+    parent = git("rev-parse", f"{head}^1").stdout.strip()
+    version, cargo_version = versions(head)
+    if not (isinstance(version, str) and isinstance(cargo_version, str) and cargo_version == version):
+        raise Refused(f"Cargo.toml says {cargo_version or ''}, .release-please-manifest.json {version}")
+    if git("diff", "--quiet", "--no-renames", parent, head, "--", ".release-please-manifest.json",
+           check=False).returncode == 0:
+        return ["ok: this entry does not change .release-please-manifest.json"]
+    if not automation:
+        return ["ok: the release automation is off (RELEASE_APP_CLIENT_ID is not set), "
+                "so a release PR made by hand merges as before"]
+    # The release PR's entry. Its tree must be the tree that was rehearsed
+    # and checked on the PR, so that nothing queued ahead of it is in the
+    # commit the tag goes on.
+    # A full ref name fetches that ref only.
+    fetched = git("fetch", "--no-tags", "--depth=1", "origin", f"refs/heads/{RELEASE_BRANCH}", check=False)
+    if fetched.returncode != 0:
+        raise refused(f"this entry changes .release-please-manifest.json, and there is no {RELEASE_BRANCH} branch",
+                      fetched)
+    release_head = git("rev-parse", "FETCH_HEAD").stdout.strip()
+    entry_tree = git("rev-parse", f"{head}^{{tree}}").stdout.strip()
+    release_tree = git("rev-parse", f"{release_head}^{{tree}}").stdout.strip()
+    if entry_tree != release_tree:
+        stat = git("diff", "--stat", release_head, head).stdout.splitlines()[-20:]
+        raise Refused("\n".join([
+            f"this entry changes .release-please-manifest.json, and its tree {entry_tree} is not the tree "
+            f"{release_tree} of the release PR's head {release_head}. Another PR is ahead of it in the queue, "
+            "or the release PR is not up to date with main; the release workflow run of the next push to "
+            "main rebuilds it.",
+            *stat,
+        ]))
+    return [f"ok: the entry's tree is the release PR head's tree ({release_head})"]
+
+
+def parse(args):
+    """The function and its arguments for a command line, or None for a usage error."""
+    if len(args) == 4 and args[0] == "resolve":
+        return resolve, (args[1], args[2], args[3] == "true")
+    if len(args) == 3 and args[0] == "check-queue-entry":
+        return check_queue_entry, (args[1], args[2] == "true")
+    return None
+
+
+def main(argv):
+    command = parse(argv[1:])
+    if command is None:
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    function, arguments = command
+    try:
+        lines = function(*arguments)
+    except Refused as reason:
+        print(f"::error::{reason}", file=sys.stderr)
+        return 1
+    except Exception as error:  # noqa: BLE001 - one line for the ::error:: annotation
+        print(f"::error::{type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
