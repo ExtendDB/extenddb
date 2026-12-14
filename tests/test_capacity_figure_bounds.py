@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """How CreateTable, UpdateTable and RestoreTableFromBackup read and bound a
-capacity figure, as Amazon DynamoDB answered in us-east-1 in November 2026.
+capacity figure, as Amazon DynamoDB answered in us-east-1 in November and
+December 2026.
 The SDK cannot send these figures, so the bodies go out as raw signed JSON.
 """
 
@@ -41,6 +42,44 @@ def minimum(value: int) -> str:
     )
 
 
+def index_name(action: str, name: str, constraint: str) -> str:
+    """DynamoDB's text for the index name of the first index update."""
+    return re.escape(
+        f"1 validation error detected: Value '{name}' at "
+        f"'globalSecondaryIndexUpdates.1.member.{action}.indexName' failed to "
+        f"satisfy constraint: Member must {constraint}"
+    )
+
+
+SHORT = "have length greater than or equal to 3"
+
+
+def index(write) -> dict:
+    """An index created beside the table, at 5 read units and `write`."""
+    return {
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "label", "AttributeType": "S"},
+        ],
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "by-label",
+            "KeySchema": [{"AttributeName": "label", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": write},
+        }],
+    }
+
+
+def index_update(update: dict) -> dict:
+    return {"GlobalSecondaryIndexUpdates": [update]}
+
+
+CREATE_AB = {
+    "IndexName": "ab",
+    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    "Projection": {"ProjectionType": "ALL"},
+}
+
 PER_TABLE = re.escape(
     "The requested WriteCapacityUnits, 1000000000000, is above the per table "
     "maximum for the account in {region}. Per table maximum: {write_max}. "
@@ -56,11 +95,11 @@ ACCOUNT = (
     + re.escape(". Limit: {account_write_max}. Requested: 1000000000006. " + GUIDE)
 )
 
-# (operation, table read, table write, index write, error, text pattern).
-# An index is created beside the table on CreateTable when its write figure
-# is given. UpdateTable goes to a table provisioned at 5 and 7, and
-# RestoreTableFromBackup to a backup that does not exist. A row with no error
-# creates the table.
+# (operation, table read, table write, members, error, text pattern). The
+# members are added to the body: an index created beside the table on
+# CreateTable, or an index update on UpdateTable. UpdateTable goes to a table
+# provisioned at 5 and 7, and RestoreTableFromBackup to a backup that does not
+# exist. A row with no error creates the table.
 ROWS = [
     ("UpdateTable", 5, MAX + 1, None, INVALID, bounds(MAX)),
     ("CreateTable", 5, MAX + 1, None, INVALID, bounds(MAX)),
@@ -68,7 +107,7 @@ ROWS = [
     ("CreateTable", 10**12 + 1, 5, None, INVALID, bounds(10**12 + 1, "ReadCapacityUnits")),
     ("CreateTable", MAX + 1, 0, None, INVALID, minimum(0)),
     ("CreateTable", 5, -MAX - 2, None, INVALID, minimum(-MAX - 1)),
-    ("CreateTable", 5, 5, 10**12 + 1, LIMIT, ACCOUNT),
+    ("CreateTable", 5, 5, index(10**12 + 1), LIMIT, ACCOUNT),
     ("UpdateTable", 5, 10**12, None, LIMIT, PER_TABLE),
     ("UpdateTable", 5, 10**12 + 1, None, INVALID, bounds(10**12 + 1)),
     ("CreateTable", 5, 5.5, None, None, None),
@@ -76,6 +115,18 @@ ROWS = [
      r"Backup not found: arn:\S+"),
     # Measured on 2026-11-25: with both figures out of bounds, the read units.
     ("UpdateTable", MAX + 1, MAX + 1, None, INVALID, bounds(MAX, "ReadCapacityUnits")),
+    # Measured in December 2026 on a table that does not exist, so these checks
+    # come before the table is read: an index name answers before the bound,
+    # and the bound before an empty index update.
+    ("UpdateTable", 5, 10**12 + 1, index_update({"Delete": {"IndexName": "ab"}}),
+     INVALID, index_name("delete", "ab", SHORT)),
+    ("UpdateTable", 5, 10**12 + 1, index_update({"Create": CREATE_AB}),
+     INVALID, index_name("create", "ab", SHORT)),
+    ("UpdateTable", 5, 10**12 + 1, index_update({"Update": {"IndexName": "ab"}}),
+     INVALID, index_name("update", "ab", SHORT)),
+    ("UpdateTable", 5, 10**12 + 1, index_update({"Delete": {"IndexName": "a$b"}}),
+     INVALID, index_name("delete", "a$b", "satisfy regular expression pattern: [a-zA-Z0-9_.-]+")),
+    ("UpdateTable", 5, 10**12 + 1, index_update({}), INVALID, bounds(10**12 + 1)),
 ]
 
 
@@ -115,10 +166,10 @@ def provisioned_table(dynamodb_client):
     dynamodb_client.delete_table(TableName=name)
 
 
-@pytest.mark.parametrize("operation,read,write,index_write,error,text", ROWS)
+@pytest.mark.parametrize("operation,read,write,members,error,text", ROWS)
 def test_capacity_figure(
     dynamodb_client, target, provisioned_table, operation, read, write,
-    index_write, error, text,
+    members, error, text,
 ):
     post, region, write_max, account_write_max = target
     throughput = {"ReadCapacityUnits": read, "WriteCapacityUnits": write}
@@ -134,24 +185,14 @@ def test_capacity_figure(
             "ProvisionedThroughputOverride": throughput,
         }
     else:
-        attrs = [{"AttributeName": "pk", "AttributeType": "S"}]
         body = {
             "TableName": name,
             "BillingMode": "PROVISIONED",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-            "AttributeDefinitions": attrs,
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
             "ProvisionedThroughput": throughput,
         }
-        if index_write is not None:
-            attrs.append({"AttributeName": "label", "AttributeType": "S"})
-            body["GlobalSecondaryIndexes"] = [{
-                "IndexName": "by-label",
-                "KeySchema": [{"AttributeName": "label", "KeyType": "HASH"}],
-                "Projection": {"ProjectionType": "ALL"},
-                "ProvisionedThroughput": {
-                    "ReadCapacityUnits": 5, "WriteCapacityUnits": index_write,
-                },
-            }]
+    body.update(members or {})
     resp = post(operation, body)
     if error is None:
         assert resp.status_code == 200, resp.text
