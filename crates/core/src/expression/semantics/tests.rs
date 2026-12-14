@@ -7,6 +7,7 @@ use super::{validate_condition_semantics, validate_update_semantics};
 use crate::error::DynamoDbError;
 use crate::expression::kind::ExpressionKind;
 use crate::expression::parser::parse_condition;
+use crate::expression::parser_common::list_index_out_of_range;
 use crate::expression::resolver::ExpressionMaps;
 use crate::expression::tokenizer::tokenize;
 use crate::expression::update_parser::parse_update_sections;
@@ -42,13 +43,9 @@ fn l() -> AttributeValue {
 
 fn update_err(expr: &str, m: &ExpressionMaps) -> String {
     let tokens = tokenize(expr).unwrap();
-    let parsed = parse_update_sections(
-        &tokens,
-        Some(expr),
-        LimitsConfig::default().max_expression_depth,
-    )
-    .unwrap();
-    match validate_update_semantics(&parsed, m) {
+    let parsed =
+        parse_update_sections(&tokens, expr, LimitsConfig::default().max_expression_depth).unwrap();
+    match validate_update_semantics(&parsed, list_index_out_of_range(&tokens), m) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,
         Err(other) => panic!("unexpected {other:?}"),
@@ -58,7 +55,8 @@ fn update_err(expr: &str, m: &ExpressionMaps) -> String {
 fn condition_err(expr: &str, m: &ExpressionMaps) -> String {
     let tokens = tokenize(expr).unwrap();
     let parsed = parse_condition(&tokens).unwrap();
-    match validate_condition_semantics(&parsed, m, ExpressionKind::Condition) {
+    let list_index = list_index_out_of_range(&tokens);
+    match validate_condition_semantics(&parsed, list_index, m, ExpressionKind::Condition) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,
         Err(other) => panic!("unexpected {other:?}"),
@@ -241,13 +239,13 @@ fn add_and_delete_operand_types() {
     assert_eq!(
         update_err("DELETE s :n", &m),
         format!(
-            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: NUMBER, typeSet: ALLOWED_FOR_ADD_OPERAND"
+            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: NUMBER, typeSet: ALLOWED_FOR_DELETE_OPERAND"
         )
     );
     assert_eq!(
         update_err("DELETE s :l", &m),
         format!(
-            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: LIST, typeSet: ALLOWED_FOR_ADD_OPERAND"
+            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: LIST, typeSet: ALLOWED_FOR_DELETE_OPERAND"
         )
     );
     assert_eq!(update_err("ADD n :n, s :ss DELETE t :ss", &m), "OK");
@@ -274,6 +272,114 @@ fn overlap_after_the_walk() {
             "{U}Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a, b]"
         )
     );
+}
+
+/// A list index above 2147483647 is refused where the walk reads its path,
+/// with the index as written, the first one of the expression. Measured in
+/// us-east-1 on 2026-11-13, 2026-11-14, 2026-11-17 and 2026-12-13, each
+/// request twice.
+#[test]
+fn a_list_index_above_2147483647_is_refused_where_the_walk_reads_it() {
+    let m = maps(&[], &[(":v", s())]);
+    let range =
+        |index: &str| format!("List index is not within the allowable range; index: [{index}]");
+    let (u, c) = (
+        |body: &str| format!("{U}{body}"),
+        |body: &str| format!("{C}{body}"),
+    );
+    let foo = "Invalid function name; function: foo";
+    let w = "An expression attribute value used in expression is not defined; attribute value: :w";
+    let name =
+        "An expression attribute name used in the document path is not defined; attribute name: #n";
+    let update: fn(&str, &ExpressionMaps) -> String = update_err;
+    let condition: fn(&str, &ExpressionMaps) -> String = condition_err;
+    let rows = [
+        (update, "SET l[2147483647] = :v", "OK".to_owned()),
+        (update, "SET l[2147483648] = :v", u(&range("2147483648"))),
+        (update, "SET x = l[2147483648]", u(&range("2147483648"))),
+        (
+            update,
+            "SET a[1] = :v, l[99999999999] = :v, m[99999999999999] = :v",
+            u(&range("99999999999")),
+        ),
+        (update, "SET l[2147483648] = :w", u(&range("2147483648"))),
+        (update, "REMOVE l[2147483647]", "OK".to_owned()),
+        (
+            update,
+            "REMOVE l[99999999999999999999]",
+            u(&range("99999999999999999999")),
+        ),
+        (update, "ADD l[2147483648] :n", u(&range("2147483648"))),
+        (update, "DELETE l[2147483648] :s", u(&range("2147483648"))),
+        (update, "SET a = foo(:v), l[2147483648] = :v", u(foo)),
+        (
+            update,
+            "SET a = :v SET b = :v REMOVE l[2147483648]",
+            u("The \"SET\" section can only be used once in an update expression;"),
+        ),
+        (
+            update,
+            "SET l[2147483648] = foo(:v)",
+            u(&range("2147483648")),
+        ),
+        (
+            update,
+            "SET l[2147483648] = :v, a = foo(:v)",
+            u(&range("2147483648")),
+        ),
+        (
+            update,
+            "SET l[2147483648] = :v SET a = :v",
+            u(&range("2147483648")),
+        ),
+        (
+            update,
+            "REMOVE l[2147483648] SET a = :v SET b = :v",
+            u(&range("2147483648")),
+        ),
+        (update, "SET a = :w, l[2147483648] = :v", u(w)),
+        (
+            update,
+            "SET a = list_append(l[2147483648], :v)",
+            u(&range("2147483648")),
+        ),
+        (
+            update,
+            "SET a = foo(l[2147483648])",
+            u(&range("2147483648")),
+        ),
+        (update, "SET #n[2147483648] = :v", u(name)),
+        (update, "SET l[2147483648].#n = :v", u(&range("2147483648"))),
+        (
+            update,
+            "SET a = foo(:v), l[99999999999999999999] = :v",
+            u(foo),
+        ),
+        (condition, "l[2147483647] = :v", "OK".to_owned()),
+        (condition, "l[2147483648] = :v", c(&range("2147483648"))),
+        (
+            condition,
+            "attribute_exists(l[2147483648])",
+            c(&range("2147483648")),
+        ),
+        (condition, "foo(a) AND l[2147483648] = :v", c(foo)),
+        (condition, "foo(l[2147483648])", c(&range("2147483648"))),
+        (
+            condition,
+            "l[2147483648] = :v AND foo(a)",
+            c(&range("2147483648")),
+        ),
+        (
+            condition,
+            "attribute_exists(l[2147483648]) AND :w = :v",
+            c(&range("2147483648")),
+        ),
+        (condition, "#n[2147483648] = :v", c(name)),
+        (condition, ":w = l[2147483648]", c(w)),
+    ];
+    for (check, expr, expected) in rows {
+        assert_eq!(check(expr, &m), expected, "{expr}");
+    }
 }
 
 #[test]

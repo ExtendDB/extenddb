@@ -46,3 +46,4 @@ jobs:
           cd packaging/npm
           node test/launcher.test.js
           node test/start.test.js
+          node test/action.test.js
