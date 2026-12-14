@@ -2267,3 +2267,14 @@ def test_the_operand_type_of_an_arithmetic_literal_comes_after_a_call_in_a_batch
     assert e.value.response["Error"]["Message"] == (
         f"Validation failed in TransactStatements[0]: {NOT_IN_UPDATE}"
     )
+
+
+# ---- RETURNING ---------------------------------------------------------------
+
+
+def test_an_update_returning_an_unknown_word_is_a_syntax_error(dynamodb_client, stable):
+    """Measured 2026-12-07 (#1675). A DELETE's and `RETURNING ALL` alone are not measured."""
+    assert _message(
+        dynamodb_client,
+        f"UPDATE \"{stable}\" SET x = 1 WHERE pk = 'a' AND a = a RETURNING BOGUS *",
+    ) == WF + "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element."

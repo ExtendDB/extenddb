@@ -494,8 +494,14 @@ impl Parser {
             } else {
                 Returning::ModifiedOld
             }))
-        } else {
+        } else if delete {
+            // A DELETE's is not measured.
             Err(ParseError::new("Invalid returning clause"))
+        } else {
+            // Measured 2026-12-07 on `UPDATE ... RETURNING BOGUS *`.
+            Err(ParseError::well_formed(
+                "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.",
+            ))
         }
     }
 

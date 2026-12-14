@@ -629,3 +629,12 @@ fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
         "Invalid returning clause"
     );
 }
+
+#[test]
+fn an_update_returning_an_unknown_word_is_a_syntax_error() {
+    // Measured 2026-12-07. A DELETE's is not measured.
+    assert_eq!(
+        err("UPDATE \"t\" SET x = 1 WHERE pk = 'a' AND a = a RETURNING BOGUS *"),
+        wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.")
+    );
+}
