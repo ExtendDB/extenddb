@@ -114,22 +114,31 @@ class TestDescribeTable:
 
 
 # Date members as (operation, path in its response). DynamoDB sends each as
-# epoch seconds with at most three decimal places (measured in us-east-1 on
-# 2026-11-14 and 2026-11-16, each response body read as text).
+# epoch seconds with at most three decimal places, measured in us-east-1: the
+# first five rows on 2026-11-14 and 2026-11-16 (each response body read as
+# text), DescribeBackup on 2026-11-20 and 2026-12-14, and
+# RestoreTableFromBackup on 2026-12-14.
 DATE_MEMBERS = [
     ("CreateTable", ("TableDescription", "CreationDateTime")),
     ("DescribeTable", ("Table", "CreationDateTime")),
     ("DescribeTable", ("Table", "BillingModeSummary", "LastUpdateToPayPerRequestDateTime")),
     ("CreateBackup", ("BackupDetails", "BackupCreationDateTime")),
     ("UpdateTable", ("TableDescription", "CreationDateTime")),
+    ("DescribeBackup", ("BackupDescription", "SourceTableDetails", "TableCreationDateTime")),
+    ("RestoreTableFromBackup", ("TableDescription", "CreationDateTime")),
 ]
 
 
 @pytest.fixture(scope="module")
 def date_member_answers(dynamodb_client):
     """The answers DATE_MEMBERS reads, every number kept as sent: an on-demand
-    table and its backup, and a provisioned table raised from 5/7 to 9/11."""
-    from test_backup_restore_fidelity import _delete_backup_when_available
+    table, its backup and a table restored from it, and a provisioned table
+    raised from 5/7 to 9/11."""
+    from test_backup_restore_fidelity import (
+        _delete_backup_when_available,
+        _drop,
+        wait_for_backup_available,
+    )
     from test_vector_index_query_scan import _signed_post
 
     def call(operation: str, **body) -> dict:
@@ -146,7 +155,7 @@ def date_member_answers(dynamodb_client):
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
     }
-    on_demand, provisioned = (f"extenddb-test-{uuid.uuid4().hex[:12]}" for _ in range(2))
+    on_demand, provisioned, restored = (f"extenddb-test-{uuid.uuid4().hex[:12]}" for _ in range(3))
     answers: dict = {}
     try:
         answers["CreateTable"] = call(
@@ -155,6 +164,12 @@ def date_member_answers(dynamodb_client):
         wait_for_active(dynamodb_client, on_demand)
         answers["DescribeTable"] = call("DescribeTable", TableName=on_demand)
         answers["CreateBackup"] = call("CreateBackup", TableName=on_demand, BackupName="dates")
+        arn = answers["CreateBackup"]["BackupDetails"]["BackupArn"]
+        wait_for_backup_available(dynamodb_client, arn)
+        answers["DescribeBackup"] = call("DescribeBackup", BackupArn=arn)
+        answers["RestoreTableFromBackup"] = call(
+            "RestoreTableFromBackup", TargetTableName=restored, BackupArn=arn
+        )
         pt = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 7}
         call("CreateTable", TableName=provisioned, ProvisionedThroughput=pt, **key)
         wait_for_active(dynamodb_client, provisioned)
@@ -162,6 +177,9 @@ def date_member_answers(dynamodb_client):
         answers["UpdateTable"] = call("UpdateTable", TableName=provisioned, ProvisionedThroughput=pt)
         yield answers
     finally:
+        # The restore holds the backup until its copy ends: the target goes first.
+        with contextlib.suppress(ClientError, TimeoutError):
+            _drop(dynamodb_client, restored)
         if "CreateBackup" in answers:
             arn = answers["CreateBackup"]["BackupDetails"]["BackupArn"]
             _delete_backup_when_available(dynamodb_client, arn)
@@ -178,6 +196,8 @@ def test_date_member_has_at_most_three_decimal_places(date_member_answers, opera
         value = value[name]
     places = -Decimal(value).normalize().as_tuple().exponent
     assert places <= 3, f"{operation} {'.'.join(path)} is {value}"
+
+
 class TestListTables:
     """ListTables operation tests."""
 

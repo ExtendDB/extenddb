@@ -7387,6 +7387,70 @@ mod legacy_migration {
         s.cleanup().await;
     }
 
+    /// The migrated row records the source table's creation time cut to the
+    /// millisecond, as DescribeTable sends it, while the catalog keeps
+    /// `.194914`. A row that recorded microseconds (a store-backed backup
+    /// taken before the fix of #1036) is described with `.194` too.
+    #[tokio::test]
+    async fn a_migrated_backup_records_the_table_time_to_the_millisecond() {
+        if base_conn().is_none() {
+            eprintln!(
+                "SKIP a_migrated_backup_records_the_table_time_to_the_millisecond: no PostgreSQL"
+            );
+            return;
+        }
+        let s = scratch().await;
+        let arn = legacy(&s, "lm_time", 3).await;
+        sqlx::query(
+            "UPDATE tables SET creation_date_time = \
+             TIMESTAMPTZ 'epoch' + INTERVAL '1794835907.194914 seconds' \
+             WHERE account_id = $1 AND table_name = 'lm_time'",
+        )
+        .bind(ACCOUNT)
+        .execute(&s.catalog)
+        .await
+        .expect("store a creation time with microseconds");
+        let row = migrated_row(&s, &arn).await;
+        let recorded = row.source_table().expect("source table");
+        assert_eq!(
+            recorded.table_creation_date_time.to_string(),
+            "1794835907.194"
+        );
+        assert_eq!(
+            s.engine
+                .replace_with_index_row(&row)
+                .await
+                .expect("replace"),
+            Replaced::Replaced
+        );
+        sqlx::query(
+            "UPDATE backup_index SET source_table_details_json = jsonb_set(\
+             source_table_details_json, '{table_creation_date_time}', '1794835907.194914') \
+             WHERE backup_arn = $1",
+        )
+        .bind(&arn)
+        .execute(&s.catalog)
+        .await
+        .expect("record the time with microseconds");
+        let read = s
+            .engine
+            .read_backup_row(&BackupArn::parse(&arn).unwrap())
+            .await
+            .expect("read")
+            .expect("the index row");
+        let stored = read.source_table().expect("source table");
+        assert!((stored.table_creation_date_time - 1_794_835_907.194_914).abs() < 1e-6);
+        let described = read.description().expect("describe");
+        assert_eq!(
+            described
+                .source_table_details
+                .table_creation_date_time
+                .to_string(),
+            "1794835907.194"
+        );
+        s.cleanup().await;
+    }
+
     #[tokio::test]
     async fn a_replacement_over_an_adopted_copy_finishes_and_one_of_another_store_refuses() {
         if base_conn().is_none() {
