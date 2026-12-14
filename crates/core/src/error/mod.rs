@@ -460,16 +460,21 @@ fn error_body(error: &DynamoDbError) -> serde_json::Result<Vec<u8>> {
 
 /// The key that carries the error message: `Message` on the errors matched
 /// below, as `DynamoDB` sends them (us-east-1, raw bodies, 2026-10-29 to
-/// 2026-11-20), `message` on the others. `DynamoDB` also sends `Message` on
+/// 2026-11-20, and 2026-12-12 for `UnknownOperationException`), `message` on
+/// the others. `DynamoDB` also sends `Message` on
 /// `TransactionInProgressException`, which ExtendDB does not raise, and on
 /// `AccessDeniedException` (2026-11-12 and 2026-11-19), which keeps `message`
-/// here. REQ-ERR-002 in `docs/design/01-requirements.md` lists the errors
-/// measured.
+/// here. An `UnknownOperationException` has a message only in an engine
+/// build without its `backup` feature; `DynamoDB` sends its message under
+/// `Message` for an operation the endpoint does not serve (`SearchVectors` on
+/// us-east-1). REQ-ERR-002 in `docs/design/01-requirements.md` lists the
+/// errors measured.
 fn message_key(error: &DynamoDbError) -> &'static str {
     match error {
         DynamoDbError::TransactionCanceledException { .. }
         | DynamoDbError::IdempotentParameterMismatchException(_)
-        | DynamoDbError::SerializationException(_) => "Message",
+        | DynamoDbError::SerializationException(_)
+        | DynamoDbError::UnknownOperationException(_) => "Message",
         _ => "message",
     }
 }
@@ -658,7 +663,9 @@ mod tests {
     /// The bytes of each body: `__type`, then `CancellationReasons` or `Item`,
     /// then the message, which is omitted when empty (REQ-ERR-003), and a
     /// cancellation reason as `Code`, `Item`, `Message`. DynamoDB wrote these
-    /// orders in us-east-1 on 2026-11-20 (raw bodies, each request twice). An
+    /// orders in us-east-1 on 2026-11-20 (raw bodies, each request twice),
+    /// and the `UnknownOperationException` with a message on 2026-12-12
+    /// (`SearchVectors`, which that endpoint does not serve, twice). An
     /// `Item` here holds one attribute, because DynamoDB changed the order of
     /// the attributes inside an `Item` between two sends of one request.
     #[test]
@@ -673,6 +680,12 @@ mod tests {
             (
                 DynamoDbError::UnknownOperationException(String::new()),
                 r#"{"__type":"com.amazon.coral.service#UnknownOperationException"}"#,
+            ),
+            (
+                DynamoDbError::UnknownOperationException(
+                    "This operation is not supported by this endpoint".to_owned(),
+                ),
+                r#"{"__type":"com.amazon.coral.service#UnknownOperationException","Message":"This operation is not supported by this endpoint"}"#,
             ),
             (
                 DynamoDbError::TransactionCanceledException {

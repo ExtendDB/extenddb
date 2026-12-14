@@ -1569,7 +1569,8 @@ async fn check_restore_target_name<S: TableEngine + ?Sized>(
 /// The service returns the target CREATING with `RestoreSummary`
 /// { `SourceBackupArn`, `SourceTableArn`, `RestoreDateTime` = the backup's
 /// creation time, `RestoreInProgress: true` }, omits `IndexStatus` on each
-/// GSI, and omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`,
+/// GSI and each vector index (the vector index measured on 2026-12-12), and
+/// omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`,
 /// and the table's `ProvisionedThroughput.NumberOfDecreasesToday` (all measured on
 /// DynamoDB; `SourceBackupArn` and `RestoreInProgress` also by the
 /// ground-truth runs of 2026-08-24).
@@ -1624,14 +1625,11 @@ fn restore_response(
             pt.remove("NumberOfDecreasesToday");
         }
     }
-    if let Some(indexes) = out
-        .pointer_mut("/TableDescription/GlobalSecondaryIndexes")
-        .and_then(Value::as_array_mut)
-    {
-        for index in indexes.iter_mut().filter_map(Value::as_object_mut) {
-            index.remove("IndexStatus");
-        }
-    }
+    crate::describe_table::remove_index_status(
+        &mut out,
+        "/TableDescription/GlobalSecondaryIndexes",
+    );
+    crate::describe_table::remove_index_status(&mut out, "/TableDescription/VectorIndexes");
     Ok(out)
 }
 
