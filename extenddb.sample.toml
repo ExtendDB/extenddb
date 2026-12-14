@@ -163,6 +163,24 @@
 # `EXTENDDB__SERVER__DEV_ALLOWED_HOSTS`. No default.
 # dev_allowed_hosts = "app.test,api.test"
 
+# Run `extenddb serve` in the foreground, as `serve --foreground` (alias
+# `--no-daemon`) does: the process does not daemonize, logs go to stderr
+# instead of syslog, and no PID file is written unless `serve` is given
+# `--write-pid-file`. Use it under Docker, Kubernetes, systemd `Type=simple`
+# or another supervisor when the command line is fixed. The flag turns
+# foreground mode on whatever this key says; without the flag, this key
+# decides. Environment override: `EXTENDDB__SERVER__FOREGROUND`, which wins
+# over this key. It takes `true`, `1`, `yes` or `on` to turn the mode on and
+# `false`, `0`, `no` or `off` to turn it off, in any letter case; an empty or
+# other value stops `serve` at startup. The flag has no negative form, so
+# `EXTENDDB__SERVER__FOREGROUND=0` is the only way to turn off a `true` set
+# here. A systemd unit with `Type=forking` (as in the deployment guide) needs
+# this key unset or `false`, or `Environment=EXTENDDB__SERVER__FOREGROUND=0`
+# in the unit: a server that does not fork never completes a forking start,
+# so systemd times the start out and stops it. On a platform without daemon
+# mode (Windows), `serve` refuses to start unless the flag or this key is set.
+# foreground = false
+
 [server.tls]
 # Transport Layer Security (TLS) is mandatory. `extenddb init` generates a
 # self-signed certificate; replace it with one signed by a certificate
@@ -462,8 +480,9 @@
 # Maximum size of a sort key value in bytes.
 # max_sort_key_size_bytes = 1024
 
-# Shown on the console settings page. Not enforced: CreateTable does not
-# count the account's tables.
+# Shown on the console settings page. CreateTable and ImportTable refuse a new
+# table with LimitExceededException when the account already holds this many
+# tables. RestoreTableFromBackup does not check it.
 # max_tables_per_account = 2500
 
 # Maximum number of global secondary indexes per table.
@@ -482,20 +501,26 @@
 # Minimum length of a table name in characters.
 # min_table_name_length = 3
 
-# Value DescribeLimits reports as TableMaxReadCapacityUnits. CreateTable and
-# UpdateTable do not enforce it.
+# Value DescribeLimits reports as TableMaxReadCapacityUnits. CreateTable,
+# ImportTable and UpdateTable check it. RestoreTableFromBackup does not check
+# it.
 # per_table_max_rcu = 40000
 
-# Value DescribeLimits reports as TableMaxWriteCapacityUnits. CreateTable and
-# UpdateTable do not enforce it.
+# Value DescribeLimits reports as TableMaxWriteCapacityUnits. CreateTable,
+# ImportTable and UpdateTable check it. RestoreTableFromBackup does not check
+# it.
 # per_table_max_wcu = 40000
 
 # Maximum aggregate read capacity units across the account, enforced when
-# throttling is enabled and reported by DescribeLimits.
+# throttling is enabled and reported by DescribeLimits. CreateTable,
+# ImportTable and UpdateTable check it against the provisioned units of the
+# account's tables. RestoreTableFromBackup does not check it.
 # per_account_max_rcu = 80000
 
 # Maximum aggregate write capacity units across the account, enforced when
-# throttling is enabled and reported by DescribeLimits.
+# throttling is enabled and reported by DescribeLimits. CreateTable,
+# ImportTable and UpdateTable check it against the provisioned units of the
+# account's tables. RestoreTableFromBackup does not check it.
 # per_account_max_wcu = 80000
 
 # Preview extension: allow multi-part (composite) keys on base tables. When
@@ -525,8 +550,11 @@
 # function call counts one.
 # max_expression_operators = 300
 
-# Accepted but not read. The policy document size limit is fixed at 6,144
-# bytes, measured before JSON parsing.
+# Maximum size of a policy document in bytes, measured before JSON parsing.
+# The management API, the console and AssumeRole refuse a new policy above
+# it. The server loads a stored policy with the same limit. A stored policy
+# above it does not load, and requests of its principal get
+# AccessDeniedException.
 # max_policy_document_bytes = 6144
 
 # Maximum import file size in bytes (10 GB). The top-level `max_import_bytes`

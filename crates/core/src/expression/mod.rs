@@ -45,6 +45,8 @@ pub use parser::{
     ConditionFault, parse_condition, parse_condition_classified, parse_condition_from,
     parse_condition_with_depth_limit,
 };
+pub use parser_common::list_index_out_of_range;
+pub(crate) use parser_common::list_index_range_refusal;
 pub use projection::{
     Projection, ResolvedElement, parse_projection, parse_projection_from, paths_meet_message,
     paths_meeting, render_path,
