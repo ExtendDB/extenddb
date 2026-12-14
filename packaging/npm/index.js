@@ -271,8 +271,9 @@ function stopChild(child) {
  * @param {(line: string) => void} [options.onProgress]  Called with each
  *   catalog migration line the server prints on stderr while it starts.
  * @param {boolean} [options.detached]  Leave the server running after the
- *   calling process exits. Its stderr then goes to the returned `log` file,
- *   and the returned `pid` names the process to stop.
+ *   calling process exits, once start() has resolved. Its stderr then goes
+ *   to the returned `log` file, and the returned `pid` names the process to
+ *   stop.
  * @returns {Promise<{endpoint: string, port: number, credentials: object,
  *                    region: string, storage: string, stop: () => Promise<void>,
  *                    pid?: number, log?: string}>}
@@ -316,9 +317,10 @@ async function start(options = {}) {
     ...(log && { detached: true, windowsHide: true }),
   });
   if (log) fs.closeSync(logFd);
-  // Best effort: do not outlive the caller, unless the caller asked for that.
+  // Best effort: do not outlive the caller. A detached server outlives it
+  // from the point where start() returns it.
   const killOnExit = () => child.kill("SIGKILL");
-  if (!log) process.once("exit", killOnExit);
+  process.once("exit", killOnExit);
 
   const endpoint = `http://127.0.0.1:${port}`;
   const spawned = new Promise((_, reject) => {
@@ -356,7 +358,10 @@ async function start(options = {}) {
     return stopChild(child);
   };
   child.once("exit", () => process.off("exit", killOnExit));
-  if (log) child.unref();
+  if (log) {
+    process.off("exit", killOnExit);
+    child.unref();
+  }
 
   return {
     endpoint,
