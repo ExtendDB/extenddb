@@ -32,7 +32,7 @@ fn all_projected() -> Projection {
 
 /// A table keyed `id` (S), with a GSI on `gpk` (S) when `with_gsi` and an
 /// LSI on `lsk` (S) under sort key `sk` (S) when `with_lsi`.
-fn table_input(name: &str, with_gsi: bool, with_lsi: bool) -> CreateTableInput {
+pub(crate) fn table_input(name: &str, with_gsi: bool, with_lsi: bool) -> CreateTableInput {
     let attribute = |name: &str| AttributeDefinition {
         attribute_name: name.to_string(),
         attribute_type: ScalarAttributeType::S,

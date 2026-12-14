@@ -65,7 +65,7 @@ pub struct FailingStore {
 impl FailingStore {
     pub fn new(error: DynamoDbError) -> Self {
         Self {
-            tables: HashMap::from([("T".to_owned(), true), ("U".to_owned(), false)]),
+            tables: HashMap::from([("TTT".to_owned(), true), ("UUU".to_owned(), false)]),
             items: BTreeMap::new(),
             failing: HashMap::new(),
             error,
@@ -136,13 +136,13 @@ pub fn table_arn(table: &str) -> String {
 }
 
 /// The three throttle errors a backend can report, each with its service
-/// message and one reason naming table T: the provisioned capacity error,
+/// message and one reason naming table TTT: the provisioned capacity error,
 /// the on-demand `ThrottlingException` and the account `RequestLimitExceeded`.
 pub fn throttle_errors(reason: &str) -> [DynamoDbError; 3] {
     let reasons = || {
         vec![ThrottlingReason {
             reason: reason.to_owned(),
-            resource: table_arn("T"),
+            resource: table_arn("TTT"),
         }]
     };
     [
