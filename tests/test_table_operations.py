@@ -552,14 +552,22 @@ class TestCreateTableEmptyIndexList:
         name = f"extenddb-test-{uuid.uuid4().hex[:8]}"
 
         def refusal(members):
-            with pytest.raises(ClientError) as exc_info:
-                client.create_table(**{
-                    "TableName": name,
-                    "BillingMode": "PAY_PER_REQUEST",
-                    "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
-                    "AttributeDefinitions": [{"AttributeName": d, "AttributeType": "S"} for d in defs],
-                    **members,
-                })
+            accepted = False
+            try:
+                with pytest.raises(ClientError) as exc_info:
+                    client.create_table(**{
+                        "TableName": name,
+                        "BillingMode": "PAY_PER_REQUEST",
+                        "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+                        "AttributeDefinitions": [{"AttributeName": d, "AttributeType": "S"} for d in defs],
+                        **members,
+                    })
+                    accepted = True
+            finally:
+                # A table the server created must not outlive a failed run.
+                if accepted:
+                    wait_for_active(client, name)
+                    client.delete_table(TableName=name)
             with pytest.raises(ClientError) as described:
                 client.describe_table(TableName=name)
             assert described.value.response["Error"]["Code"] == "ResourceNotFoundException"
