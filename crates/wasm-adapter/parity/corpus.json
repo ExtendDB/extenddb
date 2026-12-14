@@ -4784,6 +4784,81 @@
       ]
     },
     {
+      "name": "table ARNs: BatchGetItem with a RequestItems key ARN whose table name has two characters answers the map keys sentence of an ARN",
+      "op": "BatchGetItem",
+      "body": {
+        "RequestItems": {
+          "arn:aws:dynamodb:us-east-1:000000000000:table/ab": {
+            "Keys": [
+              {
+                "productId": {
+                  "S": "p1"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/ab' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Valid resource name or resource arn must be given. Valid resource arn format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', where Resource name must have length less than or equal to 255, Resource name must have length greater than or equal to 3, Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: BatchWriteItem with a RequestItems key ARN whose table name has 256 characters answers the map keys sentence of an ARN",
+      "op": "BatchWriteItem",
+      "body": {
+        "RequestItems": {
+          "arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx": [
+            {
+              "PutRequest": {
+                "Item": {
+                  "productId": {
+                    "S": "x"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Valid resource name or resource arn must be given. Valid resource arn format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', where Resource name must have length less than or equal to 255, Resource name must have length greater than or equal to 3, Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: TransactWriteItems with a member TableName ARN whose table name has two characters answers the length clause of an ARN",
+      "op": "TransactWriteItems",
+      "body": {
+        "TransactItems": [
+          {
+            "Put": {
+              "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/ab",
+              "Item": {
+                "productId": {
+                  "S": "x"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/ab' at 'transactItems.1.member.put.tableName' failed to satisfy constraint: Table name of ARN must have length greater than or equal to 3"
+        }
+      ]
+    },
+    {
       "name": "names inside other ARNs: DescribeStream with a stream ARN whose table is outside the pattern answers ResourceNotFoundException",
       "op": "DescribeStream",
       "body": {

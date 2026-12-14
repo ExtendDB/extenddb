@@ -27,9 +27,10 @@ The table segment length rows of `TestArnCheckOrder` were measured on
 2026-11-20 and 2026-11-21 (us-east-1), and its rows with an empty account,
 partition or region, its batch key rows and its rows of another region on
 2026-12-13 (us-east-1). Its rows of a vendor or region fault with an empty
-table segment were measured on 2026-11-20, and the batch key of 85 U+1F600
-and the empty table segment of another region for the review of 2026-12-14
-(us-east-1). The rows of a table segment of 3 or 255 characters are derived.
+table segment were measured on 2026-11-20, and the batch key of 85 U+1F600,
+the empty table segment of another region and the rows of
+`AFTER_THE_MEMBERS` for the review of 2026-12-14 (us-east-1). The rows of a
+table segment of 3 or 255 characters are derived.
 """
 
 import pytest
@@ -463,6 +464,67 @@ BEFORE_THE_LENGTH = {
 }
 
 
+def _puts(count):
+    return [{"PutRequest": {"Item": {"pk": {"S": str(i)}}}} for i in range(count)]
+
+
+def _put_member(arn):
+    return [{"Put": {"TableName": arn, "Item": {"pk": {"S": "a"}}}}]
+
+
+SINGLE_ACCOUNT = "Invalid request! All tables in the request must be from a single account."
+# Rows for a table ARN in the caller's account whose table name is `ab` or 256
+# `x`: the operation, the request for the ARN `a` and a table ARN `b` of
+# another account, and the end of the answer. None stands for the length text
+# at the member's location (measured 2026-11-20). The service answers 101
+# keys, 26 write requests, a 37-character `ClientRequestToken` and a second
+# account before the length (measured in the review of 2026-12-14, each
+# request twice). The BatchGetItem and BatchWriteItem keys alone are the
+# `own-` rows of BATCH_KEY_LENGTH.
+AFTER_THE_MEMBERS = {
+    "write": ("transact_write_items", lambda a, b: {"TransactItems": _put_member(a)}, None),
+    "token": (
+        "transact_write_items",
+        lambda a, b: {"TransactItems": _put_member(a), "ClientRequestToken": "t" * 37},
+        "1 validation error detected: Value at 'ClientRequestToken' failed to satisfy "
+        "constraint: Member must have length less than or equal to 36",
+    ),
+    "keys101": (
+        "batch_get_item",
+        lambda a, b: {"RequestItems": {a: {"Keys": [{"pk": {"S": str(i)}} for i in range(101)]}}},
+        ".member.Keys' failed to satisfy constraint: "
+        "Member must have length less than or equal to 100",
+    ),
+    "puts26": (
+        "batch_write_item",
+        lambda a, b: {"RequestItems": {a: _puts(26)}},
+        "' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: "
+        "[Member must have length less than or equal to 25, "
+        "Member must have length greater than or equal to 1]",
+    ),
+    "second-account": (
+        "batch_write_item",
+        lambda a, b: {"RequestItems": {a: _puts(1), b: _puts(1)}},
+        SINGLE_ACCOUNT,
+    ),
+    "second-account-first": (
+        "batch_write_item",
+        lambda a, b: {"RequestItems": {b: _puts(1), a: _puts(1)}},
+        SINGLE_ACCOUNT,
+    ),
+    "scan": ("scan", lambda a, b: {"TableName": a}, None),
+    "query": (
+        "query",
+        lambda a, b: {
+            "TableName": a,
+            "KeyConditionExpression": "pk = :v",
+            "ExpressionAttributeValues": {":v": {"S": "a"}},
+        },
+        None,
+    ),
+}
+
+
 class TestArnCheckOrder:
     """The order in which the service checks a `TableName` ARN, measured
     2026-11-07. The control-plane operations answer an account that is not
@@ -593,6 +655,29 @@ class TestArnCheckOrder:
             ), exc.response["Error"]["Message"]
         if denied:
             _assert_denied(write)
+
+    @pytest.mark.parametrize("segment", ["ab", "x" * 256], ids=["two", "long"])
+    @pytest.mark.parametrize("row", list(AFTER_THE_MEMBERS))
+    def test_the_counts_token_and_accounts_come_before_the_length(
+        self, raw_client, caller, row, segment
+    ):
+        operation, request, answer = AFTER_THE_MEMBERS[row]
+        arn = _arn(caller, caller["account"], "table/" + segment)
+        other = _arn(caller, FOREIGN, "table/t830name")
+        exc = _raises(lambda: getattr(raw_client, operation)(**request(arn, other)))
+        if answer is None:
+            location = "tableName"
+            if operation == "transact_write_items":
+                location = "transactItems.1.member.put.tableName"
+            length = MIN_LENGTH if len(segment) < 3 else MAX_LENGTH
+            assert_validation(
+                exc,
+                f"1 validation error detected: Value '{arn}' at '{location}' failed to satisfy "
+                f"constraint: {length}",
+            )
+            return
+        assert exc.response["Error"]["Code"] == "ValidationException", exc.response["Error"]
+        assert exc.response["Error"]["Message"].endswith(answer), exc.response["Error"]["Message"]
 
     @pytest.mark.parametrize("row", list(BEFORE_THE_LENGTH))
     def test_vendor_and_region_come_before_the_length(self, raw_client, caller, row):
