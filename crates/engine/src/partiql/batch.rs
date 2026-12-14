@@ -40,6 +40,7 @@ use extenddb_storage::error::StorageError;
 
 use super::authorize::{Gate, Surface};
 use super::common::{self, StatementError};
+use super::select::ORDER_BY_WITHOUT_WHERE;
 use super::{SingleRequest, write};
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
@@ -398,6 +399,14 @@ async fn check_read(
         ));
     };
 
+    // An ORDER BY with no WHERE is refused for that, not for the key (measured
+    // 2026-12-08 on a table; an index and a WHERE with an ORDER BY are not).
+    if select.order_by.is_some() && select.where_clause.is_none() {
+        return Ok(Translation::Refused {
+            error: DynamoDbError::ValidationException(ORDER_BY_WITHOUT_WHERE.to_owned()),
+            names_table: false,
+        });
+    }
     // A batch SELECT must be a full-primary-key point read; a partial key is a
     // per-statement ValidationError.
     let Some(key) = common::point_read_key(select, pk, sk, &req.parameters)? else {
