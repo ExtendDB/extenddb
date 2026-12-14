@@ -316,10 +316,12 @@ ROWS = [
                  cancelled(SCALAR + "sk"), id="transact-condition-before-operand"),
     # Two operand paths into keys of different indexes: the table's partition
     # key when a local index uses it, then a local index key, then a key that
-    # only global or vector indexes have.
-    pytest.param(*update(TWO_OPERANDS.format("lsi1sk", "pk")), index_refused("pk"),
+    # only global or vector indexes have. `la` stands first in the text, and
+    # `a-lsi` (`pk`, `la`) is the first index by name, so only the partition
+    # key step names `pk` there.
+    pytest.param(*update(TWO_OPERANDS.format("la", "pk")), index_refused("pk"),
                  id="operand-two-index-keys-table-key-first"),
-    pytest.param(*transact_update(TWO_OPERANDS.format("lsi1sk", "pk")), cancelled(INDEX_KEY + "pk"),
+    pytest.param(*transact_update(TWO_OPERANDS.format("la", "pk")), cancelled(INDEX_KEY + "pk"),
                  id="transact-operand-two-index-keys-table-key-first"),
     pytest.param(*update(TWO_OPERANDS.format("gb", "lsi1sk")), index_refused("lsi1sk"),
                  id="operand-two-index-keys-local-index-first"),
