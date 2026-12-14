@@ -617,10 +617,14 @@ fn context(s: &Scratch, authorizer: Option<Arc<dyn ItemAuthorizer>>) -> Operatio
         account_id: Arc::from(ACCOUNT),
         import_paths: Arc::from(Vec::new()),
         export_paths: Arc::from(Vec::new()),
+        bulk: None,
+        bulk_authorizer: None,
+        bulk_principal: None,
         authorized_key_info: Default::default(),
         auth_cache: extenddb_auth::AuthCacheRegistry::empty(),
         table_key_info_lookup: None,
         item_authorizer: authorizer,
+        metrics: Arc::new(extenddb_core::metrics::MetricsCollector::new()),
     }
 }
 

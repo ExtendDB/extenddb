@@ -37,10 +37,14 @@ async fn two_type_faults_answer_the_member_written_first() {
         account_id: Arc::from("000000000000"),
         import_paths: Arc::from(Vec::new()),
         export_paths: Arc::from(Vec::new()),
+        bulk: None,
+        bulk_authorizer: None,
+        bulk_principal: None,
         authorized_key_info: AuthorizedKeyInfo::new(),
         auth_cache: extenddb_auth::AuthCacheRegistry::default(),
         table_key_info_lookup: None,
         item_authorizer: None,
+        metrics: Arc::new(extenddb_core::metrics::MetricsCollector::new()),
     };
     let query = r#""TableName":"t","KeyConditionExpression":"pk = :p""#;
     for (operation, body, fault) in [

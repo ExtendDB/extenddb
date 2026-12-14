@@ -115,6 +115,7 @@ async fn build_state() -> (Arc<AppState>, String) {
         dev_allowed_hosts: Arc::from(Vec::new()),
         import_paths: empty_paths.clone(),
         export_paths: empty_paths,
+        bulk: None,
         auth_cache: extenddb_auth::AuthCacheRegistry::empty(),
         authz_cache,
         table_key_info_cache,

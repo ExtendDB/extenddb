@@ -68,6 +68,7 @@ fn server(
         dev_allowed_hosts: Arc::from(Vec::new()),
         import_paths: Arc::from(Vec::new()),
         export_paths: Arc::from(Vec::new()),
+        bulk: None,
         throttle: Arc::default(),
         auth_cache: extenddb_auth::AuthCacheRegistry::empty()
             .with_table_key_info_invalidator(table_key_info_cache.clone()),

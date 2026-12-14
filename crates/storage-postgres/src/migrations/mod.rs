@@ -377,6 +377,18 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
                 ),
             ],
         },
+        MigrationId::BulkOperations => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![
+                file_body!(StoreKind::Catalog, "migrations", "0014_bulk_operations.sql"),
+                file_body!(
+                    StoreKind::Data,
+                    "data_migrations",
+                    "0014_bulk_operations.sql"
+                ),
+            ],
+        },
     }
 }
 
@@ -406,7 +418,8 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::AccountMetrics
         | MigrationId::AttributeNameEscape
         | MigrationId::UniqueAccessKeyIds
-        | MigrationId::EscapeControlChars => RunsIn::Transaction,
+        | MigrationId::EscapeControlChars
+        | MigrationId::BulkOperations => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
 }

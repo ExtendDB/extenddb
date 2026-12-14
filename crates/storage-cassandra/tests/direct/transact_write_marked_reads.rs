@@ -133,10 +133,14 @@ fn context(
         account_id: Arc::from(table.account_id.as_str()),
         import_paths: Arc::from(Vec::new()),
         export_paths: Arc::from(Vec::new()),
+        bulk: None,
+        bulk_authorizer: None,
+        bulk_principal: None,
         authorized_key_info: authorized,
         auth_cache: Default::default(),
         table_key_info_lookup: None,
         item_authorizer: None,
+        metrics: Arc::new(extenddb_core::metrics::MetricsCollector::new()),
     }
 }
 

@@ -318,6 +318,10 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
             "Cassandra stores U+0000 in strings as written, so its stored form of strings does \
              not change",
         ),
+        MigrationId::BulkOperations => Migration::NotApplicable(
+            "the Cassandra backend has no bulk operation store: a bulk operation request that \
+             reaches the store is refused with ValidationException",
+        ),
     }
 }
 

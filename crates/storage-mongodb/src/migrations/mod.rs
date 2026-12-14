@@ -331,6 +331,10 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
              when one holds U+0000, which no earlier release could store, so every document an \
              earlier release wrote reads back as written",
         ),
+        MigrationId::BulkOperations => Migration::NotApplicable(
+            "the MongoDB backend has no bulk operation store: a bulk operation request that \
+             reaches the store is refused with ValidationException",
+        ),
     }
 }
 

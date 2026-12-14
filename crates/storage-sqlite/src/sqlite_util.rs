@@ -332,3 +332,7 @@ mod map_sqlx_err_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "pool_release_tests.rs"]
+mod pool_release_tests;

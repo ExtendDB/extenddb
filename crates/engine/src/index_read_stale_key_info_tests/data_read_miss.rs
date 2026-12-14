@@ -123,6 +123,32 @@ impl DataEngine for DataReadMiss {
         self.inner
             .put_item(key_info, item, return_old, condition, maps, stream)
     }
+    fn put_items_batch(
+        &self,
+        key_info: &TableKeyInfo,
+        rows: Vec<BatchRow>,
+        stream: Option<&StreamCapture>,
+    ) -> BoxFuture<'_, Result<Vec<BatchRowResult>, StorageError>> {
+        self.inner.put_items_batch(key_info, rows, stream)
+    }
+    fn bulk_row_outcome(
+        &self,
+        account_id: &str,
+        operation_id: &str,
+        file_index: i64,
+        row_index: i64,
+    ) -> BoxFuture<'_, Result<Option<RowOutcome>, StorageError>> {
+        self.inner
+            .bulk_row_outcome(account_id, operation_id, file_index, row_index)
+    }
+    fn delete_bulk_row_outcomes(
+        &self,
+        account_id: &str,
+        operation_id: &str,
+    ) -> BoxFuture<'_, Result<u64, StorageError>> {
+        self.inner
+            .delete_bulk_row_outcomes(account_id, operation_id)
+    }
     fn get_item(
         &self,
         key_info: &TableKeyInfo,
@@ -798,3 +824,5 @@ impl WorkerStore for DataReadMiss {
         self.inner.process_control_plane_transitions()
     }
 }
+// These tests start no bulk operation, so the trait's defaults answer here.
+impl BulkOperationStore for DataReadMiss {}

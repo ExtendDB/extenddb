@@ -202,10 +202,14 @@ async fn engine_tag_and_ttl_handlers_during_the_window() {
         account_id: Arc::from(ACCOUNT),
         import_paths: Arc::from(Vec::new()),
         export_paths: Arc::from(Vec::new()),
+        bulk: None,
+        bulk_authorizer: None,
+        bulk_principal: None,
         authorized_key_info: extenddb_engine::AuthorizedKeyInfo::default(),
         auth_cache: extenddb_auth::AuthCacheRegistry::empty(),
         table_key_info_lookup: None,
         item_authorizer: None,
+        metrics: Arc::new(extenddb_core::metrics::MetricsCollector::new()),
     };
     let arn = format!("arn:aws:dynamodb:us-east-1:{ACCOUNT}:table/{TABLE}");
     // A label of the service's shape that names no stream of the table.

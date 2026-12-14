@@ -116,6 +116,11 @@ migration_ids! {
     /// release into the escape that stores U+0000 (#364).
     EscapeControlChars = 13, "escape_control_chars",
         "re-encode the strings PostgreSQL stores so that they can hold U+0000";
+    /// Adds the bulk put items tables: the operation records, their input
+    /// files and their pending report records in the catalog, and the
+    /// row-outcome ledger and the write owners beside the items they record.
+    BulkOperations = 14, "bulk_operations",
+        "add the bulk put items tables: operations, input files, report records, row outcomes and write owners";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:
