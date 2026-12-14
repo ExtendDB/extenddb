@@ -466,6 +466,59 @@ mod tests {
         }
     }
 
+    /// A field fault in `z` comes ahead of a value fault in `a`: a type the
+    /// operator does not take, values of two types, an inverted `BETWEEN`
+    /// range or a value beside `NOT_NULL` (measured 2026-12-14 on PutItem,
+    /// UpdateItem and DeleteItem). The `Exists` faults and the empty entry get
+    /// ExtendDB's own text (#1077).
+    #[test]
+    fn a_field_fault_comes_ahead_of_a_value_fault_in_another_entry() {
+        const PREFIX: &str =
+            "1 validation error detected: One or more parameter values were invalid: ";
+        let value_faults = [
+            make_expected(Some("GT"), Some(vec![ss("a")]), None),
+            make_expected(Some("IN"), Some(vec![s("x"), n("1")]), None),
+            make_expected(Some("BETWEEN"), Some(vec![n("9"), n("1")]), None),
+            make_expected(Some("NOT_NULL"), Some(vec![s("x")]), None),
+        ];
+        let field_faults = [
+            (
+                ExpectedAttributeValue {
+                    exists: Some(true),
+                    ..make_expected(Some("EQ"), Some(vec![s("x")]), None)
+                },
+                "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together".to_owned(),
+            ),
+            (
+                ExpectedAttributeValue {
+                    exists: Some(false),
+                    ..make_expected(None, None, Some(s("x")))
+                },
+                "One or more parameter values were invalid: Value cannot be used when Exists is set to false".to_owned(),
+            ),
+            (
+                make_expected(None, None, None),
+                "One or more parameter values were invalid: Value or ComparisonOperator must be specified".to_owned(),
+            ),
+            (
+                make_expected(Some("EQ"), Some(vec![s("x")]), Some(s("x"))),
+                format!("{PREFIX}Value and AttributeValueList cannot be used together for Attribute: z"),
+            ),
+            (
+                make_expected(Some("EQ"), None, None),
+                format!("{PREFIX}Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z"),
+            ),
+        ];
+        for a in &value_faults {
+            for (z, want) in &field_faults {
+                let expected =
+                    HashMap::from([("a".to_owned(), a.clone()), ("z".to_owned(), z.clone())]);
+                let got = message(desugar_expected(&expected, ConditionalOperator::And));
+                assert_eq!(&got, want, "a: {a:?}, z: {z:?}");
+            }
+        }
+    }
+
     /// A wrong entry is refused beside a valid one, with no `ConditionalOperator`
     /// (measured 2026-11-14): the two-entry PutItem of #1042.
     #[test]
