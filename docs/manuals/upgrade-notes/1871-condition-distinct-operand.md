@@ -20,8 +20,9 @@ written twice only when it evaluated the condition on an item. A Scan or
 Query that read no item got no refusal and returned no item. It gave that
 refusal the `Invalid ConditionExpression:` label on a Scan as well, and
 printed a nested path as `[m.leaf]`. It also refused `contains(:v, :v)`,
-which ExtendDB now evaluates, as Amazon DynamoDB does, except in an
-UpdateItem on MongoDB (#2124).
+which ExtendDB now evaluates, as Amazon DynamoDB does. On MongoDB, an
+UpdateItem or a DeleteItem still answers `Expected a path expression` when
+the first operand of `contains` (#2161) or `begins_with` (#2124) is a value.
 
 **Who is affected.** Clients that send a condition or filter that compares
 an attribute with itself. No catalog migration or configuration change is
