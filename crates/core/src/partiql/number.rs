@@ -179,12 +179,13 @@ pub fn check_number(text: &str) -> Result<(), NumberProblem> {
         // Zero, whatever its scale.
         return Ok(());
     }
-    // Precision (digits from the first non-zero one) minus scale, which the
-    // service computes in 32-bit arithmetic. Past `i32::MAX` it wraps to a
-    // large negative value, which the floor check reports as an underflow.
+    // Precision (digits from the first non-zero one) minus scale. The service
+    // reports an underflow from `i32::MAX` up, as a 32-bit wrap of this value
+    // plus one would: 2147483647 gets the underflow text and 2147483646 the
+    // overflow text (measured 2026-12-14, twice each).
     let precision = i64::try_from(significant.len()).unwrap_or(i64::MAX);
     let magnitude = precision.saturating_sub(i64::from(decimal.scale));
-    if magnitude > i64::from(i32::MAX) {
+    if magnitude >= i64::from(i32::MAX) {
         return Err(NumberProblem::Underflow);
     }
     if magnitude > MAX_MAGNITUDE {

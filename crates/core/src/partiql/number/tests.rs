@@ -35,12 +35,27 @@ fn a_scale_outside_32_bits_cannot_be_converted() {
     );
 }
 
+/// Precision minus scale of 2147483647 or more gets the underflow text, and
+/// 2147483646 the overflow text (measured on 2026-12-14, as a parameter and
+/// as a literal, twice each).
 #[test]
 fn the_largest_exponent_wraps_to_an_underflow() {
-    assert_eq!(problem("1e2147483647"), Some(NumberProblem::Underflow));
-    assert_eq!(problem("-1e2147483647"), Some(NumberProblem::Underflow));
-    // 1e2147483646 has precision minus scale 2147483647: no wrap.
-    assert_eq!(problem("1e2147483646"), Some(NumberProblem::Overflow));
+    let forty = "1234567890123456789012345678901234567890";
+    for (text, expected) in [
+        ("1e2147483647".to_owned(), NumberProblem::Underflow),
+        ("-1e2147483647".to_owned(), NumberProblem::Underflow),
+        ("1e2147483646".to_owned(), NumberProblem::Underflow),
+        ("-1e2147483646".to_owned(), NumberProblem::Underflow),
+        (
+            format!("{}E2147483608", &forty[..39]),
+            NumberProblem::Underflow,
+        ),
+        (format!("{forty}E2147483607"), NumberProblem::Underflow),
+        ("1e2147483645".to_owned(), NumberProblem::Overflow),
+        (format!("{forty}E2147483606"), NumberProblem::Overflow),
+    ] {
+        assert_eq!(problem(&text), Some(expected), "{text}");
+    }
 }
 
 #[test]
@@ -240,8 +255,8 @@ fn a_literal_that_breaks_a_rule_names_its_position() {
     );
 }
 
-/// A literal of forty digits names the magnitude fault (measured on
-/// 2026-11-23, twice each).
+/// A literal of forty or 39 digits names the magnitude fault (measured on
+/// 2026-11-23 and 2026-12-14, twice each).
 #[test]
 fn a_literal_names_the_magnitude_before_the_digit_count() {
     let forty = "1234567890123456789012345678901234567890";
