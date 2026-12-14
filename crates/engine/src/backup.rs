@@ -106,9 +106,10 @@ fn backup_arn_field(
 /// The spellings of one `BackupArn` the engine looks a backup up under:
 /// the ARN this deployment issues for the backup the caller named
 /// ([`canonical_backup_arn`]) and, when it differs, the ARN as the caller
-/// wrote it, trimmed. The strings are what the legacy reader is addressed
-/// by, built as main built them; each is also parsed once, here, into the
-/// [`BackupArn`] the catalog index is addressed by. `BackupArn` applies two
+/// wrote it, one trailing line terminator stripped. The strings are what the
+/// legacy reader is addressed by, built as main built them; each is also
+/// parsed once, here, into the [`BackupArn`] the catalog index is addressed
+/// by. `BackupArn` applies two
 /// store-prefix rules `check_backup_arn` does not (a table name over 255
 /// bytes, or made only of dots), which a legacy backup can break: main's
 /// CreateTable and CreateBackup accept `...`, and an operator can raise
