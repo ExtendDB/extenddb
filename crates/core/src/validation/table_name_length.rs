@@ -33,12 +33,13 @@
 //! A table ARN names its table after `table/`. The service refuses a table
 //! name shorter than 3 or longer than 255 there with the clauses of
 //! [`arn_length_clause`], whatever the deployment's bounds (measured
-//! 2026-11-20). In `BatchGetItem`, `BatchWriteItem` and `TransactWriteItems`
-//! these checks give those clauses, after the counts of keys and write
-//! requests, the `ClientRequestToken` and the single-account rule, which the
-//! service answers first (measured in the review of 2026-12-14). The server's
-//! table name gate gives them before authorization in the other operations,
-//! and for an ARN of another account or a table name outside the pattern.
+//! 2026-11-20). In `BatchGetItem`, `BatchWriteItem`, `TransactWriteItems`,
+//! `Query` and `Scan` these checks give those clauses, after the counts of keys
+//! and write requests, the `ClientRequestToken`, the single-account rule and a
+//! `Limit` of 0, which the service answers first (measured in the review of
+//! 2026-12-14). The server's table name gate gives them before authorization
+//! in the other operations, and for an ARN of another account or a table name
+//! outside the pattern.
 
 use crate::error::{
     DynamoDbError, validation_error, validation_errors, validation_errors_detected,
@@ -119,6 +120,23 @@ fn item_arn_length_clause(name: &str) -> Option<&'static str> {
         return None;
     }
     arn_length_clause(table, false)
+}
+
+/// The `tableName` fault of a `Query` or `Scan` table ARN whose table name
+/// has a bad length, which the service answers after `Limit`.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the length clause.
+pub fn validate_table_arn_length(name: &str) -> Result<(), DynamoDbError> {
+    match item_arn_length_clause(name) {
+        Some(clause) => Err(DynamoDbError::ValidationException(validation_error(
+            name,
+            "tableName",
+            clause,
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The length clause a table name fails under the bounds `(min, max)`, in

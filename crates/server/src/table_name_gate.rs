@@ -1099,18 +1099,17 @@ mod tests {
 
     /// Measured in the review of 2026-12-14 with `ab` and 256 `x` in the
     /// caller's account: `TransactWriteItems` answers a 37-character
-    /// `ClientRequestToken` before the length of a member's table ARN, so the
-    /// gate passes such a member on to the engine handler when its table
-    /// segment is inside the pattern. A segment outside the pattern, another
-    /// account, `TransactGetItems` and the `TableName` of `Query` and `Scan`,
-    /// whose handlers check no length, get the length here.
+    /// `ClientRequestToken`, and `Query` and `Scan` a `Limit` of 0, before the
+    /// length of a table ARN, so the gate passes such a member or `TableName`
+    /// on to the engine handler when its table segment is inside the pattern.
+    /// A segment outside the pattern, another account and `TransactGetItems`
+    /// get the length here.
     #[test]
     fn transact_write_members_of_a_bad_length_in_the_callers_account_go_on() {
         let own =
             |segment: &str| format!("arn:aws:dynamodb:us-east-1:123456789012:table/{segment}");
         let long = "x".repeat(256);
         let min = "Table name of ARN must have length greater than or equal to 3";
-        let max = "Table name of ARN must have length less than or equal to 255";
         // (operation, TransactItems member or None for TableName, ARN,
         // constraint or None when the ARN goes on)
         let rows = [
@@ -1131,8 +1130,8 @@ mod tests {
                 Some(min),
             ),
             ("TransactGetItems", Some("Get"), own("ab"), Some(min)),
-            ("Query", None, own("ab"), Some(min)),
-            ("Scan", None, own(&long), Some(max)),
+            ("Query", None, own("ab"), None),
+            ("Scan", None, own(&long), None),
         ];
         for (op, member, arn, constraint) in rows {
             let (input, location) = match member {

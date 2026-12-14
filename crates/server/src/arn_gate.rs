@@ -40,12 +40,10 @@
 //! In `BatchGetItem`, `BatchWriteItem` and `TransactWriteItems`, a
 //! `RequestItems` key or a member's `TableName` in the caller's account whose
 //! table segment has a bad length and is inside the pattern is passed on too
-//! ([`length_left_to_engine`]). The engine handlers answer its length after
-//! the counts of keys and write requests, the `ClientRequestToken` and the
-//! single-account rule, as the service does (measured in the review of
-//! 2026-12-14). `Query` and `Scan` have no length step of their own (#1056),
-//! so the gate answers the length there ahead of a `Limit` of 0, which the
-//! service answers first.
+//! ([`length_left_to_engine`]), and so is such a `TableName` of `Query` and
+//! `Scan`. The engine handlers answer its length after the counts of keys and
+//! write requests, the `ClientRequestToken`, the single-account rule and a
+//! `Limit` of 0, as the service does (measured in the review of 2026-12-14).
 //!
 //! The control-plane operations in [`CONTROL_PLANE`] check the account first
 //! (measured 2026-11-07): an ARN whose account segment is not the caller's
@@ -240,10 +238,12 @@ fn arn_constraint(fault: ArnFault) -> &'static str {
 
 /// A `TableName` that is an ARN, for `operation` called from `account_id` on
 /// a server in `region`. `Ok` passes the value on: a well-formed table ARN to
-/// the handlers, which resolve it, on CreateBackup and ListBackups a table ARN
-/// of another region whose table segment has a bad length to the same
-/// handlers (see the module docs), and on a control-plane operation an ARN of
-/// another account that `arn::parse` reads to `authz_resource::cross_account`.
+/// the handlers, which resolve it, a table ARN whose table segment has a bad
+/// length to the same handlers on Query and Scan when
+/// [`length_left_to_engine`] holds and on CreateBackup and ListBackups when
+/// the ARN is of another region (see the module docs), and on a control-plane
+/// operation an ARN of another account that `arn::parse` reads to
+/// `authz_resource::cross_account`.
 pub(crate) fn check_table_name_arn(
     operation: &str,
     arn: &str,
@@ -265,10 +265,11 @@ pub(crate) fn check_table_name_arn(
         return Ok(());
     };
     if matches!(fault, ArnFault::Length(_))
-        && matches!(operation, "CreateBackup" | "ListBackups")
-        && fields(arn).is_some_and(|f| {
-            !f.region.is_empty() && f.region != region && table_segment_in_pattern(&f)
-        })
+        && ((matches!(operation, "Query" | "Scan") && length_left_to_engine(arn, account_id))
+            || (matches!(operation, "CreateBackup" | "ListBackups")
+                && fields(arn).is_some_and(|f| {
+                    !f.region.is_empty() && f.region != region && table_segment_in_pattern(&f)
+                })))
     {
         return Ok(());
     }
@@ -297,8 +298,8 @@ fn table_segment_in_pattern(f: &ArnFields<'_>) -> bool {
 
 /// True for an ARN in `account_id` whose first fault on the item operations
 /// is the length of its table segment, inside the pattern. The gate passes
-/// such a `RequestItems` key or `TransactWriteItems` member on to the engine
-/// handlers (see the module docs).
+/// such a `RequestItems` key, `TransactWriteItems` member or `Query` or `Scan`
+/// `TableName` on to the engine handlers (see the module docs).
 pub(crate) fn length_left_to_engine(arn: &str, account_id: &str) -> bool {
     matches!(table_arn_fault(arn, false), Some(ArnFault::Length(_)))
         && fields(arn).is_some_and(|f| f.account == account_id && table_segment_in_pattern(&f))

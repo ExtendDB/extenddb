@@ -122,6 +122,7 @@ pub async fn handle_scan(
             "1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1".to_owned(),
         ));
     }
+    extenddb_core::validation::table_name_length::validate_table_arn_length(&input.table_name)?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
