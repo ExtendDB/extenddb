@@ -95,7 +95,11 @@ fn dimensions(raw: i64) -> Result<u32, StorageError> {
 /// row or one written by a newer version, and reporting it to a client as
 /// "UNKNOWN" would be describing an index whose state we do not know. So the
 /// catch-all is rejected explicitly here, which the deserializer alone cannot do.
-fn index_status(token: &str) -> Result<IndexStatus, StorageError> {
+///
+/// # Errors
+///
+/// Returns [`StorageError::Internal`] for a token that is not a known status.
+pub fn index_status(token: &str) -> Result<IndexStatus, StorageError> {
     let status: IndexStatus = decode(
         serde_json::Value::String(token.to_owned()),
         "vector index_status",

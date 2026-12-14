@@ -436,13 +436,10 @@ when no `wasm-pack.stamp` file is beside its binary or the one there records a
 check made 25 or more hours before (the answer only feeds a warning).
 
 The `wasm32` build is the adapter's dependency graph, built through
-`extenddb-wasm-adapter` as above. Two crates of that graph do not build for
-`wasm32-unknown-unknown` on their own: `extenddb-engine` with its default
-`partiql` feature, whose PartiQL code (`crates/engine/src/partiql/snapshot.rs`)
-sets the backup runtime field that `OperationContext` has only on other
-targets (the adapter takes the engine without default features), and
-`extenddb-cache`, because the `uuid` crate needs a source of randomness on
-that target and in this workspace only `extenddb-core` selects one.
+`extenddb-wasm-adapter` as above. One crate of that graph does not build for
+`wasm32-unknown-unknown` on its own: `extenddb-cache`, because the `uuid`
+crate needs a source of randomness on that target and in this workspace only
+`extenddb-core` selects one.
 
 ## Using it from JavaScript
 
