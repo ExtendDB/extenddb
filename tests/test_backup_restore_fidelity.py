@@ -2535,6 +2535,30 @@ _ID_CASES = [
     ("ListBackups", " {arn}", {"BackupType": "BAD"}, _BAD_BACKUP_TYPE),
     ("ListBackups", "{prefix}/ ", {"BackupType": "BAD"}, _BAD_BACKUP_TYPE),
     ("ListBackups", "{arn} ", {"BackupType": "BAD"}, _BAD_BACKUP_TYPE),
+    # DynamoDB counts a backup id as sent, with its line terminator (measured
+    # in us-east-1 in December 2026, each request twice). An id of one or two
+    # characters that ends in whitespace is "Invalid Backup ARN", and an id of
+    # three that ends in a line terminator is "not valid".
+    ("DescribeBackup", "{prefix}/1 ", {}, _INVALID_BACKUP_ARN),
+    ("DeleteBackup", "{prefix}/1 ", {}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{prefix}/1 ", {}, _INVALID_BACKUP_ARN),
+    ("ListBackups", "{prefix}/1 ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/a\t", {}, _INVALID_BACKUP_ARN),
+    ("DeleteBackup", "{prefix}/a\t", {}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{prefix}/a\t", {}, _INVALID_BACKUP_ARN),
+    ("ListBackups", "{prefix}/a\t", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/* ", {}, _INVALID_BACKUP_ARN),
+    ("DeleteBackup", "{prefix}/* ", {}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{prefix}/* ", {}, _INVALID_BACKUP_ARN),
+    ("ListBackups", "{prefix}/* ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/  \u0085", {}, _ARN_NOT_VALID),
+    ("DeleteBackup", "{prefix}/  \u0085", {}, _ARN_NOT_VALID),
+    ("RestoreTableFromBackup", "{prefix}/  \u0085", {}, _ARN_NOT_VALID),
+    ("DescribeBackup", "{prefix}/  \u2028", {}, _ARN_NOT_VALID),
+    ("DeleteBackup", "{prefix}/  \u2028", {}, _ARN_NOT_VALID),
+    ("RestoreTableFromBackup", "{prefix}/  \u2028", {}, _ARN_NOT_VALID),
+    ("RestoreTableFromBackup", "{prefix}/  \n", {}, _ARN_NOT_VALID),
+    ("RestoreTableFromBackup", "{prefix}/ \r\n", {}, _ARN_NOT_VALID),
 ]
 
 

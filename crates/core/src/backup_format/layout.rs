@@ -254,20 +254,28 @@ pub fn trim_backup_arn(arn: &str) -> &str {
         .unwrap_or(arn)
 }
 
-/// True when the part of `arn` after its last `/`, once [`trim_backup_arn`]
-/// has stripped one line terminator, is one or two whitespace characters.
-/// The service answers `Invalid Backup ARN` before the IAM decision for an id
-/// of a space, two spaces, a tab or two line feeds. It refuses an id of three
-/// spaces after that decision (both measured on 2026-12-08). Its answer to an
-/// id of other whitespace, such as U+00A0, was not measured. The server checks
-/// it before authorization on DescribeBackup and DeleteBackup, and the engine
-/// after authorization.
+/// The part of `arn` after its last `/` as sent, a trailing line terminator
+/// included, when it is one or two characters long. The service counts a
+/// backup id this way: `Invalid Backup ARN` for an id of one or two
+/// characters, such as `1 `, ` \n` or `\r\r`, and `Invalid Request:
+/// BackupArn is not valid` for an id of three that ends in a line
+/// terminator, such as `  \n` (measured in December 2026).
+#[must_use]
+pub fn short_backup_id(arn: &str) -> Option<&str> {
+    let id = arn.rsplit_once('/').map_or("", |(_, id)| id);
+    matches!(id.chars().count(), 1 | 2).then_some(id)
+}
+
+/// True when the backup id of `arn` as sent ([`short_backup_id`]) is one or
+/// two whitespace characters. The service answers `Invalid Backup ARN` before
+/// the IAM decision for an id of a space, two spaces, a tab or two line
+/// feeds. It refuses an id of three spaces after that decision (both measured
+/// on 2026-12-08). Its answer to an id of other whitespace, such as U+00A0,
+/// was not measured. The server checks it before authorization on
+/// DescribeBackup and DeleteBackup.
 #[must_use]
 pub fn has_blank_backup_id(arn: &str) -> bool {
-    let id = trim_backup_arn(arn)
-        .rsplit_once('/')
-        .map_or("", |(_, id)| id);
-    matches!(id.chars().count(), 1 | 2) && id.trim().is_empty()
+    short_backup_id(arn).is_some_and(|id| id.trim().is_empty())
 }
 
 /// Format a backup ARN from its parts. The one place the string is built;

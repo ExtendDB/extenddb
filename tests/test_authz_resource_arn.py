@@ -999,8 +999,8 @@ class TestArnKindValidationMessages:
             lambda: d.delete_backup(BackupArn=self._tarn()), "Invalid Backup ARN")
 
     def test_blank_backup_id_is_invalid_backup_arn_before_authz(self):
-        # A backup id of one or two whitespace characters, once one line
-        # terminator is stripped, sent by a principal with no policy
+        # A backup id of one or two whitespace characters, counted as sent
+        # with its line terminator, sent by a principal with no policy
         # (measured on 2026-12-08).
         d = self._ddb({"Version": "2012-10-17", "Statement": []})
         for backup_id in (" ", "  ", "\t", "\n\n"):

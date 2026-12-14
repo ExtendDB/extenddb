@@ -4469,41 +4469,29 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!(" {}", arn(ACCOUNT)), INVALID_ID),
         (format!("\u{a0}{}", arn(ACCOUNT)), INVALID_ID),
         (format!("{} ", arn(ACCOUNT)), NOT_VALID),
-        // A backup id of one or two whitespace characters, also with one line
-        // terminator after it, and an id of three spaces (the ids " ", "\t",
-        // "\n\n", "  ", " \t" and "   " measured on 2026-12-08).
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/ "),
-            INVALID_ID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/\t"),
-            INVALID_ID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/\u{c}"),
-            INVALID_ID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/\n\n"),
-            INVALID_ID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/\t\n"),
-            INVALID_ID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/  "),
-            INVALID_ID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/ \t"),
-            INVALID_ID,
-        ),
-        (
-            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/Music/backup/   "),
-            NOT_VALID,
-        ),
+        // Backup ids of one to three characters, counted as sent with their
+        // line terminator: one or two characters are "Invalid Backup ARN",
+        // and three that are not a backup id are "not valid". The ids " ",
+        // "\t", "\n\n", "  ", " \t" and "   " were measured on 2026-12-08,
+        // the others in December 2026.
+        (music_arn(ACCOUNT, " "), INVALID_ID),
+        (music_arn(ACCOUNT, "\t"), INVALID_ID),
+        (music_arn(ACCOUNT, "\u{c}"), INVALID_ID),
+        (music_arn(ACCOUNT, "\n\n"), INVALID_ID),
+        (music_arn(ACCOUNT, "\t\n"), INVALID_ID),
+        (music_arn(ACCOUNT, " \n"), INVALID_ID),
+        (music_arn(ACCOUNT, "\r\r"), INVALID_ID),
+        (music_arn(ACCOUNT, " \u{85}"), INVALID_ID),
+        (music_arn(ACCOUNT, "  "), INVALID_ID),
+        (music_arn(ACCOUNT, " \t"), INVALID_ID),
+        (music_arn(ACCOUNT, "1 "), INVALID_ID),
+        (music_arn(ACCOUNT, "a\t"), INVALID_ID),
+        (music_arn(ACCOUNT, "* "), INVALID_ID),
+        (music_arn(ACCOUNT, "   "), NOT_VALID),
+        (music_arn(ACCOUNT, "  \n"), NOT_VALID),
+        (music_arn(ACCOUNT, " \r\n"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{85}"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{2028}"), NOT_VALID),
     ];
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
     for (candidate, expected) in &cases {

@@ -1439,17 +1439,21 @@ mod tests {
             ),
             None
         );
-        // A backup id of one or two whitespace characters, once one line
-        // terminator is stripped, is refused here, so a caller with no Allow
-        // gets "Invalid Backup ARN" too. An id of three spaces and a backup id
-        // go on to the IAM decision, which denies such a caller (measured on
-        // 2026-12-08).
+        // A backup id of one or two whitespace characters, counted as sent
+        // with its line terminator, is refused here, so a caller with no
+        // Allow gets "Invalid Backup ARN" too. An id of three spaces and a
+        // backup id go on to the IAM decision, which denies such a caller
+        // (measured on 2026-12-08). An id of two spaces and a line terminator
+        // goes on too; the service's order for it was not measured.
         for (id, refused) in [
             (" ", true),
             ("  ", true),
             ("\t", true),
             ("\n\n", true),
+            (" \u{85}", true),
             ("   ", false),
+            ("  \u{85}", false),
+            ("  \u{2028}", false),
             ("01791976431438-73d8d5bc", false),
         ] {
             let arn = format!("arn:aws:dynamodb:us-east-1:1:table/t/backup/{id}");

@@ -53,9 +53,11 @@ pub(crate) fn canonical_backup_arn(
 ///
 /// An ARN that starts with whitespace is `Invalid Backup ARN`, also when one
 /// line terminator follows it (the rows measured in
-/// `tests/test_backup_restore_fidelity.py`). So is an ARN whose backup id is
-/// one or two whitespace characters
-/// ([`extenddb_core::backup_format::has_blank_backup_id`]).
+/// `tests/test_backup_restore_fidelity.py`). So is an ARN whose backup id,
+/// counted as sent, is one or two characters and ends in whitespace
+/// ([`extenddb_core::backup_format::short_backup_id`]), such as `1 `, which
+/// the parser would refuse as "not valid" for the space. The parser answers
+/// `Invalid Backup ARN` to the other ids of one or two printable characters.
 ///
 /// [`ARN_PARTITION`]: extenddb_storage::util::ARN_PARTITION
 pub(crate) fn check_backup_arn(
@@ -63,7 +65,8 @@ pub(crate) fn check_backup_arn(
 ) -> Result<extenddb_storage::util::BackupArnParts<'_>, DynamoDbError> {
     use extenddb_storage::util::BackupArnError;
     if backup_arn.starts_with(char::is_whitespace)
-        || extenddb_core::backup_format::has_blank_backup_id(backup_arn)
+        || extenddb_core::backup_format::short_backup_id(backup_arn)
+            .is_some_and(|id| id.ends_with(char::is_whitespace))
     {
         return Err(DynamoDbError::ValidationException(
             INVALID_BACKUP_ARN.to_owned(),
@@ -88,8 +91,8 @@ pub(crate) fn check_backup_arn(
 pub(crate) const BACKUP_ARN_NOT_VALID: &str = "Invalid Request: BackupArn is not valid";
 
 /// The service's text for a `BackupArn` that starts with whitespace, whose
-/// backup id is not one, or whose backup id is one or two whitespace
-/// characters (measured on DynamoDB).
+/// backup id is not one, or whose backup id is one or two characters
+/// (measured on DynamoDB).
 const INVALID_BACKUP_ARN: &str = "Invalid Backup ARN";
 
 pub(crate) fn required_str<'a>(
