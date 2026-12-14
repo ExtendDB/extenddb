@@ -31,10 +31,11 @@ function append(file, values) {
   fs.appendFileSync(stepEnv[file], lines.join(""));
 }
 
-// Each request, its body included, gets 60 s: a registry that stalls fails
-// the step then, not at the job's timeout.
+// Each request, its body included, gets 10 minutes: a registry that stalls
+// fails the step then, not at the job's timeout. A package of about 22 MB
+// needs 0.04 MB/s to arrive in that time.
 async function get(url) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(60000) }).catch((err) => {
+  const res = await fetch(url, { signal: AbortSignal.timeout(600000) }).catch((err) => {
     throw new Error(`GET ${url} failed: ${err.cause?.code ?? err.message}`);
   });
   if (!res.ok) throw new Error(`GET ${url} answered HTTP ${res.status}`);
@@ -103,11 +104,10 @@ async function main() {
     "^(PATH|HOME|SystemRoot|windir|TEMP|TMP|TMPDIR|RUNNER_TEMP|RUNNER_TRACKING_ID|RUST_LOG|EXTENDDB_.*)$",
     process.platform === "win32" ? "i" : ""
   );
+  const bind = /^EXTENDDB(_DEV_ALLOW_ANY_BIND|__SERVER__BIND_ADDR)$/i;
   for (const name of Object.keys(process.env)) {
-    if (!keep.test(name)) delete process.env[name];
+    if (!keep.test(name) || bind.test(name)) delete process.env[name];
   }
-  delete process.env.EXTENDDB_DEV_ALLOW_ANY_BIND;
-  delete process.env.EXTENDDB__SERVER__BIND_ADDR;
   if (process.env.RUNNER_TEMP) {
     process.env.TMPDIR = process.env.TEMP = process.env.TMP = process.env.RUNNER_TEMP;
   }
