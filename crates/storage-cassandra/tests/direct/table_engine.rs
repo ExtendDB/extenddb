@@ -504,6 +504,9 @@ mod tests {
             ("no_gsi", false, "tables", Some(121), true),
             ("no_gsi_within_bound", false, "tables", Some(61), false),
             ("no_keyspace", true, "keyspace", Some(181), true),
+            // DescribeTable cannot read a row without `created_at`, so the
+            // index and tag counts and the list of moves show that the
+            // round leaves this table.
             ("no_created_at", true, "tables", None, false),
         ];
         let isolated = crate::helpers::isolated_engine("cp_650").await;
