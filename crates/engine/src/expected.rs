@@ -132,9 +132,9 @@ fn check_value_depth(value: &AttributeValue) -> Result<(), DynamoDbError> {
 /// comes before the table lookup, so a table that does not exist gets it too
 /// (measured 2026-12-12 on `PutItem`, `UpdateItem` and `DeleteItem`). The text
 /// carries the `1 validation error detected: ` prefix ([`check_value_depth`]).
-/// The service sends the text alone when the request body holds 128 JSON
-/// levels or more (measured 2026-12-14), and the server's handler removes the
-/// prefix there.
+/// The service sends the text alone when the members of the request that the
+/// operation reads are 128 JSON levels deep or more (measured 2026-12-14), and
+/// the server's handler removes the prefix there.
 #[allow(clippy::too_many_lines)]
 fn desugar_one(
     path: &Expr,
