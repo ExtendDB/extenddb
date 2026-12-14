@@ -159,9 +159,9 @@ pub fn parse_for_execute_statement(
 }
 
 /// The number sets the statement `input` writes, in the order written, each
-/// with its members' texts in the order written and whether the set is inside
-/// the WHERE condition. A statement that does not parse has none.
-pub(crate) fn written_number_sets(input: &str) -> Vec<(bool, Vec<String>)> {
+/// with whether the set is inside the WHERE condition, its path inside its
+/// value and its members' texts in the order written. A statement that does not parse has none.
+pub(crate) fn written_number_sets(input: &str) -> Vec<(bool, String, Vec<String>)> {
     let sets = std::sync::Mutex::new(Vec::new());
     let _ = limits::parse_on_a_fitting_stack(|inline| {
         parse_attempt_into(input, None, false, inline, &sets)
@@ -202,7 +202,7 @@ fn parse_attempt_into(
     parameters: Option<&[AttributeValue]>,
     refuse_exists: bool,
     inline: bool,
-    sets: &std::sync::Mutex<Vec<(bool, Vec<String>)>>,
+    sets: &std::sync::Mutex<Vec<(bool, String, Vec<String>)>>,
 ) -> Option<PResult<Statement>> {
     // A lexing failure carries nothing after the prefix (see the lexer).
     let Ok(tokens) = lex(input) else {
@@ -348,7 +348,7 @@ struct Parser {
     bracket_groups: Option<usize>,
     /// The number sets read so far: whether each is in the WHERE condition and
     /// its members' texts in the order written.
-    number_sets: Vec<(bool, Vec<String>)>,
+    number_sets: Vec<(bool, String, Vec<String>)>,
 }
 
 impl Parser {

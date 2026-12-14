@@ -1161,6 +1161,10 @@ NS_EQUAL = (
     "One or more parameter values were invalid: Input collection [1, 1.0] contains duplicates! "
     "under root"
 )
+NS_EQUAL_ZERO_FIRST = (
+    "One or more parameter values were invalid: Input collection [1.0, 1] contains duplicates! "
+    "under root.z"
+)
 
 
 @pytest.fixture(scope="module")
@@ -1191,6 +1195,15 @@ def raw_client(endpoint_url):
         ("UPDATE {t} SET v = <<>> WHERE pk = '{k}'", BAG_EMPTY),
         ("INSERT INTO {t} VALUE {{'pk':'{one}','sk':'b','v':<<1, 1.0>>}}", NS_EQUAL),
         ("UPDATE {t} SET v = <<1, 1.0>> WHERE pk = '{k}' AND sk = 'b'", NS_EQUAL),
+        # Sets of one map are checked in the order written, not by name (#1666).
+        (
+            "UPDATE {t} SET v = {{'z': <<1.0, 1>>, 'a': <<1, 1.0>>}} WHERE pk = '{k}' AND sk = 'b'",
+            NS_EQUAL_ZERO_FIRST,
+        ),
+        (
+            "INSERT INTO {t} VALUE {{'pk':'{one}','sk':'b','m':{{'b':<<1.0, 1>>,'a':<<2, 2.0>>}}}}",
+            NS_EQUAL_ZERO_FIRST.replace("root.z", "root.b"),
+        ),
     ],
 )
 def test_an_empty_bag_fails_only_its_statement(dynamodb_client, gtable, template, message):
