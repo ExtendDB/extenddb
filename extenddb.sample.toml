@@ -545,6 +545,11 @@
 # and a function call each nest one level.
 # max_expression_depth = 150
 
+# Maximum operators in one ConditionExpression, FilterExpression or
+# KeyConditionExpression. Each comparison, AND, OR, NOT, BETWEEN, IN and
+# function call counts one.
+# max_expression_operators = 300
+
 # Maximum size of a policy document in bytes, measured before JSON parsing.
 # The management API, the console and AssumeRole refuse a new policy above
 # it. The server loads a stored policy with the same limit. A stored policy
