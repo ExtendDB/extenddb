@@ -120,25 +120,6 @@ fn an_insert_key_problem_takes_the_put_message() {
     }
 }
 
-#[test]
-fn too_few_parameters_name_the_member() {
-    let stmt = parse("UPDATE \"t\" SET a = ? WHERE pk = ? AND sk = 's'").unwrap();
-    assert_eq!(
-        check_parameter_count(&stmt, 1, 2)
-            .err()
-            .map(|e| e.message().to_owned())
-            .as_deref(),
-        Some(
-            "Validation failed in TransactStatements[2]: Number of parameters in request \
-             and statement don't match."
-        )
-    );
-    assert!(check_parameter_count(&stmt, 2, 2).is_ok());
-    assert!(check_parameter_count(&stmt, 3, 2).is_ok());
-    let quoted = parse("UPDATE \"t\" SET a = '?' WHERE pk = 'k'").unwrap();
-    assert!(check_parameter_count(&quoted, 0, 0).is_ok());
-}
-
 /// The reason of an `UPDATE` that assigns a string to the vector
 /// attribute takes the statement's words; a reason with another message
 /// and the reason of another member keep theirs.

@@ -32,9 +32,20 @@ pub(crate) fn apply_update(
     // then applies the results. This means `SET a = :v, b = a` assigns `b`
     // the *original* value of `a`, not the value just written by the first clause.
     let snapshot = item.clone();
+    // With one SET action, the type of each operand of `+`, `-` and
+    // `list_append` is checked before the next operand is read, as the service
+    // does (measured in us-east-1 on 2026-11-14, 2026-11-16 and 2026-11-19).
+    // With more, the service reports one of the failing actions by an order of
+    // its own (#2194). Until that order is modelled, both operands of an action
+    // are read before their types are checked.
+    let each_first = actions
+        .iter()
+        .filter(|a| matches!(a, UpdateAction::Set { .. }))
+        .count()
+        == 1;
     for action in actions {
         if let UpdateAction::Set { path, value } = action {
-            let resolved_value = evaluate_set_value(value, &snapshot, maps)?;
+            let resolved_value = evaluate_set_value(value, &snapshot, maps, each_first)?;
             set_path(item, path, resolved_value, maps)?;
         }
     }
@@ -45,13 +56,13 @@ pub(crate) fn apply_update(
     }
     for action in actions {
         if let UpdateAction::Add { path, value } = action {
-            let resolved_value = evaluate_set_value(value, item, maps)?;
+            let resolved_value = evaluate_set_value(value, item, maps, each_first)?;
             apply_add(item, path, resolved_value, maps)?;
         }
     }
     for action in actions {
         if let UpdateAction::Delete { path, value } = action {
-            let resolved_value = evaluate_set_value(value, item, maps)?;
+            let resolved_value = evaluate_set_value(value, item, maps, each_first)?;
             apply_delete(item, path, &resolved_value, maps)?;
         }
     }
@@ -116,10 +127,15 @@ pub fn apply_update_validated(
 }
 
 /// Evaluate a SET value expression to produce an `AttributeValue`.
+///
+/// With `each_first`, the type of each operand of `+`, `-` and `list_append`
+/// is checked before the next operand is read. Otherwise both operands are
+/// read first (see `apply_update`).
 fn evaluate_set_value(
     expr: &Expr,
     item: &BTreeMap<String, AttributeValue>,
     maps: &ExpressionMaps,
+    each_first: bool,
 ) -> Result<AttributeValue, DynamoDbError> {
     match expr {
         Expr::Placeholder(name) => Ok(maps.resolve_value_for(name, "UpdateExpression")?.clone()),
@@ -134,34 +150,32 @@ fn evaluate_set_value(
                 })
         }
         Expr::Arithmetic { left, op, right } => {
-            let lv = evaluate_set_value(left, item, maps)?;
-            let rv = evaluate_set_value(right, item, maps)?;
-            evaluate_arithmetic(&lv, &rv, *op)
+            let l = evaluate_set_value(left, item, maps, each_first)?;
+            if each_first && !matches!(l, AttributeValue::N(_)) {
+                return Err(operand_type_error());
+            }
+            let r = evaluate_set_value(right, item, maps, each_first)?;
+            let (AttributeValue::N(l), AttributeValue::N(r)) = (l, r) else {
+                return Err(operand_type_error());
+            };
+            let (l, r) = (arithmetic_operand(&l)?, arithmetic_operand(&r)?);
+            arithmetic_result(&match op {
+                ArithOp::Add => l + r,
+                ArithOp::Sub => l - r,
+            })
         }
-        Expr::Function { name, args } => evaluate_set_function(name, args, item, maps),
+        Expr::Function { name, args } => evaluate_set_function(name, args, item, maps, each_first),
         _ => Err(DynamoDbError::ValidationException(
             "Invalid UpdateExpression: unsupported value expression".to_owned(),
         )),
     }
 }
 
-/// Evaluate arithmetic: N + N or N - N.
-fn evaluate_arithmetic(
-    left: &AttributeValue,
-    right: &AttributeValue,
-    op: ArithOp,
-) -> Result<AttributeValue, DynamoDbError> {
-    let (AttributeValue::N(l), AttributeValue::N(r)) = (left, right) else {
-        return Err(DynamoDbError::ValidationException(
-            "An operand in the update expression has an incorrect data type".to_owned(),
-        ));
-    };
-
-    let (l, r) = (arithmetic_operand(l)?, arithmetic_operand(r)?);
-    arithmetic_result(&match op {
-        ArithOp::Add => l + r,
-        ArithOp::Sub => l - r,
-    })
+/// The error for an operand of `+`, `-` or `list_append` of the wrong type.
+fn operand_type_error() -> DynamoDbError {
+    DynamoDbError::ValidationException(
+        "An operand in the update expression has an incorrect data type".to_owned(),
+    )
 }
 
 /// An operand of `+`, `-` or a number `ADD`, as a decimal, once it is known
@@ -231,6 +245,7 @@ fn evaluate_set_function(
     args: &[Expr],
     item: &BTreeMap<String, AttributeValue>,
     maps: &ExpressionMaps,
+    each_first: bool,
 ) -> Result<AttributeValue, DynamoDbError> {
     match name {
         "if_not_exists" => {
@@ -246,7 +261,7 @@ fn evaluate_set_function(
             {
                 return Ok(existing.clone());
             }
-            evaluate_set_value(&args[1], item, maps)
+            evaluate_set_value(&args[1], item, maps, each_first)
         }
         "list_append" => {
             if args.len() != 2 {
@@ -255,17 +270,16 @@ fn evaluate_set_function(
                         .to_owned(),
                 ));
             }
-            let left = evaluate_set_value(&args[0], item, maps)?;
-            let right = evaluate_set_value(&args[1], item, maps)?;
-            match (left, right) {
-                (AttributeValue::L(mut a), AttributeValue::L(b)) => {
-                    a.extend(b);
-                    Ok(AttributeValue::L(a))
-                }
-                _ => Err(DynamoDbError::ValidationException(
-                    "An operand in the update expression has an incorrect data type".to_owned(),
-                )),
+            let a = evaluate_set_value(&args[0], item, maps, each_first)?;
+            if each_first && !matches!(a, AttributeValue::L(_)) {
+                return Err(operand_type_error());
             }
+            let b = evaluate_set_value(&args[1], item, maps, each_first)?;
+            let (AttributeValue::L(mut a), AttributeValue::L(b)) = (a, b) else {
+                return Err(operand_type_error());
+            };
+            a.extend(b);
+            Ok(AttributeValue::L(a))
         }
         _ => Err(DynamoDbError::ValidationException(format!(
             "Invalid UpdateExpression: unknown function '{name}'"

@@ -209,23 +209,6 @@ fn attach_rvoccf(member: &mut Value, req: &SingleRequest) {
     }
 }
 
-/// Refuse a member whose statement has more `?` placeholders than the request
-/// gives it parameters, naming its position (measured 2026-11-02). Extra
-/// parameters are ignored, as for a single statement.
-pub(super) fn check_parameter_count(
-    stmt: &Statement,
-    supplied: usize,
-    index: usize,
-) -> Result<(), DynamoDbError> {
-    if supplied < stmt.parameter_count() {
-        return Err(DynamoDbError::ValidationException(format!(
-            "Validation failed in TransactStatements[{index}]: Number of parameters in request \
-             and statement don't match."
-        )));
-    }
-    Ok(())
-}
-
 /// The reason a write member cancels the request with when it cannot be
 /// translated against its table, or `None` when it can.
 ///

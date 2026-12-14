@@ -98,6 +98,12 @@ fn update_refs_in_expression_order() {
     assert_eq!(update_err("SET #u = :v, y = :q", &m), name("u"));
     assert_eq!(update_err("SET #u = #z", &m), name("u"));
     assert_eq!(update_err("SET x = :q + #z", &m), value("q"));
+    // The undefined reference of a right operand is refused before the item
+    // is read, whatever the type of the path on its left (measured for #2195,
+    // and for `list_append` in the review of #1180).
+    assert_eq!(update_err("SET a = s + :q", &m), value("q"));
+    assert_eq!(update_err("SET l = list_append(s, :q)", &m), value("q"));
+    assert_eq!(update_err("SET a = s + #z", &m), name("z"));
 }
 
 #[test]

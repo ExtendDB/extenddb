@@ -35,7 +35,9 @@ use extenddb_core::partiql::operand_types::check_ordering_operands;
 use extenddb_core::partiql::params::{
     check_parameter_types, check_parameter_values, modelled_value,
 };
-use extenddb_core::partiql::parser::{MAX_STATEMENT_LENGTH, parse_for_execute_statement};
+use extenddb_core::partiql::parser::{
+    MAX_STATEMENT_LENGTH, PARAMETER_COUNT_MISMATCH, parse_for_execute_statement, too_many_operators,
+};
 use extenddb_core::partiql::values::{check_condition_values_in, check_written_values};
 use extenddb_core::partiql::{Statement, table_name_refusal};
 use extenddb_core::types::AttributeValue;
@@ -391,13 +393,16 @@ pub(crate) fn check_parameters(parameters: Option<&Value>) -> Result<(), String>
 /// literals of the condition (number literals against the item number
 /// rules, empty bags, number sets with two equal members), the operand types
 /// of ordering comparisons, the values an INSERT or an UPDATE writes (the
-/// same literal checks, and the calls of a SET value), then update paths that
-/// overlap or conflict. `source` is the statement's text. The first three
-/// come in that order on all three operations (measured 2026-11-02), except
-/// that `ExecuteStatement` reports a projected call once the target is
-/// resolved; the condition's literals come ahead of the operand types and
-/// the written values after them, and the written values ahead of
-/// overlapping paths (measured 2026-11-06, see `values`).
+/// same literal checks, and the calls of a SET value), update paths that
+/// overlap or conflict, then the operator count of the SET values, which a
+/// `?` with no parameter comes ahead of. `source` is the statement's text.
+/// The first three come in that order on all three operations (measured
+/// 2026-11-02), except that `ExecuteStatement` reports a projected call once
+/// the target is resolved; the condition's literals come ahead of the
+/// operand types and the written values after them, and the written values
+/// ahead of overlapping paths (measured 2026-11-06, see `values`). The
+/// operator count comes after all of them (measured 2026-12-13, see the
+/// parser's `walk`).
 ///
 /// # Errors
 ///
@@ -416,10 +421,28 @@ pub(crate) fn check_statement(
     check_condition_values_in(stmt, source)?;
     check_ordering_operands(stmt, params)?;
     check_written_values(stmt, source)?;
-    match stmt {
-        Statement::Update(update) => write::check_overlapping_paths(update),
-        _ => Ok(()),
+    let Statement::Update(update) = stmt else {
+        return Ok(());
+    };
+    write::check_overlapping_paths(update)?;
+    if update.operator_count_refused {
+        check_parameter_count(stmt, params.len())?;
+        return Err(too_many_operators());
     }
+    Ok(())
+}
+
+/// Refuse a statement with more `?` placeholders than the `supplied`
+/// parameters. Supplying more parameters than placeholders is not an error.
+///
+/// # Errors
+///
+/// Returns the service's count-mismatch message.
+pub(crate) fn check_parameter_count(stmt: &Statement, supplied: usize) -> Result<(), String> {
+    if supplied < stmt.parameter_count() {
+        return Err(PARAMETER_COUNT_MISMATCH.to_owned());
+    }
+    Ok(())
 }
 
 /// The table name rule, the first check a parsed statement gets.

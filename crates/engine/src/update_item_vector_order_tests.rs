@@ -121,10 +121,10 @@ async fn the_nesting_limit_is_refused_before_the_vector_check() {
     table(&ctx).await;
     for pk in ["v", "missing"] {
         let values = json!({":s": not_a_vector(), ":d": deep(33)});
-        let message = refusal(&ctx, pk, "SET emb = :s, d = :d", values).await;
-        assert!(
-            message.starts_with("Nesting Levels have exceeded supported limits"),
-            "{message}"
+        assert_eq!(
+            refusal(&ctx, pk, "SET emb = :s, d = :d", values).await,
+            "1 validation error detected: Nesting Levels have exceeded supported limits: \
+             Attributes in the item have nested levels beyond supported limit"
         );
     }
 }
