@@ -22,7 +22,7 @@
 //      `signal`.
 //   5. `extenddb start` writes the server's progress lines to its stderr
 //      while it waits, and exits with the server's exit code.
-// Items 1 and 3 run twice: with the server's stderr piped to start(), and
+// Items 1 to 3 run twice: with the server's stderr piped to start(), and
 // detached, with its stderr in the log file that start() reads and returns.
 
 "use strict";
@@ -83,11 +83,11 @@ async function waitsWhileTheServerReportsProgress(detached) {
   );
 }
 
-async function givesUpOnASilentServerAndStopsIt() {
+async function givesUpOnASilentServerAndStopsIt(detached) {
   const port = await freePort();
   stub.fake(port, { readyAfterMs: 60000 });
   const started = Date.now();
-  const error = await startError({ port, memory: true });
+  const error = await startError({ port, memory: true, detached });
   const elapsed = Date.now() - started;
   assert.ok(error, "a server that prints nothing must time out");
   assert.match(error.message, /did not become healthy within the 15000ms startup timeout$/);
@@ -98,7 +98,7 @@ async function givesUpOnASilentServerAndStopsIt() {
   const { child } = stub.spawned.get(port);
   assert.ok(
     child.exitCode !== null || child.signalCode !== null,
-    "start() rejected while the server it gave up on was still running"
+    `start() rejected while the server it gave up on was still running (detached ${detached})`
   );
 }
 
@@ -190,7 +190,8 @@ async function main() {
     await Promise.all([
       waitsWhileTheServerReportsProgress(false),
       waitsWhileTheServerReportsProgress(true),
-      givesUpOnASilentServerAndStopsIt(),
+      givesUpOnASilentServerAndStopsIt(false),
+      givesUpOnASilentServerAndStopsIt(true),
       carriesTheExitCode(false),
       carriesTheExitCode(true),
       carriesTheSignal(),
@@ -200,7 +201,7 @@ async function main() {
     clearTimeout(guard);
     for (const { child } of stub.spawned.values()) child.kill("SIGKILL");
   }
-  console.log("start tests: 5 scenarios passed, 1 and 3 piped and detached");
+  console.log("start tests: 5 scenarios passed, 1 to 3 piped and detached");
 }
 
 main().catch((err) => {
