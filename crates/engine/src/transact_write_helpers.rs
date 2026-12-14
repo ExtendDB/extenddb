@@ -23,7 +23,7 @@ use extenddb_core::types::{
 use extenddb_core::validation::{
     index_key_refs, validate_attribute_values_nesting_depth,
     validate_expression_value_nesting_depth, validate_index_key_literal_operands,
-    validate_index_keys, validate_key_not_empty,
+    validate_index_key_sizes, validate_index_keys, validate_key_not_empty,
 };
 use extenddb_storage::TransactWriteOp;
 use hmac::{Hmac, Mac};
@@ -352,6 +352,19 @@ impl PreparedOp {
         }
     }
 
+    /// Whether this item is a `Put` whose item holds a secondary index key
+    /// value over the size limit. The service reports that fault ahead of a
+    /// path into a key attribute in the `Put`'s own condition, where a key of
+    /// the wrong type or an empty key comes after it (measured 2026-12-14).
+    fn puts_over_limit_index_key(&self) -> bool {
+        match self {
+            Self::Put { key_info, item, .. } => {
+                validate_index_key_sizes(item, &index_key_refs(key_info)).is_err()
+            }
+            Self::Update { .. } | Self::Delete { .. } | Self::ConditionCheck { .. } => false,
+        }
+    }
+
     /// An empty string or binary key value, as the top-level
     /// `ValidationException` the service answers.
     fn validate_key_value_not_empty(&self) -> Result<(), DynamoDbError> {
@@ -376,7 +389,8 @@ impl PreparedOp {
 /// returned as a top-level `ValidationException`. An index key that an item
 /// supplies with the wrong type, or a vector or search schema fault of the
 /// item, comes before the paths of every later item, and an `Update`'s before
-/// its own paths. A `Put` reports its own paths first. A later pass reports
+/// its own paths. A `Put` reports its own paths first, except ahead of an index
+/// key value over the size limit in its item. A later pass reports
 /// these faults, so the pass checks no path of a later item (measured
 /// 2026-12-12 and 2026-12-13).
 pub(crate) fn key_pass_failure(
@@ -389,8 +403,9 @@ pub(crate) fn key_pass_failure(
         let bad_vector =
             check_paths && crate::transact_write_items::vector_write_check(op).is_err();
         let path_reason = || {
-            let own_fault_first =
-                (bad_index_key || bad_vector) && matches!(op, PreparedOp::Update { .. });
+            let own_fault_first = ((bad_index_key || bad_vector)
+                && matches!(op, PreparedOp::Update { .. }))
+                || op.puts_over_limit_index_key();
             (check_paths && !own_fault_first)
                 .then(|| op.key_path_reason())
                 .flatten()

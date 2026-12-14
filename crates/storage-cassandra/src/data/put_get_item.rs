@@ -109,6 +109,15 @@ impl CassandraEngine {
         let item_text = serde_json::to_value(item)
             .map_err(|e| StorageError::Internal(e.to_string()))?
             .to_string();
+        // An index the item's key values are over the size limits of leaves
+        // the item out, as the service's restore does; the base item is
+        // still written.
+        let fitting: Vec<super::index::IndexMeta> = indexes
+            .iter()
+            .filter(|idx| extenddb_core::validation::index_key_sizes_fit(item, &idx.key_schema))
+            .cloned()
+            .collect();
+        let indexes = fitting.as_slice();
         if !indexes.is_empty() {
             extenddb_core::validation::validate_index_keys(
                 item,

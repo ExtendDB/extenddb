@@ -114,9 +114,10 @@ impl CassandraEngine {
             .collect()
     }
 
-    /// A wrong-typed secondary-index key on the item a transaction Put member
-    /// writes is a per-item cancellation reason. The service reports it before
-    /// it evaluates the member's condition. Carried with the
+    /// An over-limit or wrong-typed secondary-index key on the item a
+    /// transaction Put member writes is a per-item cancellation reason, the
+    /// size first. The service reports it before it evaluates the member's
+    /// condition. Carried with the
     /// internal key-type-mismatch reason and rewritten to `ValidationError` at
     /// the boundary.
     fn cancel_on_index_key_type_mismatch(
@@ -127,6 +128,8 @@ impl CassandraEngine {
         if idx_refs.is_empty() {
             return Ok(());
         }
+        validation::validate_index_key_sizes(written, &idx_refs)
+            .map_err(key_type_mismatch_cancel)?;
         validation::validate_index_key_types(written, &idx_refs, &key_info.attribute_definitions)
             .map_err(key_type_mismatch_cancel)
     }
@@ -218,6 +221,11 @@ impl CassandraEngine {
                 &item,
                 validation::SecondaryIndexEmptyContext::UpdateExpression,
             )?;
+            // An update that writes nothing is served whatever the item holds.
+            if validation::update_writes_item(actions, existing.is_some()) {
+                validation::validate_index_key_sizes_after_update(&item, &idx_refs)
+                    .map_err(|e| CancellationReason::validation_error(e.to_string()))?;
+            }
         }
         Ok(item)
     }

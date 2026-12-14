@@ -569,11 +569,22 @@ fn validate_request(
             &key_info.vector_indexes,
             &key_info.attribute_definitions,
         )?;
-        validate_index_keys(
+        // BatchWriteItem reports a wrong-typed index key ahead of an
+        // over-limit one, and an over-limit one ahead of an empty one; it
+        // visits the indexes in name-hash order for the sizes (measured
+        // 2026-12-13). PutItem reports the size first, in name order.
+        let indexes = secondary_index_keys(key_info);
+        extenddb_core::validation::validate_index_key_types(
             &put.item,
-            &secondary_index_keys(key_info),
+            &indexes,
             &key_info.attribute_definitions,
         )?;
+        extenddb_core::validation::validate_index_key_sizes_in(
+            &put.item,
+            &indexes,
+            extenddb_core::validation::IndexKeyOrder::NameHash,
+        )?;
+        validate_index_keys(&put.item, &indexes, &key_info.attribute_definitions)?;
     } else if let Some(del) = &wr.delete_request {
         validate_batch_key_only(
             &del.key,
@@ -586,7 +597,7 @@ fn validate_request(
 
 /// The name and key schema of each global and local secondary index of the
 /// table.
-fn secondary_index_keys(key_info: &TableKeyInfo) -> Vec<IndexKeyRef<'_>> {
+pub(crate) fn secondary_index_keys(key_info: &TableKeyInfo) -> Vec<IndexKeyRef<'_>> {
     key_info
         .global_secondary_indexes
         .iter()

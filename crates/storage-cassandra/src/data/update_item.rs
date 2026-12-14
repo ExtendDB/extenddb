@@ -174,6 +174,7 @@ impl CassandraEngine {
             // reference, the fallback of if_not_exists) of the wrong type, and
             // a key left empty. Without this the value reaches the index row
             // write and the malformed row breaks later writes to the same item.
+            let writes = validation::update_writes_item(actions, item_existed);
             if !indexes.is_empty() {
                 let idx_refs = super::index::index_key_refs(&indexes);
                 validation::validate_index_key_types_after_update(
@@ -188,6 +189,11 @@ impl CassandraEngine {
                     validation::SecondaryIndexEmptyContext::UpdateExpression,
                 )
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
+                // An update that writes nothing is served whatever the item holds.
+                if writes {
+                    validation::validate_index_key_sizes_after_update(&item, &idx_refs)
+                        .map_err(|e| StorageError::Validation(e.to_string()))?;
+                }
             }
 
             // REMOVE and DELETE on a key that holds no item change nothing: the
@@ -235,6 +241,11 @@ impl CassandraEngine {
                     + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
             });
 
+            // An update that writes nothing leaves the index rows as they are:
+            // an item an index build left out for an over-limit key stays out
+            // of it.
+            let write_indexes: &[super::index::IndexMeta] = if writes { &indexes } else { &[] };
+
             // --- WRITE (with OCC or TTL-claim guard) ---
             let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
                 Ok(false)
@@ -248,7 +259,7 @@ impl CassandraEngine {
                     &item_json_str,
                     version,
                     item_existed,
-                    &indexes,
+                    write_indexes,
                     key_info,
                     pre_mutation_item.as_ref(),
                     &item,

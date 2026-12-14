@@ -1,6 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 mod gsi_throughput;
+mod index_key_size;
 mod key_attribute_names;
 mod key_size;
 pub mod number;
@@ -11,6 +12,12 @@ pub mod vector_item;
 mod vector_members;
 pub mod warm_throughput;
 
+pub use index_key_size::{
+    INDEX_HASH_KEY_MAX_BYTES, INDEX_KEY_BEYOND_SIZE_LIMITS, INDEX_RANGE_KEY_MAX_BYTES,
+    IndexKeyOrder, index_key_sizes_fit, update_writes_item,
+    validate_attribute_updates_index_key_sizes, validate_index_key_sizes,
+    validate_index_key_sizes_after_update, validate_index_key_sizes_in,
+};
 pub use key_attribute_names::{
     DUPLICATE_KEY_ATTRIBUTE, TOO_FEW_DEFINITIONS, repeats_a_key_attribute,
     validate_distinct_key_attributes, validate_distinct_key_attributes_defined,
@@ -2217,10 +2224,14 @@ pub fn validate_index_key_not_empty(
     Ok(())
 }
 
-/// Validate secondary-index key attributes for a written item: scalar type match
-/// first, then non-empty. Convenience wrapper over [`validate_index_key_types`]
-/// and [`validate_index_key_not_empty`] for the PutItem / BatchWriteItem paths,
-/// where both faults are reported as a top-level `ValidationException`.
+/// Validate secondary-index key attributes for a written item: key value sizes
+/// first, then scalar type match, then non-empty. Convenience wrapper over
+/// [`validate_index_key_sizes`], [`validate_index_key_types`] and
+/// [`validate_index_key_not_empty`] for the PutItem path, where the faults are
+/// reported as a top-level `ValidationException`. `PutItem` reports an
+/// over-limit key value ahead of a wrong-typed or empty key of any index
+/// (measured 2026-12-13). `BatchWriteItem` checks the types first, then calls
+/// this.
 ///
 /// # Errors
 ///
@@ -2230,6 +2241,7 @@ pub fn validate_index_keys(
     indexes: &[IndexKeyRef<'_>],
     attr_defs: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
+    validate_index_key_sizes(item, indexes)?;
     validate_index_key_types(item, indexes, attr_defs)?;
     validate_index_key_not_empty(item, indexes, SecondaryIndexEmptyContext::Item)
 }
@@ -2286,6 +2298,12 @@ fn literal_operand_type(
 /// scalar of the declared type. Indexes are checked in name order and actions
 /// in statement order.
 ///
+/// Once every literal operand has the declared type, the literal `SET`
+/// operands are checked against the index key size limits (see
+/// `index_key_size`): the service reports a literal of the wrong type ahead
+/// of an over-limit literal, and both ahead of the condition (measured
+/// 2026-12-13).
+///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the index-key type
@@ -2296,6 +2314,23 @@ pub fn validate_index_key_literal_operands(
     indexes: &[IndexKeyRef<'_>],
     attr_defs: &[AttributeDefinition],
     maps: &crate::expression::ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    validate_index_key_literal_operands_in(actions, indexes, attr_defs, maps, IndexKeyOrder::Name)
+}
+
+/// [`validate_index_key_literal_operands`] with the size limits of the
+/// indexes checked in `size_order`. The PartiQL `UPDATE` checks them in
+/// [`IndexKeyOrder::NameHash`] (see `index_key_size`).
+///
+/// # Errors
+///
+/// The errors of [`validate_index_key_literal_operands`].
+pub fn validate_index_key_literal_operands_in(
+    actions: &[crate::expression::UpdateAction],
+    indexes: &[IndexKeyRef<'_>],
+    attr_defs: &[AttributeDefinition],
+    maps: &crate::expression::ExpressionMaps,
+    size_order: IndexKeyOrder,
 ) -> Result<(), DynamoDbError> {
     use crate::expression::{PathElement, UpdateAction};
     if indexes.is_empty() {
@@ -2364,7 +2399,7 @@ pub fn validate_index_key_literal_operands(
             }
         }
     }
-    Ok(())
+    index_key_size::validate_index_key_literal_sizes(actions, indexes, maps, size_order)
 }
 
 /// Readable flags for the `is_query` parameter of [`validate_select_projection`].

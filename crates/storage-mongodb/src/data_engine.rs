@@ -1140,7 +1140,11 @@ impl MongoEngine {
                 // computed from the existing item is only known now and
                 // carries the service's computed-value wording, and a key the
                 // statement leaves empty carries the update-expression wording.
-                self.validate_index_keys_after_update(key_info, &new_item)
+                // An update that writes nothing is served whatever the item
+                // holds.
+                let writes =
+                    extenddb_core::validation::update_writes_item(actions, existing_doc.is_some());
+                self.validate_index_keys_after_update(key_info, &new_item, writes)
                     .await
                     .map_err(TxErr::Fatal)?;
 
@@ -1191,14 +1195,19 @@ impl MongoEngine {
                         .map_err(TxErr::from)?;
                 }
 
-                self.sync_indexes_in_session(
-                    key_info,
-                    pre_image.as_ref(),
-                    Some(&new_item),
-                    cache_generation,
-                    &mut session,
-                )
-                .await?;
+                // An update that writes nothing leaves the index entries as
+                // they are: an item an index build left out for an over-limit
+                // key stays out of it.
+                if writes {
+                    self.sync_indexes_in_session(
+                        key_info,
+                        pre_image.as_ref(),
+                        Some(&new_item),
+                        cache_generation,
+                        &mut session,
+                    )
+                    .await?;
+                }
 
                 if let Some(capture) = stream {
                     self.write_stream_inline_in_session(
@@ -2078,11 +2087,13 @@ impl MongoEngine {
     /// Secondary-index key checks on the item an UpdateExpression produced:
     /// a computed value of the wrong type, reported with the service's
     /// post-apply wording, and a key left empty, reported with the
-    /// update-expression wording.
+    /// update-expression wording; and, when `check_sizes`, an index key value
+    /// over the size limits.
     async fn validate_index_keys_after_update(
         &self,
         key_info: &TableKeyInfo,
         item: &Item,
+        check_sizes: bool,
     ) -> Result<(), StorageError> {
         let idx_pairs = self.fetch_index_key_schemas(&key_info.table_id).await?;
         if idx_pairs.is_empty() {
@@ -2106,7 +2117,12 @@ impl MongoEngine {
             &refs,
             extenddb_core::validation::SecondaryIndexEmptyContext::UpdateExpression,
         )
-        .map_err(|e| StorageError::Validation(e.to_string()))
+        .map_err(|e| StorageError::Validation(e.to_string()))?;
+        if !check_sizes {
+            return Ok(());
+        }
+        extenddb_core::validation::validate_index_key_sizes_after_update(item, &refs)
+            .map_err(|e| StorageError::Validation(e.to_string()))
     }
 
     async fn sync_indexes_in_session(
@@ -2728,6 +2744,13 @@ impl MongoEngine {
                             key_schema: ks.as_slice(),
                         })
                         .collect();
+                    extenddb_core::validation::validate_index_key_sizes(item, &idx_refs).map_err(
+                        |e| {
+                            TransactOpError::Cancel(CancellationReason::key_type_mismatch(
+                                e.to_string(),
+                            ))
+                        },
+                    )?;
                     extenddb_core::validation::validate_index_key_types(
                         item,
                         &idx_refs,
@@ -3045,6 +3068,18 @@ impl MongoEngine {
                             e.to_string(),
                         ))
                     })?;
+                    // An update that writes nothing is served whatever the
+                    // item holds.
+                    if extenddb_core::validation::update_writes_item(actions, !is_creating) {
+                        extenddb_core::validation::validate_index_key_sizes_after_update(
+                            &item, &idx_refs,
+                        )
+                        .map_err(|e| {
+                            TransactOpError::Cancel(CancellationReason::key_type_mismatch(
+                                e.to_string(),
+                            ))
+                        })?;
+                    }
                 }
 
                 // REMOVE and DELETE on a key that holds no document change

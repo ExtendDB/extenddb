@@ -389,6 +389,33 @@ pub(crate) fn indexable(
     })
 }
 
+/// Whether an index built over existing items (a backfill, a restore) takes the
+/// item: [`indexable`], and its key values within the index key size limits
+/// (`validation::index_key_sizes_fit`). The service leaves an item over them
+/// out of an index it builds.
+///
+/// A write keeps to [`indexable`]. Every write path refuses a value over the
+/// limits before it writes, so a written item over them is one an earlier
+/// release stored and indexed, and a write the service serves on it (an
+/// `UpdateItem` with no update) keeps it in its indexes.
+pub(crate) fn builds_into_index(
+    item: &Item,
+    index_ks: &[KeySchemaElement],
+    attr_defs: &[AttributeDefinition],
+) -> bool {
+    extenddb_core::validation::index_key_sizes_fit(item, index_ks)
+        && indexable(item, index_ks, attr_defs)
+}
+
+/// Which predicate decides an item's index membership in [`write_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Membership {
+    /// A write, or the queue applying one: [`indexable`].
+    Write,
+    /// A backfill: [`builds_into_index`].
+    Build,
+}
+
 /// Make one index's rows for one base item equal to `current`, the item's state
 /// read under its row lock (or `None` if it has none).
 #[allow(clippy::too_many_arguments)]
@@ -401,10 +428,15 @@ pub(crate) async fn write_state(
     attr_defs: &[AttributeDefinition],
     base_sks: &[(&str, ScalarAttributeType)],
     current: &Item,
+    membership: Membership,
 ) -> Result<bool, StorageError> {
     // By base key, whatever index key the stale row carries.
     delete_index_row_multi(tx, idx_table, current, base_ks, base_sks).await?;
-    if !indexable(current, index_ks, attr_defs) {
+    let member = match membership {
+        Membership::Write => indexable(current, index_ks, attr_defs),
+        Membership::Build => builds_into_index(current, index_ks, attr_defs),
+    };
+    if !member {
         return Ok(false);
     }
     let idx_sks = all_sort_key_info(index_ks, attr_defs);
@@ -509,6 +541,7 @@ pub(crate) async fn resync_base_key(
         attr_defs,
         &base_sks,
         &key,
+        Membership::Write,
     )
     .await
 }
@@ -717,6 +750,7 @@ pub(crate) async fn backfill(
                     attr_defs,
                     &base_sks,
                     key,
+                    Membership::Build,
                 )
                 .await?;
                 tx.commit().await.map_err(db_error)
@@ -817,6 +851,7 @@ async fn write_page(
             attr_defs,
             base_sks,
             &item,
+            Membership::Build,
         )
         .await?
         {
@@ -855,6 +890,7 @@ async fn resync_key(
     attr_defs: &[AttributeDefinition],
     base_sks: &[(&str, ScalarAttributeType)],
     key: &BaseKey,
+    membership: Membership,
 ) -> Result<(), StorageError> {
     let cols = base_key_columns(base_sks);
     let where_parts: Vec<String> = cols
@@ -883,6 +919,7 @@ async fn resync_key(
                 attr_defs,
                 base_sks,
                 &item,
+                membership,
             )
             .await?;
         }
@@ -1548,6 +1585,36 @@ mod tests {
         );
         item.insert("g".into(), AttributeValue::S("a\u{1}".into()));
         assert!(indexable(&item, &index_ks, &defs), "U+0001 in a string key");
+    }
+
+    #[test]
+    fn only_a_build_applies_the_index_key_size_limits() {
+        let index_ks = vec![ks("g", KeyType::Hash), ks("n", KeyType::Range)];
+        let defs = vec![
+            ad("g", ScalarAttributeType::S),
+            ad("n", ScalarAttributeType::N),
+        ];
+        let mut item = Item::new();
+        item.insert("n".into(), AttributeValue::N("1".into()));
+        item.insert("g".into(), AttributeValue::S("x".repeat(2048)));
+        assert!(
+            builds_into_index(&item, &index_ks, &defs),
+            "a hash key of 2048 bytes"
+        );
+        item.insert("g".into(), AttributeValue::S("x".repeat(2049)));
+        assert!(
+            !builds_into_index(&item, &index_ks, &defs),
+            "a hash key of 2049 bytes"
+        );
+        assert!(
+            indexable(&item, &index_ks, &defs),
+            "a write keeps an item an earlier release indexed with a hash key of 2049 bytes"
+        );
+        item.insert("g".into(), AttributeValue::S(String::new()));
+        assert!(
+            !builds_into_index(&item, &index_ks, &defs),
+            "empty string key"
+        );
     }
 
     #[test]

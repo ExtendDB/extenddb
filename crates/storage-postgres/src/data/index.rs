@@ -313,6 +313,7 @@ pub(crate) async fn sync_indexes(
                     attr_defs,
                     &base_sks,
                     new,
+                    super::gsi_build::Membership::Write,
                 )
                 .await
                 .map(|_| ()),

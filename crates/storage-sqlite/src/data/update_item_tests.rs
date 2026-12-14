@@ -227,3 +227,83 @@ async fn a_wrong_typed_literal_for_a_gsi_the_cached_key_info_lacks_names_the_ind
     let stored = engine.get_item(&cached, &key).await.expect("get the item");
     assert!(stored.is_none(), "the refused update wrote nothing");
 }
+
+async fn count(engine: &SqliteEngine, sql: String) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(&engine.pool)
+        .await
+        .expect("count")
+}
+
+/// An update with no update leaves the index rows as they are. H1, whose `g`
+/// of 2049 bytes is over the HASH limit, stays out of the GSI the build left
+/// it out of, and OK keeps its row, on the synchronous path (a propagation
+/// delay of 0) and on the queued one (no queued work is left behind).
+#[tokio::test]
+async fn an_update_with_no_update_leaves_the_index_rows_alone() {
+    for delay in ["0", "60000"] {
+        let engine = engine().await;
+        sqlx::query(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('index_propagation_delay_ms', ?)",
+        )
+        .bind(delay)
+        .execute(&engine.pool)
+        .await
+        .expect("delay");
+        let key_info = hash_table(&engine).await;
+        let maps = ExpressionMaps::default();
+        for (pk, g) in [("H1", "x".repeat(2049)), ("OK", "a".to_owned())] {
+            let mut item = key(pk);
+            item.insert("g".to_owned(), AttributeValue::S(g));
+            engine
+                .put_item(&key_info, item, false, None, &maps, None)
+                .await
+                .expect("put");
+        }
+        let update: UpdateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}],
+            "GlobalSecondaryIndexUpdates": [{"Create": {
+                "IndexName": "gsiH",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}
+            }}]
+        }))
+        .expect("update input");
+        engine
+            .update_table_impl(ACCOUNT, update)
+            .await
+            .expect("add the GSI");
+        let index_id: String =
+            sqlx::query_scalar("SELECT index_id FROM indexes WHERE index_name = 'gsiH'")
+                .fetch_one(&engine.pool)
+                .await
+                .expect("index id");
+        let index_rows = format!(
+            "SELECT COUNT(*) FROM {}",
+            crate::data::index_table_name(&index_id)
+        );
+        let queued = "SELECT COUNT(*) FROM gsi_pending".to_owned();
+        assert_eq!(
+            count(&engine, index_rows.clone()).await,
+            1,
+            "delay {delay}: built"
+        );
+        for pk in ["H1", "OK"] {
+            engine
+                .update_item(&key_info, &key(pk), &[], false, true, None, &maps, None)
+                .await
+                .unwrap_or_else(|e| panic!("delay {delay}: {pk} served: {e:?}"));
+        }
+        assert_eq!(
+            count(&engine, index_rows).await,
+            1,
+            "delay {delay}: index rows after an update with no update"
+        );
+        assert_eq!(
+            count(&engine, queued).await,
+            0,
+            "delay {delay}: queued index work after an update with no update"
+        );
+    }
+}

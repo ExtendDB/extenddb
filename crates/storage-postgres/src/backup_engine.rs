@@ -39,7 +39,7 @@ use futures::future::BoxFuture;
 use crate::PostgresEngine;
 use crate::catalog_json::{escape_json, from_catalog_json, to_catalog_json, unescape_json};
 use crate::create_table::{RestoreRegistration, RestoreSource};
-use crate::data::gsi_build::indexable;
+use crate::data::gsi_build::builds_into_index;
 use crate::data::key_text::{composite_pk_to_text, parse_sk};
 use crate::data::{
     all_sort_key_info, data_table_name, index_table_name, insert_index_rows_multi, json_to_item,
@@ -244,11 +244,11 @@ pub(crate) async fn insert_restore_rows(
     for idx in indexes {
         let idx_sks = all_sort_key_info(&idx.key_schema, attribute_definitions);
         // An item whose key for the index is missing, empty, of another type
-        // than declared or holds U+0000 is left out of it, as the backfill
-        // leaves it out.
+        // than declared, over the index key size limits or holds U+0000 is
+        // left out of it, as the backfill leaves it out.
         let projected: Vec<(&Item, Item)> = batch
             .iter()
-            .filter(|(item, _)| indexable(item, &idx.key_schema, attribute_definitions))
+            .filter(|(item, _)| builds_into_index(item, &idx.key_schema, attribute_definitions))
             .map(|(item, _)| {
                 (
                     item,

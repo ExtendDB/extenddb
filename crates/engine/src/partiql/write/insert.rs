@@ -10,11 +10,14 @@ use serde_json::{Map, Value, json};
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::ast::InsertStatement;
 use extenddb_core::types::{AttributeValue, Item, TableKeyInfo};
-use extenddb_core::validation::validate_index_key_types;
+use extenddb_core::validation::{
+    IndexKeyOrder, validate_index_key_sizes_in, validate_index_key_types,
+};
 
 use super::expr_builder::ExprBuilder;
 use super::{
-    from_wire, index_keys, internal, key_names, reshape, resolve_av, to_json, validate_insert_keys,
+    from_wire, index_keys, internal, is_index_key_size_fault, key_names, reshape, resolve_av,
+    to_json, validate_insert_keys,
 };
 use crate::create_table::storage_err_to_dynamo;
 use crate::partiql::authorize::Gate;
@@ -35,13 +38,28 @@ pub(super) async fn run_insert(
         "TableName": parts.table,
         "Item": parts.item,
         "ConditionExpression": parts.condition,
-        "ExpressionAttributeNames": Value::Object(parts.names),
+        "ExpressionAttributeNames": Value::Object(parts.names.clone()),
     });
     if let Some(rcc) = &req.return_consumed_capacity {
         body["ReturnConsumedCapacity"] = json!(rcc);
     }
 
-    let result = handle_put_item(body, ctx).await.map_err(|e| {
+    let result = match handle_put_item(body, ctx).await {
+        // An INSERT reports a wrong-typed secondary index key ahead of an
+        // over-limit one, and visits the indexes in name-hash order for the
+        // sizes, where PutItem reports the size first, in name order
+        // (measured 2026-12-13). Both are the last checks before the write,
+        // so the size fault is swapped for the statement's own refusal.
+        Err(e) if is_index_key_size_fault(&e) => {
+            let key_info = ctx
+                .table_key_info(&parts.table)
+                .await
+                .map_err(storage_err_to_dynamo)?;
+            Err(insert_refusal(&parts, &key_info)?.unwrap_or(e))
+        }
+        other => other,
+    };
+    let result = result.map_err(|e| {
         crate::partiql::bare_expression_error(item_depth::item_nesting_error(map_insert_error(e)))
     });
     Ok(reshape(result?))
@@ -106,7 +124,9 @@ pub(crate) async fn build_insert_parts(
 }
 
 /// The refusal of the `PutItem` request of `parts` on the table `key_info`
-/// when its item gives a secondary index key a value of the wrong type.
+/// when its item gives a secondary index key a value of the wrong type, or
+/// else a value over the size limits, with the indexes visited in name-hash
+/// order (see `validation::IndexKeyOrder`).
 ///
 /// # Errors
 ///
@@ -121,12 +141,12 @@ pub(crate) fn insert_refusal(
         return Err(internal());
     };
     let item: Item = from_wire(item)?;
-    Ok(validate_index_key_types(
-        &item,
-        &index_keys(key_info),
-        &key_info.attribute_definitions,
+    let indexes = index_keys(key_info);
+    Ok(
+        validate_index_key_types(&item, &indexes, &key_info.attribute_definitions)
+            .and_then(|()| validate_index_key_sizes_in(&item, &indexes, IndexKeyOrder::NameHash))
+            .err(),
     )
-    .err())
 }
 
 /// Map a create-only condition failure to the PartiQL duplicate-key error.
