@@ -197,6 +197,15 @@ pub(super) fn key_names(schema: &[KeySchemaElement]) -> (Option<&str>, Option<&s
     (partition, sort)
 }
 
+/// The partition and sort key names of a table's key schema, for the
+/// `KeyNames::table` of a read of one of its indexes.
+pub(super) fn table_keys(schema: &[KeySchemaElement]) -> Option<(&str, Option<&str>)> {
+    match key_names(schema) {
+        (Some(partition), sort) => Some((partition, sort)),
+        (None, _) => None,
+    }
+}
+
 /// The target table name of any parsed statement.
 pub(super) fn statement_table(stmt: &Statement) -> &str {
     match stmt {
@@ -228,6 +237,8 @@ pub(super) fn point_read_key(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     let analysis = WhereAnalysis::new(where_clause, keys, &value_of);
     // A key condition compared with a boolean is not measured in these
@@ -294,6 +305,8 @@ pub(super) fn where_key<'a>(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     let value_of = |op: &Operand| bound_value(op, params).cloned();
     let mut terms = Vec::new();
@@ -439,6 +452,8 @@ pub(super) fn condition_key_refusal(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     condition_key_path(&residual, keys).map(|key| format!("{CONDITION_KEY_REFUSAL}{key}"))
 }

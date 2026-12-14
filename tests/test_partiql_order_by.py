@@ -323,6 +323,10 @@ def test_a_list_that_ends_in_a_comma_is_an_unexpected_term(dynamodb_client, four
         ("pk = 'a' AND sk > 'a' AND sk < 'z'", "sk", NOT_KEYED),
         ("pk IN ['a', 'b'] AND sk <> 'x'", "pk", NOT_KEYED),
         ("pk = 'a' AND sk <> 'x'", "pk", NOT_KEYED),
+        # Measured 2026-12-12: a key attribute compared with another attribute
+        # by an operator that makes no key condition.
+        ("pk = 'a' AND pk < m", "sk", NOT_KEYED),
+        ("pk = 'a' AND sk <> m", "sk", NOT_KEYED),
         ("pk = 'a' AND sk IN ['x', 'y']", "sk", ["a/x", "a/y"]),
         ("pk = 'a' AND (sk = 'x' OR sk = 'y')", "sk", ["a/x", "a/y"]),
         ("pk = 'a' AND m = 'x'", "sk", UP),
