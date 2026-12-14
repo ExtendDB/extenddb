@@ -14,7 +14,7 @@ import uuid
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import wait_for_active, scoped_table
+from conftest import _is_real_dynamodb, wait_for_active, scoped_table
 @pytest.fixture(scope="class")
 def hash_table(dynamodb_client):
     """Create a hash-only table for the class, delete on teardown."""
@@ -534,8 +534,8 @@ class TestNestingDepth:
         return leaf
 
     @staticmethod
-    def _deep_list(depth: int):
-        leaf = {"S": "leaf"}
+    def _deep_list(depth: int, leaf: dict | None = None):
+        leaf = leaf or {"S": "leaf"}
         for _ in range(depth):
             leaf = {"L": [leaf]}
         return leaf
@@ -730,11 +730,24 @@ class TestNestingDepth:
         "Attributes in the item have nested levels beyond supported limit",
     )
     EXPECTED_FAILED = ("ConditionalCheckFailedException", "The conditional request failed")
+    # From 128 JSON levels of the request body the text has no prefix.
+    EXPECTED_NESTED_BARE = (
+        "ValidationException",
+        EXPECTED_NESTED[1].removeprefix("1 validation error detected: "),
+    )
+    # ExtendDB answers an `Exists` fault with its own text (#1077).
+    EXISTS_TEXT = pytest.mark.xfail(
+        not _is_real_dynamodb(),
+        reason="ExtendDB answers an Exists fault with its own text (#1077)",
+        raises=AssertionError,
+        strict=True,
+    )
 
     # `Expected` maps for an item whose `a` is "x", with the answer of
     # PutItem, UpdateItem and DeleteItem. A value nested past the limit is
-    # refused after its own numbers and ahead of the operator and value count
-    # checks (us-east-1, 2026-12-12, each request twice).
+    # refused after its own numbers, after the field checks of every entry,
+    # and ahead of the operator and value count checks (us-east-1, 2026-12-12
+    # and 2026-12-14, each request twice).
     EXPECTED_DEPTH_ROWS = [
         pytest.param({"a": {"Value": _deep_map(33)}}, EXPECTED_NESTED, id="value-maps-33"),
         pytest.param({"a": {"Value": _deep_list(33)}}, EXPECTED_NESTED, id="value-lists-33"),
@@ -799,6 +812,90 @@ class TestNestingDepth:
             {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_list(32)]}},
             EXPECTED_FAILED,
             id="list-lists-32",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "IN", "AttributeValueList": [{"S": "x"}, _deep_map(33)]}},
+            EXPECTED_NESTED,
+            id="in-second-member-33",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "BETWEEN", "AttributeValueList": [{"S": "x"}, _deep_map(33)]}},
+            EXPECTED_NESTED,
+            id="between-second-member-33",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "Value": _deep_map(33)}},
+            EXPECTED_NESTED,
+            id="eq-value-33",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "Value": _deep_map(32)}},
+            EXPECTED_FAILED,
+            id="eq-value-32",
+        ),
+        pytest.param(
+            {"a": {"Value": _deep_list(32, {"L": []})}},
+            EXPECTED_NESTED,
+            id="value-lists-32-around-empty-list",
+        ),
+        # A field fault in a later entry comes ahead of the deep value.
+        pytest.param(
+            {
+                "a": {"Value": _deep_map(33)},
+                "z": {"ComparisonOperator": "EQ", "Value": {"S": "1"}, "AttributeValueList": [{"S": "1"}]},
+            },
+            (
+                "ValidationException",
+                "1 validation error detected: One or more parameter values were invalid: "
+                "Value and AttributeValueList cannot be used together for Attribute: z",
+            ),
+            id="deep-then-value-and-list",
+        ),
+        pytest.param(
+            {"a": {"Value": _deep_map(33)}, "z": {"ComparisonOperator": "EQ"}},
+            (
+                "ValidationException",
+                "1 validation error detected: One or more parameter values were invalid: "
+                "Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z",
+            ),
+            id="deep-then-operator-without-value",
+        ),
+        pytest.param(
+            {"a": {"Value": _deep_map(33)}, "z": {"Exists": False, "Value": {"S": "1"}}},
+            (
+                "ValidationException",
+                "1 validation error detected: One or more parameter values were invalid: "
+                "Value cannot be used when Exists is false for Attribute: z",
+            ),
+            marks=EXISTS_TEXT,
+            id="deep-then-exists-false-with-value",
+        ),
+        # The request body holds 128 JSON levels or more.
+        pytest.param({"a": {"Value": _deep_map(62)}}, EXPECTED_NESTED_BARE, id="value-maps-62"),
+        pytest.param({"a": {"Value": _deep_list(62)}}, EXPECTED_NESTED_BARE, id="value-lists-62"),
+        pytest.param({"a": {"Value": _deep_map(63)}}, EXPECTED_NESTED_BARE, id="value-maps-63"),
+        pytest.param({"a": {"Value": _deep_map(100)}}, EXPECTED_NESTED_BARE, id="value-maps-100"),
+        pytest.param({"a": {"Value": _deep_map(200)}}, EXPECTED_NESTED_BARE, id="value-maps-200"),
+        pytest.param(
+            {"a": {"Value": _deep_map(62, {"M": {}})}},
+            EXPECTED_NESTED_BARE,
+            id="value-maps-62-around-empty-map",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(61, {"SS": ["x"]})]}},
+            EXPECTED_NESTED_BARE,
+            id="list-maps-61-around-string-set",
+        ),
+        # The request body holds 127 JSON levels.
+        pytest.param(
+            {"a": {"Value": _deep_map(61, {"SS": ["x"]})}},
+            EXPECTED_NESTED,
+            id="value-maps-61-around-string-set",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(61)]}},
+            EXPECTED_NESTED,
+            id="list-maps-61",
         ),
     ]
 
