@@ -284,6 +284,22 @@ fn claim_table(sort_key: bool) -> (CreateTableInput, Item) {
     (input, key)
 }
 
+/// The data table of `claim_table` and the key clause of its item `hot`.
+fn hot_row(account: &IsolatedAccount, sort_key: bool) -> (String, &'static str) {
+    (
+        format!(
+            "{}.items_{}",
+            account.keyspace,
+            account.key_info.table_id.replace('-', "_")
+        ),
+        if sort_key {
+            "pk = 'hot' AND sk_s = 's'"
+        } else {
+            "pk = 'hot'"
+        },
+    )
+}
+
 /// `key` with `n` set to `round`.
 fn item_at(key: &Item, round: usize) -> Item {
     let mut item = key.clone();
@@ -467,6 +483,8 @@ async fn a_claim_taken_after_a_write_on_a_ttl_table_is_seen_by_the_next_claim(
     let engine = &isolated.engine;
     let key_info = &account.key_info;
     let maps = ExpressionMaps::default();
+    let (table, row) = hot_row(&account, sort_key);
+    let claim_query = format!("SELECT prepared_txn_id FROM {table} WHERE {row}");
     test_hooks::lead_update_item_timestamps(&key_info.account_id, 50_000);
     for round in 0..50 {
         let label = format!("sort key {sort_key}, update {update}, round {round}");
@@ -489,22 +507,48 @@ async fn a_claim_taken_after_a_write_on_a_ttl_table_is_seen_by_the_next_claim(
         let second = engine
             .acquire_ttl_mutation_claim(key_info, &key, Some(&image))
             .await;
-        let held = matches!(second, Err(StorageError::TransactionConflict(_)));
+        // A loaded node can close the connection (#2085) or time out the
+        // claim, so the second claim can answer an error and not a conflict.
+        // A serial read of the row then shows whether the first claim still
+        // holds it.
+        let held = match &second {
+            Err(StorageError::TransactionConflict(_)) => true,
+            Err(error) => {
+                eprintln!("{label}: the second claim answered {error:?}");
+                row_claim(engine, &claim_query).await == first
+            }
+            Ok(_) => false,
+        };
+        assert!(
+            held,
+            "{label}: the first claim on the image the write had just stored was hidden \
+             (the second claim answered {second:?})"
+        );
         engine
             .release_ttl_mutation_claim(key_info, &key, first)
             .await;
-        if let Ok(claim) = second {
-            engine
-                .release_ttl_mutation_claim(key_info, &key, claim)
-                .await;
-        }
-        assert!(
-            held,
-            "{label}: a second claim applied on the image the write had just stored, \
-             so the first claim was hidden"
-        );
     }
     test_hooks::clear_update_item_losses(&key_info.account_id);
+}
+
+/// The claim on the row that `query` selects, read at `LOCAL_SERIAL`. The
+/// read first commits a proposal that a claim left accepted, so it shows the
+/// second claim if that claim applied.
+async fn row_claim(
+    engine: &extenddb_storage_cassandra::CassandraEngine,
+    query: &str,
+) -> Option<uuid::Uuid> {
+    use cdrs_tokio::types::IntoRustByName as _;
+    extenddb_storage_cassandra::cassandra_util::query_rows_serial::<StorageError>(
+        &engine.session_arc(),
+        query,
+        cdrs_tokio::query::QueryValues::SimpleValues(vec![]),
+        "the claim on the row",
+    )
+    .await
+    .expect("read the claim on the row")
+    .first()
+    .and_then(|row| row.get_by_name("prepared_txn_id").ok().flatten())
 }
 
 mod a_claim_taken_after_a_write_on_a_ttl_table_is_seen_by_the_next_claim {
@@ -550,12 +594,8 @@ async fn delete_then_claims_or_transaction(
     let (isolated, account) = table_fixture(tag, input, true).await;
     let engine = &isolated.engine;
     let key_info = &account.key_info;
-    let row_query = format!(
-        "SELECT pk FROM {}.items_{} WHERE pk = 'hot'{}",
-        account.keyspace,
-        key_info.table_id.replace('-', "_"),
-        if sort_key { " AND sk_s = 's'" } else { "" }
-    );
+    let (table, row) = hot_row(&account, sort_key);
+    let row_query = format!("SELECT pk FROM {table} WHERE {row}");
     let maps = ExpressionMaps::default();
 
     for round in 0..20 {
@@ -711,12 +751,10 @@ async fn a_write_that_stalls_past_its_claim_meets_a_delete(
         .unwrap_or_else(|e| panic!("{label}: the first PutItem: {e:?}"));
     // A Paxos write, as the expiry of the claim leaves the row to the next
     // claim.
+    let (table, row) = hot_row(&account, sort_key);
     let expire = format!(
-        "UPDATE {}.items_{} SET prepared_txn_id = null, prepared_txn_timestamp = null \
-         WHERE pk = 'hot'{} IF EXISTS",
-        account.keyspace,
-        key_info.table_id.replace('-', "_"),
-        if sort_key { " AND sk_s = 's'" } else { "" }
+        "UPDATE {table} SET prepared_txn_id = null, prepared_txn_timestamp = null \
+         WHERE {row} IF EXISTS"
     );
 
     let pause = test_hooks::pause_after_ttl_claim(&key_info.account_id);
