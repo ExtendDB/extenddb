@@ -28,12 +28,14 @@
 //!
 //! The item operations count the table segment's length in UTF-8 bytes, the
 //! control-plane operations in UTF-16 code units (measured 2026-11-20). An
-//! empty table segment with an empty partition or region keeps the frame, and
-//! a `TableName` (not a transaction member or a `RequestItems` key) whose table
-//! segment has a bad length in an ARN of another region is passed on to the
-//! handlers: CreateBackup and ListBackups answer `Invalid AWS region in
-//! '<arn>'` for it, as the service does (measured 2026-12-13), and the other
-//! operations' answers are #794.
+//! empty table segment with an empty partition or region keeps the frame. On
+//! CreateBackup and ListBackups, a `TableName` in an ARN of another region
+//! whose table segment has a bad length and is inside the pattern, the empty
+//! one included, is passed on to the handlers. They answer `Invalid AWS region
+//! in '<arn>'` for it, as the service does (measured 2026-12-13). Any other
+//! operation, an empty region and a table segment outside the pattern get the
+//! length sentence, where the service names the region or gives the frame
+//! (measured in the review of 2026-12-14, #794).
 //!
 //! The control-plane operations in [`CONTROL_PLANE`] check the account first
 //! (measured 2026-11-07): an ARN whose account segment is not the caller's
@@ -242,10 +244,10 @@ fn arn_constraint(fault: ArnFault) -> &'static str {
 
 /// A `TableName` that is an ARN, for `operation` called from `account_id` on
 /// a server in `region`. `Ok` passes the value on: a well-formed table ARN to
-/// the handlers, which resolve it, a table ARN of another region whose table
-/// segment has a bad length to the same handlers (see the module docs), and
-/// on a control-plane operation an ARN of another account that `arn::parse`
-/// reads to `authz_resource::cross_account`.
+/// the handlers, which resolve it, on CreateBackup and ListBackups a table ARN
+/// of another region whose table segment has a bad length to the same
+/// handlers (see the module docs), and on a control-plane operation an ARN of
+/// another account that `arn::parse` reads to `authz_resource::cross_account`.
 pub(crate) fn check_table_name_arn(
     operation: &str,
     arn: &str,
@@ -266,8 +268,15 @@ pub(crate) fn check_table_name_arn(
     let Some(fault) = table_arn_fault(arn, control_plane) else {
         return Ok(());
     };
+    // Only a table segment inside the pattern goes on, so no name outside it
+    // reaches a lookup.
     if matches!(fault, ArnFault::ShortTable | ArnFault::LongTable)
-        && parse(arn).is_some_and(|res| res.region != region)
+        && matches!(operation, "CreateBackup" | "ListBackups")
+        && fields(arn).is_some_and(|f| {
+            !f.region.is_empty()
+                && f.region != region
+                && f.resource.strip_prefix("table/").is_some_and(in_pattern)
+        })
     {
         return Ok(());
     }
@@ -582,13 +591,61 @@ mod tests {
                 "{segment:?}"
             );
         }
-        // Measured 2026-12-13: CreateBackup and ListBackups answer an ARN of
-        // another region with `Invalid AWS region in '<arn>'` before the
-        // length, so the gate passes it on to them.
-        for segment in ["ab".to_owned(), "x".repeat(256)] {
-            let arn = format!("arn:aws:dynamodb:us-west-2:{ACCT}:table/{segment}");
-            for op in ["CreateBackup", "ListBackups"] {
-                assert!(arn_check(op, &arn).is_ok(), "{op} {arn}");
+    }
+
+    /// Measured 2026-12-13 and in the review of 2026-12-14: CreateBackup and
+    /// ListBackups answer an ARN of another region with `Invalid AWS region in
+    /// '<arn>'` before the length, so the gate passes such an ARN on to them
+    /// when its table segment is inside the pattern. Every other row gets the
+    /// length sentence (#794).
+    #[test]
+    fn only_backup_operations_pass_another_region_on_for_a_bad_length() {
+        let west = |segment: &str| format!("arn:aws:dynamodb:us-west-2:{ACCT}:table/{segment}");
+        let long = "x".repeat(256);
+        let e128 = "\u{e9}".repeat(128);
+        // (operations, ARN, constraint); `None` passes the ARN on.
+        let rows = [
+            (&["CreateBackup", "ListBackups"][..], west("ab"), None),
+            (&["CreateBackup", "ListBackups"], west(&long), None),
+            (&["CreateBackup", "ListBackups"], west(""), None),
+            (&["CreateBackup", "ListBackups"], west("a*"), Some(MIN)),
+            (&["CreateBackup", "ListBackups"], west("a\u{0}"), Some(MIN)),
+            (
+                &["CreateBackup", "ListBackups", "GetItem"],
+                format!("arn:aws:dynamodb::{ACCT}:table/ab"),
+                Some(MIN),
+            ),
+            (
+                &[
+                    "GetItem",
+                    "Query",
+                    "Scan",
+                    "UpdateTable",
+                    "DescribeContinuousBackups",
+                ],
+                west("a*"),
+                Some(MIN),
+            ),
+            (&["GetItem", "DescribeTable"], west("ab"), Some(MIN)),
+            (&["GetItem"], west(&e128), Some(MAX)),
+            (
+                &["GetItem"],
+                format!("arn:aws:dynamodb::{ACCT}:table/a*"),
+                Some(MIN),
+            ),
+            (
+                &["GetItem"],
+                "arn:aws:dynamodb:us-west-2:111122223333:table/a*".to_owned(),
+                Some(MIN),
+            ),
+        ];
+        for (ops, arn, constraint) in rows {
+            for op in ops {
+                assert_eq!(
+                    message(arn_check(op, &arn)),
+                    constraint.map(|c| at_table_name(&arn, c)),
+                    "{op} {arn:?}"
+                );
             }
         }
     }

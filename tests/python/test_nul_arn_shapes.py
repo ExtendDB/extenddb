@@ -582,7 +582,7 @@ class TestArnCheckOrder:
         if denied:
             _assert_denied(write)
 
-    @pytest.mark.parametrize("segment", ["ab", "x" * 256], ids=["two", "long"])
+    @pytest.mark.parametrize("segment", ["ab", "x" * 256, ""], ids=["two", "long", "empty"])
     def test_backup_operations_answer_another_region_before_the_length(
         self, raw_client, caller, segment
     ):
