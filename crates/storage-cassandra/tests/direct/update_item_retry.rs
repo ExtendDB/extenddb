@@ -582,10 +582,27 @@ async fn delete_then_claims_or_transaction(
         }
         .unwrap_or_else(|e| panic!("{label}: the write: {e:?}"));
         test_hooks::lead_update_item_timestamps(&key_info.account_id, lead_micros);
-        let deleted = engine
-            .delete_item(key_info, &key, true, None, &maps, None)
-            .await
-            .unwrap_or_else(|e| panic!("{label}: DeleteItem: {e:?}"));
+        // A loaded node can close a connection while a request waits for
+        // its answer (#2085). If the partition timestamp write of the delete
+        // fails, the delete releases its claim and answers without running
+        // its batch. The item is then still there, so the test sends the
+        // DeleteItem again.
+        let mut send = 1;
+        let deleted = loop {
+            match engine
+                .delete_item(key_info, &key, true, None, &maps, None)
+                .await
+            {
+                Err(StorageError::Internal(e))
+                    if send < 3 && e.starts_with("update_partition_max_delete_timestamp:") =>
+                {
+                    eprintln!("{label}: DeleteItem send {send}: {e}; sending it again");
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    send += 1;
+                }
+                other => break other.unwrap_or_else(|e| panic!("{label}: DeleteItem: {e:?}")),
+            }
+        };
         assert!(deleted.is_some(), "{label}: the delete removed no item");
 
         if then_transaction {
