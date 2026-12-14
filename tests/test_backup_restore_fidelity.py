@@ -187,6 +187,9 @@ def _wait_for_restore(
     while True:
         table = client.describe_table(TableName=table_name)["Table"]
         status = table["TableStatus"]
+        # ItemCount and TableSizeBytes are 0 while CREATING and at ACTIVE
+        # (measured on DynamoDB, also from a source that reported 20 items).
+        assert (table["ItemCount"], table["TableSizeBytes"]) == (0, 0), status
         if status == "ACTIVE":
             assert "RestoreSummary" not in table, table.get("RestoreSummary")
             return seen_creating
@@ -377,6 +380,8 @@ def _round_trip(client, sort_kind: str | None, hash_kind: str = "S") -> None:
         resp = client.restore_table_from_backup(TargetTableName=restored, BackupArn=backup_arn)
         assert resp["TableDescription"]["TableName"] == restored
         assert resp["TableDescription"]["TableStatus"] == "CREATING"
+        desc = resp["TableDescription"]
+        assert (desc["ItemCount"], desc["TableSizeBytes"]) == (0, 0)
         # Omitted from this response by the service (measured on DynamoDB);
         # DescribeTable carries both.
         assert "DeletionProtectionEnabled" not in resp["TableDescription"]
@@ -1078,15 +1083,13 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
 ):
     """A client that sends RestoreTableFromBackup and closes its connection
     before any response (read timeout 1 ms, no retries) leaves no half-made
-    state: either the restore runs and the target reaches ACTIVE with every
-    item, or the request was cancelled before it was registered and the name
-    and the backup are free (a new restore into the name is accepted).
+    state: the restore runs to its end, and the target appears within 30 s
+    and reaches ACTIVE with every item (measured on DynamoDB, 2 of 2 runs).
 
-    The server runs the restore in a task of its own once the request is
-    authenticated and authorized; a disconnect before that cancels the
-    request with nothing created. Before the copy was detached, PostgreSQL
-    lost a restore whose client went away mid-copy and SQLite left its
-    target CREATING until restart.
+    The server runs each request to its end on a task of its own, so a
+    disconnect after the request was sent does not cancel it. Before the
+    copy was detached, PostgreSQL lost a restore whose client went away
+    mid-copy and SQLite left its target CREATING until restart.
     """
     gone = _new_client(
         read_timeout=0.001,
@@ -1106,12 +1109,9 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
                 "the response arrived within 1 ms, so the client never disconnected "
                 "and this test checked nothing"
             )
-        registered = _table_appears(dynamodb_client, target, timeout=30)
-        if not registered:
-            resp = dynamodb_client.restore_table_from_backup(
-                TargetTableName=target, BackupArn=large_backup["backup_arn"]
-            )
-            assert resp["TableDescription"]["TableStatus"] == "CREATING"
+        assert _table_appears(dynamodb_client, target, timeout=30), (
+            f"the restore into {target} did not appear within 30 s of the disconnect"
+        )
         _wait_for_restore(
             dynamodb_client,
             target,
@@ -1120,10 +1120,6 @@ def test_restore_survives_a_client_that_disconnects_before_the_response(
             large_backup["created_at"],
         )
         assert _count(dynamodb_client, target) == LARGE_ITEMS
-        print(
-            "disconnected restore: "
-            + ("registered and finished" if registered else "cancelled before registration")
-        )
     finally:
         _cleanup(dynamodb_client, None, target)
 
@@ -1589,17 +1585,91 @@ def test_list_backups_filters_on_backup_type_and_time_range(dynamodb_client):
         assert listed(TimeRangeLowerBound=at(between), Limit=1) == [second]
         assert listed(BackupType="USER", Limit=1) == both
 
-        if not _is_real_dynamodb():
-            # Not measured on the service: the enum refusal's text.
+        # The text, the echoed value and the order of the list are the ones
+        # measured on the service (issue #1727). `user` has the wrong case.
+        for bad in ("BAD", "user"):
             with pytest.raises(ClientError) as exc_info:
-                client.list_backups(TableName=source, BackupType="user")
+                client.list_backups(TableName=source, BackupType=bad)
             error = exc_info.value.response["Error"]
             assert error["Code"] == "ValidationException"
-            assert "'backupType'" in error["Message"]
+            assert error["Message"] == (
+                f"1 validation error detected: Value '{bad}' at 'backupType' failed "
+                "to satisfy constraint: Member must satisfy enum value set: "
+                "[ALL, AWS_BACKUP, USER, SYSTEM]"
+            )
     finally:
         for arn in arns:
             _cleanup(client, arn)
         _cleanup(client, None, source)
+
+
+def test_list_backups_bad_limit_and_bad_type_lists_both_clauses(
+    dynamodb_client_no_validation,
+):
+    """Limit out of range and a BackupType outside the set are two faults, and
+    the service lists the limit clause first (issue #1843). The SDK refuses
+    `Limit=0` before sending, so the client has parameter validation off."""
+    enum_clause = (
+        "Value 'BAD' at 'backupType' failed to satisfy constraint: "
+        "Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+    )
+    for limit, clause in (
+        (
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            101,
+            "Value '101' at 'limit' failed to satisfy constraint: "
+            "Member must have value less than or equal to 100",
+        ),
+    ):
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client_no_validation.list_backups(BackupType="BAD", Limit=limit)
+        error = exc_info.value.response["Error"]
+        assert error["Code"] == "ValidationException"
+        assert error["Message"] == f"2 validation errors detected: {clause}; {enum_clause}"
+
+
+@pytest.mark.parametrize(
+    "backup_type,limit,clause",
+    [
+        (
+            "",
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            "user",
+            -1,
+            "Value '-1' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1",
+        ),
+        (
+            "user",
+            2147483647,
+            "Value '2147483647' at 'limit' failed to satisfy constraint: "
+            "Member must have value less than or equal to 100",
+        ),
+    ],
+    ids=["empty-type-limit-0", "lower-case-type-limit-minus-1", "lower-case-type-limit-int-max"],
+)
+def test_list_backups_other_bad_types_and_limits_list_both_clauses(
+    dynamodb_client_no_validation, backup_type, limit, clause
+):
+    """Every string outside the set joins the limit clause, and so do the
+    limits -1 and 2147483647."""
+    with pytest.raises(ClientError) as exc_info:
+        dynamodb_client_no_validation.list_backups(BackupType=backup_type, Limit=limit)
+    error = exc_info.value.response["Error"]
+    assert error["Code"] == "ValidationException"
+    assert error["Message"] == (
+        f"2 validation errors detected: {clause}; "
+        f"Value '{backup_type}' at 'backupType' failed to satisfy constraint: "
+        "Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+    )
 
 
 def _simple_source(client, name: str, **extra) -> None:
@@ -1992,10 +2062,12 @@ def test_vector_table_backup_refused_in_catalog_and_restored_from_store(dynamodb
     CREATING, DescribeBackup reaches AVAILABLE with the table's features,
     ListBackups lists it, and RestoreTableFromBackup of it restores the
     table with its vector index: the response is CREATING with a
-    RestoreSummary, the target reaches ACTIVE, DescribeTable shows the
-    vector index ACTIVE, and SearchVectors on it answers the item. The test
-    fails rather than accept either outcome when the variable is unset (the
-    fixture fails first), and prints which branch ran.
+    RestoreSummary and the vector index with no IndexStatus, as the service
+    answers (measured in us-east-1 on 2026-12-12), the target reaches
+    ACTIVE, DescribeTable shows the vector index ACTIVE, and SearchVectors
+    on it answers the item. The test fails rather than accept either
+    outcome when the variable is unset (the fixture fails first), and
+    prints which branch ran.
     """
     from test_vector_index_query_scan import _error_message, _signed_post
 
@@ -2085,6 +2157,7 @@ def test_vector_table_backup_refused_in_catalog_and_restored_from_store(dynamodb
         assert table["TableStatus"] == "CREATING", table
         assert table["RestoreSummary"]["SourceBackupArn"] == backup_arn, table
         assert table["RestoreSummary"]["RestoreInProgress"] is True, table
+        assert [v.get("IndexStatus") for v in table["VectorIndexes"]] == [None], table
         wait_for_active(client, restored, timeout=RESTORE_TIMEOUT_S)
         desc = _signed_post("DescribeTable", {"TableName": restored}).json()["Table"]
         assert "RestoreSummary" not in desc, desc
@@ -2147,19 +2220,25 @@ def test_update_table_on_a_restored_table_reports_no_restore_summary(dynamodb_cl
 def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput(
     dynamodb_client,
 ):
-    """ExtendDB's CreateTable accepts a PROVISIONED table whose GSI has no
-    ProvisionedThroughput, and UpdateTable to PROVISIONED leaves an on-demand
-    table's GSI without one. A backup of either restores with no overrides,
-    and the GSI takes the table's throughput.
+    """ExtendDB's UpdateTable to PROVISIONED leaves an on-demand table's GSI
+    without its own throughput: DescribeTable reports 0/0. A backup written
+    to a filesystem store records 0/0; an in-catalog backup records none on
+    SQLite, PostgreSQL and MongoDB and 0/0 on Cassandra. A backup
+    of it restores with no overrides, and the GSI takes the table's
+    throughput.
 
-    ExtendDB only: the service refuses the CreateTable and the UpdateTable,
-    so it cannot produce such a backup. Before, the restore was refused with
-    "ProvisionedThroughput must be specified for index".
+    ExtendDB only: the service refuses the UpdateTable, so it cannot produce
+    such a backup. Before, the restore was refused with "ProvisionedThroughput
+    must be specified for index". CreateTable now refuses a PROVISIONED GSI
+    without throughput, as the service does, so this test makes the table
+    only through the billing switch. A table that 1.1.0's CreateTable made
+    that way records the same GSI throughput as a switched table in each
+    backup format (measured 2026-12-09), so this covers its backups too.
     """
     client = dynamodb_client
     base = f"restore-gsitp-{uuid.uuid4().hex[:10]}"
-    created, switched = f"{base}-c", f"{base}-s"
-    restored = {created: f"{created}-r", switched: f"{switched}-r"}
+    switched = f"{base}-s"
+    restored = {switched: f"{switched}-r"}
     attrs = [
         {"AttributeName": "pk", "AttributeType": "S"},
         {"AttributeName": "gpk", "AttributeType": "S"},
@@ -2168,21 +2247,12 @@ def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput
     arns: list = []
     try:
         client.create_table(
-            TableName=created,
-            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
-            AttributeDefinitions=attrs,
-            BillingMode="PROVISIONED",
-            ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 6},
-            GlobalSecondaryIndexes=[gsi],
-        )
-        client.create_table(
             TableName=switched,
             KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
             AttributeDefinitions=attrs,
             BillingMode="PAY_PER_REQUEST",
             GlobalSecondaryIndexes=[gsi],
         )
-        wait_for_active(client, created)
         wait_for_active(client, switched)
         client.update_table(
             TableName=switched,
@@ -2190,12 +2260,12 @@ def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput
             ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 6},
         )
         wait_for_active(client, switched)
-        for name in (created, switched):
+        for name in (switched,):
             client.put_item(TableName=name, Item={"pk": {"S": "a"}, "gpk": {"S": "g"}})
             arn = _create_backup(client, name)
             arns.append(arn)
             client.restore_table_from_backup(TargetTableName=restored[name], BackupArn=arn)
-        for name in (created, switched):
+        for name in (switched,):
             wait_for_active(client, restored[name], timeout=RESTORE_TIMEOUT_S)
             table = client.describe_table(TableName=restored[name])["Table"]
             assert table["ProvisionedThroughput"]["ReadCapacityUnits"] == 5
@@ -2209,7 +2279,7 @@ def test_a_provisioned_gsi_without_throughput_restores_with_the_table_throughput
             for arn in arns:
                 _cleanup(client, arn)
         finally:
-            _cleanup(client, None, restored[created], restored[switched], created, switched)
+            _cleanup(client, None, restored[switched], switched)
 
 
 # ---------------------------------------------------------------------------
@@ -2233,10 +2303,17 @@ def _error(resp) -> tuple[str, str]:
 
 
 def test_backup_and_table_names_are_validated(dynamodb_client):
-    """BackupName and TableName on CreateBackup and ListBackups: length 3 to
+    """BackupName and TableName on CreateBackup and ListBackups, and the
+    IndexName of an index override on RestoreTableFromBackup: length 3 to
     255 and [a-zA-Z0-9_.-]+, with the service's texts (measured on DynamoDB;
     the order of the two clauses when both fail was not captured, so it is
-    asserted exactly on ExtendDB and as membership on the service). Sent
+    asserted exactly on ExtendDB and as membership on the service). The
+    rows with names in both override lists compare one name's two clauses
+    as a set on both.
+    The restore names a backup that does not exist: the service checks the
+    IndexName before it reads the backup. Its TargetTableName gets the
+    restore's own length text, counted in UTF-16 code units, before the
+    member constraints (measured on 20 Nov 2026). Sent
     signed by hand: botocore refuses a too-short name
     before sending (its validator checks the minimum, not the pattern or
     the maximum). Before the check, a 200 KB name was a 500 on Cassandra and a
@@ -2250,6 +2327,7 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
     short = "Member must have length greater than or equal to 3"
     long_ = "Member must have length less than or equal to 255"
     pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+    length = "TableName must be at least 3 characters long and at most 255 characters long"
     try:
         _simple_source(client, source)
         cases = [
@@ -2265,19 +2343,203 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
              + constraint.format(v="a!", path="backupName", c=pattern)),
             ("CreateBackup", {"TableName": "t t", "BackupName": "fine"},
              "1 validation error detected: " + constraint.format(v="t t", path="tableName", c=pattern)),
+            ("CreateBackup", {"TableName": "", "BackupName": "fine"},
+             "2 validation errors detected: "
+             + constraint.format(v="", path="tableName", c=short) + "; "
+             + constraint.format(v="", path="tableName", c=pattern)),
+            ("CreateBackup", {"TableName": source, "BackupName": ""},
+             "2 validation errors detected: "
+             + constraint.format(v="", path="backupName", c=short) + "; "
+             + constraint.format(v="", path="backupName", c=pattern)),
             ("ListBackups", {"TableName": "ab"},
              "1 validation error detected: " + constraint.format(v="ab", path="tableName", c=short)),
             ("ListBackups", {"TableName": "a*"},
              "2 validation errors detected: "
              + constraint.format(v="a*", path="tableName", c=short) + "; "
              + constraint.format(v="a*", path="tableName", c=pattern)),
+            ("ListBackups", {"TableName": ""},
+             "2 validation errors detected: "
+             + constraint.format(v="", path="tableName", c=short) + "; "
+             + constraint.format(v="", path="tableName", c=pattern)),
         ]
+        # The IndexName of an index override (measured on 18 Nov 2026).
+        missing = (
+            client.describe_table(TableName=source)["Table"]["TableArn"]
+            + "/backup/01700000000000-abcdef12"
+        )
+        emoji = "\U0001F600\U0001F600"
+        key_schemas = {
+            "GlobalSecondaryIndexOverride": [{"AttributeName": "g", "KeyType": "HASH"}],
+            "LocalSecondaryIndexOverride": [{"AttributeName": "pk", "KeyType": "HASH"},
+                                            {"AttributeName": "l", "KeyType": "RANGE"}],
+        }
+        for field, key_schema in key_schemas.items():
+            path = field[0].lower() + field[1:] + ".1.member.indexName"
+            for name, expected in (
+                ("ab", "1 validation error detected: "
+                 + constraint.format(v="ab", path=path, c=short)),
+                (emoji, "2 validation errors detected: "
+                 + constraint.format(v=emoji, path=path, c=short) + "; "
+                 + constraint.format(v=emoji, path=path, c=pattern)),
+                ("g i", "1 validation error detected: "
+                 + constraint.format(v="g i", path=path, c=pattern)),
+            ):
+                entry = {"IndexName": name, "KeySchema": key_schema,
+                         "Projection": {"ProjectionType": "KEYS_ONLY"}}
+                cases.append(("RestoreTableFromBackup",
+                              {"TargetTableName": f"{source}-r", "BackupArn": missing,
+                               field: [entry]},
+                              expected))
+            # A bad TargetTableName is answered before the override's name.
+            cases.append(("RestoreTableFromBackup",
+                          {"TargetTableName": "ab", "BackupArn": missing,
+                           field: [dict(entry, IndexName="g i")]},
+                          length))
+        # Bad names in both lists, or two in one list, get one answer: the LSI
+        # list first, each list in entry order, whatever the order of the two
+        # members in the body (measured on 20 Nov 2026). The expected answer is
+        # (name, path, constraints) per name, in order. The service gives the
+        # two clauses of one name in either order, so they are compared as a set.
+        G, L = key_schemas
+        at = "{}SecondaryIndexOverride.{}.member.indexName".format
+        g1, g2, l1, l2 = at("global", 1), at("global", 2), at("local", 1), at("local", 2)
+        both = (short, pattern)
+        for lists, faults in (
+            ({G: ["ab"], L: ["g i"]}, [("g i", l1, [pattern]), ("ab", g1, [short])]),
+            ({L: ["g i"], G: ["ab"]}, [("g i", l1, [pattern]), ("ab", g1, [short])]),
+            ({G: ["g i"], L: ["ab"]}, [("ab", l1, [short]), ("g i", g1, [pattern])]),
+            ({G: ["ab"], L: ["ab"]}, [("ab", l1, [short]), ("ab", g1, [short])]),
+            ({G: ["ab", "g i"]}, [("ab", g1, [short]), ("g i", g2, [pattern])]),
+            ({L: ["ab", "g i"]}, [("ab", l1, [short]), ("g i", l2, [pattern])]),
+            ({G: ["ab", "cd"], L: ["g i"]},
+             [("g i", l1, [pattern]), ("ab", g1, [short]), ("cd", g2, [short])]),
+            ({G: ["gsi1", "ab"]}, [("ab", g2, [short])]),
+            ({G: ["a!"], L: ["g i"]}, [("g i", l1, [pattern]), ("a!", g1, both)]),
+            ({G: [emoji], L: ["g i"]}, [("g i", l1, [pattern]), (emoji, g1, both)]),
+            ({G: ["ab"], L: ["a!"]}, [("a!", l1, both), ("ab", g1, [short])]),
+            ({G: ["a!"], L: ["a!"]}, [("a!", l1, both), ("a!", g1, both)]),
+            # Once 10 constraints have failed, the service checks no more
+            # names, and it lists both clauses of the name that brings the
+            # count to 10 (measured on 3 Dec 2026, the first row also with
+            # 5000 in each list).
+            ({G: ["g i"] * 100, L: ["g i"] * 100},
+             [("g i", at("local", n), [pattern]) for n in range(1, 11)]),
+            ({L: ["g i"] * 3, G: ["g i"] * 100},
+             [("g i", at("local", n), [pattern]) for n in range(1, 4)]
+             + [("g i", at("global", n), [pattern]) for n in range(1, 8)]),
+            ({G: ["a!"] * 6}, [("a!", at("global", n), both) for n in range(1, 6)]),
+            ({G: ["g i"] * 9 + ["a!"]},
+             [("g i", at("global", n), [pattern]) for n in range(1, 10)]
+             + [("a!", at("global", 10), both)]),
+            ({L: ["g i"] * 9, G: ["a!"] * 2},
+             [("g i", at("local", n), [pattern]) for n in range(1, 10)] + [("a!", g1, both)]),
+        ):
+            body = {"TargetTableName": f"{source}-r", "BackupArn": missing}
+            for field, names in lists.items():
+                body[field] = [{"IndexName": n, "KeySchema": key_schemas[field],
+                                "Projection": {"ProjectionType": "KEYS_ONLY"}} for n in names]
+            cases.append(("RestoreTableFromBackup", body, faults))
+        e = "\U0001F600"
+        for name, expected in (
+            ("ab", length), ("", length), ("a*", length), ("x" * 256, length),
+            (e, length), ("\u00e9\u00e9", length), (e * 128, length),
+            (emoji, "2 validation errors detected: "
+             + constraint.format(v=emoji, path="targetTableName", c=short) + "; "
+             + constraint.format(v=emoji, path="targetTableName", c=pattern)),
+            ("a b", "1 validation error detected: "
+             + constraint.format(v="a b", path="targetTableName", c=pattern)),
+            (e * 64, "1 validation error detected: "
+             + constraint.format(v=e * 64, path="targetTableName", c=pattern)),
+        ):
+            cases.append(("RestoreTableFromBackup",
+                          {"TargetTableName": name, "BackupArn": missing}, expected))
+        # An absent or null TargetTableName is a missing member. Another JSON type is a
+        # SerializationException (measured 20 Nov 2026), and only its type is checked (#1012).
+        for body in ({"BackupArn": missing}, {"BackupArn": missing, "TargetTableName": None}):
+            cases.append(("RestoreTableFromBackup", body,
+                          "The parameter 'TableName' is required but was not present in the request"))
+        serialization = "SerializationException"
+        foreign = missing.replace(missing.split(":")[4], "111122223333", 1)
+        for target in (5, 5.5, True, False, {}, {"S": "a"}, [], ["a"]):
+            cases.append(("RestoreTableFromBackup",
+                          {"BackupArn": missing, "TargetTableName": target}, serialization))
+        for body in (
+            {"TargetTableName": 5},
+            {"BackupArn": "x", "TargetTableName": 5},
+            {"BackupArn": foreign, "TargetTableName": 5},
+            {"BackupArn": missing, "TargetTableName": 5, "BillingModeOverride": "X"},
+        ):
+            cases.append(("RestoreTableFromBackup", body, serialization))
+        # With a TargetTableName outside the pattern, an override member of another JSON
+        # kind and a BackupArn of another account are answered first, and any other
+        # override fault after the name (measured 20 Nov 2026, on 25 Nov 2026 for
+        # OnDemandThroughputOverride, and on 10 Dec 2026 for VectorIndexOverride and the
+        # entries of the index lists). The SerializationException texts differ (#1012).
+        denied = "Access is denied"
+        for members, name, expected in (
+            ({"BackupArn": foreign}, "a*", denied),
+            ({"BackupArn": foreign}, "a b", denied),
+            ({"BackupArn": foreign}, "t\x00x", denied),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [{}]}, "a*", denied),
+            ({"BackupArn": foreign, "VectorIndexOverride": 5}, "a*", serialization),
+            ({"BackupArn": foreign, "VectorIndexOverride": {}}, "a*", serialization),
+            ({"VectorIndexOverride": 5}, "a*", serialization),
+            ({"VectorIndexOverride": {}}, "a*", serialization),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [5]}, "a*", serialization),
+            ({"BackupArn": foreign, "LocalSecondaryIndexOverride": [5]}, "a*", serialization),
+            ({"BackupArn": foreign, "VectorIndexOverride": [5]}, "a*", serialization),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [None]}, "a*", denied),
+            ({"BackupArn": foreign, "LocalSecondaryIndexOverride": [[
+                "li", [{"AttributeName": "pk", "KeyType": "HASH"}], {"ProjectionType": "ALL"}]]},
+             "a*", serialization),
+            ({"BackupArn": foreign, "GlobalSecondaryIndexOverride": [{
+                "IndexName": "gi", "KeySchema": [{"AttributeName": "k", "KeyType": "FOO"}],
+                "Projection": {"ProjectionType": "ALL"}}, 5]}, "a*", serialization),
+            ({"GlobalSecondaryIndexOverride": [5]}, "a*", serialization),
+            ({"LocalSecondaryIndexOverride": [5]}, "a*", serialization),
+            ({"VectorIndexOverride": [5]}, "a*", serialization),
+            ({"GlobalSecondaryIndexOverride": {}}, "a*", serialization),
+            ({"GlobalSecondaryIndexOverride": {}}, "a b", serialization),
+            ({"LocalSecondaryIndexOverride": {}}, "a*", serialization),
+            ({"SSESpecificationOverride": 5}, "a*", serialization),
+            ({"ProvisionedThroughputOverride": "x"}, "a*", serialization),
+            ({"OnDemandThroughputOverride": 5}, "a*", serialization),
+            ({"BillingModeOverride": 5}, "a*", serialization),
+            ({"BillingModeOverride": "PAY"}, "a*", length),
+            ({"BillingModeOverride": "PROVISIONED"}, "a*", length),
+            ({"GlobalSecondaryIndexOverride": [{}]}, "a*", length),
+            ({"GlobalSecondaryIndexOverride": [{
+                "IndexName": "gi", "KeySchema": [{"AttributeName": "k", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "FOO"}}]}, "a*", length),
+            ({"ProvisionedThroughputOverride": {}}, "a*", length),
+            ({"ProvisionedThroughputOverride": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1}},
+             "a*", length),
+        ):
+            cases.append(("RestoreTableFromBackup",
+                          {"BackupArn": missing, **members, "TargetTableName": name}, expected))
         for operation, body, expected in cases:
             resp = _signed(operation, body)
             assert resp.status_code == 400, (operation, body, resp.text)
             code, message = _error(resp)
+            if expected == serialization:
+                assert code == serialization, (operation, body, resp.text)
+                continue
+            if expected == denied:
+                assert (code, message) == ("AccessDeniedException", denied), (body, resp.text)
+                continue
             assert code == "ValidationException", (operation, body, resp.text)
-            if _is_real_dynamodb():
+            if isinstance(expected, list):
+                # The names in order, one name's clauses as a set.
+                count = sum(len(failed) for _, _, failed in expected)
+                head, _, rest = message.partition(": ")
+                clauses = iter(rest.split("; "))
+                got = [{next(clauses, None) for _ in failed} for _, _, failed in expected]
+                want = [{constraint.format(v=v, path=p, c=c) for c in failed}
+                        for v, p, failed in expected]
+                assert (head, got, next(clauses, None)) == (
+                    f"{count} validation error{'s' if count > 1 else ''} detected", want, None,
+                ), (body, message)
+            elif _is_real_dynamodb() and " detected: " in expected:
                 # The clauses, their count, and the member path; the order of
                 # the two clauses on the service was not captured.
                 head, _, clauses = expected.partition(": ")
@@ -2328,8 +2590,7 @@ def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
             assert desc["BackupDetails"]["BackupArn"] == backup_arn, resolving
             assert desc["BackupDetails"]["BackupStatus"] == "AVAILABLE"
 
-        not_valid = "Invalid Request: BackupArn is not valid"
-        invalid_id = "Invalid Backup ARN"
+        not_valid, invalid_id = _ARN_NOT_VALID, _INVALID_BACKUP_ARN
         bad = [
             (f"{prefix}/{backup_id}\x00", not_valid),
             (f"{prefix}/{backup_id}\x07", not_valid),
@@ -2366,6 +2627,194 @@ def test_backup_arn_shapes_the_service_refuses_and_trims(dynamodb_client):
             client.describe_table(TableName=f"{source}-x")
     finally:
         _cleanup(client, backup_arn, source)
+
+
+# Whitespace around a BackupArn, measured on DynamoDB on 2026-11-21. Each
+# row below was sent at least twice, with the same answer each time. One
+# trailing line terminator (\n, \r\n, \r, U+0085, U+2028 or U+2029)
+# resolves on DescribeBackup and as an ExclusiveStartBackupArn; it is not sent
+# to DeleteBackup or RestoreTableFromBackup, which would act on the backup.
+# Other whitespace after the ARN, and any whitespace before it, is refused.
+# For a backup that does not exist, BackupNotFoundException names the ARN as
+# the request wrote it, its line terminator included.
+_ARN_NOT_VALID = "Invalid Request: BackupArn is not valid"
+_INVALID_BACKUP_ARN = "Invalid Backup ARN"
+_CURSOR_NOT_VALID = (
+    "Invalid Request: The supplied ExclusiveStartBackupArn is not a valid backup arn"
+)
+_NOT_FOUND = "Backup not found: "
+_RESOLVING_SUFFIXES = ["\n", "\r\n", "\r", "\u0085", "\u2028", "\u2029"]
+_REFUSED_SUFFIXES = [
+    "\n\n", "\r\n\r\n", "\n\r", "\r\r", " \n", "\n ", " ", "\t", "\x0c", "\x0b", "\u00a0",
+]
+_REFUSED_AROUND = [
+    (" ", ""), ("\t", ""), ("\n", ""), ("\r\n", ""), ("\x0c", ""), ("\x0b", ""),
+    ("\u00a0", ""), ("\n", "\n"),
+]
+
+
+def _whitespace_cases():
+    for suffix in _RESOLVING_SUFFIXES:
+        for op in ("DescribeBackup", "ListBackups"):
+            yield pytest.param(op, "", suffix, None, id=f"{op}-{suffix!r}")
+    for suffix in _REFUSED_SUFFIXES:
+        for op in ("DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"):
+            yield pytest.param(op, "", suffix, _ARN_NOT_VALID, id=f"{op}-{suffix!r}")
+        yield pytest.param(
+            "ListBackups", "", suffix, _CURSOR_NOT_VALID, id=f"ListBackups-{suffix!r}",
+            marks=pytest.mark.xfail(
+                not _is_real_dynamodb(), strict=True,
+                reason="ExtendDB answers the BackupArn text for a malformed cursor (#1315)",
+            ),
+        )
+    for prefix, suffix in _REFUSED_AROUND:
+        for op in ("DescribeBackup", "DeleteBackup", "RestoreTableFromBackup", "ListBackups"):
+            yield pytest.param(
+                op, prefix, suffix, _INVALID_BACKUP_ARN, id=f"{op}-{prefix!r}-{suffix!r}"
+            )
+    for suffix in ["", *_RESOLVING_SUFFIXES]:
+        for op in ("DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"):
+            yield pytest.param(op, "", suffix, _NOT_FOUND, id=f"{op}-missing-{suffix!r}")
+
+
+def _missing(backup_arn):
+    """The same ARN with another hex suffix in its backup id, which names no backup."""
+    return backup_arn[:-8] + ("1" * 8 if backup_arn.endswith("0" * 8) else "0" * 8)
+
+
+@pytest.fixture(scope="module")
+def whitespace_backup(dynamodb_client):
+    """A table and one AVAILABLE backup of it, shared by the whitespace cases:
+    a refused spelling changes nothing, and no resolving spelling is sent to
+    DeleteBackup or RestoreTableFromBackup."""
+    source = f"restore-arnspace-{uuid.uuid4().hex[:10]}"
+    backup_arn = None
+    try:
+        _simple_source(dynamodb_client, source)
+        backup_arn = _create_backup(dynamodb_client, source)
+        yield source, backup_arn
+    finally:
+        _cleanup(dynamodb_client, backup_arn, f"{source}-x", source)
+
+
+@pytest.mark.parametrize(("operation", "prefix", "suffix", "expected"), list(_whitespace_cases()))
+def test_backup_arn_whitespace_as_the_service_reads_it(
+    whitespace_backup, operation, prefix, suffix, expected
+):
+    source, backup_arn = whitespace_backup
+    if expected == _NOT_FOUND:
+        backup_arn = _missing(backup_arn)
+    spelled = prefix + backup_arn + suffix
+    if operation == "ListBackups":
+        body = {"TableName": source, "ExclusiveStartBackupArn": spelled}
+    else:
+        body = {"BackupArn": spelled}
+    if operation == "RestoreTableFromBackup":
+        body["TargetTableName"] = f"{source}-x"
+    resp = _signed(operation, body)
+    if expected is None:
+        assert resp.status_code == 200, (spelled, resp.text)
+    elif expected == _NOT_FOUND:
+        assert resp.status_code == 400, (spelled, resp.text)
+        assert _error(resp) == ("BackupNotFoundException", _NOT_FOUND + spelled), spelled
+    else:
+        assert resp.status_code == 400, (spelled, resp.text)
+        assert _error(resp) == ("ValidationException", expected), spelled
+
+
+# Which fault is answered first, and backup ids that are only whitespace or a
+# wildcard, measured on DynamoDB on 2026-12-08 in us-east-1 on a table and a
+# backup that did not exist. Each row was sent twice, with the same answer
+# each time. Every request here names a backup that does not exist.
+_BAD_TARGET_NAME = (
+    "1 validation error detected: Value 'bad name!' at 'targetTableName' failed to "
+    "satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+)
+# ExtendDB listed the enum values in another order than DynamoDB until #1838,
+# so a row with this text matches the message up to the list.
+_BAD_BACKUP_TYPE = (
+    "1 validation error detected: Value 'BAD' at 'backupType' failed to satisfy "
+    "constraint: Member must satisfy enum value set:"
+)
+# {other} is the missing backup's ARN in another account.
+_ID_CASES = [
+    ("RestoreTableFromBackup", " {arn}", {"TargetTableName": "bad name!"}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "\u00a0{arn}", {"TargetTableName": "bad name!"}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "\t{arn}", {"BillingModeOverride": "BAD"}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{arn} ", {"TargetTableName": "bad name!"}, _BAD_TARGET_NAME),
+    ("RestoreTableFromBackup", " {other}", {"TargetTableName": "bad name!"}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{prefix}/ ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/ ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/\t", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/\n\n", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/   ", {}, _ARN_NOT_VALID),
+    ("DescribeBackup", "{other_prefix}/ ", {}, ("AccessDeniedException", "Access is denied")),
+    ("DeleteBackup", "{prefix}/ ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/*", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/?", {}, _INVALID_BACKUP_ARN),
+    ("ListBackups", " {arn}", {"BackupType": "BAD"}, _BAD_BACKUP_TYPE),
+    ("ListBackups", "{prefix}/ ", {"BackupType": "BAD"}, _BAD_BACKUP_TYPE),
+    ("ListBackups", "{arn} ", {"BackupType": "BAD"}, _BAD_BACKUP_TYPE),
+    # DynamoDB counts a backup id as sent, with its line terminator (measured
+    # in us-east-1 in December 2026, each request twice). An id of one or two
+    # characters that ends in whitespace is "Invalid Backup ARN", and an id of
+    # three that ends in a line terminator is "not valid".
+    ("DescribeBackup", "{prefix}/1 ", {}, _INVALID_BACKUP_ARN),
+    ("DeleteBackup", "{prefix}/1 ", {}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{prefix}/1 ", {}, _INVALID_BACKUP_ARN),
+    ("ListBackups", "{prefix}/1 ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/a\t", {}, _INVALID_BACKUP_ARN),
+    ("DeleteBackup", "{prefix}/a\t", {}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{prefix}/a\t", {}, _INVALID_BACKUP_ARN),
+    ("ListBackups", "{prefix}/a\t", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/* ", {}, _INVALID_BACKUP_ARN),
+    ("DeleteBackup", "{prefix}/* ", {}, _INVALID_BACKUP_ARN),
+    ("RestoreTableFromBackup", "{prefix}/* ", {}, _INVALID_BACKUP_ARN),
+    ("ListBackups", "{prefix}/* ", {}, _INVALID_BACKUP_ARN),
+    ("DescribeBackup", "{prefix}/  \u0085", {}, _ARN_NOT_VALID),
+    ("DeleteBackup", "{prefix}/  \u0085", {}, _ARN_NOT_VALID),
+    ("RestoreTableFromBackup", "{prefix}/  \u0085", {}, _ARN_NOT_VALID),
+    ("DescribeBackup", "{prefix}/  \u2028", {}, _ARN_NOT_VALID),
+    ("DeleteBackup", "{prefix}/  \u2028", {}, _ARN_NOT_VALID),
+    ("RestoreTableFromBackup", "{prefix}/  \u2028", {}, _ARN_NOT_VALID),
+    ("RestoreTableFromBackup", "{prefix}/  \n", {}, _ARN_NOT_VALID),
+    ("RestoreTableFromBackup", "{prefix}/ \r\n", {}, _ARN_NOT_VALID),
+]
+
+
+@pytest.mark.parametrize(
+    ("operation", "template", "members", "expected"),
+    _ID_CASES,
+    ids=[f"{op}-{template!r}" for op, template, _, _ in _ID_CASES],
+)
+def test_the_first_fault_and_blank_backup_ids_as_the_service_answers(
+    whitespace_backup, operation, template, members, expected
+):
+    source, backup_arn = whitespace_backup
+    missing = _missing(backup_arn)
+    # The other account is 123456789012, as measured, unless that is the caller's.
+    parts = missing.split(":")
+    parts[4] = "111111111111" if parts[4] == "123456789012" else "123456789012"
+    other = ":".join(parts)
+    spelled = template.format(
+        arn=missing,
+        prefix=missing.rsplit("/", 1)[0],
+        other=other,
+        other_prefix=other.rsplit("/", 1)[0],
+    )
+    if operation == "ListBackups":
+        body = {"TableName": source, "ExclusiveStartBackupArn": spelled, **members}
+    else:
+        body = {"BackupArn": spelled, **members}
+    if operation == "RestoreTableFromBackup":
+        body.setdefault("TargetTableName", f"{source}-x")
+    resp = _signed(operation, body)
+    assert resp.status_code == 400, (spelled, resp.text)
+    kind, text = expected if isinstance(expected, tuple) else ("ValidationException", expected)
+    got_kind, got_text = _error(resp)
+    if text == _BAD_BACKUP_TYPE:
+        got_text = got_text[: len(text)]
+    assert (got_kind, got_text) == (kind, text), spelled
 
 
 def test_list_backups_cursor_and_time_range_are_checked(dynamodb_client):

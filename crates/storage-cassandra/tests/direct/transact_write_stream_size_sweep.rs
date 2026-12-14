@@ -48,7 +48,10 @@ async fn transacted_pair(
         token: &token,
         fingerprint: "fingerprint-sweep",
     };
-    engine.transact_write_items(&ops, Some(idempotency)).await
+    engine
+        .transact_write_items(&ops, Some(idempotency))
+        .await
+        .map(|_| ())
 }
 
 /// An insert, an overwrite and a two-op transaction each commit with their

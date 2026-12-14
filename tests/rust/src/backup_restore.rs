@@ -406,10 +406,12 @@ async fn enable_point_in_time_recovery_is_refused() {
         "unexpected error: {err:?}"
     );
 
-    // A missing table gets the same refusal: no table is read.
+    // A missing table is TableNotFoundException, as on the service: the
+    // table is looked up before an enable is refused.
+    let missing = format!("PITRMissing_{}", ts());
     let err = c
         .update_continuous_backups()
-        .table_name(format!("PITRMissing_{}", ts()))
+        .table_name(&missing)
         .point_in_time_recovery_specification(
             PointInTimeRecoverySpecification::builder()
                 .point_in_time_recovery_enabled(true)
@@ -420,8 +422,11 @@ async fn enable_point_in_time_recovery_is_refused() {
         .await
         .unwrap_err();
     assert_eq!(
-        (err_code(&err), err_msg(&err).as_str()),
-        (Some("ContinuousBackupsUnavailableException"), PITR_REFUSED),
+        (err_code(&err), err_msg(&err)),
+        (
+            Some("TableNotFoundException"),
+            format!("Table not found: {missing}")
+        ),
         "missing table: {err:?}"
     );
 
@@ -528,8 +533,8 @@ async fn restore_table_to_point_in_time_is_refused() {
     c.delete_table().table_name(&table).send().await.ok();
 }
 
-/// A describe and a disable look the table up. An enable and a restore are
-/// refused before any table is read (the two refusal tests above).
+/// A describe, a disable and an enable look the table up. A restore is
+/// refused before any table is read (the refusal test above).
 #[tokio::test]
 async fn point_in_time_recovery_operations_report_a_missing_table_as_table_not_found() {
     let c = client();
@@ -564,4 +569,18 @@ async fn point_in_time_recovery_operations_report_a_missing_table_as_table_not_f
         .await
         .unwrap_err();
     check("disable", err_code(&err), err_msg(&err));
+
+    let err = c
+        .update_continuous_backups()
+        .table_name(&missing)
+        .point_in_time_recovery_specification(
+            PointInTimeRecoverySpecification::builder()
+                .point_in_time_recovery_enabled(true)
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap_err();
+    check("enable", err_code(&err), err_msg(&err));
 }

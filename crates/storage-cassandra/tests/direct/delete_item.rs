@@ -726,7 +726,7 @@ async fn test_transaction_put_rejected_by_partition_max_delete_timestamp() {
                 reasons[0]
             );
         }
-        Ok(()) => {
+        Ok(_) => {
             panic!("Transaction should have been rejected due to partition_max_delete_timestamp")
         }
         Err(other) => panic!("Expected TransactionCanceled, got: {:?}", other),

@@ -54,6 +54,29 @@ pub fn new_stream_label() -> String {
     format_stream_label(time::OffsetDateTime::now_utc())
 }
 
+/// The instant a [`format_stream_label`] label names, as the epoch-seconds
+/// number `DescribeStream` renders in `CreationRequestDateTime` (measured on
+/// the service 2026-10-24: present on every stream, enabled or disabled). The
+/// label is the stream's creation instant to the millisecond, so no stored
+/// column is needed.
+///
+/// Two shapes are accepted: the 23-byte `YYYY-MM-DDThh:mm:ss.sss` this module
+/// writes, parsed by [`crate::stream_lineage::label_millis`], and the 19-byte
+/// `YYYY-MM-DDThh:mm:ss` that PostgreSQL wrote from v0.1.0, SQLite from v0.1.3
+/// and MongoDB from v0.1.4, each up to v0.1.13, which a stream enabled on
+/// those versions and never re-enabled still carries. The legacy shape names
+/// the instant with a `.000` fraction. `None` for any other shape.
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // epoch ms fit f64's 53-bit mantissa
+pub fn stream_label_creation_date_time(label: &str) -> Option<f64> {
+    let millis = if label.len() == 19 {
+        crate::stream_lineage::label_millis(&format!("{label}.000"))?
+    } else {
+        crate::stream_lineage::label_millis(label)?
+    };
+    Some(millis as f64 / 1000.0)
+}
+
 /// Returns an ARN for the specified `DynamoDB` stream.
 #[must_use]
 pub fn stream_arn(region: &str, account_id: &str, table_name: &str, stream_label: &str) -> String {
@@ -75,8 +98,15 @@ pub fn table_arn(region: &str, account_id: &str, table_name: &str) -> String {
 /// Parsing goes through [`extenddb_core::arn::parse`], the one parser shared
 /// with request validation and authorization, so a string the engine resolves
 /// to a stream is exactly a string authorization canonicalizes to the same
-/// stream. A missing `arn:` prefix, fewer than five fields, or a resource that
-/// is not `table/<name>/stream/<label>` is rejected.
+/// stream. The partition, service, region and account are not checked.
+///
+/// # Errors
+///
+/// `Validation` with `Invalid StreamArn` for a missing `arn:` prefix, fewer
+/// than five fields, or a resource that is not `table/<name>/stream/<label>`:
+/// the service's answer to such a `ListStreams` start ARN and to an empty
+/// `StreamArn` in `DescribeStream` and `GetShardIterator` (measured
+/// 2026-11-21).
 pub fn parse_stream_arn(arn: &str) -> Result<(String, String), StorageError> {
     match extenddb_core::arn::parse(arn) {
         Some(extenddb_core::arn::TableResource {
@@ -84,9 +114,7 @@ pub fn parse_stream_arn(arn: &str) -> Result<(String, String), StorageError> {
             sub: Some(extenddb_core::arn::SubResource::Stream(label)),
             ..
         }) => Ok((table, label)),
-        _ => Err(StorageError::Validation(format!(
-            "Invalid stream ARN format: {arn}"
-        ))),
+        _ => Err(StorageError::Validation("Invalid StreamArn".to_owned())),
     }
 }
 
@@ -134,8 +162,8 @@ pub fn shard_does_not_exist() -> StorageError {
 #[cfg(test)]
 mod stream_not_found_tests {
     use super::{
-        SHARD_DOES_NOT_EXIST, STREAM_DOES_NOT_EXIST, shard_does_not_exist, stream_does_not_exist,
-        stream_not_found,
+        SHARD_DOES_NOT_EXIST, STREAM_DOES_NOT_EXIST, parse_stream_arn, shard_does_not_exist,
+        stream_does_not_exist, stream_not_found,
     };
     use crate::error::StorageError;
 
@@ -146,6 +174,21 @@ mod stream_not_found_tests {
         match error {
             StorageError::TableNotFound(msg) => msg,
             other => panic!("expected TableNotFound, got {other:?}"),
+        }
+    }
+
+    /// The service's answer to a `ListStreams` start ARN that is not a stream
+    /// ARN (measured 2026-11-21): a table ARN, which parses, and a value that
+    /// does not. Which strings are stream ARNs is tested with the shared parser.
+    #[test]
+    fn a_value_that_is_not_a_stream_arn_is_invalid_stream_arn() {
+        for arn in ["arn:aws:dynamodb:us-east-1:111111111111:table/T", "x"] {
+            match parse_stream_arn(arn) {
+                Err(StorageError::Validation(msg)) => {
+                    assert_eq!(msg, "Invalid StreamArn", "{arn}");
+                }
+                other => panic!("{arn}: expected Validation, got {other:?}"),
+            }
         }
     }
 
@@ -215,5 +258,57 @@ mod stream_label_tests {
             format_stream_label(at((2026, 1, 2), (3, 4, 5, 500_000), 5)),
             "2026-01-01T22:04:05.500"
         );
+    }
+
+    /// `CreationRequestDateTime` is the label's instant, to the millisecond,
+    /// and round-trips through the formatter.
+    #[test]
+    fn creation_date_time_is_the_label_instant() {
+        use super::stream_label_creation_date_time;
+        assert_eq!(
+            stream_label_creation_date_time("1970-01-01T00:00:00.000"),
+            Some(0.0)
+        );
+        assert_eq!(
+            stream_label_creation_date_time("1970-01-01T00:00:01.748"),
+            Some(1.748)
+        );
+        // 2026-10-24T11:31:45.748Z, the label in the issue.
+        assert_eq!(
+            stream_label_creation_date_time("2026-10-24T11:31:45.748"),
+            Some(1_792_841_505.748)
+        );
+        // The 19-byte label that PostgreSQL, SQLite and MongoDB wrote up to
+        // v0.1.13 is the instant with a .000 fraction.
+        assert_eq!(
+            stream_label_creation_date_time("2026-07-04T10:20:30"),
+            Some(1_783_160_430.0)
+        );
+        // 2026-01-02T03:04:05.007 UTC, through the formatter.
+        let label = format_stream_label(at((2026, 1, 2), (3, 4, 5, 7_000), 0));
+        assert_eq!(
+            stream_label_creation_date_time(&label),
+            Some(1_767_323_045.007)
+        );
+    }
+
+    #[test]
+    fn creation_date_time_refuses_other_shapes() {
+        use super::stream_label_creation_date_time;
+        for bad in [
+            "",
+            "2026-10-24T11:31:4",
+            "2026-10-24T11:31:4S",
+            "2026-10-24T11:31:45.7480",
+            "2026-10-24T11:31:45.748Z",
+            "2026-10-24 11:31:45.748",
+            "2026-10-24 11:31:45",
+            "2026-13-24T11:31:45.748",
+            "2026-10-24T25:31:45.748",
+            "2026-1O-24T11:31:45.748",
+            "2026-10-24T11:31:45:748",
+        ] {
+            assert_eq!(stream_label_creation_date_time(bad), None, "{bad:?}");
+        }
     }
 }
