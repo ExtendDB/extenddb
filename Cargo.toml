@@ -85,7 +85,9 @@ extenddb-app = { path = "crates/app", version = "=1.1.0" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["unbounded_depth"] }
+# 1.0.129 added `Value::sort_all_objects`, which the transaction token hash
+# calls.
+serde_json = { version = "1.0.129", features = ["unbounded_depth"] }
 toml = "0.8"
 
 # Error handling

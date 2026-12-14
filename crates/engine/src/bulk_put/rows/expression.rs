@@ -129,9 +129,11 @@ fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
 
 /// Decode every entry of `ExpressionAttributeValues`.
 ///
-/// Entries are visited in key order (the raw map is sorted), so a record
-/// with two bad entries reports the lower key, as the single-item number
-/// check does for the same map.
+/// Entries are visited in the order of the raw map. In a build with
+/// `serde_json`'s `preserve_order` feature, which the server turns on, that
+/// is the order the record wrote them in, so a record with two bad entries
+/// reports the entry written first, as DynamoDB does (measured on
+/// 14 December 2026). In a build without the feature it is key order.
 ///
 /// # Errors
 ///

@@ -170,10 +170,10 @@ mod tests {
     /// Two Start requests that ask for the same work, written with their JSON
     /// members in a different order, with different whitespace, and with the
     /// OutputType set in a different order, hash to the same fingerprint;
-    /// changing any value changes it. Object member order on the wire is
-    /// normalised by the JSON parser before the canonical form is built, so
-    /// the OutputType set order is the ordering difference the canonical form
-    /// itself must absorb.
+    /// changing any value changes it. The parsed objects keep the written
+    /// member order (the engine's tests build `serde_json` with
+    /// `preserve_order`, as the server does), so the canonical form absorbs
+    /// both orders: it sorts the object keys and the OutputType set.
     #[test]
     fn member_order_and_whitespace_do_not_change_the_fingerprint() {
         let input_a: serde_json::Value = serde_json::from_str(

@@ -17,12 +17,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The members of one report record, declared in the service's order
-/// (`itemLocation`, `errorMessages`, `newImage`, `oldImage`). `serde_json`'s
-/// `Map` is a `BTreeMap`, so a `Value` serializes its keys sorted; the
-/// records travel as `Value` through the runner, so they are round-tripped
-/// through this struct at serialization time to restore the service order.
-/// Enabling `serde_json`'s `preserve_order` feature would reorder every map
-/// the workspace serializes, so it is not used.
+/// (`itemLocation`, `errorMessages`, `newImage`, `oldImage`). The records
+/// travel as `Value` through the runner. A `Value` keeps its keys in
+/// insertion order only with `serde_json`'s `preserve_order` feature, which
+/// the server turns on, and sorts them otherwise. So the records are
+/// round-tripped through this struct at serialization time to write the
+/// service order in every build.
 #[derive(Serialize, Deserialize)]
 struct OrderedReportRecord {
     #[serde(rename = "itemLocation")]
