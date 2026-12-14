@@ -29,6 +29,8 @@ The client, the tables and the helpers come from ``test_partiql_forms``.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from botocore.exceptions import ClientError
 
@@ -79,6 +81,17 @@ OPERAND_TYPE = (
     "Incorrect operand type for operator or function; operator or function: {}, operand type: {}"
 )
 DOCUMENT_PATH = "Operator or function requires a document path; operator or function: {}"
+TYPE_NAME_X = (
+    "Invalid attribute type name found; type: X, valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
+)
+# ExtendDB lists the valid types of a PartiQL statement in the order of a
+# classic expression, where the service lists them in another order (#1040).
+TYPE_LIST_ORDER = pytest.mark.xfail(
+    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
+    reason="#1040: the valid types are listed in the order of a classic expression",
+    raises=AssertionError,
+    strict=True,
+)
 
 
 @pytest.fixture(scope="module")
@@ -391,6 +404,32 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
             "DELETE FROM \"{t}\" WHERE pk = '{k}' AND b = begins_with(a) AND b = contains(a, a)",
             OPERAND_COUNT.format("begins_with", 1),
         ),
+        # So is an attribute_type predicate with a fault of its own, and a
+        # call with a fault of its own in an IN or BETWEEN that repeats its
+        # first operand (measured 2026-12-14).
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND attribute_type(a, 1) "
+            "AND b = contains(a, a)",
+            OPERAND_TYPE.format("attribute_type", "N"),
+        ),
+        pytest.param(
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND attribute_type(a, 'X') "
+            "AND b = contains(a, a)",
+            TYPE_NAME_X,
+            marks=TYPE_LIST_ORDER,
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND attribute_type(a, 1) AND d = d",
+            OPERAND_TYPE.format("attribute_type", "N"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b IN [b, attribute_exists(1)]",
+            DOCUMENT_PATH.format("attribute_exists"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b BETWEEN b AND begins_with(a)",
+            OPERAND_COUNT.format("begins_with", 1),
+        ),
         # A call with no fault of its own keeps the repeat after it.
         (
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = attribute_exists(a) "
@@ -481,6 +520,23 @@ BOOL_TRUE = [{"BOOL": True}]
         (
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = attribute_type(a, ?) "
             "AND b = contains(a, a)",
+            N_1,
+            OPERAND_TYPE.format("attribute_type", "N"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND attribute_type(a, ?) "
+            "AND b = contains(a, a)",
+            N_1,
+            OPERAND_TYPE.format("attribute_type", "N"),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND attribute_type(a, ?) "
+            "AND b = contains(a, a)",
+            BOOL_TRUE,
+            OPERAND_TYPE.format("attribute_type", "BOOL"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b IN [b, attribute_type(a, ?)]",
             N_1,
             OPERAND_TYPE.format("attribute_type", "N"),
         ),

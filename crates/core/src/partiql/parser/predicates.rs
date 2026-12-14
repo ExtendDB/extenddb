@@ -109,14 +109,16 @@ impl Parser {
     /// (measured 2026-12-13: `b = contains(a, a)`, `b IN [b, contains(a,
     /// a)]` and `c < contains(a, a)` name `contains`). A call with a fault
     /// of its own (see [`Parser::call_fault`]), taken as an operand or a
-    /// `begins_with` predicate, is refused for that fault, and like an
-    /// ordering operand it replaces a repeat written after it (measured
-    /// 2026-12-13: `begins_with(c, 1) AND d = d` and `c = begins_with(yy, 1)
-    /// AND b = begins_with(zz, zz)` name `begins_with` and N; measured
-    /// 2026-12-14: `begins_with(c, ?)` with an N or a BOOL parameter, `b =
-    /// attribute_exists(a, b)`, `b = attribute_exists(1)`, `b =
-    /// begins_with(a)`, `b = attribute_type(a, 1)` and `b = size(a, b)`
-    /// before `b = contains(a, a)` name their own fault).
+    /// `begins_with` or `attribute_type` predicate, is refused for that
+    /// fault, and like an ordering operand it replaces a repeat written
+    /// after it (measured 2026-12-13: `begins_with(c, 1) AND d = d` and `c =
+    /// begins_with(yy, 1) AND b = begins_with(zz, zz)` name `begins_with`
+    /// and N; measured 2026-12-14: `begins_with(c, ?)` with an N or a BOOL
+    /// parameter, `b = attribute_exists(a, b)`, `b = attribute_exists(1)`,
+    /// `b = begins_with(a)`, `b = attribute_type(a, 1)`, `b = size(a, b)`,
+    /// `attribute_type(a, 1)`, `attribute_type(a, 'X')` and `attribute_type(a,
+    /// ?)` with an N or a BOOL parameter before `b = contains(a, a)`, and
+    /// `attribute_type(a, 1) AND d = d`, name their own fault).
     pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
         if !self.in_where
             || self.found.distinct_operand.is_some()
@@ -151,6 +153,8 @@ impl Parser {
         if ordering_fault(expr, &types)
             || matches!(expr, WhereExpr::BeginsWith(first, prefix)
                 if self.call_fault("begins_with", &[first, prefix]))
+            || matches!(expr, WhereExpr::AttributeType(first, other)
+                if self.call_fault("attribute_type", &[first, other]))
         {
             self.found.ordering_fault_first = true;
             return;

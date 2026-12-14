@@ -411,6 +411,10 @@ fn a_call_with_a_fault_of_its_own_written_first_keeps_no_repeat() {
             None,
         ),
         ("b = size(a, b) AND b = contains(a, a)", none, None),
+        ("attribute_type(a, 1) AND b = contains(a, a)", none, None),
+        ("attribute_type(a, ?) AND b = contains(a, a)", &n[..], None),
+        ("attribute_type(a, 'X') AND b = contains(a, a)", none, None),
+        ("attribute_type(a, 1) AND d = d", none, None),
         ("b IN [attribute_exists(1), contains(a, a)]", none, None),
         ("n BETWEEN begins_with(a) AND contains(a, a)", none, None),
         (
