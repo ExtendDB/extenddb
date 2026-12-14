@@ -304,7 +304,14 @@ fn validate_create_table_definition_with(
     // The keySchema length, then the table's key schema against the
     // definitions and a name defined twice, all before the key schema shape
     // checks (measured 2026-10-26 and 2026-11-25; see key_definitions.rs).
+    // Beside an empty index list, a vector index with `Dimensions` 0 answers
+    // before an undefined table key (measured 2026-12-14). Its order against
+    // the keySchema length, a name defined twice, a repeated table key name
+    // and the key schema shape checks is not measured.
     validate_key_schema_size(input, limits.allow_multipart_table_keys)?;
+    if empty_index_list(input).is_some() {
+        vector_members::validate_vector_index_member_constraints(input)?;
+    }
     if !recorded {
         validate_definition_count(&input.key_schema, &input.attribute_definitions)?;
     }
@@ -375,44 +382,54 @@ fn validate_create_table_definition_with(
 /// DynamoDB checks the table, then an empty `LocalSecondaryIndexes` list,
 /// then the faults of the local secondary indexes, then an empty
 /// `GlobalSecondaryIndexes` list, then the faults of each GSI (measured
-/// 2026-11-18 and 2026-12-14). Each branch checks the member constraints of
-/// each vector index before the table and local index checks here, at the
-/// point where `gsi_throughput` checks them. The service answers them before
-/// that function's rule (measured 2026-12-09), and a table capacity of 0,
-/// also a member constraint, before an empty `GlobalSecondaryIndexes` list
-/// (measured 2026-12-14). Their order beside an empty list is not measured.
+/// 2026-11-18 and 2026-12-14). When [`empty_index_list`] names a list,
+/// `validate_create_table_definition_with` checks the member constraints of
+/// each vector index before the table's key schema against the definitions.
+/// Beside an empty list, the service answers a vector index with
+/// `Dimensions` 0 before an undefined table key (measured 2026-12-14). Its
+/// order against the other table key checks is not measured. A table
+/// capacity of 0, also a member constraint, comes before an empty
+/// `GlobalSecondaryIndexes` list (measured 2026-12-14).
 fn validate_index_lists_not_empty(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
-    let gsis = input.global_secondary_indexes.as_deref();
-    let member = if matches!(input.local_secondary_indexes.as_deref(), Some([])) {
-        // An empty GSI key schema keeps its answer from
-        // `validate_gsi_key_schemas`, as in `gsi_throughput`: the service
-        // reports it as a member constraint.
-        if gsis
-            .unwrap_or_default()
-            .iter()
-            .any(|g| g.key_schema.is_empty())
-        {
-            return Ok(());
+    let member = match empty_index_list(input) {
+        Some(member @ "LocalSecondaryIndexes") => {
+            validate_table_key_definitions(input)?;
+            member
         }
-        vector_members::validate_vector_index_member_constraints(input)?;
-        validate_table_key_definitions(input)?;
-        "LocalSecondaryIndexes"
-    } else if matches!(gsis, Some([])) {
-        vector_members::validate_vector_index_member_constraints(input)?;
-        validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
-        validate_unique_index_names(input)?;
-        "GlobalSecondaryIndexes"
-    } else {
-        return Ok(());
+        Some(member) => {
+            validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+            validate_unique_index_names(input)?;
+            member
+        }
+        None => return Ok(()),
     };
     Err(DynamoDbError::ValidationException(error_message(
         ErrorMessageKey::IndexListEmpty,
         &[member],
     )))
+}
+
+/// The index list member that [`validate_index_lists_not_empty`] refuses as
+/// an empty list, `LocalSecondaryIndexes` when both are empty, or `None`. An
+/// empty `LocalSecondaryIndexes` list beside a GSI with an empty key schema
+/// gives `None`: that key schema keeps its answer from
+/// `validate_gsi_key_schemas`, as in `gsi_throughput`, because the service
+/// reports it as a member constraint.
+fn empty_index_list(input: &CreateTableInput) -> Option<&'static str> {
+    let gsis = input.global_secondary_indexes.as_deref();
+    if matches!(input.local_secondary_indexes.as_deref(), Some([])) {
+        let empty_key_schema = gsis
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.key_schema.is_empty());
+        (!empty_key_schema).then_some("LocalSecondaryIndexes")
+    } else {
+        matches!(gsis, Some([])).then_some("GlobalSecondaryIndexes")
+    }
 }
 
 #[cfg(test)]
