@@ -174,7 +174,10 @@ pub fn validate_stored_vectors_kept(
 /// attribute of one of `vector_indexes`, whatever the item holds. DynamoDB
 /// answers the vector type, size or range error for such a value ahead of the
 /// condition and of evaluating the other actions, also when the value equals
-/// the stored one or the item does not exist (measured 2026-12-13).
+/// the stored one or the item does not exist (measured 2026-12-13). With
+/// values refused by more than one index, the first index in the order of
+/// `vector_indexes`, by index name, is reported, whatever the order of the
+/// actions (measured 2026-12-14 with three indexes).
 ///
 /// # Errors
 ///
@@ -184,21 +187,28 @@ pub fn validate_vector_literal_operands(
     maps: &ExpressionMaps,
     vector_indexes: &[VectorIndexKeyInfo],
 ) -> Result<(), DynamoDbError> {
-    for action in actions {
-        let UpdateAction::Set {
-            path,
-            value: Expr::Placeholder(placeholder),
-        } = action
-        else {
-            continue;
-        };
-        let ([element], Some(value)) = (path.as_slice(), maps.values.get(placeholder)) else {
-            continue;
-        };
-        let Ok(name) = resolve_element_name(element, maps) else {
-            continue;
-        };
-        for index in vector_indexes {
+    if vector_indexes.is_empty() {
+        return Ok(());
+    }
+    let assigned: Vec<(std::borrow::Cow<'_, str>, &AttributeValue)> = actions
+        .iter()
+        .filter_map(|action| {
+            let UpdateAction::Set {
+                path,
+                value: Expr::Placeholder(placeholder),
+            } = action
+            else {
+                return None;
+            };
+            let ([element], Some(value)) = (path.as_slice(), maps.values.get(placeholder)) else {
+                return None;
+            };
+            let name = resolve_element_name(element, maps).ok()?;
+            Some((name, value))
+        })
+        .collect();
+    for index in vector_indexes {
+        for (name, value) in &assigned {
             if index.vector_attribute_name == name.as_ref() {
                 super::vector_item::validate_vector_attribute(value, index)?;
             }

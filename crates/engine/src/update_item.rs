@@ -230,28 +230,25 @@ pub(crate) async fn handle_update_item_with(
         &key_info.attribute_definitions,
     )?;
 
-    // Amazon DynamoDB enforces the nesting-depth limit on EVERY
-    // ExpressionAttributeValue, condition-only placeholders included: a
-    // 32-level value referenced solely by a ConditionExpression answers the
-    // nesting ValidationException rather than evaluating the condition.
-    // An earlier measurement had condition-only values exempt, and some
-    // regions did behave that way; re-measured 2026-08-24, both us-east-1 and
-    // eu-west-2 apply the limit to the whole map, so the per-placeholder walk
-    // this replaced is gone. A 31-level value still passes and the condition
-    // evaluates normally.
+    // A value nested past 32 levels is refused first. A 32-level value is
+    // refused after the vector and secondary index key checks below
+    // (measured 2026-12-14).
     if let Some(values) = &input.expression_attribute_values {
-        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
+        values
+            .values()
+            .try_for_each(extenddb_core::validation::validate_expression_value_nesting_depth)?;
     }
 
     // Validate that no update action targets a key attribute (REQ-DATA-003)
     validate_no_key_updates(&actions, &key_info, &maps)?;
 
-    // A value placeholder assigned to a vector attribute is checked after the
-    // nesting limit and the key attributes and ahead of the secondary index
-    // keys and the condition, as DynamoDB checks it (measured 2026-12-13 and
-    // 2026-12-14). Every other vector or search-schema value exists only once
-    // the actions have been evaluated against the stored item, so
-    // `expression::apply_update_validated` checks the evaluated item instead.
+    // A value placeholder assigned to a vector attribute is checked after a
+    // value nested past 32 levels and the key attributes and ahead of the
+    // secondary index keys, a 32-level value and the condition, as DynamoDB
+    // checks it (measured 2026-12-13 and 2026-12-14). Every other vector or
+    // search-schema value exists only once the actions have been evaluated
+    // against the stored item, so `expression::apply_update_validated`
+    // checks the evaluated item instead.
     extenddb_core::validation::vector_stored::validate_vector_literal_operands(
         &actions,
         &maps,
@@ -280,6 +277,19 @@ pub(crate) async fn handle_update_item_with(
             &key_info.attribute_definitions,
             &maps,
         )?;
+    }
+
+    // Amazon DynamoDB enforces the nesting-depth limit on EVERY
+    // ExpressionAttributeValue, condition-only placeholders included: a
+    // 32-level value referenced solely by a ConditionExpression answers the
+    // nesting ValidationException rather than evaluating the condition.
+    // An earlier measurement had condition-only values exempt, and some
+    // regions did behave that way; re-measured 2026-08-24, both us-east-1 and
+    // eu-west-2 apply the limit to the whole map, so the per-placeholder walk
+    // this replaced is gone. A 31-level value still passes and the condition
+    // evaluates normally.
+    if let Some(values) = &input.expression_attribute_values {
+        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
     }
 
     let return_old = matches!(

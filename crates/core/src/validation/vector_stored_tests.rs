@@ -331,3 +331,32 @@ fn only_a_value_placeholder_for_the_vector_attribute_is_checked() {
     let actions = parse_update(&tokenize("SET emb = :s").expect("tokens")).expect("parse");
     validate_vector_literal_operands(&actions, &maps, &[]).expect("no index");
 }
+
+#[test]
+fn the_first_index_is_reported_whatever_the_order_of_the_actions() {
+    let first = VectorIndexKeyInfo {
+        index_name: "vaa".to_owned(),
+        dimensions: 2,
+        vector_attribute_name: "fmb".to_owned(),
+        ..index()
+    };
+    let indexes = [first, index()];
+    let maps = ExpressionMaps::new(
+        HashMap::new(),
+        HashMap::from([
+            ("s".to_owned(), AttributeValue::S("x".to_owned())),
+            ("short".to_owned(), AttributeValue::L(vec![n("1"), n("2")])),
+        ]),
+    );
+    for expression in ["SET emb = :short, fmb = :s", "SET fmb = :s, emb = :short"] {
+        let actions = parse_update(&tokenize(expression).expect("tokens")).expect("parse");
+        let err = validate_vector_literal_operands(&actions, &maps, &indexes)
+            .expect_err("two values that are not vectors");
+        assert_eq!(
+            err.message(),
+            "One or more parameter values were invalid. Invalid type for parameter fmb, \
+             Expected: 32-bit floating point number list IndexName: vaa",
+            "{expression}"
+        );
+    }
+}

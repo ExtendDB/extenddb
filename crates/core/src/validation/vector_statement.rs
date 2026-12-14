@@ -10,7 +10,10 @@
 //! errors, and an out-of-range component written as the number was given.
 //! Measured in us-east-1 on 14 Dec 2026, each request twice, in
 //! ExecuteStatement, BatchExecuteStatement and ExecuteTransaction, on a
-//! missing item, with a WHERE that fails and with one that passes.
+//! missing item, with a WHERE that fails and with one that passes. The
+//! engine gives this text as the error of ExecuteStatement and of a
+//! BatchExecuteStatement response, and as the message of the member's
+//! `ValidationError` cancellation reason in ExecuteTransaction.
 //!
 //! Pure synchronous Rust: no async, no I/O.
 

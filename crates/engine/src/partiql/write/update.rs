@@ -55,12 +55,12 @@ pub(super) async fn run_update(
             return Err(DynamoDbError::ValidationException(refusal.clone()));
         }
     }
+    if let Some(err) = vector_refusal(ctx, update, req, &parts).await? {
+        return Err(crate::partiql::bare_expression_error(err));
+    }
     if item_depth::sets_a_value_past_the_item_limit(update, &req.parameters)
         && let Some(err) = item_depth::unwritable_update_error(ctx, &parts, req).await
     {
-        return Err(crate::partiql::bare_expression_error(err));
-    }
-    if let Some(err) = vector_refusal(ctx, update, req, &parts).await? {
         return Err(crate::partiql::bare_expression_error(err));
     }
 
@@ -100,11 +100,11 @@ pub(super) async fn run_update(
 /// vector attribute, in the statement's words (see
 /// `statement_vector_refusal`). The statement is refused for a key
 /// attribute update and a secondary index key of the wrong type first, and
-/// the condition comes after. A value past the nesting limit is refused
-/// before this, with the parameters (measured 2026-12-14 in
-/// ExecuteStatement and BatchExecuteStatement, on a missing item and with a
-/// WHERE that fails or passes). `UpdateItem` checks the index key after the
-/// vector instead.
+/// the condition and the item nesting check come after. A parameter nested
+/// past 32 levels is refused before this, with the parameters; a 32-level
+/// parameter, which only makes the item too deep, gets this refusal
+/// (measured 2026-12-14 in ExecuteStatement and BatchExecuteStatement, on a
+/// missing item and with a WHERE that fails or passes). `UpdateItem` checks the index key after the vector instead.
 ///
 /// # Errors
 ///
@@ -128,32 +128,36 @@ async fn vector_refusal(
         .map(|earlier| earlier.unwrap_or(vector)))
 }
 
-/// The first value `update` assigns to the vector attribute of an index of
-/// `key_info` that the index does not accept: the refusal `UpdateItem` and
-/// `TransactWriteItems` give the value, and the refusal in the statement's
-/// words (see `statement_vector_refusal`).
+/// The value `update` assigns to the vector attribute of an index of
+/// `key_info` that the index does not accept, for the first such index in
+/// the order of `key_info`, whatever the order of the actions: the refusal
+/// `UpdateItem` and `TransactWriteItems` give the value, and the refusal in
+/// the statement's words (see `statement_vector_refusal`).
 pub(crate) fn vector_value_refusal(
     update: &UpdateStatement,
     req: &SingleRequest,
     key_info: &TableKeyInfo,
 ) -> Option<(DynamoDbError, DynamoDbError)> {
-    update.sets.iter().find_map(|action| {
-        if !action.path.steps.is_empty() {
-            return None;
-        }
-        let (value, given) = match &action.value {
-            Operand::Literal(value) => (value, None),
-            Operand::Parameter(i) => (req.parameters.get(*i)?, req.given_parameters.get(*i)),
-            _ => return None,
-        };
-        key_info
-            .vector_indexes
+    let assigned: Vec<(&str, &AttributeValue, Option<&Value>)> = update
+        .sets
+        .iter()
+        .filter(|action| action.path.steps.is_empty())
+        .filter_map(|action| {
+            let (value, given) = match &action.value {
+                Operand::Literal(value) => (value, None),
+                Operand::Parameter(i) => (req.parameters.get(*i)?, req.given_parameters.get(*i)),
+                _ => return None,
+            };
+            Some((action.path.root.as_str(), value, given))
+        })
+        .collect();
+    key_info.vector_indexes.iter().find_map(|index| {
+        assigned
             .iter()
-            .filter(|index| index.vector_attribute_name == action.path.root)
-            .find_map(|index| {
+            .filter(|(root, ..)| index.vector_attribute_name == *root)
+            .find_map(|&(root, value, given)| {
                 let statement = statement_vector_refusal(value, given, index)?;
-                let item =
-                    extenddb_core::types::Item::from([(action.path.root.clone(), value.clone())]);
+                let item = extenddb_core::types::Item::from([(root.to_owned(), value.clone())]);
                 let classic = extenddb_core::validation::validate_vector_write(
                     &item,
                     std::slice::from_ref(index),

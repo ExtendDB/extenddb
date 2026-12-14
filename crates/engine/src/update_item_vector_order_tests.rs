@@ -10,7 +10,10 @@
 //! string `:s` answers the key-attribute refusal, and so does
 //! `SET pk = :p, emb = :s`; a 33-level value beside it answers the nesting
 //! refusal; a string for the number key of a secondary index beside it, in
-//! either order, and a failing condition answer the vector error.
+//! either order, and a failing condition answer the vector error. A 32-level
+//! value beside the string answers the vector error, beside a string for the
+//! index key the index key error, and beside a key attribute update the key
+//! attribute refusal, in either order.
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -22,6 +25,8 @@ use crate::test_context::catalog_context;
 
 const TYPE_ERROR: &str = "One or more parameter values were invalid. Invalid type for parameter \
                           emb, Expected: 32-bit floating point number list IndexName: vix";
+const INDEX_KEY_ERROR: &str = "One or more parameter values were invalid: Type mismatch for Index \
+                               Key g Expected: N Actual: S IndexName: gix";
 const KEY_ERROR: &str = "One or more parameter values were invalid: Cannot update attribute pk. \
                          This attribute is part of the key";
 
@@ -136,5 +141,27 @@ async fn the_vector_check_comes_before_an_index_key_and_the_condition() {
         }
         let values = json!({":s": not_a_vector(), ":nope": {"S": "nope"}});
         assert_eq!(refusal(&ctx, pk, "SET emb = :s", values).await, TYPE_ERROR);
+    }
+}
+
+#[tokio::test]
+async fn a_32_level_value_is_refused_after_the_vector_and_an_index_key() {
+    let dir = TempDir::new().unwrap();
+    let ctx = catalog_context(&dir).await;
+    table(&ctx).await;
+    for pk in ["v", "missing"] {
+        let values = json!({":s": not_a_vector(), ":d": deep(32)});
+        assert_eq!(
+            refusal(&ctx, pk, "SET emb = :s, d = :d", values).await,
+            TYPE_ERROR
+        );
+        for expression in ["SET g = :n, d = :d", "SET d = :d, g = :n"] {
+            let values = json!({":n": {"S": "str"}, ":d": deep(32)});
+            assert_eq!(refusal(&ctx, pk, expression, values).await, INDEX_KEY_ERROR);
+        }
+        for expression in ["SET pk = :p, d = :d", "SET d = :d, pk = :p"] {
+            let values = json!({":p": {"S": "q"}, ":d": deep(32)});
+            assert_eq!(refusal(&ctx, pk, expression, values).await, KEY_ERROR);
+        }
     }
 }
