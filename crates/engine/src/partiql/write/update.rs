@@ -98,9 +98,10 @@ pub(super) async fn run_update(
 
 /// The refusal of an `UPDATE` that assigns a value that is not a vector to a
 /// vector attribute, in the statement's words (see
-/// `statement_vector_refusal`). The statement is refused for the
-/// nesting limit, a key attribute update and a secondary index key of the
-/// wrong type first, and the condition comes after (measured 2026-12-14 in
+/// `statement_vector_refusal`). The statement is refused for a key
+/// attribute update and a secondary index key of the wrong type first, and
+/// the condition comes after. A value past the nesting limit is refused
+/// before this, with the parameters (measured 2026-12-14 in
 /// ExecuteStatement and BatchExecuteStatement, on a missing item and with a
 /// WHERE that fails or passes). `UpdateItem` checks the index key after the
 /// vector instead.
@@ -136,17 +137,9 @@ async fn vector_refusal(
         return Ok(None);
     };
     // A request that does not read back is answered by the update below.
-    let Ok((_, maps)) = request_actions(&ctx.limits, parts) else {
-        return Ok(None);
-    };
-    if let Err(nesting) =
-        extenddb_core::validation::validate_attribute_values_nesting_depth(maps.values.values())
-    {
-        return Ok(Some(nesting));
-    }
-    Ok(Some(
-        update_refusal(&ctx.limits, parts, &key_info)?.unwrap_or(vector),
-    ))
+    Ok(update_refusal(&ctx.limits, parts, &key_info)
+        .ok()
+        .map(|earlier| earlier.unwrap_or(vector)))
 }
 
 /// The refusal of an `UPDATE` that changes an item whose stored vector
