@@ -286,6 +286,43 @@ fn manage_logs_the_warning_on_stderr_and_not_on_stdout() {
     );
 }
 
+/// Only the warning moves to stderr: `destroy` (refused without `--yes`)
+/// still logs its other events, such as the backend line, on stdout.
+#[test]
+fn destroy_logs_its_other_events_on_stdout_and_the_warning_on_stderr() {
+    let dir = Dir::new("destroy-warning");
+    let config = dir.0.join("extenddb.toml");
+    let cs = "postgresql://u:PW@h.invalid/d?connect_timeout=5";
+    std::fs::write(
+        &config,
+        format!("[storage.postgres]\nconnection_string = {cs:?}\n"),
+    )
+    .unwrap();
+    let output = extenddb(&dir.0)
+        .args(["destroy", "--pg-user", "postgres", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(!output.status.success(), "destroy ran without --yes");
+    let backend = "extenddb_storage::bootstrapper";
+    assert_eq!(
+        stdout.lines().filter(|l| l.contains(backend)).count(),
+        1,
+        "{stdout}"
+    );
+    assert!(!stderr.contains(backend), "{stderr}");
+    assert!(!stdout.contains(UNREAD), "{stdout}");
+    assert_eq!(
+        stderr.lines().filter(|l| l.contains(UNREAD)).count(),
+        1,
+        "{stderr}"
+    );
+}
+
 #[test]
 fn migrate_does_not_show_a_string_of_neither_form_from_the_environment() {
     assert_eq!(catalog_line(SECRET, true), "***");

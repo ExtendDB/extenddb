@@ -183,14 +183,39 @@ mod tests {
         unread_parameters_warning(conn, CONFIGURED)
     }
 
-    /// The warning's target is this module's path, which
-    /// `extenddb_server::log_filter::UNREAD_PARAMETER_TARGET` names so that
-    /// the commands write the warning to stderr.
+    /// Records the target of each event it is given.
+    struct Targets(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Targets {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let target = event.metadata().target().to_owned();
+            self.0.lock().unwrap().push(target);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The warning is logged under the target that
+    /// `extenddb_server::log_filter::UNREAD_PARAMETER_TARGET` names, so the
+    /// commands write it to stderr.
     #[test]
-    fn the_warning_target_is_the_module_path() {
+    fn the_warning_is_logged_under_the_target_the_stderr_writer_matches() {
+        let targets = std::sync::Arc::default();
+        let subscriber = Targets(std::sync::Arc::clone(&targets));
+        tracing::subscriber::with_default(subscriber, || {
+            super::warn_once("postgresql://u@h/d?connect_timeout=5", "target test string");
+        });
         assert_eq!(
-            module_path!(),
-            "extenddb_storage_postgres::unread_parameters::tests"
+            *targets.lock().unwrap(),
+            ["extenddb_storage_postgres::unread_parameters"]
         );
     }
 
