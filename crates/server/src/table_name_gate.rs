@@ -125,10 +125,10 @@ pub(crate) fn check_table_name_chars(
 ) -> Result<(), DynamoDbError> {
     match operation {
         "BatchGetItem" | "BatchWriteItem" => check_request_items_keys(operation, input, account_id),
-        "TransactGetItems" => check_transact_items(input, &["Get"], false),
+        "TransactGetItems" => check_transact_items(input, &["Get"], false, account_id),
         "TransactWriteItems" => {
             let subs = ["Put", "Delete", "Update", "ConditionCheck"];
-            check_transact_items(input, &subs, true).or_else(|e| {
+            check_transact_items(input, &subs, true, account_id).or_else(|e| {
                 transact_member_bound(input, &subs)?;
                 Err(e)
             })
@@ -346,8 +346,11 @@ fn bare_names_error(names: &[(&str, String)]) -> DynamoDbError {
 /// `Table/`, `global-table/`) is always refused with the map-key text, as on
 /// main, whatever its account. A `BatchWriteItem` key whose table segment
 /// has a bad length is passed on in the same way when its account is not the
-/// caller's, and refused when it is (measured 2026-12-13, five times each);
-/// the empty table segment, which `arn::parse` does not read, is refused.
+/// caller's (measured 2026-12-13, five times each); the empty table segment,
+/// which `arn::parse` does not read, is refused there. In the caller's
+/// account, a key whose table segment has a bad length and is inside the
+/// pattern goes on to the engine handlers in both operations
+/// (`arn_gate::length_left_to_engine`).
 fn check_request_items_keys(
     operation: &str,
     input: &Value,
@@ -361,17 +364,21 @@ fn check_request_items_keys(
             continue;
         }
         if key.starts_with("arn:") {
+            if arn_gate::length_left_to_engine(key, account_id) {
+                continue;
+            }
             let refused = match arn_gate::table_arn_fault(key, false) {
                 None => false,
                 // Only a table ARN that `arn::parse` reads goes on to the
                 // cross-account answer; a key of another resource type
                 // (`backup/`, `Table/`, `global-table/`) keeps this refusal.
-                Some(
-                    arn_gate::ArnFault::Account
-                    | arn_gate::ArnFault::ShortTable
-                    | arn_gate::ArnFault::LongTable,
-                ) if operation == "BatchWriteItem" => extenddb_core::arn::parse(key)
-                    .is_none_or(|res| res.account == account_id || res.account.contains('\u{0}')),
+                Some(arn_gate::ArnFault::Account | arn_gate::ArnFault::Length(_))
+                    if operation == "BatchWriteItem" =>
+                {
+                    extenddb_core::arn::parse(key).is_none_or(|res| {
+                        res.account == account_id || res.account.contains('\u{0}')
+                    })
+                }
                 Some(_) => true,
             };
             if refused {
@@ -392,11 +399,14 @@ fn check_request_items_keys(
 /// The list ends at that ARN. The service also lists the ARN's fault and the
 /// later actions' faults (measured 2026-11-25), and this check leaves them
 /// out. Names of a bad length alone are left to the engine, which checks them
-/// after the request is read.
+/// after the request is read. With `list_lengths`, so is a table ARN in the
+/// caller's account `account_id` whose table segment has a bad length and is
+/// inside the pattern (`arn_gate::length_left_to_engine`).
 fn check_transact_items(
     input: &Value,
     subs: &[&str],
     list_lengths: bool,
+    account_id: &str,
 ) -> Result<(), DynamoDbError> {
     let Some(items) = input.get("TransactItems").and_then(Value::as_array) else {
         return Ok(());
@@ -417,6 +427,9 @@ fn check_transact_items(
             }
             let location = transact_name_location(i, sub);
             if name.starts_with("arn:") {
+                if list_lengths && arn_gate::length_left_to_engine(name, account_id) {
+                    continue;
+                }
                 if let Err(e) = arn_gate::check_transact_member_arn(name, &location) {
                     return Err(if outside { bare_names_error(&names) } else { e });
                 }
@@ -1043,33 +1056,43 @@ mod tests {
     /// empty or a malformed account goes on to the cross-account answer,
     /// `Access is denied`. A key counts its table segment in UTF-8 bytes: 85
     /// U+1F600 are 340 bytes and 170 UTF-16 code units (measured in the review
-    /// of 2026-12-14 with `BatchWriteItem`).
+    /// of 2026-12-14 with `BatchWriteItem`). In the caller's account both
+    /// operations answer the counts and the single-account rule first
+    /// (measured in the review of 2026-12-14), so the gate passes a key whose
+    /// table segment is inside the pattern on to the engine handlers, which
+    /// give the map-key text.
     #[test]
     fn batch_keys_with_a_table_segment_of_a_bad_length() {
         let long = "x".repeat(256);
         let emoji = "\u{1F600}".repeat(85);
-        // (account, table segment, refused by BatchWriteItem)
+        // (account, table segment, refused here by BatchGetItem, by BatchWriteItem)
         let rows = [
-            ("111122223333", emoji.as_str(), false),
-            ("123456789012", "ab", true),
-            ("123456789012", long.as_str(), true),
-            ("123456789012", "", true),
-            ("111122223333", "ab", false),
-            ("111122223333", long.as_str(), false),
-            ("12345", "ab", false),
-            ("12345", long.as_str(), false),
-            ("", "ab", false),
-            ("", long.as_str(), false),
+            ("111122223333", emoji.as_str(), true, false),
+            ("123456789012", "ab", false, false),
+            ("123456789012", long.as_str(), false, false),
+            ("123456789012", "", false, false),
+            ("123456789012", "a*", true, true),
+            ("123456789012", "a\u{0}", true, true),
+            ("111122223333", "ab", true, false),
+            ("111122223333", long.as_str(), true, false),
+            ("12345", "ab", true, false),
+            ("12345", long.as_str(), true, false),
+            ("", "ab", true, false),
+            ("", long.as_str(), true, false),
         ];
-        for (account, segment, write_refused) in rows {
+        for (account, segment, get_refused, write_refused) in rows {
             let key = format!("arn:aws:dynamodb:us-east-1:{account}:table/{segment}");
             let refused = Some(one(&key, "requestItems", arn_gate::MAP_KEYS_ARN));
             let input = json!({ "RequestItems": { key.as_str(): {} } });
-            assert_eq!(message("BatchGetItem", input.clone()), refused, "{key}");
+            assert_eq!(
+                message("BatchGetItem", input.clone()),
+                refused.clone().filter(|_| get_refused),
+                "{key:?}"
+            );
             assert_eq!(
                 message("BatchWriteItem", input),
                 refused.filter(|_| write_refused),
-                "{key}"
+                "{key:?}"
             );
         }
     }

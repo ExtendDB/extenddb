@@ -37,6 +37,16 @@
 //! length sentence, where the service names the region or gives the frame
 //! (measured in the review of 2026-12-14, #794).
 //!
+//! In `BatchGetItem`, `BatchWriteItem` and `TransactWriteItems`, a
+//! `RequestItems` key or a member's `TableName` in the caller's account whose
+//! table segment has a bad length and is inside the pattern is passed on too
+//! ([`length_left_to_engine`]). The engine handlers answer its length after
+//! the counts of keys and write requests, the `ClientRequestToken` and the
+//! single-account rule, as the service does (measured in the review of
+//! 2026-12-14). `Query` and `Scan` have no length step of their own (#1056),
+//! so the gate answers the length there ahead of a `Limit` of 0, which the
+//! service answers first.
+//!
 //! The control-plane operations in [`CONTROL_PLANE`] check the account first
 //! (measured 2026-11-07): an ARN whose account segment is not the caller's
 //! gets the cross-account answer, whatever its shape, vendor or region.
@@ -60,8 +70,10 @@
 //! with a bad table segment, and a tag operation's table `ResourceArn` with a
 //! bad table segment. Each has its own sentence below.
 
-use extenddb_core::arn::{SubResource, fields, parse};
+use extenddb_core::arn::{ArnFields, SubResource, fields, parse};
 use extenddb_core::error::DynamoDbError;
+pub(crate) use extenddb_core::validation::table_name_length::MAP_KEYS_ARN;
+use extenddb_core::validation::table_name_length::arn_length_clause;
 
 pub(crate) const PATTERN: &str = "[a-zA-Z0-9_.-]+";
 
@@ -91,14 +103,6 @@ const FRAME: &str = "Valid ARN format is \
     where Resource name must have length less than or equal to 255, \
     Resource name must have length greater than or equal to 3, \
     Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
-
-/// The `RequestItems` map-key constraint list for a key that is an ARN.
-pub(crate) const MAP_KEYS_ARN: &str = "Map keys must satisfy constraint: \
-    [Valid resource name or resource arn must be given. Valid resource arn format is \
-    'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', \
-    where Resource name must have length less than or equal to 255, \
-    Resource name must have length greater than or equal to 3, \
-    Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]";
 
 pub(crate) fn in_pattern(name: &str) -> bool {
     name.chars()
@@ -137,10 +141,9 @@ pub(crate) enum ArnFault {
     Vendor,
     /// A region segment that carries a character outside `[a-z0-9-]`.
     Region,
-    /// A table segment shorter than 3, the empty one included.
-    ShortTable,
-    /// A table segment longer than 255.
-    LongTable,
+    /// A table segment shorter than 3, the empty one included, or longer
+    /// than 255, with the clause of `arn_length_clause` for it.
+    Length(&'static str),
     /// A table segment that fails the pattern.
     TableSegment,
     /// An account segment that is not 12 ASCII digits, the empty one included.
@@ -169,17 +172,11 @@ pub(crate) fn table_arn_fault(arn: &str, control_plane: bool) -> Option<ArnFault
     if !region_chars_ok(f.region) {
         return Some(ArnFault::Region);
     }
-    let length = if control_plane {
-        table.encode_utf16().count()
-    } else {
-        table.len()
-    };
-    match length {
-        3..=255 => {}
+    match arn_length_clause(&table, control_plane) {
+        None => {}
         // An empty account comes before the length (measured 2026-12-13).
-        _ if f.account.is_empty() => return Some(ArnFault::Account),
-        ..3 => return Some(ArnFault::ShortTable),
-        _ => return Some(ArnFault::LongTable),
+        Some(_) if f.account.is_empty() => return Some(ArnFault::Account),
+        Some(clause) => return Some(ArnFault::Length(clause)),
     }
     if !in_pattern(&table) {
         return Some(ArnFault::TableSegment);
@@ -233,8 +230,7 @@ fn arn_constraint(fault: ArnFault) -> &'static str {
         ArnFault::ResourceType => "Invalid resource type",
         ArnFault::Vendor => "Invalid vendor code",
         ArnFault::Region => "Invalid AWS region",
-        ArnFault::ShortTable => "Table name of ARN must have length greater than or equal to 3",
-        ArnFault::LongTable => "Table name of ARN must have length less than or equal to 255",
+        ArnFault::Length(clause) => clause,
         ArnFault::TableSegment => {
             "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
@@ -268,14 +264,10 @@ pub(crate) fn check_table_name_arn(
     let Some(fault) = table_arn_fault(arn, control_plane) else {
         return Ok(());
     };
-    // Only a table segment inside the pattern goes on, so no name outside it
-    // reaches a lookup.
-    if matches!(fault, ArnFault::ShortTable | ArnFault::LongTable)
+    if matches!(fault, ArnFault::Length(_))
         && matches!(operation, "CreateBackup" | "ListBackups")
         && fields(arn).is_some_and(|f| {
-            !f.region.is_empty()
-                && f.region != region
-                && f.resource.strip_prefix("table/").is_some_and(in_pattern)
+            !f.region.is_empty() && f.region != region && table_segment_in_pattern(&f)
         })
     {
         return Ok(());
@@ -294,6 +286,22 @@ pub(crate) fn check_table_name_arn(
         }
     }
     Err(one_error(arn, "tableName", arn_constraint(fault)))
+}
+
+/// True when the table segment of `f` is inside the pattern, the empty one
+/// included. The gate passes a length fault on only for such a segment, so
+/// no name outside the pattern reaches a lookup.
+fn table_segment_in_pattern(f: &ArnFields<'_>) -> bool {
+    f.resource.strip_prefix("table/").is_some_and(in_pattern)
+}
+
+/// True for an ARN in `account_id` whose first fault on the item operations
+/// is the length of its table segment, inside the pattern. The gate passes
+/// such a `RequestItems` key or `TransactWriteItems` member on to the engine
+/// handlers (see the module docs).
+pub(crate) fn length_left_to_engine(arn: &str, account_id: &str) -> bool {
+    matches!(table_arn_fault(arn, false), Some(ArnFault::Length(_)))
+        && fields(arn).is_some_and(|f| f.account == account_id && table_segment_in_pattern(&f))
 }
 
 /// A `TransactItems` member's `TableName` that is an ARN, at `location`
