@@ -34,12 +34,13 @@ function append(file, values) {
 // Each request, its body included, gets 10 minutes: a registry that stalls
 // fails the step then, not at the job's timeout. A package of about 22 MB
 // needs 0.04 MB/s to arrive in that time.
-async function get(url) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(600000) }).catch((err) => {
+async function get(url, read) {
+  const fail = (err) => {
     throw new Error(`GET ${url} failed: ${err.cause?.code ?? err.message}`);
-  });
+  };
+  const res = await fetch(url, { signal: AbortSignal.timeout(600000) }).catch(fail);
   if (!res.ok) throw new Error(`GET ${url} answered HTTP ${res.status}`);
-  return res;
+  return read(res).catch(fail);
 }
 
 // The file `name` from an uncompressed ustar archive, the format of npm packages.
@@ -68,8 +69,8 @@ async function download() {
         `${platforms.join(", ")}. Set the binary input to an extenddb ${version} dev binary.`
     );
   }
-  const meta = await (await get(`https://registry.npmjs.org/${pkg.replaceAll("/", "%2f")}/${version}`)).json();
-  const tarball = Buffer.from(await (await get(meta.dist.tarball)).arrayBuffer());
+  const meta = await get(`https://registry.npmjs.org/${pkg.replaceAll("/", "%2f")}/${version}`, (r) => r.json());
+  const tarball = Buffer.from(await get(meta.dist.tarball, (r) => r.arrayBuffer()));
   const sha512 = `sha512-${crypto.createHash("sha512").update(tarball).digest("base64")}`;
   if (sha512 !== meta.dist.integrity) {
     throw new Error(`${meta.dist.tarball} has ${sha512}, and the registry gives ${meta.dist.integrity}`);
