@@ -448,6 +448,33 @@ fn a_call_with_a_fault_of_its_own_written_first_keeps_no_repeat() {
 }
 
 #[test]
+fn a_transaction_member_is_refused_for_a_call_with_a_fault_of_its_own() {
+    // Measured 2026-12-14: ExecuteTransaction refuses the member for the
+    // call. ExecuteStatement and BatchExecuteStatement leave the call to the
+    // checks of the condition, so their parse passes.
+    for (condition, fault) in [
+        (
+            "b = attribute_exists(1) AND b = contains(a, a)",
+            "Operator or function requires a document path; operator or function: \
+             attribute_exists",
+        ),
+        (
+            "begins_with(c, 1) AND b = contains(a, a)",
+            "Incorrect operand type for operator or function; operator or function: \
+             begins_with, operand type: N",
+        ),
+    ] {
+        let sql = format!("UPDATE \"tbl\" SET c = 1 WHERE pk = 'w' AND {condition}");
+        assert_eq!(
+            parse_for_request(&sql, &[]).unwrap_err().message,
+            fault,
+            "{condition}"
+        );
+        assert!(request(&sql).is_ok(), "{condition}");
+    }
+}
+
+#[test]
 fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
     let bool_parameter = [AttributeValue::Bool(true)];
     // The refused operand is written at or before the repeat: it is the

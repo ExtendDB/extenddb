@@ -585,6 +585,47 @@ def test_a_prefix_parameter_written_before_a_repeat_in_a_batch(dynamodb_client, 
     assert _get(dynamodb_client, htable, "fp-b") == item
 
 
+# In ExecuteTransaction a call with a fault of its own is refused in the
+# position of its member, ahead of a repeat in a later member (measured
+# 2026-12-14). Each condition is the WHERE of one UPDATE member.
+@pytest.mark.parametrize(
+    ("conditions", "message"),
+    [
+        (
+            ["b = attribute_exists(1)", "b = contains(a, a)"],
+            DOCUMENT_PATH.format("attribute_exists"),
+        ),
+        (
+            ["b = contains(a, a)", "b = attribute_exists(1)"],
+            REPEAT.format("contains", "[a]"),
+        ),
+        (["b = attribute_exists(1)"], DOCUMENT_PATH.format("attribute_exists")),
+        (["begins_with(c, 1)", "b = contains(a, a)"], BEGINS_WITH_N),
+        (
+            ["b = attribute_exists(1) AND b = contains(a, a)"],
+            DOCUMENT_PATH.format("attribute_exists"),
+        ),
+    ],
+)
+def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
+    dynamodb_client, htable, conditions, message
+):
+    items = [{"pk": {"S": pk}, **REPEAT_ITEM} for pk in ("ft-w", "ft-v")]
+    for item in items:
+        dynamodb_client.put_item(TableName=htable, Item=item)
+    statements = [
+        {"Statement": f"UPDATE \"{htable}\" SET c = 1 WHERE pk = '{item['pk']['S']}' AND {where}"}
+        for item, where in zip(items, conditions)
+    ]
+    error = _txn_refusal(dynamodb_client, statements)["Error"]
+    assert (error["Code"], error["Message"]) == (
+        "ValidationException",
+        "Validation failed in TransactStatements[0]: " + message,
+    )
+    for item in items:
+        assert _get(dynamodb_client, htable, item["pk"]["S"]) == item
+
+
 @pytest.fixture(scope="module")
 def fktable(dynamodb_client, ctable):
     """ctable holding fk-p/s1 with a true b, and fk-p/s2 and fk-p/s3 with a false b."""

@@ -223,6 +223,8 @@ fn parse_attempt_into(
             })
             .unwrap_or_default(),
         refuse_exists: false,
+        // `parse_for_request` alone parses for a request and lets EXISTS by.
+        refuse_call_faults: parameters.is_some() && !refuse_exists,
         found: Findings::default(),
         select_list_call: None,
         table: None,
@@ -292,6 +294,10 @@ struct Parser {
     /// Whether the statement is an `EXISTS(SELECT ...)` that the request
     /// refuses (ExecuteStatement and BatchExecuteStatement).
     refuse_exists: bool,
+    /// Whether a call with a fault of its own in the WHERE condition is the
+    /// statement's refusal (see `Parser::call_fault`): for a member of an
+    /// ExecuteTransaction request, which [`parse_for_request`] parses.
+    refuse_call_faults: bool,
     /// The refusals found in a statement that is still being read (an alias,
     /// a refused `FROM` path). They are reported only once the statement
     /// parses; see [`walk`].

@@ -191,16 +191,36 @@ impl Parser {
     /// an operand of `attribute_exists` or `attribute_not_exists` that is not
     /// a document path, or a second operand of `begins_with` or
     /// `attribute_type`, a literal or a parameter, that the function refuses.
-    fn call_fault(&self, name: &str, args: &[&Operand]) -> bool {
-        forms::CONDITION_FUNCTIONS.contains(&name)
-            && check_call_operands(
-                name,
-                args,
-                ExpressionKind::Condition,
-                |arg| matches!(arg, Operand::Path(_)),
-                |arg| arg.value_in(&self.parameter_values),
-            )
-            .is_err()
+    ///
+    /// In a member of an ExecuteTransaction request the fault is the
+    /// statement's refusal, without the prefix that names an expression, and
+    /// the transaction names the member's position for it (measured
+    /// 2026-12-14: an UPDATE member with `b = attribute_exists(1)` alone,
+    /// with `b = contains(a, a)` after the call, or followed by a member with
+    /// `b = contains(a, a)`, and one with `begins_with(c, 1)` followed by
+    /// that member, are each refused for the call in
+    /// `TransactStatements[0]`). ExecuteStatement and BatchExecuteStatement
+    /// leave the fault to the checks of the condition.
+    fn call_fault(&mut self, name: &str, args: &[&Operand]) -> bool {
+        if !forms::CONDITION_FUNCTIONS.contains(&name) {
+            return false;
+        }
+        let Err(fault) = check_call_operands(
+            name,
+            args,
+            ExpressionKind::Condition,
+            |arg| matches!(arg, Operand::Path(_)),
+            |arg| arg.value_in(&self.parameter_values),
+        ) else {
+            return false;
+        };
+        if self.refuse_call_faults {
+            let prefix = format!("Invalid {}: ", ExpressionKind::Condition);
+            let message = fault.message();
+            self.found.call_fault =
+                Some(message.strip_prefix(&prefix).unwrap_or(message).to_owned());
+        }
+        true
     }
 
     /// Keep the refusal of `operator` when its first operand is a repeated
