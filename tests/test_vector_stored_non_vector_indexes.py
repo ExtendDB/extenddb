@@ -13,7 +13,9 @@ attribute of either index gets ``ValidationException`` ``Schema violation``,
 whether the change is to an unrelated attribute, to the other index's vector
 attribute, or to the search schema attribute. A value placeholder assigned to
 the other index's attribute that is not a vector gets that index's type error
-first. A TransactWriteItems Update over either index is cancelled with a
+first. With values refused by both indexes, UpdateItem and TransactWriteItems
+report ``vix1``, the first by index name, whatever the order of the actions;
+ExecuteStatement reports one index whatever the order of the actions. A TransactWriteItems Update over either index is cancelled with a
 ``ValidationError`` reason whose message is ``One or more parameter values
 were invalid``.
 
@@ -158,6 +160,45 @@ def test_a_change_to_the_other_vector_attribute_keeps_the_stored_value(name):
         "Expected: 32-bit floating point number list IndexName: vix2",
     )
     assert stored(name, "other-invalid") == original("other-invalid")
+
+
+@pytest.mark.parametrize("pk", ["second", "missing"])
+def test_the_first_index_is_reported_whatever_the_order_of_the_actions(name, pk):
+    """``vix1`` sorts first by name. A statement names the index the service
+    lists first, which is not always the first by name or by creation, and
+    the order of its actions does not change it."""
+    before = stored(name, pk)
+    short = {"L": [{"N": "1"}, {"N": "2"}]}
+    classic = "One or more parameter values were invalid. Invalid size for parameter e1, Expected: 3, Actual: 2 IndexName: vix1"
+    statement = "One or more parameter values are not valid. One or more parameter values were invalid . "
+    statement_texts = {
+        statement + "Invalid size for parameter e1, Expected: 3, Actual: 2. IndexName: vix1",
+        statement + "Invalid type for parameter e2, Expected: L, Actual: S. IndexName: vix2",
+    }
+    answers = set()
+    for sets in (("e2", "e1"), ("e1", "e2")):
+        expression = "SET " + ", ".join(f"{a} = :{a}" for a in sets)
+        values = {":e1": short, ":e2": BAD}
+        refused(update(name, pk, expression, values), classic)
+        member = {
+            "Update": {
+                "TableName": name,
+                "Key": key(pk),
+                "UpdateExpression": expression,
+                "ExpressionAttributeValues": values,
+            }
+        }
+        resp = signed_post("TransactWriteItems", {"TransactItems": [member]})
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["CancellationReasons"] == [{"Code": "ValidationError", "Message": classic}], resp.text
+        parameters = [{"e1": short, "e2": BAD}[a] for a in sets]
+        sql = f"UPDATE \"{name}\" SET " + ", ".join(f"{a} = ?" for a in sets) + f" WHERE pk = '{pk}'"
+        resp = signed_post("ExecuteStatement", {"Statement": sql, "Parameters": parameters})
+        assert resp.status_code == 400, resp.text
+        assert message(resp) in statement_texts, resp.text
+        answers.add(message(resp))
+    assert len(answers) == 1, answers
+    assert stored(name, pk) == before
 
 
 def test_a_change_to_the_search_schema_attribute_keeps_the_stored_value(name):
