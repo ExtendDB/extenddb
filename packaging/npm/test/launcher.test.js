@@ -34,7 +34,7 @@
 //      and macOS, is not in that process's group. It writes its stderr, and
 //      not its stdout with the admin password, to the log file that start()
 //      returns, and stops when its pid is killed. In the
-//      process that started it, stop() resolves. The GitHub Action in
+//      process that started it, stop() stops it. The GitHub Action in
 //      action.yml depends on each of these.
 //
 // The startup timeout and the reporting of a failed start are tested with a
@@ -333,7 +333,7 @@ async function main() {
   //    and macOS, the child leads a process group of its own, and the server
   //    is not in it. Its stderr is in the returned log file, its stdout is
   //    not, and killing the returned pid stops it. In a second child, stop()
-  //    resolves.
+  //    stops the server.
   {
     const index = JSON.stringify(path.join(__dirname, "..", "index.js"));
     const node = (then) =>
@@ -342,6 +342,7 @@ async function main() {
         ["-e", `require(${index}).start({ binary: process.env.EXTENDDB_BINARY, memory: true, detached: true })${then}`],
         { encoding: "utf8", timeout: 30000, detached: process.platform !== "win32" }
       );
+    const answers = (endpoint) => health(endpoint).then(() => true, () => false);
     const starter = node(".then((eb) => console.log(JSON.stringify(eb)))");
     assert.strictEqual(starter.status, 0, `the starting process must exit by itself: ${starter.stderr}`);
     const eb = JSON.parse(starter.stdout);
@@ -367,12 +368,19 @@ async function main() {
       }
     }
     const deadline = Date.now() + 10000;
-    while (await health(eb.endpoint).then(() => true, () => false)) {
+    while (await answers(eb.endpoint)) {
       assert.ok(Date.now() < deadline, "killing the pid must stop the server");
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    const stopper = node(".then((eb) => eb.stop()).then(() => console.log('stopped'))");
-    assert.strictEqual(stopper.stdout.trim(), "stopped", `stop() of a detached server must resolve: ${stopper.stderr}`);
+    // The second child prints its server when stop() resolves. The test
+    // kills the server by its pid only while it answers: the system can give
+    // the pid of an exited server to another process.
+    const stopper = node(".then((eb) => eb.stop().then(() => console.log(JSON.stringify(eb))))");
+    const second = JSON.parse(stopper.stdout || "{}");
+    const secondAnswers = await answers(second.endpoint);
+    if (secondAnswers) process.kill(second.pid);
+    assert.ok(!secondAnswers, "stop() of a detached server must stop it");
+    assert.strictEqual(stopper.status, 0, `stop() of a detached server must resolve: ${stopper.stderr}`);
   }
 
   if (process.platform === "win32") {
