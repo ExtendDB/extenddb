@@ -50,10 +50,13 @@ fn arithmetic_on_a_string_within_the_operator_count_is_translated_on_a_request_t
     // 300 nested calls, each the left operand of a `+ 1`, round the string.
     // In the next two the innermost of those calls is a `list_append` whose
     // first operand is the deepest literal the parser lets through, or a `?`
-    // bound to a value as deep as a request may give. The last two hold the
+    // bound to a value as deep as a request may give. The next two hold the
     // string in 300 groups, each the left operand of a `+ 1` or the right
-    // operand of a `1 +`. The translation refuses the string at its operator,
-    // on a thread with the 2 MiB stack of a server worker thread.
+    // operand of a `1 +`. The last puts an operator in a SET value before the
+    // `?` 32 deep: the parser bounds the operators of the value that holds
+    // the string on their own, and the translation of that value starts at
+    // its root. The translation refuses the string at its operator, on a
+    // thread with the 2 MiB stack of a server worker thread.
     let calls = |n: usize| format!("{}1{}", "if_not_exists(a,".repeat(n), ")".repeat(n));
     let beside = |string: &str| {
         format!(
@@ -100,9 +103,14 @@ fn arithmetic_on_a_string_within_the_operator_count_is_translated_on_a_request_t
         ),
         ("calls before a `+ 1`", deepest, Vec::new()),
         ("a literal 32 deep", in_last_call(&literal), Vec::new()),
-        ("a `?` 32 deep", in_last_call("?"), vec![value]),
+        ("a `?` 32 deep", in_last_call("?"), vec![value.clone()]),
         ("groups before a `+ 1`", update(&groups), Vec::new()),
         ("groups after a `1 +`", update(&right), Vec::new()),
+        (
+            "a `?` 32 deep after an operator",
+            in_last_call("?").replace(" SET y", " SET x = a + 1, y"),
+            vec![value],
+        ),
     ] {
         assert!(sql.len() <= extenddb_core::partiql::parser::MAX_STATEMENT_LENGTH);
         let answer = std::thread::Builder::new()

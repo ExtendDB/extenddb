@@ -276,6 +276,17 @@ def _set_count_rows() -> list:
                      id="sign round the 301st"),
         pytest.param(f"{first_300}, y = 'x' + -b", "pk = 'q'",
                      operands + "-, number of operands: 1", id="sign on the right of the 301st"),
+        # Not measured: a sign or a string sum in a call that is the 301st
+        # operator, or on the right of the 301st (main's answers).
+        pytest.param(f"{first_300}, y = if_not_exists(c, -b)", "pk = 'q'",
+                     operands + "-, number of operands: 1", id="sign in a call as the 301st"),
+        pytest.param(f"{first_300}, y = 'x' + if_not_exists(c, -b)", "pk = 'q'",
+                     operands + "-, number of operands: 1",
+                     id="sign in a call on the right of the 301st"),
+        pytest.param(f"{first_300}, y = if_not_exists(c, 'x' + a)", "pk = 'q'",
+                     operand_type("+", "S"), id="string sum in a call as the 301st"),
+        pytest.param(f"{first_300}, y = 1 + ('x' + a)", "pk = 'q'", operand_type("+", "S"),
+                     id="string sum on the right of the 301st"),
         pytest.param(f"y = if_not_exists(a, 1, 2), {sets}", "pk = 'q'",
                      operands + "if_not_exists, number of operands: 3", id="three operands first"),
         pytest.param(sets, "pk = 'q' AND x < true", operand_type("<", "BOOL"),

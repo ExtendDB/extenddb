@@ -456,9 +456,9 @@ impl Parser {
             self.count_value_operator();
             self.bump();
             self.require_rhs()?;
-            self.open_arithmetic += 1;
+            self.open_operators += 1;
             let right = self.operand_atom();
-            self.open_arithmetic -= 1;
+            self.open_operators -= 1;
             let right = right?;
             self.note_arithmetic(&left, &right);
             return Ok(Operand::Arith(Box::new(left), op, Box::new(right)));
@@ -696,7 +696,10 @@ impl Parser {
                     } else {
                         Self::operand
                     };
-                    let args = self.arguments(argument)?;
+                    self.open_operators += 1;
+                    let args = self.arguments(argument);
+                    self.open_operators -= 1;
+                    let args = args?;
                     // The walk meets a call's arguments before its name
                     // (measured 2026-11-02: `foo(1e126)` is refused for the
                     // number, `foo(1 + 1)` for the `+`).

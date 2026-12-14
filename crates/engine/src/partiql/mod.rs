@@ -808,6 +808,35 @@ mod tests {
                 update(&format!("{}, y = 'x' + -b", ops(300))),
                 operands("-", 1),
             ),
+            // Not measured: a sign or a string sum in a call that is the
+            // 301st operator, or on the right of the 301st (main's answers).
+            (
+                update(&format!("{}, y = if_not_exists(c, -b)", ops(300))),
+                operands("-", 1),
+            ),
+            (
+                update(&format!("{}, y = 'x' + if_not_exists(c, -b)", ops(300))),
+                operands("-", 1),
+            ),
+            (
+                update(&format!("{}, y = if_not_exists(c, 'x' + a)", ops(300))),
+                Ok(()),
+            ),
+            (update(&format!("{}, y = 1 + ('x' + a)", ops(300))), Ok(())),
+            // A SET value that holds more than 301 operators round the
+            // string and before it: 299 calls, each on the right of a `1+`,
+            // round 300 sums and the string. The count keeps the
+            // translation within the stack (see the parser's `walk`).
+            (
+                update(&format!(
+                    "y = {}{}1{} + ('x' + 1){}",
+                    "1+if_not_exists(b,".repeat(299),
+                    "(".repeat(300),
+                    "+1)".repeat(300),
+                    ")".repeat(299)
+                )),
+                count(),
+            ),
             (
                 update(&format!("y = if_not_exists(a, 1, 2), {flat}")),
                 operands("if_not_exists", 3),
