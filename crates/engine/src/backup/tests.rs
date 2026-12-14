@@ -5010,6 +5010,101 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
     }
 }
 
+/// Bad `IndexName` values in both override lists, or two in one list, get
+/// one answer: the LSI list first, each list in entry order (DynamoDB's
+/// answers in us-east-1 on 20 Nov 2026). DynamoDB gives the two clauses of
+/// one name in either order, so they are compared as a set. Once 10
+/// constraints have failed, DynamoDB checks no more names, and it lists both
+/// clauses of the name that brings the count to 10 (measured in us-east-1 on
+/// 3 Dec 2026).
+#[tokio::test]
+async fn the_index_name_faults_of_both_override_lists_are_answered_together() {
+    use std::collections::BTreeSet;
+    // (entry, name, the constraints it fails)
+    type Fault<'a> = (&'a str, &'a str, &'a [&'a str]);
+    fn each<'a>(entries: &'a [String], name: &'a str, failed: &'a [&'a str]) -> Vec<Fault<'a>> {
+        entries.iter().map(|e| (e.as_str(), name, failed)).collect()
+    }
+    let short: &[&str] = &["Member must have length greater than or equal to 3"];
+    let pat: &[&str] = &["Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"];
+    let both: &[&str] = &[short[0], pat[0]];
+    let entries = |kind: &str| -> Vec<String> {
+        (1..=10)
+            .map(|n| format!("{kind}SecondaryIndexOverride.{n}"))
+            .collect()
+    };
+    let (g, l) = (entries("global"), entries("local"));
+    let (g1, g2, l1) = (g[0].as_str(), g[1].as_str(), l[0].as_str());
+    let mut nine_then_both = vec!["g i"; 9];
+    nine_then_both.push("a!");
+    // (GSI names, LSI names, DynamoDB's faults in order)
+    let rows: [(&[&str], &[&str], &[Fault]); 9] = [
+        (&["ab"], &["g i"], &[(l1, "g i", pat), (g1, "ab", short)]),
+        (&["g i"], &["ab"], &[(l1, "ab", short), (g1, "g i", pat)]),
+        (&["ab", "g i"], &[], &[(g1, "ab", short), (g2, "g i", pat)]),
+        (&["a!"], &["a!"], &[(l1, "a!", both), (g1, "a!", both)]),
+        // Measured on 3 Dec 2026 with 100 and with 5000 in each list.
+        (&["g i"; 11], &["g i"; 11], &each(&l, "g i", pat)),
+        (
+            &["g i"; 100],
+            &["g i"; 3],
+            &[each(&l[..3], "g i", pat), each(&g[..7], "g i", pat)].concat(),
+        ),
+        (&["a!"; 6], &[], &each(&g[..5], "a!", both)),
+        (
+            &nine_then_both,
+            &[],
+            &[each(&g[..9], "g i", pat), each(&g[9..], "a!", both)].concat(),
+        ),
+        (
+            &["a!"; 2],
+            &["g i"; 9],
+            &[each(&l[..9], "g i", pat), each(&g[..1], "a!", both)].concat(),
+        ),
+    ];
+    for (gsis, lsis, faults) in rows {
+        let entries = |template: Value, names: &[&str]| -> Value {
+            let with_name = |name: &&str| {
+                let mut entry = template.clone();
+                entry["IndexName"] = json!(name);
+                entry
+            };
+            names.iter().map(with_name).collect()
+        };
+        let mut overrides = json!({});
+        if !gsis.is_empty() {
+            overrides["GlobalSecondaryIndexOverride"] = entries(gsi_entry(None), gsis);
+        }
+        if !lsis.is_empty() {
+            overrides["LocalSecondaryIndexOverride"] = entries(lsi_entry(), lsis);
+        }
+        let fake = Arc::new(Fake::default());
+        let message =
+            validation_message(restore(&fake, restore_body(overrides)).await.unwrap_err());
+        assert_eq!(fake.source_reads(), 0, "{gsis:?} {lsis:?}");
+        let (head, clauses) = message.split_once(": ").unwrap();
+        let mut clauses = clauses.split("; ");
+        let mut count = 0;
+        for (entry, name, failed) in faults {
+            let at = format!("Value '{name}' at '{entry}.member.indexName' failed to satisfy");
+            let want: BTreeSet<String> = failed
+                .iter()
+                .map(|c| format!("{at} constraint: {c}"))
+                .collect();
+            let got: BTreeSet<String> = clauses
+                .by_ref()
+                .take(failed.len())
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(got, want, "{gsis:?} {lsis:?}: {message}");
+            count += failed.len();
+        }
+        assert_eq!(clauses.next(), None, "{message}");
+        let plural = if count == 1 { "" } else { "s" };
+        assert_eq!(head, format!("{count} validation error{plural} detected"));
+    }
+}
+
 /// A restore's `TargetTableName` is checked against the deployment's table
 /// name bounds (`[limits]`), as a CreateTable name is: with bounds of 5 and
 /// 20, a name of 4 or 21 characters gets the restore's length text with

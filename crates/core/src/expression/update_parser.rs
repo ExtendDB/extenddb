@@ -220,7 +220,7 @@ pub(crate) fn repeated_section_err(keyword: &str) -> DynamoDbError {
     ))
 }
 
-fn token_display_text(token: &Token) -> String {
+pub(super) fn token_display_text(token: &Token) -> String {
     match token {
         Token::Ident(s) => s.clone(),
         Token::NameRef(s) => format!("#{s}"),

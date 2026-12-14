@@ -58,6 +58,7 @@ pub(crate) async fn batch_write_item(
     ctx: &OperationContext,
     throttled_tables: &mut BTreeMap<String, u32>,
 ) -> Result<DispatchResult, DynamoDbError> {
+    let started = web_time::Instant::now();
     // The service reads a B value or a BS member of this operation only with
     // its padding, in a PutRequest item and in a DeleteRequest key. Every
     // other operation reads the padding left out or cut short (measured
@@ -78,6 +79,15 @@ pub(crate) async fn batch_write_item(
         .map(|(table_name, reqs)| (table_name.as_str(), Some(reqs.len())))
         .collect();
     request_limits::check_batch_counts("BatchWriteItem", &counts)?;
+
+    // A key of a bad length comes ahead of a WriteRequest that holds no
+    // request, an attribute name over the size limit and a number the service
+    // cannot read (measured 2026-12-03).
+    extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchWriteItem",
+        input.request_items.keys(),
+        &ctx.limits,
+    )?;
 
     // Validate: each WriteRequest has exactly one of PutRequest or DeleteRequest
     for reqs in input.request_items.values() {
@@ -127,14 +137,18 @@ pub(crate) async fn batch_write_item(
         lookups.push(ctx.table_key_info_uncached(table_name).await);
     }
 
-    write_batch(
-        &*ctx.storage,
-        &ctx.limits,
-        &ctx.region,
-        &input,
-        &tables,
-        lookups,
-        throttled_tables,
+    // One contention deadline for the batch's writes: see `request_clock`.
+    extenddb_storage::request_clock::scope(
+        started,
+        write_batch(
+            &*ctx.storage,
+            &ctx.limits,
+            &ctx.region,
+            &input,
+            &tables,
+            lookups,
+            throttled_tables,
+        ),
     )
     .await
 }
@@ -250,7 +264,10 @@ async fn write_batch(
     // retry with backoff, so a client's UnprocessedItems loop cannot spin on a
     // batch that makes no progress. Each failed request spends its own retry
     // budget first, so a batch of 25 contended requests can spend 25 budgets
-    // before it answers. When every request of the batch was throttled, the
+    // before it answers. On MongoDB the requests also share one contention
+    // deadline, measured from the start of the batch (the request clock scope
+    // `batch_write_item` opens), and no transaction retry starts once
+    // it has passed. When every request of the batch was throttled, the
     // batch answers the first throttle error instead, with its
     // ThrottlingReasons: the API reference documents
     // ProvisionedThroughputExceededException or ThrottlingException for a
