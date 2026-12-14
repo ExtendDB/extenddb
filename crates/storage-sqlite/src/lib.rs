@@ -189,6 +189,8 @@ mod operations;
 mod password_hash_store;
 mod restore_engine;
 #[cfg(test)]
+mod restore_index_fit_tests;
+#[cfg(test)]
 mod restore_job_tests;
 #[cfg(test)]
 #[path = "../../config/src/sample_toml_support.rs"]

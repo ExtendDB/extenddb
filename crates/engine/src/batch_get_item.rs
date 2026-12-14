@@ -119,8 +119,9 @@ pub async fn handle_batch_get_item(
         // paths. DynamoDB checks overlap before the unused-name check, so this
         // runs first. Overlap rejection is scoped to a user-supplied expression.
         let projection = match parsed_projection {
-            Some(ref paths) => Some(Projection::compile(
+            Some((ref paths, ref list_index)) => Some(Projection::compile(
                 paths,
+                list_index.as_deref(),
                 &maps,
                 ka.projection_expression.is_some(),
             )?),
@@ -130,7 +131,7 @@ pub async fn handle_batch_get_item(
         // references, matching Amazon DynamoDB. Scoped to a user-supplied
         // ProjectionExpression.
         if ka.projection_expression.is_some()
-            && let Some(ref paths) = parsed_projection
+            && let Some((ref paths, _)) = parsed_projection
         {
             crate::read_helpers::validate_projection_unused_names(
                 ka.expression_attribute_names.as_ref(),
@@ -165,6 +166,12 @@ pub async fn handle_batch_get_item(
         let keys = &input.request_items[table_name].keys;
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
+
+    extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchGetItem",
+        input.request_items.keys(),
+        &ctx.limits,
+    )?;
 
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
     let mut total_rcu: f64 = 0.0;

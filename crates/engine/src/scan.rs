@@ -229,7 +229,7 @@ pub async fn handle_scan(
     // Compile once: resolves #names and rejects overlapping paths. Overlap
     // rejection is scoped to a user-supplied ProjectionExpression.
     let compiled_projection = match projection {
-        Some(ref paths) => {
+        Some((ref paths, ref list_index)) => {
             let mut names = maps.names.clone();
             for (k, v) in &extra_proj_names {
                 let stripped = k.strip_prefix('#').unwrap_or(k);
@@ -238,6 +238,7 @@ pub async fn handle_scan(
             let proj_maps = ExpressionMaps::new(names, HashMap::new());
             Some(Projection::compile(
                 paths,
+                list_index.as_deref(),
                 &proj_maps,
                 input.projection_expression.is_some(),
             )?)
@@ -265,7 +266,7 @@ pub async fn handle_scan(
     {
         let exprs: Vec<&extenddb_core::expression::Expr> = filter.iter().collect();
         let mut extra_names = std::collections::HashSet::new();
-        if let Some(ref proj) = projection {
+        if let Some((ref proj, _)) = projection {
             for path in proj {
                 for el in path {
                     if let extenddb_core::expression::PathElement::Attribute(name) = el

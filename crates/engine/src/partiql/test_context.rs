@@ -16,7 +16,7 @@ use extenddb_core::error::DynamoDbError;
 use crate::{ItemAccess, ItemAuthorization, ItemAuthorizer, OperationContext};
 
 /// Run `future` to completion on a runtime of its own.
-pub(super) fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

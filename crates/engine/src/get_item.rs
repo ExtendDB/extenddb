@@ -105,14 +105,19 @@ pub async fn handle_get_item(
     // item fetch, so validation runs whether or not the table or item exists.
     let projection = match effective_projection {
         Some(ref proj_str) => {
-            let parsed = crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
+            let (parsed, list_index) =
+                crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
             // Compile once: resolves #names and rejects overlapping paths.
             // DynamoDB checks overlap before the unused-name check, so this
             // runs first. Overlap rejection is scoped to a user-supplied
             // expression.
             let maps = build_expression_maps(effective_proj_names.as_ref(), None);
-            let compiled =
-                Projection::compile(&parsed, &maps, input.projection_expression.is_some())?;
+            let compiled = Projection::compile(
+                &parsed,
+                list_index.as_deref(),
+                &maps,
+                input.projection_expression.is_some(),
+            )?;
             // Then reject ExpressionAttributeNames entries the projection never
             // references. Scoped to a user-supplied ProjectionExpression.
             if input.projection_expression.is_some() {
@@ -125,6 +130,14 @@ pub async fn handle_get_item(
         }
         None => None,
     };
+
+    // See core's table_name_length for this order. An ARN is checked after the lookup.
+    if !input.table_name.starts_with("arn:") {
+        extenddb_core::validation::table_name_length::validate_item_table_name(
+            &input.table_name,
+            &ctx.limits,
+        )?;
+    }
 
     let key_info = ctx
         .table_key_info(&input.table_name)
@@ -173,3 +186,7 @@ pub async fn handle_get_item(
         },
     })
 }
+
+#[cfg(all(test, feature = "partiql"))]
+#[path = "table_name_length_tests.rs"]
+mod table_name_length_tests;

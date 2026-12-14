@@ -699,10 +699,7 @@ fn desugar_one_filter_condition(
             let placeholder = format!("_f{counter}");
             *counter += 1;
             values.insert(placeholder.clone(), cond.attribute_value_list[0].clone());
-            Ok(Expr::Not(Box::new(Expr::Function {
-                name: "contains".to_owned(),
-                args: vec![path.clone(), Expr::Placeholder(placeholder)],
-            })))
+            Ok(crate::expected::not_contains(path, placeholder))
         }
         "NULL" => Ok(Expr::Function {
             name: "attribute_not_exists".to_owned(),
