@@ -248,11 +248,13 @@ pub fn validate_index_key_sizes_after_update(
         .map_err(|_| DynamoDbError::ValidationException(INDEX_KEY_BEYOND_SIZE_LIMITS.to_owned()))
 }
 
-/// Whether the finished item of an update is checked against the size limits
-/// at all: an update that writes nothing is served whatever the item holds.
-/// That is an update with no action on an item that exists (measured
-/// 2026-12-13, an item an index backfill left out), and one made only of
-/// `REMOVE` and `DELETE` actions on an item that does not
+/// Whether an update writes the item. One that writes nothing is served
+/// whatever the item holds, so its finished item is not checked against the
+/// size limits, and it leaves the item's index rows as they are: an item an
+/// index build left out for an over-limit key stays out of the index
+/// (measured 2026-12-14). That is an update with no action on an item that
+/// exists (measured 2026-12-13, an item an index backfill left out), and one
+/// made only of `REMOVE` and `DELETE` actions on an item that does not
 /// (`expression::removes_only`; measured 2026-12-13 with a legacy `DELETE` on
 /// a 1500-byte table key that a GSI keys as its RANGE key).
 #[must_use]

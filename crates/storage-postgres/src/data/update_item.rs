@@ -130,7 +130,7 @@ impl PostgresEngine {
         // it unconditionally was wrong in the opposite direction.
         const MAX_CREATE_RACE_ATTEMPTS: u32 = 5;
         let mut attempt: u32 = 0;
-        let (old_item, new_item, item, pre_mutation_item) = loop {
+        let (old_item, new_item, item, pre_mutation_item, writes) = loop {
             attempt += 1;
 
             // Current row, locked when present. First pass: the initial read. Later
@@ -221,6 +221,7 @@ impl PostgresEngine {
             // existing item is only known now and carries the service's
             // computed-value wording. An index key left empty is a
             // ValidationException, not a malformed index row.
+            let writes = validation::update_writes_item(actions, old_json.is_some());
             if !indexes.is_empty() {
                 let idx_refs = super::transactions::index_key_refs(&indexes);
                 validation::validate_index_key_types_after_update(
@@ -236,7 +237,7 @@ impl PostgresEngine {
                 )
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
                 // An update that writes nothing is served whatever the item holds.
-                if validation::update_writes_item(actions, old_json.is_some()) {
+                if writes {
                     validation::validate_index_key_sizes_after_update(&item, &idx_refs)
                         .map_err(|e| StorageError::Validation(e.to_string()))?;
                 }
@@ -281,7 +282,7 @@ impl PostgresEngine {
                             .map_err(|e| StorageError::Internal(e.to_string()))?;
                     }
                 }
-                break (old_item, new_item, item, pre_mutation_item);
+                break (old_item, new_item, item, pre_mutation_item, writes);
             }
 
             // Row absent, so insert atomically; someone may beat us to it.
@@ -317,7 +318,7 @@ impl PostgresEngine {
                 }
             };
             if inserted {
-                break (old_item, new_item, item, pre_mutation_item);
+                break (old_item, new_item, item, pre_mutation_item, writes);
             }
 
             // Lost the create race. Loop round: the locking read at the top waits for
@@ -330,8 +331,11 @@ impl PostgresEngine {
             }
         };
 
-        // Sync GSI/LSI update within transaction (D-4).
-        if !indexes.is_empty() {
+        // Sync GSI/LSI update within transaction (D-4). An update that writes
+        // nothing leaves the index rows as they are: an item an index build
+        // left out for an over-limit key stays out of it, and an item an
+        // earlier release indexed keeps its rows.
+        if writes && !indexes.is_empty() {
             sync_indexes(
                 &mut tx,
                 &key_info.key_schema,
@@ -356,15 +360,19 @@ impl PostgresEngine {
         }
         // Persist async GSI work inside the same transaction — one row per
         // async index, each honoring its own propagation delay.
-        let mut async_enqueued = enqueue_async_indexes(
-            &mut tx,
-            key_info,
-            &indexes,
-            pre_mutation_item.as_ref(),
-            Some(&item),
-            sys_delay,
-        )
-        .await?;
+        let mut async_enqueued = if writes {
+            enqueue_async_indexes(
+                &mut tx,
+                key_info,
+                &indexes,
+                pre_mutation_item.as_ref(),
+                Some(&item),
+                sys_delay,
+            )
+            .await?
+        } else {
+            0
+        };
 
         // The pre-mutation image is already in hand here, and it is what lets the
         // vector row move partition or disappear when the update removes the
@@ -381,8 +389,12 @@ impl PostgresEngine {
         )
         .await?;
 
-        async_enqueued +=
-            fix_up_stale_write(&mut tx, &self.pool, stamp, key_info, &indexes, key).await?;
+        // The repair re-indexes the item through the per-write test, so an
+        // update that writes nothing has nothing to repair.
+        if writes {
+            async_enqueued +=
+                fix_up_stale_write(&mut tx, &self.pool, stamp, key_info, &indexes, key).await?;
+        }
 
         tx.commit()
             .await

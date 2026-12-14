@@ -1114,9 +1114,9 @@ impl MongoEngine {
                 // statement leaves empty carries the update-expression wording.
                 // An update that writes nothing is served whatever the item
                 // holds.
-                let check_sizes =
+                let writes =
                     extenddb_core::validation::update_writes_item(actions, existing_doc.is_some());
-                self.validate_index_keys_after_update(key_info, &new_item, check_sizes)
+                self.validate_index_keys_after_update(key_info, &new_item, writes)
                     .await
                     .map_err(TxErr::Fatal)?;
 
@@ -1167,14 +1167,19 @@ impl MongoEngine {
                         .map_err(TxErr::from)?;
                 }
 
-                self.sync_indexes_in_session(
-                    key_info,
-                    pre_image.as_ref(),
-                    Some(&new_item),
-                    cache_generation,
-                    &mut session,
-                )
-                .await?;
+                // An update that writes nothing leaves the index entries as
+                // they are: an item an index build left out for an over-limit
+                // key stays out of it.
+                if writes {
+                    self.sync_indexes_in_session(
+                        key_info,
+                        pre_image.as_ref(),
+                        Some(&new_item),
+                        cache_generation,
+                        &mut session,
+                    )
+                    .await?;
+                }
 
                 if let Some(capture) = stream {
                     self.write_stream_inline_in_session(

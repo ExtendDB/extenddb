@@ -91,6 +91,13 @@ def _scan_keys(client, table_name: str, index: str | None = None) -> list[str]:
     return sorted(i["pk"]["S"] for i in items)
 
 
+def _wait_for_key(client, table_name: str, index: str, pk: str) -> None:
+    deadline = time.monotonic() + TIMEOUT_S
+    while pk not in _scan_keys(client, table_name, index):
+        assert time.monotonic() < deadline, f"{pk} not in {index} in {TIMEOUT_S}s"
+        time.sleep(_poll_interval() * 5)
+
+
 def _drop_table(client, name: str) -> None:
     try:
         client.delete_table(TableName=name)
@@ -229,8 +236,14 @@ def test_update_of_an_item_already_over_the_limit(dynamodb_client, built):
             AttributeUpdates=updates,
         )
         assert _message(err) == ("ValidationException", "Schema violation"), updates
-    # A request that updates nothing is served.
-    dynamodb_client.update_item(TableName=built, Key={"pk": {"S": "H1"}})
+    # A request that updates nothing is served and leaves the index rows as
+    # they are: H1 stays out of gsiH and OK stays in it. F1 is written after
+    # them, so once gsiH shows F1 it shows what the two requests did.
+    for pk in ("H1", "OK"):
+        dynamodb_client.update_item(TableName=built, Key={"pk": {"S": pk}})
+    dynamodb_client.put_item(TableName=built, Item={"pk": {"S": "F1"}, "g": SMALL})
+    _wait_for_key(dynamodb_client, built, "gsiH", "F1")
+    assert _scan_keys(dynamodb_client, built, "gsiH") == sorted(INDEXED["gsiH"] + ["F1"])
     # A failing condition is reported first.
     err = _refused(
         dynamodb_client.update_item,
@@ -250,7 +263,7 @@ def test_update_of_an_item_already_over_the_limit(dynamodb_client, built):
         UpdateExpression="SET g = :g",
         ExpressionAttributeValues={":g": SMALL},
     )
-    assert "H1" in _scan_keys(dynamodb_client, built, "gsiH")
+    _wait_for_key(dynamodb_client, built, "gsiH", "H1")
 
 
 # ---------------------------------------------------------------------------

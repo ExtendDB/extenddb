@@ -97,6 +97,7 @@ impl SqliteEngine {
         // TransactWriteItems update path: a wrong-typed index key attribute or
         // an index key set to an empty value is a ValidationException up front,
         // rather than silently producing a malformed / unmatchable index row.
+        let writes = validation::update_writes_item(actions, old.is_some());
         if !indexes.is_empty() {
             let idx_refs = index_key_refs(&indexes);
             // Literal operands were checked ahead of the condition, above; a
@@ -115,7 +116,7 @@ impl SqliteEngine {
             )
             .map_err(|e| StorageError::Validation(e.to_string()))?;
             // An update that writes nothing is served whatever the item holds.
-            if validation::update_writes_item(actions, old.is_some()) {
+            if writes {
                 validation::validate_index_key_sizes_after_update(&item, &idx_refs)
                     .map_err(|e| StorageError::Validation(e.to_string()))?;
             }
@@ -131,7 +132,10 @@ impl SqliteEngine {
 
         upsert_item_in_tx(&mut tx, key_info, &item).await?;
 
-        if !indexes.is_empty() {
+        // An update that writes nothing leaves the index rows as they are: an
+        // item an index build left out for an over-limit key stays out of it,
+        // and an item an earlier release indexed keeps its rows.
+        if writes && !indexes.is_empty() {
             sync_indexes(
                 &mut tx,
                 &key_info.key_schema,
@@ -143,16 +147,17 @@ impl SqliteEngine {
             )
             .await?;
         }
-        let enqueued_gsi = enqueue_async_indexes(
-            &mut tx,
-            key_info,
-            &indexes,
-            old.as_ref(),
-            Some(&item),
-            system_delay,
-        )
-        .await?
-            > 0;
+        let enqueued_gsi = writes
+            && enqueue_async_indexes(
+                &mut tx,
+                key_info,
+                &indexes,
+                old.as_ref(),
+                Some(&item),
+                system_delay,
+            )
+            .await?
+                > 0;
         // Vector indexes: applied in this transaction when the propagation delay is
         // 0, otherwise enqueued alongside the async GSI work. Gated on the cached
         // key info so a table without them costs no extra query, and kept outside

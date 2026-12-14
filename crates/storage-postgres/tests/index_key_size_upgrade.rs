@@ -11,6 +11,10 @@
 //! with a short placeholder value, then the placeholder replaced by the
 //! over-limit value in the base row and in each index row.
 //!
+//! The same write on an item a GSI build or a restore left out for such a
+//! value leaves it out: an update that writes nothing leaves the index rows
+//! as they are, on the synchronous path and on the queued one.
+//!
 //! Requires `EXTENDDB_TEST_PG_CONNECTION_STRING`, a base URL with no database
 //! component, pointing at a server whose role may create and drop databases.
 //! Without it the test reports a skip and passes.
@@ -226,5 +230,72 @@ async fn an_update_with_no_update_keeps_an_over_limit_item_in_its_indexes() {
         lsi_rows,
         "lsiS after an update with no update of S1"
     );
+    s.cleanup().await;
+}
+
+async fn set_delay(db: &PgPool, ms: &str) {
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ('index_propagation_delay_ms', $1) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(ms)
+    .execute(db)
+    .await
+    .expect("set the propagation delay");
+}
+
+#[tokio::test]
+async fn an_update_with_no_update_leaves_a_left_out_item_out_of_its_indexes() {
+    if base_conn().is_none() {
+        eprintln!(
+            "SKIP an_update_with_no_update_leaves_a_left_out_item_out_of_its_indexes: \
+             EXTENDDB_TEST_PG_CONNECTION_STRING is not set"
+        );
+        return;
+    }
+    let s = scratch().await;
+    set_delay(&s.db, "0").await;
+    let (gsi, lsi) = seed(&s).await;
+    // The state a build or a restore leaves: the base rows, no index rows.
+    exec(&s.db, format!("DELETE FROM \"_ddb_{gsi}\"")).await;
+    exec(&s.db, format!("DELETE FROM \"_ddb_{lsi}\"")).await;
+    let key_info = s
+        .engine
+        .table_key_info(ACCOUNT, TABLE)
+        .await
+        .expect("read the key info");
+    for delay in ["0", "60000"] {
+        set_delay(&s.db, delay).await;
+        for pk in ["H1", "S1"] {
+            s.engine
+                .update_item(
+                    &key_info,
+                    &key(pk),
+                    &[],
+                    false,
+                    true,
+                    None,
+                    &ExpressionMaps::default(),
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("delay {delay}: {pk} is served: {e:?}"));
+        }
+        assert_eq!(
+            index_rows(&s.db, &gsi, "pk", "g").await,
+            vec![],
+            "delay {delay}: gsiH after an update with no update of H1"
+        );
+        assert_eq!(
+            index_rows(&s.db, &lsi, "sk_s", "s").await,
+            vec![],
+            "delay {delay}: lsiS after an update with no update of S1"
+        );
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM gsi_pending")
+            .fetch_one(&s.db)
+            .await
+            .expect("count the queued index work");
+        assert_eq!(queued, 0, "delay {delay}: queued index work");
+    }
     s.cleanup().await;
 }
