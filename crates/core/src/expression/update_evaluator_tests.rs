@@ -561,7 +561,8 @@ fn list_append_function() {
 }
 
 /// `s` is a string, `n` a number, `k` a list, `m` a map without `q`, and `z`
-/// is absent. The last row runs on a key that holds no item.
+/// is absent. With two SET actions, both operands of each are read before
+/// their types are checked. The last row runs on a key that holds no item.
 #[test]
 fn the_first_operand_that_fails_is_reported() {
     const TYPE: &str = "An operand in the update expression has an incorrect data type";
@@ -588,6 +589,9 @@ fn the_first_operand_that_fails_is_reported() {
         ("SET a = n + z", &stored, ABSENT),
         ("SET a = s + m.q", &stored, TYPE),
         ("SET l = list_append(k, z)", &stored, ABSENT),
+        ("SET b = s + z, c = z", &stored, ABSENT),
+        ("SET c = z, b = s + z", &stored, ABSENT),
+        ("SET b = list_append(s, z), c = z", &stored, ABSENT),
         ("SET a = s + z", &key, ABSENT),
     ] {
         let mut updated = item.clone();
