@@ -160,7 +160,7 @@ fn names_recognised_key(header: &str) -> bool {
     algorithm.starts_with("AWS4")
         && parts
             .split(',')
-            .filter_map(|part| part.trim().strip_prefix("Credential="))
+            .filter_map(|part| part.trim_ascii().strip_prefix("Credential="))
             .any(|credential| {
                 credential
                     .split_once('/')

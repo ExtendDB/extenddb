@@ -28,12 +28,17 @@ fn headers(operation: Option<&str>, authorization: Option<&str>) -> HeaderMap {
 /// [`answer`] with an `Authorization` header that ends in byte 0xE9, which is
 /// not visible ASCII.
 fn answer_with_byte_e9(operation: &str, authorization: &str, query: &str) -> Option<String> {
-    let mut headers = headers(Some(operation), None);
     let mut bytes = authorization.as_bytes().to_vec();
     bytes.push(0xE9);
+    answer_with_bytes(operation, &bytes, query)
+}
+
+/// [`answer`] with an `Authorization` header of any bytes.
+fn answer_with_bytes(operation: &str, authorization: &[u8], query: &str) -> Option<String> {
+    let mut headers = headers(Some(operation), None);
     headers.insert(
         "authorization",
-        http::HeaderValue::from_bytes(&bytes).unwrap(),
+        http::HeaderValue::from_bytes(authorization).unwrap(),
     );
     match refuse_header_with_presigned_query(Some(query), &headers) {
         Ok(()) => None,
@@ -185,6 +190,14 @@ fn item_operations_name_both_when_the_header_names_a_recognised_key() {
             answer_with_byte_e9(operation, VALID, "X%2DAmz%2DAlgorithm=x"),
             None,
             "{operation} with byte 0xE9 and an encoded name"
+        );
+        // U+00A0 before `Credential=` is not white space to the service, so
+        // the part names no key and the refusal carries no message.
+        let nbsp = VALID.replacen(" Credential=", " \u{a0}Credential=", 1);
+        assert_eq!(
+            answer_with_bytes(operation, nbsp.as_bytes(), SIX),
+            Some(String::new()),
+            "{operation} with U+00A0 before Credential="
         );
     }
 }
