@@ -31,10 +31,12 @@ use crate::start_key::{
 };
 use crate::{DispatchMetrics, DispatchResult};
 
+mod marked;
 mod request_checks;
 
+pub use marked::check_query_request_marked;
 use request_checks::CheckedRequest;
-pub use request_checks::refuse_duplicate_key_condition;
+pub use request_checks::{CheckedQuery, check_query_request, refuse_duplicate_key_condition};
 
 /// Handle a `Query` request.
 ///
@@ -45,9 +47,22 @@ pub use request_checks::refuse_duplicate_key_condition;
 /// # Errors
 ///
 /// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
-#[allow(clippy::cast_possible_wrap)] // item counts won't exceed i64::MAX
 pub async fn handle_query(
     body: Value,
+    ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    handle_checked_query(check_query_request(body, &ctx.limits)?, ctx).await
+}
+
+/// Handle a `Query` request that [`check_query_request`] checked.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError` for the checks that need the table, missing
+/// tables, or storage errors.
+#[allow(clippy::cast_possible_wrap)] // item counts won't exceed i64::MAX
+pub async fn handle_checked_query(
+    checked: CheckedQuery,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     let CheckedRequest {
@@ -58,7 +73,7 @@ pub async fn handle_query(
         key_condition_expression,
         extra_proj_names,
         compiled_projection,
-    } = request_checks::check_request(body, &ctx.limits)?;
+    } = checked.0;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
     let key_info = ctx
@@ -159,10 +174,10 @@ pub async fn handle_query(
         // ResourceNotFoundException).
         Some(parsed) => (parsed?, None),
         None => {
+            // `check_query_request` refused a request with neither.
             let Some(ref kc) = input.key_conditions else {
                 return Err(DynamoDbError::ValidationException(
-                    "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request."
-                        .to_owned(),
+                    request_checks::NO_KEY_CONDITION.to_owned(),
                 ));
             };
             let (kc_parsed, kc_maps) = desugar_key_conditions(
@@ -278,22 +293,6 @@ pub async fn handle_query(
             }
         }
     }
-
-    // Validate Select vs ProjectionExpression and index requirements (shared
-    // with Scan so both reject the same combinations identically).
-    extenddb_core::validation::validate_select_projection(
-        input.select,
-        input
-            .projection_expression
-            .as_deref()
-            .is_some_and(|s| !s.is_empty()),
-        input
-            .attributes_to_get
-            .as_ref()
-            .is_some_and(|a| !a.is_empty()),
-        input.index_name.is_some(),
-        extenddb_core::validation::IS_QUERY,
-    )?;
 
     // A key condition that skipped the classification above is refused here,
     // the key schema of the table or index queried picking the wording. An

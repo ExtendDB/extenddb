@@ -9,10 +9,14 @@ Query with an empty FilterExpression and an invalid `Select` answers the empty
 filter (the service reports it ahead of `Select`, measured 2026-12-09 with an
 allowed caller), and this file pins that the answer stays a
 `ValidationException` ahead of the IAM decision for a caller the policy
-denies. When the request-time checks pass (a valid `Select`, or none), the
-empty filter is answered after the IAM decision, and the denied caller gets
-`AccessDeniedException`, as before this change. Scan runs its checks after the
-IAM decision too. The service's answer to a denied caller was not measured.
+denies. With a valid `Select`, or none, the empty filter is answered ahead of
+the IAM decision as well: the service answers it with the table owner's
+session for a table, a table that does not exist and a table ARN in another
+account, which it refuses with `AccessDeniedException` for a body without a
+fault (measured 2026-12-11, each body twice in each of two runs). A Query with
+a member the handler's deserializer refuses keeps the checks made before the
+decision on main, so the denied caller gets `AccessDeniedException` for it.
+Scan runs its checks after the IAM decision.
 
 ExtendDB only: the denied caller is a user created through the management API.
 """
@@ -107,13 +111,33 @@ def test_an_empty_filter_beside_an_invalid_select_is_refused_before_authorizatio
     assert _answer(lambda: denied_client.query(**legacy)) == ("ValidationException", FILTER)
 
 
-# A Query the request checks pass: the empty filter is answered after the IAM
-# decision, so the denied caller gets AccessDeniedException, as before this
-# change. The last two carry a member the handler's deserializer refuses.
-ANSWERED_AFTER_AUTHORIZATION = [
+# A Query whose other members pass the checks: the empty filter is answered
+# ahead of the IAM decision.
+ANSWERED_BEFORE_AUTHORIZATION = [
+    ("no-select", {}),
     ("select-all-attributes", {"Select": "ALL_ATTRIBUTES"}),
     ("select-count", {"Select": "COUNT"}),
     ("select-count-and-projection", {"Select": "COUNT", "ProjectionExpression": "a"}),
+]
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["table", "missing-table"])
+@pytest.mark.parametrize(("extra",), [(r[1],) for r in ANSWERED_BEFORE_AUTHORIZATION],
+                         ids=[r[0] for r in ANSWERED_BEFORE_AUTHORIZATION])
+def test_an_empty_filter_the_other_checks_pass_is_answered_before_authorization(
+    denied_client, table, exists, extra
+):
+    name = table if exists else f"extenddb-missing-{uuid.uuid4().hex[:12]}"
+    body = {"TableName": name, "KeyConditionExpression": "pk = :v", "ExpressionAttributeValues": V,
+            "FilterExpression": "", **extra}
+    status, answer = client_post(denied_client, "Query", body)
+    assert (status, answer.get("__type", "").split("#")[-1], answer.get("message")) == (
+        400, "ValidationException", FILTER), answer
+
+
+# A Query with a member the handler's deserializer refuses keeps the checks made
+# before the decision on main, so the denied caller gets AccessDeniedException.
+ANSWERED_AFTER_AUTHORIZATION = [
     ("select-and-unreadable-consistent-read", {"Select": "ALL_ATTRIBUTES", "ConsistentRead": "yes"}),
     ("select-and-unreadable-start-key", {"Select": "ALL_ATTRIBUTES", "ExclusiveStartKey": 5}),
     ("unreadable-consistent-read", {"ConsistentRead": "yes"}),
@@ -123,7 +147,7 @@ ANSWERED_AFTER_AUTHORIZATION = [
 @pytest.mark.parametrize("exists", [True, False], ids=["table", "missing-table"])
 @pytest.mark.parametrize(("extra",), [(r[1],) for r in ANSWERED_AFTER_AUTHORIZATION],
                          ids=[r[0] for r in ANSWERED_AFTER_AUTHORIZATION])
-def test_an_empty_filter_the_request_checks_pass_is_answered_after_authorization(
+def test_an_empty_filter_beside_an_unreadable_member_is_answered_after_authorization(
     denied_client, table, exists, extra
 ):
     name = table if exists else f"extenddb-missing-{uuid.uuid4().hex[:12]}"
@@ -138,7 +162,7 @@ def test_the_checks_after_authorization_answer_access_denied(denied_client, tabl
     name = table if exists else f"extenddb-missing-{uuid.uuid4().hex[:12]}"
     query = {"TableName": name, "KeyConditionExpression": "pk = :v", "ExpressionAttributeValues": V}
     for call in (
-        lambda: denied_client.query(**query, FilterExpression=""),
+        lambda: denied_client.query(**query, FilterExpression="", ConsistentRead="yes"),
         lambda: denied_client.scan(TableName=name, FilterExpression="", Select="BOGUS"),
         lambda: denied_client.scan(TableName=name, FilterExpression=""),
     ):
