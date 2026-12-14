@@ -202,6 +202,12 @@ impl Parser {
                 // by treating the function as an operand. Here with no comparison it is
                 // a bare boolean function (attribute_exists / attribute_not_exists).
                 if lname == "size" {
+                    // Measured 2026-11-06: IN and BETWEEN take the call as
+                    // their first operand; the other forms are not measured.
+                    if self.is_keyword("IN") || self.is_keyword("BETWEEN") {
+                        let (start, refused) = (self.pos, self.operator_refusals);
+                        return self.after_operand(Operand::Function(lname, args), start, refused);
+                    }
                     let comparison = self.finish_comparison(Operand::Function(lname, args))?;
                     self.refuse_repeated_first_operand(&comparison);
                     return self.after_predicate(comparison);
