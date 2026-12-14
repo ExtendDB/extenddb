@@ -468,9 +468,9 @@ mod tests {
 
     /// A field fault in `z` comes ahead of a value fault in `a`: a type the
     /// operator does not take, values of two types, an inverted `BETWEEN`
-    /// range or a value beside `NOT_NULL` (measured 2026-12-14 on PutItem,
-    /// UpdateItem and DeleteItem). The `Exists` faults and the empty entry get
-    /// ExtendDB's own text (#1077).
+    /// range or a value beside `NOT_NULL` (measured 2026-12-14 on `PutItem`,
+    /// `UpdateItem` and `DeleteItem`). The `Exists` faults and the empty entry
+    /// get the texts of #1077.
     #[test]
     fn a_field_fault_comes_ahead_of_a_value_fault_in_another_entry() {
         const PREFIX: &str =
