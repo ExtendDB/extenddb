@@ -13,8 +13,8 @@ multi-attribute key refusal and the batch and transaction envelopes.
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
 against an extenddb server (EXTENDDB_TEST_ENDPOINT set) with identical
 assertions. Every expected value was measured on the service (2026-11-02, the
-``DIGITS_40`` rows on 2026-11-23). Tables use the ``extenddb-measure-pqn-``
-prefix and are deleted at the end.
+``DIGITS_40`` rows on 2026-11-23, the ``digits-boundary`` row on 2026-12-14).
+Tables use the ``extenddb-measure-pqn-`` prefix and are deleted at the end.
 """
 
 from __future__ import annotations
@@ -255,8 +255,16 @@ class TestParameterNumbers:
             (DIGITS_39, DIGITS),
             (f"{DIGITS_40}E200", OVERFLOW),
             (f"{DIGITS_40}E-200", UNDERFLOW),
+            (f"{DIGITS_39}E88", OVERFLOW),
         ],
-        ids=["overflow", "underflow", "digits", "digits-overflow", "digits-underflow"],
+        ids=[
+            "overflow",
+            "underflow",
+            "digits",
+            "digits-overflow",
+            "digits-underflow",
+            "digits-boundary",
+        ],
     )
     def test_a_number_rule_gets_the_bare_message(self, dynamodb_client, tables, value, expected):
         statement = positions(tables)["where"]

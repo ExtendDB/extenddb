@@ -67,7 +67,8 @@ fn significant_digits_ignore_leading_and_trailing_zeros() {
 }
 
 /// The magnitude range comes before the digit count (measured on 2026-11-23,
-/// each as a parameter, twice).
+/// each as a parameter, twice; the `forty` rows with E86, E87, E-169 and
+/// E-170 on 2026-12-14).
 #[test]
 fn the_magnitude_range_comes_before_the_digit_count() {
     let forty = "1234567890123456789012345678901234567890";
@@ -81,6 +82,12 @@ fn the_magnitude_range_comes_before_the_digit_count() {
         (format!("{digits39}E88"), NumberProblem::Overflow),
         (format!("{digits39}E-168"), NumberProblem::TooManyDigits),
         (format!("{digits39}E-169"), NumberProblem::Underflow),
+        // `forty` ends in a zero, which the magnitude counts and the digit
+        // count does not.
+        (format!("{forty}E86"), NumberProblem::TooManyDigits),
+        (format!("{forty}E87"), NumberProblem::Overflow),
+        (format!("{forty}E-169"), NumberProblem::TooManyDigits),
+        (format!("{forty}E-170"), NumberProblem::Underflow),
         (format!("{forty}E2147483600"), NumberProblem::Overflow),
         (format!("{forty}E2147483647"), NumberProblem::Underflow),
     ] {
