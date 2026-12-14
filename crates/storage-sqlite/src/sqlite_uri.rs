@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! SQLite's reading of a `file:` URI, ported from `sqlite3ParseUri` in the
-//! bundled SQLite (3.46.0), for code that must name the file SQLite opens.
+//! bundled SQLite (3.54.1), for code that must name the file SQLite opens.
 //!
 //! After `file:`, a `//` starts an authority, which SQLite accepts only empty
 //! or `localhost`. The path runs to the first `?` and the query to the first
