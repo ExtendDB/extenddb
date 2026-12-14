@@ -130,7 +130,9 @@ pub fn parse(input: &str) -> PResult<Statement> {
 /// [`parse`] for a request that gives `parameters` as the values of the
 /// statement's `?` placeholders. A statement past the operator limit with more
 /// placeholders than that is refused for the parameter count rather than the
-/// operator count (measured 2026-11-02).
+/// operator count (measured 2026-11-02). It parses each member of an
+/// `ExecuteTransaction` request, so a call in the WHERE condition with a fault
+/// of its own is the statement's refusal (see `Parser::call_fault`).
 ///
 /// # Errors
 ///
@@ -142,7 +144,8 @@ pub fn parse_for_request(input: &str, parameters: &[AttributeValue]) -> PResult<
 /// [`parse_for_request`] for an ExecuteStatement request and for each
 /// statement of a BatchExecuteStatement request. Both refuse an
 /// `EXISTS(SELECT ...)` statement with no syntax error ahead of its other
-/// refusals. [`walk`] gives the order and its measurements.
+/// refusals, and both leave a call with a fault of its own to the checks of
+/// the condition. [`walk`] gives the order and its measurements.
 ///
 /// # Errors
 ///
