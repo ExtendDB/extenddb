@@ -437,6 +437,26 @@ fn a_number_set_refusal_lists_the_members_in_the_order_written() {
     }
 }
 
+/// Two sets of one map that repeat a value are refused in the order written,
+/// not the order of the map's names (measured 2026-12-08).
+#[test]
+fn the_first_written_number_set_of_a_map_is_the_one_refused() {
+    for sql in [
+        "UPDATE \"tbl\" SET v = {'z': <<1.0, 1>>, 'a': <<1, 1.0>>} WHERE pk = 'h'",
+        "UPDATE \"tbl\" SET v = {'z': <<1.0, 1>>, 'a': {'x': <<1, 1.0>>}} WHERE pk = 'h'",
+    ] {
+        assert_eq!(
+            written(sql),
+            Err(
+                "One or more parameter values were invalid: Input collection [1.0, 1] \
+                 contains duplicates! under root.z"
+                    .to_owned()
+            ),
+            "{sql}"
+        );
+    }
+}
+
 /// The refused set lists its own members in the order written: the WHERE
 /// condition's sets are checked ahead of the SET values', and an earlier set
 /// in the text with the same members in another order is not the one refused

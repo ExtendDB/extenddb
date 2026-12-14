@@ -256,6 +256,16 @@ fn a_parameter_in_a_bag_is_refused_at_its_position() {
 }
 
 #[test]
+fn a_parameter_after_a_bag_member_is_refused_as_a_parameter() {
+    for sql in [
+        "UPDATE \"t\" SET v = <<1, ?, 1>> WHERE pk = 'h'",
+        "UPDATE \"t\" SET v = <<1, 1, ?>> WHERE pk = 'h'",
+    ] {
+        assert_eq!(err(sql), parameter_in_literal(sql, "root"), "{sql}");
+    }
+}
+
+#[test]
 fn a_sign_before_a_set_value_that_is_not_a_number() {
     assert_eq!(
         err("UPDATE \"t\" SET a = -b WHERE pk = 'p'"),

@@ -183,7 +183,17 @@ impl Parser {
                     let at = self.span();
                     self.bump();
                     self.take_param_index();
-                    self.defer(&format!("{BAG_MEMBER_TYPES} at {at}"));
+                    // After a member the service names the parameter, and
+                    // as the first member the bag (measured 2026-12-08:
+                    // `<<1, ?, 1>>`, `<<1, 1, ?>>`; `<<?>>` 2026-11-02). A
+                    // parameter followed by members is not measured.
+                    if members.is_empty() {
+                        self.defer(&format!("{BAG_MEMBER_TYPES} at {at}"));
+                    } else {
+                        self.defer(&format!(
+                            "Unsupported data type: Parameter under key {path} at {at}"
+                        ));
+                    }
                 } else {
                     match self.literal_value(path)? {
                         AttributeValue::S(s) => {
@@ -228,7 +238,8 @@ impl Parser {
             }));
         }
         if saw_number {
-            self.number_sets.push((self.in_where, members));
+            self.number_sets
+                .push((self.in_where, path.to_owned(), members));
             Ok(AttributeValue::NS(numbers))
         } else {
             Ok(AttributeValue::SS(strings))

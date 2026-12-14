@@ -34,10 +34,9 @@
 //!
 //! A map literal holds its members in name order, not in the order they are
 //! written, so where two members of one map both have a problem the one
-//! reported can differ from the service's. A number set holds its members in
-//! text order, so a refusal lists them in the order the parser read them in
-//! the first set of the same clause (WHERE, or the written values) that has
-//! those members.
+//! reported can differ from the service's. A refusal of a number set that
+//! repeats a value names the first such set of the clause (WHERE, or the
+//! written values) as written, and lists its members in the order written.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -252,43 +251,38 @@ fn number(text: &str, path: &str) -> Result<(), String> {
 /// a map member `root.x`, in a list `root[0]`, also in a set_add, in an IN
 /// list and in a call's argument).
 fn number_set(members: &BTreeSet<String>, path: &str, sets: Written) -> Result<(), String> {
-    let mut values = HashSet::with_capacity(members.len());
-    let repeated = members.iter().any(|text| {
-        !values.insert(validate_and_normalize_number(text).unwrap_or_else(|_| text.clone()))
-    });
-    if !repeated {
+    if !has_equal_values(members.iter()) {
         return Ok(());
     }
-    let mut listed: Vec<String> = members.iter().map(|text| decimal_text(text)).collect();
-    let mut sorted = listed.clone();
-    sorted.sort();
-    // The first number set of the clause with these members is the one
-    // refused, as the walk meets a clause's sets in the order written.
-    // shortcut: a map's members are met in name order, so two sets in one
-    // map with the same members in two orders can list the other's order;
-    // carry the written order in the literal if that is measured to matter.
-    if let Some(written) = written_number_sets(sets.source)
+    // The service reads a map's members in the order written, and this walk
+    // meets them in name order, so the set refused is the first one of the
+    // clause, as written, that repeats a value (measured 2026-12-08: `{'z':
+    // <<1.0, 1>>, 'a': <<1, 1.0>>}` is refused under `root.z`).
+    let (path, listed) = written_number_sets(sets.source)
         .into_iter()
-        .filter(|(in_where, _)| *in_where == sets.in_where)
-        .map(|(_, texts)| {
-            texts
-                .iter()
-                .map(|text| decimal_text(text))
-                .collect::<Vec<_>>()
-        })
-        .find(|set| {
-            let mut set = set.clone();
-            set.sort();
-            set == sorted
-        })
-    {
-        listed = written;
-    }
+        .filter(|(in_where, ..)| *in_where == sets.in_where)
+        .find(|(.., texts)| has_equal_values(texts.iter()))
+        .map_or_else(
+            || (path.to_owned(), members.iter().cloned().collect()),
+            |(_, written_path, texts)| (written_path, texts),
+        );
+    let listed: Vec<String> = listed.iter().map(|text| decimal_text(text)).collect();
     Err(format!(
         "One or more parameter values were invalid: Input collection [{}] contains duplicates! \
          under {path}",
         listed.join(", ")
     ))
+}
+
+/// Whether two of the number texts read as one value.
+fn has_equal_values<'a>(texts: impl Iterator<Item = &'a String>) -> bool {
+    let mut values = HashSet::new();
+    let mut repeated = false;
+    for text in texts {
+        repeated |=
+            !values.insert(validate_and_normalize_number(text).unwrap_or_else(|_| text.clone()));
+    }
+    repeated
 }
 
 /// A number literal written as the decimal it reads as: the digits without
