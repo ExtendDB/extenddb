@@ -1005,6 +1005,10 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
          (2.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET g = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
+        # Measured 2026-12-14: the sum is a number, refused for the string key g
+        # before the item is read.
+        ([UPDATE_A, "UPDATE {t} SET g = z + gs WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (2.0, None, None)),
         (["DELETE FROM {t} WHERE pk = '{ok}' AND sk = 'b'",
           "DELETE FROM {t} WHERE pk = '{missing}' AND sk = 'b'"], "INDEXES", (3.0, 2.0, 1.0)),
         (["INSERT INTO {t} VALUE {{'pk':'{missing}','sk':'b','a':1,'g':'q','gs':'1'}}",
@@ -1025,6 +1029,7 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         "absent-attribute",
         "key-update-is-not-charged",
         "index-key-type-is-not-charged",
+        "index-key-sum-is-not-charged",
         "deletes",
         "inserts",
     ],
