@@ -100,6 +100,12 @@ log, and stops when its pid is killed or `stop()` is called.
 With fake binaries, it also proves that the wrapper refuses a binary of
 another release before `serve` runs.
 
+`test/action.test.js`, with `EXTENDDB_BINARY` set in the same way, runs
+`github-action/main.js` and `github-action/post.js` with the files and the
+variables that the runner gives them. `main.js` downloads the platform package
+from a stand-in for the registry on 127.0.0.1, which serves a package that
+holds `EXTENDDB_BINARY`.
+
 ## Releasing
 
 The launcher versions **with** the server, off the same `vMAJOR.MINOR.PATCH`

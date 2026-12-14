@@ -168,6 +168,7 @@ jobs:
           cd packaging/npm
           node test/launcher.test.js
           node test/start.test.js
+          node test/action.test.js
 
       - name: Act as an earlier step that exported an AWS session token
         # The action must clear it: the dev server refuses a request that
