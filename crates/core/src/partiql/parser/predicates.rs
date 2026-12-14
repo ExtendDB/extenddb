@@ -4,7 +4,9 @@
 //! The predicates that follow an operand in a condition: `IN`, `BETWEEN`,
 //! `LIKE` and their `NOT` forms, and `IS`; and what may follow a predicate.
 
-use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser};
+use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser, forms};
+use crate::expression::ExpressionKind;
+use crate::expression::check_call_operands;
 use crate::partiql::ast::{CompareOp, Operand, Path, PathStep, TypeName, WhereExpr};
 use crate::partiql::lexer::{Token, TokenKind, WordClass, is_function_keyword, word_class};
 use crate::partiql::operand_types::ordering_fault;
@@ -105,12 +107,16 @@ impl Parser {
     /// The three functions taken as an operand of a comparison, `BETWEEN` or
     /// `IN` get the refusal too, ahead of the predicate that takes them
     /// (measured 2026-12-13: `b = contains(a, a)`, `b IN [b, contains(a,
-    /// a)]` and `c < contains(a, a)` name `contains`). A `begins_with`
-    /// whose prefix is a literal of a type other than S and B is refused for
-    /// that type, and like an ordering operand it replaces a repeat written
-    /// after it (measured 2026-12-13: `begins_with(c, 1) AND d = d` and `c =
-    /// begins_with(yy, 1) AND b = begins_with(zz, zz)` name `begins_with`
-    /// and N).
+    /// a)]` and `c < contains(a, a)` name `contains`). A call with a fault
+    /// of its own (see [`Parser::call_fault`]), taken as an operand or a
+    /// `begins_with` predicate, is refused for that fault, and like an
+    /// ordering operand it replaces a repeat written after it (measured
+    /// 2026-12-13: `begins_with(c, 1) AND d = d` and `c = begins_with(yy, 1)
+    /// AND b = begins_with(zz, zz)` name `begins_with` and N; measured
+    /// 2026-12-14: `begins_with(c, ?)` with an N or a BOOL parameter, `b =
+    /// attribute_exists(a, b)`, `b = attribute_exists(1)`, `b =
+    /// begins_with(a)`, `b = attribute_type(a, 1)` and `b = size(a, b)`
+    /// before `b = contains(a, a)` name their own fault).
     pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
         if !self.in_where
             || self.found.distinct_operand.is_some()
@@ -125,23 +131,26 @@ impl Parser {
             _ => Vec::new(),
         };
         for operand in operands {
-            if let Operand::Function(name, args) = operand
-                && matches!(name.as_str(), "begins_with" | "contains" | "attribute_type")
+            let Operand::Function(name, args) = operand else {
+                continue;
+            };
+            if self.call_fault(name, &args.iter().collect::<Vec<_>>()) {
+                self.found.ordering_fault_first = true;
+                return;
+            }
+            if matches!(name.as_str(), "begins_with" | "contains" | "attribute_type")
                 && let [first, other] = args.as_slice()
             {
                 self.keep_repeat(name, first, other == first);
                 if self.found.distinct_operand.is_some() {
                     return;
                 }
-                if name == "begins_with" && refused_prefix(other) {
-                    self.found.ordering_fault_first = true;
-                    return;
-                }
             }
         }
         let types = |index: usize| self.parameter_types.get(index).copied().flatten();
         if ordering_fault(expr, &types)
-            || matches!(expr, WhereExpr::BeginsWith(_, prefix) if refused_prefix(prefix))
+            || matches!(expr, WhereExpr::BeginsWith(first, prefix)
+                if self.call_fault("begins_with", &[first, prefix]))
         {
             self.found.ordering_fault_first = true;
             return;
@@ -170,6 +179,24 @@ impl Parser {
             _ => return,
         };
         self.keep_repeat(operator, first, repeated);
+    }
+
+    /// Whether a call to a condition function has a fault that the checks of
+    /// the condition it is translated into refuse (see
+    /// `check_call_operands`): an operand count the function does not take,
+    /// an operand of `attribute_exists` or `attribute_not_exists` that is not
+    /// a document path, or a second operand of `begins_with` or
+    /// `attribute_type`, a literal or a parameter, that the function refuses.
+    fn call_fault(&self, name: &str, args: &[&Operand]) -> bool {
+        forms::CONDITION_FUNCTIONS.contains(&name)
+            && check_call_operands(
+                name,
+                args,
+                ExpressionKind::Condition,
+                |arg| matches!(arg, Operand::Path(_)),
+                |arg| arg.value_in(&self.parameter_values),
+            )
+            .is_err()
     }
 
     /// Keep the refusal of `operator` when its first operand is a repeated
@@ -534,13 +561,6 @@ impl Parser {
 
 #[cfg(test)]
 mod tests;
-
-/// Whether the prefix of a `begins_with` is a literal that the condition's
-/// checks refuse for its type: anything but a string or a binary.
-fn refused_prefix(prefix: &Operand) -> bool {
-    matches!(prefix, Operand::Literal(value)
-        if !matches!(value, AttributeValue::S(_) | AttributeValue::B(_)))
-}
 
 /// A path as the service prints it in the refusal of a repeated first
 /// operand: `[a]`, `[a, b]`, `[a, [0]]`.

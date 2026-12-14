@@ -367,6 +367,83 @@ fn a_repeat_in_a_call_taken_as_an_operand_is_refused_first() {
 }
 
 #[test]
+fn a_call_with_a_fault_of_its_own_written_first_keeps_no_repeat() {
+    // Measured 2026-12-14: the service names the fault of the call, which
+    // the condition's checks report, so the parse keeps no repeat after it.
+    // A call with no fault of its own keeps the repeat after it.
+    let n = [AttributeValue::N("1".to_owned())];
+    let boolean = [AttributeValue::Bool(true)];
+    let string = [AttributeValue::S("x".to_owned())];
+    let binary = [AttributeValue::B(b"x".to_vec())];
+    let none: &[AttributeValue] = &[];
+    for (condition, parameters, repeat) in [
+        ("begins_with(c, ?) AND b = contains(a, a)", &n[..], None),
+        (
+            "begins_with(c, ?) AND b = contains(a, a)",
+            &boolean[..],
+            None,
+        ),
+        (
+            "c = begins_with(yy, ?) AND b = begins_with(zz, zz)",
+            &n[..],
+            None,
+        ),
+        (
+            "b = attribute_exists(a, b) AND b = contains(a, a)",
+            none,
+            None,
+        ),
+        ("b = attribute_exists(1) AND b = contains(a, a)", none, None),
+        ("b = begins_with(a) AND b = contains(a, a)", none, None),
+        (
+            "b = attribute_type(a, 1) AND b = contains(a, a)",
+            none,
+            None,
+        ),
+        (
+            "b = attribute_type(a, ?) AND b = contains(a, a)",
+            &n[..],
+            None,
+        ),
+        (
+            "b = attribute_type(a, 'X') AND b = contains(a, a)",
+            none,
+            None,
+        ),
+        ("b = size(a, b) AND b = contains(a, a)", none, None),
+        ("b IN [attribute_exists(1), contains(a, a)]", none, None),
+        ("n BETWEEN begins_with(a) AND contains(a, a)", none, None),
+        (
+            "c = begins_with(yy, ?) AND b = begins_with(zz, zz)",
+            &string[..],
+            Some(("begins_with", "[zz]")),
+        ),
+        (
+            "begins_with(c, ?) AND b = contains(a, a)",
+            &binary[..],
+            Some(("contains", "[a]")),
+        ),
+        (
+            "b = attribute_exists(a) AND b = contains(a, a)",
+            none,
+            Some(("contains", "[a]")),
+        ),
+        (
+            "b = attribute_type(a, 'S') AND b = contains(a, a)",
+            none,
+            Some(("contains", "[a]")),
+        ),
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'w' AND {condition}");
+        assert_eq!(
+            request_with(&sql, parameters).err().map(|e| e.message),
+            repeat.map(|(function, name)| refusal(function, name)),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
 fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
     let bool_parameter = [AttributeValue::Bool(true)];
     // The refused operand is written at or before the repeat: it is the

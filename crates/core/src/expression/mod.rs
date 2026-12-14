@@ -62,6 +62,7 @@ pub use search_condition::{
     SearchCondition, search_condition_name_refs, validate_conditions_against_search_schema,
     validate_search_condition_expression,
 };
+pub(crate) use semantics::check_call_operands;
 pub use semantics::{validate_condition_semantics, validate_update_semantics};
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;

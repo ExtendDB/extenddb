@@ -211,6 +211,9 @@ fn parse_attempt_into(
         pos: 0,
         next_param: 0,
         parameters: parameters.map(<[AttributeValue]>::len),
+        parameter_values: parameters
+            .map(<[AttributeValue]>::to_vec)
+            .unwrap_or_default(),
         parameter_types: parameters.map(unorderable_types).unwrap_or_default(),
         parameter_not_numbers: parameters
             .map(|values| {
@@ -278,6 +281,8 @@ struct Parser {
     /// How many parameters the request gives, when the statement is parsed
     /// for a request.
     parameters: Option<usize>,
+    /// The values of the parameters the request gives, by position.
+    parameter_values: Vec<AttributeValue>,
     /// For each parameter the request gives, its type code when an ordering
     /// operator refuses it (see [`operand_types::ordering_fault`]).
     parameter_types: Vec<Option<&'static str>>,

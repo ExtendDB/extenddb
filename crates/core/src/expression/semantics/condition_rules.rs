@@ -124,6 +124,32 @@ fn walk_condition_function(
         walk_condition_operand(arg, list_index, maps, kind, false)?;
     }
     check_condition_call_name(name, operand_position, kind)?;
+    check_call_operands(
+        name,
+        args,
+        kind,
+        |arg| matches!(arg, Expr::Path(_)),
+        |arg| match arg {
+            Expr::Placeholder(p) => maps.values.get(p),
+            _ => None,
+        },
+    )
+}
+
+/// The checks on the operands of a condition function call: the operand
+/// count, the document path of `attribute_exists` and `attribute_not_exists`,
+/// and the type of the second operand of `begins_with` and `attribute_type`
+/// and the type name `attribute_type` takes. `is_path` tells whether an
+/// operand is a document path, and `value` gives the value of an operand
+/// that has one. The `PartiQL` parser makes the same checks on a call taken
+/// as an operand (see `Parser::refuse_repeated_first_operand`).
+pub(crate) fn check_call_operands<'a, T>(
+    name: &str,
+    args: &'a [T],
+    kind: ExpressionKind,
+    is_path: impl Fn(&T) -> bool,
+    value: impl Fn(&'a T) -> Option<&'a AttributeValue>,
+) -> Result<(), DynamoDbError> {
     let expected = match name {
         "attribute_exists" | "attribute_not_exists" | "size" => 1,
         _ => 2,
@@ -131,37 +157,27 @@ fn walk_condition_function(
     if args.len() != expected {
         return Err(operand_count_err(kind, name, args.len()));
     }
-    if matches!(name, "attribute_exists" | "attribute_not_exists")
-        && !matches!(args[0], Expr::Path(_))
-    {
+    if matches!(name, "attribute_exists" | "attribute_not_exists") && !is_path(&args[0]) {
         return Err(requires_document_path(kind, name));
     }
-    if name == "begins_with"
-        && let Expr::Placeholder(p) = &args[1]
-        && let Some(val) = maps.values.get(p)
-        && !matches!(val, AttributeValue::S(_) | AttributeValue::B(_))
-    {
-        return Err(operand_type_err(kind, name, attribute_type_code(val)));
-    }
-    if name == "attribute_type"
-        && let Expr::Placeholder(p) = &args[1]
-        && let Some(val) = maps.values.get(p)
-    {
-        match val {
-            AttributeValue::S(type_name) => {
-                const VALID: [&str; 10] =
-                    ["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"];
-                if !VALID.contains(&type_name.as_str()) {
-                    return Err(validation(
-                        kind,
-                        &format!(
-                            "Invalid attribute type name found; type: {type_name}, valid types: {{S,SS,N,NS,B,BS,BOOL,NULL,L,M}}"
-                        ),
-                    ));
-                }
+    match (name, args.get(1).and_then(value)) {
+        ("begins_with", Some(AttributeValue::S(_) | AttributeValue::B(_))) => Ok(()),
+        ("attribute_type", Some(AttributeValue::S(type_name))) => {
+            const VALID: [&str; 10] = ["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"];
+            if VALID.contains(&type_name.as_str()) {
+                Ok(())
+            } else {
+                Err(validation(
+                    kind,
+                    &format!(
+                        "Invalid attribute type name found; type: {type_name}, valid types: {{S,SS,N,NS,B,BS,BOOL,NULL,L,M}}"
+                    ),
+                ))
             }
-            other => return Err(operand_type_err(kind, name, attribute_type_code(other))),
         }
+        ("begins_with" | "attribute_type", Some(other)) => {
+            Err(operand_type_err(kind, name, attribute_type_code(other)))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }

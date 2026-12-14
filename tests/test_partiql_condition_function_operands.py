@@ -75,6 +75,10 @@ BEGINS_WITH_N = (
     "operand type: N"
 )
 KEY_FILTER = "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
+OPERAND_TYPE = (
+    "Incorrect operand type for operator or function; operator or function: {}, operand type: {}"
+)
+DOCUMENT_PATH = "Operator or function requires a document path; operator or function: {}"
 
 
 @pytest.fixture(scope="module")
@@ -339,6 +343,65 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
             "SELECT * FROM \"{t}-none\" WHERE pk = '{k}' AND b = contains(a, a)",
             REPEAT.format("contains", "[a]"),
         ),
+        # A call taken as an operand with a fault of its own, written before
+        # a repeat, is refused for that fault (measured 2026-12-14).
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = attribute_exists(a, b) "
+            "AND b = contains(a, a)",
+            OPERAND_COUNT.format("attribute_exists", 2),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = attribute_exists(1) "
+            "AND b = contains(a, a)",
+            DOCUMENT_PATH.format("attribute_exists"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = begins_with(a) AND b = contains(a, a)",
+            OPERAND_COUNT.format("begins_with", 1),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = attribute_type(a, 1) "
+            "AND b = contains(a, a)",
+            OPERAND_TYPE.format("attribute_type", "N"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = size(a, b) AND b = contains(a, a)",
+            OPERAND_COUNT.format("size", 2),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b IN [attribute_exists(1), contains(a, a)]",
+            DOCUMENT_PATH.format("attribute_exists"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b IN [attribute_type(a, 1)] "
+            "AND b = contains(a, a)",
+            OPERAND_TYPE.format("attribute_type", "N"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND n BETWEEN begins_with(a) "
+            "AND contains(a, a)",
+            OPERAND_COUNT.format("begins_with", 1),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND b = attribute_type(a, 1) "
+            "AND b = contains(a, a)",
+            OPERAND_TYPE.format("attribute_type", "N"),
+        ),
+        (
+            "DELETE FROM \"{t}\" WHERE pk = '{k}' AND b = begins_with(a) AND b = contains(a, a)",
+            OPERAND_COUNT.format("begins_with", 1),
+        ),
+        # A call with no fault of its own keeps the repeat after it.
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = attribute_exists(a) "
+            "AND b = contains(a, a)",
+            REPEAT.format("contains", "[a]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = attribute_type(a, 'S') "
+            "AND b = contains(a, a)",
+            REPEAT.format("contains", "[a]"),
+        ),
     ],
 )
 def test_a_repeated_first_operand_of_a_call_operand_is_refused(
@@ -370,6 +433,100 @@ def test_a_repeated_first_operand_of_a_call_operand_in_a_transaction_and_a_batch
         resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
         assert resp["Responses"][0]["Error"] == {"Code": "ValidationError", "Message": message}
     assert _get(dynamodb_client, htable, "fr-tb") == item
+
+
+N_1 = [{"N": "1"}]
+BOOL_TRUE = [{"BOOL": True}]
+
+
+# A prefix parameter of a type begins_with refuses, written before a repeat,
+# is refused for its type; one of a type it takes keeps the repeat (measured
+# 2026-12-14).
+@pytest.mark.parametrize(
+    ("statement", "parameters", "message"),
+    [
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, ?) AND b = contains(a, a)",
+            N_1,
+            BEGINS_WITH_N,
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, ?) AND b = contains(a, a)",
+            BOOL_TRUE,
+            OPERAND_TYPE.format("begins_with", "BOOL"),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND begins_with(c, ?) "
+            "AND b = contains(a, a)",
+            N_1,
+            BEGINS_WITH_N,
+        ),
+        (
+            "DELETE FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, ?) AND b = contains(a, a)",
+            BOOL_TRUE,
+            OPERAND_TYPE.format("begins_with", "BOOL"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND c = begins_with(yy, ?) "
+            "AND b = begins_with(zz, zz)",
+            N_1,
+            BEGINS_WITH_N,
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND c = begins_with(yy, ?) "
+            "AND b = begins_with(zz, zz)",
+            BOOL_TRUE,
+            OPERAND_TYPE.format("begins_with", "BOOL"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND b = attribute_type(a, ?) "
+            "AND b = contains(a, a)",
+            N_1,
+            OPERAND_TYPE.format("attribute_type", "N"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND c = begins_with(yy, ?) "
+            "AND b = begins_with(zz, zz)",
+            [{"S": "x"}],
+            REPEAT.format("begins_with", "[zz]"),
+        ),
+        (
+            "DELETE FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, ?) AND b = contains(zz, zz)",
+            [{"S": "x"}],
+            REPEAT.format("contains", "[zz]"),
+        ),
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, ?) AND b = contains(a, a)",
+            [{"B": b"x"}],
+            REPEAT.format("contains", "[a]"),
+        ),
+    ],
+)
+def test_a_prefix_parameter_written_before_a_repeat_is_checked_for_its_type(
+    dynamodb_client, htable, statement, parameters, message
+):
+    item = {"pk": {"S": "fp-w"}, **REPEAT_ITEM}
+    dynamodb_client.put_item(TableName=htable, Item=item)
+    statement = statement.format(t=htable, k="fp-w")
+    assert _refusal(dynamodb_client, statement, parameters) == ("ValidationException", message)
+    assert _get(dynamodb_client, htable, "fp-w") == item
+
+
+def test_a_prefix_parameter_written_before_a_repeat_in_a_batch(dynamodb_client, htable):
+    item = {"pk": {"S": "fp-b"}, **REPEAT_ITEM}
+    dynamodb_client.put_item(TableName=htable, Item=item)
+    statement = (
+        f"UPDATE \"{htable}\" SET c = 1 WHERE pk = 'fp-b' AND begins_with(c, ?) "
+        "AND b = contains(a, a)"
+    )
+    resp = dynamodb_client.batch_execute_statement(
+        Statements=[{"Statement": statement, "Parameters": BOOL_TRUE}]
+    )
+    assert resp["Responses"][0]["Error"] == {
+        "Code": "ValidationError",
+        "Message": OPERAND_TYPE.format("begins_with", "BOOL"),
+    }
+    assert _get(dynamodb_client, htable, "fp-b") == item
 
 
 @pytest.fixture(scope="module")
