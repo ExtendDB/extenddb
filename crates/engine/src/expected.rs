@@ -191,16 +191,15 @@ fn desugar_one(
     if !count_ok {
         return Err(single_write(invalid_argument_count(op_str)));
     }
-    // The `ScanFilter` checks follow the value count above, as on the
-    // service: a type the operator does not take, values of two types, and a
-    // `BETWEEN` range whose lower bound is above its upper bound. The service
-    // sends each after `1 validation error detected: `, also for a table that
-    // does not exist (measured 2026-12-12 and 2026-12-13 on PutItem,
-    // UpdateItem and DeleteItem).
-    crate::legacy_filter::validate_legacy_condition(op_str, vals).map_err(|err| match err {
-        DynamoDbError::ValidationException(text) => {
-            extenddb_core::validation::number::operations::single_write(text)
-        }
+    // The value checks of `ScanFilter` follow the value count above, as on
+    // the service: a type the operator does not take, values of two types,
+    // and a `BETWEEN` range whose lower bound is above its upper bound. The
+    // service sends each after `1 validation error detected: `, also for a
+    // table that does not exist (measured 2026-12-12 and 2026-12-13 on
+    // PutItem, UpdateItem and DeleteItem). The count above is the only count
+    // check of an entry.
+    crate::legacy_filter::validate_legacy_values(op_str, vals).map_err(|err| match err {
+        DynamoDbError::ValidationException(text) => single_write(text),
         other => other,
     })?;
 
@@ -343,6 +342,14 @@ mod tests {
         AttributeValue::S(v.to_owned())
     }
 
+    fn n(v: &str) -> AttributeValue {
+        AttributeValue::N(v.to_owned())
+    }
+
+    fn ss(v: &str) -> AttributeValue {
+        AttributeValue::SS([v.to_owned()].into())
+    }
+
     fn desugar_tested(
         tested: ExpectedAttributeValue,
     ) -> Result<(Expr, ExpressionMaps), DynamoDbError> {
@@ -362,7 +369,8 @@ mod tests {
     /// UpdateItem or DeleteItem: a wrong number of values (2026-11-13,
     /// 2026-11-14 and 2026-11-17, and NOT_NULL with a one-value list on
     /// 2026-12-13), both `Value` and `AttributeValueList` (2026-11-17), and
-    /// neither (2026-11-14).
+    /// neither (2026-11-14). A wrong number of values of a type the operator
+    /// does not take gets the count text (2026-12-12 and 2026-12-14).
     #[test]
     fn refused_entries_get_the_measured_text() {
         const PREFIX: &str =
@@ -428,6 +436,15 @@ mod tests {
             (
                 make_expected(Some("FOO"), Some(vec![s("READY")]), Some(s("READY"))),
                 BOTH.to_owned(),
+            ),
+            (make_expected(Some("GT"), Some(vec![ss("a"), ss("b")]), None), count("GT")),
+            (
+                make_expected(Some("BETWEEN"), Some(vec![AttributeValue::Bool(true)]), None),
+                count("BETWEEN"),
+            ),
+            (
+                make_expected(Some("BEGINS_WITH"), Some(vec![n("1"), n("2")]), None),
+                count("BEGINS_WITH"),
             ),
         ];
         for op in [
