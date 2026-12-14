@@ -57,6 +57,9 @@ fn read_levels(operation: &str, input: &Value) -> usize {
                 1 + entries.values().map(entry).max().unwrap_or(0)
             })
     };
+    // `put_item_item` refuses a PutItem `Item` this deep first, with the text
+    // alone (#814). The `Item` arm changes no answer until that text carries
+    // the prefix.
     let item = if operation == "PutItem" {
         "Item"
     } else {
@@ -149,6 +152,8 @@ mod tests {
                 json!({"Expected": deep, "AttributeUpdates": {"c": {"Value": maps(63, &leaf)}}}),
                 [false, true, false],
             ),
+            // The `ExpressionAttributeValues` exclusion: the service answers
+            // this body with its usage text, not the nesting text (#1858).
             (
                 "values-beside-value-maps-62",
                 json!({"Expected": {"a": {"Value": maps(62, &leaf)}}, "ExpressionAttributeValues": {}}),
