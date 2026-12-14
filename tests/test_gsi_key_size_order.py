@@ -222,6 +222,86 @@ def test_batch_and_partiql_writes_name_the_first_index_by_name_hash(
     assert _reasons(err) == [("ValidationError", BY_HASH[shape])] * 2
 
 
+PATH = (
+    "Key attributes must be scalars; list random access '[]' and map lookup '.' "
+    "are not allowed: Key: r"
+)
+
+
+def test_a_literal_over_the_limit_comes_before_a_path_into_a_key(dynamodb_client, table):
+    """Measured on DynamoDB in us-east-1 on 2026-12-14, two runs of each shape.
+    `r` is the HASH key of zzR, so `r.x` is a path into a key attribute."""
+    over = _over("a", 2049, 2048, "aaH")
+    values = {":big": {"S": BIG}, ":v": {"S": "v"}}
+    for update, condition in [
+        ("SET a = :big, r.x = :v", None),
+        ("SET r.x = :v, a = :big", None),
+        ("SET a = :big", "r.x = :v"),
+        ("SET a = :big, note = if_not_exists(r.x, :v)", None),
+        ("SET a = :big REMOVE r.x", None),
+    ]:
+        used = update + (condition or "")
+        request = {
+            "TableName": table,
+            "Key": {"pk": {"S": "k1"}},
+            "UpdateExpression": update,
+            "ExpressionAttributeValues": {k: v for k, v in values.items() if k in used},
+        }
+        if condition:
+            request["ConditionExpression"] = condition
+        err = _refused(dynamodb_client.update_item, **request)
+        assert _message(err) == ("ValidationException", over), update
+        err = _refused(dynamodb_client.transact_write_items, TransactItems=[{"Update": request}])
+        assert _reasons(err) == [("ValidationError", over)], update
+    # A value copied from the item is sized on the written item, after the path.
+    copied = {
+        "TableName": table,
+        "Key": {"pk": {"S": "k1"}},
+        "UpdateExpression": "SET a = src, r.x = :v",
+        "ExpressionAttributeValues": {":v": {"S": "v"}},
+    }
+    err = _refused(dynamodb_client.update_item, **copied)
+    assert _message(err) == ("ValidationException", PATH)
+    err = _refused(dynamodb_client.transact_write_items, TransactItems=[{"Update": copied}])
+    assert _reasons(err) == [("ValidationError", PATH)]
+    # A Put reports an over-limit value in its item ahead of a path in its own
+    # condition. In a transaction a key value of the wrong type comes after it.
+    mismatch = (
+        "One or more parameter values were invalid: Type mismatch for Index Key a "
+        "Expected: S Actual: N IndexName: aaH"
+    )
+    zzp = _over("p", 2049, 2048, "zzP")
+    for item, single, transacted in [
+        ({"a": {"S": BIG}}, over, over),
+        ({"a": {"N": "1"}}, mismatch, PATH),
+        ({"a": {"N": "1"}, "p": {"S": BIG}}, zzp, zzp),
+    ]:
+        put = {
+            "TableName": table,
+            "Item": {"pk": {"S": "k2"}, **item},
+            "ConditionExpression": "r.x = :v",
+            "ExpressionAttributeValues": {":v": {"S": "v"}},
+        }
+        err = _refused(dynamodb_client.put_item, **put)
+        assert _message(err) == ("ValidationException", single), item
+        err = _refused(dynamodb_client.transact_write_items, TransactItems=[{"Put": put}])
+        assert _reasons(err) == [("ValidationError", transacted)], item
+    # An over-limit value in an earlier item comes before a path in a later one.
+    err = _refused(
+        dynamodb_client.transact_write_items,
+        TransactItems=[
+            {"Put": {"TableName": table, "Item": {"pk": {"S": "k3"}, "a": {"S": BIG}}}},
+            {"Update": {
+                "TableName": table,
+                "Key": {"pk": {"S": "k4"}},
+                "UpdateExpression": "SET r.x = :v",
+                "ExpressionAttributeValues": {":v": {"S": "v"}},
+            }},
+        ],
+    )
+    assert _reasons(err) == [("ValidationError", over), ("None", None)]
+
+
 def test_nothing_refused_was_written(dynamodb_client, table):
     """Runs last in the module."""
     assert dynamodb_client.scan(TableName=table, ConsistentRead=True)["Items"] == []
