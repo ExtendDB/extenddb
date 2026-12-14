@@ -2510,8 +2510,8 @@ _BAD_TARGET_NAME = (
     "1 validation error detected: Value 'bad name!' at 'targetTableName' failed to "
     "satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
 )
-# ExtendDB lists the enum values in another order than DynamoDB, so a row
-# with this text matches the message up to the list.
+# ExtendDB listed the enum values in another order than DynamoDB until #1838,
+# so a row with this text matches the message up to the list.
 _BAD_BACKUP_TYPE = (
     "1 validation error detected: Value 'BAD' at 'backupType' failed to satisfy "
     "constraint: Member must satisfy enum value set:"
