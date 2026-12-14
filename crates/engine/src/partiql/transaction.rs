@@ -158,8 +158,8 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
     }
     super::check_parameters(obj.get("Parameters")).map_err(DynamoDbError::ValidationException)?;
     let req = SingleRequest::from_body(obj)?;
-    let stmt = parse_for_request(&req.statement, req.parameters.len())
-        .map_err(|e| positional(&e.message))?;
+    let stmt =
+        parse_for_request(&req.statement, &req.parameters).map_err(|e| positional(&e.message))?;
     super::check_statement(&stmt, &req.parameters, &req.statement)
         .map_err(|message| positional(&message))?;
     if let Statement::Select(select) = &stmt {
@@ -335,8 +335,8 @@ fn member_projection(
     let mut bridge = ExprBridge::new(&[]);
     let rendered: Vec<String> = paths.iter().map(|path| bridge.path(path)).collect();
     let maps = build_expression_maps(Some(&bridge.names_map()), None);
-    let paths = parse_projection_expr(&rendered.join(", "), &ctx.limits)?;
-    ItemProjection::compile(&paths, &maps, true).map(Some)
+    let (paths, list_index) = parse_projection_expr(&rendered.join(", "), &ctx.limits)?;
+    ItemProjection::compile(&paths, list_index.as_deref(), &maps, true).map(Some)
 }
 
 /// Give each item of a `TransactGetItems` answer its member's projection.

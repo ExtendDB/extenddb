@@ -39,6 +39,7 @@ mod cmd_verify;
 mod init_helpers;
 mod manage_http;
 mod manage_types;
+mod serve_catalog;
 mod serve_helpers;
 mod util;
 
@@ -164,7 +165,7 @@ pub fn run(build: BuildInfo) -> anyhow::Result<()> {
         }
         Command::Settings(args) => run_interactive(cmd_settings::run(args)),
         Command::Manage(args) => run_interactive(cmd_manage::run(args)),
-        Command::CatalogCheck(args) => run_interactive(cmd_catalog_check::run(args)),
+        Command::CatalogCheck(args) => run_interactive(cmd_catalog_check::run(args, build.version)),
         Command::EncryptionKey(args) => {
             let code = run_interactive(cmd_encryption_key::run(args))?;
             if code != 0 {

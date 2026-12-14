@@ -21,7 +21,13 @@ import types
 import psycopg2
 import pytest
 
-from lifecycle_helpers import PG_ADMIN_CONN, _init_args, _run_extenddb
+from lifecycle_helpers import (
+    PG_ADMIN_CONN,
+    _init_args,
+    _patch_config_port,
+    _run_extenddb,
+    _wait_for_server,
+)
 from test_cli_vector_catalog_migration import _latest
 
 ROW = "data_database_connection_string"
@@ -122,6 +128,24 @@ def test_status_rewrap_and_set_data_connection_run_with_the_configured_kek(keyed
     ok(run("encryption-key", "status"), AUTHENTICATED)
     set_data_connection()
     ok(run("verify"), HEALTHY)
+
+
+def test_serve_checks_the_catalog_with_the_configured_kek(keyed, cli_env):
+    """serve reads the catalog status before it binds its port. On a catalog
+    with a key ring, the status read opens the data connection string row with
+    the KEK that key_file names, so serve starts. The test turns off the
+    memory lock requirement, which this check does not depend on."""
+    config = cli_env["config_path"]
+    with open(config) as f:
+        text = f.read()
+    with open(config, "w") as f:
+        f.write(text.replace(
+            "[auth.encryption]\n", "[auth.encryption]\nrequire_locked_memory = false\n", 1
+        ))
+    _patch_config_port(config, cli_env["port"])
+    served = keyed.run("serve")
+    assert served.returncode == 0, served.stdout + served.stderr
+    assert _wait_for_server(cli_env["port"]), "Server did not become healthy"
 
 
 # The commands that write beside a server, and the row each writes.

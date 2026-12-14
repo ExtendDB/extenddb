@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 
 use super::ast::PathElement;
+use super::kind::ExpressionKind;
 use super::resolver::{ExpressionMaps, resolve_name_ref};
+use super::semantics::check_path_refs;
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 use crate::types::{AttributeValue, Item};
@@ -63,16 +65,29 @@ pub struct Projection {
 
 impl Projection {
     /// Compile parsed paths into a trie, resolving `#name` references once.
-    /// With `reject_overlap`, rejects paths where one is a prefix of another
-    /// (DynamoDB's rule); pass `false` for desugared `AttributesToGet`.
+    /// The paths are read one at a time in written order, as DynamoDB reads
+    /// them: the `#name` elements and list indexes of a path in written
+    /// order (`check_path_refs`, where `list_index` is the first list index
+    /// of the expression above 2147483647 as written), then, with
+    /// `reject_overlap`, its overlap with an earlier path (DynamoDB's rule);
+    /// pass `false` for desugared `AttributesToGet`. Measured 2026-12-13:
+    /// `#n, l[2147483648]` reports `#n`, `l[2147483648], #n` reports the
+    /// index, and `a, a, l[2147483648]` and `a, a, #n` report the overlap of
+    /// `a` and `a`.
     pub fn compile(
         paths: &[Vec<PathElement>],
+        list_index: Option<&str>,
         maps: &ExpressionMaps,
         reject_overlap: bool,
     ) -> Result<Self, DynamoDbError> {
-        let resolved = resolve_paths(paths, maps).map_err(prefix_projection_error)?;
-        if reject_overlap {
-            check_overlap(&resolved)?;
+        let mut resolved = Vec::with_capacity(paths.len());
+        for path in paths.iter().filter(|path| !path.is_empty()) {
+            check_path_refs(path, list_index, maps, ExpressionKind::Projection)?;
+            let path = resolve_path(path, maps)?;
+            if reject_overlap {
+                check_overlap(&resolved, &path)?;
+            }
+            resolved.push(path);
         }
         Ok(Self {
             root: build_trie(resolved),
@@ -108,74 +123,68 @@ fn apply_projection(
     paths: &[Vec<PathElement>],
     maps: &ExpressionMaps,
 ) -> Result<Item, DynamoDbError> {
-    Ok(Projection::compile(paths, maps, false)?.apply(item))
-}
-
-/// Prefix a projection resolve error with `Invalid ProjectionExpression:`,
-/// matching Amazon DynamoDB. Messages already carrying an `Invalid ` prefix
-/// (for example a path that starts with an index) are left unchanged.
-fn prefix_projection_error(err: DynamoDbError) -> DynamoDbError {
-    match err {
-        DynamoDbError::ValidationException(msg) if !msg.starts_with("Invalid ") => {
-            DynamoDbError::ValidationException(format!("Invalid ProjectionExpression: {msg}"))
-        }
-        other => other,
-    }
+    Ok(Projection::compile(paths, None, maps, false)?.apply(item))
 }
 
 /// A path element after `#name` resolution.
-#[derive(PartialEq, Eq)]
-enum ResolvedElement {
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolvedElement {
     Attr(String),
     Index(usize),
 }
 
 /// Resolve `#name` references in parsed paths, rejecting index-start paths.
-fn resolve_paths(
+pub(crate) fn resolve_paths(
     paths: &[Vec<PathElement>],
     maps: &ExpressionMaps,
 ) -> Result<Vec<Vec<ResolvedElement>>, DynamoDbError> {
-    let mut resolved = Vec::with_capacity(paths.len());
-    for path in paths {
-        if path.is_empty() {
-            continue;
-        }
-        let mut elems = Vec::with_capacity(path.len());
-        for (i, element) in path.iter().enumerate() {
-            match element {
-                PathElement::Attribute(raw) => {
-                    elems.push(ResolvedElement::Attr(
-                        resolve_name_ref(raw, maps)?.into_owned(),
-                    ));
-                }
-                PathElement::Index(idx) => {
-                    if i == 0 {
-                        return Err(DynamoDbError::ValidationException(
-                            "Invalid expression: path cannot start with an index".to_owned(),
-                        ));
-                    }
-                    elems.push(ResolvedElement::Index(*idx));
-                }
-            }
-        }
-        resolved.push(elems);
-    }
-    Ok(resolved)
+    paths
+        .iter()
+        .filter(|path| !path.is_empty())
+        .map(|path| resolve_path(path, maps))
+        .collect()
 }
 
-/// Reject paths where one is a prefix of another (DynamoDB's overlap rule),
-/// reporting the first offending pair in expression order. Siblings are fine.
-fn check_overlap(resolved: &[Vec<ResolvedElement>]) -> Result<(), DynamoDbError> {
-    for i in 0..resolved.len() {
-        for j in (i + 1)..resolved.len() {
-            if is_prefix(&resolved[i], &resolved[j]) || is_prefix(&resolved[j], &resolved[i]) {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid ProjectionExpression: Two document paths overlap with each other; \
-                     must remove or rewrite one of these paths; path one: {}, path two: {}",
-                    render_path(&resolved[i]),
-                    render_path(&resolved[j]),
-                )));
+/// Resolve the `#name` references of one path, rejecting an index-start path.
+fn resolve_path(
+    path: &[PathElement],
+    maps: &ExpressionMaps,
+) -> Result<Vec<ResolvedElement>, DynamoDbError> {
+    let mut elems = Vec::with_capacity(path.len());
+    for (i, element) in path.iter().enumerate() {
+        match element {
+            PathElement::Attribute(raw) => {
+                elems.push(ResolvedElement::Attr(
+                    resolve_name_ref(raw, maps)?.into_owned(),
+                ));
             }
+            PathElement::Index(idx) => {
+                if i == 0 {
+                    return Err(DynamoDbError::ValidationException(
+                        "Invalid expression: path cannot start with an index".to_owned(),
+                    ));
+                }
+                elems.push(ResolvedElement::Index(*idx));
+            }
+        }
+    }
+    Ok(elems)
+}
+
+/// Reject `path` when it and an earlier path overlap, one a prefix of the
+/// other (DynamoDB's overlap rule), naming the first such earlier path.
+/// Siblings are fine. Measured 2026-12-13: `a, b, b, a.x` reports `[b]` and
+/// `[b]`.
+fn check_overlap(
+    earlier: &[Vec<ResolvedElement>],
+    path: &[ResolvedElement],
+) -> Result<(), DynamoDbError> {
+    for one in earlier {
+        if is_prefix(one, path) || is_prefix(path, one) {
+            return Err(DynamoDbError::ValidationException(format!(
+                "Invalid ProjectionExpression: {}",
+                paths_meet_message("overlap", one, path)
+            )));
         }
     }
     Ok(())
@@ -186,8 +195,42 @@ fn is_prefix(a: &[ResolvedElement], b: &[ResolvedElement]) -> bool {
     a.len() <= b.len() && a == &b[..a.len()]
 }
 
+/// How two resolved paths meet, as the service's refusal words it:
+/// `"overlap"` when one is the other or leads into it, `"conflict"` when they
+/// part at one element that one names as a map member and the other as a list
+/// element, `None` otherwise.
+#[must_use]
+pub fn paths_meeting(a: &[ResolvedElement], b: &[ResolvedElement]) -> Option<&'static str> {
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            return match (x, y) {
+                (ResolvedElement::Attr(_), ResolvedElement::Index(_))
+                | (ResolvedElement::Index(_), ResolvedElement::Attr(_)) => Some("conflict"),
+                _ => None,
+            };
+        }
+    }
+    Some("overlap")
+}
+
+/// The service's refusal of two paths that meet, without an expression
+/// prefix.
+#[must_use]
+pub fn paths_meet_message(
+    meeting: &str,
+    one: &[ResolvedElement],
+    two: &[ResolvedElement],
+) -> String {
+    format!(
+        "Two document paths {meeting} with each other; must remove or rewrite one of these \
+         paths; path one: {}, path two: {}",
+        render_path(one),
+        render_path(two)
+    )
+}
+
 /// Render a resolved path as DynamoDB does: `[a, [0], b]`.
-fn render_path(path: &[ResolvedElement]) -> String {
+pub fn render_path(path: &[ResolvedElement]) -> String {
     let parts: Vec<String> = path
         .iter()
         .map(|el| match el {
@@ -546,7 +589,7 @@ mod tests {
         let tokens = tokenize(expr).unwrap();
         let paths = parse_projection(&tokens).unwrap();
         let maps = ExpressionMaps::new(names, HashMap::new());
-        Projection::compile(&paths, &maps, true).map(|_| ())
+        Projection::compile(&paths, None, &maps, true).map(|_| ())
     }
 
     #[test]
@@ -555,7 +598,7 @@ mod tests {
         let tokens = tokenize("a, a").unwrap();
         let paths = parse_projection(&tokens).unwrap();
         let maps = ExpressionMaps::new(HashMap::new(), HashMap::new());
-        assert!(Projection::compile(&paths, &maps, false).is_ok());
+        assert!(Projection::compile(&paths, None, &maps, false).is_ok());
     }
 
     #[test]
@@ -563,7 +606,7 @@ mod tests {
         let tokens = tokenize("name").unwrap();
         let paths = parse_projection(&tokens).unwrap();
         let maps = ExpressionMaps::new(HashMap::new(), HashMap::new());
-        let proj = Projection::compile(&paths, &maps, true).unwrap();
+        let proj = Projection::compile(&paths, None, &maps, true).unwrap();
         let item = sample_item();
         for _ in 0..2 {
             let out = proj.apply(&item);

@@ -158,6 +158,23 @@ fn placeholder_numeric<'a>(expr: &Expr, maps: &'a ExpressionMaps) -> Option<Pars
     }
 }
 
+/// Order two values of the same orderable type: `S` and `B` bytewise, `N`
+/// numerically. Returns `None` for any other pair (different types, or a type
+/// with no order), and for an `N` that is not a number the service can store.
+#[must_use]
+pub fn compare_orderable(left: &AttributeValue, right: &AttributeValue) -> Option<Ordering> {
+    match (left, right) {
+        (AttributeValue::S(l), AttributeValue::S(r)) => Some(l.cmp(r)),
+        (AttributeValue::B(l), AttributeValue::B(r)) => Some(l.cmp(r)),
+        (AttributeValue::N(l), AttributeValue::N(r)) => {
+            let l = number_value(l)?;
+            let r = number_value(r)?;
+            Some(l.cmp(&r))
+        }
+        _ => None,
+    }
+}
+
 /// One side of a numeric comparison as a decimal: the placeholder's
 /// pre-parsed value when there is one, else `n` read with [`number_value`].
 /// `None` when the number is not one the service can store.
@@ -182,7 +199,9 @@ fn comparison_number<'a>(
 ///   An `N` that is not a number the service can store compares as a value of
 ///   another type: only `<>` is true, so `a <> b` agrees with `NOT (a = b)`.
 /// - B: lexicographic byte comparison
-/// - BOOL, NULL, L, M, SS, NS, BS: only equality
+/// - BOOL, NULL, L, M, SS, NS, BS: only `=` and `<>`. An ordering operator
+///   (`<`, `<=`, `>`, `>=`, and so `BETWEEN`) never matches, also for two
+///   equal values.
 fn compare_values(
     left: &AttributeValue,
     right: &AttributeValue,
@@ -207,8 +226,8 @@ fn compare_values(
             apply_op(ordering.unwrap_or_else(|| ld.as_ref().cmp(rd.as_ref())), op)
         }
         (AttributeValue::B(l), AttributeValue::B(r)) => apply_op(l.cmp(r), op),
-        // For non-orderable types, only equality is meaningful
-        (l, r) if l == r => matches!(op, CompareOp::Eq | CompareOp::Le | CompareOp::Ge),
+        // A type with no order answers only `=` and `<>`.
+        (l, r) if l == r => matches!(op, CompareOp::Eq),
         _ => matches!(op, CompareOp::Ne),
     }
 }
@@ -343,7 +362,8 @@ fn evaluate_function(
                     _ => String::new(),
                 };
                 return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid ConditionExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: contains, first operand: {operand_str}"
+                    "Invalid ConditionExpression: {}",
+                    crate::expression::distinct_first_operand_text("contains", &operand_str)
                 )));
             }
             let val = resolve_to_value(&args[0], item, maps)?;
@@ -478,3 +498,7 @@ fn contains_check(container: &AttributeValue, operand: &AttributeValue) -> bool 
 #[cfg(test)]
 #[path = "evaluator_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "evaluator_unordered_tests.rs"]
+mod unordered_tests;

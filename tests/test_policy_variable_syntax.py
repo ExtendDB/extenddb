@@ -368,7 +368,7 @@ class TestTrustWrite:
         role = f"vs-{uuid.uuid4().hex[:8]}"
         doc = _trust(account_id, "2012-10-17", "StringEquals", "sts:ExternalId", "a${")
         resp = console.post(
-            f"/accounts/{account_id}/roles/new",
+            f"/accounts/{account_id}/new-role",
             {"role_name": role, "trust_policy": json.dumps(doc)},
         )
         assert resp.status_code == 200

@@ -25,7 +25,7 @@ function drawLine(id,labels,series,yLabel){
   for(const s of series){ctx.strokeStyle=s.color;ctx.lineWidth=s.width||2;ctx.beginPath();for(let i=0;i<s.values.length;i++){const x=P.l+(i/Math.max(s.values.length-1,1))*pw,y=P.t+ph*(1-(s.values[i]-mn)/rng);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}ctx.stroke();}
 }
 function buildUrl(){if(customStart&&customEnd)return'/console/metrics-data?start='+encodeURIComponent(customStart)+'&end='+encodeURIComponent(customEnd);return'/console/metrics-data?window='+currentWindow;}
-function updateWindowLinks(){document.querySelectorAll('.window-link').forEach(a=>{if(a.dataset.window===currentWindow&&!customStart){a.style.background='#2563eb';a.style.color='#fff';}else{a.style.background='';a.style.color='';}});}
+function updateWindowLinks(){document.querySelectorAll('.window-link').forEach(a=>{a.classList.toggle('con-win-link-on',a.dataset.window===currentWindow&&!customStart);});}
 function tsLabel(t){const d=new Date(t);return d.getHours().toString().padStart(2,'0')+':'+d.getMinutes().toString().padStart(2,'0');}
 function aggBuckets(bkts,metric,opF){
   const f=bkts.filter(b=>{if(b.metric!==metric)return false;const o=(b.dimensions||[]).find(d=>d.Operation);return!opF||!o||o.Operation===opF;});
@@ -41,27 +41,31 @@ function calcAvail(bkts){
   const m={};bkts.forEach(b=>{const o=(b.dimensions||[]).find(d=>d.Operation);if(!o||!isDataOp(o.Operation))return;if(!m[b.timestamp])m[b.timestamp]={ok:0,err:0};if(b.metric==='SuccessfulRequestLatency')m[b.timestamp].ok+=b.count;if(b.metric==='UserErrors'||b.metric==='SystemErrors')m[b.timestamp].err+=b.sum;});
   const s=Object.keys(m).sort();return{labels:s.map(tsLabel),values:s.map(t=>{const tot=m[t].ok+m[t].err;return tot>0?((1-m[t].err/tot)*100):100;})};
 }
-const SEG_COLORS={auth:'#3b82f6',authz:'#8b5cf6',throttle:'#6b7280',dispatch:'#059669',response:'#f59e0b'};
+// The colour of each part is a class in console.css (con-seg-<name>).
+const SEG_NAMES=['auth','authz','throttle','dispatch','response'];
 function renderSegments(segs){
   const el=document.getElementById('segment-bars');if(!el)return;
-  if(!segs||!segs.length){el.innerHTML='<p style=\'color:#999;font-size:0.85rem\'>No segment data yet.</p>';return;}
-  let h='<table style=\'width:100%;border-collapse:collapse;font-size:0.85rem\'><thead><tr><th style=\'text-align:left;padding:4px\'>Operation</th><th style=\'text-align:left;padding:4px\'>Count</th><th style=\'text-align:left;padding:4px\'>Breakdown</th><th style=\'text-align:right;padding:4px\'>Total</th></tr></thead><tbody>';
+  if(!segs||!segs.length){el.innerHTML='<p class="con-muted-sm">No segment data yet.</p>';return;}
+  let h='<table class="con-seg-table"><thead><tr><th class="con-seg-th">Operation</th><th class="con-seg-th">Count</th><th class="con-seg-th">Breakdown</th><th class="con-seg-th-r">Total</th></tr></thead><tbody>';
   segs.sort((a,b)=>a.operation.localeCompare(b.operation));
   for(const s of segs){
     const a=s.avg,tot=a.total_us||1;
     const parts=[{n:'auth',v:a.auth_us},{n:'authz',v:a.authz_us},{n:'throttle',v:a.throttle_us},{n:'dispatch',v:a.dispatch_us},{n:'response',v:a.response_us}];
-    let bar='<div style=\'display:flex;height:20px;width:100%;border-radius:3px;overflow:hidden\' title=\'';
+    let bar='<div class="con-seg-bar" title=\'';
     bar+=parts.map(p=>p.n+': '+(p.v/1000).toFixed(1)+'ms ('+(p.v/tot*100).toFixed(0)+'%)').join(', ');
     bar+='\'>';
-    for(const p of parts){const pct=p.v/tot*100;if(pct>0.5)bar+='<div style=\'width:'+pct+'%;background:'+SEG_COLORS[p.n]+';min-width:2px\' title=\''+p.n+': '+(p.v/1000).toFixed(1)+'ms\'></div>';}
+    for(const p of parts){const pct=p.v/tot*100;if(pct>0.5)bar+='<div class="con-seg-part con-seg-'+p.n+'" data-w="'+pct+'" title=\''+p.n+': '+(p.v/1000).toFixed(1)+'ms\'></div>';}
     bar+='</div>';
-    h+='<tr><td style=\'padding:4px;font-family:monospace\'>'+esc(s.operation)+'</td><td style=\'padding:4px\'>'+s.count+'</td><td style=\'padding:4px\'>'+bar+'</td><td style=\'padding:4px;text-align:right;font-family:monospace\'>'+(tot/1000).toFixed(1)+'ms</td></tr>';
+    h+='<tr><td class="con-seg-td-op">'+esc(s.operation)+'</td><td class="con-seg-td">'+s.count+'</td><td class="con-seg-td">'+bar+'</td><td class="con-seg-td-total">'+(tot/1000).toFixed(1)+'ms</td></tr>';
   }
   h+='</tbody></table>';
-  h+='<div style=\'margin-top:0.5rem;font-size:0.75rem;display:flex;gap:1rem\'>';
-  for(const[n,c] of Object.entries(SEG_COLORS))h+='<span><span style=\'display:inline-block;width:12px;height:12px;background:'+c+';border-radius:2px;vertical-align:middle\'></span> '+n+'</span>';
+  h+='<div class="con-seg-legend">';
+  for(const n of SEG_NAMES)h+='<span><span class="con-seg-swatch con-seg-'+n+'"></span> '+n+'</span>';
   h+='</div>';
   el.innerHTML=h;
+  // The width of a part is data. A style attribute in the HTML above would not
+  // apply under the page's policy, and a CSSOM assignment does.
+  el.querySelectorAll('.con-seg-part').forEach(d=>{d.style.width=d.dataset.w+'%';});
 }
 async function refresh(){
   try{

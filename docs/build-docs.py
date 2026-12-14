@@ -59,40 +59,40 @@ DOCUMENTS = [
      "docs/manuals/02-design-guide.md"),
     (3, "usage-guide", "Usage Guide", "usage",
      "docs/manuals/03-usage-guide.md"),
-    (4, "quickstart-setup-guide", "Quick Start & Setup Guide", "getting-started",
-     "docs/manuals/04-quickstart-setup-guide.md"),
+    (4, "install-from-source", "Install from Source", "getting-started",
+     "docs/install-from-source.md"),
     (5, "admin-guide", "Admin Guide", "usage",
      "docs/manuals/05-admin-guide.md"),
     (6, "developer-test-guide", "Developer & Test Guide", "reference",
      "docs/manuals/06-developer-test-guide.md"),
     (7, "upgrade-manual", "Upgrade Manual", "usage",
      "docs/manuals/07-upgrade-manual.md"),
-    (8, "install-linux", "Linux Installation Guide", "getting-started",
-     "docs/manuals/08-install-linux.md"),
-    (9, "install-macos", "macOS Installation Guide", "getting-started",
-     "docs/manuals/09-install-macos.md"),
+    (8, "first-requests", "First Requests", "getting-started",
+     "docs/first-requests.md"),
     (10, "security-model", "Security Model", "architecture",
      "docs/manuals/10-security-model.md"),
     (11, "deployment-guide", "Deployment Guide", "architecture",
      "docs/manuals/11-deployment-guide.md"),
     (12, "extending-extenddb-storage", "Extending extenddb Storage", "architecture",
      "docs/manuals/12-extending-extenddb-storage.md"),
-    (13, "getting-started", "Getting Started", "getting-started",
-     "docs/getting-started.md"),
+    (13, "start", "Getting Started", "getting-started",
+     "docs/start.md"),
     (14, "troubleshooting", "Troubleshooting", "usage",
      "docs/troubleshooting.md"),
     (15, "differences-from-dynamodb", "Differences from DynamoDB", "reference",
      "docs/differences-from-dynamodb.md"),
     (16, "dynamodb-limits", "DynamoDB Limits", "reference",
      "docs/dynamodb-limits.md"),
-    (17, "local-postgres-setup", "Local PostgreSQL Setup", "getting-started",
-     "docs/local-postgres-setup.md"),
+    (17, "storage-backends", "Storage Backends", "reference",
+     "docs/storage-backends.md"),
     (18, "event-ticketing-demo", "Event Ticketing Platform Demo", "getting-started",
      "docs/manuals/13-event-ticketing-demo.md"),
     (19, "backup-and-restore", "Backup and Restore", "usage",
      "docs/manuals/14-backup-and-restore.md"),
     (20, "webassembly", "Experimental: WebAssembly Build", "reference",
      "docs/webassembly.md"),
+    (21, "configuration", "Configuration", "reference",
+     "docs/configuration.md"),
 ]
 
 
@@ -265,6 +265,19 @@ source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.
 """
 
 
+# A style attribute or a style element in a rendered fragment. The console
+# sends its pages with `style-src 'self'`, so the browser drops both. The
+# `tables` extension writes `style="text-align: ..."` on the cells of a
+# column that the Markdown aligns with a colon in the separator row.
+INLINE_STYLE = re.compile(r"<style[\s>/]|<[A-Za-z][^<>]*[\s\"'/]style\s*=", re.IGNORECASE)
+
+
+def find_inline_style(html: str) -> str | None:
+    """Return the first style attribute or style element in `html`, if any."""
+    found = INLINE_STYLE.search(html)
+    return html[found.start() : found.start() + 60] if found else None
+
+
 def build_html_fragment(md_path: Path, html_path: Path, variables: dict[str, str]) -> bool:
     """Convert a Markdown file to an HTML fragment (no <html>/<body> wrapper).
 
@@ -283,6 +296,17 @@ def build_html_fragment(md_path: Path, html_path: Path, variables: dict[str, str
         raw,
         extensions=["tables", "fenced_code", "toc"],
     )
+
+    inline = find_inline_style(body_html)
+    if inline is not None:
+        print(
+            f"ERROR: {md_path} renders an inline style ({inline!r}), which the "
+            "console's Content-Security-Policy drops. Do not align table columns "
+            "with a colon in the separator row, and do not write a style "
+            "attribute or element in the Markdown.",
+            file=sys.stderr,
+        )
+        return False
 
     html_path.parent.mkdir(parents=True, exist_ok=True)
     html_path.write_text(body_html)

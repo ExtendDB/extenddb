@@ -336,7 +336,7 @@ mod tests {
         crate::migrations::migrate(&location, "test", Duration::from_secs(5))
             .await
             .expect("a current catalog");
-        let pool = crate::server_backend::catalog_pool(&location)
+        let pool = crate::server_backend::catalog_pool(&location, true)
             .await
             .expect("pool");
         let catalog_key = extenddb_storage::bootstrapper::helpers::generate_encryption_key()
@@ -535,7 +535,7 @@ mod conformance {
         crate::migrations::migrate(&location, "test", Duration::from_secs(5))
             .await
             .expect("a current catalog");
-        let pool = crate::server_backend::catalog_pool(&location)
+        let pool = crate::server_backend::catalog_pool(&location, true)
             .await
             .expect("pool");
         let catalog_key = extenddb_storage::bootstrapper::helpers::generate_encryption_key()

@@ -30,6 +30,9 @@
 //      deadline bounds the version check and the
 //      health wait together. The error names a "binary" option or
 //      EXTENDDB_BINARY path that does not exist.
+//
+// The startup timeout and the reporting of a failed start are tested with a
+// stand-in server in test/start.test.js.
 
 "use strict";
 
