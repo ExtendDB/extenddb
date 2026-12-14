@@ -1707,6 +1707,7 @@ dependencies = [
  "extenddb-storage-mongodb",
  "extenddb-storage-postgres",
  "extenddb-storage-sqlite",
+ "serde_json",
  "sqlx",
  "tokio",
  "uuid",

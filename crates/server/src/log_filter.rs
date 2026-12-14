@@ -30,6 +30,18 @@ fn not_driver_parameter(metadata: &Metadata<'_>) -> bool {
     metadata.target() != DRIVER_PARAMETER_TARGET
 }
 
+/// The target of the warning ExtendDB logs in place of the driver's, which
+/// names the unread parameters and shows no value. The target holds no
+/// other event.
+pub const UNREAD_PARAMETER_TARGET: &str = "extenddb_storage_postgres::unread_parameters";
+
+/// Whether `metadata` is that warning's. A command whose standard output
+/// is its answer (`manage` prints JSON) writes the warning to standard
+/// error, since the warning is logged when the configuration is loaded.
+pub fn is_unread_parameter_warning(metadata: &Metadata<'_>) -> bool {
+    metadata.target() == UNREAD_PARAMETER_TARGET
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;

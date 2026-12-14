@@ -183,6 +183,17 @@ mod tests {
         unread_parameters_warning(conn, CONFIGURED)
     }
 
+    /// The warning's target is this module's path, which
+    /// `extenddb_server::log_filter::UNREAD_PARAMETER_TARGET` names so that
+    /// the commands write the warning to stderr.
+    #[test]
+    fn the_warning_target_is_the_module_path() {
+        assert_eq!(
+            module_path!(),
+            "extenddb_storage_postgres::unread_parameters::tests"
+        );
+    }
+
     #[test]
     fn a_misspelled_known_parameter_is_named() {
         for key in [
