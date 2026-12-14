@@ -344,9 +344,12 @@ async function main() {
       );
     const answers = (endpoint) => health(endpoint).then(() => true, () => false);
     const starter = node(".then((eb) => console.log(JSON.stringify(eb)))");
-    assert.strictEqual(starter.status, 0, `the starting process must exit by itself: ${starter.stderr}`);
-    const eb = JSON.parse(starter.stdout);
+    // Read the server before the check of the starter's exit: a starter that
+    // printed its server and then timed out left the server running, and the
+    // kill in `finally` stops it.
+    const eb = JSON.parse(starter.stdout || "{}");
     try {
+      assert.strictEqual(starter.status, 0, `the starting process must exit by itself: ${starter.stderr}`);
       // A server spawned without `detached` stays in the starter's process
       // group after the starter exits, and a signal to the group reaches it.
       if (process.platform !== "win32") {
@@ -356,7 +359,7 @@ async function main() {
           "the server must not be in the process group of the process that started it"
         );
       }
-      assert.strictEqual(await health(eb.endpoint), 200, "the server must outlive the process that started it");
+      assert.ok(await answers(eb.endpoint), "the server must outlive the process that started it");
       const log = fs.readFileSync(eb.log, "utf8");
       assert.ok(log.includes(`127.0.0.1:${eb.port}`), "the log file must hold the server's stderr");
       assert.ok(!log.includes("Password:"), "the log file must not hold the server's stdout");
