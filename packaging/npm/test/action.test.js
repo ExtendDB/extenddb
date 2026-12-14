@@ -30,6 +30,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+const { promisify } = require("node:util");
 const zlib = require("node:zlib");
 const { version } = require("../package.json");
 
@@ -50,13 +51,11 @@ function tarEntry(name, data) {
 }
 
 // Run node with `args` and `env`, and resolve with its exit code and output.
-function run(args, env) {
-  return new Promise((resolve) => {
-    execFile(process.execPath, args, { env, encoding: "utf8", timeout: 60000 }, (err, stdout, stderr) =>
-      resolve({ code: err ? err.code : 0, stdout, stderr })
-    );
-  });
-}
+const run = (args, env) =>
+  promisify(execFile)(process.execPath, args, { env, encoding: "utf8", timeout: 60000 }).then(
+    (out) => ({ code: 0, ...out }),
+    (err) => err
+  );
 
 // The name=value lines that main.js appended to `file`.
 function lines(file) {
@@ -95,11 +94,8 @@ async function main() {
   // The files that the runner reads after the step, and the variables that
   // the server must not get.
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "extenddb-action-test-"));
-  const files = {};
-  for (const file of ["GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STATE"]) {
-    files[file] = path.join(temp, file);
-    fs.writeFileSync(files[file], "");
-  }
+  const files = Object.fromEntries(["GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STATE"].map((f) => [f, path.join(temp, f)]));
+  for (const file of Object.values(files)) fs.writeFileSync(file, "");
   const hostile = {
     GITHUB_TOKEN: "token-of-the-job",
     ACTIONS_RUNTIME_TOKEN: "token-of-the-runner",
