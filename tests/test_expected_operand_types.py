@@ -5,8 +5,10 @@ of the `AttributeValueList` that `ScanFilter` and `QueryFilter` also run. A
 value of a type the `ComparisonOperator` does not take, values of two types,
 a `BETWEEN` range whose lower bound is above its upper bound and a value
 beside `NULL` or `NOT_NULL` are refused before the table lookup, and the item
-stays as it was (issue #1897). Every expected response was measured against
-Amazon DynamoDB in us-east-1 on 2026-12-12 and 2026-12-13, each request twice.
+stays as it was (issue #1897). The fields of every entry are checked before
+the values of any entry. Every expected response was measured against Amazon
+DynamoDB in us-east-1 on 2026-12-12, 2026-12-13 and 2026-12-14, each request
+twice.
 """
 
 from __future__ import annotations
@@ -16,13 +18,14 @@ import uuid
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 
 INVALID = "1 validation error detected: One or more parameter values were invalid: "
 TYPE = INVALID + "ComparisonOperator {} is not valid for {} AttributeValue type"
 SAME_TYPE = INVALID + "AttributeValues inside AttributeValueList must be of same type"
 RANGE = INVALID + "The BETWEEN condition was provided a range where the lower bound is greater than the upper bound"
 COUNT = INVALID + "Invalid number of argument(s) for the {} ComparisonOperator"
+BOTH = INVALID + "Value and AttributeValueList cannot be used together for Attribute: {}"
 NOT_A_NUMBER = "1 validation error detected: The parameter cannot be converted to a numeric value: {}"
 
 
@@ -100,6 +103,10 @@ REFUSED = [
     # A number that does not parse is reported ahead of these checks.
     ("put-tags-gt-ns-abc", "put", "k1", {"tags": _c("GT", [{"NS": ["abc"]}])}, NOT_A_NUMBER.format("abc")),
     ("put-s-in-s-n-abc", "put", "k1", {"s": _c("IN", [_s("x"), _n("abc")])}, NOT_A_NUMBER.format("abc")),
+    # A `Value` beside an empty list is a `Value` beside a list.
+    ("put-s-gt-value-and-empty-list", "put", "k1", {"s": _c("GT", [], value=SS_A)}, BOTH.format("s")),
+    ("update-s-gt-value-and-empty-list", "update", "k1", {"s": _c("GT", [], value=SS_A)}, BOTH.format("s")),
+    ("delete-s-gt-value-and-empty-list", "delete", "k1", {"s": _c("GT", [], value=SS_A)}, BOTH.format("s")),
 ]
 # Each attribute of t1 compared with its own value under an ordering operator
 # or BETWEEN (both bounds the stored value), with each write.
@@ -126,6 +133,34 @@ ACCEPTED = [
     ("contains-bool", {"s": _c("CONTAINS", [{"BOOL": True}])}, False),
     ("contains-null", {"s": _c("CONTAINS", [{"NULL": True}])}, False),
     ("value-without-operator-set", {"tags": {"Value": SS_A}}, False),
+]
+
+# ExtendDB answers these field faults with its own text (#1077).
+OWN_TEXT = pytest.mark.xfail(
+    not _is_real_dynamodb(),
+    reason="ExtendDB answers an Exists fault and an empty entry with its own text (#1077)",
+    raises=AssertionError,
+    strict=True,
+)
+GT_SS = _c("GT", [SS_A])
+EQ_X = _c("EQ", [_s("x")])
+# Two or more entries, sent with PutItem, UpdateItem and DeleteItem: a field
+# fault in `z` comes ahead of a value fault in `a`, and one invalid entry is
+# found under AND and OR in either name order. Where two entries hold two
+# different value faults, the service named either entry (#1881 rows 6 and 7
+# on 2026-12-14), so no row holds two. (id, ConditionalOperator, Expected,
+# message, marks)
+TWO_ENTRIES = [
+    ("z-exists-with-operator", None, {"a": GT_SS, "z": {**EQ_X, "Exists": True}}, INVALID + "Exists and ComparisonOperator cannot be used together for Attribute: z", OWN_TEXT),
+    ("z-empty-entry", None, {"a": GT_SS, "z": {}}, INVALID + "Value must be provided when Exists is null for Attribute: z", OWN_TEXT),
+    ("z-exists-false-with-value", None, {"a": GT_SS, "z": {"Exists": False, "Value": _s("x")}}, INVALID + "Value cannot be used when Exists is false for Attribute: z", OWN_TEXT),
+    ("z-value-and-list", None, {"a": GT_SS, "z": _c("EQ", [_s("x")], value=_s("x"))}, BOTH.format("z"), ()),
+    ("z-operator-without-value", None, {"a": GT_SS, "z": _c("EQ")}, INVALID + "Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z", ()),
+    ("1881-row-5", "AND", {"x0": _c("LT", [{"BOOL": True}]), "x1": _c("LT", [{"BOOL": True}])}, TYPE.format("LT", "BOOL"), ()),
+    ("and-invalid-first", "AND", {"a": GT_SS, "z": EQ_X}, TYPE.format("GT", "SS"), ()),
+    ("and-invalid-second", "AND", {"a": EQ_X, "z": GT_SS}, TYPE.format("GT", "SS"), ()),
+    ("or-invalid-first", "OR", {"a": GT_SS, "z": EQ_X}, TYPE.format("GT", "SS"), ()),
+    ("or-invalid-second", "OR", {"a": EQ_X, "z": GT_SS}, TYPE.format("GT", "SS"), ()),
 ]
 
 
@@ -178,6 +213,23 @@ def test_refused_and_the_item_stays(dynamodb_client, dynamodb_client_no_validati
     answer = _refused(dynamodb_client_no_validation, write, _request(table, write, item, expected))
     assert answer == (400, "ValidationException", message)
     assert _stored(dynamodb_client, table, item) == _sorted_sets(ITEMS[item])
+
+
+@pytest.mark.parametrize("write", ["put", "update", "delete"])
+@pytest.mark.parametrize(
+    ("conditional_operator", "expected", "message"),
+    [pytest.param(*row[1:4], marks=row[4], id=row[0]) for row in TWO_ENTRIES],
+)
+def test_two_entries_refused_and_the_item_stays(
+    dynamodb_client, dynamodb_client_no_validation, table, write, conditional_operator, expected, message
+):
+    dynamodb_client.put_item(TableName=table, Item=ITEMS["k1"])
+    request = _request(table, write, "k1", expected)
+    if conditional_operator:
+        request["ConditionalOperator"] = conditional_operator
+    answer = _refused(dynamodb_client_no_validation, write, request)
+    assert answer == (400, "ValidationException", message)
+    assert _stored(dynamodb_client, table, "k1") == _sorted_sets(ITEMS["k1"])
 
 
 @pytest.mark.parametrize(("write", "expected", "message"), [pytest.param(*row[1:], id=row[0]) for row in MISSING])
