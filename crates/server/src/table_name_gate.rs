@@ -1092,19 +1092,19 @@ mod tests {
             ("", "ab", true, false),
             ("", long.as_str(), true, false),
         ];
-        for (account, segment, get_refused, write_refused) in rows {
+        for (row, (account, segment, get_refused, write_refused)) in rows.into_iter().enumerate() {
             let key = format!("arn:aws:dynamodb:us-east-1:{account}:table/{segment}");
             let refused = Some(one(&key, "requestItems", arn_gate::MAP_KEYS_ARN));
             let input = json!({ "RequestItems": { key.as_str(): {} } });
             assert_eq!(
                 message("BatchGetItem", input.clone()),
                 refused.clone().filter(|_| get_refused),
-                "{key:?}"
+                "row {row}"
             );
             assert_eq!(
                 message("BatchWriteItem", input),
                 refused.filter(|_| write_refused),
-                "{key:?}"
+                "row {row}"
             );
         }
     }
