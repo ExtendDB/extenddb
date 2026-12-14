@@ -40,11 +40,16 @@ pub fn desugar_expected(
     let mut sorted_entries: Vec<_> = expected.iter().collect();
     sorted_entries.sort_by_key(|(name, _)| *name);
 
+    // The service answers a shape fault in one entry ahead of a value fault
+    // in another (measured 2026-12-14, us-east-1).
+    for (attr_name, expected_val) in &sorted_entries {
+        check_shape(attr_name, expected_val)?;
+    }
+
     for (attr_name, expected_val) in sorted_entries {
         let path = Expr::Path(vec![PathElement::Attribute(attr_name.clone())]);
 
         let condition = desugar_one(
-            attr_name,
             &path,
             expected_val,
             &mut value_map,
@@ -66,16 +71,11 @@ fn invalid_argument_count(op: &str) -> String {
     )
 }
 
-/// Desugar a single `ExpectedAttributeValue` into a condition expression.
-#[allow(clippy::too_many_lines)]
-fn desugar_one(
-    attr_name: &str,
-    path: &Expr,
-    expected: &ExpectedAttributeValue,
-    values: &mut HashMap<String, AttributeValue>,
-    counter: &mut u32,
-) -> Result<Expr, DynamoDbError> {
-    // Case 1: Exists = true/false
+/// The checks of the fields an entry holds: `Exists` beside a
+/// `ComparisonOperator`, or false beside a `Value`; neither a `Value` nor a
+/// `ComparisonOperator`; and a `ComparisonOperator` beside both a `Value` and
+/// an `AttributeValueList`, or beside neither when it takes values.
+fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(), DynamoDbError> {
     if let Some(exists) = expected.exists {
         if expected.comparison_operator.is_some() {
             return Err(DynamoDbError::ValidationException(
@@ -89,6 +89,38 @@ fn desugar_one(
                     .to_owned(),
             ));
         }
+        return Ok(());
+    }
+    let Some(op_str) = expected.comparison_operator.as_deref() else {
+        if expected.value.is_none() {
+            return Err(DynamoDbError::ValidationException(
+                "One or more parameter values were invalid: Value or ComparisonOperator must be specified"
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    };
+    match (&expected.attribute_value_list, &expected.value) {
+        (Some(_), Some(_)) => Err(single_write(format!(
+            "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: {attr_name}"
+        ))),
+        (None, None) if !matches!(op_str, "NULL" | "NOT_NULL") => Err(single_write(format!(
+            "One or more parameter values were invalid: Value or AttributeValueList must be used with ComparisonOperator: {op_str} for Attribute: {attr_name}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Desugar a single `ExpectedAttributeValue` into a condition expression.
+#[allow(clippy::too_many_lines)]
+fn desugar_one(
+    path: &Expr,
+    expected: &ExpectedAttributeValue,
+    values: &mut HashMap<String, AttributeValue>,
+    counter: &mut u32,
+) -> Result<Expr, DynamoDbError> {
+    // Case 1: Exists = true/false
+    if let Some(exists) = expected.exists {
         // Exists: true + Value → EQ comparison (legacy shorthand)
         if exists && let Some(val) = &expected.value {
             let placeholder = next_placeholder(counter);
@@ -111,13 +143,9 @@ fn desugar_one(
     }
 
     // Case 2: Value shorthand (no ComparisonOperator) → EQ
-    if expected.comparison_operator.is_none() {
-        let val = expected.value.as_ref().ok_or_else(|| {
-            DynamoDbError::ValidationException(
-                "One or more parameter values were invalid: Value or ComparisonOperator must be specified"
-                    .to_owned(),
-            )
-        })?;
+    if expected.comparison_operator.is_none()
+        && let Some(val) = &expected.value
+    {
         let placeholder = next_placeholder(counter);
         values.insert(placeholder.clone(), val.clone());
         return Ok(Expr::Compare {
@@ -140,22 +168,12 @@ fn desugar_one(
     let value_as_list;
     let vals: &[AttributeValue] = match (expected.attribute_value_list.as_deref(), &expected.value)
     {
-        (Some(_), Some(_)) => {
-            return Err(single_write(format!(
-                "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: {attr_name}"
-            )));
-        }
-        (None, None) if matches!(op_str, "NULL" | "NOT_NULL") => &[],
-        (None, None) => {
-            return Err(single_write(format!(
-                "One or more parameter values were invalid: Value or AttributeValueList must be used with ComparisonOperator: {op_str} for Attribute: {attr_name}"
-            )));
-        }
-        (Some(list), None) => list,
+        (Some(list), _) => list,
         (None, Some(v)) => {
             value_as_list = [v.clone()];
             &value_as_list
         }
+        (None, None) => &[],
     };
     let count_ok = match op_str {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" | "BEGINS_WITH" | "CONTAINS" | "NOT_CONTAINS" => {
