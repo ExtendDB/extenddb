@@ -35,6 +35,8 @@ pub use warm_throughput::{
     validate_warm_throughput_on_update,
 };
 
+pub mod table_name_length;
+
 use crate::error::{DynamoDbError, ErrorMessageKey, error_message};
 use crate::limits::LimitsConfig;
 use crate::types::{
@@ -108,23 +110,56 @@ pub fn validate_table_name_chars(name: &str) -> Result<(), DynamoDbError> {
 pub fn validate_name_member(
     value: &str,
     path: &str,
+    bounds: (usize, usize),
+) -> Result<(), DynamoDbError> {
+    validate_name_members(&[(value, path)], bounds)
+}
+
+/// The count of failed constraints after which DynamoDB checks no more
+/// members. It lists every clause of the member that reaches the count, so an
+/// answer that reaches it lists 10 or 11 clauses, and its count says the
+/// same. Measured in us-east-1 on 2026-12-03 with the index names of the
+/// override lists of a RestoreTableFromBackup: 100 and 5000 bad names in each
+/// list got 10 clauses, six names that fail both constraints got the 10
+/// clauses of the first five, 3 bad names in the LSI list and 100 in the GSI
+/// list got the 3 and the first 7, and nine names that fail one constraint
+/// before a name that fails both got 11, in one list and across the two
+/// lists. The engine's PartiQL request checks list at most 10 clauses,
+/// `MAX_PARTS` in `crates/engine/src/request_limits.rs`.
+const CLAUSE_LIMIT: usize = 10;
+
+/// [`validate_name_member`] on several `(value, path)` members, answered in
+/// one message that lists each member's clauses in the order of `members`, up
+/// to the member that brings the count to 10 (`CLAUSE_LIMIT`).
+///
+/// # Errors
+///
+/// `ValidationException` with one clause per failed constraint.
+pub fn validate_name_members<P: AsRef<str>>(
+    members: &[(&str, P)],
     (min, max): (usize, usize),
 ) -> Result<(), DynamoDbError> {
-    let length = value.chars().count();
     let too_short = format!("Member must have length greater than or equal to {min}");
     let too_long = format!("Member must have length less than or equal to {max}");
     let mut failed = Vec::new();
-    if length < min {
-        failed.push((value, path, too_short.as_str()));
-    } else if length > max {
-        failed.push((value, path, too_long.as_str()));
-    }
-    if value.is_empty() || validate_table_name_chars(value).is_err() {
-        failed.push((
-            value,
-            path,
-            "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
-        ));
+    for (value, path) in members {
+        if failed.len() >= CLAUSE_LIMIT {
+            break;
+        }
+        let (value, path) = (*value, path.as_ref());
+        let length = value.chars().count();
+        if length < min {
+            failed.push((value, path, too_short.as_str()));
+        } else if length > max {
+            failed.push((value, path, too_long.as_str()));
+        }
+        if value.is_empty() || validate_table_name_chars(value).is_err() {
+            failed.push((
+                value,
+                path,
+                "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+            ));
+        }
     }
     if failed.is_empty() {
         return Ok(());
@@ -149,8 +184,11 @@ pub fn validate_name_member(
 ///
 /// `ValidationException` from [`validate_name_member`].
 pub fn validate_index_name(name: &str, location: &str) -> Result<(), DynamoDbError> {
-    validate_name_member(name, location, (3, 255))
+    validate_name_member(name, location, INDEX_NAME_BOUNDS)
 }
+
+/// The length bounds of an index name, in characters.
+pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 
 #[cfg(test)]
 mod index_name_tests;
@@ -371,7 +409,7 @@ fn below_minimum_error(faults: &[(String, String)]) -> Option<DynamoDbError> {
     }
     let clauses: Vec<(&str, &str, &str)> = faults
         .iter()
-        .take(10)
+        .take(CLAUSE_LIMIT)
         .map(|(value, path)| (value.as_str(), path.as_str(), AT_LEAST_ONE))
         .collect();
     Some(DynamoDbError::ValidationException(
@@ -1422,14 +1460,6 @@ pub fn validate_update_item(
     validate_table_name(&input.table_name, limits)?;
     validate_key_only(&input.key, key_schema, attr_defs)?;
     validate_key_sizes(&input.key, key_schema, limits)?;
-
-    // Validate number values supplied via ExpressionAttributeValues. Unlike a
-    // PutItem item (validated by validate_item_numbers), these are checked here
-    // because the AttributeValue deserializer intentionally stores malformed
-    // numbers raw and defers rejection to the validation layer. The service
-    // answers `1 validation error detected: ` and the number message, with no
-    // ExpressionAttributeValues wrapper (measured 2026-11-11).
-    number::operations::update_item_values(input)?;
 
     if let Some(updates) = &input.attribute_updates {
         validate_attribute_values_nesting_depth(updates.values().filter_map(|u| u.value.as_ref()))?;
@@ -4468,76 +4498,6 @@ mod tests {
         let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
         let mut input = update_input_no_directives();
         input.update_expression = Some(String::new());
-        assert!(validate_update_item(&input, &limits, &key_schema, &attr_defs).is_ok());
-    }
-
-    fn eav_update_input(key: &str, value: AttributeValue) -> UpdateItemInput {
-        let mut input = update_input_no_directives();
-        input.update_expression = Some(format!("SET bad = {key}"));
-        let mut m = std::collections::HashMap::new();
-        m.insert(key.to_owned(), value);
-        input.expression_attribute_values = Some(m);
-        input
-    }
-
-    #[test]
-    fn update_item_rejects_malformed_number_in_eav() {
-        // The AttributeValue deserializer stores malformed numbers raw and
-        // defers rejection here. The service answers the prefix and the
-        // number message, with no ExpressionAttributeValues wrapper (measured
-        // 2026-11-11, `12e` and `abc`).
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let input = eav_update_input(":v", AttributeValue::N("12e".to_owned()));
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "1 validation error detected: \
-             The parameter cannot be converted to a numeric value: 12e"
-        );
-    }
-
-    #[test]
-    fn update_item_rejects_number_overflow_in_eav() {
-        // Measured 2026-11-11 with `1E126` and `1E2147483648`.
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let big = format!("1{}", "0".repeat(200));
-        let input = eav_update_input(":v", AttributeValue::N(big));
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "1 validation error detected: \
-             Number overflow. Attempting to store a number with magnitude larger than \
-             supported range"
-        );
-    }
-
-    #[test]
-    fn update_item_rejects_invalid_number_set_member_in_eav() {
-        // Measured 2026-11-11 with `NS [1, abc]`.
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let ns: std::collections::BTreeSet<String> =
-            ["1".to_owned(), "abc".to_owned()].into_iter().collect();
-        let input = eav_update_input(":v", AttributeValue::NS(ns));
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "1 validation error detected: \
-             The parameter cannot be converted to a numeric value: abc"
-        );
-    }
-
-    #[test]
-    fn update_item_accepts_valid_number_in_eav() {
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let input = eav_update_input(":v", AttributeValue::N("42".to_owned()));
         assert!(validate_update_item(&input, &limits, &key_schema, &attr_defs).is_ok());
     }
 

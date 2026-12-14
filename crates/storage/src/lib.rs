@@ -46,6 +46,7 @@ pub mod operations;
 pub mod password;
 pub mod policy_migration;
 pub mod read_rows;
+pub mod request_clock;
 pub mod restore_engine;
 pub mod secret_cipher;
 pub mod secret_keys;

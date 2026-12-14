@@ -154,6 +154,9 @@ pub struct UpdateStatement {
     /// execution refuses it with the full-key message.
     pub where_clause: Option<WhereExpr>,
     pub returning: Option<Returning>,
+    /// Whether the statement is refused for the operator count of its SET
+    /// values once the engine's checks of it pass (see the parser's `walk`).
+    pub operator_count_refused: bool,
 }
 
 /// `DELETE FROM <table> WHERE <full key> [AND <condition>] [RETURNING ALL OLD *]`.
@@ -265,6 +268,20 @@ pub enum Operand {
     Arith(Box<Operand>, ArithOp, Box<Operand>),
     /// A function call: `if_not_exists(path, operand)`, `list_append(a, b)`, etc.
     Function(String, Vec<Operand>),
+}
+
+impl Operand {
+    /// The value of a literal, or of the parameter `params` binds a `?` to,
+    /// that is not a number, which `+` and `-` refuse for its type.
+    #[must_use]
+    pub fn not_a_number<'a>(&'a self, params: &'a [AttributeValue]) -> Option<&'a AttributeValue> {
+        match self {
+            Operand::Literal(value) => Some(value),
+            Operand::Parameter(index) => params.get(*index),
+            _ => None,
+        }
+        .filter(|value| !matches!(value, AttributeValue::N(_)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

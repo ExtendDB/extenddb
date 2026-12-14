@@ -354,9 +354,9 @@ async fn a_condition_of_exactly_four_kib_is_written() {
 
 //  (measured on the service): a syntax error in the condition fails the
 // row with the parser text and no prefix. The hosted parser's text is
-// `Syntax error; token: "=", near: "= = :v"`; the shared parser words its
-// syntax faults differently on every path, which is outside this feature,
-// so the test holds the prefix rule and not the wording.
+// `Syntax error; token: "=", near: "= = :v"`, which the shared parser
+// gives too. The test takes the expected text from the shared parser and
+// holds the prefix rule.
 #[tokio::test]
 async fn a_condition_syntax_error_fails_the_row_with_the_unprefixed_parser_text() {
     let h = Harness::new().await;

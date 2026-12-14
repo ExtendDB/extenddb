@@ -159,7 +159,7 @@ When `auth.provider = "builtin"`, every authenticated DynamoDB API request is au
 
 - `DescribeEndpoints`, which needs a signed request and no permission.
 - `RestoreTableToPointInTime`, which is refused because point-in-time recovery is not supported. An `UpdateContinuousBackups` that enables point-in-time recovery is authorized like any other request and refused once its table is found.
-- A request that the service also answers before its IAM decision: a table name, index name or ARN outside the model's constraints, an ARN of the wrong kind or in another account, a stream ARN in another partition or region, a batch or transaction with no items or too many, and a shard iterator the server did not issue (see [Differences from DynamoDB](../differences-from-dynamodb.md)). A name or ARN that breaks only a length bound, an empty one included, is authorized first, except a `ListStreams` `TableName` of 1, 2 or more than 255 characters, which is refused first.
+- A request that the service also answers before its IAM decision: a table name, index name or ARN outside the model's constraints, an ARN of the wrong kind or in another account, a stream ARN in another partition or region, a batch or transaction with no items or too many, and a shard iterator the server did not issue (see [Differences from DynamoDB](../differences-from-dynamodb.md)). A name or ARN that breaks only a length bound, an empty one included, is authorized first, except a `ListStreams` `TableName` of 1, 2 or more than 255 characters and an empty `DescribeTable` `TableName`, which are refused first.
 - A PartiQL request that is refused before any of its statements is authorized: a member outside its constraints, or a statement that does not parse or breaks a rule of its form. The server authorizes a PartiQL request per statement.
 - A request the server cannot authorize because of a fault, such as a failed key lookup, which gets a server error.
 
@@ -538,7 +538,7 @@ A password can be guessed against one user from many addresses at 5 attempts per
 
 ## Provisioned Throughput Throttling
 
-ExtendDB includes a token bucket rate limiter for provisioned throughput enforcement. When `server.throttling_enabled = true` in `extenddb.toml`, read and write requests are throttled against the table's provisioned RCU/WCU limits. Requests that exceed the limit receive `ProvisionedThroughputExceededException` (HTTP 400), matching the DynamoDB service behavior.
+ExtendDB includes a token bucket rate limiter for provisioned throughput enforcement. When `server.throttling_enabled = true` in `extenddb.toml`, read and write requests are throttled against the table's provisioned RCU/WCU limits. Requests that exceed the limit receive the throttle error the service sends for that bucket and billing mode (`ProvisionedThroughputExceededException` for provisioned capacity, `ThrottlingException` for an on-demand table at a hot key or at its default ceiling, `RequestLimitExceeded` for the account aggregate), HTTP 400, naming the throttled table and the limit in the reasons list; see `differences-from-dynamodb.md`.
 
 Token buckets are in-memory operational state, not cached database state. They are recreated on server restart.
 

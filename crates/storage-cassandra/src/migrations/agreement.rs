@@ -30,7 +30,10 @@ use extenddb_storage::migrations::MigrationError;
 use super::connect::{REQUEST_TIMEOUT, column};
 use crate::cassandra_util::CassandraSession;
 
-/// How long the runner waits for agreement before it fails the step.
+/// How long the runner waits for agreement before it fails the step, and
+/// CreateTable or a control-plane round before it leaves a new table
+/// CREATING. A wait can end past it, by the version reads of its last
+/// round, each within the request timeout.
 pub const AGREEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often the versions are read again while they differ.
