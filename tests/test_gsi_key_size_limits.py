@@ -19,6 +19,9 @@ DynamoDB in us-east-1 on 2026-12-13, two runs or more of each shape:
   one that sets `g` within the limit, or removes `s` from S1, is served.
 - PutItem, BatchWriteItem, TransactWriteItems and PartiQL writes refuse an
   over-limit value with the sentences pinned below.
+- A TransactWriteItems Update made only of `REMOVE` or `DELETE` on an absent
+  item whose 1500-byte table key a GSI keys as its RANGE key is served (four
+  runs on 2026-12-14); one that sets an attribute is cancelled.
 """
 
 from __future__ import annotations
@@ -444,12 +447,30 @@ def test_update_item_legacy_attribute_updates(dynamodb_client, table):
         ), attr
 
 
+@pytest.fixture(scope="module")
+def keyed(dynamodb_client):
+    """A table whose HASH key `pk` is the RANGE key of GSI `gsiR`."""
+    name = f"extenddb-test-gsi-key-size-k-{uuid.uuid4().hex[:8]}"
+    dynamodb_client.create_table(
+        TableName=name,
+        BillingMode="PAY_PER_REQUEST",
+        AttributeDefinitions=_defs(("pk", "S"), ("h", "S")),
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        GlobalSecondaryIndexes=[_gsi("gsiR", ("h", "HASH"), ("pk", "RANGE"))],
+    )
+    try:
+        wait_for_active(dynamodb_client, name)
+        yield name
+    finally:
+        _drop_table(dynamodb_client, name)
+
+
 def _reasons(err: ClientError) -> list[tuple[str, str | None]]:
     assert err.response["Error"]["Code"] == "TransactionCanceledException"
     return [(r["Code"], r.get("Message")) for r in err.response["CancellationReasons"]]
 
 
-def test_transact_write_items(dynamodb_client, table):
+def test_transact_write_items(dynamodb_client, table, keyed):
     err = _refused(
         dynamodb_client.transact_write_items,
         TransactItems=[
@@ -473,6 +494,25 @@ def test_transact_write_items(dynamodb_client, table):
             "TableName": table, "Key": _key("tw3"), "UpdateExpression": "SET g = big"}}],
     )
     assert _reasons(err) == [("ValidationError", COMPUTED)]
+    # A 1500-byte table key is over the RANGE limit of gsiR. An Update made
+    # only of REMOVE or DELETE on the absent item writes nothing and is
+    # served; one that sets an attribute creates the item and is cancelled.
+    key = {"pk": _s(1500)}
+    for update in (
+        {"UpdateExpression": "REMOVE x"},
+        {"UpdateExpression": "DELETE ss :v", "ExpressionAttributeValues": {":v": {"SS": ["a"]}}},
+    ):
+        dynamodb_client.transact_write_items(
+            TransactItems=[{"Update": {"TableName": keyed, "Key": key, **update}}]
+        )
+    err = _refused(
+        dynamodb_client.transact_write_items,
+        TransactItems=[{"Update": {
+            "TableName": keyed, "Key": key, "UpdateExpression": "SET o = :o",
+            "ExpressionAttributeValues": {":o": SMALL}}}],
+    )
+    assert _reasons(err) == [("ValidationError", COMPUTED)]
+    assert "Item" not in dynamodb_client.get_item(TableName=keyed, Key=key, ConsistentRead=True)
 
 
 def test_partiql_writes(dynamodb_client, table):

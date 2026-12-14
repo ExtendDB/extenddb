@@ -3021,14 +3021,18 @@ impl MongoEngine {
                             e.to_string(),
                         ))
                     })?;
-                    extenddb_core::validation::validate_index_key_sizes_after_update(
-                        &item, &idx_refs,
-                    )
-                    .map_err(|e| {
-                        TransactOpError::Cancel(CancellationReason::key_type_mismatch(
-                            e.to_string(),
-                        ))
-                    })?;
+                    // An update that writes nothing is served whatever the
+                    // item holds.
+                    if extenddb_core::validation::update_writes_item(actions, !is_creating) {
+                        extenddb_core::validation::validate_index_key_sizes_after_update(
+                            &item, &idx_refs,
+                        )
+                        .map_err(|e| {
+                            TransactOpError::Cancel(CancellationReason::key_type_mismatch(
+                                e.to_string(),
+                            ))
+                        })?;
+                    }
                 }
 
                 // REMOVE and DELETE on a key that holds no document change

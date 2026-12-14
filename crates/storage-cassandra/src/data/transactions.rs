@@ -221,8 +221,11 @@ impl CassandraEngine {
                 &item,
                 validation::SecondaryIndexEmptyContext::UpdateExpression,
             )?;
-            validation::validate_index_key_sizes_after_update(&item, &idx_refs)
-                .map_err(|e| CancellationReason::validation_error(e.to_string()))?;
+            // An update that writes nothing is served whatever the item holds.
+            if validation::update_writes_item(actions, existing.is_some()) {
+                validation::validate_index_key_sizes_after_update(&item, &idx_refs)
+                    .map_err(|e| CancellationReason::validation_error(e.to_string()))?;
+            }
         }
         Ok(item)
     }
