@@ -41,12 +41,16 @@ pub const CATALOG_MIGRATION_6: &str =
 pub const CATALOG_MIGRATION_10: &str =
     include_str!("../fixtures/0010_account_metrics.expected.json");
 
+/// The collection migration 14 creates.
+pub const CATALOG_MIGRATION_14: &str =
+    include_str!("../fixtures/0014_deleted_table_streams.expected.json");
+
 /// The name of the index migration 12 creates on `access_keys`.
 pub const ACCESS_KEY_ID_INDEX: &str = "access_key_id_1";
 
 /// The catalog database's definitions after every migration: migration 1's,
 /// without `continuous_backups`, which migration 5 drops, and `metrics`,
-/// which migration 10 drops, with what migrations 6 and 10 add, and with the
+/// which migration 10 drops, with what migrations 6, 10 and 14 add, and with the
 /// index migration 12 creates on `access_keys`.
 ///
 /// # Panics
@@ -57,7 +61,11 @@ pub fn expected_catalog() -> Definitions {
     let mut expected: Definitions = serde_json::from_str(CATALOG_BASELINE).expect("migration 1");
     expected.remove("continuous_backups");
     expected.remove("metrics");
-    for (file, id) in [(CATALOG_MIGRATION_6, 6), (CATALOG_MIGRATION_10, 10)] {
+    for (file, id) in [
+        (CATALOG_MIGRATION_6, 6),
+        (CATALOG_MIGRATION_10, 10),
+        (CATALOG_MIGRATION_14, 14),
+    ] {
         let added: Definitions =
             serde_json::from_str(file).unwrap_or_else(|e| panic!("migration {id}: {e}"));
         for (name, collection) in added {

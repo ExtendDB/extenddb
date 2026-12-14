@@ -329,6 +329,7 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
             (11, d.target.catalog.clone()),
             (12, d.target.catalog.clone()),
             (13, d.target.catalog.clone()),
+            (14, d.target.catalog.clone()),
         ]
     );
     let not_applicable: Vec<u32> = report
@@ -362,6 +363,7 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
             (11, Outcome::NotApplicable),
             (12, Outcome::Applied),
             (13, Outcome::NotApplicable),
+            (14, Outcome::Applied),
         ]
     );
     assert!(
@@ -384,8 +386,8 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
     if std::env::var("EXTENDDB_BLESS_EXPECTED").as_deref() == Ok("1") {
         let dir = env!("CARGO_MANIFEST_DIR");
         // Migration 1's file keeps the collections migrations 5 and 10 drop
-        // and leaves out what migrations 6 and 10 add, which their own files
-        // hold, and the index migration 12 creates.
+        // and leaves out what migrations 6, 10 and 14 add, which their own
+        // files hold, and the index migration 12 creates.
         let committed: Definitions = serde_json::from_str(CATALOG_EXPECTED).expect("catalog");
         let added: Definitions =
             serde_json::from_str(migrations_support::CATALOG_MIGRATION_6).expect("migration 6");
@@ -412,15 +414,18 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
         if let Some(access_keys) = catalog_at_1.get_mut("access_keys") {
             access_keys.indexes.remove(ACCESS_KEY_ID_INDEX);
         }
-        let at_10: Definitions =
-            serde_json::from_str::<Definitions>(migrations_support::CATALOG_MIGRATION_10)
-                .expect("migration 10")
+        let mut created_by = |file: &str| -> Definitions {
+            serde_json::from_str::<Definitions>(file)
+                .expect("a migration's file")
                 .keys()
                 .map(|name| {
                     catalog_at_1.remove(name);
                     (name.clone(), catalog[name].clone())
                 })
-                .collect();
+                .collect()
+        };
+        let at_10 = created_by(migrations_support::CATALOG_MIGRATION_10);
+        let at_14 = created_by(migrations_support::CATALOG_MIGRATION_14);
         let mut at_6 = Definitions::new();
         for (name, collection) in &added {
             let mut found = catalog[name].clone();
@@ -442,6 +447,10 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
                 &at_6,
             ),
             ("tests/fixtures/0010_account_metrics.expected.json", &at_10),
+            (
+                "tests/fixtures/0014_deleted_table_streams.expected.json",
+                &at_14,
+            ),
         ] {
             let text = serde_json::to_string_pretty(defs).expect("json") + "\n";
             std::fs::write(format!("{dir}/{path}"), text).expect("write");
@@ -472,7 +481,7 @@ async fn a_second_run_applies_nothing_and_reconverge_keeps_the_rows() {
 
     let reconverged = d.reconverge().await.expect("reconverge");
     // Migration 1's steps in the catalog and the data database, and
-    // migrations 5's, 6's, 10's and 12's in the catalog: 2 is not
+    // migrations 5's, 6's, 10's, 12's and 14's in the catalog: 2 is not
     // convergent, and 3, 4, 7, 8, 9, 11 and 13 do not apply on MongoDB.
     let ran: Vec<(u32, String)> = reconverged
         .applied
@@ -488,6 +497,7 @@ async fn a_second_run_applies_nothing_and_reconverge_keeps_the_rows() {
             (6, d.target.catalog.clone()),
             (10, d.target.catalog.clone()),
             (12, d.target.catalog.clone()),
+            (14, d.target.catalog.clone()),
         ],
         "{reconverged:?}"
     );
@@ -629,24 +639,24 @@ async fn a_changed_checksum_a_newer_catalog_and_an_older_release_are_reported() 
         "notes": "", "applied_at": bson::DateTime::now(), "applied_by": "9.9.9" }
     };
     ledger
-        .insert_one(row(14, "breaking"))
+        .insert_one(row(15, "breaking"))
         .await
         .expect("insert");
     let status = d.status().await;
     assert_eq!(status.label(), "AheadIncompatible");
     assert_eq!(status.exit_code(), exit::AHEAD_INCOMPATIBLE);
     ledger
-        .delete_one(doc! { "_id": 14_i64 })
+        .delete_one(doc! { "_id": 15_i64 })
         .await
         .expect("delete");
     ledger
-        .insert_one(row(14, "additive"))
+        .insert_one(row(15, "additive"))
         .await
         .expect("insert");
     assert_eq!(d.status().await.label(), "AheadCompatible");
     assert!(d.migrate().await.expect("migrate").applied.is_empty());
     ledger
-        .delete_one(doc! { "_id": 14_i64 })
+        .delete_one(doc! { "_id": 15_i64 })
         .await
         .expect("delete");
 
@@ -727,6 +737,6 @@ async fn a_ledger_document_this_binary_cannot_read_stops_the_status() {
         .expect_err("an error");
     migrations.close().await;
     assert!(error.to_string().contains("\"sideways\""), "{error}");
-    assert_eq!(MigrationId::LATEST.number(), 13);
+    assert_eq!(MigrationId::LATEST.number(), 14);
     d.drop_databases().await;
 }

@@ -170,6 +170,16 @@ impl CassandraCatalogStore {
         )
         .await?;
 
+        // The streams the account's deleted tables kept. Their shards and
+        // records go with the account keyspace below.
+        crate::cassandra_util::execute::<OpError>(
+            self.session(),
+            &format!("DELETE FROM {catalog_keyspace}.deleted_table_streams WHERE account_id = ?"),
+            cdrs_tokio::query_values!(account_id),
+            "delete_account_deleted_table_streams",
+        )
+        .await?;
+
         // Quorum commit, so the console's quorum reads see the account gone.
         crate::cassandra_util::apply_lwt(
             self.session(),

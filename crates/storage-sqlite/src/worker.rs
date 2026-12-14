@@ -108,6 +108,7 @@ impl SqliteEngine {
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
 
+            Self::keep_deleted_table_stream(&mut tx, table_id).await?;
             sqlx::query("DELETE FROM tables WHERE table_id = ?")
                 .bind(table_id)
                 .execute(&mut *tx)

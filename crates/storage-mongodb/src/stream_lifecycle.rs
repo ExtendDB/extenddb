@@ -21,7 +21,6 @@
 use futures::TryStreamExt;
 use mongodb::bson::DateTime as BsonDateTime;
 use mongodb::bson::{self, Bson, Document, doc};
-use mongodb::options::FindOptions;
 
 use extenddb_core::types::{StreamSpecification, StreamViewType};
 use extenddb_storage::error::StorageError;
@@ -37,12 +36,12 @@ fn internal(e: impl std::fmt::Display) -> StorageError {
     StorageError::Internal(e.to_string())
 }
 
-fn spec_of(doc: &Document) -> Option<StreamSpecification> {
+pub(crate) fn spec_of(doc: &Document) -> Option<StreamSpecification> {
     doc.get("stream_specification")
         .and_then(|b| bson::from_bson(b.clone()).ok())
 }
 
-fn table_row(table_name: &str, doc: &Document) -> TableStreamRow {
+pub(crate) fn table_row(table_name: &str, doc: &Document) -> TableStreamRow {
     TableStreamRow {
         table_name: table_name.to_owned(),
         table_id: doc.get_str("table_id").unwrap_or_default().to_owned(),
@@ -162,14 +161,25 @@ impl MongoEngine {
             .await
     }
 
+    /// Close the open shards of every stream of the table, as DeleteTable
+    /// does before the table document goes.
+    pub(crate) async fn close_all_stream_shards(&self, table_id: &str) -> Result<(), StorageError> {
+        self.close_selected_shards(table_id, "", |table_id, _, rows| {
+            rows.iter()
+                .filter(|r| r.table_id == table_id && r.ending_sequence_number.is_none())
+                .map(|r| r.shard_id.clone())
+                .collect()
+        })
+        .await
+    }
+
     async fn close_selected_shards(
         &self,
         table_id: &str,
         label: &str,
         select: fn(&str, &str, &[ShardRow]) -> Vec<String>,
     ) -> Result<(), StorageError> {
-        let shards_coll = self.data_db.collection::<Document>("stream_shards");
-        let records_coll = self.data_db.collection::<Document>("stream_records");
+        use crate::data_engine::{CommitOutcome, TRANSIENT_RETRY_ATTEMPTS, TxErr, backoff_sleep};
         let rows = self
             .stream_shard_rows(std::slice::from_ref(&table_id.to_owned()))
             .await?;
@@ -177,28 +187,69 @@ impl MongoEngine {
         if ids.is_empty() {
             return Ok(());
         }
-        let open: Vec<Document> = shards_coll
-            .find(doc! { "shard_id": { "$in": &ids }, "ending_sequence_number": Bson::Null })
-            .await
-            .map_err(internal)?
-            .try_collect()
-            .await
-            .map_err(internal)?;
-        for shard in open {
-            let id = shard.get_str("shard_id").map_err(internal)?;
-            let last: Option<Document> = records_coll
-                .find(doc! { "shard_id": id })
-                .with_options(
-                    FindOptions::builder()
-                        .sort(doc! { "sequence_number": -1 })
-                        .limit(1)
-                        .build(),
-                )
-                .await
-                .map_err(internal)?
-                .try_next()
+        let mut session = self.client.start_session().await.map_err(internal)?;
+        let tx_options = self.write_transaction_options();
+        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+            session
+                .start_transaction()
+                .with_options(tx_options.clone())
                 .await
                 .map_err(internal)?;
+            match self.close_shards_in_session(&ids, &mut session).await {
+                Ok(()) => match self.commit_write_transaction(&mut session, None).await? {
+                    CommitOutcome::Committed => return Ok(()),
+                    CommitOutcome::RerunBody(_) => backoff_sleep(attempt).await,
+                },
+                Err(TxErr::Transient(_)) => {
+                    let _ = session.abort_transaction().await;
+                    backoff_sleep(attempt).await;
+                }
+                Err(TxErr::Fatal(e)) => {
+                    let _ = session.abort_transaction().await;
+                    return Err(e);
+                }
+            }
+        }
+        Err(StorageError::Internal(format!(
+            "closing the stream shards of {table_id} did not commit after \
+             {TRANSIENT_RETRY_ATTEMPTS} conflicting attempts"
+        )))
+    }
+
+    /// Set each open shard of `ids` to end at its last record. Each shard's
+    /// `stream_seq` counter is written too: a writer draws its sequence number
+    /// from that counter in its own transaction, so a writer that read the
+    /// shard open conflicts with this close and one of the two runs again.
+    async fn close_shards_in_session(
+        &self,
+        ids: &[String],
+        session: &mut mongodb::ClientSession,
+    ) -> Result<(), crate::data_engine::TxErr> {
+        let shards_coll = self.data_db.collection::<Document>("stream_shards");
+        let records_coll = self.data_db.collection::<Document>("stream_records");
+        let counters_coll = self.data_db.collection::<Document>("counters");
+        let open: Vec<Document> = shards_coll
+            .find(doc! { "shard_id": { "$in": ids }, "ending_sequence_number": Bson::Null })
+            .session(&mut *session)
+            .await?
+            .stream(&mut *session)
+            .try_collect()
+            .await?;
+        for shard in open {
+            let id = shard.get_str("shard_id").map_err(internal)?;
+            counters_coll
+                .update_one(
+                    doc! { "_id": format!("stream_seq:{id}") },
+                    doc! { "$inc": { "value": 1_i64 } },
+                )
+                .upsert(true)
+                .session(&mut *session)
+                .await?;
+            let last: Option<Document> = records_coll
+                .find_one(doc! { "shard_id": id })
+                .sort(doc! { "sequence_number": -1 })
+                .session(&mut *session)
+                .await?;
             let ending = match last
                 .as_ref()
                 .and_then(|d| d.get_str("sequence_number").ok())
@@ -214,8 +265,8 @@ impl MongoEngine {
                     doc! { "shard_id": id, "ending_sequence_number": Bson::Null },
                     doc! { "$set": { "ending_sequence_number": ending } },
                 )
-                .await
-                .map_err(internal)?;
+                .session(&mut *session)
+                .await?;
         }
         Ok(())
     }

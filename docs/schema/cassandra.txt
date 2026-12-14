@@ -8,6 +8,7 @@ table backup_maintenance
 table backups_by_account
 table backups_by_arn
 table backups_by_table
+table deleted_table_streams
 table extenddb_migrations
 table extenddb_servers
 table iam_group_members
@@ -103,6 +104,13 @@ column backups_by_table.backup_name: text regular
 column backups_by_table.backup_size_bytes: bigint regular
 column backups_by_table.table_arn: text regular
 column backups_by_table.table_id: text regular
+column deleted_table_streams.account_id: text partition_key 0
+column deleted_table_streams.table_name: text clustering 0 asc
+column deleted_table_streams.table_id: text clustering 1 asc
+column deleted_table_streams.deleted_at: timestamp regular
+column deleted_table_streams.key_schema: text regular
+column deleted_table_streams.stream_label: text regular
+column deleted_table_streams.stream_specification: text regular
 column extenddb_migrations.id: int partition_key 0
 column extenddb_migrations.applied_at: timestamp regular
 column extenddb_migrations.applied_by: text regular
@@ -232,6 +240,7 @@ column tables.warm_throughput: text regular
 column tags.resource_arn: text partition_key 0
 column tags.tag_key: text clustering 0 asc
 column tags.tag_value: text regular
+index deleted_table_streams.deleted_table_streams_table_id_idx: COMPOSITES {'target': 'table_id'}
 index tables.tables_table_id_idx: COMPOSITES {'target': 'table_id'}
 # account keyspace
 table backup_items

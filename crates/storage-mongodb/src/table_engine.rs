@@ -783,7 +783,7 @@ impl MongoEngine {
     }
 
     /// The steps of a `DeleteTable` after its document is marked `DELETING`:
-    /// drop the data and index collections, remove the stream state, then
+    /// drop the data and index collections, close the stream's shards, then
     /// remove the document and the tags together. `DeleteTable` runs them in
     /// the request, and the control plane runs them for a document a
     /// `DeleteTable` left `DELETING` (`worker_store.rs`). Two runs of one
@@ -816,11 +816,12 @@ impl MongoEngine {
 
         self.gsi_cache_invalidate(table_id);
 
-        // Delete stream_shards, stream_records, and their sequence counters
-        // for this table. Prevents a table recreated with the same name
-        // (which will get a fresh table_id) from inheriting the deleted
-        // table's stream history. RFC-0003 §8.2 (table-name reuse).
-        self.cleanup_stream_state_for_table(table_id).await?;
+        // The stream's shards and records stay for the retention window,
+        // closed, and the document's stream fields are kept with the table
+        // document's removal below. A table created again under the name
+        // gets a new table id, which its shard ids carry, so it inherits
+        // none of them.
+        self.close_all_stream_shards(table_id).await?;
 
         // Remove the document and the tags in one transaction, so no tag
         // outlives the document, and remove the tags only when this call
@@ -845,7 +846,8 @@ impl MongoEngine {
 
     /// The last step of [`Self::finish_table_delete`]: in one transaction,
     /// delete this table id's `DELETING` document and, only when that
-    /// removed it, the tags of `table_arn`.
+    /// removed it, the tags of `table_arn` and, for a table with a stream,
+    /// write its `deleted_table_streams` document.
     async fn remove_deleting_document(
         &self,
         account_id: &str,
@@ -865,14 +867,24 @@ impl MongoEngine {
         let removed = self
             .catalog_db
             .collection::<Document>("tables")
-            .delete_one(doc! {
+            .find_one_and_delete(doc! {
                 "_id": { "account_id": account_id, "table_name": table_name },
                 "table_id": table_id,
                 "table_status": "DELETING",
             })
             .session(&mut session)
             .await?;
-        if removed.deleted_count == 1 {
+        if let Some(removed) = removed {
+            if let Some(kept) =
+                crate::stream_deleted::deleted_stream_doc(account_id, table_name, &removed)
+            {
+                self.catalog_db
+                    .collection::<Document>(crate::stream_deleted::DELETED_TABLE_STREAMS)
+                    .replace_one(doc! { "_id": table_id }, kept)
+                    .upsert(true)
+                    .session(&mut session)
+                    .await?;
+            }
             self.catalog_db
                 .collection::<Document>("tags")
                 .delete_many(doc! { "resource_arn": table_arn })

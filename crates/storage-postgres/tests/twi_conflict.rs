@@ -726,7 +726,7 @@ async fn lsi_stream_table(s: &Scratch) -> TableKeyInfo {
     // The scratch database holds the catalog and data schemas together, so it
     // has the catalog's copy of `stream_shards`. Drop its foreign key to
     // `tables`, which the data database does not have.
-    sqlx::query("ALTER TABLE stream_shards DROP CONSTRAINT stream_shards_table_id_fkey")
+    sqlx::query("ALTER TABLE stream_shards DROP CONSTRAINT IF EXISTS stream_shards_table_id_fkey")
         .execute(&s.db)
         .await
         .expect("match the data schema");

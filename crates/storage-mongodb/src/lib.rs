@@ -33,6 +33,7 @@ mod sample_toml_support;
 mod sample_toml_tests;
 mod snapshot_engine;
 mod stream_at_timestamp;
+mod stream_deleted;
 mod stream_engine;
 mod stream_lifecycle;
 mod table_engine;
