@@ -287,7 +287,7 @@ fn check_overlap(expr: &str, names: HashMap<String, String>) -> Result<(), Dynam
     let tokens = tokenize(expr).unwrap();
     let paths = parse_projection(&tokens).unwrap();
     let maps = ExpressionMaps::new(names, HashMap::new());
-    Projection::compile(&paths, &maps, true).map(|_| ())
+    Projection::compile(&paths, None, &maps, true).map(|_| ())
 }
 
 #[test]
@@ -296,7 +296,7 @@ fn compile_without_overlap_rejection_accepts_duplicates() {
     let tokens = tokenize("a, a").unwrap();
     let paths = parse_projection(&tokens).unwrap();
     let maps = ExpressionMaps::new(HashMap::new(), HashMap::new());
-    assert!(Projection::compile(&paths, &maps, false).is_ok());
+    assert!(Projection::compile(&paths, None, &maps, false).is_ok());
 }
 
 #[test]
@@ -304,7 +304,7 @@ fn compiled_projection_reusable_across_items() {
     let tokens = tokenize("name").unwrap();
     let paths = parse_projection(&tokens).unwrap();
     let maps = ExpressionMaps::new(HashMap::new(), HashMap::new());
-    let proj = Projection::compile(&paths, &maps, true).unwrap();
+    let proj = Projection::compile(&paths, None, &maps, true).unwrap();
     let item = sample_item();
     for _ in 0..2 {
         let out = proj.apply(&item);

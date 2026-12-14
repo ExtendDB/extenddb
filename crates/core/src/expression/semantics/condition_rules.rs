@@ -21,7 +21,8 @@ use crate::types::AttributeValue;
 /// service's semantic rules, in the service's order.
 ///
 /// `kind` names the parameter in the messages (`Invalid ConditionExpression:`,
-/// `Invalid FilterExpression:`).
+/// `Invalid FilterExpression:`). `list_index` is the first list index of the
+/// expression above 2147483647 (see `check_path_refs`).
 ///
 /// # Errors
 ///
@@ -29,43 +30,47 @@ use crate::types::AttributeValue;
 /// expression breaks in the order described in the module documentation.
 pub fn validate_condition_semantics(
     expr: &Expr,
+    list_index: Option<&str>,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
 ) -> Result<(), DynamoDbError> {
-    walk_condition(expr, maps, kind)
+    walk_condition(expr, list_index, maps, kind)
 }
 
 /// A node in boolean position: the root, or an operand of AND, OR, NOT.
 fn walk_condition(
     expr: &Expr,
+    list_index: Option<&str>,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
 ) -> Result<(), DynamoDbError> {
     match expr {
         Expr::And(l, r) | Expr::Or(l, r) => {
-            walk_condition(l, maps, kind)?;
-            walk_condition(r, maps, kind)
+            walk_condition(l, list_index, maps, kind)?;
+            walk_condition(r, list_index, maps, kind)
         }
-        Expr::Not(inner) => walk_condition(inner, maps, kind),
+        Expr::Not(inner) => walk_condition(inner, list_index, maps, kind),
         Expr::Compare { left, right, .. } => {
-            walk_condition_operand(left, maps, kind)?;
-            walk_condition_operand(right, maps, kind)?;
+            walk_condition_operand(left, list_index, maps, kind)?;
+            walk_condition_operand(right, list_index, maps, kind)?;
             validate_ordering_operand_types(expr, maps).map_err(|e| with_kind(e, kind))
         }
         Expr::Between { operand, low, high } => {
-            walk_condition_operand(operand, maps, kind)?;
-            walk_condition_operand(low, maps, kind)?;
-            walk_condition_operand(high, maps, kind)?;
+            walk_condition_operand(operand, list_index, maps, kind)?;
+            walk_condition_operand(low, list_index, maps, kind)?;
+            walk_condition_operand(high, list_index, maps, kind)?;
             validate_ordering_operand_types(expr, maps).map_err(|e| with_kind(e, kind))
         }
         Expr::In { operand, list } => {
-            walk_condition_operand(operand, maps, kind)?;
+            walk_condition_operand(operand, list_index, maps, kind)?;
             for item in list {
-                walk_condition_operand(item, maps, kind)?;
+                walk_condition_operand(item, list_index, maps, kind)?;
             }
             Ok(())
         }
-        Expr::Function { name, args } => walk_condition_function(name, args, maps, kind, false),
+        Expr::Function { name, args } => {
+            walk_condition_function(name, args, list_index, maps, kind, false)
+        }
         // A bare path or placeholder in condition position is a syntax error
         // the grammar pass already reported; `Expected` desugaring never
         // produces one either.
@@ -77,13 +82,16 @@ fn walk_condition(
 /// IN member, or a function operand.
 fn walk_condition_operand(
     expr: &Expr,
+    list_index: Option<&str>,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
 ) -> Result<(), DynamoDbError> {
     match expr {
-        Expr::Path(path) => check_path_refs(path, maps, kind),
+        Expr::Path(path) => check_path_refs(path, list_index, maps, kind),
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
-        Expr::Function { name, args } => walk_condition_function(name, args, maps, kind, true),
+        Expr::Function { name, args } => {
+            walk_condition_function(name, args, list_index, maps, kind, true)
+        }
         _ => Ok(()),
     }
 }
@@ -96,12 +104,13 @@ fn walk_condition_operand(
 fn walk_condition_function(
     name: &str,
     args: &[Expr],
+    list_index: Option<&str>,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
     operand_position: bool,
 ) -> Result<(), DynamoDbError> {
     for arg in args {
-        walk_condition_operand(arg, maps, kind)?;
+        walk_condition_operand(arg, list_index, maps, kind)?;
     }
     check_condition_call_name(name, operand_position, kind)?;
     let expected = match name {

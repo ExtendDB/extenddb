@@ -18,7 +18,7 @@
 use std::ops::Range;
 
 use super::kind::ExpressionKind;
-use super::tokenizer::Token;
+use super::tokenizer::{self, Token};
 use crate::error::DynamoDbError;
 
 /// The text a token is shown as in a syntax error when the source it came
@@ -135,7 +135,8 @@ pub fn syntax_error(
     };
     let near = near_window(source, tokens, pos);
     DynamoDbError::ValidationException(format!(
-        "Invalid {kind}: Syntax error; token: \"{token}\", near: \"{near}\""
+        "Invalid {kind}: {}",
+        tokenizer::syntax_error(&token, &near)
     ))
 }
 
