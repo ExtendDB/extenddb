@@ -70,11 +70,13 @@ pub fn refuse_header_with_presigned_query(
     let (Some(header), Some(query)) = (headers.get("authorization"), query) else {
         return Ok(());
     };
-    let header = header.to_str().ok();
-    if header.is_some_and(algorithm_in_another_case) {
+    // The service reads the header's bytes whatever they hold, so a byte
+    // outside visible ASCII must not hide the algorithm or the key.
+    let header = String::from_utf8_lossy(header.as_bytes());
+    if algorithm_in_another_case(&header) {
         return Ok(());
     }
-    if reads_parts_by_position(headers) && header.is_some_and(names_recognised_key) {
+    if reads_parts_by_position(headers) && names_recognised_key(&header) {
         if query_names_algorithm(query, false) {
             return Err(DynamoDbError::InvalidSignatureException(
                 FOUND_BOTH.to_owned(),

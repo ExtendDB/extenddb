@@ -25,6 +25,23 @@ fn headers(operation: Option<&str>, authorization: Option<&str>) -> HeaderMap {
     headers
 }
 
+/// [`answer`] with an `Authorization` header that ends in byte 0xE9, which is
+/// not visible ASCII.
+fn answer_with_byte_e9(operation: &str, authorization: &str, query: &str) -> Option<String> {
+    let mut headers = headers(Some(operation), None);
+    let mut bytes = authorization.as_bytes().to_vec();
+    bytes.push(0xE9);
+    headers.insert(
+        "authorization",
+        http::HeaderValue::from_bytes(&bytes).unwrap(),
+    );
+    match refuse_header_with_presigned_query(Some(query), &headers) {
+        Ok(()) => None,
+        Err(DynamoDbError::InvalidSignatureException(message)) => Some(message),
+        Err(other) => panic!("unexpected refusal {other:?}"),
+    }
+}
+
 /// `None` when the request goes on to authentication, or the refusal's message.
 fn answer(operation: &str, authorization: Option<&str>, query: Option<&str>) -> Option<String> {
     match refuse_header_with_presigned_query(query, &headers(Some(operation), authorization)) {
@@ -132,6 +149,11 @@ fn algorithm_starting_aws4_in_another_case_is_left_to_the_parse() {
                 None,
                 "{operation} {header}"
             );
+            assert_eq!(
+                answer_with_byte_e9(operation, &header, SIX),
+                None,
+                "{operation} {header} with byte 0xE9"
+            );
         }
     }
 }
@@ -153,6 +175,16 @@ fn item_operations_name_both_when_the_header_names_a_recognised_key() {
             answer(operation, Some(VALID), Some(SIX)),
             Some(FOUND_BOTH.to_owned()),
             "{operation}"
+        );
+        assert_eq!(
+            answer_with_byte_e9(operation, VALID, SIX),
+            Some(FOUND_BOTH.to_owned()),
+            "{operation} with byte 0xE9"
+        );
+        assert_eq!(
+            answer_with_byte_e9(operation, VALID, "X%2DAmz%2DAlgorithm=x"),
+            None,
+            "{operation} with byte 0xE9 and an encoded name"
         );
     }
 }
