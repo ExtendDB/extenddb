@@ -43,6 +43,7 @@ use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
 mod override_refusals;
+mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
 const REGION: &str = "us-east-1";
@@ -4463,6 +4464,35 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
             ),
             INVALID_ID,
         ),
+        // Whitespace before the ARN, and whitespace after it other than one
+        // line terminator (measured on 2026-11-21, the whitespace rows of
+        // tests/test_backup_restore_fidelity.py).
+        (format!(" {}", arn(ACCOUNT)), INVALID_ID),
+        (format!("\u{a0}{}", arn(ACCOUNT)), INVALID_ID),
+        (format!("{} ", arn(ACCOUNT)), NOT_VALID),
+        // Backup ids of one to three characters, counted as sent with their
+        // line terminator: one or two characters are "Invalid Backup ARN",
+        // and three that are not a backup id are "not valid". The ids " ",
+        // "\t", "\n\n", "  ", " \t" and "   " were measured on 2026-12-08,
+        // the others in December 2026.
+        (music_arn(ACCOUNT, " "), INVALID_ID),
+        (music_arn(ACCOUNT, "\t"), INVALID_ID),
+        (music_arn(ACCOUNT, "\u{c}"), INVALID_ID),
+        (music_arn(ACCOUNT, "\n\n"), INVALID_ID),
+        (music_arn(ACCOUNT, "\t\n"), INVALID_ID),
+        (music_arn(ACCOUNT, " \n"), INVALID_ID),
+        (music_arn(ACCOUNT, "\r\r"), INVALID_ID),
+        (music_arn(ACCOUNT, " \u{85}"), INVALID_ID),
+        (music_arn(ACCOUNT, "  "), INVALID_ID),
+        (music_arn(ACCOUNT, " \t"), INVALID_ID),
+        (music_arn(ACCOUNT, "1 "), INVALID_ID),
+        (music_arn(ACCOUNT, "a\t"), INVALID_ID),
+        (music_arn(ACCOUNT, "* "), INVALID_ID),
+        (music_arn(ACCOUNT, "   "), NOT_VALID),
+        (music_arn(ACCOUNT, "  \n"), NOT_VALID),
+        (music_arn(ACCOUNT, " \r\n"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{85}"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{2028}"), NOT_VALID),
     ];
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
     for (candidate, expected) in &cases {
@@ -4489,15 +4519,14 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
     assert!(fake.restores().is_empty());
 }
 
-/// Measured on DynamoDB: the service trims a trailing newline and resolves an ARN
-/// naming another region of the caller's account. The engine hands the
-/// backend the ARN it issued: trimmed, in its own region.
+/// Measured on DynamoDB: the service strips one trailing line terminator and
+/// resolves an ARN naming another region of the caller's account. The engine
+/// hands the backend the ARN it issued: stripped, in its own region.
 #[tokio::test]
-async fn whitespace_is_trimmed_and_another_region_resolves() {
+async fn a_trailing_line_terminator_is_stripped_and_another_region_resolves() {
     let ours = arn(ACCOUNT);
     for candidate in [
         format!("{ours}\n"),
-        format!("  {ours}\t\r\n"),
         format!("arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc"),
         format!(
             "arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc\n"
@@ -4546,7 +4575,7 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
     assert_eq!(spellings.as_written.as_deref(), Some(stored.as_str()));
     // The server's own spelling has no second spelling to try.
     assert_eq!(own(&ours).as_written, None);
-    assert_eq!(own(&format!(" {ours}\n")).as_written, None, "trimmed first");
+    assert_eq!(own(&format!("{ours}\n")).as_written, None, "stripped first");
 
     let stored_source = || {
         let mut src = source(Some(definition("PROVISIONED")));
@@ -4824,6 +4853,35 @@ fn provisioned_override_with_throughput_is_accepted() {
     assert_eq!(overrides.provisioned_throughput, Some(throughput(5, 5)));
 }
 
+/// A restore of a backup that exists reads an override figure with the
+/// capacity reader on both paths, so `5.5` restores at 5. DynamoDB's answer
+/// to `5.5` here is not measured. An override figure
+/// past the table bound gets the CreateTable bound text. DynamoDB answers
+/// `LimitExceededException` for such a `WriteCapacityUnits` (#2175).
+#[tokio::test]
+async fn a_throughput_override_past_the_table_bound_is_refused_on_both_paths() {
+    for (write, answer) in [
+        (json!(1_000_000_000_000_i64), Ok(1_000_000_000_000)),
+        (json!(5.5), Ok(5)),
+        (
+            json!(1_000_000_000_001_i64),
+            Err("Given value 1000000000001 for WriteCapacityUnits is out of bounds"),
+        ),
+    ] {
+        let body = json!({
+            "ProvisionedThroughputOverride": { "ReadCapacityUnits": 1, "WriteCapacityUnits": write },
+        });
+        let restored = restored_input(source(Some(definition("PROVISIONED"))), body).await;
+        match answer {
+            Ok(write) => assert_eq!(
+                restored.unwrap().provisioned_throughput,
+                Some(throughput(1, write))
+            ),
+            Err(text) => assert_eq!(validation_message(restored.unwrap_err()), text),
+        }
+    }
+}
+
 #[test]
 fn invalid_provisioned_throughput_override_names_the_override_member() {
     // DynamoDB's answers, us-east-1, 2026-12-02, each request sent twice,
@@ -5006,6 +5064,101 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
             assert_eq!(fake.source_reads(), 0, "{field} {name}");
             assert!(fake.row_reads.lock().unwrap().is_empty(), "{field} {name}");
         }
+    }
+}
+
+/// Bad `IndexName` values in both override lists, or two in one list, get
+/// one answer: the LSI list first, each list in entry order (DynamoDB's
+/// answers in us-east-1 on 20 Nov 2026). DynamoDB gives the two clauses of
+/// one name in either order, so they are compared as a set. Once 10
+/// constraints have failed, DynamoDB checks no more names, and it lists both
+/// clauses of the name that brings the count to 10 (measured in us-east-1 on
+/// 3 Dec 2026).
+#[tokio::test]
+async fn the_index_name_faults_of_both_override_lists_are_answered_together() {
+    use std::collections::BTreeSet;
+    // (entry, name, the constraints it fails)
+    type Fault<'a> = (&'a str, &'a str, &'a [&'a str]);
+    fn each<'a>(entries: &'a [String], name: &'a str, failed: &'a [&'a str]) -> Vec<Fault<'a>> {
+        entries.iter().map(|e| (e.as_str(), name, failed)).collect()
+    }
+    let short: &[&str] = &["Member must have length greater than or equal to 3"];
+    let pat: &[&str] = &["Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"];
+    let both: &[&str] = &[short[0], pat[0]];
+    let entries = |kind: &str| -> Vec<String> {
+        (1..=10)
+            .map(|n| format!("{kind}SecondaryIndexOverride.{n}"))
+            .collect()
+    };
+    let (g, l) = (entries("global"), entries("local"));
+    let (g1, g2, l1) = (g[0].as_str(), g[1].as_str(), l[0].as_str());
+    let mut nine_then_both = vec!["g i"; 9];
+    nine_then_both.push("a!");
+    // (GSI names, LSI names, DynamoDB's faults in order)
+    let rows: [(&[&str], &[&str], &[Fault]); 9] = [
+        (&["ab"], &["g i"], &[(l1, "g i", pat), (g1, "ab", short)]),
+        (&["g i"], &["ab"], &[(l1, "ab", short), (g1, "g i", pat)]),
+        (&["ab", "g i"], &[], &[(g1, "ab", short), (g2, "g i", pat)]),
+        (&["a!"], &["a!"], &[(l1, "a!", both), (g1, "a!", both)]),
+        // Measured on 3 Dec 2026 with 100 and with 5000 in each list.
+        (&["g i"; 11], &["g i"; 11], &each(&l, "g i", pat)),
+        (
+            &["g i"; 100],
+            &["g i"; 3],
+            &[each(&l[..3], "g i", pat), each(&g[..7], "g i", pat)].concat(),
+        ),
+        (&["a!"; 6], &[], &each(&g[..5], "a!", both)),
+        (
+            &nine_then_both,
+            &[],
+            &[each(&g[..9], "g i", pat), each(&g[9..], "a!", both)].concat(),
+        ),
+        (
+            &["a!"; 2],
+            &["g i"; 9],
+            &[each(&l[..9], "g i", pat), each(&g[..1], "a!", both)].concat(),
+        ),
+    ];
+    for (gsis, lsis, faults) in rows {
+        let entries = |template: Value, names: &[&str]| -> Value {
+            let with_name = |name: &&str| {
+                let mut entry = template.clone();
+                entry["IndexName"] = json!(name);
+                entry
+            };
+            names.iter().map(with_name).collect()
+        };
+        let mut overrides = json!({});
+        if !gsis.is_empty() {
+            overrides["GlobalSecondaryIndexOverride"] = entries(gsi_entry(None), gsis);
+        }
+        if !lsis.is_empty() {
+            overrides["LocalSecondaryIndexOverride"] = entries(lsi_entry(), lsis);
+        }
+        let fake = Arc::new(Fake::default());
+        let message =
+            validation_message(restore(&fake, restore_body(overrides)).await.unwrap_err());
+        assert_eq!(fake.source_reads(), 0, "{gsis:?} {lsis:?}");
+        let (head, clauses) = message.split_once(": ").unwrap();
+        let mut clauses = clauses.split("; ");
+        let mut count = 0;
+        for (entry, name, failed) in faults {
+            let at = format!("Value '{name}' at '{entry}.member.indexName' failed to satisfy");
+            let want: BTreeSet<String> = failed
+                .iter()
+                .map(|c| format!("{at} constraint: {c}"))
+                .collect();
+            let got: BTreeSet<String> = clauses
+                .by_ref()
+                .take(failed.len())
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(got, want, "{gsis:?} {lsis:?}: {message}");
+            count += failed.len();
+        }
+        assert_eq!(clauses.next(), None, "{message}");
+        let plural = if count == 1 { "" } else { "s" };
+        assert_eq!(head, format!("{count} validation error{plural} detected"));
     }
 }
 
@@ -5263,6 +5416,42 @@ fn gsi2_entry(nka: Value, pt: Option<(i64, i64)>) -> Value {
         entry["ProvisionedThroughput"] = json!({ "ReadCapacityUnits": r, "WriteCapacityUnits": w });
     }
     entry
+}
+
+/// A backup of a table whose GSI names one attribute in two key elements
+/// (`[a HASH, b HASH, a RANGE]`, which an UpdateTable GSI `Create` and three
+/// shapes of 1.0.0's CreateTable accepted before #1509) restores, because
+/// `validate_recorded_table` skips the repeated-name rule. Both restore
+/// paths validate the recorded table: the legacy one in `backup.rs` and the
+/// manifest one in `backup/restore.rs`.
+/// `restored_input` runs both and requires them to agree.
+#[tokio::test]
+async fn a_backup_whose_gsi_names_an_attribute_twice_restores_on_both_paths() {
+    let mut definition = definition("PAY_PER_REQUEST");
+    definition.global_secondary_indexes[0].key_schema = vec![
+        key("a", KeyType::Hash),
+        key("b", KeyType::Hash),
+        key("a", KeyType::Range),
+    ];
+    let mut src = source(Some(definition));
+    src.attribute_definitions = vec![attr("pk"), attr("sk"), attr("a"), attr("b"), attr("lsk")];
+    let input = restored_input(src, json!({}))
+        .await
+        .expect("both paths accept the recorded table");
+    assert_eq!(gsi_names(&input), ["gsi1"]);
+    let names: Vec<&str> = input.global_secondary_indexes.as_ref().unwrap()[0]
+        .key_schema
+        .iter()
+        .map(|k| k.attribute_name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "b", "a"]);
+    // CreateTable refuses the same input, so the restore is not simply
+    // running CreateTable's rules.
+    assert!(matches!(
+        extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()),
+        Err(DynamoDbError::ValidationException(m))
+            if m == extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE
+    ));
 }
 
 /// Measured on DynamoDB: an empty index override list
@@ -6108,6 +6297,38 @@ async fn a_legacy_backup_restores_with_its_old_defaults() {
     assert_eq!(input.provisioned_throughput, Some(throughput(5, 5)));
     assert!(input.global_secondary_indexes.is_none());
     assert!(input.local_secondary_indexes.is_none());
+}
+
+/// The service's `RestoreTableFromBackup` answer carries each vector index with
+/// no `IndexStatus` (measured in us-east-1 on 2026-12-12, two restores of a
+/// table with one vector index).
+#[test]
+fn the_response_carries_no_vector_index_status() {
+    let mut index = vector_index();
+    index.index_status = extenddb_core::types::IndexStatus::Creating;
+    let desc = TableDescription {
+        table_name: "MusicRestored".to_owned(),
+        vector_indexes: Some(vec![index]),
+        ..Default::default()
+    };
+    let source = RestoreSource {
+        backup_arn: arn(ACCOUNT),
+        source_table_arn: source_arn(),
+        backup_creation_date_time: CREATED,
+    };
+    let out = restore_response(desc, &source, true).unwrap();
+    assert_eq!(
+        out["TableDescription"]["VectorIndexes"],
+        json!([{
+            "IndexName": "v",
+            "VectorAttribute": { "AttributeName": "emb" },
+            "Dimensions": 3,
+            "DistanceFunction": "COSINE",
+            "IndexSizeBytes": 0,
+            "ItemCount": 0,
+            "IndexArn": ""
+        }])
+    );
 }
 
 #[tokio::test]
@@ -7018,6 +7239,80 @@ async fn list_backups_limit_is_bounded() {
         let msg = validation_message(list(&fake, json!({ "Limit": bad })).await.unwrap_err());
         assert!(msg.contains("'limit'"), "{msg}");
     }
+    // A bad BackupType beside a bad Limit joins the service's two clauses,
+    // limit first (issue #1843). Both values are measured.
+    let enum_clause = "Value 'BAD' at 'backupType' failed to satisfy constraint: \
+                       Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]";
+    for (limit, clause) in [
+        (
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            101,
+            "Value '101' at 'limit' failed to satisfy constraint: Member must have value \
+             less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": "BAD", "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            msg,
+            format!("2 validation errors detected: {clause}; {enum_clause}")
+        );
+    }
+    // Every string outside the set joins the same way, and so do the other
+    // limits outside 1 to 100.
+    for (bad_type, limit, clause) in [
+        (
+            "",
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            -1,
+            "Value '-1' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            2_147_483_647,
+            "Value '2147483647' at 'limit' failed to satisfy constraint: Member must have \
+             value less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": bad_type, "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            msg,
+            format!(
+                "2 validation errors detected: {clause}; Value '{bad_type}' at 'backupType' \
+                 failed to satisfy constraint: Member must satisfy enum value set: \
+                 [ALL, AWS_BACKUP, USER, SYSTEM]"
+            ),
+            "BackupType {bad_type:?}, Limit {limit}"
+        );
+    }
+    // A valid BackupType adds no clause.
+    let msg = validation_message(
+        list(&fake, json!({ "BackupType": "USER", "Limit": 0 }))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        msg,
+        "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: \
+         Member must have value greater than or equal to 1"
+    );
     assert!(matches!(
         list(&fake, json!({ "Limit": "ten" })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)
@@ -7309,16 +7604,17 @@ async fn list_backups_filters_on_backup_type() {
     let page = list(&fake, json!({})).await.unwrap();
     assert_eq!(arns(&page), vec![user.backup_arn.clone()]);
 
-    let msg = validation_message(
-        list(&fake, json!({ "BackupType": "user" }))
-            .await
-            .unwrap_err(),
-    );
-    assert_eq!(
-        msg,
-        "1 validation error detected: Value 'user' at 'backupType' failed to satisfy \
-         constraint: Member must satisfy enum value set: [USER, SYSTEM, AWS_BACKUP, ALL]"
-    );
+    // A value in the wrong case is refused too, and the message echoes it.
+    for bad in ["BAD", "user"] {
+        let msg = validation_message(list(&fake, json!({ "BackupType": bad })).await.unwrap_err());
+        assert_eq!(
+            msg,
+            format!(
+                "1 validation error detected: Value '{bad}' at 'backupType' failed to satisfy \
+                 constraint: Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+            )
+        );
+    }
     assert!(matches!(
         list(&fake, json!({ "BackupType": 1 })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)
@@ -27681,7 +27977,9 @@ async fn the_report_of_other_stores_names_status_entries_with_no_row() {
 
 /// The tombstone duty's removal names the store it listed the row with: a
 /// row a move rewrote to another store after the duty's fence is left for
-/// that store's duties.
+/// that store's duties. The prefix deletion before the removal runs in the
+/// configured store, the one the duty listed the row and its empty prefix
+/// in (the cycle's only store), once, under the row's own prefix.
 #[tokio::test]
 async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let mem = Arc::new(MemStore::default());
@@ -27701,6 +27999,7 @@ async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let cycle = cycle_on(&fake, &runtime).await;
     assert!(cycle.tombstones_removed.is_empty(), "{cycle:?}");
     assert_eq!(fake.rows.lock().unwrap()[&tombstone].store, old_store());
+    assert_eq!(*mem.deletes.lock().unwrap(), [prefix_of(&tombstone)]);
     assert_eq!(*fake.remove_attempts.lock().unwrap(), [tombstone]);
 }
 

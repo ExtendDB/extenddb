@@ -125,6 +125,22 @@ mod tests {
         assert!(checked(on_demand("ok-table", serde_json::json!([index("gsi1")]))).is_ok());
     }
 
+    /// ImportTable reaches `validate_create_table` (#1581), so it refuses a key
+    /// schema that names one attribute twice, as CreateTable does (#1509). The
+    /// answer on the real service for ImportTable is not measured.
+    #[test]
+    fn a_key_schema_naming_an_attribute_twice_is_refused() {
+        let mut twice = index("gsi1");
+        twice["KeySchema"] = serde_json::json!([
+            { "AttributeName": "g", "KeyType": "HASH" },
+            { "AttributeName": "g", "KeyType": "HASH" }
+        ]);
+        assert_eq!(
+            refusal(on_demand("ok-table", serde_json::json!([twice]))),
+            "The KeySchema contains multiple key attributes with the same name"
+        );
+    }
+
     /// Only the location is prefixed: a refused value keeps its text, and the
     /// key schema length clause keeps `keySchema` (measured 2026-12-04).
     #[test]

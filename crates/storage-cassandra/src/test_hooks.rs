@@ -10,10 +10,18 @@
 //!
 //! The hooks:
 //!
-//! * a failed schema agreement wait in one GSI backfill recovery pass of an
-//!   engine, as when the live nodes disagree, which a single node never
-//!   does, so a test can see that pass leave a CREATING index and its table
-//!   as they are;
+//! * a failed schema agreement wait in one CreateTable, control-plane
+//!   round or GSI backfill recovery pass of an engine, as when the live
+//!   nodes disagree, which a single node never does, so a test can see that
+//!   round leave a due CREATING table CREATING and still remove a due
+//!   DELETING table, see that CreateTable leave its table CREATING, and see
+//!   that pass leave a CREATING index and its table as they are;
+//! * a pause in CreateTable after its data table DDL, before its index
+//!   tables' DDL and its agreement wait, while its row is CREATING and not
+//!   yet due, so a test can run a control-plane round, or delete the table
+//!   and create it again, in that gap;
+//! * a failed write to a CREATING row of an account after the DDL, so a
+//!   test can see CreateTable answer for a table whose tables exist;
 //! * the heartbeat period of the jobs of one account, in place of
 //!   [`extenddb_storage::backup_catalog::JOB_HEARTBEAT_INTERVAL`], so a test
 //!   can watch a short create or restore beat;
@@ -115,6 +123,8 @@ use std::time::Duration;
 
 use extenddb_storage::error::StorageError;
 
+use crate::cassandra_util::Stmt;
+
 /// How a test makes a lightweight transaction (a restore's progress write,
 /// the insert of `insert_backup_row` or the removal of
 /// `forget_available_backup_row`) answer `WriteOutcome::Unknown`:
@@ -181,6 +191,8 @@ mod armed {
     #[derive(Default)]
     pub(super) struct Hooks {
         pub(super) failed_control_plane_agreements: std::collections::HashSet<String>,
+        pub(super) create_table_before_agreement: HashMap<String, Arc<Pause>>,
+        pub(super) failed_creating_row_writes: HashMap<String, usize>,
         pub(super) heartbeat_interval: HashMap<String, Duration>,
         pub(super) heartbeat_errors: HashMap<String, usize>,
         pub(super) before_prepare_marker: HashMap<String, Arc<Pause>>,
@@ -215,6 +227,8 @@ mod armed {
         pub(super) before_ttl_claim: HashMap<String, Arc<Pause>>,
         pub(super) convert_write_faults: HashMap<String, VecDeque<ProgressWriteFault>>,
         pub(super) convert_stops: std::collections::HashSet<String>,
+        pub(super) rollback_write_failures: std::collections::HashSet<(String, String)>,
+        pub(super) rollback_read_misses: HashMap<(String, String), crate::cassandra_util::Stmt>,
         pub(super) before_convert: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_registration: HashMap<String, Arc<Pause>>,
         pub(super) before_legacy_restore_copy: HashMap<String, Arc<Pause>>,
@@ -225,6 +239,10 @@ mod armed {
         pub(super) update_item_lost_claims: HashMap<String, usize>,
         pub(super) update_item_sleeps: HashMap<String, Vec<u64>>,
         pub(super) update_item_timestamp_lead: HashMap<String, i64>,
+        pub(super) after_prepare: HashMap<String, Arc<Pause>>,
+        pub(super) after_first_commit: HashMap<String, Arc<Pause>>,
+        pub(super) commit_failures: HashMap<String, usize>,
+        pub(super) before_ledger_read: HashMap<String, Arc<Pause>>,
         pub(super) after_ttl_claim: HashMap<String, Arc<Pause>>,
     }
 
@@ -243,9 +261,10 @@ pub use armed::Pause;
 
 pub mod claim_clock;
 
-/// Make the next schema agreement wait of a GSI backfill recovery pass of
-/// the engine on `keyspace_prefix` fail, as it fails while the live nodes
-/// disagree. Taken once, then disarmed.
+/// Make the next schema agreement wait of a CreateTable, a control-plane
+/// round or a GSI backfill recovery pass of the engine on `keyspace_prefix`
+/// fail, as it fails while the live nodes disagree. Taken once, then
+/// disarmed.
 #[cfg(feature = "test-hooks")]
 pub fn fail_control_plane_agreement(keyspace_prefix: &str) {
     armed::with_hooks(|hooks| {
@@ -255,9 +274,10 @@ pub fn fail_control_plane_agreement(keyspace_prefix: &str) {
     });
 }
 
-/// `wait`, the schema agreement wait of a GSI backfill recovery pass of the
-/// engine on `keyspace_prefix`, or a failure without running it if a test
-/// armed [`fail_control_plane_agreement`].
+/// `wait`, the schema agreement wait of a CreateTable, a control-plane
+/// round or a GSI backfill recovery pass of the engine on
+/// `keyspace_prefix`, or a failure without running it if a test armed
+/// [`fail_control_plane_agreement`].
 pub(crate) async fn control_plane_agreement(
     keyspace_prefix: &str,
     wait: impl std::future::Future<Output = Result<(), extenddb_storage::migrations::MigrationError>>,
@@ -274,6 +294,58 @@ pub(crate) async fn control_plane_agreement(
     }
     let _ = keyspace_prefix;
     wait.await
+}
+
+/// Arm a pause in the next CreateTable of `account_id`, after its data
+/// table DDL and before its index tables' DDL and its schema agreement
+/// wait, while its row is CREATING. A table that is not a restore target is
+/// due 60 s past its deadline at that point. The pause is taken once and
+/// then disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_create_table_before_agreement(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .create_table_before_agreement
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause for the CreateTable of `account_id`.
+pub(crate) async fn create_table_before_agreement(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) =
+        armed::with_hooks(|hooks| hooks.create_table_before_agreement.remove(account_id))
+    {
+        pause.hold().await;
+    }
+    let _ = account_id;
+}
+
+/// Make the next `count` writes to a CREATING row of `account_id` after the
+/// DDL (`update_creating_row`) fail with an error, without running them.
+#[cfg(feature = "test-hooks")]
+pub fn fail_creating_row_writes(account_id: &str, count: usize) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .failed_creating_row_writes
+            .insert(account_id.to_owned(), count);
+    });
+}
+
+/// Whether a test armed a failure for the next write to a CREATING row of
+/// `account_id`; takes one of the armed failures.
+pub(crate) fn creating_row_write_failed(account_id: &str) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        armed::with_hooks(|hooks| take_loss(&mut hooks.failed_creating_row_writes, account_id))
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = account_id;
+        false
+    }
 }
 
 /// Make the jobs of `account_id` heartbeat every `interval` instead of
@@ -841,6 +913,68 @@ pub(crate) fn convert_stop(backup_arn: &str) -> Result<(), StorageError> {
     }
     let _ = backup_arn;
     Ok(())
+}
+
+/// Make the next rollback of the transaction member with partition key `pk`
+/// on a table of `account_id` fail with an error in place of its write, as a
+/// database error on the write would. The write is the DELETE or UPDATE of a
+/// row that holds an item, or the release of the marker on a key with no
+/// item, which `release_ttl_claim` also does for the TTL paths. The member
+/// keeps the transaction's marker. Taken once.
+#[cfg(feature = "test-hooks")]
+pub fn fail_rollback_write(account_id: &str, pk: &str) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .rollback_write_failures
+            .insert((account_id.to_owned(), pk.to_owned()));
+    });
+}
+
+/// The error the rollback write of the member `pk` on a table of
+/// `account_id` fails with, if a test armed [`fail_rollback_write`] for it.
+pub(crate) fn rollback_write_failure(account_id: &str, pk: &str) -> Result<(), StorageError> {
+    #[cfg(feature = "test-hooks")]
+    {
+        let member = (account_id.to_owned(), pk.to_owned());
+        if armed::with_hooks(|hooks| hooks.rollback_write_failures.remove(&member)) {
+            return Err(StorageError::Internal(format!(
+                "test hook: the rollback write of {pk} failed"
+            )));
+        }
+    }
+    let _ = (account_id, pk);
+    Ok(())
+}
+
+/// Make the next rollback read of the transaction member with partition key
+/// `pk` on a table of `account_id` find no row if it is a read of kind
+/// `read`. With [`Stmt::Read`] the read answers as a read at `LOCAL_QUORUM`
+/// can when Paxos accepted PREPARE's write and did not commit it. With the
+/// kind the rollback reads at, the rollback writes to a row that changed
+/// after its read. Taken by the next rollback read of the member that finds
+/// a row.
+#[cfg(feature = "test-hooks")]
+pub fn miss_rollback_read(account_id: &str, pk: &str, read: Stmt) {
+    armed::with_hooks(|hooks| {
+        hooks
+            .rollback_read_misses
+            .insert((account_id.to_owned(), pk.to_owned()), read);
+    });
+}
+
+/// Whether the rollback read of the member `pk` on a table of `account_id`,
+/// a read of kind `read`, finds no row because a test armed
+/// [`miss_rollback_read`] for it.
+pub(crate) fn rollback_read_missed(account_id: &str, pk: &str, read: Stmt) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        let member = (account_id.to_owned(), pk.to_owned());
+        if armed::with_hooks(|hooks| hooks.rollback_read_misses.remove(&member)) == Some(read) {
+            return true;
+        }
+    }
+    let _ = (account_id, pk, read);
+    false
 }
 
 /// The fault the next rewrite lightweight transaction of `backup_arn` takes,
@@ -1603,3 +1737,5 @@ pub(crate) fn update_item_sleep_skipped(account_id: &str, window_ms: u64) -> boo
         false
     }
 }
+
+pub mod transact_prepared;

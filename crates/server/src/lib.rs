@@ -19,6 +19,7 @@ pub(crate) mod dev_host_guard;
 mod handler;
 mod import_export_paths;
 mod import_export_roots;
+mod index_read_rerun;
 mod item_authz;
 pub mod key_file;
 pub mod key_info_cache;
@@ -35,6 +36,10 @@ mod repeated_headers;
 mod request_attributes;
 mod request_helpers;
 mod request_parse;
+#[cfg(test)]
+mod request_parse_equivalence_tests;
+#[cfg(test)]
+mod request_parse_memory_tests;
 mod request_syntax;
 mod request_tags;
 mod response;
@@ -192,6 +197,7 @@ pub async fn start_server(
     let authz_cache_for_mgmt = state.authz_cache.clone();
     let table_key_info_cache_for_mgmt = state.table_key_info_cache.clone();
     let mgmt_region = state.region.clone();
+    let max_policy_document_bytes = state.limits.max_policy_document_bytes;
     let version_info = state.version_info.clone();
     let docs_store = state.docs_store.clone();
     let listen_url = {
@@ -227,6 +233,7 @@ pub async fn start_server(
             table_key_info_cache: table_key_info_cache_for_mgmt,
             region: mgmt_region,
             secure_transport: tls_enabled,
+            max_policy_document_bytes,
         });
         let mgmt_router = management::router().with_state(mgmt_state);
         app = app.nest("/management", mgmt_router);
@@ -240,6 +247,7 @@ pub async fn start_server(
             docs_store: docs_store.clone(),
             auth_cache: auth_cache_for_console,
             metrics: metrics_for_console,
+            max_policy_document_bytes,
             secure_cookies: tls_enabled,
         });
         let console_router = console::router().with_state(console_state);

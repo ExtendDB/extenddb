@@ -363,9 +363,20 @@ async fn check_read(
                     }
                 }
                 None => {
-                    return untranslated(DynamoDbError::ValidationException(
-                        "The table does not have the specified index".to_owned(),
-                    ));
+                    let missing = StorageError::IndexNotFound(index_name.clone());
+                    return untranslated(
+                        match crate::index_helpers::unresolved_index_error(ctx, key_info, missing)
+                            .await
+                        {
+                            StorageError::IndexNotFound(_) => DynamoDbError::ValidationException(
+                                "The table does not have the specified index".to_owned(),
+                            ),
+                            StorageError::TableNotFound(_) => {
+                                DynamoDbError::ResourceNotFoundException(String::new())
+                            }
+                            e => return Err(storage_err_to_dynamo(e)),
+                        },
+                    );
                 }
             }
         }

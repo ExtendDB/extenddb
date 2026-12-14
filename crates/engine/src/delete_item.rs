@@ -6,6 +6,7 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::{expression_paths, refuse_write_path_into_key};
 use extenddb_core::types::{DeleteItemInput, DeleteItemOutput, ReturnValues, item_size_bytes};
 
 use crate::OperationContext;
@@ -69,10 +70,7 @@ pub async fn handle_delete_item(
     // Validate expressions/`Expected` before the existence check,
     // so a missing table returns ValidationException, not ResourceNotFoundException.
     // Key validation stays after existence (it needs the table's key schema).
-    let has_condition = input
-        .condition_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
+    let has_condition = input.condition_expression.is_some();
     let has_expected = input.expected.as_ref().is_some_and(|m| !m.is_empty());
     let has_cond_op = input.conditional_operator.is_some();
     extenddb_core::validation::validate_no_expression_param_mixing(
@@ -82,11 +80,11 @@ pub async fn handle_delete_item(
         ],
         &[("ConditionExpression", has_condition)],
     )?;
-    // The numbers in ExpressionAttributeValues follow the mixed-parameter
-    // check and precede the other expression checks (measured 2026-10-27). A
-    // value nested too deep comes ahead of a malformed number, as before this
-    // check; the service answered either on two sends.
-    // The later nesting check repeats this one and cannot fail after it.
+    // A value of 33 wrappers or more and the numbers in
+    // ExpressionAttributeValues follow the mixed-parameter check and precede
+    // the other expression checks (measured 2026-10-27 and 2026-12-14). A
+    // value of 32 wrappers is checked after a condition path into a key
+    // attribute.
     extenddb_core::validation::number::operations::delete_item_values(&input)?;
     // A legacy Expected value's number is read ahead of the condition
     // (measured 2026-11-11).
@@ -110,17 +108,6 @@ pub async fn handle_delete_item(
             .as_ref()
             .map_or(0, std::collections::HashMap::len),
     )?;
-
-    // The nesting-depth limit applies to every ExpressionAttributeValue on the
-    // single-item write paths, condition-only placeholders included: measured
-    // 2026-08-24 (us-east-1), a 32-level value referenced solely by a
-    // ConditionExpression is rejected on PutItem, DeleteItem, and UpdateItem
-    // alike, while 31 levels is accepted. TransactWriteItems deliberately does
-    // NOT get this check: the same 32-level condition-only value is accepted
-    // inside a transaction on every sub-op shape (also measured).
-    if let Some(values) = &input.expression_attribute_values {
-        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
-    }
 
     let (condition, maps) = resolve_condition(
         input.condition_expression.as_deref(),
@@ -163,6 +150,25 @@ pub async fn handle_delete_item(
         &ctx.limits,
         &key_info.key_schema,
         &key_info.attribute_definitions,
+    )?;
+    // A condition path into a key attribute comes after the key checks
+    // (measured 2026-12-12) and before a value of 32 wrappers (measured
+    // 2026-12-14).
+    if let Some(ref condition) = condition {
+        refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)?;
+    }
+    // The nesting-depth limit applies to every ExpressionAttributeValue on the
+    // single-item write paths, condition-only placeholders included: measured
+    // 2026-08-24 (us-east-1), a 32-level value referenced solely by a
+    // ConditionExpression is rejected on PutItem, DeleteItem, and UpdateItem
+    // alike, while 31 levels is accepted. TransactWriteItems deliberately does
+    // NOT get this check: the same 32-level condition-only value is accepted
+    // inside a transaction on every sub-op shape (also measured).
+    extenddb_core::validation::number::operations::single_write_values_nesting(
+        input
+            .expression_attribute_values
+            .iter()
+            .flat_map(std::collections::HashMap::values),
     )?;
 
     let return_old = input.return_values == ReturnValues::AllOld;
