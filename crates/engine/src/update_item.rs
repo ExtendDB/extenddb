@@ -230,17 +230,6 @@ pub(crate) async fn handle_update_item_with(
         &key_info.attribute_definitions,
     )?;
 
-    // A value placeholder assigned to a vector attribute is checked here, as
-    // DynamoDB checks it ahead of the condition (measured 2026-12-13). Every
-    // other vector or search-schema value exists only once the actions have
-    // been evaluated against the stored item, so
-    // `expression::apply_update_validated` checks the evaluated item instead.
-    extenddb_core::validation::vector_stored::validate_vector_literal_operands(
-        &actions,
-        &maps,
-        &key_info.vector_indexes,
-    )?;
-
     // Amazon DynamoDB enforces the nesting-depth limit on EVERY
     // ExpressionAttributeValue, condition-only placeholders included: a
     // 32-level value referenced solely by a ConditionExpression answers the
@@ -256,6 +245,18 @@ pub(crate) async fn handle_update_item_with(
 
     // Validate that no update action targets a key attribute (REQ-DATA-003)
     validate_no_key_updates(&actions, &key_info, &maps)?;
+
+    // A value placeholder assigned to a vector attribute is checked after the
+    // nesting limit and the key attributes and ahead of the secondary index
+    // keys and the condition, as DynamoDB checks it (measured 2026-12-13 and
+    // 2026-12-14). Every other vector or search-schema value exists only once
+    // the actions have been evaluated against the stored item, so
+    // `expression::apply_update_validated` checks the evaluated item instead.
+    extenddb_core::validation::vector_stored::validate_vector_literal_operands(
+        &actions,
+        &maps,
+        &key_info.vector_indexes,
+    )?;
 
     // A literal operand assigned to a secondary-index key must carry the key's
     // declared type. DynamoDB checks this on the statement itself, ahead of

@@ -11,10 +11,11 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{ExpressionMaps, ResolvedElement, UpdateAction};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{
-    Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
+    Operand, Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
 };
 use extenddb_core::types::{AttributeValue, TableKeyInfo};
 use extenddb_core::validation::validate_index_key_literal_operands;
+use extenddb_core::validation::vector_statement::statement_vector_refusal;
 
 use super::expr_builder::ExprBuilder;
 use super::{
@@ -59,6 +60,9 @@ pub(super) async fn run_update(
     {
         return Err(crate::partiql::bare_expression_error(err));
     }
+    if let Some(err) = vector_refusal(ctx, update, req, &parts).await? {
+        return Err(crate::partiql::bare_expression_error(err));
+    }
 
     let mut body = json!({
         "TableName": parts.table,
@@ -90,6 +94,59 @@ pub(super) async fn run_update(
         .map_err(|err| stored_vector_error(crate::partiql::bare_expression_error(err)))?;
     crate::partiql::returning::project_modified(&mut result.body, update)?;
     Ok(reshape(result))
+}
+
+/// The refusal of an `UPDATE` that assigns a value that is not a vector to a
+/// vector attribute, in the statement's words (see
+/// `statement_vector_refusal`). The statement is refused for the
+/// nesting limit, a key attribute update and a secondary index key of the
+/// wrong type first, and the condition comes after (measured 2026-12-14 in
+/// ExecuteStatement and BatchExecuteStatement, on a missing item and with a
+/// WHERE that fails or passes). `UpdateItem` checks the index key after the
+/// vector instead.
+///
+/// # Errors
+///
+/// A missing table.
+async fn vector_refusal(
+    ctx: &OperationContext,
+    update: &UpdateStatement,
+    req: &SingleRequest,
+    parts: &UpdateParts,
+) -> Result<Option<DynamoDbError>, DynamoDbError> {
+    let key_info = ctx
+        .table_key_info(&update.table)
+        .await
+        .map_err(storage_err_to_dynamo)?;
+    let Some(vector) = update.sets.iter().find_map(|action| {
+        if !action.path.steps.is_empty() {
+            return None;
+        }
+        let (value, given) = match &action.value {
+            Operand::Literal(value) => (value, None),
+            Operand::Parameter(i) => (req.parameters.get(*i)?, req.given_parameters.get(*i)),
+            _ => return None,
+        };
+        key_info
+            .vector_indexes
+            .iter()
+            .filter(|index| index.vector_attribute_name == action.path.root)
+            .find_map(|index| statement_vector_refusal(value, given, index))
+    }) else {
+        return Ok(None);
+    };
+    // A request that does not read back is answered by the update below.
+    let Ok((_, maps)) = request_actions(&ctx.limits, parts) else {
+        return Ok(None);
+    };
+    if let Err(nesting) =
+        extenddb_core::validation::validate_attribute_values_nesting_depth(maps.values.values())
+    {
+        return Ok(Some(nesting));
+    }
+    Ok(Some(
+        update_refusal(&ctx.limits, parts, &key_info)?.unwrap_or(vector),
+    ))
 }
 
 /// The refusal of an `UPDATE` that changes an item whose stored vector

@@ -342,7 +342,7 @@ fn value_matches_scalar_type(value: &AttributeValue, scalar_type: ScalarAttribut
 }
 
 /// DynamoDB type token for an attribute value (used in error messages).
-fn attribute_type_token(value: &AttributeValue) -> &'static str {
+pub(super) fn attribute_type_token(value: &AttributeValue) -> &'static str {
     match value {
         AttributeValue::S(_) => "S",
         AttributeValue::N(_) => "N",

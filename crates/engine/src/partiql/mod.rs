@@ -217,6 +217,9 @@ pub(crate) struct SingleRequest {
     /// it. `parameters` hold numbers normalized (`10.0` is `10`), and
     /// `dynamodb:LeadingKeys` keeps the text's scale (see `authorize`).
     pub parameter_numbers: Vec<Option<String>>,
+    /// The parameters as the request sends them, for a refusal that writes
+    /// a number nested in one as it was sent (see `write::update`).
+    pub given_parameters: Vec<Value>,
     pub consistent_read: bool,
     pub limit: Option<i64>,
     pub next_token: Option<String>,
@@ -233,6 +236,11 @@ impl SingleRequest {
         let req = Self::without_parameters(body)?;
         Ok(Self {
             parameters: parse_parameters(body.get("Parameters"))?,
+            given_parameters: body
+                .get("Parameters")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
             ..req
         })
     }
@@ -260,6 +268,7 @@ impl SingleRequest {
             statement,
             parameters,
             parameter_numbers,
+            given_parameters: Vec::new(),
             consistent_read: body
                 .get("ConsistentRead")
                 .and_then(Value::as_bool)

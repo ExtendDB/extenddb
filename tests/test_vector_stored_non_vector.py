@@ -21,8 +21,9 @@ that names ``emb`` through a path, as ``SET emb = emb, extra = :z`` and
 as ``SET copied = emb`` does. A value placeholder assigned to ``emb`` is
 checked as a vector whatever the item holds, so ``SET emb = :s`` with the
 stored value gets the vector type, size or range error, alone or beside a
-change. A failing condition and an expression evaluation error are answered
-first. An update that removes ``emb`` or gives it a vector is served, and so
+change. That check comes after the nesting limit and a key attribute update
+(measured 14 Dec 2026) and before the condition. A failing condition and an
+expression evaluation error are answered before ``Schema violation``. An update that removes ``emb`` or gives it a vector is served, and so
 is one that changes nothing. SearchVectors does not return an item whose
 stored value the index cannot hold, and returns it once an update gives it a
 vector. A TransactWriteItems Update is cancelled with a
@@ -31,7 +32,9 @@ were invalid``, and every member reports its own reason. A PartiQL UPDATE
 gets ``One or more parameter values were invalid: Schema violation against
 backfilling index``, in ExecuteStatement and in a BatchExecuteStatement
 response; one that sets a value nested past the item limit gets the nesting
-refusal instead. PutItem, DeleteItem, BatchWriteItem, and the Put, Delete
+refusal instead. A PartiQL UPDATE that assigns a value that is not a vector to
+``emb`` gets the vector error in the statement's words before its WHERE, on a
+missing item too (measured 14 Dec 2026). PutItem, DeleteItem, BatchWriteItem, and the Put, Delete
 and ConditionCheck members of a transaction are served. The answers did not
 change with the index projection (ALL, KEYS_ONLY, INCLUDE).
 
@@ -86,6 +89,23 @@ LITERAL_ERRORS = {
     "null": TYPE_ERROR,
     "overflow": INVALID
     + "Invalid value for parameter emb[0], Value: 1E+39 is outside valid range "
+    "[-3.4028235E38, 3.4028235E38]. IndexName: vix",
+}
+
+KEY_ERROR = "One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key"
+# The service prefixes this with "1 validation error detected: ".
+NESTING = "Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit"
+STATEMENT_INVALID = "One or more parameter values are not valid. One or more parameter values were invalid . "
+# The answer to a PartiQL UPDATE that assigns each value to emb as a parameter.
+STATEMENT_ERRORS = {
+    "string": STATEMENT_INVALID + "Invalid type for parameter emb, Expected: L, Actual: S. IndexName: vix",
+    "number": STATEMENT_INVALID + "Invalid type for parameter emb, Expected: L, Actual: N. IndexName: vix",
+    "null": STATEMENT_INVALID + "Invalid type for parameter emb, Expected: L, Actual: NULL. IndexName: vix",
+    "strings": STATEMENT_INVALID
+    + "Invalid type for parameter emb[0], Expected: 32-bit floating point number, Actual: S. IndexName: vix",
+    "short": STATEMENT_INVALID + "Invalid size for parameter emb, Expected: 3, Actual: 2. IndexName: vix",
+    "overflow": STATEMENT_INVALID
+    + "Invalid value for parameter emb[0], Value: 1" + "0" * 39 + " is outside valid range "
     "[-3.4028235E38, 3.4028235E38]. IndexName: vix",
 }
 
@@ -301,6 +321,20 @@ def test_a_value_placeholder_for_the_vector_attribute_is_checked_before_the_cond
     assert stored(name, "missing") is None
 
 
+def test_a_key_attribute_update_and_the_nesting_limit_come_before_the_vector_check(name):
+    before = stored(name, "vector")
+    for pk in ("vector", "missing"):
+        values = {":s": {"S": "other"}, ":p": {"S": "q"}}
+        refused(update(name, pk, "SET emb = :s, pk = :p", values), KEY_ERROR)
+        refused(update(name, pk, "SET pk = :p, emb = :s", values), KEY_ERROR)
+        resp = update(name, pk, "SET emb = :s, d = :d", {":s": {"S": "other"}, ":d": deep(33)})
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("#ValidationException"), resp.text
+        assert message(resp).endswith(NESTING), resp.text
+    assert stored(name, "vector") == before
+    assert stored(name, "missing") is None
+
+
 def test_an_update_that_writes_the_vector_attribute_is_served(name):
     resp = update(name, "string-remove", "REMOVE emb")
     assert (resp.status_code, resp.json()) == (200, {}), resp.text
@@ -396,6 +430,58 @@ def test_partiql_update(name):
     assert stored(name, "string-partiql") == original("string-partiql")
     assert stored(name, "string-partiqlbatch") == original("string-partiqlbatch")
     assert stored(name, "string-partiqltx") == original("string-partiqltx")
+
+
+@pytest.mark.parametrize("kind", STATEMENT_ERRORS)
+def test_partiql_update_checks_a_parameter_for_the_vector_attribute_in_its_own_words(name, kind):
+    """Before the WHERE: on a missing item and with a WHERE the item fails."""
+    before = stored(name, "vector")
+    text = STATEMENT_ERRORS[kind]
+    for where in ("pk = 'missing'", "pk = 'vector' AND extra = 'nope'"):
+        statement = f"UPDATE \"{name}\" SET emb = ? WHERE {where}"
+        body = {"Statement": statement, "Parameters": [NOT_VECTORS[kind]]}
+        refused(signed_post("ExecuteStatement", body), text)
+        resp = signed_post("BatchExecuteStatement", {"Statements": [body]})
+        assert resp.status_code == 200, resp.text
+        error = {"Code": "ValidationError", "Message": text}
+        assert resp.json() == {"Responses": [{"Error": error, "TableName": name}]}, resp.text
+    assert stored(name, "vector") == before
+    assert stored(name, "missing") is None
+
+
+@pytest.mark.parametrize(
+    ("sent", "written", "classic"),
+    [("1e39", "1E+39", "1E+39"), ("3.50E38", "3.50E+38", "3.5E+38"), ("35E37", "3.5E+38", "3.5E+38")],
+)
+def test_partiql_update_writes_a_component_out_of_range_as_sent(name, sent, written, classic):
+    """UpdateItem writes the same component without its trailing zeros."""
+    statement = f"UPDATE \"{name}\" SET emb = ? WHERE pk = 'missing'"
+    value = {"L": [{"N": "0"}, {"N": sent}, {"N": "0"}]}
+    resp = signed_post("ExecuteStatement", {"Statement": statement, "Parameters": [value]})
+    refused(
+        resp,
+        STATEMENT_INVALID + f"Invalid value for parameter emb[1], Value: {written} is outside valid "
+        "range [-3.4028235E38, 3.4028235E38]. IndexName: vix",
+    )
+    resp = update(name, "missing", "SET emb = :s", {":s": value})
+    refused(
+        resp,
+        INVALID + f"Invalid value for parameter emb[1], Value: {classic} is outside valid range "
+        "[-3.4028235E38, 3.4028235E38]. IndexName: vix",
+    )
+
+
+def test_partiql_update_checks_the_nesting_limit_and_a_key_attribute_first(name):
+    before = stored(name, "vector")
+    nested = f"UPDATE \"{name}\" SET emb = ?, d = ? WHERE pk = 'vector'"
+    resp = signed_post("ExecuteStatement", {"Statement": nested, "Parameters": [{"S": "x"}, deep(33)]})
+    refused(resp, NESTING)
+    keyed = f"UPDATE \"{name}\" SET emb = ?, pk = ? WHERE pk = '%s'"
+    for pk in ("vector", "missing"):
+        body = {"Statement": keyed % pk, "Parameters": [{"S": "x"}, {"S": "q"}]}
+        refused(signed_post("ExecuteStatement", body), KEY_ERROR)
+    assert stored(name, "vector") == before
+    assert stored(name, "missing") is None
 
 
 def test_a_batch_charges_a_refused_update_twice_the_units_it_would_use(name):
