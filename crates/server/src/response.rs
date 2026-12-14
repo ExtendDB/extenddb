@@ -55,10 +55,11 @@ pub(crate) fn error_response_with_status(
     request_id: &str,
     status: StatusCode,
 ) -> Response {
-    // The body (`__type`, then `CancellationReasons` or `Item`, then the
-    // message) is written by the shared `error_document` helper so the wire
-    // body and the in-process body come from the same code; this transport adds
-    // the HTTP status and headers.
+    // The body (`__type`, then `CancellationReasons`, `Item` or
+    // `ThrottlingReasons`, then the message, then the `throttlingReasons` of a
+    // `ThrottlingException`) is written by the shared `error_document` helper
+    // so the wire body and the in-process body come from the same code; this
+    // transport adds the HTTP status and headers.
     let body_bytes = error_document(error);
     let crc = crc32fast::hash(&body_bytes);
 
