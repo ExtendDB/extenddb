@@ -123,7 +123,12 @@ impl PartiqlExecutor for OperationContext {
     }
 
     async fn batch_execute_statement(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
-        batch::run(&translation_context(self), &body).await
+        // One contention deadline for the batch's statements: see `request_clock`.
+        extenddb_storage::request_clock::scope(
+            web_time::Instant::now(),
+            batch::run(&translation_context(self), &body),
+        )
+        .await
     }
 
     async fn execute_transaction(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
@@ -184,17 +189,23 @@ const TRANSLATED_EXPRESSION_LIMIT: usize = 16 * MAX_STATEMENT_LENGTH;
 
 /// The limits the requests a statement is translated into run with: `limits`
 /// with the size and token limits of an expression raised to
-/// [`TRANSLATED_EXPRESSION_LIMIT`]. The classic limits (4096 bytes and 4096
-/// tokens) apply to the expressions a caller writes. The text written for a
-/// statement is longer than the statement wherever a name or a value becomes
-/// a placeholder, and the service runs a statement within its own limits
-/// (8192 characters, 300 operators in its condition) whose text would be past
-/// the classic ones (measured 2026-11-02: a condition of 150 `begins_with`
-/// calls ANDed, 4275 bytes as classic text).
+/// [`TRANSLATED_EXPRESSION_LIMIT`], and no operator cap. The classic limits
+/// (4096 bytes, 4096 tokens and 300 operators) apply to the expressions a
+/// caller writes. The text written for a statement is longer than the
+/// statement wherever a name or a value becomes a placeholder, and the service
+/// runs a statement within its own limits (8192 characters, 300 operators in
+/// its condition) whose text would be past the classic ones (measured
+/// 2026-11-02: a condition of 150 `begins_with` calls ANDed, 4275 bytes as
+/// classic text). The PartiQL parser applies the operator cap to the
+/// statement. The written text holds more operators wherever a NOT is pushed
+/// onto the predicates under it or a key existence condition is added
+/// (measured 2026-11-19: a SELECT whose WHERE is NOT over 150 ANDed
+/// comparisons, 449 operators as classic text, returns the item).
 fn translation_limits(limits: &LimitsConfig) -> LimitsConfig {
     LimitsConfig {
         max_expression_length_bytes: TRANSLATED_EXPRESSION_LIMIT,
         max_expression_tokens: TRANSLATED_EXPRESSION_LIMIT,
+        max_expression_operators: usize::MAX,
         ..limits.clone()
     }
 }
@@ -359,13 +370,11 @@ pub(crate) fn member_parameters(list: Option<&Value>) -> impl Iterator<Item = Op
 /// statement-position prefix (measured 2026-11-02 and 2026-11-06), so it runs
 /// before the statement is parsed.
 ///
-/// The walk follows the parsed body: parameters and list elements in request
-/// order, the members of a map in the order the parsed request holds them,
-/// which is the request's when the build includes the MongoDB storage crate
-/// (any build of the whole workspace) and name order otherwise. The service
-/// walks map members in request order (measured 2026-11-02), so in name order,
-/// when two members of one map both have a problem, the one reported here can
-/// differ.
+/// The walk follows the parsed body, with parameters and list elements in
+/// request order. It visits the members of a map in the order the service
+/// checks them, the order a Java `HashMap` of the map yields them (see
+/// `extenddb_core::map_order::hash_map_order`; measured 2026-11-12 and
+/// 2026-11-19).
 ///
 /// # Errors
 ///

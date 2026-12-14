@@ -26,6 +26,9 @@ fn a_translated_expression_may_reach_sixteen_bytes_a_statement_character() {
         translated.max_attribute_name_bytes,
         classic.max_attribute_name_bytes
     );
+    // The PartiQL parser counts the statement's operators instead.
+    assert_eq!(classic.max_expression_operators, 300);
+    assert_eq!(translated.max_expression_operators, usize::MAX);
 }
 
 #[test]
