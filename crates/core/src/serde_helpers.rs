@@ -86,9 +86,16 @@ where
     Ok(Some(out))
 }
 
-/// Deserialize a `ReadCapacityUnits` or `WriteCapacityUnits` figure as
-/// `DynamoDB` reads it: a fraction is truncated toward zero and a figure
-/// outside the 64-bit range is saturated (measured 2026-11-14 and 2026-11-18).
+/// Deserialize a `ReadCapacityUnits` or `WriteCapacityUnits` figure. This
+/// reader truncates a fraction toward zero and saturates a figure outside the
+/// 64-bit range. `DynamoDB` saturates an integer outside that range, and a
+/// figure whose integer part has 20 or more digits (measured 2026-11-14,
+/// 2026-11-18 and December 2026). It wraps a figure with a fraction or an
+/// exponent modulo 2^64 when its integer part has 19 digits and lies outside
+/// that range. In December 2026 `DynamoDB` read `9.3e18` as
+/// -9146744073709551616, where this reader reads 9223372036854775807. No
+/// wrapped figure lands in 1 to 1000000000000, so both refuse such a figure,
+/// with different texts.
 /// The saturation goes only as far as the largest 64-bit float, the largest
 /// number `serde_json` reads. A larger figure, such as `1e400`, gets the parse
 /// error `number out of range`, where `DynamoDB` reads it as

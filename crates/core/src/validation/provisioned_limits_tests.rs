@@ -492,9 +492,10 @@ fn minimum(value: &str) -> String {
 /// table, and the service's answer. Measured in us-east-1 on 2026-11-14,
 /// 2026-11-16 and 2026-11-18, on the account of [`measured_limits`], which
 /// held 152 write units on 2026-11-18. The row after the `5.5` row was
-/// measured on 2026-11-25. The last 4 rows pin the reading through a 64-bit
-/// float, which differs from `DynamoDB` (#1203). The comment above each row
-/// gives the service's answer, measured in December 2026.
+/// measured on 2026-11-25, and the 3 rows after it on 2026-12-14. The last 8
+/// rows pin the reading through a 64-bit float, which differs from
+/// `DynamoDB` (#1203). The comment above each row gives the service's answer,
+/// measured in December 2026.
 #[rustfmt::skip]
 const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
     use Answer::{Bounds, Limit, Minimum, Passes};
@@ -510,6 +511,9 @@ const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
         (true, "5", "1000000000001", None, Bounds("1000000000001", WRITE)),
         (false, "5", "5.5", None, Passes(5)),
         (true, PAST_MAX, PAST_MAX, None, Bounds(MAX, READ)),
+        (true, "5", "9300000000000000000", None, Bounds(MAX, WRITE)),
+        (true, "5", "1e19", None, Bounds(MAX, WRITE)),
+        (true, "5", "1.9e19", None, Bounds(MAX, WRITE)),
         // DynamoDB: Minimum("0").
         (false, "5", "0.99999999999999999", None, Passes(1)),
         // DynamoDB: Passes(1).
@@ -518,19 +522,35 @@ const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
         (true, "5", "1000000000000.99999999", None, Bounds("1000000000001", WRITE)),
         // DynamoDB: Bounds("9007199254740993", WRITE).
         (true, "5", "9007199254740993.5", None, Bounds("9007199254740994", WRITE)),
+        // DynamoDB wraps this and the next 3 modulo 2^64: Minimum("-9146744073709551616").
+        (true, "5", "9.3e18", None, Bounds(MAX, WRITE)),
+        // DynamoDB: Bounds("9146744073709551616", WRITE).
+        (true, "5", "-9.3e18", None, Minimum("-9223372036854775808")),
+        // DynamoDB: Minimum("-9223372036854775808").
+        (true, "5", "9223372036854775808.5", None, Bounds(MAX, WRITE)),
+        // DynamoDB: Minimum("-8446744073709551617").
+        (true, "5", "9999999999999999999.9", None, Bounds(MAX, WRITE)),
     ]
 };
 
 /// The checks `CreateTable` runs on `body`, `validate_create_table` and then
 /// `check_create_table_capacity` as `enforce_create_table` calls it, or the
-/// check of the table's figures `UpdateTable` runs, and the table's write
-/// figure as read. `tests/test_capacity_figure_bounds.py` sends the measured
-/// rows through the server.
+/// checks of the table's figures `UpdateTable` runs, the minimum and then the
+/// bound, and the table's write figure as read.
+/// `tests/test_capacity_figure_bounds.py` sends the measured rows through the
+/// server.
 fn capacity_checks(update: bool, body: serde_json::Value) -> Result<i64, DynamoDbError> {
     let unreadable = |e: serde_json::Error| DynamoDbError::SerializationException(e.to_string());
     if update {
         let input: UpdateTableInput = serde_json::from_value(body).map_err(unreadable)?;
         let throughput = input.provisioned_throughput.unwrap();
+        if let Some(e) = crate::validation::provisioned_below_minimum_error(
+            throughput.read_capacity_units,
+            throughput.write_capacity_units,
+            "provisionedThroughput",
+        ) {
+            return Err(e);
+        }
         check_table_capacity_bounds(&throughput)?;
         return Ok(throughput.write_capacity_units);
     }
