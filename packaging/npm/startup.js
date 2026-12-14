@@ -5,6 +5,7 @@
 
 const fs = require("node:fs");
 const http = require("node:http");
+const { StringDecoder } = require("node:string_decoder");
 
 // The server starts each line it prints on stderr while it migrates its
 // database before serving with this. A dev build applies pending catalog
@@ -45,8 +46,12 @@ function waitForStartup(child, endpoint, timeoutMs, onProgress, startedAt = Date
     let settled = false;
     let timer = null;
     let fileRead = 0;
+    // One decoder for all the reads, so that a character split between two
+    // reads is decoded whole.
+    const decoder = new StringDecoder("utf8");
 
-    function consume(text) {
+    function consume(chunk) {
+      const text = decoder.write(chunk);
       tail = (tail + text).slice(-4000);
       const lines = (partial + text).split("\n");
       // The start of an unfinished line is all the prefix check needs.
@@ -70,14 +75,14 @@ function waitForStartup(child, endpoint, timeoutMs, onProgress, startedAt = Date
         return;
       }
       if (data.length <= fileRead) return;
-      const text = data.subarray(fileRead).toString();
+      const chunk = data.subarray(fileRead);
       fileRead = data.length;
-      consume(text);
+      consume(chunk);
     }
 
     // stderr stays drained after startup too, or a full pipe would stop
     // the server at its next log line.
-    child.stderr?.on("data", (d) => consume(d.toString()));
+    child.stderr?.on("data", consume);
 
     // "close" comes after the child's stderr has ended, so the error holds
     // the last lines it printed; "exit" can come before them.
