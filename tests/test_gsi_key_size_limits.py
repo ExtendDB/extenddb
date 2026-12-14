@@ -357,10 +357,11 @@ def test_values_at_the_limits_are_indexed(dynamodb_client, table):
     dynamodb_client.put_item(TableName=table, Item=_item("at-b", b=_b(2048)))
     dynamodb_client.put_item(TableName=table, Item=_item("at-l", l=_s(1024)))
     dynamodb_client.put_item(TableName=table, Item=_item("at-s", h=SMALL, s=_s(1024)))
-    assert "at-g" in _scan_keys(dynamodb_client, table, "gsiH")
-    assert "at-b" in _scan_keys(dynamodb_client, table, "gsiB")
-    assert "at-l" in _scan_keys(dynamodb_client, table, "lsiL")
-    assert "at-s" in _scan_keys(dynamodb_client, table, "gsiR")
+    # Index reads are eventually consistent, so wait for each row.
+    _wait_for_key(dynamodb_client, table, "gsiH", "at-g")
+    _wait_for_key(dynamodb_client, table, "gsiB", "at-b")
+    _wait_for_key(dynamodb_client, table, "lsiL", "at-l")
+    _wait_for_key(dynamodb_client, table, "gsiR", "at-s")
 
 
 def test_batch_write_item_checks_the_type_first(dynamodb_client, table):
