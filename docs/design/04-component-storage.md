@@ -1,9 +1,12 @@
-# extenddb — Component Design: Storage
+---
+description: "The storage traits every backend implements and the PostgreSQL implementation of them."
+version: "3.0"
+date: "2026-05-19"
+status: "Active"
+crates: "storage (traits), storage-postgres (PostgreSQL backend)"
+---
 
-**Version:** 3.0
-**Date:** 2026-05-19
-**Status:** Active
-**Crates:** `storage` (traits), `storage-postgres` (PostgreSQL backend)
+# Component design: Storage
 
 ## 1. Purpose
 
@@ -32,26 +35,26 @@ backends to implement traits incrementally, and allows consumers to depend only 
 ExtendDB defines **13 traits** across three categories:
 
 **DynamoDB Data Path** (defined in `storage/src/lib.rs`):
-- `TableEngine` — table lifecycle operations
-- `DataEngine` — item CRUD, query, scan, batch, transactions
-- `MetadataEngine` — TTL, tags, table statistics
-- `StreamEngine` — DynamoDB Streams record storage and retrieval
-- `WorkerStore` — background worker operations (control plane transitions)
-- `BackupEngine` — backup and restore operations
+- `TableEngine`: table lifecycle operations
+- `DataEngine`: item CRUD, query, scan, batch, transactions
+- `MetadataEngine`: TTL, tags, table statistics
+- `StreamEngine`: DynamoDB Streams record storage and retrieval
+- `WorkerStore`: background worker operations (control plane transitions)
+- `BackupEngine`: backup and restore operations
 
 **Management and Operational** (defined in `storage/src/management_store.rs` and related modules):
-- `ManagementStore` — auth-related CRUD (users, groups, roles, policies, access keys, accounts)
-- `AdminStore` — admin user management
-- `SettingsStore` — runtime settings (key-value store)
-- `MetricsStore` — historical metrics persistence and query
+- `ManagementStore`: auth-related CRUD (users, groups, roles, policies, access keys, accounts)
+- `AdminStore`: admin user management
+- `SettingsStore`: runtime settings (key-value store)
+- `MetricsStore`: historical metrics persistence and query
 - `RateLimitStore`: login rate limiting per user and source address
-- `AuthorizationStore` — policy lookups for authorization decisions
+- `AuthorizationStore`: policy lookups for authorization decisions
 
 **Initialization and Lifecycle** (defined in `storage/src/bootstrapper.rs`):
-- `Bootstrapper` — database initialization, migration, verification, destruction
+- `Bootstrapper`: database initialization, migration, verification, destruction
 
 **Authentication** (defined in `auth/src/lib.rs`):
-- `CredentialStore` — access key and session credential lookup for SigV4 verification
+- `CredentialStore`: access key and session credential lookup for SigV4 verification
 
 ### 2.2 Composite Traits
 
@@ -112,9 +115,9 @@ The `CredentialStore` trait in the `auth` crate uses `#[async_trait]` instead
 
 **TableEngine** (table lifecycle):
 - `create_table`, `delete_table`, `describe_table`, `list_tables`, `update_table`
-- `table_key_info` — returns lightweight metadata (key schema, attribute definitions)
+- `table_key_info`: returns lightweight metadata (key schema, attribute definitions)
   for data operations, avoiding the overhead of a full `describe_table` call
-- `index_info` — returns GSI/LSI metadata for query operations
+- `index_info`: returns GSI/LSI metadata for query operations
 
 All table operations are scoped by `account_id` for multi-account isolation.
 
@@ -132,17 +135,17 @@ written atomically with data writes when `stream` is `Some`.
 **MetadataEngine** (TTL, tags, table statistics):
 - `describe_ttl`, `update_ttl`
 - `tag_resource`, `untag_resource`, `list_tags`
-- `refresh_table_size` — updates cached table size and item count
-- `create_ttl_index`, `find_expired_items_indexed` — TTL cleanup support
+- `refresh_table_size`: updates cached table size and item count
+- `create_ttl_index`, `find_expired_items_indexed`: TTL cleanup support
 
 **StreamEngine** (DynamoDB Streams):
-- `write_stream_record` — writes stream record atomically with data write
-- `get_stream_records` — retrieves stream records for a shard
+- `write_stream_record`: writes stream record atomically with data write
+- `get_stream_records`: retrieves stream records for a shard
 - `describe_stream`, `list_streams`
-- `cleanup_expired_stream_records` — removes records older than 24 hours
+- `cleanup_expired_stream_records`: removes records older than 24 hours
 
 **WorkerStore** (background worker operations):
-- `process_control_plane_transitions` — handles table state transitions
+- `process_control_plane_transitions`: handles table state transitions
   (CREATING → ACTIVE, DELETING → deleted)
 
 **BackupEngine** (backup and restore):
@@ -256,16 +259,16 @@ pub type Item = BTreeMap<String, AttributeValue>;
 ```
 
 `AttributeValue` is an enum representing all supported data types:
-- `S(String)` — string
-- `N(String)` — number (stored as string to preserve precision)
-- `B(Vec<u8>)` — binary
-- `SS(Vec<String>)` — string set
-- `NS(Vec<String>)` — number set
-- `BS(Vec<Vec<u8>>)` — binary set
-- `L(Vec<AttributeValue>)` — list
-- `M(BTreeMap<String, AttributeValue>)` — map
-- `BOOL(bool)` — boolean
-- `NULL(bool)` — null (always true)
+- `S(String)`: string
+- `N(String)`: number (stored as string to preserve precision)
+- `B(Vec<u8>)`: binary
+- `SS(Vec<String>)`: string set
+- `NS(Vec<String>)`: number set
+- `BS(Vec<Vec<u8>>)`: binary set
+- `L(Vec<AttributeValue>)`: list
+- `M(BTreeMap<String, AttributeValue>)`: map
+- `BOOL(bool)`: boolean
+- `NULL(bool)`: null (always true)
 
 Storage backends must preserve the exact type and value of each attribute.
 
@@ -273,23 +276,23 @@ Storage backends must preserve the exact type and value of each attribute.
 
 **CreateTableInput**: Specifies table schema for `TableEngine::create_table`:
 - `table_name: String`
-- `key_schema: Vec<KeySchemaElement>` — partition key and optional sort key
-- `attribute_definitions: Vec<AttributeDefinition>` — types for key attributes
-- `billing_mode: BillingMode` — PAY_PER_REQUEST or PROVISIONED
+- `key_schema: Vec<KeySchemaElement>`: partition key and optional sort key
+- `attribute_definitions: Vec<AttributeDefinition>`: types for key attributes
+- `billing_mode: BillingMode`: PAY_PER_REQUEST or PROVISIONED
 - `global_secondary_indexes: Option<Vec<GlobalSecondaryIndex>>`
 - `local_secondary_indexes: Option<Vec<LocalSecondaryIndex>>`
 - `stream_specification: Option<StreamSpecification>`
 
 **TableDescription**: Returned by table operations, includes:
 - `table_name: String`
-- `table_status: TableStatus` — CREATING, ACTIVE, DELETING, UPDATING
+- `table_status: TableStatus`: CREATING, ACTIVE, DELETING, UPDATING
 - `table_arn: String`
-- `table_id: String` — backend-specific unique identifier
+- `table_id: String`: backend-specific unique identifier
 - `key_schema: Vec<KeySchemaElement>`
 - `attribute_definitions: Vec<AttributeDefinition>`
 - `table_size_bytes: i64`
 - `item_count: i64`
-- `creation_date_time: f64` — Unix timestamp
+- `creation_date_time: f64`: Unix timestamp
 
 **TableKeyInfo**: Lightweight metadata for data operations:
 - `account_id: String`
@@ -306,12 +309,12 @@ Storage backends must preserve the exact type and value of each attribute.
 - Storage backends call `extenddb_core::expression::evaluate()` to evaluate conditions
 
 **ExpressionMaps**: Name and value substitutions for expressions:
-- `names: HashMap<String, String>` — maps `#name` placeholders to attribute names
-- `values: HashMap<String, AttributeValue>` — maps `:value` placeholders to values
+- `names: HashMap<String, String>`: maps `#name` placeholders to attribute names
+- `values: HashMap<String, AttributeValue>`: maps `:value` placeholders to values
 
 **KeyCondition**: Parsed key condition for Query operations:
-- `partition_key: (String, AttributeValue)` — partition key name and value
-- `sort_key_condition: Option<SortKeyCondition>` — optional sort key condition
+- `partition_key: (String, AttributeValue)`: partition key name and value
+- `sort_key_condition: Option<SortKeyCondition>`: optional sort key condition
 
 **UpdateAction**: Parsed update expression action:
 - `SET`, `REMOVE`, `ADD`, `DELETE` operations
@@ -321,15 +324,15 @@ Storage backends must preserve the exact type and value of each attribute.
 
 **StreamRecord**: Complete stream record for persistence:
 - `event_id: String`
-- `event_name: StreamEventName` — INSERT, MODIFY, REMOVE
+- `event_name: StreamEventName`: INSERT, MODIFY, REMOVE
 - `event_version: String`
 - `event_source: String`
 - `aws_region: String`
-- `dynamodb: StreamRecordData` — keys, old_image, new_image, size_bytes
+- `dynamodb: StreamRecordData`: keys, old_image, new_image, size_bytes
 
 **StreamCapture**: Metadata for constructing stream records inside transactions:
-- `view_type: StreamViewType` — KEYS_ONLY, NEW_IMAGE, OLD_IMAGE, NEW_AND_OLD_IMAGES
-- `user_identity: Option<UserIdentity>` — set for TTL-originated deletions
+- `view_type: StreamViewType`: KEYS_ONLY, NEW_IMAGE, OLD_IMAGE, NEW_AND_OLD_IMAGES
+- `user_identity: Option<UserIdentity>`: set for TTL-originated deletions
 - `region: Arc<str>`
 
 Storage backends write stream records atomically with data writes when `stream` is `Some`.
@@ -337,15 +340,15 @@ Storage backends write stream records atomically with data writes when `stream` 
 ### Error Types
 
 **StorageError**: Errors returned by storage trait methods:
-- `TableNotFound(String)` — table does not exist
-- `TableAlreadyExists(String)` — table already exists
-- `TableNotActive(String)` — table is CREATING, DELETING, or UPDATING
-- `ConditionFailed { old_item: Option<Item> }` — condition expression evaluated to false
-- `TransactionCanceled(Vec<CancellationReason>)` — transaction failed with per-item reasons
-- `IdempotentReplay` — idempotency token matched previous request
-- `IdempotentMismatch` — idempotency token exists with different operations
-- `IndexNotFound` — secondary index does not exist
-- `Internal(String)` — backend-specific error
+- `TableNotFound(String)`: table does not exist
+- `TableAlreadyExists(String)`: table already exists
+- `TableNotActive(String)`: table is CREATING, DELETING, or UPDATING
+- `ConditionFailed { old_item: Option<Item> }`: condition expression evaluated to false
+- `TransactionCanceled(Vec<CancellationReason>)`: transaction failed with per-item reasons
+- `IdempotentReplay`: idempotency token matched previous request
+- `IdempotentMismatch`: idempotency token exists with a different fingerprint (the items or a Return field)
+- `IndexNotFound`: secondary index does not exist
+- `Internal(String)`: backend-specific error
 
 The `engine` crate maps `StorageError` to wire protocol error responses.
 
@@ -356,22 +359,22 @@ The `engine` crate maps `StorageError` to wire protocol error responses.
 The PostgreSQL backend uses two categories of tables:
 
 **Catalog tables** (metadata, created by migrations):
-- `tables` — DynamoDB table metadata (key schema, status, ARN, table_id)
-- `indexes` — GSI/LSI metadata (key schema, projection, status, index_id)
-- `tags` — resource tags
-- `_dynamodb_credentials` — access keys and session tokens
-- `_dynamodb_users`, `_dynamodb_roles`, `_dynamodb_groups` — IAM-type entities
-- `_dynamodb_group_members` — group membership
-- `_dynamodb_principal_tags` — user/role tags
-- `_dynamodb_policies` — IAM-type policy documents
-- `_dynamodb_sessions` — temporary role session credentials
-- `_dynamodb_stream_records` — DynamoDB Streams records
-- `_dynamodb_import_jobs`, `_dynamodb_export_jobs` — import/export tracking
-- `_dynamodb_idempotency_tokens` — TransactWriteItems idempotency
+- `tables`: DynamoDB table metadata (key schema, status, ARN, table_id)
+- `indexes`: GSI/LSI metadata (key schema, projection, status, index_id)
+- `tags`: resource tags
+- `_dynamodb_credentials`: access keys and session tokens
+- `_dynamodb_users`, `_dynamodb_roles`, `_dynamodb_groups`: IAM-type entities
+- `_dynamodb_group_members`: group membership
+- `_dynamodb_principal_tags`: user/role tags
+- `_dynamodb_policies`: IAM-type policy documents
+- `_dynamodb_sessions`: temporary role session credentials
+- `_dynamodb_stream_records`: DynamoDB Streams records
+- `_dynamodb_import_jobs`, `_dynamodb_export_jobs`: import/export tracking
+- `_dynamodb_idempotency_tokens`: TransactWriteItems idempotency
 
 **Data tables** (created dynamically per DynamoDB table):
-- `_ddb_<table_id>` — base table (table_id is a UUID)
-- `_ddb_<index_id>` — GSI/LSI projection tables (index_id is a UUID)
+- `_ddb_<table_id>`: base table (table_id is a UUID)
+- `_ddb_<index_id>`: GSI/LSI projection tables (index_id is a UUID)
 
 **Schema files:**
 - Catalog schema: `crates/storage-postgres/migrations/001_schema.sql`
@@ -409,19 +412,44 @@ The PostgreSQL backend uses two categories of tables:
     same way). The query builders also qualify every string key predicate and
     `ORDER BY` with `COLLATE "C"`, so results are byte-ordered on tables
     created before the columns carried the collation; on those tables the
-    indexes cannot serve the predicates (see technical debt C-11). The same
-    columns on index tables (`pk`, `sk_s`, `base_pk`, `base_sk_s`) carry the
-    collation, so a GSI or LSI cursor is a row comparison the ordering index
-    serves in one seek.
+    indexes cannot serve the predicates (see technical debt C-11). On index
+    tables created with the collated key columns, the text key columns (`pk`,
+    `sk_s`, `base_pk`, `base_sk_s` and their numbered variants) carry the
+    collation. A GSI or LSI Query cursor there is served in one seek, by the
+    ordering index, or by the primary key on a hash-only GSI (section 7 has the
+    Scan cases).
 
 - **Item storage**: `item_data` JSONB contains the complete item including key
   attributes, matching the DynamoDB model where key attributes are part of the
   item.
 
+- **U+0000 in strings**: DynamoDB accepts the character U+0000 anywhere a
+  string appears (measured 2026-09-18: partition and sort keys, index keys,
+  values, strings in lists, map keys, attribute names; it sorts as the byte
+  0x00 and is a different key from the six-character text `\u0000`).
+  PostgreSQL `jsonb` rejects the `\u0000` escape, so every string of an
+  `item_data`, `gsi_pending`, `stream_pending`, `stream_records`, or
+  `backup_items` document goes through the escape in
+  `extenddb_storage::util::escape_control`: U+0000 is stored as U+0001 U+0001
+  and U+0001 as U+0001 U+0002; every other character is unchanged, so ordinary
+  data is stored exactly as before. SQL that addresses an attribute by name
+  inside `item_data` (vector search filters) uses the escaped name.
+  PostgreSQL `TEXT` rejects the byte too. The key columns are not escaped:
+  they hold the key text as an earlier release stored it, and
+  `data::key_text` refuses a table or index key value that holds U+0000 with
+  a `ValidationException` (see
+  [Differences from DynamoDB](../differences-from-dynamodb.md)). The MongoDB
+  backend escapes the BSON field names of a document in which a name holds
+  U+0000 and marks the document with `names_escaped`; it decodes only marked
+  documents, so a document an earlier release wrote reads back as written.
+  BSON string values are length-prefixed and hold the byte as is. Documents
+  written before the escape existed are re-encoded once on PostgreSQL by
+  catalog migration 13, `escape_control_chars` (see the upgrade manual).
+
 - **GSI tables**: GSI tables include base table primary key columns (`base_pk`,
   `base_sk_*`) as actual SQL columns (not just inside `item_data` JSONB). This
-  is required because: (1) GSI keys are not unique — two base table items can
-  project to the same GSI key, so the base table PK is needed for uniqueness;
+  is required because: (1) GSI keys are not unique (two base table items can
+  project to the same GSI key), so the base table PK is needed for uniqueness;
   (2) pagination requires a tiebreaker when GSI keys collide; (3) the base
   table PK is needed to look up the full item for projections.
 
@@ -430,6 +458,11 @@ The PostgreSQL backend uses two categories of tables:
   details on the propagation delay model.
 
 ### 5.2 Connection Pooling
+
+The sketch below and the read replica mode of section 5.3 are a proposal, not code in this repository. Today the
+backend serves every item read and write from `data_pool`. The sketch predates the split into a catalog pool and a
+data pool: its `pool` stands for today's `data_pool`. `PostgresStorageConfig` refuses unknown fields, so a
+configuration carrying `read_replica_url` or `read_replica_pool_size` stops the server at startup.
 
 ```rust
 use sqlx::postgres::PgPoolOptions;
@@ -481,29 +514,31 @@ impl PostgresEngine {
 ### 5.3 Read Consistency Model
 
 DynamoDB supports two read consistency modes: strongly consistent and eventually consistent (the default). The
-PostgreSQL backend models this via an optional read replica.
+PostgreSQL backend in this repository serves every item read and write from `data_pool`; the `read_pool` and
+`read_replica_url` in the sketch above are a proposal for a read replica mode, not code that exists.
 
-**Single-node mode (no read replica configured):** All reads are strongly consistent regardless of the `consistent_read`
-flag. This is strictly stronger than the DynamoDB spec and compatible with all applications. The `consistent_read`
-parameter is accepted and correctly reflected in capacity calculations (eventually consistent reads consume 0.5 RCU vs
-1.0 RCU for strongly consistent).
+**Single-node mode (what the backend does today):** Base table and local secondary index reads are strongly consistent
+regardless of the `consistent_read` flag. This is strictly stronger than the DynamoDB spec and compatible with all
+applications. Global secondary index rows go through the propagation queue (section 6), so a read on a GSI can lag the
+base table, as on the service. The `consistent_read` parameter is accepted and correctly reflected in capacity
+calculations (eventually consistent reads consume 0.5 RCU vs 1.0 RCU for strongly consistent).
 
-**Read replica mode (`read_replica_url` configured):** Eventually consistent reads (`consistent_read=false`) are routed
-to a PostgreSQL streaming replica that is naturally a few milliseconds behind the primary. Strongly consistent reads
-(`consistent_read=true`) always read from the primary. This mirrors how DynamoDB achieves eventual consistency
-— via storage node replicas — and surfaces the exact class of bugs that applications may encounter in production
-DynamoDB (e.g., read-after-write without `ConsistentRead=true` returning stale data).
+**Read replica mode (proposed, `read_replica_url` configured):** Eventually consistent reads (`consistent_read=false`)
+would be routed to a PostgreSQL streaming replica that is a few milliseconds behind the primary. Strongly consistent
+reads (`consistent_read=true`) would always read from the primary. This mirrors how DynamoDB achieves eventual
+consistency through storage node replicas and surfaces the class of bugs that applications meet in production
+DynamoDB (a read after a write without `ConsistentRead=true` returning the earlier value).
 
 **Which operations are affected:**
 - `GetItem`: uses `consistent_read` field (default `false` in DynamoDB)
 - `Query`: uses `consistent_read` field (default `false` in DynamoDB)
 - `Scan`: uses `consistent_read` field (default `false` in DynamoDB)
 - `BatchGetItem`: uses per-table `consistent_read` field
-- `TransactGetItems`: always strongly consistent (DynamoDB spec — serializable isolation)
+- `TransactGetItems`: always strongly consistent (DynamoDB spec: serializable isolation)
 - All write operations: always use the primary pool
 
-The `read_pool()` helper method on `PostgresEngine` encapsulates this routing. All read implementations call
-`self.read_pool(input.consistent_read)` instead of `&self.pool` directly.
+In the proposal, a `read_pool()` helper on `PostgresEngine` encapsulates this routing and every read implementation
+calls it instead of `&self.data_pool` directly.
 
 ### 5.4 Query Translation
 
@@ -623,25 +658,35 @@ mode (delay=0) is available for applications that need it.
 ### 6.1 Table Status Enforcement
 
 All data plane operations (PutItem, GetItem, Query, etc.) must check `table_status` before proceeding. If the table is
-not `ACTIVE`, return `StorageError::TableNotActive` (mapped to `ResourceInUseException`). Control plane operations that
-modify the table (`UpdateTable`, `DeleteTable`) must:
+not `ACTIVE`, return `StorageError::TableNotActive` (mapped to `ResourceInUseException`). `DeleteTable` must:
 
-1. Atomically set `table_status` to `UPDATING` or `DELETING` (using `UPDATE ... WHERE table_status = 'ACTIVE'` — if
- zero rows affected, the table is already being modified, return `ResourceInUseException`)
+1. Atomically set `table_status` to `DELETING` (using `UPDATE ... WHERE table_status = 'ACTIVE'`. If zero rows are
+ affected, another operation is already changing the table: return `ResourceInUseException`)
 2. Perform the operation
-3. Set `table_status` back to `ACTIVE` (or remove the row for `DeleteTable`)
+3. Remove the row (see 6.1.1)
 
 This prevents concurrent DDL operations on the same table.
 
+`UpdateTable` keeps `table_status` `ACTIVE`. A `ProvisionedThroughput`, `BillingMode`, `TableClass` or
+`StreamSpecification` change writes now plus `control_plane_delay_seconds` to `status_transition_at`, and
+`reported_status` (`crates/storage/src/util/mod.rs`) reports `UPDATING` until that instant. A member equal to the
+stored value is no change and writes nothing there (`enters_updating`). In that time the backend refuses another
+change of the units or the billing mode (`changes_capacity`) with `capacity_change_in_window`, which the engine answers
+as `ResourceInUseException`. The backend decides this in the write that would open the window: under the row lock on
+PostgreSQL, in the write transaction on SQLite, and on Cassandra and MongoDB with a condition on the
+`status_transition_at` value that the request read. So of such changes sent at the same moment, one applies. The table
+serves every other request as an `ACTIVE` table does.
+
 ### 6.1.1 Async Control Plane Transitions (Phase 1c)
 
-Real DynamoDB control plane operations are not instantaneous — `CreateTable` returns `CREATING` status and the table
-transitions to `ACTIVE` asynchronously. extenddb emulates this behavior.
+Real DynamoDB control plane operations are not instantaneous: `CreateTable` returns `CREATING` status and the table
+transitions to `ACTIVE` asynchronously. ExtendDB emulates this behavior.
 
 **Implementation:**
 
 - A `status_transition_at TIMESTAMPTZ` column on the `tables` table records when a pending transition should fire.
-When `NULL`, no transition is pending.
+When `NULL`, no transition is pending. On an `ACTIVE` row it holds the end of the `UPDATING` time of an `UpdateTable`
+change (6.1), and the value stays in the row after that instant.
 - `CreateTable` inserts with `table_status = 'CREATING'` and sets `status_transition_at` to
 `NOW() + control_plane_delay_seconds`. The delay is read from the settings table via a subquery in the same INSERT
 (no extra round-trip).
@@ -667,13 +712,13 @@ on the `indexes` table when GSI operations are implemented.
   DynamoDB emulation (Phase 2).
 - Startup recovery will reset stuck `CREATING` tables to
   `NOW() + random[5, 20]` instead of instant activation (Phase 2).
-- `control_plane_delay_seconds` is a runtime setting (0–300 range), managed
+- `control_plane_delay_seconds` is a runtime setting (0-300 range), managed
   via `extenddb settings set`. It is not a `.toml` config key.
 
 **Crash recovery and in-flight operation tracking:**
 
 The `status_transition_at` column on the `tables` table serves as the
-in-flight operation tracker. When the extenddb server shuts down (cleanly or
+in-flight operation tracker. When the ExtendDB server shuts down (cleanly or
 via crash) while tables have pending transitions, the state is durable in
 PostgreSQL. On the next startup, `process_control_plane_transitions()` scans
 for rows where `status_transition_at IS NOT NULL AND
@@ -707,19 +752,28 @@ When `UpdateTable` adds a new GSI to a table with existing data, the PostgreSQL 
    separate databases, so no transaction can tell those writes the index exists.
 3. Scans the base table in keyset pages (256 rows, `FOR SHARE SKIP LOCKED`, skipped rows taken one at a time
    afterwards), writing each item's current state into the index, then deletes index rows whose item is gone.
-4. Sets the status to `ACTIVE`. A build that fails for a transient reason leaves the index `CREATING`, and a
-   background worker finishes it; one that would fail every time removes the index and fails the request.
+4. Sets the status to `ACTIVE`. A build that fails for a transient reason (a conflict, a timeout, a lost
+   connection, an exhausted connection pool) leaves the index `CREATING`, and a background worker finishes it.
+   One that would fail every time is logged at error level and its index removed, so `DescribeTable` no longer
+   lists the index and the `Create` can be sent again. `UpdateTable` has answered before either happens.
 
 Queued GSI updates apply the item's state at apply time rather than the image the row carried, so a queue row
 applied late, twice, or after the backfill wrote a newer state cannot leave the index behind the table. The
 worker reads the base row under `FOR SHARE` for that, so a queued update and a concurrent write to the same item
 now wait for each other where before they did not meet.
 
-`UpdateTable` returns after the build. While a GSI is `CREATING`, a Query or Scan naming it is answered as if the
-table had no such index (the service's response), and a GSI Create, or a Delete of another GSI, on the table is
-refused with LimitExceededException. A Delete of the building GSI and a throughput Update are not refused. DeleteTable stops the propagation queue for the table (a `vector_index_holds` row, which the
-claim query honours) and deletes its pending rows before it drops any data table, so a worker holding a claimed row
-and waiting on the base table cannot deadlock with the drop.
+`UpdateTable` returns once step 1 has committed, with the index `CREATING`; steps 2 to 4 run in a task of their
+own. The task first takes one of the server process's GSI build slots (`GSI_BUILD_SLOTS`, four, shared with the
+background worker), waiting for one with no database connection open when all are taken, so a client that adds
+indexes to many tables in a row does not start every build at once. While a GSI is `CREATING`, a Query or Scan
+naming it is refused with ValidationException "Cannot read from backfilling global secondary index: <name>", the
+service's answer in its backfilling phase; DeleteTable is refused with ResourceInUseException; and a GSI Create,
+or a Delete of another GSI, on the table is refused with LimitExceededException. A Delete of the building GSI is not
+refused. A PartiQL statement that reads the building GSI gets the answers for an index the table does not have. A
+reviewer measured other answers on the service on 2026-11-27. The project has not reproduced them (see
+`docs/differences-from-dynamodb.md`). A DeleteTable that goes ahead stops the propagation queue for the table (a
+`vector_index_holds` row, which the claim query honours) and deletes its pending rows before it drops any data table,
+so a worker holding a claimed row and waiting on the base table cannot deadlock with the drop.
 
 ## 7. Pagination Token Encoding
 
@@ -733,41 +787,142 @@ serialized as standard DynamoDB JSON.
 pub type PaginationKey = BTreeMap<String, AttributeValue>;
 ```
 
-The storage backend translates this to a SQL `WHERE` clause:
+The PostgreSQL and SQLite backends translate this to a SQL `WHERE` clause. The
+cursor compares the same columns the statement's `ORDER BY` sorts on, in the
+same order and in the same direction. So the predicate is one row comparison,
+`>` for a forward page and `<` for a reverse one. It is a plain comparison when
+the cursor has one column. In every shape below, a key index whose columns
+follow the cursor's serves the page. The page comes out in order with no sort
+step, except the Scan on an index with more than one RANGE attribute (see
+Index Scan). For the base table Scan and Query that index is the primary key.
+For a GSI or LSI it is the
+ordering index `(pk, sk_*, base_pk, base_sk_*)`. A hash-only index has no
+ordering index, because `create_index_data_table` creates one only when the
+index declares a sort key. Its page comes from the primary key
+`(pk, base_pk, base_sk_*)` or from the base-key index `(base_pk, base_sk_*)`
+with a filter on `pk`. All of this holds on tables created with the collated
+key columns. On older PostgreSQL tables the key columns keep the database
+collation, so the indexes do not serve a `COLLATE "C"` predicate or
+`ORDER BY`. The statements put `COLLATE "C"` on `base_pk` and on every string
+sort key column. Where the first cursor column other than `pk` is one of
+these, PostgreSQL reads the rows through the `pk` prefix of the key index. It
+then filters the cursor and sorts the rest, on every page (technical debt
+C-11). Where a later cursor column is one of these, PostgreSQL seeks on the
+leading columns and sorts the rest (Incremental Sort). The statements below
+show PostgreSQL. SQLite emits the same shape with `?` placeholders and without
+`COLLATE`, because its text columns already compare by byte value.
 
-**Base table pagination (forward scan):**
+The plans here are for the statements shown, which carry no sort key
+condition. With an equality on the index sort key, PostgreSQL planned a Sort
+over a Bitmap Index Scan on every GSI page. A `BETWEEN` kept the Index Scan.
+On an LSI with 50 items per sort key value, both plans of each page with an
+equality were an Index Scan at Query Limit 10. At Query Limit 100, the custom plan of the
+first page was a Sort over a Bitmap Heap Scan. SQLite seeks on the condition's
+terms and applies the cursor as a filter.
+
+**Base table Scan:**
 ```sql
-WHERE (pk = $last_pk AND sk_n > $last_sk)
-   OR pk > $last_pk
+WHERE (pk, sk_n) > ($last_pk, $last_sk)
+ORDER BY pk, sk_n
 ```
 
-**Base table pagination (reverse scan):**
+**Base table Query:** the key condition fixes `pk`, so the sort key alone is
+the cursor. `ScanIndexForward = false` flips the comparison and the sort:
 ```sql
-WHERE (pk = $last_pk AND sk_n < $last_sk)
-   OR pk < $last_pk
+WHERE pk = $pk AND sk_n > $last_sk
+ORDER BY sk_n ASC
+```
+```sql
+WHERE pk = $pk AND sk_n < $last_sk
+ORDER BY sk_n DESC
 ```
 
-**GSI pagination (forward scan):**
-GSI keys are not unique, so the base table primary key is used as a tiebreaker.
-Every column of the cursor runs in the same direction as the `ORDER BY`, so the
-predicate is one row comparison, which the ordering index on
-`(pk, sk_s, base_pk, base_sk_*)` serves as a single seek:
+**GSI Query (forward):**
+GSI keys are not unique, so the base table primary key follows the index sort
+key as a tiebreaker, in the cursor and in the `ORDER BY`:
 ```sql
 WHERE pk = $gsi_pk
   AND (sk_s COLLATE "C", base_pk COLLATE "C", base_sk_n) > ($gsi_sk, $base_pk, $base_sk)
-ORDER BY sk_s COLLATE "C", base_pk COLLATE "C", base_sk_n
+ORDER BY sk_s COLLATE "C" ASC, base_pk COLLATE "C" ASC, base_sk_n ASC
 ```
 
-For a reverse query (`ScanIndexForward = false`) the index sort key runs
-backwards while the base-key tiebreaker stays ascending, so the cursor keeps
-the expanded form:
+**GSI Query (reverse, `ScanIndexForward = false`):** every column runs
+backwards, the base-key tiebreaker included, so the cursor stays a row
+comparison and the page sequence is the exact mirror of the forward one. The
+service has the same mirror property: a reverse Query returns the forward
+order reversed, among items that share an index sort key and among the items
+of a hash-only index partition (measured 2026-09-17). An ascending tiebreaker
+under a descending sort key is not a mirror, so the reverse cursor compares
+every column, the tiebreaker included, with `<`.
 ```sql
 WHERE pk = $gsi_pk
-  AND (sk_s COLLATE "C" < $gsi_sk
-       OR (sk_s COLLATE "C" = $gsi_sk
-           AND (base_pk COLLATE "C" > $base_pk
-                OR (base_pk = $base_pk AND base_sk_n > $base_sk))))
+  AND (sk_s COLLATE "C", base_pk COLLATE "C", base_sk_n) < ($gsi_sk, $base_pk, $base_sk)
+ORDER BY sk_s COLLATE "C" DESC, base_pk COLLATE "C" DESC, base_sk_n DESC
 ```
+
+**GSI with more than one RANGE attribute:** every RANGE attribute of the index
+key schema has its own column (`sk_s`, `sk2_n`, ...), in key-schema order. All
+of them precede the base key in the cursor and in the `ORDER BY`. A GSI with
+RANGE attributes `r1` (S) and `r2` (N) over a base table with a numeric sort
+key compares four columns. The ordering index
+`(pk, sk_s, sk2_n, base_pk, base_sk_n)` serves the page in one seek in both
+directions:
+```sql
+WHERE pk = $gsi_pk
+  AND (sk_s COLLATE "C", sk2_n, base_pk COLLATE "C", base_sk_n) > ($r1, $r2, $base_pk, $base_sk)
+ORDER BY sk_s COLLATE "C" ASC, sk2_n ASC, base_pk COLLATE "C" ASC, base_sk_n ASC
+```
+
+**LSI Query:** an LSI cursor compares the index sort key, then `base_pk`, then
+the base sort key. These are the three columns of the GSI cursor above, and the
+`ORDER BY` lists them in the same order. The cursor is one row comparison. On
+every column, the cursor and the `ORDER BY` run in the direction of
+`ScanIndexForward`: `>` and `ASC` forward, `<` and `DESC` in reverse. Every row of an LSI partition
+stores the queried partition key as `base_pk`. The cursor binds the start key's
+partition key for it, and request validation refuses a start key from another
+partition. So `base_pk` compares equal on every row, and the order
+and page boundaries are those of the index sort key and the base sort key.
+Including `base_pk` makes the `ORDER BY` match the ordering index
+`(pk, sk_s, base_pk, base_sk_n)` after the fixed `pk`. The index can then return
+the page in order without a sort step. With `(sk_s, base_sk_n)` alone, the index
+orders `sk_s` only, and the database sorts the rows that share an index sort
+key value. PostgreSQL adds an Incremental Sort when the key condition leaves
+several index sort key values. It adds a Sort when an equality on the index sort
+key leaves one. SQLite adds a temporary B-tree.
+```sql
+WHERE pk = $lsi_pk
+  AND (sk_s COLLATE "C", base_pk COLLATE "C", base_sk_n) > ($lsi_sk, $base_pk, $base_sk)
+ORDER BY sk_s COLLATE "C" ASC, base_pk COLLATE "C" ASC, base_sk_n ASC
+```
+
+**Hash-only index:** there is no index sort key, so the cursor is the base
+primary key alone, `(base_pk COLLATE "C", base_sk_n) > ($base_pk, $base_sk)`
+forward and `<` in reverse.
+
+**Index Scan:** a Scan on an index has no fixed partition, so the cursor
+compares the whole index row key, `pk` first. On a GSI or LSI with one sort
+key the cursor is
+`(pk, sk_s COLLATE "C", base_pk COLLATE "C", base_sk_n) > ($last_pk, $last_sk, $base_pk, $base_sk)`,
+with `ORDER BY pk, sk_s COLLATE "C", base_pk COLLATE "C", base_sk_n`. On a
+hash-only index it is `(pk, base_pk COLLATE "C", base_sk_n) > ($last_pk, $base_pk, $base_sk)`,
+with `ORDER BY pk, base_pk COLLATE "C", base_sk_n`. The ordering index serves
+the LSI Scan with no sort step. The primary key serves the hash-only index
+Scan. A Scan on an index
+with more than one RANGE attribute compares and orders by the first RANGE
+column only (`sk_s`, `sk_n` or `sk_b`), ahead of `base_pk`. That is still a
+total order, because the cursor holds the full base key. The ordering index
+does not serve it without a sort step: PostgreSQL adds an Incremental Sort,
+SQLite a temporary B-tree.
+
+On a base table without a sort key, the Scan cursor is `pk > $last_pk` with
+`ORDER BY pk`. A Query with an `ExclusiveStartKey` on such a table is refused
+with `ValidationException` (`The provided exclusive start key is invalid`)
+before it reaches storage (`crates/engine/src/start_key.rs`), because the key
+condition fixes the only key column. The `base_sk_*` column drops out of every
+index cursor, Query and Scan alike. A GSI Query cursor is then
+`(sk_s COLLATE "C", base_pk COLLATE "C")`, a
+hash-only index Query cursor is `base_pk COLLATE "C"` alone, and an LSI cannot
+exist.
 
 For GSI queries, the pagination key includes both the GSI key attributes and the base table primary key (needed to
 uniquely identify the position, since GSI keys are not unique). This is why the GSI PostgreSQL table includes `base_pk`
@@ -831,6 +986,28 @@ The token is scoped to `account_id`: a `ClientRequestToken` is unique per
 account in DynamoDB, so the same token value from two accounts never collides.
 If a request arrives with the same `(account_id, token)` but a different
 fingerprint, return `IdempotentParameterMismatchException`.
+
+The `token` the engine gives a backend (`IdempotencyKey::token`) is the
+stored form of the `ClientRequestToken`: each `\` doubled and each U+0000
+written `\0`, because a PostgreSQL `text` column holds no U+0000. Two tokens
+never share a stored form, and a token of `[a-zA-Z0-9-]` is stored as sent.
+The fingerprint uses the token as sent.
+
+The fingerprint (`compute_fingerprint` in
+`crates/engine/src/transact_write_helpers.rs`) is an HMAC-SHA256 keyed by the
+token. It hashes the request's `TransactItems` JSON, then its
+`ReturnConsumedCapacity` and `ReturnItemCollectionMetrics`. Each of the two
+fields adds to the hashed input only when it is not `NONE`. The service treats
+an absent field as `NONE` and refuses a replay that changes either field. The
+stored value is the first 64 bits of the HMAC, as 16 hex characters. For a
+`TransactWriteItems` request, the fingerprint hashes the items as the request
+writes them. Some retries that the service replays therefore answer the
+mismatch in ExtendDB (see "Transactions" in
+`docs/differences-from-dynamodb.md`). ExtendDB translates an
+`ExecuteTransaction` write into a `TransactWriteItems` request before it
+computes the fingerprint. It builds the `TransactItems` from the parsed
+statements and copies the request's token and `ReturnConsumedCapacity`. The
+same fingerprint then decides the replays of the write.
 
 ## 10. Backend Plugin Architecture
 
@@ -1059,12 +1236,12 @@ pub struct WorkerContext {
 **Worker classification:**
 
 **Backend-agnostic workers** (spawned in `cmd_serve`, use trait methods only):
-1. `poll_log_level` — uses `SettingsStore::get_setting`
-2. `poll_throttling_enabled` — uses `SettingsStore::get_setting`
-3. `metrics_prune_worker` — uses in-memory `MetricsCollector`
-4. `metrics_flush_worker` — uses `MetricsStore::insert_metrics`
-5. `capacity_warning_worker` — uses in-memory metrics
-6. `login_attempt_cleanup_worker` — uses `RateLimitStore::cleanup_old_attempts`
+1. `poll_log_level`: uses `SettingsStore::get_setting`
+2. `poll_throttling_enabled`: uses `SettingsStore::get_setting`
+3. `metrics_prune_worker`: uses in-memory `MetricsCollector`
+4. `metrics_flush_worker`: uses `MetricsStore::insert_metrics`
+5. `capacity_warning_worker`: uses in-memory metrics
+6. `login_attempt_cleanup_worker`: uses `RateLimitStore::cleanup_old_attempts`
 
 **Backend-specific workers** (spawned via `RuntimeHooks`, access backend
 internals):
@@ -1409,7 +1586,7 @@ backups).
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

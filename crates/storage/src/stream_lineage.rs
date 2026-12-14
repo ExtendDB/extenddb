@@ -34,6 +34,13 @@ use crate::util::{
 /// Fixed shards per stream (hash-based partition-key assignment).
 pub const SHARDS_PER_STREAM: u32 = 4;
 
+/// The service's refusal of an `UpdateTable` that enables a stream without a
+/// `StreamViewType` (measured 2026-10-24 on a never-streamed table and on a
+/// table whose stream is enabled). The engine answers it before storage is
+/// called; [`stream_change`] answers it for a caller that reaches storage
+/// without that check.
+pub const STREAM_VIEW_TYPE_REQUIRED: &str = "One or more parameter values were invalid: If stream is being enabled then UpdateViewType is required";
+
 /// A `CreateTable` request with a disabled `StreamSpecification` dropped.
 ///
 /// The service does not store `{StreamEnabled: false}`: `DescribeTable` on
@@ -85,21 +92,13 @@ pub fn stream_change(
         (false, false) => Err(StorageError::Validation(format!(
             "Table has no stream to disable: TableName: {table_name}"
         ))),
-        // Unreachable through the engine, which refuses an enable without a
-        // view type before storage with this same sentence. The service's
-        // sentence for that case, measured 2026-10-24, is "One or more
-        // parameter values were invalid: If stream is being enabled then
-        // UpdateViewType is required", and it precedes the already-enabled
-        // check; the engine's sentence pre-dates this change and is not
-        // changed here.
+        // Unreachable through the engine, whose `validate_stream_specification`
+        // refuses an enable without a view type before storage with this same
+        // sentence, and before the already-enabled check.
         (true, false) => requested
             .stream_view_type
             .map(StreamChange::Enable)
-            .ok_or_else(|| {
-                StorageError::Validation(
-                    "StreamViewType must be specified when StreamEnabled is true".to_owned(),
-                )
-            }),
+            .ok_or_else(|| StorageError::Validation(STREAM_VIEW_TYPE_REQUIRED.to_owned())),
         (false, true) => Ok(StreamChange::Disable),
     }
 }
@@ -490,7 +489,7 @@ pub fn describe_stream(
         .into_iter()
         .find(|s| s.label == label)
         .ok_or_else(|| stream_not_found(&stream_arn))?;
-    let limit = usize::try_from(limit.unwrap_or(100)).unwrap_or(0).max(1);
+    let limit = extenddb_core::limits::page_size(limit.unwrap_or(100));
     let mut remaining: Vec<&ShardRow> = stream
         .shards
         .iter()
@@ -500,6 +499,7 @@ pub fn describe_stream(
         (remaining.len() > limit).then(|| remaining[limit - 1].shard_id.clone());
     remaining.truncate(limit);
     Ok(StreamDescription {
+        creation_request_date_time: None,
         stream_status: stream_status(table, &label),
         stream_view_type: stream.view_type,
         stream_arn,
@@ -521,7 +521,8 @@ pub fn describe_stream(
     })
 }
 
-/// Check that `shard_id` is a shard of the stream `label` of `table`.
+/// Check that `shard_id` is a shard of the stream `label` of `table`, and
+/// return its `EndingSequenceNumber` (`None` while the shard is open).
 ///
 /// # Errors
 ///
@@ -534,7 +535,7 @@ pub fn validate_shard(
     label: &str,
     shards: &[ShardRow],
     shard_id: &str,
-) -> Result<(), StorageError> {
+) -> Result<Option<String>, StorageError> {
     let stream = table
         .and_then(|t| {
             table_streams(t, shards)
@@ -542,11 +543,12 @@ pub fn validate_shard(
                 .find(|s| s.label == label)
         })
         .ok_or_else(stream_does_not_exist)?;
-    if stream.shards.iter().any(|r| r.shard_id == shard_id) {
-        Ok(())
-    } else {
-        Err(shard_does_not_exist())
-    }
+    stream
+        .shards
+        .into_iter()
+        .find(|r| r.shard_id == shard_id)
+        .map(|r| r.ending_sequence_number)
+        .ok_or_else(shard_does_not_exist)
 }
 
 /// The sentence for an `ExclusiveStartStreamArn` that names a stream of a
