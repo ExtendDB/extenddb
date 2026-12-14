@@ -226,6 +226,18 @@ def test_an_is_filter_reads_the_length_after_the_type(dynamodb_client, stable):
     )
 
 
+@pytest.mark.parametrize(
+    ("test", "message"),
+    [
+        ("IS TIMESTAMP WITH TIME ZONE", "Unexpected token after expression"),
+        ("IS TIMESTAMP(3) WITH TIME ZONE", "is type argument timestamp must have arity of 0..0"),
+    ],
+)
+def test_a_timestamp_type_takes_no_time_zone_and_no_precision(dynamodb_client, stable, test, message):
+    statement = f"SELECT * FROM \"{stable}\" WHERE pk = 'x' AND a {test}"
+    assert _message(dynamodb_client, statement) == WF + message
+
+
 def test_an_is_test_on_a_parameter(dynamodb_client, stable):
     statement = f"SELECT * FROM \"{stable}\" WHERE pk = 'x' AND ? IS NULL"
     assert _message(dynamodb_client, statement, Parameters=[{"S": "v"}]) == (

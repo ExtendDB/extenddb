@@ -182,6 +182,19 @@ fn an_is_filter_on_a_type_with_no_filter_is_refused_at_its_left_side() {
 }
 
 #[test]
+fn a_timestamp_type_takes_no_time_zone_and_no_precision() {
+    let base = "SELECT * FROM \"t\" WHERE pk = 'a' AND x IS ";
+    assert_eq!(
+        err(&format!("{base}TIMESTAMP WITH TIME ZONE")),
+        wf("Unexpected token after expression")
+    );
+    assert_eq!(
+        err(&format!("{base}TIMESTAMP(3) WITH TIME ZONE")),
+        wf("is type argument timestamp must have arity of 0..0")
+    );
+}
+
+#[test]
 fn a_between_that_breaks_off() {
     assert_eq!(
         err("SELECT * FROM \"t\" WHERE n BETWEEN 1 AND"),
