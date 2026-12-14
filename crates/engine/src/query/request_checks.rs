@@ -127,16 +127,26 @@ pub(super) fn check_request(
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
-                Some(expr) => (
-                    Some(crate::expression_helpers::parse_condition_checked(
+                Some(expr) => {
+                    let filter = crate::expression_helpers::parse_condition_checked(
                         expr,
                         &maps,
                         limits,
                         false,
                         ExpressionKind::Filter,
-                    )?),
-                    None,
-                ),
+                    )?;
+                    // The operator count of a FilterExpression comes after its
+                    // references and operand types, and before the unused
+                    // placeholder check (measured 2026-10-25 and 2026-11-19).
+                    // A legacy QueryFilter of 160 conditions is accepted
+                    // (measured 2026-10-25), so it is not counted.
+                    extenddb_core::expression::validate_operator_count(
+                        &filter,
+                        ExpressionKind::Filter,
+                        limits.max_expression_operators,
+                    )?;
+                    (Some(filter), None)
+                }
                 None => (None, None),
             }
         };

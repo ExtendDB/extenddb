@@ -32,24 +32,20 @@ pub(crate) fn is_placeholder_ident(rest: &str) -> bool {
 
 /// Validate one placeholder key. Length is checked before syntax.
 ///
-/// `include_size_in_too_long`: the Names too-long message appends
-/// `; size of key: N`, the Values one does not (Amazon `DynamoDB` quirk).
+/// The too-long message carries `; size of key: N` for both maps: measured
+/// 2026-10-25 (us-east-1) on PutItem, Scan and Query for
+/// `ExpressionAttributeValues` as well as `ExpressionAttributeNames`.
 pub(crate) fn validate_placeholder_key(
     key: &str,
     prefix: char,
     field_name: &str,
-    include_size_in_too_long: bool,
 ) -> Result<(), String> {
     if key.len() > MAX_PLACEHOLDER_KEY_BYTES {
-        let mut msg = format!(
+        return Err(format!(
             "{field_name} contains invalid key: The expression attribute map \
-             contains a key that is too long;"
-        );
-        if include_size_in_too_long {
-            use std::fmt::Write as _;
-            let _ = write!(msg, " size of key: {}", key.len());
-        }
-        return Err(msg);
+             contains a key that is too long; size of key: {}",
+            key.len()
+        ));
     }
     if !key.strip_prefix(prefix).is_some_and(is_placeholder_ident) {
         return Err(format!(
@@ -65,8 +61,7 @@ pub(crate) fn validate_placeholder_key(
 enum MapKind {
     /// `ExpressionAttributeNames`. A name that is not a string is refused
     /// first, and an empty name ahead of a malformed key. A JSON null is
-    /// neither: an empty name beside it is refused. The message for a key
-    /// that is too long gives the size of the key.
+    /// neither: an empty name beside it is refused.
     Names,
     /// `ExpressionAttributeValues`. A value the attribute value model cannot
     /// read is refused first, and so is a value with an unpadded `B` that the
@@ -130,8 +125,7 @@ where
         }
     }
     for (key, _) in &members {
-        validate_placeholder_key(key, prefix, field_name, kind == MapKind::Names)
-            .map_err(de::Error::custom)?;
+        validate_placeholder_key(key, prefix, field_name).map_err(de::Error::custom)?;
     }
     let mut out = HashMap::with_capacity(members.len());
     for (key, value) in members {
@@ -581,13 +575,19 @@ mod tests {
     }
 
     #[test]
-    fn values_key_too_long_omits_size() {
+    fn values_key_too_long_reports_size() {
+        // Measured 2026-10-25 (us-east-1), PutItem, Scan and Query: the Values
+        // message carries the size suffix like the Names one.
         let key = format!(":{}", "a".repeat(255)); // 256 bytes including ':'
         let json = format!(r#"{{"values":{{"{key}":{{"S":"x"}}}}}}"#);
         let msg = values_err(&json);
-        assert!(msg.contains("contains a key that is too long;"), "{msg}");
-        // Quirk: the values variant omits "; size of key: N".
-        assert!(!msg.contains("size of key"), "{msg}");
+        assert!(
+            msg.contains(
+                "ExpressionAttributeValues contains invalid key: The expression \
+                 attribute map contains a key that is too long; size of key: 256"
+            ),
+            "{msg}"
+        );
     }
 
     #[test]

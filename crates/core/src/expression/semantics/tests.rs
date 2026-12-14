@@ -43,12 +43,8 @@ fn l() -> AttributeValue {
 
 fn update_err(expr: &str, m: &ExpressionMaps) -> String {
     let tokens = tokenize(expr).unwrap();
-    let parsed = parse_update_sections(
-        &tokens,
-        Some(expr),
-        LimitsConfig::default().max_expression_depth,
-    )
-    .unwrap();
+    let parsed =
+        parse_update_sections(&tokens, expr, LimitsConfig::default().max_expression_depth).unwrap();
     match validate_update_semantics(&parsed, list_index_out_of_range(&tokens), m) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,
@@ -243,13 +239,13 @@ fn add_and_delete_operand_types() {
     assert_eq!(
         update_err("DELETE s :n", &m),
         format!(
-            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: NUMBER, typeSet: ALLOWED_FOR_ADD_OPERAND"
+            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: NUMBER, typeSet: ALLOWED_FOR_DELETE_OPERAND"
         )
     );
     assert_eq!(
         update_err("DELETE s :l", &m),
         format!(
-            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: LIST, typeSet: ALLOWED_FOR_ADD_OPERAND"
+            "{U}Incorrect operand type for operator or function; operator: DELETE, operand type: LIST, typeSet: ALLOWED_FOR_DELETE_OPERAND"
         )
     );
     assert_eq!(update_err("ADD n :n, s :ss DELETE t :ss", &m), "OK");
