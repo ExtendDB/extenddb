@@ -28,8 +28,10 @@ impl CassandraEngine {
     /// Process pending control plane transitions (H-5).
     ///
     /// Tables in CREATING state whose `status_transition_at` has passed are
-    /// moved to ACTIVE. Tables in DELETING state whose transition time has
-    /// passed are removed (along with their indexes and tags).
+    /// moved to ACTIVE when their tables exist. A row that still lacks one of
+    /// its tables past its bound moves to DELETING. Tables in DELETING state
+    /// whose transition time has passed are removed (along with their indexes
+    /// and tags).
     ///
     /// Called by the background poller in `cmd_serve`. Also called at startup
     /// to recover in-flight operations from a previous server instance.
@@ -78,7 +80,7 @@ impl CassandraEngine {
             )
             .await
         {
-            tracing::warn!("Control plane: no CREATING table moves to ACTIVE in this round: {e}");
+            tracing::warn!("Control plane: no CREATING table moves in this round: {e}");
             rows.clear();
         }
 
