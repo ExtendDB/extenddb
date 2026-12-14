@@ -159,6 +159,31 @@ fn validate_update_index_name(
     )
 }
 
+/// Check the index name of every action in every element.
+/// `handle_update_table` runs this before the table's capacity bound, when
+/// the request carries a table `ProvisionedThroughput`. [`validate_gsi_updates`]
+/// checks the names again in its own order, so a request without a table
+/// figure keeps the order of the element rules.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first name that fails.
+pub(crate) fn validate_gsi_update_names(input: &UpdateTableInput) -> Result<(), DynamoDbError> {
+    let updates = input.global_secondary_index_updates.iter().flatten();
+    for (position, update) in updates.enumerate() {
+        for (action, name) in [
+            ("create", update.create.as_ref().map(|c| &c.index_name)),
+            ("update", update.update.as_ref().map(|u| &u.index_name)),
+            ("delete", update.delete.as_ref().map(|d| &d.index_name)),
+        ] {
+            if let Some(name) = name {
+                validate_update_index_name(name, position, action)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Apply the element rules to `input`.
 ///
 /// # Errors
@@ -711,7 +736,7 @@ mod tests {
                 _ => unreachable!("{clauses:?}"),
             };
             assert_eq!(
-                message(validate_gsi_updates(&input(Value::Array(updates)))),
+                message(validate_gsi_update_names(&input(Value::Array(updates)))),
                 expected,
                 "{path}, {} characters",
                 name.chars().count()
