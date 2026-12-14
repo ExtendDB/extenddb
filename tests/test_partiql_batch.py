@@ -1466,3 +1466,14 @@ def test_a_parameter_of_the_wrong_json_type_in_any_statement_fails_the_request(r
     for two in inserted:
         assert _gget(raw_client, gtable, key(two)) is None
     assert _gget(raw_client, gtable, key(name)) == item(key(name))
+
+
+def test_an_order_by_with_no_where_is_refused_for_it(dynamodb_client, gtable):
+    """Measured 2026-12-08 (#1696): not the primary-key text."""
+    resp = _batch(
+        dynamodb_client,
+        [{"Statement": _sql("SELECT * FROM {t} ORDER BY pk", gtable)}],
+    )
+    assert resp["Responses"][0]["Error"]["Message"] == (
+        "Must have WHERE clause in the statement when using ORDER BY clause."
+    )

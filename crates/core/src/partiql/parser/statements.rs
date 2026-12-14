@@ -433,18 +433,15 @@ impl Parser {
             return Err(ParseError::well_formed("Expected FROM after DELETE"));
         }
         let table = self.table_name()?;
-        let read_from = self.pos;
         self.dml_target_and_aliases(&table, false)?;
-        // Only WHERE, RETURNING and the end may follow an `AT` or a `BY`
-        // alias (`AT x AT y`, `AT x foo`, `AT x.y`,
-        // `AT x AS y`, `BY x BY y`, `AT x 1` and `AT x SET` are "Unexpected
-        // token after expression").
-        if self.tokens[read_from..self.pos]
-            .iter()
-            .any(|t| matches!(&t.kind, TokenKind::Ident(w) if w.eq_ignore_ascii_case("AT") || w.eq_ignore_ascii_case("BY")))
-            && !(self.is_keyword("WHERE")
-                || self.is_keyword("RETURNING")
-                || matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof))
+        // Only WHERE, RETURNING and the end may follow the table and its
+        // aliases (`AT x AT y`, `AT x foo`, `AT x.y`, `AT x AS y`, `BY x BY
+        // y`, `AT x 1` and `AT x SET` are "Unexpected token after
+        // expression", and so are `"t" 1`, `"t" SET a = 1` and `"t" foo bar`,
+        // measured 2026-12-08).
+        if !(self.is_keyword("WHERE")
+            || self.is_keyword("RETURNING")
+            || matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof))
         {
             return Err(self.trailing_error());
         }
