@@ -30,9 +30,10 @@
 //      deadline bounds the version check and the
 //      health wait together. The error names a "binary" option or
 //      EXTENDDB_BINARY path that does not exist.
-//   5. A detached server outlives the process that started it, writes its
-//      stderr, and not its stdout with the admin password, to the log file
-//      that start() returns, and stops when its pid is killed. In the
+//   5. A detached server outlives the process that started it and, on Linux
+//      and macOS, is not in that process's group. It writes its stderr, and
+//      not its stdout with the admin password, to the log file that start()
+//      returns, and stops when its pid is killed. In the
 //      process that started it, stop() resolves. The GitHub Action in
 //      action.yml depends on each of these.
 //
@@ -328,21 +329,32 @@ async function main() {
   }
 
   // 5. A detached server outlives the process that started it. A child node
-  //    process starts one and exits, and the server still answers. Its stderr
-  //    is in the returned log file, its stdout is not, and killing the
-  //    returned pid stops it. In a second child, stop() resolves.
+  //    process starts one and exits, and the server still answers. On Linux
+  //    and macOS, the child leads a process group of its own, and the server
+  //    is not in it. Its stderr is in the returned log file, its stdout is
+  //    not, and killing the returned pid stops it. In a second child, stop()
+  //    resolves.
   {
     const index = JSON.stringify(path.join(__dirname, "..", "index.js"));
     const node = (then) =>
       spawnSync(
         process.execPath,
         ["-e", `require(${index}).start({ binary: process.env.EXTENDDB_BINARY, memory: true, detached: true })${then}`],
-        { encoding: "utf8", timeout: 30000 }
+        { encoding: "utf8", timeout: 30000, detached: process.platform !== "win32" }
       );
     const starter = node(".then((eb) => console.log(JSON.stringify(eb)))");
     assert.strictEqual(starter.status, 0, `the starting process must exit by itself: ${starter.stderr}`);
     const eb = JSON.parse(starter.stdout);
     try {
+      // A server spawned without `detached` stays in the starter's process
+      // group after the starter exits, and a signal to the group reaches it.
+      if (process.platform !== "win32") {
+        assert.throws(
+          () => process.kill(-starter.pid, "SIGKILL"),
+          { code: "ESRCH" },
+          "the server must not be in the process group of the process that started it"
+        );
+      }
       assert.strictEqual(await health(eb.endpoint), 200, "the server must outlive the process that started it");
       const log = fs.readFileSync(eb.log, "utf8");
       assert.ok(log.includes(`127.0.0.1:${eb.port}`), "the log file must hold the server's stderr");

@@ -94,9 +94,9 @@ EXTENDDB_BINARY=/path/to/extenddb node test/launcher.test.js
 It proves the contract's load-bearing clauses: file mode is the default and
 persists across two server lifetimes, memory mode creates no files and is
 genuinely ephemeral, and contradictory options are refused. It also proves
-that a detached server outlives the process that started it, keeps its
-stdout out of the log, and stops when its pid is killed or `stop()` is
-called.
+that a detached server outlives the process that started it and, on Linux
+and macOS, is not in that process's group, keeps its stdout out of the
+log, and stops when its pid is killed or `stop()` is called.
 With fake binaries, it also proves that the wrapper refuses a binary of
 another release before `serve` runs.
 
