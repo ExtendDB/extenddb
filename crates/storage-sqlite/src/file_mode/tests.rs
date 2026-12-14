@@ -189,7 +189,7 @@ async fn connect_and_record_at(
                 })
             })
     };
-    let pool = connect(location, options).await.expect("connect");
+    let pool = connect(location, options, false).await.expect("connect");
     let seen = seen.lock().expect("lock").clone();
     (pool, seen)
 }
@@ -379,7 +379,7 @@ fn a_file_that_cannot_be_narrowed_is_an_error() {
     set_mode(&db, 0o644);
     let fail = |_: &Path| Err(std::io::Error::from_raw_os_error(libc::EROFS));
     let calls = read_only_calls(&fail);
-    let err = super::prepare_with(&db.to_string_lossy(), &calls)
+    let err = super::prepare_with(&db.to_string_lossy(), false, &calls)
         .expect_err("a mode that cannot be set is accepted");
     assert_eq!(
         err,
@@ -390,7 +390,7 @@ fn a_file_that_cannot_be_narrowed_is_an_error() {
     );
     assert_eq!(mode(&db), 0o644);
     let missing = dir.join("missing.sqlite");
-    let err = super::prepare_with(&missing.to_string_lossy(), &calls)
+    let err = super::prepare_with(&missing.to_string_lossy(), false, &calls)
         .expect_err("a created file whose mode cannot be set is accepted");
     assert_eq!(
         err,
@@ -419,7 +419,7 @@ fn owner_only_files_are_left_alone() {
     };
     let calls = read_only_calls(&fail);
     let location = db.to_string_lossy().into_owned();
-    super::prepare_with(&location, &calls).expect("prepare");
+    super::prepare_with(&location, false, &calls).expect("prepare");
     assert_eq!(*asked.lock().expect("lock"), Vec::<PathBuf>::new());
     assert_eq!(mode(&db), 0o600);
     assert_eq!(mode(&sidecar(&db, "-shm")), 0o400);
@@ -512,7 +512,7 @@ fn prepare_creates_the_database_file_with_mode_0600() {
         existing: &super::set_existing_owner_only,
     };
     let db = dir.join("db.sqlite");
-    super::prepare_with(&db.to_string_lossy(), &calls).expect("prepare");
+    super::prepare_with(&db.to_string_lossy(), false, &calls).expect("prepare");
     assert_eq!(*created_with.lock().expect("lock"), Some(mode(&reference)));
     assert_eq!(mode(&db), 0o600);
 }
@@ -595,7 +595,7 @@ async fn locations_sqlite_does_not_open_as_named_are_left_alone() {
     ] {
         prepare(&location).expect("prepare");
     }
-    let pool = connect(&in_memory, sqlx::sqlite::SqlitePoolOptions::new())
+    let pool = connect(&in_memory, sqlx::sqlite::SqlitePoolOptions::new(), false)
         .await
         .expect("connect");
     sqlx::query("CREATE TABLE t (k INTEGER PRIMARY KEY)")

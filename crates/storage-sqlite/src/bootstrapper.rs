@@ -114,7 +114,7 @@ impl SqliteBootstrapper {
                     async move { crate::sqlite_util::set_connection_pragmas(conn, true).await },
                 )
             });
-        crate::file_mode::connect(&self.path, options)
+        crate::file_mode::connect(&self.path, options, false)
             .await
             .map_err(|e| OpError::Internal(format!("open SQLite database '{}': {e}", self.path)))
     }

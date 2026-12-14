@@ -423,3 +423,41 @@ async fn the_catalog_pool_alone_creates_owner_only_files() {
     assert_owner_only(dir, "the catalog pool", &[]);
     drop(store);
 }
+
+/// The catalog pool opened for writing opens a configured `sqlite:` URL for
+/// writing whatever its `mode` is, as `read_only(false)` asks. With
+/// `mode=rwc&mode=ro` it creates a missing database, at 0600. With `mode=ro`
+/// it writes a setting to a database left at 0644, and sets the database to
+/// 0600 first.
+#[tokio::test]
+async fn the_catalog_pool_writes_through_a_mode_ro_url() {
+    let settings_store = extenddb_storage_sqlite::backend().settings_store;
+    {
+        let tmp = deployment_dir();
+        let dir = tmp.path();
+        let path = database_path(dir);
+        let store = settings_store(&format!("sqlite://{path}?mode=rwc&mode=ro"))
+            .await
+            .expect("settings store on mode=rwc&mode=ro");
+        assert_owner_only(dir, "the catalog pool on mode=rwc&mode=ro", &[]);
+        drop(store);
+    }
+    let tmp = deployment_dir();
+    let dir = tmp.path();
+    let path = database_path(dir);
+    init(&path).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let store = settings_store(&format!("sqlite://{path}?mode=ro"))
+        .await
+        .expect("settings store on mode=ro");
+    store
+        .set_setting("log_level", "debug")
+        .await
+        .expect("a write through mode=ro");
+    assert_owner_only(
+        dir,
+        "a write through mode=ro",
+        &["x.sqlite-wal", "x.sqlite-shm"],
+    );
+    drop(store);
+}

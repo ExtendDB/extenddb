@@ -44,7 +44,10 @@ use crate::serve_lock::{database_file, resolve_dangling_symlinks, set_owner_only
 
 /// Open a pool on `location` (a path, `:memory:` or a `sqlite:` URL) with
 /// `options`, keeping the database file and its sidecars owner read/write
-/// only: [`prepare`] runs before the pool's first connection.
+/// only: [`prepare`] runs before the pool's first connection. With
+/// `read_write`, the pool opens the file for writing whatever `mode` the
+/// location gives (`read_only(false)`), as the catalog pool opened for
+/// writing does, and `prepare` reads the location with that access.
 ///
 /// # Errors
 ///
@@ -54,10 +57,19 @@ use crate::serve_lock::{database_file, resolve_dangling_symlinks, set_owner_only
 pub(crate) async fn connect(
     location: &str,
     options: sqlx::sqlite::SqlitePoolOptions,
+    read_write: bool,
 ) -> Result<sqlx::SqlitePool, String> {
-    prepare(location)?;
+    #[cfg(unix)]
+    prepare_with(location, read_write, &SYSTEM)?;
+    let connect: sqlx::sqlite::SqliteConnectOptions = crate::sqlite_util::sqlite_url(location)
+        .parse()
+        .map_err(|e: sqlx::Error| e.to_string())?;
     options
-        .connect(&crate::sqlite_util::sqlite_url(location))
+        .connect_with(if read_write {
+            connect.read_only(false)
+        } else {
+            connect
+        })
         .await
         .map_err(|e| e.to_string())
 }
@@ -94,12 +106,14 @@ const SYSTEM: ModeCalls<'static> = ModeCalls {
 /// A file's mode cannot be set.
 #[cfg(unix)]
 pub(crate) fn prepare(location: &str) -> Result<(), String> {
-    prepare_with(location, &SYSTEM)
+    prepare_with(location, false, &SYSTEM)
 }
 
+/// [`prepare`] for a connection that opens `location` with the access its
+/// URL gives, or, with `read_write`, for writing whatever its `mode` is.
 #[cfg(unix)]
-fn prepare_with(location: &str, calls: &ModeCalls<'_>) -> Result<(), String> {
-    let Some(opened) = opened_file(location) else {
+fn prepare_with(location: &str, read_write: bool, calls: &ModeCalls<'_>) -> Result<(), String> {
+    let Some(opened) = opened_file(location, read_write) else {
         return Ok(());
     };
     if opened.created {
@@ -130,14 +144,14 @@ struct OpenedFile {
 /// spelled `file:...`, not the file the URI names.
 ///
 /// sqlx reads the pairs after the first `?` as form-urlencoded: any
-/// `mode=rwc` passes `SQLITE_OPEN_CREATE` unless a `mode=ro` is also given,
-/// and the last `vfs` and the last `immutable` win. A plain path always gets
-/// `mode=rwc` from `sqlite_url`. A `file:` URI's own query is then read as
-/// SQLite reads it (`sqlite_uri`), and the file is created only if SQLite
-/// would create it on disk, with a unix VFS the linked SQLite has
-/// (`sqlite_uri::is_unix_vfs`).
+/// `mode=rwc` passes `SQLITE_OPEN_CREATE` unless a `mode=ro` is also given
+/// and the connection keeps it (`read_write` false), and the last `vfs` and
+/// the last `immutable` win. A plain path always gets `mode=rwc` from
+/// `sqlite_url`. A `file:` URI's own query is then read as SQLite reads it
+/// (`sqlite_uri`), and the file is created only if SQLite would create it on
+/// disk, with a unix VFS the linked SQLite has (`sqlite_uri::is_unix_vfs`).
 #[cfg(unix)]
-fn opened_file(location: &str) -> Option<OpenedFile> {
+fn opened_file(location: &str, read_write: bool) -> Option<OpenedFile> {
     let path = database_file(location).ok()??;
     let url = crate::sqlite_util::sqlite_url(location);
     let (mut rwc, mut ro, mut vfs, mut immutable) = (false, false, None, false);
@@ -161,7 +175,7 @@ fn opened_file(location: &str) -> Option<OpenedFile> {
         return None;
     }
     let created = rwc
-        && !ro
+        && (read_write || !ro)
         && vfs.is_none_or(|vfs| crate::sqlite_uri::is_unix_vfs(vfs.as_bytes()))
         && uri.is_none_or(|rest| {
             crate::sqlite_uri::FileUri::parse(rest).is_ok_and(|uri| uri.creates_file())
