@@ -31,8 +31,10 @@ function append(file, values) {
   fs.appendFileSync(stepEnv[file], lines.join(""));
 }
 
+// Each request, its body included, gets 60 s: a registry that stalls fails
+// the step then, not at the job's timeout.
 async function get(url) {
-  const res = await fetch(url).catch((err) => {
+  const res = await fetch(url, { signal: AbortSignal.timeout(60000) }).catch((err) => {
     throw new Error(`GET ${url} failed: ${err.cause?.code ?? err.message}`);
   });
   if (!res.ok) throw new Error(`GET ${url} answered HTTP ${res.status}`);
