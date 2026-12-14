@@ -729,6 +729,15 @@ class TestArnCheckOrder:
                 _raises(call), f"1 validation error detected: Invalid AWS region in '{arn}'"
             )
 
+    def test_another_region_with_nul_in_the_table_segment_gets_a_validation_error(
+        self, raw_client, caller
+    ):
+        region = "us-west-2" if caller["region"] != "us-west-2" else "us-east-1"
+        arn = _arn(caller, caller["account"], "table/a" + NUL, region=region)
+        exc = _raises(lambda: raw_client.get_item(TableName=arn, Key={"pk": {"S": "a"}}))
+        assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 400, exc.response
+        assert exc.response["Error"]["Code"] == "ValidationException", exc.response["Error"]
+
     def test_empty_account_in_batch_keys(self, raw_client, caller):
         arn = _arn(caller, "", "table/t830name")
         key = {"pk": {"S": "a"}}

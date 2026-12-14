@@ -573,35 +573,39 @@ mod tests {
     #[test]
     fn a_table_segment_outside_3_to_255_gets_a_length_sentence() {
         let emoji = |n: usize| "\u{1F600}".repeat(n);
-        // (table segment, control plane, item operations); `None` passes.
+        let west = |segment: &str| format!("arn:aws:dynamodb:us-west-2:{ACCT}:table/{segment}");
+        // (table ARN, control plane, item operations); `None` passes. The
+        // ARNs of another region with U+0000 get the length sentence too: the
+        // gate passes no segment outside the pattern on to the handlers.
         let rows = [
-            (String::new(), Some(MIN), Some(MIN)),
-            ("a".to_owned(), Some(MIN), Some(MIN)),
-            ("ab".to_owned(), Some(MIN), Some(MIN)),
-            ("a*".to_owned(), Some(MIN), Some(MIN)),
-            ("a b".to_owned(), Some(PAT), Some(PAT)),
-            ("abc".to_owned(), None, None),
-            ("x".repeat(255), None, None),
-            ("x".repeat(256), Some(MAX), Some(MAX)),
-            (emoji(1), Some(MIN), Some(PAT)),
-            (emoji(2), Some(PAT), Some(PAT)),
-            (emoji(85), Some(PAT), Some(MAX)),
-            (emoji(128), Some(MAX), Some(MAX)),
+            (table(""), Some(MIN), Some(MIN)),
+            (table("a"), Some(MIN), Some(MIN)),
+            (table("ab"), Some(MIN), Some(MIN)),
+            (table("a*"), Some(MIN), Some(MIN)),
+            (table("a b"), Some(PAT), Some(PAT)),
+            (table("abc"), None, None),
+            (table(&"x".repeat(255)), None, None),
+            (table(&"x".repeat(256)), Some(MAX), Some(MAX)),
+            (table(&emoji(1)), Some(MIN), Some(PAT)),
+            (table(&emoji(2)), Some(PAT), Some(PAT)),
+            (table(&emoji(85)), Some(PAT), Some(MAX)),
+            (table(&emoji(128)), Some(MAX), Some(MAX)),
+            (west("a\u{0}"), Some(MIN), Some(MIN)),
+            (west(&"\u{0}".repeat(256)), Some(MAX), Some(MAX)),
         ];
         let get = "transactItems.1.member.get.tableName";
-        for (segment, control, item) in rows {
-            let arn = table(&segment);
+        for (arn, control, item) in rows {
             let at = |c: Option<&str>| c.map(|c| at_table_name(&arn, c));
             assert_eq!(
                 message(arn_check("DescribeTable", &arn)),
                 at(control),
-                "{segment:?}"
+                "{arn:?}"
             );
-            assert_eq!(message(arn_check("GetItem", &arn)), at(item), "{segment:?}");
+            assert_eq!(message(arn_check("GetItem", &arn)), at(item), "{arn:?}");
             assert_eq!(
                 message(check_transact_member_arn(&arn, get)),
                 at(item).map(|m| m.replace("'tableName'", &format!("'{get}'"))),
-                "{segment:?}"
+                "{arn:?}"
             );
         }
     }
