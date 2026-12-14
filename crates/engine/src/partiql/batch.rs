@@ -499,7 +499,8 @@ fn is_charged_failure(error: &DynamoDbError) -> bool {
 }
 
 /// The refusals of an update that the stored item cannot take (measured
-/// 2026-11-05, and 2026-11-20 for an attribute the item does not have).
+/// 2026-11-05, and 2026-11-19 and 2026-11-20 for an attribute the item does
+/// not have or a list index past the end of a list it has).
 const UPDATE_FAILURES: [&str; 3] = [
     "An operand in the update expression has an incorrect data type",
     "The document path provided in the update expression is invalid for update",
@@ -736,7 +737,10 @@ mod tests {
             ),
             DynamoDbError::ValidationException(UPDATE_FAILURES[0].to_owned()),
             DynamoDbError::ValidationException(UPDATE_FAILURES[1].to_owned()),
-            DynamoDbError::ValidationException(UPDATE_FAILURES[2].to_owned()),
+            DynamoDbError::ValidationException(
+                "The provided expression refers to an attribute that does not exist in the item"
+                    .to_owned(),
+            ),
         ] {
             assert!(is_charged_failure(&error), "{error:?}");
         }

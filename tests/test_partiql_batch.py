@@ -1001,6 +1001,9 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         # Measured 2026-11-20.
         ([UPDATE_A, "UPDATE {t} SET a = z + gs WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
+        # Measured 2026-12-14: l is a list of two elements.
+        ([UPDATE_A, "UPDATE {t} SET a = l[5] WHERE pk = '{list}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET pk = 'z' WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET g = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
@@ -1027,6 +1030,7 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         "operand-type",
         "document-path",
         "absent-attribute",
+        "list-index-past-the-end",
         "key-update-is-not-charged",
         "index-key-type-is-not-charged",
         "index-key-sum-is-not-charged",
@@ -1038,10 +1042,12 @@ def test_a_failed_write_is_charged_on_its_table(dynamodb_client, gtable, stateme
     put(dynamodb_client, gtable, "cap-ok")
     put(dynamodb_client, gtable, "cap-ok2")
     put(dynamodb_client, gtable, "cap-big", **BIG)
+    put(dynamodb_client, gtable, "cap-list", l={"L": [{"N": "4"}, {"N": "5"}]})
     names = {
         "ok": "cap-ok",
         "ok2": "cap-ok2",
         "big": "cap-big",
+        "list": "cap-list",
         "missing": f"cap-missing-{uuid.uuid4().hex[:6]}",
         "missing2": f"cap-missing-{uuid.uuid4().hex[:6]}",
     }
