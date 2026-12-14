@@ -187,6 +187,20 @@ async fn describe_stream_reads_the_shard_filter_as_the_service_does() {
             json!({"StreamArn": arn, "ShardFilter": child_shards(&"s".repeat(65))}),
             Answer::ShardNotFound,
         ),
+        // The bound counts characters, not bytes: 27 is one short, 27 emoji
+        // (108 bytes) are short too, and 30 emoji (120 bytes) are in range.
+        (
+            json!({"StreamArn": arn, "ShardFilter": child_shards(&"x".repeat(27))}),
+            Answer::Invalid(SHARD_ID_SHORT),
+        ),
+        (
+            json!({"StreamArn": arn, "ShardFilter": child_shards(&"\u{1F600}".repeat(27))}),
+            Answer::Invalid(SHARD_ID_SHORT),
+        ),
+        (
+            json!({"StreamArn": arn, "ShardFilter": child_shards(&"\u{1F600}".repeat(30))}),
+            Answer::ShardNotFound,
+        ),
         (
             json!({"StreamArn": arn, "Limit": 101, "ShardFilter": child_shards(UNKNOWN_ID)}),
             Answer::ShardNotFound,
