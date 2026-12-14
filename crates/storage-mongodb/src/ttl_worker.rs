@@ -25,6 +25,9 @@ const STREAM_RETENTION_HOURS: i64 = 24;
 const STREAM_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
 const GSI_BACKFILL_INTERVAL: Duration = Duration::from_secs(5);
 const GSI_BACKFILL_BATCH: i64 = 500;
+
+#[path = "ttl_worker_restore_jobs.rs"]
+mod restore_jobs;
 /// How often to flip due `CREATING` tables to `ACTIVE`. Short enough that the
 /// window closes promptly after `control_plane_delay_seconds` (default 0.25s)
 /// without busy-spinning.
@@ -117,19 +120,30 @@ pub(crate) async fn gsi_backfill_worker(storage: Arc<MongoEngine>, shutdown: Can
             }
         };
 
-        for job in jobs {
+        let (restore_jobs, live_jobs): (Vec<Document>, Vec<Document>) = jobs
+            .into_iter()
+            .partition(|job| job.get_str("backfill_mode").is_ok_and(|m| m == "restore"));
+        restore_jobs::run_restore_jobs(&storage, restore_jobs, &shutdown).await;
+        for job in &live_jobs {
             if shutdown.is_cancelled() {
                 return;
             }
-            if let Err(e) = run_gsi_backfill_job(&storage, &job).await {
-                tracing::warn!(
-                    "GSI backfill worker: job failed for index_id={}: {e}",
-                    job.get_str("index_id").unwrap_or("?"),
-                );
-            }
+            run_logged_gsi_backfill_job(&storage, job).await;
+        }
+        if shutdown.is_cancelled() {
+            return;
         }
 
         finish_ready_restores(&storage).await;
+    }
+}
+
+async fn run_logged_gsi_backfill_job(storage: &MongoEngine, job: &Document) {
+    if let Err(e) = run_gsi_backfill_job(storage, job).await {
+        tracing::warn!(
+            "GSI backfill worker: job failed for index_id={}: {e}",
+            job.get_str("index_id").unwrap_or("?"),
+        );
     }
 }
 
@@ -236,8 +250,9 @@ async fn run_gsi_backfill_job(storage: &MongoEngine, job: &Document) -> Result<(
             cursor = Some(last_id.clone());
         } else {
             // Empty batch but the scan did not report completion. This
-            // shouldn't happen — backfill_gsi_batch marks `done` whenever it
-            // scans fewer than batch_size docs — so surface it rather than
+            // shouldn't happen: backfill_gsi_batch reports `done` for an
+            // empty read (fewer documents than the batch size, and a restore
+            // byte cut needs at least one document), so surface it rather than
             // silently returning: the index stays CREATING and this worker
             // will re-pick it up on the next interval, so a persistent
             // occurrence means a GSI is stuck in CREATING.
@@ -554,9 +569,9 @@ fn build_ttl_condition(
 }
 
 /// Background poller that flips tables out of the transient `CREATING` state
-/// once their scheduled `status_transition_at` has passed. See
-/// [`crate::worker_store`] for how rows enter `CREATING`. Returns once
-/// `shutdown` fires.
+/// once their scheduled `status_transition_at` has passed, and finishes the
+/// deletes a `DeleteTable` left `DELETING`. See [`crate::worker_store`] for how
+/// rows enter either state. Returns once `shutdown` fires.
 pub(crate) async fn control_plane_worker(storage: Arc<MongoEngine>, shutdown: CancellationToken) {
     while sleep_or_shutdown(&shutdown, CONTROL_PLANE_POLL_INTERVAL).await {
         match WorkerStore::process_control_plane_transitions(&*storage).await {

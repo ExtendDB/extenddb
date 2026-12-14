@@ -1,16 +1,20 @@
-# Extending extenddb Storage
+---
+description: "The storage trait and what a new backend implements."
+---
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+# Extending ExtendDB Storage
+
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
 ## Introduction
 
-extenddb uses a fully trait-based storage abstraction. The default backend is PostgreSQL, implemented in the `storage-postgres` crate. This document explains the storage architecture, lists every trait a new backend must implement, and provides guidance for adding a new storage backend.
+ExtendDB uses a fully trait-based storage abstraction. The default backend is PostgreSQL, implemented in the `storage-postgres` crate. This document explains the storage architecture, lists every trait a new backend must implement, and provides guidance for adding a new storage backend.
 
 As of v0.0.81, the server crate has **no direct PostgreSQL dependencies**. All database access goes through traits defined in the `storage` and `auth` crates. PostgreSQL-specific code lives exclusively in `storage-postgres` and the `bin` crate's wiring layer.
 
 ## Architecture Overview
 
-extenddb is organized as a Cargo workspace with seven crates:
+ExtendDB is organized as a Cargo workspace with seven crates:
 
 ```
 bin              → CLI entry point (init, serve, stop, migrate, manage, etc.)
@@ -29,24 +33,24 @@ The key architectural principle: neither the `engine` nor the `server` crate tou
 A new backend must implement **13 storage traits** plus the `CredentialStore` trait from the `auth` crate:
 
 **DynamoDB data path** (defined in `crates/storage/src/lib.rs`):
-1. `TableEngine` — table lifecycle
-2. `DataEngine` — item CRUD, query, scan, transactions
-3. `MetadataEngine` — TTL, tags, table statistics
-4. `StreamEngine` — DynamoDB Streams
-5. `WorkerStore` — background worker operations (GSI propagation, TTL cleanup)
+1. `TableEngine`: table lifecycle
+2. `DataEngine`: item CRUD, query, scan, transactions
+3. `MetadataEngine`: TTL, tags, table statistics
+4. `StreamEngine`: DynamoDB Streams
+5. `WorkerStore`: background worker operations (GSI propagation, TTL cleanup)
 
 **Management and operational** (defined in `crates/storage/src/`):
-6. `ManagementStore` — IAM CRUD (users, groups, roles, policies, access keys, accounts)
-7. `AdminStore` — admin user management
-8. `SettingsStore` — runtime settings
-9. `MetricsStore` — historical metrics persistence and query
+6. `ManagementStore`: IAM CRUD (users, groups, roles, policies, access keys, accounts)
+7. `AdminStore`: admin user management
+8. `SettingsStore`: runtime settings
+9. `MetricsStore`: historical metrics persistence and query
 10. `RateLimitStore`: login rate limiting per user and source address
-11. `AuthorizationStore` — policy lookups for authorization decisions
-12. `BackupEngine` — backup and restore operations
-13. `Bootstrapper` — database initialization, destruction, migration, verification
+11. `AuthorizationStore`: policy lookups for authorization decisions
+12. `BackupEngine`: backup and restore operations
+13. `Bootstrapper`: database initialization, destruction, migration, verification
 
 **Additionally**, the `auth` crate defines:
-14. `CredentialStore` — access key and session credential lookup for SigV4 verification
+14. `CredentialStore`: access key and session credential lookup for SigV4 verification
 
 Backends register at compile time using the `inventory` crate and are selected by name at startup. The `RuntimeHooks` trait allows backends to spawn backend-specific workers (PostgreSQL spawns 7).
 
@@ -69,7 +73,7 @@ Table lifecycle operations:
 | `index_info` | Fetch metadata for a specific secondary index |
 
 Key design decisions:
-- Tables have a lifecycle: CREATING → ACTIVE → DELETING → (gone). The `control_plane_delay_seconds` setting controls how long tables stay in CREATING before becoming ACTIVE.
+- Tables have a lifecycle: CREATING → ACTIVE → DELETING → (gone). The `control_plane_delay_seconds` setting controls how long tables stay in CREATING before becoming ACTIVE. It also controls how long an ACTIVE table reports UPDATING after an `update_table` for which `enters_updating` is true against the stored values. For that, `update_table` keeps the stored status ACTIVE and writes the end of that time to `status_transition_at`. In the same transaction, row lock or conditional write, it refuses a request for which `changes_capacity` is true while the stored end is ahead, with `capacity_change_in_window`, and its answer goes through `answer_status`. The description gets its status from `reported_status`. These functions are in `extenddb_storage::util`.
 - Tables are scoped by `account_id`. Multi-tenancy is a first-class concern.
 - GSI creation can be asynchronous (CREATING → ACTIVE) with a configurable propagation delay.
 
@@ -90,9 +94,9 @@ Item CRUD, query, scan, and transaction operations:
 | `cleanup_expired_idempotency_tokens` | Garbage-collect old idempotency tokens |
 
 Key design decisions:
-- **Condition expressions** are evaluated inside the storage transaction. The engine parses and compiles expressions; the storage layer receives an AST (`Expr`) and evaluates it against the existing item within the same transaction that performs the write. This is critical for correctness — condition checks and writes must be atomic.
+- **Condition expressions** are evaluated inside the storage transaction. The engine parses and compiles expressions; the storage layer receives an AST (`Expr`) and evaluates it against the existing item within the same transaction that performs the write. Condition checks and writes must be atomic, so the evaluation cannot move outside the transaction.
 - **Stream capture** is passed as `Option<&StreamCapture>`. When present, the stream record must be written in the same transaction as the data write.
-- **Idempotency tokens** for `TransactWriteItems` must be checked and stored atomically with the writes, and must be scoped per account: a `ClientRequestToken` is unique per account in DynamoDB, not globally, so the store must key on `(account_id, token)`. Keying on the token alone lets the same token value from two accounts collide (one account's transaction wrongly replayed or rejected against another's).
+- **Idempotency tokens** for `TransactWriteItems` must be checked and stored atomically with the writes, and must be scoped per account: a `ClientRequestToken` is unique per account in DynamoDB, not globally, so the store must key on `(account_id, token)`. Keying on the token alone lets the same token value from two accounts collide (one account's transaction wrongly replayed or rejected against another's). The `token` of `IdempotencyKey` is the stored form the engine builds: each `\` doubled and each U+0000 written `\0`, so it holds no U+0000. Store and compare it as given.
 - **Lock order in `transact_write_items`**: a backend that takes blocking row locks must lock a transaction's items in one global order, so two write transactions cannot deadlock on each other. The PostgreSQL backend runs the ops sorted by table ID and key and keeps the results in request order. When the database still aborts a transaction to break a conflict (a deadlock or a serialization failure), return `StorageError::TransactionCanceled`, never an internal error. Put the `TransactionConflict` reason on the item whose statement hit the abort and `None` on the others. When the abort cannot be tied to one item (for example, it comes at commit), mark every item `TransactionConflict`.
 - **Missing items in `transact_write_items`**: a ConditionCheck or Delete that finds no item still depends on that item staying absent until commit. A lock on rows alone does not cover this, and two transactions that each check an item the other creates can then both commit (write skew). The PostgreSQL backend inserts the missing key and deletes it again in the same transaction, so any concurrent insert of the key waits for the transaction to end.
 - **Items** are `BTreeMap<String, AttributeValue>`. A new backend must handle the full `AttributeValue` type (S, N, B, SS, NS, BS, L, M, BOOL, NULL).
@@ -135,7 +139,7 @@ DynamoDB Streams support:
 | `cleanup_expired_stream_records` | Delete records older than retention period |
 | `assign_shard` | Hash-assign a partition key to a shard |
 | `next_sequence_number` | Generate the next sequence number for a shard |
-| `validate_shard` | Verify a shard exists for a given stream ARN |
+| `validate_shard` | Verify a shard exists for a given stream ARN; return its `EndingSequenceNumber` (`None` while open) |
 | `latest_sequence_number` | Get the latest sequence number in a shard |
 
 Key design decisions:
@@ -237,6 +241,8 @@ Defined in `crates/storage/src/authorization_store.rs`. Policy lookups for autho
 | `get_user_policies` | Get all policies for a user (direct + group-inherited + role) |
 | `get_permissions_boundary` | Get the permissions boundary for a user or role |
 
+`fetch_session_data` reads a role session's policy, tags and issue time by the session's access key ID. `AssumeRole` stores a new session, with a new access key, for every call, so a role can hold several sessions with one session name; the access key is what tells them apart. The read does not leave out an expired session: authentication refuses an expired session's key before authorization reads the session's data. `extenddb_storage::session_data_conformance::run` (feature `test-util`) checks a store against a real database; each backend's test suite runs it.
+
 ### BackupEngine
 
 Defined in `crates/storage/src/lib.rs`. Backup and restore operations:
@@ -290,9 +296,9 @@ The `storage-postgres` crate provides the default implementation:
 
 ### Database Architecture
 
-extenddb uses a dual-database architecture:
-- **Catalog database** (`extenddb_catalog` by default) — table metadata, IAM data, settings, metrics, stream records, tags, idempotency tokens, login attempts
-- **Data database** (`extenddb` by default, the catalog's name without `_catalog`) — DynamoDB items and index rows
+ExtendDB uses a dual-database architecture:
+- **Catalog database** (`extenddb_catalog` by default): table metadata, IAM data, settings, metrics, stream records, tags, idempotency tokens, login attempts
+- **Data database** (`extenddb` by default, the catalog's name without `_catalog`): DynamoDB items and index rows
 
 ### Migrations
 
@@ -367,7 +373,7 @@ The `bin` crate will discover your backend at startup and select it by name from
 
 Use the test suite as your specification:
 - **Python integration tests** (`tests/`) exercise the DynamoDB wire protocol end-to-end. They are backend-agnostic.
-- **External Java SDK test suite** (`run-external-tests`) runs real AWS SDK integration tests.
+- **External Java SDK test suite** (`run-external-tests`) runs AWS SDK integration tests against a running server.
 - If your backend passes the same tests, it is correct.
 
 ## Design Constraints for New Backends
@@ -387,7 +393,7 @@ Stream records must be written in the same transaction as data writes. A backend
 
 ### No Caching
 
-extenddb prohibits in-process caching of database state. Multiple extenddb instances may share the same backend. Any caching requires a cross-instance invalidation design and explicit human approval.
+ExtendDB prohibits in-process caching of database state, so that more than one instance can share a backend in a later release (not supported today, see the [deployment guide](11-deployment-guide.md#multi-instance-considerations)). Any caching requires a cross-instance invalidation design and explicit human approval.
 
 ### Sequence Monotonicity
 
@@ -430,17 +436,17 @@ runs it.
 
 The PostgreSQL implementation makes backend-specific choices. These are implementation details inside `storage-postgres`, not leaks in the trait abstraction:
 
-1. **JSONB item storage** — items are stored as JSONB, enabling PostgreSQL-specific query optimizations. The traits pass `Item` = `BTreeMap<String, AttributeValue>` — your backend can use any serialization format.
+1. **JSONB item storage**: items are stored as JSONB, enabling PostgreSQL-specific query optimizations. The traits pass `Item` = `BTreeMap<String, AttributeValue>`, so your backend can use any serialization format.
 
 2. **Transaction isolation**: the PostgreSQL backend runs `transact_write_items` at `READ COMMITTED` and makes it serializable with locks held until commit: `SELECT ... FOR UPDATE` on every item that exists, and a reserved unique key on every item that a ConditionCheck or Delete finds missing. Your backend needs equivalent isolation guarantees.
 
 3. **Sequence generation**: stream sequence numbers come from a PostgreSQL sequence (`nextval`), drawn after the write commits. A write stores its record in `stream_pending`, and a numbering step moves a shard's committed records to `stream_records` in the order they were stored, one numbering of a shard at a time; GetRecords and a `LATEST` iterator run one batch of it on their shard before they read. A number drawn inside the write's transaction could commit after a higher number that a consumer had already read past. Your backend needs numbers that become visible on each shard in increasing order: once a consumer has read a number, no record with a lower number may appear on that shard later ([RFC-0003](../rfcs/0003-backend-acceptance-criteria.md), criterion 5.2).
 
-4. **CASCADE deletes** — account deletion cascades through foreign keys. Your backend needs equivalent cascade logic (can be application-level).
+4. **CASCADE deletes**: account deletion cascades through foreign keys. Your backend needs equivalent cascade logic (can be application-level).
 
-5. **Dual-database architecture** — catalog and data are separate PostgreSQL databases. Your backend might use a single database with keyspace separation, or a different topology entirely.
+5. **Dual-database architecture**: catalog and data are separate PostgreSQL databases. Your backend might use a single database with keyspace separation, or a different topology entirely.
 
-6. **SQL migrations**: migration files are raw SQL. Your backend applies the numbered catalog migrations through the shared runner: it implements `CatalogMigrations` (`crates/storage/src/migrations/catalog.rs`), installs it in its `Backend`, and declares a body or a reason for every id. Its `Bootstrapper` keeps database creation and the rows `init` writes after the migrations. [ADR-0023](../adr/0023-catalog-migrations.md) records the design and the [catalog migration section](../../CONTRIBUTING.md#adding-a-catalog-migration) of `CONTRIBUTING.md` the procedure.
+6. **SQL migrations**: migration files are raw SQL. Your backend applies the numbered catalog migrations through the shared runner: it implements `CatalogMigrations` (`crates/storage/src/migrations/catalog.rs`), installs it in its `Backend`, and declares a body or a reason for every id. Its `Bootstrapper` keeps database creation and the rows `init` writes after the migrations. [ADR-0023](../adr/0023-catalog-migrations.md) records the design and the [catalog migration section](https://github.com/ExtendDB/extenddb/blob/main/CONTRIBUTING.md#adding-a-catalog-migration) of `CONTRIBUTING.md` the procedure.
 
 ## Summary of Traits and Implementations
 

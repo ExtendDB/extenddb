@@ -15,7 +15,13 @@ import uuid
 
 import pytest
 from botocore.exceptions import ClientError
-from conftest import _is_real_dynamodb, config_value, configured_backend, wait_for_active
+from conftest import (
+    _is_real_dynamodb,
+    config_value,
+    configured_backend,
+    wait_for_active,
+    wait_for_deleted,
+)
 class TestCreateTable:
     """CreateTable operation tests."""
 
@@ -177,42 +183,35 @@ class TestDeleteTable:
             DeletionProtectionEnabled=False,
         )
 
-    def test_delete_of_a_deleting_table_returns_its_description(
+    def test_delete_of_a_deleting_table_is_refused(
         self, create_and_cleanup_table, dynamodb_client, unique_table_name
     ):
-        """DeleteTable of a table that is already DELETING returns the table's
-        description with TableStatus DELETING and no error, as the service does,
-        and leaves the table as it was.
+        """DeleteTable of a table that is already DELETING is refused with
+        ResourceInUseException, as the service refuses it (measured 2026-10-25
+        and 2026-10-30, empty tables and tables of 300 items, 0 to 3 s into
+        the window, and 2026-11-30; the API reference says no error is
+        returned), and leaves the table as it was.
 
         On ExtendDB the DELETING state is written into the catalog directly: on
         PostgreSQL a reader or writer holding the table leaves it there, and on
         SQLite a control_plane_delay_seconds of 1 or more, neither of which a
         test sharing the server can arrange without affecting other tests.
-        MongoDB and Cassandra remove a table in the request and never leave it
-        DELETING, so there the test does not apply.
+        MongoDB holds a table DELETING only during a DeleteTable, or after one
+        that stopped part-way. Cassandra holds one only while the restore
+        reconciler removes a failed restore target. The test does not apply
+        to either.
         """
         create_and_cleanup_table(unique_table_name)
         if _is_real_dynamodb():
             dynamodb_client.delete_table(TableName=unique_table_name)
-            second = dynamodb_client.delete_table(TableName=unique_table_name)
-            assert second["TableDescription"]["TableStatus"] == "DELETING"
+            _assert_deleting_refusal(dynamodb_client, unique_table_name)
             return
-        backend = configured_backend() or (
-            "postgres" if config_value("storage.postgres", "connection_string") else None
-        )
-        print(f"backend under test: {backend}")
-        if backend not in ("postgres", "sqlite"):
-            pytest.skip(f"backend {backend!r} never leaves a table DELETING")
+        backend = _deleting_catalog_backend()
         with _catalog_connection(backend) as catalog:
             _set_status(catalog, backend, unique_table_name, "DELETING")
             try:
                 before = _status_row(catalog, backend, unique_table_name)
-                second = dynamodb_client.delete_table(TableName=unique_table_name)
-                desc = second["TableDescription"]
-                assert desc["TableStatus"] == "DELETING"
-                assert desc["TableName"] == unique_table_name
-                assert desc["TableArn"].endswith(f"table/{unique_table_name}")
-                assert desc["KeySchema"] == [{"AttributeName": "pk", "KeyType": "HASH"}]
+                _assert_deleting_refusal(dynamodb_client, unique_table_name)
                 described = dynamodb_client.describe_table(TableName=unique_table_name)
                 assert described["Table"]["TableStatus"] == "DELETING"
                 assert _status_row(catalog, backend, unique_table_name) == before, (
@@ -221,6 +220,141 @@ class TestDeleteTable:
             finally:
                 # Back to ACTIVE, so the fixture's DeleteTable removes it.
                 _set_status(catalog, backend, unique_table_name, "ACTIVE")
+
+    # Members of a table's description that the service drops at the start of
+    # the DELETING window, in DeleteTable's answer and in DescribeTable
+    # (measured on DynamoDB 2026-11-23, on-demand and provisioned tables with
+    # and without indexes, a stream, a table class, KMS encryption and an
+    # on-demand throughput cap). boto3 hides TableThroughputModeSummary, so it
+    # is not named here. No shape below has a vector index, so VectorIndexes is
+    # listed for completeness; the core unit test covers its removal.
+    DROPPED_WHILE_DELETING = (
+        "AttributeDefinitions",
+        "CreationDateTime",
+        "GlobalSecondaryIndexes",
+        "KeySchema",
+        "LocalSecondaryIndexes",
+        "VectorIndexes",
+        "WarmThroughput",
+    )
+    KEPT_WHILE_DELETING = (
+        "DeletionProtectionEnabled",
+        "ItemCount",
+        "ProvisionedThroughput",
+        "TableArn",
+        "TableId",
+        "TableName",
+        "TableSizeBytes",
+        "TableStatus",
+    )
+
+    SHAPES = {
+        "on_demand_with_indexes": (
+            {
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "sk", "AttributeType": "S"},
+                    {"AttributeName": "g", "AttributeType": "S"},
+                ],
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "sk", "KeyType": "RANGE"},
+                ],
+                "GlobalSecondaryIndexes": [
+                    {
+                        "IndexName": "gsi",
+                        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                        "Projection": {"ProjectionType": "ALL"},
+                    }
+                ],
+                "LocalSecondaryIndexes": [
+                    {
+                        "IndexName": "lsi",
+                        "KeySchema": [
+                            {"AttributeName": "pk", "KeyType": "HASH"},
+                            {"AttributeName": "g", "KeyType": "RANGE"},
+                        ],
+                        "Projection": {"ProjectionType": "KEYS_ONLY"},
+                    }
+                ],
+            },
+            ("BillingModeSummary",),
+        ),
+        "provisioned_with_stream_and_class": (
+            {
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 4},
+                "StreamSpecification": {
+                    "StreamEnabled": True,
+                    "StreamViewType": "NEW_AND_OLD_IMAGES",
+                },
+                "TableClass": "STANDARD_INFREQUENT_ACCESS",
+            },
+            ("LatestStreamArn", "LatestStreamLabel", "StreamSpecification", "TableClassSummary"),
+        ),
+    }
+
+    def _assert_deleting_shape(self, desc: dict, table_name: str, extra_kept: tuple) -> None:
+        assert desc["TableStatus"] == "DELETING"
+        assert desc["TableName"] == table_name
+        present = sorted(m for m in self.DROPPED_WHILE_DELETING if m in desc)
+        assert present == [], f"a DELETING description carries {present}"
+        missing = [m for m in self.KEPT_WHILE_DELETING + extra_kept if m not in desc]
+        assert missing == [], f"a DELETING description lacks {missing}"
+        if "BillingModeSummary" not in extra_kept:
+            assert "BillingModeSummary" not in desc
+
+    @pytest.mark.parametrize("shape", sorted(SHAPES))
+    def test_delete_table_answers_a_deleting_description(
+        self, shape, create_and_cleanup_table, dynamodb_client, unique_table_name
+    ):
+        """DeleteTable answers with the DELETING description: no key schema,
+        attribute definitions, creation time, warm throughput or indexes, and
+        the other members the table has."""
+        kwargs, extra_kept = self.SHAPES[shape]
+        create_and_cleanup_table(unique_table_name, **kwargs)
+        desc = dynamodb_client.delete_table(TableName=unique_table_name)["TableDescription"]
+        self._assert_deleting_shape(desc, unique_table_name, extra_kept)
+        wait_for_deleted(dynamodb_client, unique_table_name)
+
+    def test_describe_table_while_deleting_omits_the_same_members(
+        self, create_and_cleanup_table, dynamodb_client, unique_table_name
+    ):
+        """DescribeTable of a DELETING table carries the same members as
+        DeleteTable's answer.
+
+        On ExtendDB the DELETING state is written into the catalog directly
+        (see test_delete_of_a_deleting_table_is_refused), so the
+        test runs on PostgreSQL and SQLite only.
+        """
+        kwargs, extra_kept = self.SHAPES["on_demand_with_indexes"]
+        create_and_cleanup_table(unique_table_name, **kwargs)
+        if _is_real_dynamodb():
+            dynamodb_client.delete_table(TableName=unique_table_name)
+            described = dynamodb_client.describe_table(TableName=unique_table_name)
+            self._assert_deleting_shape(described["Table"], unique_table_name, extra_kept)
+            wait_for_deleted(dynamodb_client, unique_table_name)
+            return
+        backend = _deleting_catalog_backend()
+        with _catalog_connection(backend) as catalog:
+            _set_status(catalog, backend, unique_table_name, "DELETING")
+            try:
+                described = dynamodb_client.describe_table(TableName=unique_table_name)
+                self._assert_deleting_shape(described["Table"], unique_table_name, extra_kept)
+            finally:
+                _set_status(catalog, backend, unique_table_name, "ACTIVE")
+
+
+def _deleting_catalog_backend() -> str:
+    """The backend under test, or a skip unless it is one whose catalog the
+    DELETING tests can write (PostgreSQL or SQLite)."""
+    backend = configured_backend() or (
+        "postgres" if config_value("storage.postgres", "connection_string") else None
+    )
+    print(f"backend under test: {backend}")
+    if backend not in ("postgres", "sqlite"):
+        pytest.skip(f"backend {backend!r}: the test writes DELETING into a PostgreSQL or SQLite catalog")
+    return backend
 
 
 @contextlib.contextmanager
@@ -281,6 +415,19 @@ def _status_row(conn, backend: str, table_name: str):
         (table_name,),
     )
     return cur.fetchall()
+
+
+def _assert_deleting_refusal(client, table_name: str) -> None:
+    """A DeleteTable of the DELETING table gets the service's refusal."""
+    with pytest.raises(ClientError) as exc_info:
+        client.delete_table(TableName=table_name)
+    err = exc_info.value.response
+    assert err["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert err["Error"]["Code"] == "ResourceInUseException"
+    assert err["Error"]["Message"] == (
+        "Attempt to change a resource which is still in use: "
+        f"Table is being deleted: {table_name}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -464,6 +611,14 @@ class TestUpdateTable:
                 ProvisionedThroughput={"ReadCapacityUnits": 0, "WriteCapacityUnits": 5},
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+        # The message names the member, path and value, as DynamoDB does. The
+        # text is backend-independent (it comes from extenddb-core), so this
+        # end-to-end assertion covers every backend the suite runs against.
+        assert exc_info.value.response["Error"]["Message"] == (
+            "1 validation error detected: Value '0' at "
+            "'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1"
+        )
 
     def test_update_table_remove_nonexistent_gsi(
         self, create_and_cleanup_table, dynamodb_client, unique_table_name
