@@ -533,6 +533,8 @@ mod tests {
             assert_eq!(tag(&arn, "k"), None, "{arn:?}");
             assert_eq!(untag(&arn, "k"), None, "{arn:?}");
             assert_eq!(list(&arn), None, "{arn:?}");
+            // DynamoDB answers `Access is denied` for another account's stream
+            // ARN here (#1243); a fix for #1243 flips these three on purpose.
             assert_eq!(tag(&other, "k"), invalid, "{other:?}");
             assert_eq!(untag(&other, "k"), invalid, "{other:?}");
             assert_eq!(list(&other), invalid, "{other:?}");

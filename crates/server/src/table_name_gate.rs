@@ -704,6 +704,9 @@ mod tests {
         }
         // A stream ARN in the caller's account with a bad table segment is
         // answered after the IAM decision, and here in another account.
+        // DynamoDB answers `Access is denied` for the other account's ARN
+        // (#1243); a fix for #1243 flips the `Invalid StreamArn` below on
+        // purpose.
         let other = stream.replace(":123456789012:", ":111122223333:");
         for op in ["TagResource", "UntagResource", "ListTagsOfResource"] {
             assert_eq!(
