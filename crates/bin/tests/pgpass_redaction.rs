@@ -7,12 +7,11 @@
 //! driver's warning that the file's permissions are not strict enough is
 //! still printed.
 //!
-//! The `migrate` cases need no server: it reads its configuration, and with
-//! it the password file, before it connects. The `serve`, `migrate` and
-//! `verify` case, with `manage` while the server runs, builds a deployment
-//! with `extenddb init` on the server that
-//! `EXTENDDB_TEST_PG_CONNECTION_STRING` names, and connects with a password
-//! from the file; without it the case reports a skip and passes, and
+//! The cases on a host that does not resolve need no server: each command
+//! reads the password file before it connects. The deployment cases build a
+//! deployment with `extenddb init` on the server that
+//! `EXTENDDB_TEST_PG_CONNECTION_STRING` names, and connect with a password
+//! from the file; without it they report a skip and pass, and
 //! `EXTENDDB_TEST_PG_REQUIRED` turns the skip into a failure.
 //! `EXTENDDB_TEST_SERVE_PORT` sets the port `serve` binds (default 0).
 
@@ -110,6 +109,18 @@ fn migrate(dir: &Dir, connection_string: &str) -> String {
 
 /// [`migrate`] with the environment variables `env` set.
 fn migrate_with(dir: &Dir, connection_string: &str, env: &[(&str, &OsStr)]) -> String {
+    run_with(dir, &["migrate"], &[], connection_string, env)
+}
+
+/// `extenddb <before> --config <config> <after>`, the config naming
+/// `connection_string`, with the environment variables `env` set.
+fn run_with(
+    dir: &Dir,
+    before: &[&str],
+    after: &[&str],
+    connection_string: &str,
+    env: &[(&str, &OsStr)],
+) -> String {
     let config = dir.0.join("extenddb.toml");
     std::fs::write(
         &config,
@@ -117,11 +128,40 @@ fn migrate_with(dir: &Dir, connection_string: &str, env: &[(&str, &OsStr)]) -> S
     )
     .unwrap();
     let mut command = extenddb(&dir.0);
-    command.arg("migrate").arg("--config").arg(&config);
+    command
+        .args(before)
+        .arg("--config")
+        .arg(&config)
+        .args(after);
     for (key, value) in env {
         command.env(key, value);
     }
     printed(&mut command)
+}
+
+/// The other commands that connect with the configured connection string
+/// warn once before they connect; the host does not resolve, so each then
+/// fails to connect. `catalog-check` connects through a pool of its own,
+/// `settings` through the settings store, `encryption-key status` through
+/// the management store, `backup list` through the server components.
+#[test]
+fn the_other_commands_warn_about_a_malformed_pgpass_line() {
+    let dir = Dir::new("pgpass-commands");
+    let pgpass = dir.pgpass(&format!("h.invalid:5432:d:{SECRET}\n"), 0o600);
+    let commands: [(&[&str], &[&str]); 4] = [
+        (&["catalog-check"], &[]),
+        (&["settings"], &["list"]),
+        (&["encryption-key", "status"], &[]),
+        (&["backup", "list"], &[]),
+    ];
+    for (before, after) in commands {
+        let all = run_with(&dir, before, after, "postgresql://u@h.invalid/d", &[]);
+        assert_eq!(warnings(&all, &pgpass).len(), 1, "{before:?}:\n{all}");
+        assert!(
+            all.contains("failed to lookup address information"),
+            "{before:?} reached a server:\n{all}"
+        );
+    }
 }
 
 /// A short line for the configured server is the line the driver logs; a
@@ -224,19 +264,12 @@ fn migrate_with_pgpassword_does_not_warn_about_the_pgpass_file() {
 /// after a malformed first line for the same server.
 #[test]
 fn serve_migrate_and_verify_do_not_print_a_malformed_pgpass_line() {
-    let base = std::env::var("EXTENDDB_TEST_PG_CONNECTION_STRING").unwrap_or_default();
-    if base.trim().is_empty() {
-        let required =
-            std::env::var("EXTENDDB_TEST_PG_REQUIRED").is_ok_and(|v| !v.is_empty() && v != "0");
-        assert!(
-            !required,
-            "EXTENDDB_TEST_PG_CONNECTION_STRING is not set, and EXTENDDB_TEST_PG_REQUIRED \
-             says this job must reach a PostgreSQL server"
-        );
-        eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set.");
+    let Some(base) = pg_base() else {
         return;
-    }
-    let d = Deployment::new(base.trim().trim_end_matches('/'));
+    };
+    // `init` reads the file too, for its admin connection, before it sets
+    // the password it is given; the line is malformed for that lookup.
+    let d = Deployment::new(&base, Some(&format!("*:*:*:{SECRET}\n")));
     let pgpass = d.dir.pgpass(
         &format!(
             "{host}:{port}:{catalog}:{SECRET}\n{host}:{port}:*:{app}:{APP_PASSWORD}\n",
@@ -248,13 +281,16 @@ fn serve_migrate_and_verify_do_not_print_a_malformed_pgpass_line() {
         0o600,
     );
     let config = d.config_without_password();
-    for command in ["migrate", "verify"] {
+    for command in ["migrate", "verify", "catalog-check"] {
         let all = printed(extenddb(&d.dir.0).arg(command).arg("--config").arg(&config));
         assert_eq!(warnings(&all, &pgpass).len(), 1, "{command}:\n{all}");
+        assert!(!all.contains("Cannot connect"), "{command}:\n{all}");
     }
     // `manage` talks to the server over HTTPS and opens no PostgreSQL
     // connection: its standard output stays the JSON it prints.
-    let (all, manage) = d.serve(&config, |port| {
+    // `PGPASSFILE` names `~/.pgpass`, so the driver reads the file twice; the
+    // banner still holds its warning once.
+    let (all, manage) = d.serve(&config, &[("PGPASSFILE", pgpass.as_os_str())], |port| {
         let output = extenddb(&d.dir.0)
             .arg("manage")
             .arg("--config")
@@ -276,6 +312,93 @@ fn serve_migrate_and_verify_do_not_print_a_malformed_pgpass_line() {
     // The catalog check logs the warning; the server prints it in its
     // banner and logs it again once its subscriber is set.
     assert_eq!(warnings(&all, &pgpass).len(), 3, "serve:\n{all}");
+}
+
+/// The server `EXTENDDB_TEST_PG_CONNECTION_STRING` names, or `None` (a
+/// skip) when it is not set and `EXTENDDB_TEST_PG_REQUIRED` allows that.
+fn pg_base() -> Option<String> {
+    let base = std::env::var("EXTENDDB_TEST_PG_CONNECTION_STRING").unwrap_or_default();
+    if base.trim().is_empty() {
+        let required =
+            std::env::var("EXTENDDB_TEST_PG_REQUIRED").is_ok_and(|v| !v.is_empty() && v != "0");
+        assert!(
+            !required,
+            "EXTENDDB_TEST_PG_CONNECTION_STRING is not set, and EXTENDDB_TEST_PG_REQUIRED \
+             says this job must reach a PostgreSQL server"
+        );
+        eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set.");
+        return None;
+    }
+    Some(base.trim().trim_end_matches('/').to_owned())
+}
+
+/// `encryption-key set-data-connection` given a data database connection
+/// string with no password, and the commands that read it back from the
+/// catalog: each warns about the line for the data database, which differs
+/// from the line for the catalog database.
+#[test]
+fn a_stored_data_connection_string_warns_about_a_malformed_pgpass_line() {
+    let Some(base) = pg_base() else {
+        return;
+    };
+    let d = Deployment::new(&base, None);
+    let pgpass = d.dir.pgpass(
+        &format!(
+            "{host}:{port}:{catalog}:{SECRET}\n{host}:{port}:{data}:{SECRET}\n\
+             {host}:{port}:*:{app}:{APP_PASSWORD}\n",
+            host = d.host,
+            port = d.port,
+            catalog = d.catalog,
+            data = d.data,
+            app = d.app,
+        ),
+        0o600,
+    );
+    let config = d.config_without_password();
+    let kek = d.dir.0.join("kek.b64");
+    // 32 bytes of 'A', in base64.
+    std::fs::write(&kek, "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=\n").unwrap();
+    std::fs::set_permissions(&kek, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let all = printed(
+        extenddb(&d.dir.0)
+            .args(["encryption-key", "switch", "--yes", "--key-file"])
+            .arg(&kek)
+            .arg("--config")
+            .arg(&config),
+    );
+    assert_eq!(warnings(&all, &pgpass).len(), 1, "switch:\n{all}");
+    let mut body = std::fs::read_to_string(&config).unwrap();
+    body.push_str(&format!(
+        "\n[auth.encryption]\nkey_file = {:?}\n",
+        kek.display().to_string()
+    ));
+    std::fs::write(&config, body).unwrap();
+    let data = format!("postgresql://{}@{}:{}/{}", d.app, d.host, d.port, d.data);
+    let mut set = extenddb(&d.dir.0);
+    set.args(["encryption-key", "set-data-connection", "--yes", "--config"])
+        .arg(&config)
+        .stdin(Stdio::piped());
+    let mut child = set.spawn().unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), data.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_clean(&all);
+    assert!(all.contains("was written"), "set-data-connection:\n{all}");
+    let line_2 = format!(
+        "Line 2 of the PostgreSQL password file {} has fewer than five fields",
+        pgpass.display()
+    );
+    let count = |all: &str, what: &str| all.lines().filter(|l| l.contains(what)).count();
+    assert_eq!(count(&all, &line_2), 1, "set-data-connection:\n{all}");
+    for command in ["migrate", "verify", "catalog-check"] {
+        let all = printed(extenddb(&d.dir.0).arg(command).arg("--config").arg(&config));
+        assert_eq!(warnings(&all, &pgpass).len(), 1, "{command}:\n{all}");
+        assert_eq!(count(&all, &line_2), 1, "{command}:\n{all}");
+    }
 }
 
 /// A child process killed and reaped when dropped, so a failed assertion
@@ -306,7 +429,9 @@ struct Deployment {
 }
 
 impl Deployment {
-    fn new(base: &str) -> Self {
+    /// A deployment on `base`, with `.pgpass` holding `pgpass` while `init`
+    /// runs (no file when `None`).
+    fn new(base: &str, pgpass: Option<&str>) -> Self {
         let (_, authority) = base.split_once("://").expect("a URL");
         let (userinfo, host_port) = authority.rsplit_once('@').expect("an admin user");
         let (admin_user, admin_password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
@@ -325,6 +450,9 @@ impl Deployment {
             data: format!("{stem}_data"),
             config,
         };
+        if let Some(body) = pgpass {
+            d.dir.pgpass(body, 0o600);
+        }
         let all = printed(
             extenddb(&d.dir.0)
                 .args(["init", "--pg-host", host, "--pg-port", port])
@@ -370,15 +498,21 @@ impl Deployment {
 
     /// Run `serve` until it listens, or exits, then `while_up` with its
     /// port; return everything it printed and what `while_up` returned.
-    fn serve<T>(&self, config: &Path, while_up: impl FnOnce(&str) -> T) -> (String, T) {
+    fn serve<T>(
+        &self,
+        config: &Path,
+        env: &[(&str, &OsStr)],
+        while_up: impl FnOnce(&str) -> T,
+    ) -> (String, T) {
         let port = std::env::var("EXTENDDB_TEST_SERVE_PORT").unwrap_or_else(|_| "0".to_owned());
-        let mut child = Running(
-            extenddb(&self.dir.0)
-                .args(["serve", "--foreground", "-p", &port, "--config"])
-                .arg(config)
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = extenddb(&self.dir.0);
+        command
+            .args(["serve", "--foreground", "-p", &port, "--config"])
+            .arg(config);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = Running(command.spawn().unwrap());
         let (tx, rx) = mpsc::channel::<String>();
         for stream in [
             Box::new(child.0.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,

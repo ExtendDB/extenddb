@@ -886,8 +886,10 @@ jobs:
       # and its refusal of a catalog without the data database setting.
       # serve_banner_redaction: the lines `serve` prints only once the catalog
       # check passes, on a deployment it builds with `extenddb init`.
-      # pgpass_redaction: a malformed password file line as `serve`, `migrate`
-      # and `verify` print it, on a deployment it builds the same way.
+      # pgpass_redaction: a malformed password file line as `serve`, `migrate`,
+      # `verify`, `catalog-check`, `backup list`, `settings list` and the
+      # `encryption-key` commands print it, on a deployment it builds the same
+      # way.
       - name: Run the catalog-check and connection string command tests
         run: cargo test --release -p extenddb --test catalog_check --test serve_banner_redaction --test pgpass_redaction
 

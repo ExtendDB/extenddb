@@ -213,7 +213,6 @@ pub fn backend() -> extenddb_storage::Backend {
             })
         },
         diagnostics_store: |connection_string| {
-            pgpass_lines::warn_once(connection_string);
             let connection_string = connection_string.to_string();
             Box::pin(async move {
                 use extenddb_storage::diagnostics_store::DiagnosticsStoreError;
@@ -468,7 +467,6 @@ impl PostgresEngine {
 
         // P79/P6: Set min_connections to avoid cold-start latency on first requests.
         let min_conns = pool_size.min(2);
-        pgpass_lines::warn_once(&config.connection_string);
         let pool = pool_options()
             .max_connections(pool_size)
             .min_connections(min_conns)
@@ -494,7 +492,6 @@ impl PostgresEngine {
         let mut shared_data_pool = false;
         if let Some(data_conn) = row.as_deref() {
             unread_parameters::warn_once(data_conn, unread_parameters::STORED_DATA);
-            pgpass_lines::warn_once(data_conn);
         }
         let data_pool = match row.as_deref() {
             Some(data_conn) if !data_conn.is_empty() => pool_options()
@@ -1073,7 +1070,6 @@ fn server_components_factory(
         } else {
             max_catalog_connections
         };
-        pgpass_lines::warn_once(&connection_string);
         let catalog_pool = pool_options()
             .max_connections(catalog_pool_size)
             .min_connections(catalog_pool_size.min(2))

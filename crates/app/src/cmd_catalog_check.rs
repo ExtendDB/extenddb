@@ -93,6 +93,9 @@ pub async fn run(args: CatalogCheckArgs, release: &str) -> anyhow::Result<()> {
 
     // Connect to catalog, on PostgreSQL only (see the module comment).
     let catalog_pool = if crate::util::is_postgres() {
+        // This pool is the driver's own, not the backend's: the warnings the
+        // backend logs where it connects are logged here.
+        extenddb_storage::operations::warn_before_connect(app_config.storage.connection_config());
         let pool = PgPoolOptions::new()
             .max_connections(2)
             .connect(app_config.storage.connection_config())

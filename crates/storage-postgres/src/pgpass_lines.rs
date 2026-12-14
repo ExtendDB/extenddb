@@ -17,9 +17,17 @@
 //!
 //! The warning is logged where a connection is opened, never at
 //! configuration load, so a command that does not connect (such as
-//! `manage`) does not print it. Each connection string is scanned once per
-//! process: the driver's own parse of it reads the file once, and the scan
-//! reads it once more.
+//! `manage`) does not print it.
+//!
+//! Each connection string is scanned once per process, and the scan reads
+//! each password file twice: the driver's parse of the string, which gives
+//! the host, port, database and user as the driver matches them, reads the
+//! file and keeps the password it finds in a plain `String` that is not
+//! wiped; then the scan reads the file into a buffer that is wiped. The
+//! warnings are those of the files as that first scan read them: a file
+//! changed later in the same process (a long `serve`) is not scanned again,
+//! so a line it gains or loses is reported at the next start. Each distinct
+//! warning is logged at most once per process.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -62,9 +70,25 @@ pub(crate) fn malformed_line_warnings(conn: &str) -> Vec<String> {
         database: options.get_database().unwrap_or_default(),
         username: options.get_username(),
     };
+    warnings_in(&password_files(), &lookup)
+}
+
+/// The warnings for `lookup` from `files`, read in order up to the first
+/// file that gives a password. A file already read under another name
+/// (`PGPASSFILE` naming `~/.pgpass`, through a link or a `.` segment) is not
+/// read again: the driver reads it twice and finds the same lines, so its
+/// warnings would repeat. The warning names the file as the driver first
+/// reached it.
+fn warnings_in(files: &[PathBuf], lookup: &Lookup<'_>) -> Vec<String> {
+    let mut read = BTreeSet::new();
     let mut warnings = Vec::new();
-    for path in password_files() {
-        let Some(scan) = scan_file(&path, &lookup) else {
+    for path in files {
+        if let Ok(canonical) = std::fs::canonicalize(path)
+            && !read.insert(canonical)
+        {
+            continue;
+        }
+        let Some(scan) = scan_file(path, lookup) else {
             continue;
         };
         for line in scan.malformed {
@@ -93,22 +117,32 @@ fn reads_password_file(conn: &str) -> bool {
     !has_password && std::env::var("PGPASSWORD").is_err()
 }
 
-/// [`malformed_line_warnings`] for `conn`, scanned once per process. The
-/// cache is keyed by a hash of the string, so it holds no part of it, and
-/// only a string with no password is hashed (no other is scanned).
+/// The warnings of each scanned connection string, by a hash of the string.
+type Scanned = Mutex<BTreeMap<u64, Vec<String>>>;
+
+/// [`malformed_line_warnings`] for `conn`, scanned once per process: a
+/// later call returns the first scan's warnings and reads no file, so it
+/// does not see a file changed since.
 fn cached_warnings(conn: &str) -> Vec<String> {
-    static SCANNED: Mutex<BTreeMap<u64, Vec<String>>> = Mutex::new(BTreeMap::new());
+    static SCANNED: Scanned = Mutex::new(BTreeMap::new());
+    cached(&SCANNED, conn, malformed_line_warnings)
+}
+
+/// `scan` of `conn`, kept in `scanned` and run once per string. The cache
+/// is keyed by a hash of the string, so it holds no part of it, and only a
+/// string with no password is hashed (no other is scanned).
+fn cached(scanned: &Scanned, conn: &str, scan: impl FnOnce(&str) -> Vec<String>) -> Vec<String> {
     if !reads_password_file(conn.trim()) {
         return Vec::new();
     }
     let mut hasher = DefaultHasher::new();
     conn.trim().hash(&mut hasher);
     let key = hasher.finish();
-    if let Some(warnings) = SCANNED.lock().ok().and_then(|m| m.get(&key).cloned()) {
+    if let Some(warnings) = scanned.lock().ok().and_then(|m| m.get(&key).cloned()) {
         return warnings;
     }
-    let warnings = malformed_line_warnings(conn);
-    if let Ok(mut scanned) = SCANNED.lock() {
+    let warnings = scan(conn);
+    if let Ok(mut scanned) = scanned.lock() {
         scanned.insert(key, warnings.clone());
     }
     warnings
@@ -158,9 +192,10 @@ fn scan_file(path: &Path, lookup: &Lookup<'_>) -> Option<Scan> {
             return None;
         }
     }
-    // The file holds passwords: it is read once into a buffer sized from
+    // The file holds passwords: this read puts it into a buffer sized from
     // its length (it grows only if the file grew since), wiped when
-    // dropped. A read error ends the search, as it ends the driver's.
+    // dropped. (The driver's parse before it read the file too.) A read
+    // error ends the search, as it ends the driver's.
     let capacity = usize::try_from(metadata.len()).unwrap_or(0);
     let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     let _ = file.read_to_end(&mut bytes);
@@ -169,7 +204,11 @@ fn scan_file(path: &Path, lookup: &Lookup<'_>) -> Option<Scan> {
 
 /// Read `bytes` as the driver reads a password file with `read_line`:
 /// line by line, each line with its `\n`, until a line gives a password,
-/// the end, or a line that is not UTF-8.
+/// the end, or a line that is not UTF-8. A line that starts with `#` is a
+/// comment. The driver also strips the line's `\n` and a `\r` before it;
+/// the scan keeps them, which changes no result: they sit in the last
+/// field, which is either the password or a field cut off by the end of
+/// the line, and a line of nothing else is blank either way.
 fn scan(bytes: &[u8], lookup: &Lookup<'_>) -> Scan {
     let mut malformed = Vec::new();
     for (index, raw) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
@@ -178,14 +217,7 @@ fn scan(bytes: &[u8], lookup: &Lookup<'_>) -> Scan {
             break;
         };
         if !line.starts_with('#') {
-            // Kept to mirror the driver; no result depends on it, since a
-            // trailing `\r` or `\n` only sits in the field that runs to the
-            // end of the line.
-            let text = line
-                .strip_suffix('\n')
-                .map(|l| l.strip_suffix('\r').unwrap_or(l))
-                .unwrap_or(line);
-            match line_matches(text, lookup) {
+            match line_matches(line, lookup) {
                 Err(Eol) => malformed.push(number),
                 Ok(true) => {
                     return Scan {
@@ -206,11 +238,13 @@ fn scan(bytes: &[u8], lookup: &Lookup<'_>) -> Scan {
 /// The line ended before its password field.
 struct Eol;
 
-/// Whether `line` gives the password for `lookup`. Its fields are compared
-/// in order and the first that differs ends the comparison, so a line that
-/// is too short is malformed only when the fields before its end match.
+/// Whether `line` gives the password for `lookup`. A blank line gives
+/// none. Its fields are compared in order and the first that differs ends
+/// the comparison, so a line that is too short is malformed only when the
+/// fields before its end match. (The driver checks for `#` here too; the
+/// caller has already skipped such a line.)
 fn line_matches(mut line: &str, lookup: &Lookup<'_>) -> Result<bool, Eol> {
-    if let None | Some('#') = line.trim_end().chars().next() {
+    if line.trim_end().is_empty() {
         return Ok(false);
     }
     for value in [lookup.host, &lookup.port, lookup.database, lookup.username] {
@@ -224,10 +258,12 @@ fn line_matches(mut line: &str, lookup: &Lookup<'_>) -> Result<bool, Eol> {
 
 /// The next field of `line`, up to an unescaped `:`, with `\` escapes
 /// removed; `line` moves past the `:`. A field read to the end of a short
-/// line holds a password, so it is wiped when dropped.
+/// line holds a password, so it is wiped when dropped. (This wipes the
+/// scan's copies only: the driver's parse kept its own, see the module
+/// documentation.)
 fn next_field(line: &mut &str) -> Result<Zeroizing<String>, Eol> {
     // Sized for the rest of the line, so it never grows and leaves no
-    // unwiped copy behind.
+    // unwiped copy of its own behind.
     let mut field = Zeroizing::new(String::with_capacity(line.len()));
     let mut escaping = false;
     for (idx, c) in line.char_indices() {
@@ -276,114 +312,5 @@ pub(crate) fn startup_warning(conn: &str) -> Option<extenddb_storage::config::St
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Lookup, Scan, scan};
-
-    fn lookup() -> Lookup<'static> {
-        Lookup {
-            host: "db.example",
-            port: "5432".to_owned(),
-            database: "catalog",
-            username: "app",
-        }
-    }
-
-    fn scanned(file: &str) -> Scan {
-        scan(file.as_bytes(), &lookup())
-    }
-
-    /// A short line is malformed once its leading fields match up to its
-    /// end, as the driver reads it; a line for another server is skipped
-    /// before it ends.
-    #[test]
-    fn a_short_line_is_malformed_only_when_its_leading_fields_match() {
-        let s = scanned(
-            "db.example:5432:catalog:Zq7pw\n\
-             other.example:5432:catalog:Zq7pw\n\
-             db.example:5432\n\
-             *:*:catalog\n\
-             db.example:6543:catalog:Zq7pw\n",
-        );
-        assert_eq!(
-            s,
-            Scan {
-                malformed: vec![1, 3, 4],
-                found: false
-            }
-        );
-    }
-
-    /// The search ends at the first line that gives a password, so a short
-    /// line after it is not read. (The `#` line fails at its first field
-    /// either way; the comment skip cannot change a result.)
-    #[test]
-    fn the_scan_ends_at_the_line_that_gives_the_password() {
-        let s = scanned(
-            "# comment:with:colons\n\
-             \n\
-             db.example:5432:catalog\n\
-             *:5432:*:app:Zq7pw\n\
-             db.example:5432:catalog:Zq7pw\n",
-        );
-        assert_eq!(
-            s,
-            Scan {
-                malformed: vec![3],
-                found: true
-            }
-        );
-    }
-
-    /// An escaped `:` does not end a field, and an escaped `\` does not
-    /// escape the next `:`.
-    #[test]
-    fn escapes_are_read_as_the_driver_reads_them() {
-        let s = scanned("db.example:5432:catalog:app\\:Zq7pw\r\n");
-        assert_eq!(s.malformed, vec![1]);
-        let s = scanned("db\\.example:5432:catalog:app\\\\:Zq7pw\r\n");
-        assert_eq!(
-            s,
-            Scan {
-                malformed: vec![],
-                found: false
-            }
-        );
-        let s = scanned("db.example:5432:catalog:app:\r\n");
-        assert!(s.found);
-        let s = scanned("db.example:5432:catalog:app\r\n");
-        assert_eq!(s.malformed, vec![1]);
-    }
-
-    /// A line that is not UTF-8 ends the search, as it ends the driver's.
-    #[test]
-    fn a_line_that_is_not_utf8_ends_the_scan() {
-        let file: &[u8] = b"db.example:5432:catalog\n\xff\xfe\ndb.example:5432\n";
-        assert_eq!(scan(file, &lookup()).malformed, vec![1]);
-    }
-
-    /// A file only its owner can read is read, as the driver reads it.
-    #[test]
-    fn a_file_only_its_owner_can_read_is_read() {
-        let dir = std::env::temp_dir().join(format!("pgpass-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pgpass");
-        std::fs::write(&path, "h.example:5432:d:Zq7secret\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let scan = super::scan_file(
-            &path,
-            &Lookup {
-                host: "h.example",
-                port: "5432".to_owned(),
-                database: "d",
-                username: "u",
-            },
-        )
-        .expect("the file is read");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(scan.malformed, vec![1]);
-    }
-}
+#[path = "pgpass_lines_tests.rs"]
+mod tests;
