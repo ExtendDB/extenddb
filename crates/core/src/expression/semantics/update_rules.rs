@@ -17,7 +17,9 @@ use crate::types::AttributeValue;
 /// Validate a parsed update expression against the service's semantic rules,
 /// in the service's order, then reject paths that overlap or conflict.
 ///
-/// Messages carry the `Invalid UpdateExpression:` prefix.
+/// Messages carry the `Invalid UpdateExpression:` prefix. `list_index` is
+/// the first list index of the expression above 2147483647 (see
+/// `check_path_refs`).
 ///
 /// # Errors
 ///
@@ -25,6 +27,7 @@ use crate::types::AttributeValue;
 /// expression breaks in the order described in the module documentation.
 pub fn validate_update_semantics(
     parsed: &ParsedUpdate,
+    list_index: Option<&str>,
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
     let kind = ExpressionKind::Update;
@@ -33,16 +36,16 @@ pub fn validate_update_semantics(
         for action in &parsed.actions[section.actions.clone()] {
             match action {
                 UpdateAction::Set { path, value } => {
-                    check_path_refs(path, maps, kind)?;
-                    walk_set_value(value, maps, false)?;
+                    check_path_refs(path, list_index, maps, kind)?;
+                    walk_set_value(value, list_index, maps, false)?;
                 }
-                UpdateAction::Remove { path } => check_path_refs(path, maps, kind)?,
+                UpdateAction::Remove { path } => check_path_refs(path, list_index, maps, kind)?,
                 UpdateAction::Add { path, value } => {
-                    check_path_refs(path, maps, kind)?;
+                    check_path_refs(path, list_index, maps, kind)?;
                     check_add_delete_value("ADD", value, maps)?;
                 }
                 UpdateAction::Delete { path, value } => {
-                    check_path_refs(path, maps, kind)?;
+                    check_path_refs(path, list_index, maps, kind)?;
                     check_add_delete_value("DELETE", value, maps)?;
                 }
             }
@@ -57,14 +60,19 @@ pub fn validate_update_semantics(
 
 /// Walk a SET value. `nested` is true inside a function's operands or an
 /// arithmetic operand, where `list_append` is refused.
-fn walk_set_value(expr: &Expr, maps: &ExpressionMaps, nested: bool) -> Result<(), DynamoDbError> {
+fn walk_set_value(
+    expr: &Expr,
+    list_index: Option<&str>,
+    maps: &ExpressionMaps,
+    nested: bool,
+) -> Result<(), DynamoDbError> {
     let kind = ExpressionKind::Update;
     match expr {
-        Expr::Path(path) => check_path_refs(path, maps, kind),
+        Expr::Path(path) => check_path_refs(path, list_index, maps, kind),
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Arithmetic { left, op, right } => {
-            walk_set_value(left, maps, true)?;
-            walk_set_value(right, maps, true)?;
+            walk_set_value(left, list_index, maps, true)?;
+            walk_set_value(right, list_index, maps, true)?;
             let symbol = match op {
                 ArithOp::Add => "+",
                 ArithOp::Sub => "-",
@@ -81,7 +89,7 @@ fn walk_set_value(expr: &Expr, maps: &ExpressionMaps, nested: bool) -> Result<()
         }
         Expr::Function { name, args } => {
             for arg in args {
-                walk_set_value(arg, maps, true)?;
+                walk_set_value(arg, list_index, maps, true)?;
             }
             if nested && name == "list_append" {
                 return Err(validation(
