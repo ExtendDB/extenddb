@@ -456,7 +456,10 @@ impl Parser {
             self.count_value_operator();
             self.bump();
             self.require_rhs()?;
-            let right = self.operand_atom()?;
+            self.open_arithmetic += 1;
+            let right = self.operand_atom();
+            self.open_arithmetic -= 1;
+            let right = right?;
             self.note_arithmetic(&left, &right);
             return Ok(Operand::Arith(Box::new(left), op, Box::new(right)));
         }

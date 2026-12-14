@@ -233,11 +233,12 @@ def test_an_unknown_function_comes_before_the_operator_count(dynamodb_client, ta
 #
 # The calls and the `+` and `-` of the SET values are counted apart from the
 # condition's. Measured 2026-11-28 (each statement twice), 2026-11-29,
-# 2026-12-12 (four times for each repeated first operand) and 2026-12-13
+# 2026-12-12 (four times for each repeated first operand), 2026-12-13
 # (each statement twice, both places, on a table that exists and on one that
-# does not). The answer of a sign, of a call with the wrong number of
-# arguments and of arithmetic on a literal, or on a `?` bound to a value, that
-# is not a number depends on where it is written; the rest do not.
+# does not) and 2026-12-14 (four times for a sign on the right of the 301st
+# operator, on both tables). The answer of a sign, of a call with the wrong
+# number of arguments and of arithmetic on a literal, or on a `?` bound to a
+# value, that is not a number depends on where it is written; the rest do not.
 
 
 def _set_count_rows() -> list:
@@ -273,6 +274,8 @@ def _set_count_rows() -> list:
         pytest.param(f"{sets}, y = -a", "pk = 'q'", TOO_MANY_OPERATORS, id="sign last"),
         pytest.param(f"{first_300}, y = -(a + 1)", "pk = 'q'", TOO_MANY_OPERATORS,
                      id="sign round the 301st"),
+        pytest.param(f"{first_300}, y = 'x' + -b", "pk = 'q'",
+                     operands + "-, number of operands: 1", id="sign on the right of the 301st"),
         pytest.param(f"y = if_not_exists(a, 1, 2), {sets}", "pk = 'q'",
                      operands + "if_not_exists, number of operands: 3", id="three operands first"),
         pytest.param(sets, "pk = 'q' AND x < true", operand_type("<", "BOOL"),

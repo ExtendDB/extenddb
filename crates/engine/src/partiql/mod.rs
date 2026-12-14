@@ -744,11 +744,13 @@ mod tests {
     /// type (measured in us-east-1 on 2026-11-24 and 2026-11-28, each
     /// statement twice, with the assignment beside the 301, on 2026-11-29
     /// with it written first and written last, on 2026-12-12 for the
-    /// repeated key, and on 2026-12-13, each statement twice, in both places,
-    /// on a table that exists and on one that does not). The answer of a
-    /// sign, of a call with the wrong number of arguments and of arithmetic
-    /// on a value that is not a number depends on where it is written; the
-    /// rest do not. tests/test_partiql_limits.py sends the same statements.
+    /// repeated key, on 2026-12-13, each statement twice, in both places,
+    /// on a table that exists and on one that does not, and on 2026-12-14
+    /// four times for a sign on the right of the 301st operator). The answer
+    /// of a sign, of a call with the wrong number of arguments and of
+    /// arithmetic on a value that is not a number depends on where it is
+    /// written; the rest do not. tests/test_partiql_limits.py sends the same
+    /// statements.
     fn set_operator_counts() -> Vec<(String, Vec<AttributeValue>, Result<(), String>)> {
         let ops = |n: usize| {
             (0..n)
@@ -802,6 +804,10 @@ mod tests {
             (update(&format!("y = -a, {flat}")), operands("-", 1)),
             (update(&format!("{flat}, y = -a")), count()),
             (update(&format!("{}, y = -(a + 1)", ops(300))), count()),
+            (
+                update(&format!("{}, y = 'x' + -b", ops(300))),
+                operands("-", 1),
+            ),
             (
                 update(&format!("y = if_not_exists(a, 1, 2), {flat}")),
                 operands("if_not_exists", 3),

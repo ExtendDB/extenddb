@@ -54,8 +54,9 @@
 //! nested too deep, a `?` with no parameter, a bag of two types, an empty
 //! bag, a set with a member twice, an empty path component and a repeated
 //! first operand before the count, wherever they are written, and a sign
-//! before the count only when its operand ends before the 301st operator
-//! (2026-11-28, 2026-11-29, 2026-12-12 and 2026-12-13); with 301 SET
+//! before the count only when its operand ends before the 301st operator,
+//! not counting a `+` or `-` whose right operand holds the sign (2026-11-28,
+//! 2026-11-29, 2026-12-12, 2026-12-13 and 2026-12-14); with 301 SET
 //! operators, an ordering comparison of a boolean and an empty bag in the
 //! condition and two SET paths that overlap before the count, and
 //! arithmetic on a string, a boolean, a null, a list, a map or a bag, as a
@@ -216,8 +217,14 @@ impl Parser {
     /// item number rule (see [`Parser::note_set_number`]), and after the
     /// operator count of the SET values when the sign's operand takes them
     /// past it (measured 2026-11-29 and 2026-12-13, see [`Parser::resolve`]).
+    /// A `+` or `-` whose right operand holds the sign is counted before the
+    /// sign is read, and the service reports the sign ahead of it (measured
+    /// 2026-12-14: `'x' + -b` as the 301st operator gets the sign's text), so
+    /// this check does not count it.
     pub(super) fn defer_sign(&mut self, message: &str) {
-        if self.part() == Part::Values && self.value_operators > MAX_OPERATORS {
+        if self.part() == Part::Values
+            && self.value_operators - self.open_arithmetic > MAX_OPERATORS
+        {
             return;
         }
         if self.part() == Part::Values && self.found.values.is_none() {

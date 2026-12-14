@@ -231,6 +231,7 @@ fn parse_attempt_into(
         nesting: Nesting::new(inline),
         operators: 0,
         value_operators: 0,
+        open_arithmetic: 0,
         operator_refusals: 0,
         brackets: Brackets::Refused,
         bracket_groups: None,
@@ -315,6 +316,9 @@ struct Parser {
     /// The operators of the SET values read so far (see
     /// [`Parser::count_value_operator`]).
     value_operators: usize,
+    /// The `+` and `-` whose right operand is being read (see
+    /// [`Parser::defer_sign`]).
+    open_arithmetic: usize,
     /// The operators of the WHERE condition refused so far (see
     /// [`Parser::refuse_condition_operator`]).
     operator_refusals: usize,
