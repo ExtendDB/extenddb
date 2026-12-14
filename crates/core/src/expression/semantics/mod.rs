@@ -46,7 +46,11 @@
 //!   `begins_with` is a string or binary, and the second operand of
 //!   `attribute_type` is a string naming a type;
 //! - a comparison or `BETWEEN` with an ordering operator: a placeholder
-//!   operand is a string, number, or binary.
+//!   operand is a string, number, or binary;
+//! - a `BETWEEN` with two value bounds, after the operand types: the bounds
+//!   are of one type and the lower bound is not above the upper bound
+//!   (measured 2026-12-14: `score BETWEEN :hi AND :lo AND a = a` reports the
+//!   bounds).
 //!
 //! A comparison, `BETWEEN` or `IN` after the operand types, and
 //! `begins_with`, `contains` or `attribute_type` after the operand count,

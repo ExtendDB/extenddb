@@ -523,16 +523,22 @@ fn condition_operand_counts_and_types() {
     assert_eq!(condition_err("attribute_type(pk, :t)", &m), "OK");
 }
 
-// us-east-1, 2026-12-12, each sent twice: a first operand that is a document
-// path repeated among the other operands once each `#name` is resolved, after
-// the operands, their types and the position of a function, in written order.
-// A value, a call, a prefix and a repeat among the other operands are
-// evaluated.
+// us-east-1, 2026-12-12 and 2026-12-14, each sent twice: a first operand that
+// is a document path repeated among the other operands once each `#name` is
+// resolved, after the operands, their types, the operand count and the
+// position of a function, in written order with two BETWEEN value bounds out
+// of order. A value, a call, a prefix and a repeat among the other operands
+// are evaluated.
 #[test]
 fn repeated_first_operand() {
     let m = maps(
         &[("#one", "a"), ("#two", "a"), ("#l", "leaf"), ("#m", "m")],
-        &[(":v", s()), (":t", AttributeValue::Bool(true))],
+        &[
+            (":v", s()),
+            (":t", AttributeValue::Bool(true)),
+            (":hi", AttributeValue::N("9".to_owned())),
+            (":lo", n()),
+        ],
     );
     let repeat = |op: &str, path: &str| {
         format!(
@@ -541,6 +547,14 @@ fn repeated_first_operand() {
     };
     let undefined = format!(
         "{C}An expression attribute value used in expression is not defined; attribute value: :zz"
+    );
+    let count = |function: &str| {
+        format!(
+            "{C}Incorrect number of operands for operator or function; operator or function: {function}, number of operands: 3"
+        )
+    };
+    let order = format!(
+        "{C}The BETWEEN operator requires upper bound to be greater than or equal to lower bound; lower bound operand: AttributeValue: {{N:9}}, upper bound operand: AttributeValue: {{N:1}}"
     );
     for (expr, want) in [
         ("a = a", repeat("=", "[a]")),
@@ -575,6 +589,13 @@ fn repeated_first_operand() {
                 "{C}Incorrect operand type for operator or function; operator or function: BETWEEN, operand type: BOOL"
             ),
         ),
+        ("contains(a, a, a)", count("contains")),
+        ("begins_with(a, a, a)", count("begins_with")),
+        ("attribute_type(a, a, a)", count("attribute_type")),
+        ("score BETWEEN :hi AND :lo AND a = a", order.clone()),
+        ("score BETWEEN :hi AND :lo OR a = a", order.clone()),
+        ("score BETWEEN :hi AND :lo AND b = :zz", order.clone()),
+        ("a = a AND score BETWEEN :hi AND :lo", repeat("=", "[a]")),
         ("size(a) = size(a)", "OK".to_owned()),
         ("contains(:v, :v)", "OK".to_owned()),
         ("b BETWEEN a AND a", "OK".to_owned()),

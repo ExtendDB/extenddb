@@ -5,6 +5,7 @@
 //! documentation in the parent module for the order the service checks them in.
 
 use super::super::ast::Expr;
+use super::super::evaluator::between_bounds_fault;
 use super::super::kind::ExpressionKind;
 use super::super::projection::{render_path, resolve_paths};
 use super::super::resolver::{
@@ -85,6 +86,17 @@ fn walk_condition(
             distinct_first_operand(operator, left, [&**right], maps, kind)
         }
         Expr::Between { operand, low, high } => {
+            // Two value bounds of two types or out of order, in written order
+            // with the other faults of the walk (measured 2026-12-14: `score
+            // BETWEEN :hi AND :lo AND a = a` names the bounds, and `a = a AND
+            // score BETWEEN :hi AND :lo` the repeat). A repeat needs a path
+            // bound, so the two never apply to one node.
+            if let (Expr::Placeholder(lo), Expr::Placeholder(hi)) = (&**low, &**high)
+                && let (Some(lo), Some(hi)) = (maps.values.get(lo), maps.values.get(hi))
+                && let Some(fault) = between_bounds_fault(lo, hi, None, None)
+            {
+                return Err(validation(kind, &fault));
+            }
             distinct_first_operand("BETWEEN", operand, [&**low, &**high], maps, kind)
         }
         Expr::In { operand, list } => distinct_first_operand("IN", operand, list, maps, kind),
