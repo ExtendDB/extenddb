@@ -78,12 +78,13 @@ async function main() {
   const integrity = `sha512-${crypto.createHash("sha512").update(tarball).digest("base64")}`;
   const metadata = `/@extenddb%2f${process.platform}-${process.arch}/${version}`;
   const requests = [];
+  let served = tarball;
   const registry = http.createServer((req, res) => {
     requests.push(req.url);
     if (req.url === metadata) {
       res.end(JSON.stringify({ dist: { tarball: `http://${req.headers.host}/package.tgz`, integrity } }));
     } else if (req.url === "/package.tgz") {
-      res.end(tarball);
+      res.end(served);
     } else {
       res.writeHead(404).end();
     }
@@ -170,6 +171,15 @@ async function main() {
       new RegExp(`^::stop-commands::(\\S+)\\n[\\s\\S]*127\\.0\\.0\\.1:${outputs.port}[\\s\\S]*\\n::\\1::\\n::endgroup::$`, "m"),
       "post.js must print the server's log between stop-commands lines"
     );
+
+    // A package whose sha512 is not the one that the registry gives starts nothing.
+    served = Buffer.from(tarball);
+    served[served.length - 1] ^= 1;
+    fs.writeFileSync(files.GITHUB_STATE, "");
+    const refused = await run(["-e", `${viaStandIn} require(${JSON.stringify(path.join(ACTION, "main.js"))});`], env);
+    assert.strictEqual(refused.code, 1, "main.js must refuse a package with another sha512");
+    assert.match(refused.stdout, /^::error::\S+ has sha512-\S+, and the registry gives sha512-/m);
+    assert.strictEqual(fs.readFileSync(files.GITHUB_STATE, "utf8"), "", "a refused package must start no server");
   } finally {
     // Kill the server by its pid only while it answers: the system can give
     // the pid of an exited server to another process.
