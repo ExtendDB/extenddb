@@ -629,3 +629,11 @@ fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
         "Invalid returning clause"
     );
 }
+
+#[test]
+fn a_bare_count_star_is_an_unsupported_call_agg() {
+    for sql in ["count(*)", "COUNT( * )", "count(*);"] {
+        assert_eq!(err(sql), "Unsupported operation: CallAgg", "{sql}");
+    }
+    assert_eq!(err("count(* )x"), wf("Unexpected term"));
+}

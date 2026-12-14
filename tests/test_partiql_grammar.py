@@ -755,6 +755,7 @@ CHECK = "EXISTS can only be used in ExecuteTransaction write requests."
         ("x IS VARCHAR(10)", "Unsupported operation: IsType"),
         ("x IS TIME WITH TIME ZONE", "Unsupported operation: IsType"),
         ("'a' IS STRING", "Unsupported operation: IsType"),
+        ("count(*)", "Unsupported operation: CallAgg"),
     ],
 )
 def test_a_bare_expression_is_refused_by_what_it_is(dynamodb_client, statement, message):
