@@ -317,8 +317,9 @@ impl DynamoDbError {
     /// - `ValidationException` → `com.amazon.coral.validate#`
     /// - Infrastructure/auth errors → `com.amazon.coral.service#`
     ///   (`SerializationException`, `UnknownOperationException`,
+    ///   `InvalidQueryStringException`,
     ///   `MissingAuthenticationToken`, `IncompleteSignature`,
-    ///   `InvalidSignatureException`, `InvalidQueryStringException`)
+    ///   `InvalidSignatureException`)
     /// - `ExpiredIteratorException`, `TrimmedDataAccessException` →
     ///   `com.amazonaws.dynamodb.streams.v20120810#` (the expiry measured
     ///   2026-10-22, quoted in `stream_errors_use_the_streams_namespace`; the
@@ -332,10 +333,10 @@ impl DynamoDbError {
             Self::ValidationException(_) => "com.amazon.coral.validate#",
             Self::SerializationException(_)
             | Self::UnknownOperationException(_)
+            | Self::InvalidQueryStringException(_)
             | Self::MissingAuthenticationToken(_)
             | Self::IncompleteSignature(_)
-            | Self::InvalidSignatureException(_)
-            | Self::InvalidQueryStringException(_) => "com.amazon.coral.service#",
+            | Self::InvalidSignatureException(_) => "com.amazon.coral.service#",
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
                 "com.amazonaws.dynamodb.streams.v20120810#"
             }
