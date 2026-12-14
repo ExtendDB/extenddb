@@ -89,7 +89,7 @@ pub trait PartiqlExecutor {
 impl PartiqlExecutor for OperationContext {
     async fn execute_statement(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
         let ctx = &translation_context(self);
-        check_request_parameter_types([body.get("Parameters")])?;
+        check_member_types(&body)?;
         request_checks::check_execute_statement(&body)?;
         check_parameters(body.get("Parameters")).map_err(DynamoDbError::ValidationException)?;
         let req = SingleRequest::from_body(&body)?;
@@ -340,6 +340,35 @@ pub(crate) fn check_request_parameter_types<'a>(
     for list in lists {
         if let Some(Value::Array(parameters)) = list {
             check_parameter_types(parameters).map_err(crate::serialization_exception)?;
+        }
+    }
+    Ok(())
+}
+
+/// The JSON types of an `ExecuteStatement`'s `Parameters`, `Limit` and
+/// `NextToken`, checked in the order the request writes them: the service
+/// reports the first member of the wrong type (measured 2026-11-20). The
+/// request body keeps its members in the client's order (see
+/// `extenddb-server`'s `serde_json` features).
+///
+/// # Errors
+///
+/// The `SerializationException` of the first member of the wrong type.
+fn check_member_types(body: &Value) -> Result<(), DynamoDbError> {
+    let Some(members) = body.as_object() else {
+        return Ok(());
+    };
+    for (name, value) in members {
+        match name.as_str() {
+            "Parameters" => check_request_parameter_types([Some(value)])?,
+            "Limit" => drop(crate::int32_member::read(Some(value))?),
+            // Only a number is measured; the other JSON types are not.
+            "NextToken" if value.is_number() => {
+                return Err(DynamoDbError::SerializationException(
+                    "NUMBER_VALUE cannot be converted to String".to_owned(),
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -619,6 +648,41 @@ mod tests {
         let body = serde_json::json!({ "Parameters": [{"SS": []}, {"X": 1}, {"S": null}] });
         assert!(check_request_parameter_types([body.get("Parameters")]).is_ok());
         assert!(check_request_parameter_types(member_parameters(None)).is_ok());
+    }
+
+    #[test]
+    fn the_first_member_of_the_wrong_json_type_in_written_order_is_refused() {
+        // (measured 2026-11-20)
+        let first = |json: &str| match check_member_types(&serde_json::from_str(json).unwrap()) {
+            Err(DynamoDbError::SerializationException(m)) => m,
+            other => panic!("expected a SerializationException, got {other:?}"),
+        };
+        assert_eq!(
+            first(r#"{"Limit": "2", "Parameters": [1]}"#),
+            "STRING_VALUE cannot be converted to Integer"
+        );
+        // The `Parameters` text itself is #884's.
+        assert_ne!(
+            first(r#"{"Parameters": [1], "Limit": "2"}"#),
+            "STRING_VALUE cannot be converted to Integer"
+        );
+        assert_eq!(
+            first(r#"{"Limit": true, "Parameters": [{"S": 1}]}"#),
+            "TRUE_VALUE cannot be converted to Integer"
+        );
+        assert_eq!(
+            first(r#"{"NextToken": 5, "Limit": "2"}"#),
+            "NUMBER_VALUE cannot be converted to String"
+        );
+        assert_eq!(
+            first(r#"{"Limit": "2", "NextToken": 5}"#),
+            "STRING_VALUE cannot be converted to Integer"
+        );
+        assert_eq!(
+            first(r#"{"NextToken": 5}"#),
+            "NUMBER_VALUE cannot be converted to String"
+        );
+        assert!(check_member_types(&serde_json::json!({"NextToken": "t"})).is_ok());
     }
 
     #[test]
