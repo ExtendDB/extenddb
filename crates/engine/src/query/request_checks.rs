@@ -130,16 +130,26 @@ pub(super) fn check_request(
             (Some(expr), Some(fmaps))
         } else {
             match input.filter_expression.as_deref() {
-                Some(expr) => (
-                    Some(crate::expression_helpers::parse_condition_checked(
+                Some(expr) => {
+                    let filter = crate::expression_helpers::parse_condition_checked(
                         expr,
                         &maps,
                         limits,
                         false,
                         ExpressionKind::Filter,
-                    )?),
-                    None,
-                ),
+                    )?;
+                    // The operator count of a FilterExpression comes after its
+                    // references and operand types, and before the unused
+                    // placeholder check (measured 2026-10-25 and 2026-11-19).
+                    // A legacy QueryFilter of 160 conditions is accepted
+                    // (measured 2026-10-25), so it is not counted.
+                    extenddb_core::expression::validate_operator_count(
+                        &filter,
+                        ExpressionKind::Filter,
+                        limits.max_expression_operators,
+                    )?;
+                    (Some(filter), None)
+                }
                 None => (None, None),
             }
         };
@@ -187,7 +197,7 @@ pub(super) fn check_request(
     // Compile once: resolves #names and rejects overlapping paths. Overlap
     // rejection is scoped to a user-supplied ProjectionExpression.
     let compiled_projection = match projection {
-        Some(ref paths) => {
+        Some((ref paths, ref list_index)) => {
             let mut names = maps.names.clone();
             for (k, v) in &extra_proj_names {
                 let stripped = k.strip_prefix('#').unwrap_or(k);
@@ -196,6 +206,7 @@ pub(super) fn check_request(
             let proj_maps = ExpressionMaps::new(names, HashMap::new());
             Some(Projection::compile(
                 paths,
+                list_index.as_deref(),
                 &proj_maps,
                 input.projection_expression.is_some(),
             )?)
@@ -212,7 +223,7 @@ pub(super) fn check_request(
         let (mut kc_names, kc_values) =
             key_condition_refs(input.key_condition_expression.as_deref(), limits);
         // Collect #name refs from projection paths
-        if let Some(ref proj) = projection {
+        if let Some((ref proj, _)) = projection {
             for path in proj {
                 for el in path {
                     if let PathElement::Attribute(name) = el
@@ -234,7 +245,7 @@ pub(super) fn check_request(
     }
     select_check?;
     let projection_roots = match projection {
-        Some(ref paths) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
+        Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
         None => Vec::new(),
     };
     Ok(CheckedRequest {

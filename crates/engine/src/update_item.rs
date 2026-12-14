@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    ExpressionMaps, PathElement, UpdateAction, expression_paths,
+    ExpressionKind, ExpressionMaps, PathElement, UpdateAction, expression_paths,
     refuse_operand_path_into_index_key, refuse_write_path_into_key, update_operand_paths,
     update_paths,
 };
@@ -155,8 +155,20 @@ pub(crate) async fn handle_update_item_with(
         Some(merged)
     };
 
-    // An empty ConditionExpression comes next (see `expression_helpers::empty`).
-    crate::expression_helpers::empty::refuse_empty_update_condition(&input)?;
+    // The numbers of ExpressionAttributeValues, nested ones included, come
+    // ahead of an empty ConditionExpression (measured 2026-12-09), the
+    // parameter usage checks, the expressions, the undefined and unused names
+    // and values, and the table lookup (measured 2026-11-23 on a table that
+    // does not exist).
+    extenddb_core::validation::number::operations::update_item_values(&input)?;
+
+    // An empty ConditionExpression comes next, with the single-item prefix.
+    // PutItem and DeleteItem leave it to `resolve_condition`.
+    crate::expression_helpers::empty::refuse_empty_expression(
+        input.condition_expression.as_deref(),
+        ExpressionKind::Condition,
+    )
+    .map_err(single_item_write_prefix)?;
     let has_expr = has_update_expr || has_condition;
     // The single-item write APIs name no expression in the values message and
     // wrap every expression-stage error in `1 validation error detected: `.

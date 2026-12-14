@@ -69,7 +69,32 @@ pub async fn handle_transact_write_items(
     // before authorization.
     request_limits::check_transact_count(input.transact_items.len(), "TransactWriteItem")?;
 
-    // Validate each item has exactly one operation
+    // The client request token's length is checked after the item count and
+    // the enum members read during deserialization, and ahead of the table
+    // names, the one-operation check and each item's own checks (measured
+    // 2026-10-27: a 37-character token is reported ahead of a missing table,
+    // a condition syntax error and a malformed key number; measured
+    // 2026-11-11: ahead of an attribute name over the size limit and a
+    // number the service cannot read; measured 2026-12-03: ahead of a table
+    // name of 2 characters and an action with two members). DynamoDB checks
+    // it ahead of the count and the enum members too, and lists it with a
+    // count fault or a table name over 1024 characters in one message
+    // (measured 2026-11-24 and 2026-12-03).
+    if let Some(ref token) = input.client_request_token {
+        validate_client_request_token(token)?;
+    }
+
+    // A table name of a bad length comes ahead of an action with two members,
+    // an attribute name over the size limit and an `ExpressionAttributeNames`
+    // value over it (measured 2026-12-03). The same call refuses an action
+    // with no operation, after a name over 1024 characters and ahead of the
+    // other name faults (measured 2026-12-07).
+    extenddb_core::validation::table_name_length::validate_transact_write_names(
+        &input.transact_items,
+        &ctx.limits,
+    )?;
+
+    // An action with two or more operations.
     for (i, twi) in input.transact_items.iter().enumerate() {
         let count = [
             twi.condition_check.is_some(),
@@ -80,23 +105,11 @@ pub async fn handle_transact_write_items(
         .iter()
         .filter(|&&b| b)
         .count();
-        if count != 1 {
+        if count > 1 {
             return Err(DynamoDbError::ValidationException(format!(
                 "TransactItems[{i}] must contain exactly one of ConditionCheck, Put, Delete, or Update"
             )));
         }
-    }
-
-    // The client request token's length is checked after the item count,
-    // the one-operation check above and the enum members read during
-    // deserialization, and ahead of each item's own checks (measured
-    // 2026-10-27: a 37-character token is reported ahead of a missing table,
-    // a condition syntax error and a malformed key number; measured
-    // 2026-11-11: ahead of an attribute name over the size limit and a
-    // number the service cannot read). DynamoDB checks it ahead of all three,
-    // and lists it with a count fault in one message (measured 2026-11-24).
-    if let Some(ref token) = input.client_request_token {
-        validate_client_request_token(token)?;
     }
 
     // Validation runs in the order the service applies it, each phase over
