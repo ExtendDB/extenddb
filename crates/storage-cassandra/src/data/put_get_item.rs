@@ -376,8 +376,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
-            held.release().await;
+            self.release_taken_ttl_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {
@@ -485,8 +485,8 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
-            held.release().await;
+            self.release_taken_ttl_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {

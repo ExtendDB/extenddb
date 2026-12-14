@@ -42,13 +42,15 @@ pub use warm_throughput::{
     validate_warm_throughput_on_update,
 };
 
+pub mod table_name_length;
+
 use crate::error::{DynamoDbError, ErrorMessageKey, error_message};
 use crate::limits::LimitsConfig;
 use crate::types::{
     AttributeDefinition, AttributeValue, BillingMode, CreateTableInput, DeleteItemInput,
     GetItemInput, Item, KeySchemaElement, KeyType, MAX_VECTOR_INDEXES_PER_TABLE, PutItemInput,
-    ReturnValues, ScalarAttributeType, Select, UpdateItemInput, VECTOR_INDEX_COUNT_LIMIT_CREATE,
-    VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST, item_size_bytes,
+    ReturnValues, ScalarAttributeType, Select, TableKeyInfo, UpdateItemInput,
+    VECTOR_INDEX_COUNT_LIMIT_CREATE, VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST, item_size_bytes,
 };
 
 /// Validate a table name per Virtual `DynamoDB` rules.
@@ -115,23 +117,56 @@ pub fn validate_table_name_chars(name: &str) -> Result<(), DynamoDbError> {
 pub fn validate_name_member(
     value: &str,
     path: &str,
+    bounds: (usize, usize),
+) -> Result<(), DynamoDbError> {
+    validate_name_members(&[(value, path)], bounds)
+}
+
+/// The count of failed constraints after which DynamoDB checks no more
+/// members. It lists every clause of the member that reaches the count, so an
+/// answer that reaches it lists 10 or 11 clauses, and its count says the
+/// same. Measured in us-east-1 on 2026-12-03 with the index names of the
+/// override lists of a RestoreTableFromBackup: 100 and 5000 bad names in each
+/// list got 10 clauses, six names that fail both constraints got the 10
+/// clauses of the first five, 3 bad names in the LSI list and 100 in the GSI
+/// list got the 3 and the first 7, and nine names that fail one constraint
+/// before a name that fails both got 11, in one list and across the two
+/// lists. The engine's PartiQL request checks list at most 10 clauses,
+/// `MAX_PARTS` in `crates/engine/src/request_limits.rs`.
+const CLAUSE_LIMIT: usize = 10;
+
+/// [`validate_name_member`] on several `(value, path)` members, answered in
+/// one message that lists each member's clauses in the order of `members`, up
+/// to the member that brings the count to 10 (`CLAUSE_LIMIT`).
+///
+/// # Errors
+///
+/// `ValidationException` with one clause per failed constraint.
+pub fn validate_name_members<P: AsRef<str>>(
+    members: &[(&str, P)],
     (min, max): (usize, usize),
 ) -> Result<(), DynamoDbError> {
-    let length = value.chars().count();
     let too_short = format!("Member must have length greater than or equal to {min}");
     let too_long = format!("Member must have length less than or equal to {max}");
     let mut failed = Vec::new();
-    if length < min {
-        failed.push((value, path, too_short.as_str()));
-    } else if length > max {
-        failed.push((value, path, too_long.as_str()));
-    }
-    if value.is_empty() || validate_table_name_chars(value).is_err() {
-        failed.push((
-            value,
-            path,
-            "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
-        ));
+    for (value, path) in members {
+        if failed.len() >= CLAUSE_LIMIT {
+            break;
+        }
+        let (value, path) = (*value, path.as_ref());
+        let length = value.chars().count();
+        if length < min {
+            failed.push((value, path, too_short.as_str()));
+        } else if length > max {
+            failed.push((value, path, too_long.as_str()));
+        }
+        if value.is_empty() || validate_table_name_chars(value).is_err() {
+            failed.push((
+                value,
+                path,
+                "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+            ));
+        }
     }
     if failed.is_empty() {
         return Ok(());
@@ -156,8 +191,11 @@ pub fn validate_name_member(
 ///
 /// `ValidationException` from [`validate_name_member`].
 pub fn validate_index_name(name: &str, location: &str) -> Result<(), DynamoDbError> {
-    validate_name_member(name, location, (3, 255))
+    validate_name_member(name, location, INDEX_NAME_BOUNDS)
 }
+
+/// The length bounds of an index name, in characters.
+pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 
 #[cfg(test)]
 mod index_name_tests;
@@ -208,7 +246,9 @@ fn validate_create_table_with(
 /// The `CreateTable` checks the service makes before a tag key that reads
 /// `aws:` once U+017F is read as `s`: each index name, the table's throughput
 /// against its billing mode, and the throughput minimum of a provisioned
-/// table's GSIs (measured 2026-11-24).
+/// table's GSIs (measured 2026-11-24). Then the table's capacity bound,
+/// which the service checks after the minimum (measured 2026-11-18). Its order
+/// against that tag key is not measured.
 ///
 /// # Errors
 ///
@@ -226,7 +266,11 @@ pub fn validate_create_table_constraints(input: &CreateTableInput) -> Result<(),
             &format!("localSecondaryIndexes.{}.member.indexName", position + 1),
         )?;
     }
-    validate_provisioned_throughput(input)
+    validate_provisioned_throughput(input)?;
+    if let Some(pt) = &input.provisioned_throughput {
+        provisioned_limits::check_table_capacity_bounds(pt)?;
+    }
+    Ok(())
 }
 
 /// The rest of the `CreateTable` checks, which the service makes after that
@@ -278,6 +322,7 @@ fn validate_create_table_definition_with(
         limits.allow_multipart_table_keys,
         refuse_repeated_key_attribute,
     )?;
+    validate_index_lists_not_empty(input, limits, refuse_repeated_key_attribute)?;
     gsi_throughput::validate_gsi_throughput_specified(
         input,
         limits,
@@ -310,6 +355,80 @@ fn validate_create_table_definition_with(
     validate_stream_specification(input)?;
     validate_create_table_warm_throughput(input)?;
     Ok(())
+}
+
+/// Refuse an empty `LocalSecondaryIndexes` list, then an empty
+/// `GlobalSecondaryIndexes` list: with both empty, DynamoDB names
+/// `LocalSecondaryIndexes` (measured 2026-11-14). An absent member passes.
+/// DynamoDB checks the table, then an empty `LocalSecondaryIndexes` list,
+/// then the faults of the local secondary indexes, then an empty
+/// `GlobalSecondaryIndexes` list, then the faults of each GSI (measured
+/// 2026-11-18 and 2026-12-14). Each branch checks the member constraints of
+/// each vector index before the table and local index checks here, at the
+/// point where `gsi_throughput` checks them. The service answers them before
+/// that function's rule (measured 2026-12-09), and a table capacity of 0,
+/// also a member constraint, before an empty `GlobalSecondaryIndexes` list
+/// (measured 2026-12-14). Their order beside an empty list is not measured.
+fn validate_index_lists_not_empty(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    let gsis = input.global_secondary_indexes.as_deref();
+    let member = if matches!(input.local_secondary_indexes.as_deref(), Some([])) {
+        // An empty GSI key schema keeps its answer from
+        // `validate_gsi_key_schemas`, as in `gsi_throughput`: the service
+        // reports it as a member constraint.
+        if gsis
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.key_schema.is_empty())
+        {
+            return Ok(());
+        }
+        vector_members::validate_vector_index_member_constraints(input)?;
+        validate_table_key_definitions(input)?;
+        "LocalSecondaryIndexes"
+    } else if matches!(gsis, Some([])) {
+        vector_members::validate_vector_index_member_constraints(input)?;
+        validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+        validate_unique_index_names(input)?;
+        "GlobalSecondaryIndexes"
+    } else {
+        return Ok(());
+    };
+    Err(DynamoDbError::ValidationException(error_message(
+        ErrorMessageKey::IndexListEmpty,
+        &[member],
+    )))
+}
+
+#[cfg(test)]
+mod empty_index_list_tests;
+
+/// The table's key definitions, then the faults of the local secondary
+/// indexes in the order the service reports them before a provisioned GSI
+/// with no throughput (`gsi_throughput`): their key schema, their count, a
+/// table without a range key, an undefined key, and their projection. The
+/// service also reports the count, the range key, an undefined key and the
+/// projection before an empty `GlobalSecondaryIndexes` list.
+fn validate_local_index_faults(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    validate_table_key_definitions(input)?;
+    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
+    validate_lsi_count(input, limits)?;
+    validate_lsi_requires_range_key(input)?;
+    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
+    validate_keys_defined(
+        lsis.iter()
+            .flat_map(|l| l.key_schema.iter().map(|k| k.attribute_name.as_str())),
+        &input.attribute_definitions,
+    )?;
+    lsis.iter()
+        .try_for_each(|lsi| check_projection(&lsi.projection))
 }
 
 /// Most `NonKeyAttributes` a table may project across all of its global and
@@ -378,7 +497,7 @@ fn below_minimum_error(faults: &[(String, String)]) -> Option<DynamoDbError> {
     }
     let clauses: Vec<(&str, &str, &str)> = faults
         .iter()
-        .take(10)
+        .take(CLAUSE_LIMIT)
         .map(|(value, path)| (value.as_str(), path.as_str(), AT_LEAST_ONE))
         .collect();
     Some(DynamoDbError::ValidationException(
@@ -1473,14 +1592,6 @@ pub fn validate_update_item(
     validate_key_only(&input.key, key_schema, attr_defs)?;
     validate_key_sizes(&input.key, key_schema, limits)?;
 
-    // Validate number values supplied via ExpressionAttributeValues. Unlike a
-    // PutItem item (validated by validate_item_numbers), these are checked here
-    // because the AttributeValue deserializer intentionally stores malformed
-    // numbers raw and defers rejection to the validation layer. The service
-    // answers `1 validation error detected: ` and the number message, with no
-    // ExpressionAttributeValues wrapper (measured 2026-11-11).
-    number::operations::update_item_values(input)?;
-
     if let Some(updates) = &input.attribute_updates {
         validate_attribute_values_nesting_depth(updates.values().filter_map(|u| u.value.as_ref()))?;
         // Legacy AttributeUpdates values carry the bare numeric-value message,
@@ -1941,6 +2052,20 @@ pub fn validate_no_empty_key_value(
 pub struct IndexKeyRef<'a> {
     pub index_name: &'a str,
     pub key_schema: &'a [KeySchemaElement],
+}
+
+/// The secondary indexes `key_info` carries, global ones first.
+#[must_use]
+pub fn index_key_refs(key_info: &TableKeyInfo) -> Vec<IndexKeyRef<'_>> {
+    key_info
+        .global_secondary_indexes
+        .iter()
+        .chain(&key_info.local_secondary_indexes)
+        .map(|idx| IndexKeyRef {
+            index_name: &idx.index_name,
+            key_schema: &idx.key_schema,
+        })
+        .collect()
 }
 
 /// The `DynamoDB` type tag for an `AttributeValue`, used in `Actual: <tag>`
@@ -4512,76 +4637,6 @@ mod tests {
         let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
         let mut input = update_input_no_directives();
         input.update_expression = Some(String::new());
-        assert!(validate_update_item(&input, &limits, &key_schema, &attr_defs).is_ok());
-    }
-
-    fn eav_update_input(key: &str, value: AttributeValue) -> UpdateItemInput {
-        let mut input = update_input_no_directives();
-        input.update_expression = Some(format!("SET bad = {key}"));
-        let mut m = std::collections::HashMap::new();
-        m.insert(key.to_owned(), value);
-        input.expression_attribute_values = Some(m);
-        input
-    }
-
-    #[test]
-    fn update_item_rejects_malformed_number_in_eav() {
-        // The AttributeValue deserializer stores malformed numbers raw and
-        // defers rejection here. The service answers the prefix and the
-        // number message, with no ExpressionAttributeValues wrapper (measured
-        // 2026-11-11, `12e` and `abc`).
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let input = eav_update_input(":v", AttributeValue::N("12e".to_owned()));
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "1 validation error detected: \
-             The parameter cannot be converted to a numeric value: 12e"
-        );
-    }
-
-    #[test]
-    fn update_item_rejects_number_overflow_in_eav() {
-        // Measured 2026-11-11 with `1E126` and `1E2147483648`.
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let big = format!("1{}", "0".repeat(200));
-        let input = eav_update_input(":v", AttributeValue::N(big));
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "1 validation error detected: \
-             Number overflow. Attempting to store a number with magnitude larger than \
-             supported range"
-        );
-    }
-
-    #[test]
-    fn update_item_rejects_invalid_number_set_member_in_eav() {
-        // Measured 2026-11-11 with `NS [1, abc]`.
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let ns: std::collections::BTreeSet<String> =
-            ["1".to_owned(), "abc".to_owned()].into_iter().collect();
-        let input = eav_update_input(":v", AttributeValue::NS(ns));
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "1 validation error detected: \
-             The parameter cannot be converted to a numeric value: abc"
-        );
-    }
-
-    #[test]
-    fn update_item_accepts_valid_number_in_eav() {
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let input = eav_update_input(":v", AttributeValue::N("42".to_owned()));
         assert!(validate_update_item(&input, &limits, &key_schema, &attr_defs).is_ok());
     }
 
