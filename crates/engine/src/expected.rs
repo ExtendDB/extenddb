@@ -534,10 +534,10 @@ mod tests {
     }
 
     /// A field fault in entry `z` gets the answer it gets alone when entry `a`
-    /// holds a value nested 33 levels (measured 2026-12-14 on PutItem,
-    /// UpdateItem and DeleteItem, each request twice). The service also
-    /// answers `{"Exists": true}` with no `Value` first, which ExtendDB does
-    /// not refuse (#1077).
+    /// holds a value nested 33 levels (measured 2026-12-14 on `PutItem`,
+    /// `UpdateItem` and `DeleteItem`, each request twice). The service also
+    /// answers `{"Exists": true}` with no `Value` first, which the engine
+    /// does not refuse (#1077).
     #[test]
     fn a_field_fault_comes_ahead_of_a_deep_value_in_another_entry() {
         let mut deep = s("leaf");
