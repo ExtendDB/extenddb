@@ -408,7 +408,14 @@ impl Parser {
         }
         // A length or precision in parentheses, and the time zone of a time,
         // are read and do not change the type (measured 2026-11-02:
-        // `IS VARCHAR(10)` and `IS TIME WITH TIME ZONE` parse).
+        // `IS VARCHAR(10)` and `IS TIME WITH TIME ZONE` parse). A timestamp
+        // takes neither: its `WITH` is left for `trailing_error` and its
+        // parentheses are refused (measured 2026-11-16).
+        if matches!(ty, TypeName::Timestamp) && matches!(self.peek().kind, TokenKind::LParen) {
+            return Err(ParseError::well_formed(
+                "is type argument timestamp must have arity of 0..0",
+            ));
+        }
         if self.eat(&TokenKind::LParen) {
             loop {
                 if !matches!(self.peek().kind, TokenKind::Number(_)) {
@@ -423,7 +430,7 @@ impl Parser {
                 return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
             }
         }
-        if matches!(ty, TypeName::Time | TypeName::Timestamp)
+        if matches!(ty, TypeName::Time)
             && self.eat_keyword("WITH")
             && !(self.eat_keyword("TIME") && self.eat_keyword("ZONE"))
         {
