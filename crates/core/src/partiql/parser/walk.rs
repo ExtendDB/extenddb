@@ -163,7 +163,7 @@ pub(super) struct Findings {
     /// service reports that refusal, so no repeat is kept after it (see
     /// `Parser::refuse_repeated_first_operand`).
     pub(super) ordering_fault_first: bool,
-    /// In a member of an ExecuteTransaction request, the refusal of the
+    /// In a member of an `ExecuteTransaction` request, the refusal of the
     /// first call with a fault of its own found where a repeat could be (see
     /// `Parser::call_fault`). It is reported where a repeat is.
     pub(super) call_fault: Option<String>,

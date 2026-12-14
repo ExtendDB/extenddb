@@ -192,14 +192,14 @@ impl Parser {
     /// a document path, or a second operand of `begins_with` or
     /// `attribute_type`, a literal or a parameter, that the function refuses.
     ///
-    /// In a member of an ExecuteTransaction request the fault is the
+    /// In a member of an `ExecuteTransaction` request the fault is the
     /// statement's refusal, without the prefix that names an expression, and
     /// the transaction names the member's position for it (measured
     /// 2026-12-14: an UPDATE member with `b = attribute_exists(1)` alone,
     /// with `b = contains(a, a)` after the call, or followed by a member with
     /// `b = contains(a, a)`, and one with `begins_with(c, 1)` followed by
     /// that member, are each refused for the call in
-    /// `TransactStatements[0]`). ExecuteStatement and BatchExecuteStatement
+    /// `TransactStatements[0]`). `ExecuteStatement` and `BatchExecuteStatement`
     /// leave the fault to the checks of the condition.
     fn call_fault(&mut self, name: &str, args: &[&Operand]) -> bool {
         if !forms::CONDITION_FUNCTIONS.contains(&name) {

@@ -296,7 +296,7 @@ struct Parser {
     refuse_exists: bool,
     /// Whether a call with a fault of its own in the WHERE condition is the
     /// statement's refusal (see `Parser::call_fault`): for a member of an
-    /// ExecuteTransaction request, which [`parse_for_request`] parses.
+    /// `ExecuteTransaction` request, which [`parse_for_request`] parses.
     refuse_call_faults: bool,
     /// The refusals found in a statement that is still being read (an alias,
     /// a refused `FROM` path). They are reported only once the statement
