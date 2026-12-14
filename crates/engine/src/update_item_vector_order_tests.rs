@@ -63,7 +63,7 @@ async fn table(ctx: &OperationContext) {
             "extra": {"S": "x"}
         }
     });
-    crate::handle_put_item(item, ctx).await.expect("PutItem");
+    let _ = crate::handle_put_item(item, ctx).await.expect("PutItem");
 }
 
 fn deep(levels: usize) -> Value {
