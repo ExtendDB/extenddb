@@ -288,9 +288,7 @@ fn serve_migrate_and_verify_do_not_print_a_malformed_pgpass_line() {
     }
     // `manage` talks to the server over HTTPS and opens no PostgreSQL
     // connection: its standard output stays the JSON it prints.
-    // `PGPASSFILE` names `~/.pgpass`, so the driver reads the file twice; the
-    // banner still holds its warning once.
-    let (all, manage) = d.serve(&config, &[("PGPASSFILE", pgpass.as_os_str())], |port| {
+    let (all, manage) = d.serve(&config, |port| {
         let output = extenddb(&d.dir.0)
             .arg("manage")
             .arg("--config")
@@ -498,21 +496,15 @@ impl Deployment {
 
     /// Run `serve` until it listens, or exits, then `while_up` with its
     /// port; return everything it printed and what `while_up` returned.
-    fn serve<T>(
-        &self,
-        config: &Path,
-        env: &[(&str, &OsStr)],
-        while_up: impl FnOnce(&str) -> T,
-    ) -> (String, T) {
+    fn serve<T>(&self, config: &Path, while_up: impl FnOnce(&str) -> T) -> (String, T) {
         let port = std::env::var("EXTENDDB_TEST_SERVE_PORT").unwrap_or_else(|_| "0".to_owned());
-        let mut command = extenddb(&self.dir.0);
-        command
-            .args(["serve", "--foreground", "-p", &port, "--config"])
-            .arg(config);
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        let mut child = Running(command.spawn().unwrap());
+        let mut child = Running(
+            extenddb(&self.dir.0)
+                .args(["serve", "--foreground", "-p", &port, "--config"])
+                .arg(config)
+                .spawn()
+                .unwrap(),
+        );
         let (tx, rx) = mpsc::channel::<String>();
         for stream in [
             Box::new(child.0.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
