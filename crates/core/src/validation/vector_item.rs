@@ -56,6 +56,25 @@ pub fn validate_vector_write(
     validate_vector_write_changed(item, &EMPTY, vector_indexes, attribute_definitions)
 }
 
+/// Like [`validate_vector_write`], but additionally enforces DynamoDB's exact
+/// inclusive decimal bound `[-3.4028235E38, 3.4028235E38]` on vector components
+/// for operations that apply that bound (`PutItem`, `TransactWriteItems` `Put`,
+/// and whole-attribute `SET emb = ...` in `UpdateItem` and `TransactWriteItems`
+/// `Update`).
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` when a present vector attribute
+/// violates dimensions, types, size limits, or `[-3.4028235E38, 3.4028235E38]`.
+pub fn validate_vector_write_strict(
+    item: &Item,
+    vector_indexes: &[VectorIndexKeyInfo],
+    attribute_definitions: &[AttributeDefinition],
+) -> Result<(), DynamoDbError> {
+    static EMPTY: std::sync::LazyLock<Item> = std::sync::LazyLock::new(Item::new);
+    validate_vector_write_with_bound(item, &EMPTY, vector_indexes, attribute_definitions, true)
+}
+
 /// Validate only the vector-relevant attributes whose value CHANGED relative
 /// to `before`.
 ///
@@ -81,11 +100,21 @@ pub fn validate_vector_write_changed(
     vector_indexes: &[VectorIndexKeyInfo],
     attribute_definitions: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
+    validate_vector_write_with_bound(item, before, vector_indexes, attribute_definitions, false)
+}
+
+fn validate_vector_write_with_bound(
+    item: &Item,
+    before: &Item,
+    vector_indexes: &[VectorIndexKeyInfo],
+    attribute_definitions: &[AttributeDefinition],
+    strict_decimal_bound: bool,
+) -> Result<(), DynamoDbError> {
     for index in vector_indexes {
         if let Some(value) = item.get(&index.vector_attribute_name)
             && before.get(&index.vector_attribute_name) != Some(value)
         {
-            validate_vector_attribute(value, index)?;
+            validate_vector_attribute_with_bound(value, index, strict_decimal_bound)?;
         }
         for element in &index.search_schema {
             if let Some(value) = item.get(&element.attribute_name)
@@ -121,6 +150,22 @@ pub fn validate_vector_write_changed(
 /// single precision, and the service's declared dimensionality is in `f32` terms.
 #[must_use]
 pub fn vector_components(value: &AttributeValue) -> Option<Vec<f32>> {
+    vector_components_with_bound(value, false)
+}
+
+/// Like [`vector_components`], but also rejects numbers whose decimal magnitude
+/// exceeds `3.4028235E38`. Used when vector index backfill classifies stored rows
+/// so over-bound components written by lenient paths (`BatchWriteItem`, PartiQL,
+/// element-path updates) are omitted as poison rather than indexed at backfill.
+#[must_use]
+pub fn vector_components_strict(value: &AttributeValue) -> Option<Vec<f32>> {
+    vector_components_with_bound(value, true)
+}
+
+fn vector_components_with_bound(
+    value: &AttributeValue,
+    strict_decimal_bound: bool,
+) -> Option<Vec<f32>> {
     let AttributeValue::L(elements) = value else {
         return None;
     };
@@ -129,10 +174,11 @@ pub fn vector_components(value: &AttributeValue) -> Option<Vec<f32>> {
         let AttributeValue::N(number) = element else {
             return None;
         };
-        let parsed = number.parse::<f32>().ok()?;
-        if !parsed.is_finite() {
-            return None;
-        }
+        let parsed = if strict_decimal_bound {
+            super::vector_decimal::parse_vector_component_strict(number)?
+        } else {
+            number.parse::<f32>().ok().filter(|v| v.is_finite())?
+        };
         out.push(parsed);
     }
     Some(out)
@@ -196,9 +242,10 @@ pub fn vector_norm(components: &[f32]) -> f32 {
 }
 
 /// Validate a single vector-valued attribute against an index definition.
-fn validate_vector_attribute(
+fn validate_vector_attribute_with_bound(
     value: &AttributeValue,
     index: &VectorIndexKeyInfo,
+    strict_decimal_bound: bool,
 ) -> Result<(), DynamoDbError> {
     let attr = &index.vector_attribute_name;
     let index_name = &index.index_name;
@@ -229,12 +276,11 @@ fn validate_vector_attribute(
     for (position, element) in elements.iter().enumerate() {
         match element {
             AttributeValue::N(number) => {
-                // A component is in range when it parses to a finite 32-bit
-                // float. Comparing decimal magnitude against f32::MAX would
-                // wrongly reject the boundary value, whose shortest decimal
-                // rounds just above the exact f32 maximum.
-                let representable =
-                    matches!(number.parse::<f32>(), Ok(parsed) if parsed.is_finite());
+                let representable = if strict_decimal_bound {
+                    super::vector_decimal::parse_vector_component_strict(number).is_some()
+                } else {
+                    matches!(number.parse::<f32>(), Ok(parsed) if parsed.is_finite())
+                };
                 if !representable {
                     let display = number
                         .parse::<f64>()
@@ -808,5 +854,118 @@ mod tests {
     fn the_norm_is_the_euclidean_length() {
         assert!((vector_norm(&[3.0, 4.0]) - 5.0).abs() < 1e-6);
         assert!(vector_norm(&[0.0, 0.0]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_component_above_bound_that_rounds_to_f32_max() {
+        let vix = VectorIndexKeyInfo {
+            index_name: "vix".to_owned(),
+            dimensions: 3,
+            vector_attribute_name: "emb".to_owned(),
+            search_schema: Vec::new(),
+            projection: crate::types::Projection {
+                projection_type: crate::types::ProjectionType::All,
+                non_key_attributes: None,
+            },
+        };
+        let make_item = |vec_val: AttributeValue| {
+            let mut item = Item::new();
+            item.insert("pk".to_owned(), AttributeValue::S("a".to_owned()));
+            item.insert("emb".to_owned(), vec_val);
+            item
+        };
+
+        let over = num_vec(&["3.40282356E38", "0", "0"]);
+        let item = make_item(over.clone());
+        let Err(DynamoDbError::ValidationException(message)) =
+            validate_vector_write_strict(&item, std::slice::from_ref(&vix), &[])
+        else {
+            panic!("expected ValidationException for strict PutItem path");
+        };
+        assert_eq!(
+            message,
+            "One or more parameter values were invalid. Invalid value for parameter emb[0], \
+             Value: 3.40282356E+38 is outside valid range [-3.4028235E38, 3.4028235E38]. \
+             IndexName: vix"
+        );
+
+        let before = make_item(num_vec(&["0.1", "0.2", "0.3"]));
+        assert!(
+            validate_vector_write_changed(&item, &before, std::slice::from_ref(&vix), &[]).is_ok(),
+            "post-image UpdateItem validation keeps finite f32 rule"
+        );
+        assert!(
+            validate_vector_write(&item, std::slice::from_ref(&vix), &[]).is_ok(),
+            "lenient write validation keeps finite f32 rule"
+        );
+        assert_eq!(
+            vector_components(&over),
+            Some(vec![f32::MAX, 0.0, 0.0]),
+            "vector_components keeps finite f32 rule"
+        );
+
+        for out_of_range in [
+            "3.40282356E38",
+            "-3.40282356E38",
+            "0.340282356E39",
+            ".340282356E39",
+            "3.4028235000000000000000000000000000001E38",
+        ] {
+            let expected_f32 = if out_of_range.starts_with('-') {
+                -f32::MAX
+            } else {
+                f32::MAX
+            };
+            let vec_val = num_vec(&[out_of_range, "0", "0"]);
+            assert!(
+                validate_vector_write_strict(
+                    &make_item(vec_val.clone()),
+                    std::slice::from_ref(&vix),
+                    &[]
+                )
+                .is_err(),
+                "strict validator must reject {out_of_range}"
+            );
+            assert_eq!(
+                vector_components_strict(&vec_val),
+                None,
+                "strict extractor must reject {out_of_range}"
+            );
+            assert!(
+                validate_vector_write(&make_item(vec_val.clone()), std::slice::from_ref(&vix), &[])
+                    .is_ok(),
+                "lenient validator must accept {out_of_range}"
+            );
+            assert_eq!(
+                vector_components(&vec_val),
+                Some(vec![expected_f32, 0.0, 0.0]),
+                "lenient extractor must accept {out_of_range}"
+            );
+        }
+
+        let boundary_a = num_vec(&["3.4028235E38", "-3.4028235E38", "0.34028235E39"]);
+        assert!(
+            validate_vector_write_strict(
+                &make_item(boundary_a.clone()),
+                std::slice::from_ref(&vix),
+                &[]
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            vector_components_strict(&boundary_a),
+            Some(vec![f32::MAX, -f32::MAX, f32::MAX])
+        );
+
+        let boundary_b = num_vec(&[
+            ".34028235E39",
+            "340282350000000000000000000000000000000",
+            "3.4028235000E38",
+        ]);
+        assert!(validate_vector_write_strict(&make_item(boundary_b.clone()), &[vix], &[]).is_ok());
+        assert_eq!(
+            vector_components_strict(&boundary_b),
+            Some(vec![f32::MAX, f32::MAX, f32::MAX])
+        );
     }
 }

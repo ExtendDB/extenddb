@@ -45,6 +45,18 @@ pub async fn handle_transact_write_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    handle_transact_write_items_with(body, ctx, true).await
+}
+
+/// [`handle_transact_write_items`], applying the exact vector decimal bound
+/// `[-3.4028235E38, 3.4028235E38]` when `strict_vector_bound` is set (classic
+/// `TransactWriteItems`), or the finite `f32` rule when unset (PartiQL
+/// `ExecuteTransaction`).
+pub(crate) async fn handle_transact_write_items_with(
+    body: Value,
+    ctx: &OperationContext,
+    strict_vector_bound: bool,
+) -> Result<DispatchResult, DynamoDbError> {
     let input: TransactWriteItemsInput =
         serde_json::from_value(body.clone()).map_err(crate::deserialize_error)?;
 
@@ -169,7 +181,7 @@ pub async fn handle_transact_write_items(
     // before duplicate detection and before any condition is evaluated
     // matches the service: the other items report None, not
     // ConditionalCheckFailed.
-    if let Some(reasons) = key_pass_failure(&prepared, &ctx.limits)? {
+    if let Some(reasons) = key_pass_failure(&prepared, &ctx.limits, strict_vector_bound)? {
         return Err(storage_err_to_dynamo(
             extenddb_storage::error::StorageError::TransactionCanceled(reasons),
         ));
@@ -195,7 +207,7 @@ pub async fn handle_transact_write_items(
     // Build storage operations
     // Vector-valued and search-schema validation failures surface as per-item
     // cancellation reasons rather than a top-level ValidationException.
-    if let Some(reasons) = collect_vector_cancellation_reasons(&prepared) {
+    if let Some(reasons) = collect_vector_cancellation_reasons(&prepared, strict_vector_bound) {
         let codes: Vec<String> = reasons.iter().map(|r| r.code.clone()).collect();
         return Err(DynamoDbError::TransactionCanceledException {
             message: format!(
@@ -357,11 +369,14 @@ pub async fn handle_transact_write_items(
 /// Validate the vector-valued and search-schema attributes of each prepared
 /// write operation. Returns per-item cancellation reasons when any operation
 /// fails, or `None` when all pass.
-fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<CancellationReason>> {
+fn collect_vector_cancellation_reasons(
+    prepared: &[PreparedOp],
+    strict_vector_bound: bool,
+) -> Option<Vec<CancellationReason>> {
     let mut reasons = Vec::with_capacity(prepared.len());
     let mut any_error = false;
     for op in prepared {
-        match vector_write_check(op) {
+        match vector_write_check(op, strict_vector_bound) {
             Ok(()) => reasons.push(CancellationReason::none()),
             Err(DynamoDbError::ValidationException(message)) => {
                 any_error = true;
@@ -378,9 +393,17 @@ fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<Ca
 
 /// The vector-valued and search-schema check of one prepared write: a `Put`'s
 /// item, or the attributes an `Update` assigns from a bare placeholder.
-pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
+pub(crate) fn vector_write_check(
+    op: &PreparedOp,
+    strict_vector_bound: bool,
+) -> Result<(), DynamoDbError> {
+    let validate = if strict_vector_bound {
+        extenddb_core::validation::validate_vector_write_strict
+    } else {
+        extenddb_core::validation::validate_vector_write
+    };
     match op {
-        PreparedOp::Put { key_info, item, .. } => extenddb_core::validation::validate_vector_write(
+        PreparedOp::Put { key_info, item, .. } => validate(
             item,
             &key_info.vector_indexes,
             &key_info.attribute_definitions,
@@ -390,7 +413,7 @@ pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
             actions,
             maps,
             ..
-        } => extenddb_core::validation::validate_vector_write(
+        } => validate(
             &assigned_vector_attributes(actions, maps),
             &key_info.vector_indexes,
             &key_info.attribute_definitions,
@@ -402,15 +425,21 @@ pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
 /// Collect direct `SET attr = :value` assignments into a partial item for
 /// vector validation.
 ///
-/// This covers the bare-placeholder form ONLY, and deliberately so: it exists
-/// to produce the correct per-item `CancellationReason` vector for the common
-/// case, which the storage layer cannot reproduce because it aborts at the
-/// first failing operation. It is NOT the authoritative vector check and must
-/// never be treated as one. Any RHS that is not a bare placeholder
-/// (`list_append`, `if_not_exists`, an attribute copy, or a form added later)
-/// is invisible here and is caught instead by
-/// `expression::apply_update_validated` on the evaluated image inside the
-/// transaction, which every backend applies.
+/// This covers the bare-placeholder form ONLY, and deliberately so:
+/// 1. For `TransactWriteItems`, it produces per-item `CancellationReason`
+///    entries before the storage layer runs (which aborts at the first failing
+///    operation).
+/// 2. For classic `UpdateItem` and `TransactWriteItems` `Update`, it is the
+///    sole place that enforces DynamoDB's exact decimal bound
+///    (`[-3.4028235E38, 3.4028235E38]`), matching the service's rule that only
+///    whole-attribute `SET attr = :v` assignments check the decimal bound while
+///    other RHS forms (`list_append`, `if_not_exists`, element paths,
+///    arithmetic, attribute copies) use the finite-`f32` rule.
+///
+/// For general vector and search-schema validity (dimensions, types, finite
+/// `f32`, and non-placeholder RHS forms), `expression::apply_update_validated`
+/// on the evaluated post-image inside storage remains authoritative across
+/// every backend.
 pub(crate) fn assigned_vector_attributes(actions: &[UpdateAction], maps: &ExpressionMaps) -> Item {
     let mut assigned = Item::new();
     for action in actions {

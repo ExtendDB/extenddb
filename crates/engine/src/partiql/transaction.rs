@@ -42,7 +42,7 @@ use super::expr_bridge::ExprBridge;
 use super::{SingleRequest, authorize, item_depth, write};
 use crate::expression_helpers::{build_expression_maps, parse_projection_expr};
 use crate::transact_get_items::transact_get;
-use crate::{DispatchResult, OperationContext, handle_transact_write_items};
+use crate::{DispatchResult, OperationContext};
 
 use members::{build_write_member, check_exists_form, member_reason};
 
@@ -397,7 +397,7 @@ async fn run_write(
         tbody["ReturnConsumedCapacity"] = json!(rcc);
     }
 
-    match handle_transact_write_items(tbody, ctx).await {
+    match crate::transact_write_items::handle_transact_write_items_with(tbody, ctx, false).await {
         Ok(result) => Ok(reshape_write(result)),
         Err(e) => Err(remap_write_error(e, &is_insert)),
     }

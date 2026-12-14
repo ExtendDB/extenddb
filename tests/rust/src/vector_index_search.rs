@@ -282,8 +282,14 @@ async fn search_returns_nearest_first() {
     put_vector(&name, "orthogonal", None, &[0.0, 1.0]).await;
     put_vector(&name, "exact", None, &[1.0, 0.0]).await;
 
-    let response =
-        search_until_pks(&name, &[1.0, 0.0], 3, None, &["exact", "orthogonal", "opposite"]).await;
+    let response = search_until_pks(
+        &name,
+        &[1.0, 0.0],
+        3,
+        None,
+        &["exact", "orthogonal", "opposite"],
+    )
+    .await;
     assert_eq!(
         hit_pks(&response),
         vec!["exact", "orthogonal", "opposite"],
@@ -1408,7 +1414,9 @@ async fn a_tiny_query_vector_still_scores_every_hit_as_a_number() {
         .clone();
     assert_eq!(hits.len(), 2, "both rows must come back: {response}");
     for hit in &hits {
-        let score = hit.get("Score").unwrap_or_else(|| panic!("no score: {hit}"));
+        let score = hit
+            .get("Score")
+            .unwrap_or_else(|| panic!("no score: {hit}"));
         assert!(
             score.is_number(),
             "every score must be a number, not null: {hit}"
@@ -1686,7 +1694,8 @@ async fn describe_table_reports_the_vector_index() {
     // GSI convention in this backend (not live-maintained), so only shape is
     // asserted here; a missing member would break a generated client's model.
     assert!(
-        vidx.pointer("/ItemCount").is_some_and(serde_json::Value::is_number),
+        vidx.pointer("/ItemCount")
+            .is_some_and(serde_json::Value::is_number),
         "ItemCount must be a number: {vidx}"
     );
     assert!(
@@ -1964,7 +1973,9 @@ async fn a_hash_scoped_index_requires_a_search_condition() {
          empty result set: {text}"
     );
     assert!(
-        text.contains("SearchConditionExpression must be provided when SearchSchema has a HASH key"),
+        text.contains(
+            "SearchConditionExpression must be provided when SearchSchema has a HASH key"
+        ),
         "expected the measured service message: {text}"
     );
 
@@ -2546,7 +2557,10 @@ async fn if_not_exists_cannot_smuggle_a_malformed_vector() {
         ),
     )
     .await;
-    assert_eq!(status, 200, "a valid vector through if_not_exists must work: {text}");
+    assert_eq!(
+        status, 200,
+        "a valid vector through if_not_exists must work: {text}"
+    );
     search_until_pks(&name, &[1.0, 0.0], 10, None, &["a"]).await;
 
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
@@ -3110,5 +3124,363 @@ async fn scan_during_backfill_gets_the_backfilling_wording() {
     // Release the window and leave the instance quiet before deleting.
     set_backfill_delay(0).await;
     wait_for_vector_index_active(&name, "vidx").await;
+    let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+}
+
+/// The exact decimal bound `[-3.4028235E38, 3.4028235E38]` applies only on
+/// `PutItem`, `TransactWriteItems` `Put`, and whole-attribute `SET emb = ...` in
+/// `UpdateItem` and `TransactWriteItems` `Update`. `BatchWriteItem`, PartiQL
+/// writes, and `UpdateItem`/`TransactWriteItems` non-whole-attribute forms use
+/// the finite `f32` rule instead and remain searchable.
+#[tokio::test]
+async fn vector_component_decimal_bound_matches_per_operation_rules() {
+    if skip_unless_supported().await {
+        return;
+    }
+    let name = table_name("vdec_scope");
+    let (status, text) = call(
+        "CreateTable",
+        &format!(
+            r#"{{
+            "TableName": "{name}",
+            "AttributeDefinitions": [
+                {{"AttributeName": "pk", "AttributeType": "S"}},
+                {{"AttributeName": "gsk", "AttributeType": "S"}}
+            ],
+            "KeySchema": [{{"AttributeName": "pk", "KeyType": "HASH"}}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "GlobalSecondaryIndexes": [{{
+                "IndexName": "gidx",
+                "KeySchema": [{{"AttributeName": "gsk", "KeyType": "HASH"}}],
+                "Projection": {{"ProjectionType": "ALL"}}
+            }}],
+            "VectorIndexes": [{{
+                "IndexName": "vidx",
+                "Dimensions": 3,
+                "DistanceFunction": "COSINE",
+                "VectorAttribute": {{"AttributeName": "emb"}},
+                "Projection": {{"ProjectionType": "ALL"}}
+            }}]
+        }}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "CreateTable failed: {text}");
+    wait_for_active(&name).await;
+
+    let over_vec = r#"{"L": [{"N": "3.40282356E38"}, {"N": "0"}, {"N": "0"}]}"#;
+    let expected_msg = "One or more parameter values were invalid. Invalid value for parameter emb[0], \
+                        Value: 3.40282356E+38 is outside valid range [-3.4028235E38, 3.4028235E38]. \
+                        IndexName: vidx";
+
+    // 1. Strict paths refuse 3.40282356E38 (and 38-significant-digit over-bound decimals).
+    let (status, text) = call(
+        "PutItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Item": {{"pk": {{"S": "rej_put"}}, "emb": {over_vec}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    let (status, text) = call(
+        "PutItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Item": {{"pk": {{"S": "rej_put38"}},
+                "emb": {{"L": [{{"N": "3.4028235000000000000000000000000000001E38"}}, {{"N": "0"}}, {{"N": "0"}}]}}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "PutItem 38-digit over-bound must refuse: {text}"
+    );
+    assert!(
+        text.contains("is outside valid range [-3.4028235E38, 3.4028235E38]. IndexName: vidx"),
+        "{text}"
+    );
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_upd"}}}},
+                "UpdateExpression": "SET emb = :v",
+                "ExpressionAttributeValues": {{":v": {over_vec}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    // Pin UpdateItem precedence: strict vector validation on `SET emb = :v`
+    // runs ahead of GSI key type checks, 32-level nesting checks, and key-path
+    // refusals (matching DynamoDB).
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_upd_gsk"}}}},
+                "UpdateExpression": "SET emb = :v, gsk = :n",
+                "ExpressionAttributeValues": {{":v": {over_vec}, ":n": {{"N": "1"}}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    let mut deep_32 = r#"{"S": "x"}"#.to_owned();
+    for _ in 0..32 {
+        deep_32 = format!(r#"{{"M": {{"a": {deep_32}}}}}"#);
+    }
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_upd_nest"}}}},
+                "UpdateExpression": "SET emb = :v, deep = :d",
+                "ExpressionAttributeValues": {{":v": {over_vec}, ":d": {deep_32}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_upd_path"}}}},
+                "UpdateExpression": "SET emb = :v",
+                "ConditionExpression": "pk.leaf = :s",
+                "ExpressionAttributeValues": {{":v": {over_vec}, ":s": {{"S": "x"}}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    for (label, body) in [
+        (
+            "Put",
+            format!(
+                r#"{{"TransactItems": [
+                    {{"Put": {{"TableName": "{name}", "Item": {{"pk": {{"S": "rej_tx_put"}}, "emb": {over_vec}}}}}}}
+                ]}}"#
+            ),
+        ),
+        (
+            "Update",
+            format!(
+                r#"{{"TransactItems": [
+                    {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_tx_upd"}}}},
+                        "UpdateExpression": "SET emb = :v",
+                        "ExpressionAttributeValues": {{":v": {over_vec}}}}}}}
+                ]}}"#
+            ),
+        ),
+    ] {
+        let (status, text) = call("TransactWriteItems", &body).await;
+        assert_eq!(
+            status, 400,
+            "TransactWriteItems {label} must cancel: {text}"
+        );
+        let tx_json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let reasons = tx_json["CancellationReasons"].as_array().expect("reasons");
+        assert_eq!(reasons.len(), 1, "{label}: {text}");
+        assert_eq!(
+            reasons[0]["Code"].as_str(),
+            Some("ValidationError"),
+            "{label}: {text}"
+        );
+        assert!(
+            reasons[0]["Message"]
+                .as_str()
+                .is_some_and(|m| m == expected_msg),
+            "{label}: {text}"
+        );
+    }
+
+    // Seed items for UPDATE and element-path tests using valid boundary / in-range values.
+    for pk in ["es_upd", "bes_upd", "etx_upd", "upd_elem", "tx_elem"] {
+        put_vector(&name, pk, None, &[0.5, 0.0, 0.0]).await;
+    }
+    for pk in ["upd_arith", "tx_arith"] {
+        let (status, text) = call(
+            "PutItem",
+            &format!(
+                r#"{{"TableName": "{name}", "Item": {{"pk": {{"S": "{pk}"}},
+                    "emb": {{"L": [{{"N": "3.4028234E38"}}, {{"N": "0"}}, {{"N": "0"}}]}}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "seed {pk} failed: {text}");
+    }
+
+    // 2. Lenient paths accept 3.40282356E38 and remain indexed.
+    let (status, text) = call(
+        "BatchWriteItem",
+        &format!(
+            r#"{{"RequestItems": {{"{name}": [
+                {{"PutRequest": {{"Item": {{"pk": {{"S": "bwi"}}, "emb": {over_vec}}}}}}}
+            ]}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "BatchWriteItem must accept: {text}");
+
+    let (status, text) = call(
+        "ExecuteStatement",
+        &format!(
+            r#"{{"Statement": "INSERT INTO \"{name}\" VALUE {{'pk': ?, 'emb': ?}}",
+                "Parameters": [{{"S": "es_ins"}}, {over_vec}]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "ExecuteStatement INSERT must accept: {text}");
+
+    let (status, text) = call(
+        "ExecuteStatement",
+        &format!(
+            r#"{{"Statement": "UPDATE \"{name}\" SET emb = ? WHERE pk = ?",
+                "Parameters": [{over_vec}, {{"S": "es_upd"}}]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "ExecuteStatement UPDATE must accept: {text}");
+
+    let (status, text) = call(
+        "BatchExecuteStatement",
+        &format!(
+            r#"{{"Statements": [
+                {{"Statement": "INSERT INTO \"{name}\" VALUE {{'pk': ?, 'emb': ?}}",
+                  "Parameters": [{{"S": "bes_ins"}}, {over_vec}]}},
+                {{"Statement": "UPDATE \"{name}\" SET emb = ? WHERE pk = ?",
+                  "Parameters": [{over_vec}, {{"S": "bes_upd"}}]}}
+            ]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "BatchExecuteStatement HTTP 200: {text}");
+    let bes_json: serde_json::Value = serde_json::from_str(&text).expect("json");
+    for resp in bes_json["Responses"].as_array().expect("responses") {
+        assert!(
+            resp.get("Error").is_none(),
+            "BatchExecuteStatement member failed: {text}"
+        );
+    }
+
+    let (status, text) = call(
+        "ExecuteTransaction",
+        &format!(
+            r#"{{"TransactStatements": [
+                {{"Statement": "INSERT INTO \"{name}\" VALUE {{'pk': ?, 'emb': ?}}",
+                  "Parameters": [{{"S": "etx_ins"}}, {over_vec}]}},
+                {{"Statement": "UPDATE \"{name}\" SET emb = ? WHERE pk = ?",
+                  "Parameters": [{over_vec}, {{"S": "etx_upd"}}]}}
+            ]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "ExecuteTransaction must accept: {text}");
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "upd_elem"}}}},
+                "UpdateExpression": "SET emb[0] = :v",
+                "ExpressionAttributeValues": {{":v": {{"N": "3.40282356E38"}}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "UpdateItem SET emb[0] must accept: {text}");
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "upd_arith"}}}},
+                "UpdateExpression": "SET emb[0] = emb[0] + :d",
+                "ExpressionAttributeValues": {{":d": {{"N": "1.6E31"}}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "UpdateItem arithmetic must accept: {text}");
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "upd_la"}}}},
+                "UpdateExpression": "SET emb = list_append(:a, :b)",
+                "ExpressionAttributeValues": {{
+                    ":a": {{"L": [{{"N": "3.40282356E38"}}]}},
+                    ":b": {{"L": [{{"N": "0"}}, {{"N": "0"}}]}}
+                }}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "UpdateItem list_append must accept: {text}");
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "upd_ine"}}}},
+                "UpdateExpression": "SET emb = if_not_exists(emb, :v)",
+                "ExpressionAttributeValues": {{":v": {over_vec}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "UpdateItem if_not_exists must accept: {text}");
+
+    let (status, text) = call(
+        "TransactWriteItems",
+        &format!(
+            r#"{{"TransactItems": [
+                {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "tx_elem"}}}},
+                    "UpdateExpression": "SET emb[0] = :v",
+                    "ExpressionAttributeValues": {{":v": {{"N": "3.40282356E38"}}}}}}}},
+                {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "tx_arith"}}}},
+                    "UpdateExpression": "SET emb[0] = emb[0] + :d",
+                    "ExpressionAttributeValues": {{":d": {{"N": "1.6E31"}}}}}}}},
+                {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "tx_la"}}}},
+                    "UpdateExpression": "SET emb = list_append(:a, :b)",
+                    "ExpressionAttributeValues": {{
+                        ":a": {{"L": [{{"N": "3.40282356E38"}}]}},
+                        ":b": {{"L": [{{"N": "0"}}, {{"N": "0"}}]}}
+                    }}}}}},
+                {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "tx_ine"}}}},
+                    "UpdateExpression": "SET emb = if_not_exists(emb, :v)",
+                    "ExpressionAttributeValues": {{":v": {over_vec}}}}}}}
+            ]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "TransactWriteItems non-whole-attr Updates must accept: {text}"
+    );
+
+    let expected_pks = [
+        "bes_ins",
+        "bes_upd",
+        "bwi",
+        "es_ins",
+        "es_upd",
+        "etx_ins",
+        "etx_upd",
+        "tx_arith",
+        "tx_elem",
+        "tx_ine",
+        "tx_la",
+        "upd_arith",
+        "upd_elem",
+        "upd_ine",
+        "upd_la",
+    ];
+    search_until(
+        &name,
+        &[1.0, 0.0, 0.0],
+        25,
+        None,
+        "all lenient writes searchable",
+        |resp| {
+            let mut pks = hit_pks(resp);
+            pks.sort();
+            pks == expected_pks
+        },
+    )
+    .await;
+
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
 }

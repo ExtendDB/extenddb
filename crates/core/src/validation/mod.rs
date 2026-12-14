@@ -7,6 +7,7 @@ pub mod number;
 pub mod provisioned_limits;
 pub mod restorable_item;
 pub mod tag;
+mod vector_decimal;
 pub mod vector_item;
 mod vector_members;
 pub mod warm_throughput;
@@ -23,7 +24,8 @@ pub use restorable_item::{
 pub use tag::{validate_folded_tag_prefix, validate_tag_keys, validate_tags, validate_tags_member};
 pub use vector_item::{
     MAX_HASH_KEY_SIZE, MAX_INLINE_FILTER_SIZE, validate_vector_write,
-    validate_vector_write_changed, vector_components, vector_norm,
+    validate_vector_write_changed, validate_vector_write_strict, vector_components,
+    vector_components_strict, vector_norm,
 };
 pub use warm_throughput::{
     DELETE_GSI_WITH_WARM_THROUGHPUT, DELETION_PROTECTION_MUST_BE_ONLY_OPERATION,
