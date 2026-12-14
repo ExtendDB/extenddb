@@ -185,6 +185,33 @@ class TestPartiqlAuthorizationKeys(PartiqlAuthzCase):
         c, me = self._fenced(operator, fence)
         self._denied(statement_error(c, statement), me, "PartiQLSelect", self._arn(r.c, index))
 
+    @pytest.mark.parametrize(("where", "operator"), [
+        # ForAnyValue allows a and refuses b, each value authorized by itself.
+        ("pk IN ['a', 'b'] AND sk <> a", "ForAnyValue:StringEquals"),
+        ("(pk = 'a' AND sk <> a) OR (pk = 'b' AND sk <> a)", "ForAnyValue:StringEquals"),
+        # A scan holds no disjunct back: the read of a/x is refused with b.
+        ("(pk = 'a' AND sk = 'x') OR (pk = 'b' AND sk <> a)", "ForAllValues:StringEquals"),
+    ], ids=["any-in", "any-or", "all-or"])
+    def test_a_scan_with_one_refused_partition_value_is_refused(self, r, where, operator):
+        # Not measured on DynamoDB, as the tests above. `sk <> a` makes the
+        # WHERE a scan, and the fence on partition a refuses its value b.
+        c, me = self._fenced(operator, ["a"])
+        self._denied(statement_error(c, select(r.c, where)), me, "PartiQLSelect", self._arn(r.c))
+
+    def test_an_index_key_compared_with_a_path_into_a_table_key_is_no_scan(self, r):
+        # Not measured on DynamoDB, as the tests above. `pk.x` is a path into
+        # a key of the table, so the WHERE reads gix by key and carries
+        # dynamodb:FullTableScan false: the caller with a Deny on true gets
+        # the refusal that an admin gets.
+        statement = select(r.c, "g = 'ga' AND g < pk.x", index="gix")
+        admin, _ = self._identity()
+        want = statement_error(admin, statement)
+        assert want["Code"] == "ValidationException", want
+        c, _ = self._client(
+            self._allow(PARTIQL),
+            self._deny(["dynamodb:PartiQLSelect"], {"Bool": {"dynamodb:FullTableScan": "true"}}))
+        assert statement_error(c, statement) == want
+
     # -- dynamodb:ReturnValues -----------------------------------------------------
 
     def test_return_values_is_none_for_a_write_without_returning(self, r):
