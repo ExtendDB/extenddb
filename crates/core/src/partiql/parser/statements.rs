@@ -35,8 +35,9 @@ impl Parser {
         {
             // The service runs `(SELECT ...)` as the statement (measured
             // 2026-11-16, ExecuteStatement). shortcut: one pair only; two
-            // pairs, a clause after `)`, a write in parentheses and the other
-            // two operations are not measured, so they keep their answers.
+            // pairs, a clause after `)` and a write in parentheses are not
+            // measured and keep their answers. BatchExecuteStatement and
+            // ExecuteTransaction share this parser; their answer is unmeasured.
             self.bump();
             self.bump();
             let select = self.select(true)?;
