@@ -28,12 +28,6 @@ const PROJECTION_TYPES: &[&str] = &["ALL", "INCLUDE", "KEYS_ONLY"];
 /// The values of `StreamViewType`, in the service's order.
 const STREAM_VIEW_TYPES: &[&str] = &["OLD_IMAGE", "KEYS_ONLY", "NEW_AND_OLD_IMAGES", "NEW_IMAGE"];
 
-/// The most faults one refusal lists, the first ones in the service's order.
-/// Its count then says 10 too (measured 2026-12-02 with twelve). The PartiQL
-/// request checks keep the same number, in a module behind the `partiql`
-/// feature.
-const MAX_FAULTS: usize = 10;
-
 /// How the service reads a member that [`wrong_type`] checks, with the
 /// members it checks inside it. The service skips a member that the model
 /// of its structure does not have, with all that the member holds (measured
@@ -194,10 +188,12 @@ impl EnumFaults {
         if self.0.is_empty() {
             return Ok(());
         }
+        // The first ten faults in the service's order, and the count says 10
+        // too (measured 2026-12-02 with twelve enum faults).
         let faults: Vec<(&str, &str, &str)> = self
             .0
             .iter()
-            .take(MAX_FAULTS)
+            .take(crate::request_limits::MAX_PARTS)
             .map(|(value, path, constraint)| (value.as_str(), path.as_str(), constraint.as_str()))
             .collect();
         let message = validation_errors(&faults);
