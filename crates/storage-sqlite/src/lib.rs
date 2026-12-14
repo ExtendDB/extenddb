@@ -176,6 +176,8 @@ mod delete_table;
 mod deleting_window_data_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod dev_bootstrap_tests;
+#[cfg(test)]
+mod gsi_backfilling_tests;
 // `ServerRuntimeHooks`: the server's background workers, not run on wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;

@@ -48,6 +48,7 @@ fn gsi(name: &str, read: i64, write: i64) -> GsiDescription {
             non_key_attributes: None,
         },
         index_status: "ACTIVE".to_owned(),
+        backfilling: None,
         provisioned_throughput: Some(ProvisionedThroughputDescription {
             read_capacity_units: read,
             write_capacity_units: write,

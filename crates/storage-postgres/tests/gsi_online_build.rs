@@ -726,13 +726,16 @@ async fn a_creating_gsi_refuses_a_second_change_and_reads() {
         panic!("a second create during a build was not refused with LimitExceeded");
     };
     assert_eq!(msg, extenddb_core::types::ONLINE_INDEX_LIMIT);
+    // The build in `add_gsi` removed its backfill record when it published
+    // the index, so the read gets the refusal of the first phase (see
+    // `extenddb_storage::gsi_backfill`).
     assert!(
         matches!(
             s.engine.index_info_by_table_id(&table_id, "gidx").await,
-            Err(extenddb_storage::error::StorageError::IndexBackfilling(name))
+            Err(extenddb_storage::error::StorageError::IndexNotFound(name))
                 if name == "gidx"
         ),
-        "a read of a CREATING index is refused as backfilling"
+        "a read of a CREATING index whose backfill has not started resolves as no such index"
     );
     sqlx::query("UPDATE indexes SET index_status = 'ACTIVE' WHERE index_id = $1")
         .bind(&index_id)

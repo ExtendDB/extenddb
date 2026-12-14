@@ -390,9 +390,10 @@ async fn first_build_holds_the_slot(s: &Scratch) -> (String, String, String, Str
 }
 
 /// With one build slot, the second table's build waits for the first to finish.
-/// While it waits, its index is `CREATING` and refuses reads as a backfilling
-/// index, it has written nothing, and it holds no ownership session; once the
-/// first index is ACTIVE, its own task takes ownership and builds it.
+/// While it waits, its index is `CREATING` and refuses reads as an index whose
+/// backfill has not started, it has written nothing, and it holds no ownership
+/// session; once the first index is ACTIVE, its own task takes ownership and
+/// builds it.
 ///
 /// With the build task taking no slot, the second build writes its first page
 /// while the first build holds the slot, and the row count check fails.
@@ -405,11 +406,13 @@ async fn a_build_waits_for_a_free_slot_holding_no_session() {
     let s = scratch().await;
     let (first, first_index, second, second_index) = first_build_holds_the_slot(&s).await;
 
+    // Its backfill has not started, so a read gets the refusal of the first
+    // phase (see `extenddb_storage::gsi_backfill`).
     let read = s.engine.index_info_by_table_id(&second, "gidx").await;
     assert!(
         matches!(
             &read,
-            Err(StorageError::IndexBackfilling(name)) if name == "gidx"
+            Err(StorageError::IndexNotFound(name)) if name == "gidx"
         ),
         "a read of the waiting index answered {read:?}"
     );

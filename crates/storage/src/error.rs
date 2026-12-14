@@ -26,10 +26,10 @@ pub enum StorageError {
     },
     #[error("Index not found: {0}")]
     IndexNotFound(String),
-    /// A read of a GSI that is `CREATING` and backfilling. Query and Scan
-    /// answer `ValidationException` "Cannot read from backfilling global
-    /// secondary index: <name>"; a PartiQL statement reads it as a missing
-    /// index.
+    /// A read of a GSI that is `CREATING` once its backfill has started (see
+    /// [`crate::gsi_backfill::creating_read_refusal`]). Query and Scan answer
+    /// `ValidationException` "Cannot read from backfilling global secondary
+    /// index: <name>".
     #[error("Index is backfilling: {0}")]
     IndexBackfilling(String),
     #[error("Index already exists: {0}")]

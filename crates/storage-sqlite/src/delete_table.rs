@@ -163,7 +163,11 @@ impl SqliteEngine {
             self.control_plane_notify.notify_one();
         }
 
-        let desc = self.build_table_description_from_row(account_id, row, index_rows)?;
+        // The answer for a DELETING table lists no index (see
+        // `TableDescription::prepare_for_response`), so the backfill set is
+        // not read.
+        let started = std::collections::HashSet::new();
+        let desc = self.build_table_description_from_row(account_id, row, index_rows, &started)?;
         Ok(TableDescription {
             table_status: TableStatus::Deleting,
             ..desc
