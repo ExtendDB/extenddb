@@ -4,6 +4,8 @@
 //! Error message templates captured from real `DynamoDB`.
 //! These are the exact messages `DynamoDB` returns — tenet 4 (errors are contracts).
 
+use crate::validation::table_name_length::{TOO_LONG, TOO_SHORT};
+
 /// Format a single validation constraint error in `DynamoDB`'s exact format.
 #[must_use]
 pub fn validation_error(value: &str, field: &str, constraint: &str) -> String {
@@ -42,6 +44,10 @@ pub fn validation_errors_detected(clauses: &[String]) -> String {
 /// or empty (measured 2026-11-23). The server checks the shape before
 /// authorization; the `GetShardIterator` handler checks the presence.
 pub const INVALID_STREAM_ARN: &str = "Invalid StreamArn";
+
+/// The sentence that starts, or is, the service's refusal of a Query or Scan
+/// `ExclusiveStartKey`.
+pub const INVALID_START_KEY: &str = "The provided starting key is invalid";
 
 /// The service's answer to a `Query` key condition it cannot serve, such as
 /// `pk > :x` on a key schema whose only HASH attribute is `pk`.
@@ -92,6 +98,9 @@ pub enum ErrorMessageKey {
     KeySchemaTooMany,
     KeySchemaFirstNotHash,
     AttrDefNotInKey,
+    /// An empty `GlobalSecondaryIndexes` or `LocalSecondaryIndexes` list in
+    /// `CreateTable`. `args[0]` is the member (measured 2026-11-14).
+    IndexListEmpty,
 }
 
 /// Build an error message from a key and arguments.
@@ -102,12 +111,8 @@ pub enum ErrorMessageKey {
 #[must_use]
 pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
     match key {
-        ErrorMessageKey::TableNameTooShort => {
-            format!("1 validation error detected: Value '{}' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3", args[0])
-        }
-        ErrorMessageKey::TableNameTooLong => {
-            format!("1 validation error detected: Value '{}' at 'tableName' failed to satisfy constraint: Member must have length less than or equal to 255", args[0])
-        }
+        ErrorMessageKey::TableNameTooShort => validation_error(args[0], "tableName", TOO_SHORT),
+        ErrorMessageKey::TableNameTooLong => validation_error(args[0], "tableName", TOO_LONG),
         ErrorMessageKey::TableNameNull => {
             "1 validation error detected: Value null at 'tableName' failed to satisfy constraint: Member must not be null".to_owned()
         }
@@ -147,6 +152,12 @@ pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
             "1 validation error detected: Value null at 'keySchema' failed to satisfy constraint: \
              Member must not be null"
                 .to_owned()
+        }
+        ErrorMessageKey::IndexListEmpty => {
+            format!(
+                "One or more parameter values were invalid: List of {} is empty",
+                args[0]
+            )
         }
         ErrorMessageKey::KeySchemaTooMany => {
             "Too many KeySchema attributes defined for table".to_owned()

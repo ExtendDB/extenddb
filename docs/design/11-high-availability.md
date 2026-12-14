@@ -198,13 +198,13 @@ backend = "postgres"
 
 [storage.postgres]
 # Primary connection (writes + strongly consistent reads)
-primary = "postgresql://primary:5432/extenddb"
+primary = "postgresql://extenddb@primary:5432/extenddb"
 
 # Replica connections (eventually consistent reads)
 # If empty, all reads go to primary (Model 2 behavior)
 replicas = [
-    "postgresql://replica1:5432/extenddb",
-    "postgresql://replica2:5432/extenddb",
+    "postgresql://extenddb@replica1:5432/extenddb",
+    "postgresql://extenddb@replica2:5432/extenddb",
 ]
 ```
 

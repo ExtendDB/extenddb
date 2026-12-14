@@ -5,7 +5,8 @@
 After the grammar pass, the service walks the parsed expression once, in
 expression order, checking each node after its operands, and only then
 checks overlapping paths and unused names and values. Every expectation
-below was captured from the service on 2026-10-14 (issue #108).
+below was captured from the service on or after 2026-10-14 (issue #108).
+The DELETE typeSet was captured on 2026-11-16.
 
 UpdateExpression:
   - `+` and `-` take numbers; `list_append` takes lists; `ADD` takes a number
@@ -21,8 +22,9 @@ UpdateExpression:
     `SET a = :v SET b = :q` reports `:q` and `SET a = :v SET b = :v ADD n :s`
     reports the repeated `SET`.
   - Every unused name or value is listed in one set.
-  - UpdateItem checks the ConditionExpression before the UpdateExpression;
-    inside TransactWriteItems the UpdateExpression comes first.
+  - UpdateItem and TransactWriteItems answer a fault of the
+    ConditionExpression (syntax, a reserved word, an undefined name or value,
+    an operand type) ahead of a fault of the UpdateExpression.
 
 ConditionExpression and FilterExpression:
   - the six condition functions are matched as written; `if_not_exists` and
@@ -66,7 +68,7 @@ PR = "Invalid ProjectionExpression: "
 UNDEF_VALUE = "An expression attribute value used in expression is not defined; attribute value: {}"
 UNDEF_NAME = "An expression attribute name used in the document path is not defined; attribute name: {}"
 OPERAND_TYPE = "Incorrect operand type for operator or function; operator or function: {}, operand type: {}"
-ADD_DELETE_TYPE = "Incorrect operand type for operator or function; operator: {}, operand type: {}, typeSet: ALLOWED_FOR_ADD_OPERAND"
+ADD_DELETE_TYPE = "Incorrect operand type for operator or function; operator: {0}, operand type: {1}, typeSet: ALLOWED_FOR_{0}_OPERAND"
 INVALID_FN = "Invalid function name; function: {}"
 NOT_THIS_WAY = "The function is not allowed to be used this way in an expression; function: {}"
 NOT_IN_UPDATE = "The function is not allowed in an update expression; function: {}"
@@ -74,7 +76,6 @@ NOT_IN_CONDITION = "The function is not allowed in a condition expression; funct
 OPERAND_COUNT = "Incorrect number of operands for operator or function; operator or function: {}, number of operands: {}"
 NEEDS_PATH = "Operator or function requires a document path; operator or function: {}"
 SECTION_ONCE = 'The "{}" section can only be used once in an update expression;'
-OVERLAP_A_AB = "Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a, b]"
 EVAL_TYPE = "An operand in the update expression has an incorrect data type"
 KEY_SCHEMA = "The provided key element does not match the schema"
 EMPTY_ARGS_SYNTAX = 'Syntax error; token: ")", near: "()"'
@@ -407,16 +408,18 @@ class TestUpdateWalkOrder:
                 P + C + UNDEF_NAME.format("#b"))
         _expect_prefix(_update(dynamodb_client, table, "SET #a = :v", {":v": N}, condition="attribute_exists("), P + C)
 
-    def test_transaction_checks_the_update_first(self, dynamodb_client, table):
+    def test_transaction_checks_the_condition_first(self, dynamodb_client, table):
+        # Measured 2026-12-09, each request sent twice.
         _expect(_transact_update(dynamodb_client, table, "SET #a = :v", {":v": N}, condition="attribute_exists(#b)"),
-                U + UNDEF_NAME.format("#a"))
-        _expect(_transact_update(dynamodb_client, table, "SET #a = :v", {":v": N}, condition="attribute_exists("),
-                U + UNDEF_NAME.format("#a"))
+                C + UNDEF_NAME.format("#b"))
+        _expect_prefix(_transact_update(dynamodb_client, table, "SET #a = :v", {":v": N}, condition="attribute_exists("),
+                       C)
         _expect(_transact_update(dynamodb_client, table, "SET a = :v, a.b = :v", {":v": N}, condition="attribute_exists(#b)"),
-                U + OVERLAP_A_AB)
+                C + UNDEF_NAME.format("#b"))
         _expect(_transact_update(dynamodb_client, table, "ADD n :s", {":s": S}, condition="attribute_exists(#b)"),
-                U + ADD_DELETE_TYPE.format("ADD", "STRING"))
-        _expect_prefix(_transact_update(dynamodb_client, table, "SET a = ", condition="attribute_exists(#b)"), U)
+                C + UNDEF_NAME.format("#b"))
+        _expect(_transact_update(dynamodb_client, table, "SET a = ", condition="attribute_exists(#b)"),
+                C + UNDEF_NAME.format("#b"))
 
 
 class TestUnusedKeysAreListedTogether:

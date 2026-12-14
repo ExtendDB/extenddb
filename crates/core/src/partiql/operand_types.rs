@@ -29,13 +29,50 @@ pub fn check_ordering_operands(stmt: &Statement, params: &[AttributeValue]) -> R
         Statement::Delete(delete) => Some(&delete.where_clause),
         Statement::Insert(_) => None,
     };
+    let type_of = |index: usize| params.get(index).and_then(unorderable_type);
     match where_clause {
-        Some(expr) => check_where(expr, params),
+        Some(expr) => check_where(expr, &type_of),
         None => Ok(()),
     }
 }
 
-fn check_where(expr: &WhereExpr, params: &[AttributeValue]) -> Result<(), String> {
+/// The type code of a value that has no ordering, or `None` for `S`, `N` and
+/// `B`.
+fn unorderable_type(value: &AttributeValue) -> Option<&'static str> {
+    match value {
+        AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_) => None,
+        AttributeValue::Bool(_) => Some("BOOL"),
+        AttributeValue::Null => Some("NULL"),
+        AttributeValue::L(_) => Some("L"),
+        AttributeValue::M(_) => Some("M"),
+        AttributeValue::SS(_) => Some("SS"),
+        AttributeValue::NS(_) => Some("NS"),
+        AttributeValue::BS(_) => Some("BS"),
+    }
+}
+
+/// The unorderable type code of each parameter of a request, by position,
+/// for the parser (see [`ordering_fault`]).
+pub(super) fn unorderable_types(params: &[AttributeValue]) -> Vec<Option<&'static str>> {
+    params.iter().map(unorderable_type).collect()
+}
+
+/// Whether one predicate holds an operand an ordering operator refuses. The
+/// parser asks it of each predicate as it is read, to keep the order of
+/// the statement: a refused operand written at or before a repeated first
+/// operand is the refusal the service gives (measured 2026-12-08). `types`
+/// gives the unorderable type of a parameter by index.
+pub(super) fn ordering_fault(
+    expr: &WhereExpr,
+    types: &dyn Fn(usize) -> Option<&'static str>,
+) -> bool {
+    check_where(expr, types).is_err()
+}
+
+fn check_where(
+    expr: &WhereExpr,
+    params: &dyn Fn(usize) -> Option<&'static str>,
+) -> Result<(), String> {
     match expr {
         WhereExpr::Compare(left, op, right) => {
             if let Some(symbol) = ordering_symbol(*op) {
@@ -78,24 +115,18 @@ fn ordering_symbol(op: CompareOp) -> Option<&'static str> {
     }
 }
 
-fn check_operand(operand: &Operand, symbol: &str, params: &[AttributeValue]) -> Result<(), String> {
-    let value = match operand {
-        Operand::Literal(value) => value,
-        Operand::Parameter(index) => match params.get(*index) {
-            Some(value) => value,
-            None => return Ok(()),
-        },
-        Operand::Path(_) | Operand::Arith(..) | Operand::Function(..) => return Ok(()),
+fn check_operand(
+    operand: &Operand,
+    symbol: &str,
+    params: &dyn Fn(usize) -> Option<&'static str>,
+) -> Result<(), String> {
+    let type_code = match operand {
+        Operand::Literal(value) => unorderable_type(value),
+        Operand::Parameter(index) => params(*index),
+        Operand::Path(_) | Operand::Arith(..) | Operand::Function(..) => None,
     };
-    let type_code = match value {
-        AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_) => return Ok(()),
-        AttributeValue::Bool(_) => "BOOL",
-        AttributeValue::Null => "NULL",
-        AttributeValue::L(_) => "L",
-        AttributeValue::M(_) => "M",
-        AttributeValue::SS(_) => "SS",
-        AttributeValue::NS(_) => "NS",
-        AttributeValue::BS(_) => "BS",
+    let Some(type_code) = type_code else {
+        return Ok(());
     };
     Err(format!(
         "Incorrect operand type for operator or function; operator or function: {symbol}, \

@@ -405,8 +405,8 @@ ExtendDB-internal:
 except a throttled one, and `UserErrors` counts each of them answered with a
 4xx other than a failed condition (`ConditionalCheckFailedRequests`), with
 `SystemErrors` in place of `UserErrors` for a 5xx. That covers a request the
-engine refuses, a point-in-time recovery restore or enable, which is refused
-before authorization, and a request refused in the authorization step: a
+engine refuses, a point-in-time recovery restore, which is refused before
+authorization, and a request refused in the authorization step: a
 table name or ARN that breaks the rules, a batch outside its count limits, an
 IAM denial. A request refused before the account is known (a missing or
 failed signature, an unknown operation, a body that does not parse or is too
@@ -672,7 +672,7 @@ struct TokenBucketState {
 }
 ```
 
-The handler calls `core::capacity::calculator` to compute consumed RCU/WCU, then calls `ThroughputTracker::consume()` to deduct tokens. If insufficient tokens, returns `ProvisionedThroughputExceededException`.
+The handler calls `core::capacity::calculator` to compute consumed RCU/WCU, then calls `ThroughputTracker::consume()` to deduct tokens. If insufficient tokens, returns the throttle error for the refusing bucket and billing mode (`throttle_helpers::throttle_error`): the provisioned class, `ThrottlingException` or `RequestLimitExceeded`, with the table ARN and the limit in the reasons list where the service sends one; see differences-from-dynamodb.md.
 
 ---
 
