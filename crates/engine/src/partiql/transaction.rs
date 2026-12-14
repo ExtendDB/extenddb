@@ -45,7 +45,7 @@ use crate::{
     DispatchResult, OperationContext, handle_transact_get_items, handle_transact_write_items,
 };
 
-use members::{build_write_member, check_exists_form, check_parameter_count, member_reason};
+use members::{build_write_member, check_exists_form, member_reason};
 
 mod members;
 
@@ -165,7 +165,8 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
     if let Statement::Select(select) = &stmt {
         super::select::check_projection(select).map_err(|message| positional(&message))?;
     }
-    check_parameter_count(&stmt, req.parameters.len(), i)?;
+    super::check_parameter_count(&stmt, req.parameters.len())
+        .map_err(|message| positional(&message))?;
     Ok((req, stmt))
 }
 
@@ -335,8 +336,8 @@ fn member_projection(
     let mut bridge = ExprBridge::new(&[]);
     let rendered: Vec<String> = paths.iter().map(|path| bridge.path(path)).collect();
     let maps = build_expression_maps(Some(&bridge.names_map()), None);
-    let paths = parse_projection_expr(&rendered.join(", "), &ctx.limits)?;
-    ItemProjection::compile(&paths, &maps, true).map(Some)
+    let (paths, list_index) = parse_projection_expr(&rendered.join(", "), &ctx.limits)?;
+    ItemProjection::compile(&paths, list_index.as_deref(), &maps, true).map(Some)
 }
 
 /// Give each item of a `TransactGetItems` answer its member's projection.

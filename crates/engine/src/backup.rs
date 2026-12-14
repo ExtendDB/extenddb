@@ -67,12 +67,12 @@ use crate::{OperationContext, serialize_output};
 /// therefore tell "my backup does not exist" (`BackupNotFoundException`, from
 /// the backend) from "that ARN belongs to another account".
 ///
-/// The service trims a trailing newline (measured on DynamoDB). An ARN whose
-/// region is not the server's is looked up as written only, never in the
-/// server's region ([`other_region`]), so a backup created under an earlier
-/// `server.region` stays reachable by the ARN `ListBackups` reports for it.
-/// Under a `server.region` outside `[a-z0-9-]`, which no request can name,
-/// every ARN is looked up as on main.
+/// The service ignores one trailing line terminator (measured on DynamoDB).
+/// An ARN whose region is not the server's is looked up as written only (the
+/// terminator stripped), never in the server's region ([`other_region`]), so
+/// a backup created under an earlier `server.region` stays reachable by the
+/// ARN `ListBackups` reports for it. Under a `server.region` outside
+/// `[a-z0-9-]`, which no request can name, every ARN is looked up as on main.
 ///
 /// Backends additionally filter on `account_id`, so a mismatch can never
 /// resolve even if this check were bypassed.
@@ -105,9 +105,10 @@ fn backup_arn_field(
 /// there is one. For the operator commands ([`Self::new`]) the first is the
 /// ARN this deployment issues for the backup the caller named
 /// ([`canonical_backup_arn`]) and the second, when it differs, the ARN as
-/// the caller wrote it, trimmed. For a request ([`Self::requested`]) an ARN
-/// in another region has the ARN as written as its only spelling. The strings are what the legacy reader is addressed
-/// by, built as main built them; each is also parsed once, here, into the
+/// the caller wrote it, one trailing line terminator stripped. For a request
+/// ([`Self::requested`]) an ARN in another region has the ARN as written as
+/// its only spelling. The strings are what the legacy reader is addressed by,
+/// built as main built them; each is also parsed once, here, into the
 /// [`BackupArn`] the catalog index is addressed by. `BackupArn` applies two
 /// store-prefix rules `check_backup_arn` does not (a table name over 255
 /// bytes, or made only of dots), which a legacy backup can break: main's
@@ -179,6 +180,17 @@ fn backup_not_found(arn: &str) -> DynamoDbError {
         "{}: {arn}",
         extenddb_storage::backup_catalog::BACKUP_NOT_FOUND
     ))
+}
+
+/// A `BackupNotFoundException` of `DescribeBackup`, `DeleteBackup` or
+/// `RestoreTableFromBackup` names the `BackupArn` as the request wrote it,
+/// its trailing line terminator included, where the lookup used the stripped
+/// spelling (measured on DynamoDB on 2026-11-21).
+fn named_as_requested(e: DynamoDbError, requested: Option<&str>) -> DynamoDbError {
+    match (e, requested) {
+        (DynamoDbError::BackupNotFoundException(_), Some(arn)) => backup_not_found(arn),
+        (e, _) => e,
+    }
 }
 
 /// The error for a CREATING row, or one whose backup a CREATING restore
@@ -525,7 +537,7 @@ pub(crate) async fn handle_describe_backup(
     let backup_arn = backup_arn_field(&body, &ctx.account_id, &ctx.region)?;
     let desc = describe_backup(&*ctx.storage, &ctx.account_id, &ctx.region, &backup_arn)
         .await
-        .map_err(|e| other_region::not_found_as_sent(&body, &ctx.region, e))?;
+        .map_err(|e| named_as_requested(e, body["BackupArn"].as_str()))?;
     serialize_output(&json!({ "BackupDescription": desc }))
 }
 
@@ -719,7 +731,7 @@ pub(crate) async fn handle_delete_backup(
         &backup_arn,
     )
     .await
-    .map_err(|e| other_region::not_found_as_sent(&body, &ctx.region, e))?;
+    .map_err(|e| named_as_requested(e, body["BackupArn"].as_str()))?;
     serialize_output(&json!({ "BackupDescription": desc }))
 }
 
@@ -1444,8 +1456,8 @@ where
     Ok((target_table_name.to_owned(), response))
 }
 
-/// [`restore_named`], with a `BackupNotFoundException` for a `BackupArn` in
-/// another region naming the ARN as sent ([`other_region::not_found_as_sent`]).
+/// [`restore_named`], with a `BackupNotFoundException` naming the `BackupArn`
+/// as the request wrote it ([`named_as_requested`]).
 async fn restore_table_from_backup<S>(
     storage: &Arc<S>,
     runtime: &BackupRuntime,
@@ -1467,7 +1479,7 @@ where
 {
     restore_named(storage, runtime, account_id, region, limits, body)
         .await
-        .map_err(|e| other_region::not_found_as_sent(body, region, e))
+        .map_err(|e| named_as_requested(e, body["BackupArn"].as_str()))
 }
 
 /// Steps 4 and 5 of a restore for a backup the catalog index has a row
@@ -1611,7 +1623,8 @@ async fn check_restore_target_name<S: TableEngine + ?Sized>(
 /// The service returns the target CREATING with `RestoreSummary`
 /// { `SourceBackupArn`, `SourceTableArn`, `RestoreDateTime` = the backup's
 /// creation time, `RestoreInProgress: true` }, omits `IndexStatus` on each
-/// GSI, and omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`,
+/// GSI and each vector index (the vector index measured on 2026-12-12), and
+/// omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`,
 /// and the table's `ProvisionedThroughput.NumberOfDecreasesToday` (all measured on
 /// DynamoDB; `SourceBackupArn` and `RestoreInProgress` also by the
 /// ground-truth runs of 2026-08-24).
@@ -1666,14 +1679,11 @@ fn restore_response(
             pt.remove("NumberOfDecreasesToday");
         }
     }
-    if let Some(indexes) = out
-        .pointer_mut("/TableDescription/GlobalSecondaryIndexes")
-        .and_then(Value::as_array_mut)
-    {
-        for index in indexes.iter_mut().filter_map(Value::as_object_mut) {
-            index.remove("IndexStatus");
-        }
-    }
+    crate::describe_table::remove_index_status(
+        &mut out,
+        "/TableDescription/GlobalSecondaryIndexes",
+    );
+    crate::describe_table::remove_index_status(&mut out, "/TableDescription/VectorIndexes");
     Ok(out)
 }
 

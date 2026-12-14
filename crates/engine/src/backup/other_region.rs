@@ -48,7 +48,7 @@ use extenddb_storage::util::BackupArnParts;
 use extenddb_storage::{RestoreTableOverrides, TableEngine};
 use serde_json::Value;
 
-use super::{BackupArnSpellings, backup_not_found, restore_storage_err_to_dynamo};
+use super::{BackupArnSpellings, restore_storage_err_to_dynamo};
 use crate::backup_requests::check_backup_arn;
 
 impl BackupArnSpellings {
@@ -78,20 +78,10 @@ fn is_other_region(arn_region: &str, server_region: &str) -> bool {
 
 /// The request's `BackupArn` as sent (untrimmed) when it is a backup ARN
 /// in another region than `region` ([`is_other_region`]).
-pub(super) fn in_other_region<'a>(body: &'a Value, region: &str) -> Option<&'a str> {
+fn in_other_region<'a>(body: &'a Value, region: &str) -> Option<&'a str> {
     let sent = body.get("BackupArn")?.as_str()?;
     let parts = check_backup_arn(sent).ok()?;
     is_other_region(parts.region, region).then_some(sent)
-}
-
-/// A `BackupNotFoundException` for a `BackupArn` in another region names the
-/// ARN as sent, surrounding whitespace included, as the service's does;
-/// every other error is returned as it is.
-pub(super) fn not_found_as_sent(body: &Value, region: &str, e: DynamoDbError) -> DynamoDbError {
-    match (e, in_other_region(body, region)) {
-        (DynamoDbError::BackupNotFoundException(_), Some(sent)) => backup_not_found(sent),
-        (e, _) => e,
-    }
 }
 
 /// The answer of a restore whose lookup found nothing (`missing`, a

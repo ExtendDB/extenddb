@@ -78,15 +78,11 @@ pub(super) async fn engine() -> Option<(MongoEngine, Writes)> {
     ));
     let client = mongodb::Client::with_options(options).expect("client");
     let tag = uuid::Uuid::new_v4().simple().to_string();
-    let engine = MongoEngine {
-        client: client.clone(),
-        catalog_db: client.database(&format!("r{}_cat", &tag[..12])),
-        data_db: client.database(&format!("r{}_data", &tag[..12])),
-        region: "us-east-1".to_owned(),
-        gsi_cache: Arc::default(),
-        tx_read_concern: mongodb::options::ReadConcern::snapshot(),
-        backup_liveness: crate::backup_engine::BackupLiveness::default(),
-    };
+    let engine = MongoEngine::for_test(
+        &client,
+        client.database(&format!("r{}_cat", &tag[..12])),
+        client.database(&format!("r{}_data", &tag[..12])),
+    );
     Some((engine, writes))
 }
 
