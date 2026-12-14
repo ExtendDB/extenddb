@@ -121,6 +121,21 @@ fn a_run_of_nots_keeps_its_parity() {
 }
 
 #[test]
+fn a_run_of_not_case_and_pivot_words_gets_the_answer_of_its_last_word() {
+    let set = |words: &str| format!("UPDATE \"t\" SET x = {words} a{KEY}");
+    let operator = || Err(format!("{WF}Unexpected operator"));
+    let keyword = || Err(format!("{WF}Unexpected keyword"));
+    assert_eq!(answer(&set("CASE NOT")), operator());
+    assert_eq!(answer(&set("NOT CASE")), keyword());
+    assert_eq!(answer(&set("PIVOT CASE NOT")), operator());
+    assert_eq!(answer(&set("NOT PIVOT CASE")), keyword());
+}
+
+// The thread a deep statement is parsed on keeps about five times the 26.9
+// MB that the worst parse used on a debug build (see the module comment).
+const _: () = assert!(LARGE_STACK_BYTES >= 4 * 26_900_000);
+
+#[test]
 fn a_long_condition_is_refused_without_overflowing() {
     // 8,189 and about 7,700 characters.
     assert_eq!(err(&nots(2040)), too_many_operators());
@@ -886,15 +901,13 @@ fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
     // condition, a value 1000 levels deep: 880 KB on Linux x86_64 (measured
     // 2026-11-24 with mincore; 870 KB on 2026-11-06), and about 1.1 MB on
     // macOS arm64, whose debug frames are larger (measured 2026-11-06). The
-    // 300 nested calls take 200 KB and the 300 levels of arithmetic 150 KB,
-    // and ExecuteStatement takes 983 KB of the request's thread for 300
-    // nested `if_not_exists` calls or 300 levels of arithmetic in a SET
-    // value, the engine's translation included (measured 2026-11-24). These
-    // checks, and the operator count after them, refuse the SET values past
-    // the count before the translation, except arithmetic on a literal that
-    // is not a number, or a `?` bound to such a value, within the count,
-    // which the translation refuses after at most 300 operators written
-    // before it and 300 written after it (see the engine's write tests). The
+    // 300 nested calls take 200 KB and the 300 levels of arithmetic 150 KB
+    // (measured 2026-11-24). These checks, and the operator count after
+    // them, refuse the SET values past the count before the translation,
+    // except arithmetic on a literal that is not a number, or a `?` bound to
+    // such a value, within the count, which the translation refuses after at
+    // most 300 operators written before it and 300 written after it. The
+    // engine's write tests run that translation on a 2 MiB thread. The
     // server refuses the last statement for its projected call before these
     // checks run.
     const WORKER_STACK_BYTES: usize = 2 << 20;
