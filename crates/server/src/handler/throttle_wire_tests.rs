@@ -452,7 +452,7 @@ mod failing_store;
 /// operation, the reason the backend's throttle names, the request, the
 /// status, and the (sum, data points) expected for each metric,
 /// `ThrottledRequests` and `SystemErrors` both for every table and for
-/// table T.
+/// table TTT.
 #[tokio::test]
 async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
     use extenddb_core::metrics::MetricName;
@@ -469,56 +469,59 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
         (
             "BatchGetItem",
             table,
-            json!({"RequestItems": {"T": {"Keys": keys(&["k1", "k2", "k3"])}}}),
+            json!({"RequestItems": {"TTT": {"Keys": keys(&["k1", "k2", "k3"])}}}),
             200,
             [(1.0, 1), z, z, z, z, z, z],
         ),
         (
             "BatchGetItem",
             key_range,
-            json!({"RequestItems": {"T": {"Keys": keys(&["k1", "k2", "k3"])}}}),
+            json!({"RequestItems": {"TTT": {"Keys": keys(&["k1", "k2", "k3"])}}}),
             200,
             [(1.0, 1), z, z, z, z, z, z],
         ),
         (
             "BatchWriteItem",
             table,
-            json!({"RequestItems": {"T": puts(&["p1", "k2"])}}),
+            json!({"RequestItems": {"TTT": puts(&["p1", "k2"])}}),
             200,
             [z, (1.0, 1), z, z, z, z, z],
         ),
         (
             "BatchGetItem",
             table,
-            json!({"RequestItems": {"T": {"Keys": keys(&["k2", "k3"])}}}),
+            json!({"RequestItems": {"TTT": {"Keys": keys(&["k2", "k3"])}}}),
             400,
             [(1.0, 1), z, (1.0, 1), (1.0, 1), z, z, z],
         ),
         (
             "BatchGetItem",
             key_range,
-            json!({"RequestItems": {"T": {"Keys": keys(&["k2", "k3"])}}}),
+            json!({"RequestItems": {"TTT": {"Keys": keys(&["k2", "k3"])}}}),
             400,
             [(1.0, 1), z, (1.0, 1), (1.0, 1), z, z, z],
         ),
         (
             "BatchGetItem",
             table,
-            json!({"RequestItems": {"T": {"Keys": keys(&["k2"])}, "U": {"Keys": keys(&["k3"])}}}),
+            json!({"RequestItems": {
+                "TTT": {"Keys": keys(&["k2"])},
+                "UUU": {"Keys": keys(&["k3"])}
+            }}),
             400,
             [(2.0, 2), z, (1.0, 1), z, z, z, z],
         ),
         (
             "BatchWriteItem",
             table,
-            json!({"RequestItems": {"T": puts(&["k2", "k3"])}}),
+            json!({"RequestItems": {"TTT": puts(&["k2", "k3"])}}),
             400,
             [z, (2.0, 1), (1.0, 1), (1.0, 1), z, z, z],
         ),
         (
             "BatchWriteItem",
             table,
-            json!({"RequestItems": {"T": puts(&["k2", "c1"])}}),
+            json!({"RequestItems": {"TTT": puts(&["k2", "c1"])}}),
             503,
             [z, z, z, z, z, (1.0, 1), z],
         ),
@@ -538,10 +541,10 @@ async fn a_batch_a_backend_throttled_records_the_throttle_metrics() {
             (MetricName::ReadThrottleEvents, None),
             (MetricName::WriteThrottleEvents, None),
             (MetricName::ThrottledRequests, None),
-            (MetricName::ThrottledRequests, Some("T")),
+            (MetricName::ThrottledRequests, Some("TTT")),
             (MetricName::UserErrors, None),
             (MetricName::SystemErrors, None),
-            (MetricName::SystemErrors, Some("T")),
+            (MetricName::SystemErrors, Some("TTT")),
         ]
         .into_iter()
         .zip(expected)
