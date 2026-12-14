@@ -4,4 +4,4 @@
 
 A `CreateTable` that still runs its `CREATE TABLE` statements at that bound answers success for a table that the round removed. The tables that it creates after the removal stay in the account keyspace. The Known Limitations list in `docs/cassandra-setup.md` gives this limit.
 
-**Who is affected.** Deployments on Cassandra: a client that sends a `CreateTable` again after one failed, and a cluster where a `CreateTable` can run longer than that bound. No catalog migration or configuration change is required.
+**Who is affected.** Deployments on Cassandra: a client that sends a `CreateTable` again after one failed, and a cluster where a `CreateTable` can run longer than that bound. A table that 1.1.0 or an earlier release made `ACTIVE` without all of its tables stays `ACTIVE` after the upgrade, because the round reads only `CREATING` tables. Such a table is one whose `CreateTable` failed or did not finish. `DeleteTable` removes it, and a `CreateTable` of the name then succeeds. No catalog migration or configuration change is required.
