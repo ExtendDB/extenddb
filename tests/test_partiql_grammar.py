@@ -1908,6 +1908,8 @@ def test_a_value_after_in_and_a_name_as_a_key_keep_their_refusals(dynamodb_clien
         ("pk = '{p}' AND (a) > (b)", []),
         ("pk = '{p}' AND begins_with((sk), 'b')", ["b"]),
         ("pk = '{p}' AND size((m)) > 1", ["b", "c"]),
+        ("pk = '{p}' AND size(m) IN [size(m)]", ["b", "c"]),
+        ("pk = '{p}' AND size(m) BETWEEN 0 AND size(m)", ["b", "c"]),
         ("pk = '{p}' AND attribute_exists((a))", ["b", "c"]),
         ("pk = '{p}' AND (m).k = 1", ["b", "c"]),
         ("pk = '{p}' AND (m)['k'] = 1", ["b", "c"]),

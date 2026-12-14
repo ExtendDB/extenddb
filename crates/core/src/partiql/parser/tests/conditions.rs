@@ -15,6 +15,16 @@ fn empty_in_list_is_rejected() {
 }
 
 #[test]
+fn a_size_call_is_the_first_operand_of_in_and_between() {
+    for condition in ["size(a) IN [size(a)]", "size(a) BETWEEN a AND a"] {
+        parse(&format!(
+            "SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}"
+        ))
+        .unwrap_or_else(|e| panic!("{condition}: {}", e.message));
+    }
+}
+
+#[test]
 fn a_token_that_closes_what_encloses_an_in_list_or_a_map_key_is_an_unexpected_term() {
     for condition in [
         "a IN ]",
