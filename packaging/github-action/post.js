@@ -18,7 +18,14 @@ const answers = (url) =>
 async function main() {
   // Kill the pid only while the server answers: the system can give the pid
   // of a server that exited earlier to another process.
-  if (pid && (await answers(endpoint))) process.kill(Number(pid));
+  if (pid && (await answers(endpoint))) {
+    try {
+      process.kill(Number(pid));
+    } catch (err) {
+      // The runner stops the server when the job ends in any case.
+      console.log(`could not stop the ExtendDB server: ${err.message}`);
+    }
+  }
   if (log && fs.existsSync(log)) {
     // The log is the server's text, so the runner must not read workflow
     // commands in it.
@@ -32,6 +39,5 @@ async function main() {
 }
 
 main().catch((err) => {
-  // The runner stops the server when the job ends in any case.
-  console.log(`could not stop the ExtendDB server: ${err.message}`);
+  console.log(`could not print the ExtendDB server log: ${err.message}`);
 });
