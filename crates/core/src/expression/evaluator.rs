@@ -83,7 +83,7 @@ pub(crate) fn evaluate_condition_at(
             let hi = resolve_to_value(high, item, maps)?;
             // DynamoDB validates bounds when both are literal placeholders.
             // The semantic pass checks them first; this serves the conditions
-            // built without it, from a legacy `Expected` or filter.
+            // built without it, from a legacy `Expected`.
             if matches!(low.as_ref(), Expr::Placeholder(_))
                 && matches!(high.as_ref(), Expr::Placeholder(_))
                 && let (Some(l), Some(h)) = (lo.as_deref(), hi.as_deref())
