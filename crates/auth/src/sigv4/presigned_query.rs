@@ -54,6 +54,16 @@ const KEY_PREFIXES: [&str; 11] = [
 /// `UnrecognizedClientException`); on ListTables, DescribeTable, and GetItem
 /// with a header that names no recognised key, it is refused.
 ///
+/// Where the name is matched after percent-decoding, a query string with a
+/// `%` that is not followed by two hex digits, in any parameter name or value,
+/// is refused with `InvalidQueryStringException` and no message instead.
+/// Measured 2026-12-14 on ListTables and DescribeTable with a valid header,
+/// and on GetItem with a header that names no recognised key, each request
+/// twice: `X-Amz-Algorithm=x%`, `X-Amz-Algorithm=x%4`, `X-Amz-Algorithm=x%zz`
+/// and `foo=%zz&X-Amz-Algorithm=AWS4-HMAC-SHA256` get it, and
+/// `X-Amz-Algorithm=%41` gets `InvalidSignatureException`. On GetItem and
+/// PutItem with a recognised key, `X-Amz-Algorithm=x%` gets [`FOUND_BOTH`].
+///
 /// A header whose algorithm starts with `aws4-` in another letter case than
 /// `AWS4-` is left to the header parse: the service answers it with
 /// `IncompleteSignatureException` whether or not the query carries the
@@ -62,7 +72,8 @@ const KEY_PREFIXES: [&str; 11] = [
 /// # Errors
 ///
 /// Returns `InvalidSignatureException`, with [`FOUND_BOTH`] or with an empty
-/// message, which leaves `message` out of the body.
+/// message, which leaves `message` out of the body, or
+/// `InvalidQueryStringException` with an empty message.
 pub fn refuse_header_with_presigned_query(
     query: Option<&str>,
     headers: &HeaderMap,
@@ -85,9 +96,21 @@ pub fn refuse_header_with_presigned_query(
         return Ok(());
     }
     if query_names_algorithm(query, true) {
+        if has_malformed_escape(query.as_bytes()) {
+            return Err(DynamoDbError::InvalidQueryStringException(String::new()));
+        }
         return Err(DynamoDbError::InvalidSignatureException(String::new()));
     }
     Ok(())
+}
+
+/// Whether `bytes` holds a `%` that is not followed by two hex digits.
+fn has_malformed_escape(bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'%'
+            && !(bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+    })
 }
 
 /// Whether one of the `&`-separated parameters of `query` is named

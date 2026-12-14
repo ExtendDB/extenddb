@@ -226,3 +226,46 @@ def test_get_item_without_a_recognised_key_decodes_the_name(endpoint_url, author
     assert _send(
         endpoint_url, GET_ITEM, _get_item_body(), ENCODED, authorization=authorization
     ) == (400, REFUSED)
+
+
+# Measured 2026-12-14, each request twice.
+BAD_QUERY = {"__type": "com.amazon.coral.service#InvalidQueryStringException"}
+MALFORMED = [
+    "X-Amz-Algorithm=x%",
+    "X-Amz-Algorithm=x%4",
+    "X-Amz-Algorithm=x%zz",
+    "foo=%zz&" + ALGORITHM,
+]
+
+
+@pytest.mark.parametrize("query", MALFORMED)
+def test_a_malformed_escape_is_an_invalid_query_string(endpoint_url, query):
+    describe = json.dumps({"TableName": NO_TABLE}).encode()
+    assert _send(endpoint_url, LIST_TABLES, LIMIT_ONE, query) == (400, BAD_QUERY)
+    assert _send(
+        endpoint_url, "DynamoDB_20120810.DescribeTable", describe, query
+    ) == (400, BAD_QUERY)
+    assert _send(
+        endpoint_url,
+        GET_ITEM,
+        _get_item_body(),
+        query,
+        authorization="AWS4-HMAC-SHA256 garbage",
+    ) == (400, BAD_QUERY)
+
+
+def test_a_well_formed_escape_keeps_the_refusal(endpoint_url):
+    assert _send(endpoint_url, LIST_TABLES, LIMIT_ONE, "X-Amz-Algorithm=%41") == (
+        400,
+        REFUSED,
+    )
+
+
+@pytest.mark.parametrize("query", MALFORMED)
+def test_a_malformed_escape_on_an_item_operation_names_both(endpoint_url, query):
+    put = json.dumps({"TableName": NO_TABLE, "Item": {"pk": {"S": "a"}}}).encode()
+    assert _send(endpoint_url, GET_ITEM, _get_item_body(), query) == (400, FOUND_BOTH)
+    assert _send(endpoint_url, "DynamoDB_20120810.PutItem", put, query) == (
+        400,
+        FOUND_BOTH,
+    )

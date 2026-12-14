@@ -408,3 +408,94 @@ fn percent_decoding_keeps_a_stray_percent() {
     assert_eq!(percent_decoded(b"a%G1"), b"a%G1");
     assert_eq!(percent_decoded(b"%"), b"%");
 }
+
+/// The error name, or `None` when the request goes on to authentication.
+fn refusal(operation: &str, authorization: &str, query: &str) -> Option<(&'static str, String)> {
+    match refuse_header_with_presigned_query(
+        Some(query),
+        &headers(Some(operation), Some(authorization)),
+    ) {
+        Ok(()) => None,
+        Err(DynamoDbError::InvalidSignatureException(m)) => Some(("InvalidSignatureException", m)),
+        Err(DynamoDbError::InvalidQueryStringException(m)) => {
+            Some(("InvalidQueryStringException", m))
+        }
+        Err(other) => panic!("unexpected refusal {other:?}"),
+    }
+}
+
+// Measured 2026-12-14, each request twice.
+#[test]
+fn malformed_escape_beside_the_parameter_is_an_invalid_query_string() {
+    let unrecognised = "AWS4-HMAC-SHA256 Credential=x/y, SignedHeaders=host, Signature=abc";
+    let cases = [
+        ("ListTables", VALID),
+        ("DescribeTable", VALID),
+        ("GetItem", "AWS4-HMAC-SHA256 garbage"),
+        ("GetItem", ""),
+        ("GetItem", unrecognised),
+        ("ListTables", "AWS4-HMAC-SHA256 garbage"),
+    ];
+    for (operation, header) in cases {
+        for query in [
+            "X-Amz-Algorithm=x%",
+            "X-Amz-Algorithm=x%4",
+            "X-Amz-Algorithm=x%zz",
+            "X-Amz-Algorithm=AWS4%2DHMAC-SHA256%",
+            "foo=%&X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            "foo=%zz&X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&foo=%",
+        ] {
+            assert_eq!(
+                refusal(operation, header, query),
+                Some(("InvalidQueryStringException", String::new())),
+                "{operation} {header:?} {query}"
+            );
+        }
+        // A well-formed escape keeps the refusal of the conflict.
+        assert_eq!(
+            refusal(operation, header, "X-Amz-Algorithm=%41"),
+            Some(("InvalidSignatureException", String::new())),
+            "{operation} {header:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_escape_on_an_item_operation_with_a_recognised_key_names_both() {
+    for operation in ["GetItem", "PutItem"] {
+        for query in [
+            "X-Amz-Algorithm=x%",
+            "X-Amz-Algorithm=x%4",
+            "X-Amz-Algorithm=x%zz",
+            "X-Amz-Algorithm=%41",
+            "foo=%&X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&foo=%",
+        ] {
+            assert_eq!(
+                refusal(operation, VALID, query),
+                Some(("InvalidSignatureException", FOUND_BOTH.to_owned())),
+                "{operation} {query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_escape_detection() {
+    for (bytes, malformed) in [
+        (&b"%"[..], true),
+        (b"%4", true),
+        (b"%zz", true),
+        (b"%4g", true),
+        (b"a%", true),
+        (b"%%41", true),
+        (b"%41", false),
+        (b"%2d%2D", false),
+        (b"%25", false),
+        (b"abc", false),
+        (b"", false),
+    ] {
+        assert_eq!(has_malformed_escape(bytes), malformed, "{bytes:?}");
+    }
+}

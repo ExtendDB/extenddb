@@ -192,6 +192,10 @@ pub enum DynamoDbError {
     /// SP-ERR-002: `SigV4` signature mismatch. HTTP 403.
     #[error("{0}")]
     InvalidSignatureException(String),
+    /// A query string that cannot be read, such as a `%` not followed by two
+    /// hex digits. HTTP 400.
+    #[error("{0}")]
+    InvalidQueryStringException(String),
 }
 
 impl DynamoDbError {
@@ -237,6 +241,7 @@ impl DynamoDbError {
             // SP-ERR-002: real DynamoDB returns 400 for invalid/unknown credentials.
             | Self::UnrecognizedClientException(_)
             | Self::InvalidSignatureException(_)
+            | Self::InvalidQueryStringException(_)
             // SP-ERR-002: DynamoDB returns 400 for missing/incomplete auth
             // (unlike IAM which uses 403). Verified against real DynamoDB.
             | Self::MissingAuthenticationToken(_)
@@ -300,6 +305,7 @@ impl DynamoDbError {
             }
             Self::RequestTimeoutException(_) => "RequestTimeoutException",
             Self::InvalidSignatureException(_) => "InvalidSignatureException",
+            Self::InvalidQueryStringException(_) => "InvalidQueryStringException",
         }
     }
 
@@ -312,7 +318,7 @@ impl DynamoDbError {
     /// - Infrastructure/auth errors → `com.amazon.coral.service#`
     ///   (`SerializationException`, `UnknownOperationException`,
     ///   `MissingAuthenticationToken`, `IncompleteSignature`,
-    ///   `InvalidSignatureException`)
+    ///   `InvalidSignatureException`, `InvalidQueryStringException`)
     /// - `ExpiredIteratorException`, `TrimmedDataAccessException` →
     ///   `com.amazonaws.dynamodb.streams.v20120810#` (the expiry measured
     ///   2026-10-22, quoted in `stream_errors_use_the_streams_namespace`; the
@@ -328,7 +334,8 @@ impl DynamoDbError {
             | Self::UnknownOperationException(_)
             | Self::MissingAuthenticationToken(_)
             | Self::IncompleteSignature(_)
-            | Self::InvalidSignatureException(_) => "com.amazon.coral.service#",
+            | Self::InvalidSignatureException(_)
+            | Self::InvalidQueryStringException(_) => "com.amazon.coral.service#",
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
                 "com.amazonaws.dynamodb.streams.v20120810#"
             }
@@ -375,7 +382,8 @@ impl DynamoDbError {
             | Self::TransactionInProgressException(m)
             | Self::ItemCollectionSizeLimitExceededException(m)
             | Self::RequestTimeoutException(m)
-            | Self::InvalidSignatureException(m) => m,
+            | Self::InvalidSignatureException(m)
+            | Self::InvalidQueryStringException(m) => m,
             Self::TransactionCanceledException { message, .. } => message,
         }
     }
@@ -593,6 +601,10 @@ mod tests {
             ),
             (DynamoDbError::TableNotFoundException(String::new()), 400),
             (DynamoDbError::InvalidSignatureException(String::new()), 400),
+            (
+                DynamoDbError::InvalidQueryStringException(String::new()),
+                400,
+            ),
         ];
         for (err, expected) in cases {
             assert_eq!(
