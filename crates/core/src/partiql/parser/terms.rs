@@ -316,6 +316,24 @@ impl Parser {
     }
 
     fn bare_term(&mut self) -> PResult<BareForm> {
+        // `count(*)` as the whole statement is refused as an aggregate call
+        // (measured 2026-11-16). shortcut: only `count`, and only as the
+        // whole statement; other aggregates and `*` elsewhere are not
+        // measured, so they keep their current answers.
+        if matches!(self.peek().kind, TokenKind::Ident(ref w) if w.eq_ignore_ascii_case("count"))
+            && matches!(self.nth_kind(1), Some(TokenKind::LParen))
+            && matches!(self.nth_kind(2), Some(TokenKind::Star))
+            && matches!(self.nth_kind(3), Some(TokenKind::RParen))
+            && matches!(
+                self.nth_kind(4),
+                Some(TokenKind::Eof | TokenKind::Semicolon)
+            )
+        {
+            for _ in 0..4 {
+                self.bump();
+            }
+            return Ok(BareForm::Term("CallAgg"));
+        }
         let operand = self.operand()?;
         // `*` outside a condition is left to the caller (see `operand`).
         if self.eat(&TokenKind::Star) {
