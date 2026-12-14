@@ -34,7 +34,8 @@ backfilling index``, in ExecuteStatement and in a BatchExecuteStatement
 response; one that sets a value nested past the item limit gets the nesting
 refusal instead. A PartiQL UPDATE that assigns a value that is not a vector to
 ``emb`` gets the vector error in the statement's words before its WHERE, on a
-missing item too (measured 14 Dec 2026). PutItem, DeleteItem, BatchWriteItem, and the Put, Delete
+missing item too, in ExecuteStatement, BatchExecuteStatement and as the
+reason of an ExecuteTransaction member (measured 14 Dec 2026). PutItem, DeleteItem, BatchWriteItem, and the Put, Delete
 and ConditionCheck members of a transaction are served. The answers did not
 change with the index projection (ALL, KEYS_ONLY, INCLUDE).
 
@@ -445,6 +446,7 @@ def test_partiql_update_checks_a_parameter_for_the_vector_attribute_in_its_own_w
         assert resp.status_code == 200, resp.text
         error = {"Code": "ValidationError", "Message": text}
         assert resp.json() == {"Responses": [{"Error": error, "TableName": name}]}, resp.text
+        cancelled(signed_post("ExecuteTransaction", {"TransactStatements": [body]}), [error])
     assert stored(name, "vector") == before
     assert stored(name, "missing") is None
 
@@ -457,18 +459,28 @@ def test_partiql_update_writes_a_component_out_of_range_as_sent(name, sent, writ
     """UpdateItem writes the same component without its trailing zeros."""
     statement = f"UPDATE \"{name}\" SET emb = ? WHERE pk = 'missing'"
     value = {"L": [{"N": "0"}, {"N": sent}, {"N": "0"}]}
-    resp = signed_post("ExecuteStatement", {"Statement": statement, "Parameters": [value]})
-    refused(
-        resp,
+    text = (
         STATEMENT_INVALID + f"Invalid value for parameter emb[1], Value: {written} is outside valid "
-        "range [-3.4028235E38, 3.4028235E38]. IndexName: vix",
+        "range [-3.4028235E38, 3.4028235E38]. IndexName: vix"
     )
+    body = {"Statement": statement, "Parameters": [value]}
+    refused(signed_post("ExecuteStatement", body), text)
+    resp = signed_post("ExecuteTransaction", {"TransactStatements": [body]})
+    cancelled(resp, [{"Code": "ValidationError", "Message": text}])
     resp = update(name, "missing", "SET emb = :s", {":s": value})
     refused(
         resp,
         INVALID + f"Invalid value for parameter emb[1], Value: {classic} is outside valid range "
         "[-3.4028235E38, 3.4028235E38]. IndexName: vix",
     )
+
+
+def test_a_transaction_member_beside_the_vector_member_has_no_reason(name):
+    other = {"Statement": f"UPDATE \"{name}\" SET extra = 'y' WHERE pk = 'missing-other'"}
+    body = {"Statement": f"UPDATE \"{name}\" SET emb = ? WHERE pk = 'missing'", "Parameters": [NOT_VECTORS["string"]]}
+    resp = signed_post("ExecuteTransaction", {"TransactStatements": [other, body]})
+    cancelled(resp, [{"Code": "None"}, {"Code": "ValidationError", "Message": STATEMENT_ERRORS["string"]}])
+    assert stored(name, "missing-other") is None
 
 
 def test_partiql_update_checks_the_nesting_limit_and_a_key_attribute_first(name):
@@ -480,6 +492,11 @@ def test_partiql_update_checks_the_nesting_limit_and_a_key_attribute_first(name)
     for pk in ("vector", "missing"):
         body = {"Statement": keyed % pk, "Parameters": [{"S": "x"}, {"S": "q"}]}
         refused(signed_post("ExecuteStatement", body), KEY_ERROR)
+    body = {"Statement": keyed % "vector", "Parameters": [{"S": "x"}, {"S": "q"}]}
+    resp = signed_post("ExecuteTransaction", {"TransactStatements": [body]})
+    cancelled(resp, [{"Code": "ValidationError", "Message": KEY_ERROR}])
+    body = {"Statement": nested, "Parameters": [{"S": "x"}, deep(33)]}
+    refused(signed_post("ExecuteTransaction", {"TransactStatements": [body]}), NESTING)
     assert stored(name, "vector") == before
     assert stored(name, "missing") is None
 

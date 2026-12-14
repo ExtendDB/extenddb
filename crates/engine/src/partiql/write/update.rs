@@ -119,7 +119,25 @@ async fn vector_refusal(
         .table_key_info(&update.table)
         .await
         .map_err(storage_err_to_dynamo)?;
-    let Some(vector) = update.sets.iter().find_map(|action| {
+    let Some((_, vector)) = vector_value_refusal(update, req, &key_info) else {
+        return Ok(None);
+    };
+    // A request that does not read back is answered by the update below.
+    Ok(update_refusal(&ctx.limits, parts, &key_info)
+        .ok()
+        .map(|earlier| earlier.unwrap_or(vector)))
+}
+
+/// The first value `update` assigns to the vector attribute of an index of
+/// `key_info` that the index does not accept: the refusal `UpdateItem` and
+/// `TransactWriteItems` give the value, and the refusal in the statement's
+/// words (see `statement_vector_refusal`).
+pub(crate) fn vector_value_refusal(
+    update: &UpdateStatement,
+    req: &SingleRequest,
+    key_info: &TableKeyInfo,
+) -> Option<(DynamoDbError, DynamoDbError)> {
+    update.sets.iter().find_map(|action| {
         if !action.path.steps.is_empty() {
             return None;
         }
@@ -132,14 +150,19 @@ async fn vector_refusal(
             .vector_indexes
             .iter()
             .filter(|index| index.vector_attribute_name == action.path.root)
-            .find_map(|index| statement_vector_refusal(value, given, index))
-    }) else {
-        return Ok(None);
-    };
-    // A request that does not read back is answered by the update below.
-    Ok(update_refusal(&ctx.limits, parts, &key_info)
-        .ok()
-        .map(|earlier| earlier.unwrap_or(vector)))
+            .find_map(|index| {
+                let statement = statement_vector_refusal(value, given, index)?;
+                let item =
+                    extenddb_core::types::Item::from([(action.path.root.clone(), value.clone())]);
+                let classic = extenddb_core::validation::validate_vector_write(
+                    &item,
+                    std::slice::from_ref(index),
+                    &[],
+                )
+                .err()?;
+                Some((classic, statement))
+            })
+    })
 }
 
 /// The refusal of an `UPDATE` that changes an item whose stored vector

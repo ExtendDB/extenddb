@@ -45,7 +45,10 @@ use crate::{
     DispatchResult, OperationContext, handle_transact_get_items, handle_transact_write_items,
 };
 
-use members::{build_write_member, check_exists_form, check_parameter_count, member_reason};
+use members::{
+    build_write_member, check_exists_form, check_parameter_count, member_reason,
+    reword_vector_reasons, vector_messages,
+};
 
 mod members;
 
@@ -421,9 +424,10 @@ async fn run_write(
         tbody["ReturnConsumedCapacity"] = json!(rcc);
     }
 
+    let vector_messages = vector_messages(ctx, parsed).await;
     match handle_transact_write_items(tbody, ctx).await {
         Ok(result) => Ok(reshape_write(result)),
-        Err(e) => Err(remap_write_error(e, &is_insert)),
+        Err(e) => Err(remap_write_error(e, &is_insert, &vector_messages)),
     }
 }
 
@@ -503,10 +507,16 @@ fn reshape_write(result: DispatchResult) -> DispatchResult {
 ///
 /// A duplicate-key `INSERT` fails the underlying `Put`'s `attribute_not_exists`
 /// condition, which the handler reports as `ConditionalCheckFailed`; the PartiQL
-/// surface reports `DuplicateItem` for that position. A reused idempotency token
+/// surface reports `DuplicateItem` for that position. A value an `UPDATE`
+/// assigns to a vector attribute that is not a vector gets the statement's
+/// words (see `reword_vector_reasons`). A reused idempotency token
 /// with a different body passes through: both surfaces answer it with
 /// `transact_write_helpers::IDEMPOTENT_MISMATCH_MESSAGE`.
-fn remap_write_error(err: DynamoDbError, is_insert: &[bool]) -> DynamoDbError {
+fn remap_write_error(
+    err: DynamoDbError,
+    is_insert: &[bool],
+    vector_messages: &[Option<(String, String)>],
+) -> DynamoDbError {
     match err {
         DynamoDbError::TransactionCanceledException {
             cancellation_reasons,
@@ -518,6 +528,7 @@ fn remap_write_error(err: DynamoDbError, is_insert: &[bool]) -> DynamoDbError {
                     *reason = common::duplicate_item_reason();
                 }
             }
+            reword_vector_reasons(&mut reasons, vector_messages);
             cancellation(reasons)
         }
         other => other,

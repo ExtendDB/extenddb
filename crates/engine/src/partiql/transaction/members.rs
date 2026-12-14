@@ -16,6 +16,51 @@ use crate::OperationContext;
 use crate::create_table::storage_err_to_dynamo;
 use crate::partiql::{SingleRequest, common, write};
 
+/// For each member, the reason `TransactWriteItems` gives an `UPDATE` that
+/// assigns a value that is not a vector to a vector attribute, with the
+/// message the statement surface gives it instead (see
+/// `write::vector_value_refusal`); `None` for any other member.
+pub(super) async fn vector_messages(
+    ctx: &OperationContext,
+    parsed: &[(SingleRequest, Statement)],
+) -> Vec<Option<(String, String)>> {
+    let mut messages = Vec::with_capacity(parsed.len());
+    for (req, stmt) in parsed {
+        let message = match stmt {
+            Statement::Update(update) => match ctx.table_key_info(&update.table).await {
+                Ok(key_info) if !key_info.vector_indexes.is_empty() => write::vector_value_refusal(
+                    update, req, &key_info,
+                )
+                .map(|(classic, statement)| {
+                    (classic.message().to_owned(), statement.message().to_owned())
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        messages.push(message);
+    }
+    messages
+}
+
+/// Give a `ValidationError` reason of an `UPDATE` member that carries the
+/// `TransactWriteItems` vector message the statement's message instead
+/// (measured 2026-12-14: the type, size, element and range forms, on a
+/// missing item and with a WHERE that fails, beside a member that passes).
+pub(super) fn reword_vector_reasons(
+    reasons: &mut [CancellationReason],
+    messages: &[Option<(String, String)>],
+) {
+    for (reason, message) in reasons.iter_mut().zip(messages) {
+        if let Some((classic, statement)) = message
+            && reason.code == "ValidationError"
+            && reason.message.as_deref() == Some(classic.as_str())
+        {
+            reason.message = Some(statement.clone());
+        }
+    }
+}
+
 /// Translate one PartiQL write statement (at position `index`) into its
 /// `TransactWriteItems` member, returning the member and whether it is an
 /// `INSERT`.
@@ -504,5 +549,56 @@ mod tests {
         assert!(check_parameter_count(&stmt, 3, 2).is_ok());
         let quoted = parse("UPDATE \"t\" SET a = '?' WHERE pk = 'k'").unwrap();
         assert!(check_parameter_count(&quoted, 0, 0).is_ok());
+    }
+
+    /// The reason of an `UPDATE` that assigns a string to the vector
+    /// attribute takes the statement's words; a reason with another message
+    /// and the reason of another member keep theirs.
+    #[test]
+    fn a_vector_reason_takes_the_statement_words() {
+        use extenddb_core::types::{Projection, ProjectionType, VectorIndexKeyInfo};
+        let table = TableKeyInfo {
+            vector_indexes: vec![VectorIndexKeyInfo {
+                index_name: "vix".to_owned(),
+                dimensions: 3,
+                vector_attribute_name: "emb".to_owned(),
+                search_schema: Vec::new(),
+                projection: Projection {
+                    projection_type: ProjectionType::All,
+                    non_key_attributes: None,
+                },
+            }],
+            ..composite_table()
+        };
+        let sql = "UPDATE \"t\" SET emb = ? WHERE pk = 'a' AND sk = 'b'";
+        let Statement::Update(update) = parse(sql).unwrap() else {
+            panic!("an UPDATE");
+        };
+        let body = json!({"Statement": sql, "Parameters": [{"S": "x"}]});
+        let req = SingleRequest::from_body(&body).unwrap();
+        let (classic, statement) = write::vector_value_refusal(&update, &req, &table).unwrap();
+        let messages = [
+            Some((classic.message().to_owned(), statement.message().to_owned())),
+            Some((classic.message().to_owned(), statement.message().to_owned())),
+            None,
+        ];
+        let mut reasons = vec![
+            CancellationReason::validation_error(classic.message()),
+            CancellationReason::validation_error("another"),
+            CancellationReason::none(),
+        ];
+        reword_vector_reasons(&mut reasons, &messages);
+        assert_eq!(
+            reasons[0].message.as_deref(),
+            Some(
+                "One or more parameter values are not valid. One or more parameter values were \
+                 invalid . Invalid type for parameter emb, Expected: L, Actual: S. IndexName: vix"
+            )
+        );
+        assert_eq!(reasons[1].message.as_deref(), Some("another"));
+        assert_eq!(
+            (reasons[2].code.as_str(), reasons[2].message.as_deref()),
+            ("None", None)
+        );
     }
 }
