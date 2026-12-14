@@ -22,6 +22,8 @@
 //      `signal`.
 //   5. `extenddb start` writes the server's progress lines to its stderr
 //      while it waits, and exits with the server's exit code.
+// Items 1 to 3 run twice: with the server's stderr piped to start(), and
+// detached, with its stderr in the log file that start() reads and returns.
 
 "use strict";
 
@@ -57,16 +59,22 @@ function startError(options) {
   );
 }
 
-async function waitsWhileTheServerReportsProgress() {
+async function waitsWhileTheServerReportsProgress(detached) {
   const port = await freePort();
   stub.fake(port, { readyAfterMs: 20000, progressEveryMs: 2000 });
   const lines = [];
   const started = Date.now();
-  const eb = await start({ port, memory: true, onProgress: (line) => lines.push(line) }).catch(
-    (error) => assert.fail(`a server reporting migration progress must be waited for: ${error}`)
+  const eb = await start({
+    port,
+    memory: true,
+    detached,
+    onProgress: (line) => lines.push(line),
+  }).catch((error) =>
+    assert.fail(`a server reporting migration progress must be waited for (detached ${detached}): ${error}`)
   );
   const elapsed = Date.now() - started;
   await eb.stop();
+  assert.strictEqual(Boolean(eb.log), detached, "start() returns a log file for a detached server only");
   assert.deepStrictEqual(stub.spawned.get(port).args, ["serve", "--foreground"]);
   assert.ok(elapsed > 15000, `the reporting server answered after ${elapsed}ms, within the plain timeout`);
   assert.ok(
@@ -75,11 +83,11 @@ async function waitsWhileTheServerReportsProgress() {
   );
 }
 
-async function givesUpOnASilentServerAndStopsIt() {
+async function givesUpOnASilentServerAndStopsIt(detached) {
   const port = await freePort();
   stub.fake(port, { readyAfterMs: 60000 });
   const started = Date.now();
-  const error = await startError({ port, memory: true });
+  const error = await startError({ port, memory: true, detached });
   const elapsed = Date.now() - started;
   assert.ok(error, "a server that prints nothing must time out");
   assert.match(error.message, /did not become healthy within the 15000ms startup timeout$/);
@@ -90,15 +98,20 @@ async function givesUpOnASilentServerAndStopsIt() {
   const { child } = stub.spawned.get(port);
   assert.ok(
     child.exitCode !== null || child.signalCode !== null,
-    "start() rejected while the server it gave up on was still running"
+    `start() rejected while the server it gave up on was still running (detached ${detached})`
   );
 }
 
-async function carriesTheExitCode() {
+async function carriesTheExitCode(detached) {
   const port = await freePort();
   stub.fake(port, { progressEveryMs: 200, exitAfterMs: 1500, exitCode: 6 });
   const lines = [];
-  const error = await startError({ port, memory: true, onProgress: (line) => lines.push(line) });
+  const error = await startError({
+    port,
+    memory: true,
+    detached,
+    onProgress: (line) => lines.push(line),
+  });
   assert.ok(error, "a server that exits during startup must reject start()");
   assert.strictEqual(error.exitCode, 6, `exitCode of ${error.message}`);
   assert.strictEqual(error.signal, null);
@@ -175,9 +188,12 @@ async function main() {
   }, 90000);
   try {
     await Promise.all([
-      waitsWhileTheServerReportsProgress(),
-      givesUpOnASilentServerAndStopsIt(),
-      carriesTheExitCode(),
+      waitsWhileTheServerReportsProgress(false),
+      waitsWhileTheServerReportsProgress(true),
+      givesUpOnASilentServerAndStopsIt(false),
+      givesUpOnASilentServerAndStopsIt(true),
+      carriesTheExitCode(false),
+      carriesTheExitCode(true),
       carriesTheSignal(),
       cliShowsProgressAndExitsWithTheServersCode(),
     ]);
@@ -185,7 +201,7 @@ async function main() {
     clearTimeout(guard);
     for (const { child } of stub.spawned.values()) child.kill("SIGKILL");
   }
-  console.log("start tests: 5 scenarios passed");
+  console.log("start tests: 5 scenarios passed, 1 to 3 piped and detached");
 }
 
 main().catch((err) => {

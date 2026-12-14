@@ -6,7 +6,11 @@
 //! The service reads a WHERE clause as an OR of disjuncts. It splits at every
 //! OR with a condition on a key attribute on either side, and at every IN on a
 //! key attribute (one disjunct per value), and AND distributes over the split.
-//! It then takes the disjuncts in order (measured 2026-11-02):
+//! A condition that tests another attribute, with a key attribute after it
+//! (`a = sk`, `a IN [sk]`), is not on a key attribute and splits no OR
+//! (measured 2026-12-12: `pk = 'p' AND (a = b OR samesk = sk)` is refused for
+//! sk in the filter, not as overlapping). The service then takes the
+//! disjuncts in order (measured 2026-11-02):
 //!
 //! * A disjunct reads by key when it holds one distinct equality of the
 //!   partition key with a literal or parameter and no other predicate on the
@@ -15,10 +19,13 @@
 //!   values) and nothing else. A value on the left is the mirrored
 //!   comparison: `1 < sk` is `sk > 1`.
 //! * Any other predicate on a key attribute (`<>`, `NOT` over one condition,
-//!   a function of it, a second value, an IN with a path in its list) makes
-//!   the disjunct a scan, and the first disjunct that is a scan makes the
-//!   whole statement one: nothing after it is examined.
-//! * A key attribute compared with another path (`sk = a`), a path into a key
+//!   a function of it, a second value, an IN with a path in its list, a
+//!   comparison with another attribute that would be no key condition with a
+//!   value in its place: `pk < a`, `sk <> a`, `begins_with(pk, a)`, measured
+//!   2026-12-12) makes the disjunct a scan, and the first disjunct that is a
+//!   scan makes the whole statement one: nothing after it is examined.
+//! * The other comparisons of a key with a path (`sk = a`), a key compared
+//!   with a function of an attribute (`sk <> size(a)`), a path into a key
 //!   attribute (`sk.x`), and a NOT over an AND or an OR that names a key
 //!   attribute, are not predicates on the key: they stay in the disjunct's
 //!   filter, which a keyed read refuses.
@@ -51,19 +58,50 @@ mod roles;
 mod split;
 
 use ranges::{Bound, Interval, interval};
-use roles::{Role, is_key_condition, role};
-use split::{Split, key_read, split};
+use roles::{Role, first_role, is_key_condition, role};
+use split::{Split, key_read, partition_values, split};
 
 /// The key attribute names of the target (table or index).
 #[derive(Debug, Clone, Copy)]
 pub struct KeyNames<'a> {
     pub partition: &'a str,
     pub sort: Option<&'a str>,
+    /// For a read of an index, the partition key and the sort key of its
+    /// table; `None` for a read of a table.
+    pub table: Option<(&'a str, Option<&'a str>)>,
+    /// Whether the target is a global secondary index.
+    pub global: bool,
 }
 
 impl KeyNames<'_> {
     fn is_key(&self, name: &str) -> bool {
         name == self.partition || Some(name) == self.sort
+    }
+
+    /// Whether `name` is a key attribute of the table of the index read.
+    fn is_table_key(&self, name: &str) -> bool {
+        self.table
+            .is_some_and(|(partition, sort)| name == partition || Some(name) == sort)
+    }
+
+    /// The key the filter refusal names of the keys in `named`: the index
+    /// partition key on a global index, else the sort key, when it is among
+    /// them, else the first. Measured 2026-12-13, beside `pk = 'p'` or `gk =
+    /// 'g'`: `samepk = pk AND (a = b OR samesk = sk)` names sk on a table, as
+    /// the same terms name lsk on a local index and ts on a table keyed on id
+    /// and ts, and `(samegs = gs OR samegk = gk)` names gk on a global index,
+    /// whatever the term order. On a global index keyed on the table's
+    /// partition key and gs, `(samegs = gs OR samepk = pk)` names pk.
+    fn named<'a>(&self, mut named: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
+        let first = if self.global {
+            Some(self.partition)
+        } else {
+            self.sort
+        };
+        named
+            .clone()
+            .find(|name| Some(*name) == first)
+            .or_else(|| named.next())
     }
 }
 
@@ -126,6 +164,10 @@ pub struct WhereAnalysis<'a> {
     keyed: bool,
     /// How many disjuncts the WHERE splits into, at most `u64::MAX`.
     disjuncts: u64,
+    /// For a scan only because a disjunct compares a key attribute with
+    /// another attribute, the partition values of the WHERE (see
+    /// [`WhereAnalysis::scan_partitions`]).
+    scan_partitions: Option<Vec<&'a Operand>>,
 }
 
 impl<'a> WhereAnalysis<'a> {
@@ -149,6 +191,11 @@ impl<'a> WhereAnalysis<'a> {
             complete,
             tally,
         } = split(where_clause, keys, value_of);
+        let scan_partitions = tally.reads_by_key_but_for_paths().then(|| {
+            let mut values = Vec::new();
+            partition_values(where_clause, keys, &mut values);
+            values
+        });
         let mut reads = Vec::with_capacity(branches.len());
         for branch in &branches {
             match key_read(&branch.conjuncts, value_of) {
@@ -159,6 +206,7 @@ impl<'a> WhereAnalysis<'a> {
                         reads,
                         keyed: false,
                         disjuncts: tally.count,
+                        scan_partitions,
                     };
                 }
             }
@@ -168,7 +216,22 @@ impl<'a> WhereAnalysis<'a> {
             keyed: (complete || tally.reads_by_key()) && !reads.is_empty(),
             reads,
             disjuncts: tally.count,
+            scan_partitions,
         }
+    }
+
+    /// For a scan only because a disjunct compares a key attribute with
+    /// another attribute (`pk = 'b' AND sk <> a`), when every disjunct gives
+    /// the partition key a value by equality: each value the WHERE gives it,
+    /// in statement order, which `dynamodb:LeadingKeys` holds as it did when
+    /// such a comparison stayed in the filter of a read by key. The values of
+    /// the disjuncts past the first [`MAX_BRANCHES`] are among them. `None`
+    /// for a read by key and for any other scan. DynamoDB's
+    /// `dynamodb:LeadingKeys` for such a scan is not measured, so a caller
+    /// fenced to other partitions is still refused it.
+    #[must_use]
+    pub fn scan_partitions(&self) -> Option<&[&'a Operand]> {
+        self.scan_partitions.as_deref()
     }
 
     /// How many disjuncts the WHERE splits into, those past the first
@@ -337,17 +400,23 @@ pub const OVERLAP_MESSAGE: &str =
     "Overlapping conditions with range keys are not supported in where clause";
 
 /// The refusal of a keyed read whose filter compares a key attribute with
-/// another path, naming the key of the first such condition (measured
-/// 2026-11-02: `pk = 'a' AND sk = a`, `a = sk`, `sk = pk` and `pk = a` name
-/// the key compared).
+/// another path, naming one key for the whole filter (see
+/// [`KeyNames::named`]; measured 2026-11-02: `pk = 'a' AND sk = a`, `a = sk`,
+/// `sk = pk` and `pk = a` name the key compared).
 #[must_use]
 pub fn filter_key_refusal(filter: &[&WhereExpr], keys: KeyNames<'_>) -> Option<String> {
-    filter.iter().find_map(|term| match role(term, keys) {
-        Role::KeyAndPath(key) => Some(format!(
+    let named: Vec<&str> = filter
+        .iter()
+        .filter_map(|term| match role(term, keys) {
+            Role::KeyAndPath(key) | Role::PathAndKey(key) => Some(key),
+            _ => None,
+        })
+        .collect();
+    keys.named(named.into_iter()).map(|key| {
+        format!(
             "Filter Expression can only contain non-primary key attributes: Primary key \
              attribute: {key}"
-        )),
-        _ => None,
+        )
     })
 }
 
@@ -426,24 +495,12 @@ fn scalar_message(key: &str) -> String {
 }
 
 /// The key attribute of the first condition of a WHERE, in statement order,
-/// that reads a path into a key attribute. The walk goes through AND and OR
-/// only, with its own stack, and asks each other condition its role.
+/// that reads a path into a key attribute (see [`first_role`]).
 fn first_path_into_key<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
-    let mut pending = vec![expr];
-    while let Some(expr) = pending.pop() {
-        match expr {
-            WhereExpr::And(a, b) | WhereExpr::Or(a, b) => {
-                pending.push(b);
-                pending.push(a);
-            }
-            condition => {
-                if let Role::IntoKey(key) = role(condition, keys) {
-                    return Some(key);
-                }
-            }
-        }
-    }
-    None
+    first_role(expr, keys, |role| match role {
+        Role::IntoKey(key) => Some(key),
+        _ => None,
+    })
 }
 
 /// The order in which two disjuncts read by key are read: by partition

@@ -186,6 +186,10 @@ pub(super) async fn run(
     let keys = KeyNames {
         partition: partition.unwrap_or_default(),
         sort,
+        table: index_info
+            .as_ref()
+            .and(common::table_keys(&key_info.key_schema)),
+        global: is_gsi,
     };
     // A condition function with a key attribute as an argument is refused as
     // an operand, as before calls were taken as operands (see

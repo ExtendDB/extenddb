@@ -155,6 +155,38 @@ fn the_other_refusals_of_the_statement_come_first() {
 }
 
 #[test]
+fn a_repeat_comes_before_the_operator_count_of_the_set_values() {
+    // 301 operators in the SET values (measured in us-east-1 on 2026-12-12,
+    // four times for each repeat over two tables, and on 2026-12-13 twice
+    // each with `1e200` and with nested calls).
+    let flat = (0..301)
+        .map(|i| format!("x{i} = a + 1"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let calls = format!(
+        "x = {}1{}",
+        "if_not_exists(x, ".repeat(301),
+        ")".repeat(301)
+    );
+    for (sets, condition, expected) in [
+        (flat.clone(), "pk = pk", refusal("=", "[pk]")),
+        (flat.clone(), "a = a AND pk = 'q'", refusal("=", "[a]")),
+        (
+            format!("{flat}, y = 1e200"),
+            "pk = pk",
+            refusal("=", "[pk]"),
+        ),
+        (calls, "pk = pk", refusal("=", "[pk]")),
+    ] {
+        assert_eq!(
+            request_err(&format!("UPDATE \"tbl\" SET {sets} WHERE {condition}")),
+            expected,
+            "{condition}"
+        );
+    }
+}
+
+#[test]
 fn a_projected_call_keeps_its_refusal() {
     // A COUNT(*) or null projection is refused for itself; the repeat does not
     // replace it (the projection refusal is the engine's, so the parse passes).
