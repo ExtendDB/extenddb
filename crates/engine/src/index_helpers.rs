@@ -232,13 +232,18 @@ pub async fn classify_unresolved_index_read(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use extenddb_core::types::{
         DistanceFunction, IndexStatus, Projection, VectorAttribute, VectorIndexDescription,
     };
 
-    fn description(index_status: IndexStatus, backfilling: Option<bool>) -> VectorIndexDescription {
+    /// The vector index `vidx` at the given status, as the engine's tests
+    /// describe it.
+    pub(crate) fn description(
+        index_status: IndexStatus,
+        backfilling: Option<bool>,
+    ) -> VectorIndexDescription {
         VectorIndexDescription {
             index_name: "vidx".to_owned(),
             vector_attribute: VectorAttribute {

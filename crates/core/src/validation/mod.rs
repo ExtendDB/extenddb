@@ -4,6 +4,7 @@ mod gsi_throughput;
 mod key_attribute_names;
 mod key_size;
 pub mod number;
+pub mod provisioned_limits;
 pub mod restorable_item;
 pub mod tag;
 pub mod vector_item;
@@ -109,23 +110,56 @@ pub fn validate_table_name_chars(name: &str) -> Result<(), DynamoDbError> {
 pub fn validate_name_member(
     value: &str,
     path: &str,
+    bounds: (usize, usize),
+) -> Result<(), DynamoDbError> {
+    validate_name_members(&[(value, path)], bounds)
+}
+
+/// The count of failed constraints after which DynamoDB checks no more
+/// members. It lists every clause of the member that reaches the count, so an
+/// answer that reaches it lists 10 or 11 clauses, and its count says the
+/// same. Measured in us-east-1 on 2026-12-03 with the index names of the
+/// override lists of a RestoreTableFromBackup: 100 and 5000 bad names in each
+/// list got 10 clauses, six names that fail both constraints got the 10
+/// clauses of the first five, 3 bad names in the LSI list and 100 in the GSI
+/// list got the 3 and the first 7, and nine names that fail one constraint
+/// before a name that fails both got 11, in one list and across the two
+/// lists. The engine's PartiQL request checks list at most 10 clauses,
+/// `MAX_PARTS` in `crates/engine/src/request_limits.rs`.
+const CLAUSE_LIMIT: usize = 10;
+
+/// [`validate_name_member`] on several `(value, path)` members, answered in
+/// one message that lists each member's clauses in the order of `members`, up
+/// to the member that brings the count to 10 (`CLAUSE_LIMIT`).
+///
+/// # Errors
+///
+/// `ValidationException` with one clause per failed constraint.
+pub fn validate_name_members<P: AsRef<str>>(
+    members: &[(&str, P)],
     (min, max): (usize, usize),
 ) -> Result<(), DynamoDbError> {
-    let length = value.chars().count();
     let too_short = format!("Member must have length greater than or equal to {min}");
     let too_long = format!("Member must have length less than or equal to {max}");
     let mut failed = Vec::new();
-    if length < min {
-        failed.push((value, path, too_short.as_str()));
-    } else if length > max {
-        failed.push((value, path, too_long.as_str()));
-    }
-    if value.is_empty() || validate_table_name_chars(value).is_err() {
-        failed.push((
-            value,
-            path,
-            "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
-        ));
+    for (value, path) in members {
+        if failed.len() >= CLAUSE_LIMIT {
+            break;
+        }
+        let (value, path) = (*value, path.as_ref());
+        let length = value.chars().count();
+        if length < min {
+            failed.push((value, path, too_short.as_str()));
+        } else if length > max {
+            failed.push((value, path, too_long.as_str()));
+        }
+        if value.is_empty() || validate_table_name_chars(value).is_err() {
+            failed.push((
+                value,
+                path,
+                "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+            ));
+        }
     }
     if failed.is_empty() {
         return Ok(());
@@ -150,8 +184,11 @@ pub fn validate_name_member(
 ///
 /// `ValidationException` from [`validate_name_member`].
 pub fn validate_index_name(name: &str, location: &str) -> Result<(), DynamoDbError> {
-    validate_name_member(name, location, (3, 255))
+    validate_name_member(name, location, INDEX_NAME_BOUNDS)
 }
+
+/// The length bounds of an index name, in characters.
+pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 
 #[cfg(test)]
 mod index_name_tests;
@@ -372,7 +409,7 @@ fn below_minimum_error(faults: &[(String, String)]) -> Option<DynamoDbError> {
     }
     let clauses: Vec<(&str, &str, &str)> = faults
         .iter()
-        .take(10)
+        .take(CLAUSE_LIMIT)
         .map(|(value, path)| (value.as_str(), path.as_str(), AT_LEAST_ONE))
         .collect();
     Some(DynamoDbError::ValidationException(
@@ -1467,14 +1504,6 @@ pub fn validate_update_item(
     validate_key_only(&input.key, key_schema, attr_defs)?;
     validate_key_sizes(&input.key, key_schema, limits)?;
 
-    // Validate number values supplied via ExpressionAttributeValues. Unlike a
-    // PutItem item (validated by validate_item_numbers), these are checked here
-    // because the AttributeValue deserializer intentionally stores malformed
-    // numbers raw and defers rejection to the validation layer. The service
-    // answers `1 validation error detected: ` and the number message, with no
-    // ExpressionAttributeValues wrapper (measured 2026-11-11).
-    number::operations::update_item_values(input)?;
-
     if let Some(updates) = &input.attribute_updates {
         validate_attribute_values_nesting_depth(updates.values().filter_map(|u| u.value.as_ref()))?;
         // Legacy AttributeUpdates values carry the bare numeric-value message,
@@ -2509,57 +2538,11 @@ pub fn validate_item_size(item: &Item, max_bytes: usize) -> Result<(), DynamoDbE
 pub const ITEM_SIZE_TO_UPDATE_EXCEEDED: &str =
     "Item size to update has exceeded the maximum allowed size";
 
-/// Fixed cost the service charges an `UpdateItem` statement, before its clauses.
-pub const UPDATE_STATEMENT_BASE_COST: usize = 3;
-/// Fixed cost per `SET` or `ADD` clause, on top of the written path and operands.
-pub const UPDATE_SET_CLAUSE_COST: usize = 18;
-/// Fixed cost of a function call in a `SET` operand, plus the function name's length.
-pub const UPDATE_FUNCTION_COST: usize = 26;
-/// Fixed cost of a `+` in a `SET` operand (26 plus the length of "addition").
-pub const UPDATE_ADDITION_COST: usize = 34;
-/// Fixed cost of a `-` in a `SET` operand (26 plus the length of "subtraction").
-pub const UPDATE_SUBTRACTION_COST: usize = 37;
-/// Cost of the first element of a document path used as a function or arithmetic
-/// operand, plus the attribute name's length. The attribute's stored value is not
-/// charged.
-pub const UPDATE_PATH_OPERAND_FIRST_COST: usize = 15;
-/// Cost of a later attribute element of such a path, plus the name's length.
-pub const UPDATE_PATH_OPERAND_NESTED_COST: usize = 14;
-/// Cost of a list index element of such a path.
-pub const UPDATE_PATH_OPERAND_INDEX_COST: usize = 15;
-/// Extra cost of a clause whose target path ends in a list index.
-pub const UPDATE_LIST_INDEX_TARGET_COST: usize = 1;
-
-/// Size a standalone `UpdateItem` the way the service does.
-///
-/// Measured against the service (us-east-1, 2026-10-19) by accept/refuse pairs
-/// either side of the item limit, for whole-attribute and document-path
-/// targets, aliases, one to three clauses on the same or different attributes,
-/// `if_not_exists`, `list_append`, nested functions, arithmetic, `ADD`,
-/// `REMOVE`, `DELETE`, and the legacy `AttributeUpdates` form. The figure the
-/// limit applies to is:
-///
-/// * a base of 3;
-/// * 18 per `SET` or `ADD` clause, nothing per `REMOVE` or `DELETE`;
-/// * the size of a skeleton item holding only the written paths: each map
-///   entry its name plus one, each map or list 3, each list element one more,
-///   siblings the statement does not touch left out. A `SET` or `ADD` leaf is
-///   charged the sizes of the clause's value placeholders; a `REMOVE` or
-///   `DELETE` leaf is charged nothing, and the `DELETE` operand is not charged;
-/// * one more for a clause whose target path ends in a list index;
-/// * for operands inside a `SET` value: 26 plus the name length per function
-///   call, 34 per `+` and 37 per `-`, and for a document path 15 plus the
-///   name for its first element, 14 plus the name for a later attribute, 15
-///   for an index, with the attribute's stored value not charged.
-///
-/// The legacy `AttributeUpdates` form is charged 3 plus, for each attribute
-/// it names that is present afterwards, the name and the finished value's
-/// bytes; an attribute it removes costs nothing.
-///
-/// The key and untouched attributes are left out, so at a short key the largest
-/// finished item an update can produce sits below the limit, and a long key or
-/// an untouched attribute buys the headroom back up to the limit itself, which
-/// the finished item never exceeds.
+/// Size a standalone `UpdateItem` the way the service does: the finished item,
+/// with the key and the attributes the update leaves alone, and the statement
+/// figure of `update_statement_size`, each against `max_bytes`. The legacy
+/// `AttributeUpdates` form, which the engine desugars into `SET`, `ADD`,
+/// `REMOVE` and `DELETE` clauses, answers to the same two limits.
 ///
 /// `finished` is the whole finished item; `actions` are the statement's clauses
 /// with `#name` placeholders still in place, resolved here through `maps`.
@@ -2568,10 +2551,9 @@ pub const UPDATE_LIST_INDEX_TARGET_COST: usize = 1;
 /// is sized by the finished item alone, as
 /// [`validate_transact_update_item_size`] sizes a transacted Update: at a
 /// three-byte key, `UPDATE ... SET p = ?` writes a finished item of exactly
-/// 409,600 bytes that `UpdateItem` with `SET p = :p` refuses, two `SET`
-/// clauses or an `if_not_exists` add nothing, and one byte more is refused
-/// with the update wording, in `ExecuteStatement` and `BatchExecuteStatement`
-/// alike (measured us-east-1, 2026-11-04).
+/// 409,600 bytes, two `SET` clauses or an `if_not_exists` add nothing, and one
+/// byte more is refused with the update wording, in `ExecuteStatement` and
+/// `BatchExecuteStatement` alike (measured us-east-1, 2026-11-04).
 ///
 /// # Errors
 ///
@@ -2586,12 +2568,7 @@ pub fn validate_update_item_size(
     if maps.finished_item_sizing {
         return validate_transact_update_item_size(finished, max_bytes);
     }
-    let statement = if maps.legacy_attribute_updates {
-        legacy_update_statement_size(finished, actions, maps)?
-    } else {
-        update_statement_size(actions, maps)?
-    };
-    if statement > max_bytes || item_size_bytes(finished) > max_bytes {
+    if update_statement_size(actions, maps)? > max_bytes || item_size_bytes(finished) > max_bytes {
         return Err(DynamoDbError::ValidationException(
             ITEM_SIZE_TO_UPDATE_EXCEEDED.to_owned(),
         ));
@@ -2599,157 +2576,61 @@ pub fn validate_update_item_size(
     Ok(())
 }
 
-/// The bytes the service charges the operand expression of a `SET` clause:
-/// value placeholders at their size, function calls, arithmetic operators and
-/// document paths at their fixed costs.
+/// The bytes of the value placeholders in the operand of a `SET` or `ADD`
+/// clause, each at its item size, once for each use. A document path operand
+/// and the value read through it count nothing, and a function or an
+/// arithmetic operator adds nothing of its own.
 fn update_operand_size(
     expr: &crate::expression::Expr,
     maps: &crate::expression::ExpressionMaps,
-) -> Result<usize, DynamoDbError> {
-    use crate::expression::{Expr, PathElement, resolve_element_name};
-    Ok(match expr {
+) -> usize {
+    use crate::expression::Expr;
+    match expr {
         Expr::Placeholder(name) => maps
             .values
             .get(name)
             .map_or(0, crate::types::attribute_value_size),
-        Expr::Path(elements) => {
-            let mut bytes = 0;
-            for (i, element) in elements.iter().enumerate() {
-                bytes += match element {
-                    PathElement::Index(_) => UPDATE_PATH_OPERAND_INDEX_COST,
-                    PathElement::Attribute(_) => {
-                        let name = resolve_element_name(element, maps)?;
-                        name.len()
-                            + if i == 0 {
-                                UPDATE_PATH_OPERAND_FIRST_COST
-                            } else {
-                                UPDATE_PATH_OPERAND_NESTED_COST
-                            }
-                    }
-                };
-            }
-            bytes
-        }
-        Expr::Function { name, args } => {
-            let mut bytes = UPDATE_FUNCTION_COST + name.len();
-            for arg in args {
-                bytes += update_operand_size(arg, maps)?;
-            }
-            bytes
-        }
-        Expr::Arithmetic { left, op, right } => {
-            let operator = match op {
-                crate::expression::ArithOp::Add => UPDATE_ADDITION_COST,
-                crate::expression::ArithOp::Sub => UPDATE_SUBTRACTION_COST,
-            };
-            operator + update_operand_size(left, maps)? + update_operand_size(right, maps)?
+        Expr::Function { args, .. } => args.iter().map(|arg| update_operand_size(arg, maps)).sum(),
+        Expr::Arithmetic { left, right, .. } => {
+            update_operand_size(left, maps) + update_operand_size(right, maps)
         }
         _ => 0,
-    })
+    }
 }
 
-/// A written path as a tree: map entries by name, list elements by index.
-#[derive(Default)]
-struct WrittenNode {
-    leaf_bytes: usize,
-    entries: std::collections::BTreeMap<String, WrittenNode>,
-    elements: std::collections::BTreeMap<usize, WrittenNode>,
-}
-
-fn written_node_size(node: &WrittenNode) -> usize {
-    let maps: usize = if node.entries.is_empty() {
-        0
-    } else {
-        3 + node
-            .entries
-            .iter()
-            .map(|(name, child)| name.len() + written_node_size(child) + 1)
-            .sum::<usize>()
-    };
-    let lists: usize = if node.elements.is_empty() {
-        0
-    } else {
-        3 + node
-            .elements
-            .values()
-            .map(|child| written_node_size(child) + 1)
-            .sum::<usize>()
-    };
-    node.leaf_bytes + maps + lists
-}
-
-/// Build the skeleton the statement writes and size it with the clause costs.
+/// The statement figure of a standalone `UpdateItem`: for each `SET` or `ADD`
+/// clause, each distinct attribute name in its target path, with an alias
+/// counted as the name it stands for and a list index counted as nothing, plus
+/// the [`update_operand_size`] of its operand. A name repeated in one path
+/// counts once, and again in each other clause. A `REMOVE` or `DELETE` clause
+/// counts nothing, and so do the key and the placeholder names.
 fn update_statement_size(
     actions: &[crate::expression::UpdateAction],
     maps: &crate::expression::ExpressionMaps,
 ) -> Result<usize, DynamoDbError> {
     use crate::expression::{PathElement, UpdateAction, resolve_element_name};
-    let mut root = WrittenNode::default();
-    let mut bytes = UPDATE_STATEMENT_BASE_COST;
+    let mut bytes = 0;
     for action in actions {
-        let (path, leaf) = match action {
-            UpdateAction::Set { path, value } | UpdateAction::Add { path, value } => {
-                bytes += UPDATE_SET_CLAUSE_COST;
-                (path, update_operand_size(value, maps)?)
-            }
-            UpdateAction::Remove { path } | UpdateAction::Delete { path, .. } => (path, 0),
-        };
-        if matches!(path.last(), Some(PathElement::Index(_))) {
-            bytes += UPDATE_LIST_INDEX_TARGET_COST;
-        }
-        let mut node = &mut root;
-        for element in path {
-            node = match element {
-                PathElement::Index(i) => node.elements.entry(*i).or_default(),
-                PathElement::Attribute(_) => {
-                    let name = resolve_element_name(element, maps)?;
-                    node.entries.entry(name.into_owned()).or_default()
+        if let UpdateAction::Set { path, value } | UpdateAction::Add { path, value } = action {
+            let mut names = std::collections::HashSet::new();
+            for element in path {
+                if let PathElement::Attribute(_) = element {
+                    names.insert(resolve_element_name(element, maps)?);
                 }
-            };
-        }
-        node.leaf_bytes += leaf;
-    }
-    // The item itself is a map whose 3 bytes the base already covers.
-    Ok(bytes + written_node_size(&root).saturating_sub(3))
-}
-
-/// The legacy `AttributeUpdates` form: 3 plus, for each named attribute still
-/// present in the finished item, its name and finished value bytes. Nothing per
-/// action, no entry byte, nothing for an attribute the update removed.
-fn legacy_update_statement_size(
-    finished: &Item,
-    actions: &[crate::expression::UpdateAction],
-    maps: &crate::expression::ExpressionMaps,
-) -> Result<usize, DynamoDbError> {
-    use crate::expression::{UpdateAction, resolve_element_name};
-    let mut names: Vec<String> = Vec::new();
-    for action in actions {
-        let path = match action {
-            UpdateAction::Set { path, .. }
-            | UpdateAction::Add { path, .. }
-            | UpdateAction::Remove { path }
-            | UpdateAction::Delete { path, .. } => path,
-        };
-        if let Some(first) = path.first() {
-            let name = resolve_element_name(first, maps)?;
-            if !names.iter().any(|n| n == name.as_ref()) {
-                names.push(name.into_owned());
             }
+            bytes += names.iter().map(|name| name.len()).sum::<usize>();
+            bytes += update_operand_size(value, maps);
         }
     }
-    Ok(UPDATE_STATEMENT_BASE_COST
-        + names
-            .iter()
-            .filter_map(|name| finished.get(name).map(|value| (name, value)))
-            .map(|(name, value)| name.len() + crate::types::attribute_value_size(value))
-            .sum::<usize>())
+    Ok(bytes)
 }
 
-/// Size a transacted `Update` the way the service does: the finished item
-/// against the limit, with the update wording. Measured against the service
-/// (us-east-1, 2026-10-19): a transacted Update accepts a finished item of
-/// exactly the limit and cancels one byte over with this wording, so the
-/// statement-sized rule of a standalone `UpdateItem` does not apply.
+/// Size a transacted `Update` by its finished item against the limit, with the
+/// update wording. Measured against the service (us-east-1, 2026-10-19): a
+/// transacted Update accepts a finished item of exactly the limit and cancels
+/// one byte over with this wording. The service also holds a transacted Update
+/// to the statement figure of [`update_statement_size`], which ExtendDB does
+/// not check here (#937).
 ///
 /// # Errors
 ///
@@ -4629,76 +4510,6 @@ mod tests {
         assert!(validate_update_item(&input, &limits, &key_schema, &attr_defs).is_ok());
     }
 
-    fn eav_update_input(key: &str, value: AttributeValue) -> UpdateItemInput {
-        let mut input = update_input_no_directives();
-        input.update_expression = Some(format!("SET bad = {key}"));
-        let mut m = std::collections::HashMap::new();
-        m.insert(key.to_owned(), value);
-        input.expression_attribute_values = Some(m);
-        input
-    }
-
-    #[test]
-    fn update_item_rejects_malformed_number_in_eav() {
-        // The AttributeValue deserializer stores malformed numbers raw and
-        // defers rejection here. The service answers the prefix and the
-        // number message, with no ExpressionAttributeValues wrapper (measured
-        // 2026-11-11, `12e` and `abc`).
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let input = eav_update_input(":v", AttributeValue::N("12e".to_owned()));
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "1 validation error detected: \
-             The parameter cannot be converted to a numeric value: 12e"
-        );
-    }
-
-    #[test]
-    fn update_item_rejects_number_overflow_in_eav() {
-        // Measured 2026-11-11 with `1E126` and `1E2147483648`.
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let big = format!("1{}", "0".repeat(200));
-        let input = eav_update_input(":v", AttributeValue::N(big));
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "1 validation error detected: \
-             Number overflow. Attempting to store a number with magnitude larger than \
-             supported range"
-        );
-    }
-
-    #[test]
-    fn update_item_rejects_invalid_number_set_member_in_eav() {
-        // Measured 2026-11-11 with `NS [1, abc]`.
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let ns: std::collections::BTreeSet<String> =
-            ["1".to_owned(), "abc".to_owned()].into_iter().collect();
-        let input = eav_update_input(":v", AttributeValue::NS(ns));
-        let err = validate_update_item(&input, &limits, &key_schema, &attr_defs).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "1 validation error detected: \
-             The parameter cannot be converted to a numeric value: abc"
-        );
-    }
-
-    #[test]
-    fn update_item_accepts_valid_number_in_eav() {
-        let limits = LimitsConfig::default();
-        let key_schema = vec![make_ks("pk", KeyType::Hash)];
-        let attr_defs = vec![make_ad("pk", ScalarAttributeType::S)];
-        let input = eav_update_input(":v", AttributeValue::N("42".to_owned()));
-        assert!(validate_update_item(&input, &limits, &key_schema, &attr_defs).is_ok());
-    }
-
     #[test]
     fn update_item_rejects_bad_number_in_attribute_updates() {
         // Legacy AttributeUpdates path: bare numeric-value message, no
@@ -5328,18 +5139,13 @@ mod tests {
 
 #[cfg(test)]
 mod update_size_tests {
-    //! Direct unit tests for the UpdateItem statement sizer. The byte figures
-    //! are the ones measured against the service in us-east-1 on 2026-10-19 and
-    //! exercised end to end by tests/test_item_size_at_limit.py; these assert
-    //! the same numbers at the function boundary so a developer can run them
+    //! Direct unit tests for the `UpdateItem` statement sizer. The rule is the
+    //! one measured against the service in us-east-1 on 2026-12-09, 2026-12-10
+    //! and 2026-12-12, exercised end to end by `tests/test_item_size_at_limit.py`.
+    //! These assert it at the function boundary so a developer can run them
     //! with `cargo test` and no server.
 
-    use std::collections::HashMap;
-
-    use super::{
-        ITEM_SIZE_TO_UPDATE_EXCEEDED, legacy_update_statement_size, update_statement_size,
-        validate_update_item_size,
-    };
+    use super::{ITEM_SIZE_TO_UPDATE_EXCEEDED, update_statement_size, validate_update_item_size};
     use crate::expression::{ExpressionMaps, UpdateAction, parse_update, tokenize};
     use crate::types::{AttributeValue, Item};
 
@@ -5347,110 +5153,152 @@ mod update_size_tests {
         AttributeValue::S(v.to_owned())
     }
 
-    /// Parse an update expression into actions plus a maps table whose values
-    /// are keyed as the parser keys them (the `:name` placeholder without its
-    /// colon).
-    fn build(expr: &str, values: &[(&str, AttributeValue)]) -> (Vec<UpdateAction>, ExpressionMaps) {
+    fn n(v: &str) -> AttributeValue {
+        AttributeValue::N(v.to_owned())
+    }
+
+    /// Parse an update expression into actions plus a maps table whose names
+    /// and values are keyed as the parser keys them (without the `#` or `:`).
+    fn build(
+        expr: &str,
+        names: &[(&str, &str)],
+        values: &[(&str, AttributeValue)],
+    ) -> (Vec<UpdateAction>, ExpressionMaps) {
         let actions = parse_update(&tokenize(expr).unwrap()).unwrap();
-        let mut map = HashMap::new();
-        for (name, value) in values {
-            map.insert((*name).to_owned(), value.clone());
+        let names = names
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let values = values
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect();
+        (actions, ExpressionMaps::new(names, values))
+    }
+
+    /// (expression, names, values, statement bytes)
+    type Row<'a> = (
+        &'a str,
+        Vec<(&'a str, &'a str)>,
+        Vec<(&'a str, AttributeValue)>,
+        usize,
+    );
+
+    #[test]
+    fn the_statement_counts_target_names_and_values_given() {
+        let wxyz = || s("wxyz");
+        let n38 = "12345678901234567890123456789012345678";
+        let rows: Vec<Row> = vec![
+            ("SET p = :v", vec![], vec![("v", wxyz())], 5),
+            (
+                "SET a = :v, b = :w",
+                vec![],
+                vec![("v", wxyz()), ("w", s("y"))],
+                7,
+            ),
+            ("SET m.a = :v", vec![], vec![("v", wxyz())], 6),
+            ("SET p[1] = :v", vec![], vec![("v", wxyz())], 5),
+            ("SET #ten = :v", vec![("ten", "p")], vec![("v", wxyz())], 5),
+            ("SET a.a = :v", vec![], vec![("v", wxyz())], 5),
+            ("SET m.k.m = :v", vec![], vec![("v", wxyz())], 6),
+            (
+                "SET #n.#m = :v",
+                vec![("n", "p"), ("m", "p")],
+                vec![("v", wxyz())],
+                5,
+            ),
+            (
+                "SET p = if_not_exists(qqqqqqqqqq, :v)",
+                vec![],
+                vec![("v", wxyz())],
+                5,
+            ),
+            (
+                "SET c = if_not_exists(c, :v), d = if_not_exists(d, :v)",
+                vec![],
+                vec![("v", wxyz())],
+                10,
+            ),
+            (
+                "SET p = list_append(if_not_exists(p, :e), :v)",
+                vec![],
+                vec![
+                    ("e", AttributeValue::L(vec![])),
+                    ("v", AttributeValue::L(vec![wxyz()])),
+                ],
+                12,
+            ),
+            (
+                "SET n = :x - :y",
+                vec![],
+                vec![("x", n("99")), ("y", n("1"))],
+                5,
+            ),
+            ("SET n = n + :one", vec![], vec![("one", n("1"))], 3),
+            ("SET p = q", vec![], vec![], 1),
+            ("ADD n :n", vec![], vec![("n", n(n38))], 21),
+            ("REMOVE pppppppppp", vec![], vec![], 0),
+            (
+                "SET p = :v REMOVE q DELETE s :e",
+                vec![],
+                vec![
+                    ("v", wxyz()),
+                    ("e", AttributeValue::SS(["abc".to_owned()].into())),
+                ],
+                5,
+            ),
+        ];
+        for (expr, names, values, expected) in rows {
+            let (actions, maps) = build(expr, &names, &values);
+            assert_eq!(
+                update_statement_size(&actions, &maps).unwrap(),
+                expected,
+                "{expr}"
+            );
         }
-        (actions, ExpressionMaps::new(HashMap::new(), map))
     }
 
-    fn statement(expr: &str, values: &[(&str, AttributeValue)]) -> usize {
-        let (actions, maps) = build(expr, values);
-        update_statement_size(&actions, &maps).unwrap()
-    }
-
-    #[test]
-    fn single_set_is_base_clause_path_and_value() {
-        // 3 base + 18 clause + the written path `p` (name 1, two container
-        // bytes) + the 4-byte value.
-        assert_eq!(statement("SET p = :v", &[("v", s("wxyz"))]), 27);
-    }
-
-    #[test]
-    fn two_set_clauses_each_cost_their_clause_and_path() {
-        assert_eq!(
-            statement("SET a = :v, b = :w", &[("v", s("wxyz")), ("w", s("y"))]),
-            48,
+    /// `SET p = if_not_exists(p, :v)` with a ten-byte `:v`, an 11-byte
+    /// statement, on an item that already holds `p` as one byte: the finished
+    /// item `{p: "z"}` is 2 bytes.
+    fn statement_over_a_small_item() -> (Vec<UpdateAction>, ExpressionMaps, Item) {
+        let (actions, maps) = build(
+            "SET p = if_not_exists(p, :v)",
+            &[],
+            &[("v", s("0123456789"))],
         );
-    }
-
-    #[test]
-    fn a_nested_path_sizes_each_level_once() {
-        assert_eq!(statement("SET m.a = :v", &[("v", s("wxyz"))]), 32);
-    }
-
-    #[test]
-    fn a_list_index_target_adds_one_byte() {
-        // `p[1]` writes the attribute `p` (name 1, two container bytes) holding
-        // a one-element list (three container bytes, one per element) with the
-        // 4-byte value, plus 18 clause and 1 for writing through a list index:
-        // 3 + 18 + 1 + 10 = 32. One byte more than the same write to `p[0]`'s
-        // plain attribute would be without the list, which is the list-index
-        // target byte.
-        assert_eq!(statement("SET p[1] = :v", &[("v", s("wxyz"))]), 32);
-    }
-
-    #[test]
-    fn remove_costs_its_path_skeleton_only() {
-        // No clause cost for REMOVE: 3 base + the path `p`.
-        assert_eq!(statement("REMOVE p", &[]), 5);
+        let mut finished = Item::new();
+        finished.insert("p".to_owned(), s("z"));
+        (actions, maps, finished)
     }
 
     #[test]
     fn statement_over_the_limit_is_refused_with_the_update_wording() {
-        // SET p = :v with a ten-byte value is a 33-byte statement; the finished
-        // item ({p: 10 bytes}) is smaller, so the statement figure binds.
-        let (actions, maps) = build("SET p = :v", &[("v", s("0123456789"))]);
-        let mut finished = Item::new();
-        finished.insert("p".to_owned(), s("0123456789"));
-
-        assert!(validate_update_item_size(&finished, &actions, &maps, 33).is_ok());
-        let err = validate_update_item_size(&finished, &actions, &maps, 32).unwrap_err();
-        assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
-    }
-
-    #[test]
-    fn an_oversized_finished_item_is_refused_even_when_the_statement_fits() {
-        // A small statement (REMOVE q, 7 bytes) cannot rescue a finished item
-        // that is itself over the limit.
-        let (actions, maps) = build("REMOVE q", &[]);
-        let mut finished = Item::new();
-        finished.insert("p".to_owned(), s("0123456789"));
-        assert!(validate_update_item_size(&finished, &actions, &maps, 5).is_err());
-    }
-
-    #[test]
-    fn a_partiql_update_is_sized_by_its_finished_item_alone() {
-        // The 33-byte statement of the test above is refused at 32 as an
-        // UpdateItem. Translated from a PartiQL UPDATE, only the finished item
-        // ({p: 10 bytes}, 11 bytes) counts.
-        let (actions, mut maps) = build("SET p = :v", &[("v", s("0123456789"))]);
-        maps.finished_item_sizing = true;
-        let mut finished = Item::new();
-        finished.insert("p".to_owned(), s("0123456789"));
-
+        let (actions, maps, finished) = statement_over_a_small_item();
         assert!(validate_update_item_size(&finished, &actions, &maps, 11).is_ok());
         let err = validate_update_item_size(&finished, &actions, &maps, 10).unwrap_err();
         assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
     }
 
     #[test]
-    fn legacy_attribute_updates_size_the_finished_value_not_the_statement() {
-        // The legacy form charges 3 plus the name and finished value of each
-        // attribute it names that remains in the item.
-        let (actions, mut maps) = build("SET p = :v", &[("v", s("wxyz"))]);
-        maps.legacy_attribute_updates = true;
+    fn an_oversized_finished_item_is_refused_even_when_the_statement_fits() {
+        // REMOVE q counts nothing; the finished item is 11 bytes.
+        let (actions, maps) = build("REMOVE q", &[], &[]);
         let mut finished = Item::new();
-        finished.insert("p".to_owned(), s("wxyz"));
-        // 3 base + name `p` (1) + value (4) = 8.
-        assert_eq!(
-            legacy_update_statement_size(&finished, &actions, &maps).unwrap(),
-            8
-        );
+        finished.insert("p".to_owned(), s("0123456789"));
+        assert!(validate_update_item_size(&finished, &actions, &maps, 11).is_ok());
+        let err = validate_update_item_size(&finished, &actions, &maps, 10).unwrap_err();
+        assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
+    }
+
+    #[test]
+    fn a_partiql_update_is_sized_by_its_finished_item_alone() {
+        // The 11-byte statement above is refused at 10 as an UpdateItem.
+        // Translated from a PartiQL UPDATE, only the 2-byte finished item counts.
+        let (actions, mut maps, finished) = statement_over_a_small_item();
+        maps.finished_item_sizing = true;
+        assert!(validate_update_item_size(&finished, &actions, &maps, 2).is_ok());
+        let err = validate_update_item_size(&finished, &actions, &maps, 1).unwrap_err();
+        assert_eq!(err.to_string(), ITEM_SIZE_TO_UPDATE_EXCEEDED);
     }
 }

@@ -12,7 +12,7 @@ use extenddb_storage::{
 };
 use futures::future::BoxFuture;
 
-use super::key_text::pk_to_text;
+use super::key_text::composite_pk_to_text;
 use crate::PostgresEngine;
 
 impl DataEngine for PostgresEngine {
@@ -205,20 +205,23 @@ impl DataEngine for PostgresEngine {
     ) -> BoxFuture<'_, Result<bool, StorageError>> {
         // Same hashtext-based assignment the scan predicate uses
         // ((hashtext(pk)::bigint & 2147483647) % total = seg), evaluated for
-        // the candidate key. `key_info` is scan-shaped, so `key_schema[0]` is
-        // the pk of whichever table (data or index) the scan targets, matching
-        // the `pk` column the predicate hashes. Bigint bitmask instead of
+        // the candidate key. `key_info` is scan-shaped, so the HASH attributes
+        // of `key_schema` (netstring-joined when there are several) are the
+        // `pk` column text of whichever table (data or index) the scan
+        // targets, the text the predicate hashes. Bigint bitmask instead of
         // abs() per CB-20 / SP-SCN-002 (hashtext() == i32::MIN).
-        let pk_name = key_info.key_schema[0].attribute_name.clone();
-        let key = key.clone();
+        let pk_name = &key_info.key_schema[0].attribute_name;
+        let pk_text = key
+            .contains_key(pk_name)
+            .then(|| composite_pk_to_text(key, &key_info.key_schema))
+            .transpose();
         Box::pin(async move {
-            let Some(pk_value) = key.get(&pk_name) else {
+            let Some(pk_text) = pk_text? else {
                 // Schema validation upstream already rejects this shape.
                 return Ok(false);
             };
-            let pk_text = pk_to_text(pk_value)?;
             sqlx::query_scalar("SELECT (hashtext($1)::bigint & 2147483647) % $2 = $3")
-                .bind(pk_text.as_ref())
+                .bind(pk_text)
                 .bind(total_segments)
                 .bind(segment)
                 .fetch_one(&self.data_pool)
