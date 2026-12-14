@@ -11,10 +11,12 @@
 
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use async_trait::async_trait;
 use extenddb_storage::migrations::{
     CatalogMigrations, CatalogStatus, HeldLock, LedgerRow, Listed, LockedStores, MigrationError,
-    MigrationId, RunKind, RunReport, Runner, Target,
+    MigrationId, RunKind, RunReport, Runner, Target, nothing_to_apply,
 };
 
 use super::backend::{CassandraMigrations, CassandraStores};
@@ -139,35 +141,32 @@ impl CatalogMigrations for CassandraCatalogMigrations {
     /// `settings` table is not a catalog; `init` creates it before it takes
     /// the lock.
     async fn lock(&self, target: &Target, timeout: Duration) -> Result<HeldLock, MigrationError> {
-        let deployment = Deployment::from_target(target)?;
-        let session = deployment.connect().await?;
-        let catalog = deployment.catalog_keyspace();
-        // Whether this is a catalog, from its ledgers and settings alone:
-        // the full status runs the pending migrations' `detect`, which for
-        // migration 2 reads every principal's policies, and would run here
-        // outside `timeout`. The status under the lock runs it.
-        let migrations =
-            CassandraMigrations::for_status(session.clone(), &deployment.keyspace_prefix);
-        if !Runner::new(&migrations, "").initialized().await? {
-            refuse_foreign(&session, &deployment, &CatalogStatus::Uninitialized).await?;
+        let (held, started) = take(target, timeout).await?;
+        wait_for_servers(held, target, started, timeout).await
+    }
+
+    /// The status is read as the holder once the lock row is held, before
+    /// the wait for the servers: a server that migrated the catalog while
+    /// this one waited for the row is registered by then, and the wait
+    /// would last the whole timeout. The wait for the servers counts
+    /// `timeout` without the time of that read.
+    async fn lock_unless_migrated(
+        &self,
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<HeldLock>, MigrationError> {
+        let (held, started) = take(target, timeout).await?;
+        let read = Instant::now();
+        if status_holding(&held.lock, &held.keyspace_prefix)
+            .await
+            .is_ok_and(|status| nothing_to_apply(&status))
+        {
+            held.lock.release().await;
+            return Ok(None);
         }
-        if !has_columns(&session, &catalog, "settings", &["key", "value"]).await? {
-            return Err(MigrationError::Status(CatalogStatus::Uninitialized));
-        }
-        let started = tokio::time::Instant::now();
-        let lock = MigrationLock::acquire(session, &catalog, LeaseTimes::DEFAULT, timeout).await?;
-        if let Err(e) = wait_for_no_servers(&lock, started, timeout).await {
-            lock.release().await;
-            return Err(e);
-        }
-        Ok(HeldLock::new(
-            target.location.as_str(),
-            Held {
-                lock,
-                app_role: deployment.app_role_if_other(),
-                keyspace_prefix: deployment.keyspace_prefix,
-            },
-        ))
+        wait_for_servers(held, target, started + read.elapsed(), timeout)
+            .await
+            .map(Some)
     }
 
     async fn run(
@@ -213,6 +212,51 @@ impl CatalogMigrations for CassandraCatalogMigrations {
             held.lock.release().await;
         }
     }
+}
+
+/// The checks and the take of [`CatalogMigrations::lock`], without its wait
+/// for the servers, and the time the take started, from which that wait
+/// counts `timeout`.
+async fn take(target: &Target, timeout: Duration) -> Result<(Held, Instant), MigrationError> {
+    let deployment = Deployment::from_target(target)?;
+    let session = deployment.connect().await?;
+    let catalog = deployment.catalog_keyspace();
+    // Whether this is a catalog, from its ledgers and settings alone: the
+    // full status runs the pending migrations' `detect`, which for
+    // migration 2 reads every principal's policies, and would run here
+    // outside `timeout`. The status under the lock runs it.
+    let migrations = CassandraMigrations::for_status(session.clone(), &deployment.keyspace_prefix);
+    if !Runner::new(&migrations, "").initialized().await? {
+        refuse_foreign(&session, &deployment, &CatalogStatus::Uninitialized).await?;
+    }
+    if !has_columns(&session, &catalog, "settings", &["key", "value"]).await? {
+        return Err(MigrationError::Status(CatalogStatus::Uninitialized));
+    }
+    let started = Instant::now();
+    let lock = MigrationLock::acquire(session, &catalog, LeaseTimes::DEFAULT, timeout).await?;
+    Ok((
+        Held {
+            lock,
+            app_role: deployment.app_role_if_other(),
+            keyspace_prefix: deployment.keyspace_prefix,
+        },
+        started,
+    ))
+}
+
+/// The wait of [`CatalogMigrations::lock`] for the servers, within `timeout`
+/// from `started`. The row is released when a server outlasts it.
+async fn wait_for_servers(
+    held: Held,
+    target: &Target,
+    started: Instant,
+    timeout: Duration,
+) -> Result<HeldLock, MigrationError> {
+    if let Err(e) = wait_for_no_servers(&held.lock, started, timeout).await {
+        held.lock.release().await;
+        return Err(e);
+    }
+    Ok(HeldLock::new(target.location.as_str(), held))
 }
 
 #[cfg(test)]

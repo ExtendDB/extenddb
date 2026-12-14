@@ -432,10 +432,14 @@ impl PostgresEngine {
         // commit in the same order the rows were written.
         let mut vector_index_ids: Vec<String> = Vec::new();
         // Insert vector index metadata. A CreateTable's table is empty, so there
-        // is nothing to backfill: the index goes straight to ACTIVE with no
-        // `backfilling` member, which is the state the service reports for an
-        // index created this way. The UpdateTable path is the one that drives a
-        // real lifecycle.
+        // is nothing to backfill and the index has no `backfilling` member. It
+        // starts in the table's status and becomes ACTIVE with the table, in the
+        // same statement (`activate_due_tables`) or, for a restore, in the same
+        // transaction (`activate_restore_target`): the service reports an index
+        // created with its table CREATING until the table is ACTIVE, and the index
+        // of a restore target with no `IndexStatus`, which the engine removes from
+        // the answers (measured in us-east-1 on 2026-12-12). The UpdateTable path
+        // is the one that drives a build.
         if let Some(vis) = &input.vector_indexes {
             // Confirm pgvector is still there before recording an index whose
             // storage depends on it, closing the window between the startup probe
@@ -490,7 +494,7 @@ impl PostgresEngine {
                     r"INSERT INTO vector_indexes
                        (table_id, index_name, index_id, dimensions, distance_function,
                         vector_attribute, search_schema, projection, index_status, backfilling)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE', NULL)",
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
                 )
                 .bind(&table_id)
                 .bind(&vi.index_name)
@@ -505,6 +509,7 @@ impl PostgresEngine {
                 .bind(&vec_attr)
                 .bind(&search_schema)
                 .bind(&proj)
+                .bind(&actual_status)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -532,24 +537,28 @@ impl PostgresEngine {
         // Commit catalog metadata first, then create data tables on data_pool.
         // If data DDL fails, the catalog entry is cleaned up (see below).
 
-        // Initialize stream shards and label if streams are enabled on this table.
+        // Initialize stream shards and label if streams are enabled on this
+        // table. The shards exist no later than the label is visible: on a
+        // shared database they go in this transaction, as `stream_shards` has
+        // a foreign key to `tables` there; on a separate data database they
+        // commit there before this transaction does.
         let stream_label = match input
             .stream_specification
             .as_ref()
             .filter(|s| s.stream_enabled)
             .and_then(|s| s.stream_view_type)
         {
-            Some(view_type) => Some(
-                Self::init_stream_shards(
-                    &mut tx,
-                    &self.data_pool,
-                    account_id,
-                    &input.table_name,
-                    &table_id,
-                    view_type,
-                )
-                .await?,
-            ),
+            Some(view_type) => {
+                let label =
+                    Self::set_new_stream_label(&mut tx, account_id, &input.table_name).await?;
+                if self.shared_data_pool {
+                    Self::insert_stream_shards_in(&mut tx, &table_id, &label, view_type).await?;
+                } else {
+                    Self::insert_stream_shards(&self.data_pool, &table_id, &label, view_type)
+                        .await?;
+                }
+                Some(label)
+            }
             None => None,
         };
 
@@ -633,6 +642,13 @@ impl PostgresEngine {
                 .bind(&input.table_name)
                 .execute(&self.pool)
                 .await;
+            // On a shared database the foreign key's cascade removes the shards.
+            if stream_label.is_some() && !self.shared_data_pool {
+                let _ = sqlx::query("DELETE FROM stream_shards WHERE table_id = $1")
+                    .bind(&table_id)
+                    .execute(&self.data_pool)
+                    .await;
+            }
             return Err(e);
         }
 
@@ -719,11 +735,12 @@ impl PostgresEngine {
         } else {
             TableStatus::Creating
         };
+        let vector_index_status = extenddb_storage::vector_catalog::index_status(&actual_status)?;
 
         // Echo the vector indexes just created. Built from the request rather
         // than re-read from the catalog, which would add a round trip to say
-        // something already known. A CreateTable's table is empty, so each index
-        // is ACTIVE with no `backfilling` member.
+        // something already known. Each index has the table's status, as its
+        // catalog row does, and no `backfilling` member.
         let vector_index_descs: Option<Vec<extenddb_core::types::VectorIndexDescription>> = input
             .vector_indexes
             .as_ref()
@@ -737,7 +754,7 @@ impl PostgresEngine {
                         // and a later describe report the same thing.
                         search_schema: vi.search_schema_for_storage().map(<[_]>::to_vec),
                         distance_function: vi.distance_function,
-                        index_status: extenddb_core::types::IndexStatus::Active,
+                        index_status: vector_index_status,
                         backfilling: None,
                         index_size_bytes: 0,
                         item_count: 0,

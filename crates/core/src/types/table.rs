@@ -39,6 +39,15 @@ pub enum TableStatus {
     Updating,
 }
 
+impl TableStatus {
+    /// Whether the table serves requests: `ACTIVE`, or `UPDATING` while an
+    /// UpdateTable change applies.
+    #[must_use]
+    pub fn serves(self) -> bool {
+        matches!(self, Self::Active | Self::Updating)
+    }
+}
+
 /// Projection type for a secondary index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -862,6 +871,10 @@ impl TableDescription {
         }
         self.populate_warm_throughput(super::epoch_seconds_now());
         if self.table_status == TableStatus::Deleting {
+            // The service sends no `LastIncreaseDateTime` in DeleteTable's
+            // answer after a raise (measured in us-east-1 on 2026-11-19).
+            // DescribeTable while DELETING is not measured and answers alike.
+            self.provisioned_throughput.last_increase_date_time = None;
             self.key_schema.clear();
             self.attribute_definitions.clear();
             self.creation_date_time = None;
@@ -1566,7 +1579,8 @@ mod tests {
             "TableArn": "arn",
             "TableId": "id",
             "ProvisionedThroughput": {
-                "ReadCapacityUnits": 0, "WriteCapacityUnits": 0, "NumberOfDecreasesToday": 0
+                "ReadCapacityUnits": 0, "WriteCapacityUnits": 0, "NumberOfDecreasesToday": 0,
+                "LastIncreaseDateTime": 1_700_000_100.0
             },
             "DeletionProtectionEnabled": false,
             "GlobalSecondaryIndexes": [],
@@ -1659,6 +1673,13 @@ mod tests {
         let back: TableDescription = serde_json::from_value(json).unwrap();
         assert_eq!(back.table_status, TableStatus::Deleting);
         assert!(back.key_schema.is_empty() && back.creation_date_time.is_none());
+        assert_eq!(back.provisioned_throughput.last_increase_date_time, None);
+        let mut active = full_description("ACTIVE", false);
+        active.prepare_for_response();
+        assert_eq!(
+            active.provisioned_throughput.last_increase_date_time,
+            Some(1_700_000_100.0)
+        );
     }
 
     /// Wire shape: the timestamp member is omitted, not null, when absent,

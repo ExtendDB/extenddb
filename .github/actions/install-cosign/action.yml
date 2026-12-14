@@ -1,0 +1,33 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Composite action: install the pinned cosign, checksum-verified. sign-image,
+# promote-registry, verify-image and the re-entry step of release-dev-image
+# use it, so the version and checksum live here only. cosign is not in the
+# ubuntu-24.04 runner image, and verify semantics are version-sensitive, so
+# a cosign of another version is replaced. The step is skipped when this
+# version is already installed.
+#
+# The caller's job checks out this repository before it uses the action.
+
+name: install-cosign
+description: Install the pinned cosign (checksum-verified; skipped when present)
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned cosign (checksum-verified; skipped when present)
+      shell: bash
+      env:
+        COSIGN_VERSION: v3.1.3
+        COSIGN_SHA256: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
+      run: |
+        set -euo pipefail
+        if command -v cosign >/dev/null && [[ "$(cosign version 2>/dev/null | awk '/GitVersion/{print $2}')" == "$COSIGN_VERSION" ]]; then
+          exit 0
+        fi
+        curl -sSfL -o /tmp/cosign \
+          "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+        echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum --check --strict
+        sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
+        cosign version

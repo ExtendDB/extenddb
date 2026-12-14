@@ -29,9 +29,9 @@ from botocore.exceptions import BotoCoreError, SSLError
 
 # D4: Suppress InsecureRequestWarning for self-signed TLS certs from ``extenddb init``.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-# The message of every refused point-in-time recovery request: a restore and
-# an enable are refused before authorization, because point-in-time recovery
-# is not in this release.
+# The message of every refused point-in-time recovery request, because
+# point-in-time recovery is not in this release: a restore is refused before
+# authorization, and an enable once its table is found.
 PITR_REFUSAL = "Point-in-time recovery is not supported by this storage backend"
 RESTORE_REFUSED = ("PointInTimeRecoveryUnavailableException", PITR_REFUSAL)
 ENABLE_REFUSED = ("ContinuousBackupsUnavailableException", PITR_REFUSAL)
@@ -156,6 +156,24 @@ def wait_for_gsi_items(paginate, expected: int, timeout: float = 15.0):
         time.sleep(interval)
         items = paginate()
     return items
+
+
+def _paginate(client, operation: str, max_pages: int = 100, **kwargs) -> list[dict]:
+    """Run a Scan or Query to exhaustion, returning the list of raw pages.
+
+    Bounded so a LastEvaluatedKey that fails to advance surfaces as a short
+    result instead of spinning forever.
+    """
+    pages: list[dict] = []
+    call = getattr(client, operation)
+    request = dict(kwargs)
+    for _ in range(max_pages):
+        resp = call(**request)
+        pages.append(resp)
+        if "LastEvaluatedKey" not in resp:
+            break
+        request["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+    return pages
 
 @pytest.fixture()
 def create_and_cleanup_table(dynamodb_client, unique_table_name):

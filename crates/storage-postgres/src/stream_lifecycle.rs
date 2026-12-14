@@ -100,25 +100,9 @@ impl PendingStream {
 }
 
 impl PostgresEngine {
-    /// Create a new stream on the table: `tables.stream_label` set to a new
-    /// label in the caller's catalog transaction, and four open shards named
-    /// for it committed in the data database. Returns the label.
-    pub(crate) async fn init_stream_shards(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        data_pool: &PgPool,
-        account_id: &str,
-        table_name: &str,
-        table_id: &str,
-        view_type: StreamViewType,
-    ) -> Result<String, StorageError> {
-        let label = Self::set_new_stream_label(tx, account_id, table_name).await?;
-        Self::insert_stream_shards(data_pool, table_id, &label, view_type).await?;
-        Ok(label)
-    }
-
     /// Set `tables.stream_label` to a label later than the table's previous
     /// one, in the caller's catalog transaction.
-    async fn set_new_stream_label(
+    pub(crate) async fn set_new_stream_label(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         account_id: &str,
         table_name: &str,
@@ -148,13 +132,26 @@ impl PostgresEngine {
     /// Insert the four open shards of stream `label`. Stream shards live in
     /// the data database for atomic writes with stream records and item data;
     /// one transaction creates all four.
-    async fn insert_stream_shards(
+    pub(crate) async fn insert_stream_shards(
         data_pool: &PgPool,
         table_id: &str,
         label: &str,
         view_type: StreamViewType,
     ) -> Result<(), StorageError> {
         let mut data_tx = data_pool.begin().await.map_err(internal)?;
+        Self::insert_stream_shards_in(&mut data_tx, table_id, label, view_type).await?;
+        data_tx.commit().await.map_err(internal)?;
+        Ok(())
+    }
+
+    /// Insert the four open shards of stream `label` in the caller's
+    /// transaction.
+    pub(crate) async fn insert_stream_shards_in(
+        data_tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        table_id: &str,
+        label: &str,
+        view_type: StreamViewType,
+    ) -> Result<(), StorageError> {
         for i in 0..SHARDS_PER_STREAM {
             sqlx::query(
                 "INSERT INTO stream_shards (shard_id, table_id, starting_sequence_number) \
@@ -163,11 +160,10 @@ impl PostgresEngine {
             .bind(shard_id(table_id, label, view_type, i)?)
             .bind(table_id)
             .bind(format!("{:021}", 0))
-            .execute(&mut *data_tx)
+            .execute(&mut **data_tx)
             .await
             .map_err(internal)?;
         }
-        data_tx.commit().await.map_err(internal)?;
         Ok(())
     }
 
