@@ -76,6 +76,30 @@ fn a_valid_expression_value_beside_a_bad_one_does_not_change_the_reported_key() 
     );
 }
 
+// Two bad entries report the entry the record wrote first, in both orders.
+// Measured on DynamoDB in us-east-1 on 14 December 2026, each record sent
+// twice with the same answer. The engine's tests build serde_json with
+// `preserve_order`, as the server does.
+#[test]
+fn two_bad_expression_values_report_the_entry_written_first() {
+    for (values, reported) in [
+        (r#"{":b": {"N": "x"}, ":a": {"N": "y"}}"#, "x for key :b"),
+        (r#"{":a": {"N": "y"}, ":b": {"N": "x"}}"#, "y for key :a"),
+    ] {
+        let line = format!(
+            r#"{{"Item": {{"pk": {{"S": "a"}}}}, "ConditionExpression": "attribute_not_exists(pk) OR :a = :b", "ExpressionAttributeValues": {values}}}"#
+        );
+        assert_eq!(
+            item_message(&line),
+            format!(
+                "ExpressionAttributeValues contains invalid value: The parameter cannot be \
+                 converted to a numeric value: {reported}"
+            ),
+            "{values}"
+        );
+    }
+}
+
 #[test]
 fn the_type_tag_text_is_the_abandon_message_without_its_suffix() {
     assert_eq!(
