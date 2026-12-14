@@ -26,7 +26,10 @@ validation error after the shape, vendor, region and table segment checks.
 The table segment length rows of `TestArnCheckOrder` were measured on
 2026-11-20 and 2026-11-21 (us-east-1), and its rows with an empty account,
 partition or region, its batch key rows and its rows of another region on
-2026-12-13 (us-east-1).
+2026-12-13 (us-east-1). Its rows of a vendor or region fault with an empty
+table segment were measured on 2026-11-20, and the batch key of 85 U+1F600
+and the empty table segment of another region for the review of 2026-12-14
+(us-east-1). The rows of a table segment of 3 or 255 characters are derived.
 """
 
 import pytest
@@ -440,7 +443,8 @@ TABLE_SEGMENT_LENGTH = {
 # (account, table segment, BatchWriteItem denied). BatchGetItem answers every
 # key with the map-key constraint; BatchWriteItem answers a key of another,
 # an empty or a malformed account with `Access is denied`. None is the
-# caller's account.
+# caller's account. A key counts its table segment in UTF-8 bytes: 85 U+1F600
+# are 340 bytes and 170 UTF-16 code units.
 BATCH_KEY_LENGTH = {
     "own-two": (None, "ab", False),
     "own-long": (None, "x" * 256, False),
@@ -448,6 +452,14 @@ BATCH_KEY_LENGTH = {
     "foreign-long": (FOREIGN, "x" * 256, True),
     "five-digits-two": ("12345", "ab", True),
     "empty-account-two": ("", "ab", True),
+    "foreign-emoji": ("111122223333", "\U0001F600" * 85, True),
+}
+# The rows where the service checks the vendor or the region of a `TableName`
+# ARN before the length of an empty table segment: (vendor, region of the ARN
+# or None for the caller's, constraint).
+BEFORE_THE_LENGTH = {
+    "vendor": ("s3", None, "Invalid vendor code"),
+    "region": ("dynamodb", "upper", "Invalid AWS region"),
 }
 
 
@@ -581,6 +593,27 @@ class TestArnCheckOrder:
             ), exc.response["Error"]["Message"]
         if denied:
             _assert_denied(write)
+
+    @pytest.mark.parametrize("row", list(BEFORE_THE_LENGTH))
+    def test_vendor_and_region_come_before_the_length(self, raw_client, caller, row):
+        service, region, constraint = BEFORE_THE_LENGTH[row]
+        region = caller["region"].upper() if region == "upper" else None
+        arn = _arn(caller, caller["account"], "table/", service, region=region)
+        key = {"pk": {"S": "a"}}
+        _at_table_name(_raises(lambda: raw_client.get_item(TableName=arn, Key=key)), arn, constraint)
+        assert_validation(
+            _raises(lambda: raw_client.describe_table(TableName=arn)),
+            f"1 validation error detected: {constraint} in '{arn}'",
+        )
+
+    @pytest.mark.parametrize("length", [3, 255])
+    def test_a_table_segment_of_3_or_255_characters_has_no_length_fault(
+        self, raw_client, caller, length
+    ):
+        arn = _arn(caller, caller["account"], "table/" + "x" * length)
+        exc = _raises(lambda: raw_client.get_item(TableName=arn, Key={"pk": {"S": "a"}}))
+        assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 400, exc.response
+        assert exc.response["Error"]["Code"] == "ResourceNotFoundException", exc.response["Error"]
 
     @pytest.mark.parametrize("segment", ["ab", "x" * 256, ""], ids=["two", "long", "empty"])
     def test_backup_operations_answer_another_region_before_the_length(

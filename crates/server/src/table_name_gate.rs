@@ -997,12 +997,16 @@ mod tests {
     /// segment has a bad length with the map-key text, and `BatchWriteItem`
     /// does so for a key of the caller's account only. A key of another, an
     /// empty or a malformed account goes on to the cross-account answer,
-    /// `Access is denied`.
+    /// `Access is denied`. A key counts its table segment in UTF-8 bytes: 85
+    /// U+1F600 are 340 bytes and 170 UTF-16 code units (measured in the review
+    /// of 2026-12-14 with `BatchWriteItem`).
     #[test]
     fn batch_keys_with_a_table_segment_of_a_bad_length() {
         let long = "x".repeat(256);
+        let emoji = "\u{1F600}".repeat(85);
         // (account, table segment, refused by BatchWriteItem)
         let rows = [
+            ("111122223333", emoji.as_str(), false),
             ("123456789012", "ab", true),
             ("123456789012", long.as_str(), true),
             ("123456789012", "", true),
