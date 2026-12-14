@@ -147,6 +147,21 @@ fn rows() -> Vec<Row> {
     let short = "have length greater than or equal to 3";
     let mut create_ab = gix(1);
     create_ab["IndexName"] = json!("ab");
+    let bound = || {
+        Some((
+            "ValidationException",
+            "Given value 1000000000001 for WriteCapacityUnits is out of bounds".to_owned(),
+        ))
+    };
+    let mut two_hash_keys = provisioned("lim-x", 5, 1_000_000_000_001);
+    two_hash_keys["KeySchema"] = json!([
+        { "AttributeName": "pk", "KeyType": "HASH" },
+        { "AttributeName": "sk", "KeyType": "HASH" },
+    ]);
+    two_hash_keys["AttributeDefinitions"] = json!([
+        { "AttributeName": "pk", "AttributeType": "S" },
+        { "AttributeName": "sk", "AttributeType": "S" },
+    ]);
     vec![
         (
             "an undefined key at 101 RCU",
@@ -225,8 +240,31 @@ fn rows() -> Vec<Row> {
         ),
         // The table bound of 1000000000000 units against the checks around
         // it, measured in us-east-1 in December 2026 on a table that does not
-        // exist, twice each: an index name answers first, and the bound
-        // answers before an empty index update.
+        // exist, twice each. The minimum and an index name answer first. The
+        // bound answers before an empty index update and before CreateTable's
+        // key schema checks.
+        (
+            "UpdateTable at 9223372036854775808 RCU and 0 WCU",
+            Op::Update(json!({
+                "TableName": "lim-x",
+                "ProvisionedThroughput": {
+                    "ReadCapacityUnits": 9_223_372_036_854_775_808_u64,
+                    "WriteCapacityUnits": 0,
+                },
+            })),
+            Some((
+                "ValidationException",
+                "1 validation error detected: Value '0' at \
+                 'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member \
+                 must have value greater than or equal to 1"
+                    .to_owned(),
+            )),
+        ),
+        (
+            "two HASH keys at 1000000000001 WCU",
+            Op::Create(two_hash_keys),
+            bound(),
+        ),
         (
             "an index Delete named ab at 1000000000001 WCU",
             past_the_bound(json!({ "Delete": { "IndexName": "ab" } })),
@@ -254,10 +292,7 @@ fn rows() -> Vec<Row> {
         (
             "an empty index update at 1000000000001 WCU",
             past_the_bound(json!({})),
-            Some((
-                "ValidationException",
-                "Given value 1000000000001 for WriteCapacityUnits is out of bounds".to_owned(),
-            )),
+            bound(),
         ),
     ]
 }

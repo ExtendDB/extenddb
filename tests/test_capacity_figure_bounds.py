@@ -32,12 +32,12 @@ def bounds(value: int, unit: str = "WriteCapacityUnits") -> str:
     return re.escape(f"Given value {value} for {unit} is out of bounds")
 
 
-def minimum(value: int) -> str:
+def minimum(value: int, path: str = "provisionedThroughput") -> str:
     """DynamoDB's text for the minimum of 1, for a write figure that it read
-    as `value`."""
+    as `value`, of the ProvisionedThroughput at `path`."""
     return re.escape(
         f"1 validation error detected: Value '{value}' at "
-        "'provisionedThroughput.writeCapacityUnits' failed to satisfy "
+        f"'{path}.writeCapacityUnits' failed to satisfy "
         "constraint: Member must have value greater than or equal to 1"
     )
 
@@ -80,6 +80,17 @@ CREATE_AB = {
     "Projection": {"ProjectionType": "ALL"},
 }
 
+TWO_HASH_KEYS = {
+    "KeySchema": [
+        {"AttributeName": "pk", "KeyType": "HASH"},
+        {"AttributeName": "sk", "KeyType": "HASH"},
+    ],
+    "AttributeDefinitions": [
+        {"AttributeName": "pk", "AttributeType": "S"},
+        {"AttributeName": "sk", "AttributeType": "S"},
+    ],
+}
+
 PER_TABLE = re.escape(
     "The requested WriteCapacityUnits, 1000000000000, is above the per table "
     "maximum for the account in {region}. Per table maximum: {write_max}. "
@@ -96,10 +107,10 @@ ACCOUNT = (
 )
 
 # (operation, table read, table write, members, error, text pattern). The
-# members are added to the body: an index created beside the table on
-# CreateTable, or an index update on UpdateTable. UpdateTable goes to a table
-# provisioned at 5 and 7, and RestoreTableFromBackup to a backup that does not
-# exist. A row with no error creates the table.
+# members are added to the body: an index created beside the table or a key
+# schema on CreateTable, an index update on UpdateTable. UpdateTable goes to a
+# table provisioned at 5 and 7, and RestoreTableFromBackup to a backup that
+# does not exist. A row with no error creates the table.
 ROWS = [
     ("UpdateTable", 5, MAX + 1, None, INVALID, bounds(MAX)),
     ("CreateTable", 5, MAX + 1, None, INVALID, bounds(MAX)),
@@ -127,6 +138,13 @@ ROWS = [
     ("UpdateTable", 5, 10**12 + 1, index_update({"Delete": {"IndexName": "a$b"}}),
      INVALID, index_name("delete", "a$b", "satisfy regular expression pattern: [a-zA-Z0-9_.-]+")),
     ("UpdateTable", 5, 10**12 + 1, index_update({}), INVALID, bounds(10**12 + 1)),
+    # Measured in December 2026: an index figure goes through the same reader, the
+    # bound answers before CreateTable's key schema checks, and the minimum
+    # before the bound on UpdateTable.
+    ("CreateTable", 5, 5, index(0.5), INVALID,
+     minimum(0, "globalSecondaryIndexes.1.member.provisionedThroughput")),
+    ("CreateTable", 5, 10**12 + 1, TWO_HASH_KEYS, INVALID, bounds(10**12 + 1)),
+    ("UpdateTable", MAX + 1, 0, None, INVALID, minimum(0)),
 ]
 
 

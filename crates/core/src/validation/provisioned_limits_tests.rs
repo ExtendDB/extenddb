@@ -455,6 +455,8 @@ enum Answer {
     /// The minimum of 1, [`minimum`], with the table's write figure read as
     /// this.
     Minimum(&'static str),
+    /// The minimum of 1 with the index's write figure read as this.
+    IndexMinimum(&'static str),
     /// The account sentence for write units, [`account_write`], with this
     /// figure as `Requested`.
     Limit(&'static str),
@@ -466,6 +468,7 @@ const MAX: &str = "9223372036854775807";
 const PAST_MAX: &str = "9223372036854775808";
 const READ: &str = "ReadCapacityUnits";
 const WRITE: &str = "WriteCapacityUnits";
+const INDEX_THROUGHPUT: &str = "globalSecondaryIndexes.1.member.provisionedThroughput";
 
 /// The account sentence for the write units of a `CreateTable` that asks for
 /// `requested` on the account of [`measured_limits`], which held 152.
@@ -478,12 +481,12 @@ fn account_write(requested: &str) -> String {
     )
 }
 
-/// The member constraint for a table write figure below 1, read as `value`.
-fn minimum(value: &str) -> String {
+/// The member constraint for a write figure below 1, read as `value`, of the
+/// `ProvisionedThroughput` at `path`.
+fn minimum(path: &str, value: &str) -> String {
     format!(
-        "1 validation error detected: Value '{value}' at \
-         'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must \
-         have value greater than or equal to 1"
+        "1 validation error detected: Value '{value}' at '{path}.writeCapacityUnits' failed to \
+         satisfy constraint: Member must have value greater than or equal to 1"
     )
 }
 
@@ -492,13 +495,13 @@ fn minimum(value: &str) -> String {
 /// table, and the service's answer. Measured in us-east-1 on 2026-11-14,
 /// 2026-11-16 and 2026-11-18, on the account of [`measured_limits`], which
 /// held 152 write units on 2026-11-18. The row after the `5.5` row was
-/// measured on 2026-11-25, and the 3 rows after it on 2026-12-14. The last 8
+/// measured on 2026-11-25, and the 4 rows after it in December 2026. The last 8
 /// rows pin the reading through a 64-bit float, which differs from
 /// `DynamoDB` (#1203). The comment above each row gives the service's answer,
 /// measured in December 2026.
 #[rustfmt::skip]
 const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
-    use Answer::{Bounds, Limit, Minimum, Passes};
+    use Answer::{Bounds, IndexMinimum, Limit, Minimum, Passes};
     &[
         (true, "5", PAST_MAX, None, Bounds(MAX, WRITE)),
         (false, "5", PAST_MAX, None, Bounds(MAX, WRITE)),
@@ -514,6 +517,7 @@ const CAPACITY_FIGURES: &[(bool, &str, &str, Option<&str>, Answer)] = {
         (true, "5", "9300000000000000000", None, Bounds(MAX, WRITE)),
         (true, "5", "1e19", None, Bounds(MAX, WRITE)),
         (true, "5", "1.9e19", None, Bounds(MAX, WRITE)),
+        (false, "5", "5", Some("0.5"), IndexMinimum("0")),
         // DynamoDB: Minimum("0").
         (false, "5", "0.99999999999999999", None, Passes(1)),
         // DynamoDB: Passes(1).
@@ -593,7 +597,9 @@ fn a_capacity_figure_is_read_and_bounded_as_measured() {
             (Answer::Bounds(n, unit), Err(DynamoDbError::ValidationException(m)))
                 if *m == format!("Given value {n} for {unit} is out of bounds") => {}
             (Answer::Minimum(value), Err(DynamoDbError::ValidationException(m)))
-                if *m == minimum(value) => {}
+                if *m == minimum("provisionedThroughput", value) => {}
+            (Answer::IndexMinimum(value), Err(DynamoDbError::ValidationException(m)))
+                if *m == minimum(INDEX_THROUGHPUT, value) => {}
             (Answer::Limit(requested), Err(DynamoDbError::LimitExceededException(m)))
                 if *m == account_write(requested) => {}
             (Answer::Passes(n), Ok(write)) if write == n => {}
