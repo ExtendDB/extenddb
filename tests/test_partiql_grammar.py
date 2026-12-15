@@ -762,6 +762,30 @@ def test_a_bare_expression_is_refused_by_what_it_is(dynamodb_client, statement, 
     assert _message(dynamodb_client, statement) == message
 
 
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("count(*)", "Unsupported operation: CallAgg"),
+        ("COUNT( /* c */ * )", "Unsupported operation: CallAgg"),
+        ("count(*);", "Unsupported operation: CallAgg"),
+        ("(count(*))", "Unsupported operation: CallAgg"),
+        ("((count(*)))", "Unsupported operation: CallAgg"),
+        ("( count(*) )", "Unsupported operation: CallAgg"),
+        ("(count(*));", "Unsupported operation: CallAgg"),
+        ("NOT count(*)", CHECK),
+        ("x OR count(*)", CHECK),
+        ("count(*); x", f"{WF}Unexpected token after semicolon. (Only one query is allowed.)"),
+    ],
+)
+def test_a_bare_count_star_in_all_three_operations(dynamodb_client, statement, message):
+    assert _message(dynamodb_client, statement) == message
+    resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert resp["Responses"] == [{"Error": {"Code": "ValidationError", "Message": message}}]
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == f"Validation failed in TransactStatements[0]: {message}"
+
+
 def test_a_bare_is_test_on_a_parameter(dynamodb_client):
     assert _message(dynamodb_client, "? IS NULL", Parameters=[{"S": "v"}]) == "Unsupported operation: IsType"
 

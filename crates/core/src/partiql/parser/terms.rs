@@ -316,20 +316,26 @@ impl Parser {
     }
 
     fn bare_term(&mut self) -> PResult<BareForm> {
-        // `count(*)` as the whole statement is refused as an aggregate call
-        // (measured 2026-11-16). shortcut: only `count`, and only as the
-        // whole statement; other aggregates and `*` elsewhere are not
-        // measured, so they keep their current answers.
-        if matches!(self.peek().kind, TokenKind::Ident(ref w) if w.eq_ignore_ascii_case("count"))
-            && matches!(self.nth_kind(1), Some(TokenKind::LParen))
-            && matches!(self.nth_kind(2), Some(TokenKind::Star))
-            && matches!(self.nth_kind(3), Some(TokenKind::RParen))
+        // `count(*)` as a whole statement, with any matching parentheses
+        // around it, is refused as an aggregate call (measured 2026-11-16 and
+        // 2026-12-15). It is read wherever a term starts, so `NOT count(*)`
+        // and `x OR count(*)` reach it too. shortcut: only `count`; other
+        // aggregates and `*` elsewhere are not measured and keep their
+        // current answers.
+        let depth = (0..)
+            .take_while(|&n| matches!(self.nth_kind(n), Some(TokenKind::LParen)))
+            .count();
+        if matches!(self.nth_kind(depth), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("count"))
+            && matches!(self.nth_kind(depth + 1), Some(TokenKind::LParen))
+            && matches!(self.nth_kind(depth + 2), Some(TokenKind::Star))
+            && (depth + 3..2 * depth + 4)
+                .all(|n| matches!(self.nth_kind(n), Some(TokenKind::RParen)))
             && matches!(
-                self.nth_kind(4),
+                self.nth_kind(2 * depth + 4),
                 Some(TokenKind::Eof | TokenKind::Semicolon)
             )
         {
-            for _ in 0..4 {
+            for _ in 0..2 * depth + 4 {
                 self.bump();
             }
             return Ok(BareForm::Term("CallAgg"));
