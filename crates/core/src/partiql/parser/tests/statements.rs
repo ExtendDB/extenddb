@@ -687,7 +687,7 @@ fn a_select_in_parentheses_is_the_select() {
 
 #[test]
 fn a_select_in_parentheses_wants_every_closing_parenthesis() {
-    // Measured on the service (demohan, us-east-1): "Expected RIGHT_PAREN".
+    // Measured on the service (us-east-1): "Expected RIGHT_PAREN".
     for sql in [
         "(SELECT * FROM \"t\"",
         "(SELECT * FROM \"t\" WHERE pk = 'a'",
@@ -713,4 +713,23 @@ fn a_limit_around_a_parenthesised_select() {
         err("(SELECT * FROM \"t\") LIMIT 1"),
         wf("Unexpected token after expression")
     );
+}
+
+#[test]
+fn a_limit_inside_parentheses_without_a_value_is_a_term_error() {
+    // Measured on the service (us-east-1): the token after LIMIT is no value.
+    let s = "SELECT * FROM \"t\"";
+    for (sql, want) in [
+        (format!("({s} LIMIT)"), "Unexpected term"),
+        (format!("(({s} LIMIT))"), "Unexpected term"),
+        (format!("({s} LIMIT))"), "Unexpected term"),
+        (format!("({s} LIMIT ;)"), "Unexpected term"),
+        (format!("({s} LIMIT);"), "Unexpected term"),
+        (format!("({s} LIMIT"), "Unexpected term"),
+        (format!("({s} LIMIT SELECT)"), "Unexpected term"),
+        (format!("({s} LIMIT LIMIT)"), "Unexpected keyword"),
+        (format!("({s} LIMIT ORDER)"), "Unexpected keyword"),
+    ] {
+        assert_eq!(err(&sql), wf(want), "{sql}");
+    }
 }
