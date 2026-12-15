@@ -140,3 +140,7 @@ mod transaction_ledger;
 mod update_item_retry;
 #[path = "direct/users.rs"]
 mod users;
+
+// The login attempt records of the rate limiter.
+#[path = "direct/login_attempts.rs"]
+mod login_attempts;
