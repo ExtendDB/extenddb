@@ -1263,7 +1263,8 @@ pub struct UpdateTableInput {
     pub warm_throughput: Option<super::WarmThroughput>,
     /// Accepted so that a request carrying it is recognised: `UpdateTable`
     /// does not act on it (as before), but a table-level `WarmThroughput`
-    /// beside it is refused with the service's sentence.
+    /// beside it is refused with the service's sentence, and a member value
+    /// that is an object or an array is refused as CreateTable refuses it.
     #[serde(rename = "SSESpecification", default)]
     #[serde(deserialize_with = "crate::plain_json::option")]
     pub sse_specification: Option<serde_json::Value>,

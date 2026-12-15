@@ -1,7 +1,8 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-//! CreateTable refuses an `SSESpecification` member whose value is an object
-//! or an array, as DynamoDB does, and creates no table (#2076).
+//! CreateTable and UpdateTable refuse an `SSESpecification` member whose
+//! value is an object or an array, as DynamoDB does: CreateTable creates no
+//! table and UpdateTable changes nothing (#2076).
 
 use std::sync::Arc;
 
@@ -59,4 +60,46 @@ async fn an_object_or_array_member_value_is_refused_and_no_table_is_made() {
     handle_create_table(body("kept", r#"{"Enabled":true,"SSEType":"KMS"}"#), &ctx)
         .await
         .unwrap();
+}
+
+/// UpdateTable refuses the same member values, before it reads the rest of
+/// the request, and changes nothing. Measured on DynamoDB, us-east-1,
+/// 2026-12-15, twice each (live/r4/live.jsonl, U1 to U7), against a table
+/// with deletion protection on: `SerializationException`, with the message
+/// for an object and no message for an array, whether
+/// `DeletionProtectionEnabled: false` is beside it or not, and the table
+/// keeps its deletion protection.
+#[tokio::test]
+async fn update_table_refuses_an_object_or_array_member_value_and_changes_nothing() {
+    let account = "000000000000";
+    let storage = SqliteEngine::new_in_memory("us-east-1", account, 409_600)
+        .await
+        .expect("an in-memory catalog opens");
+    let ctx = crate::test_context::context_on(Arc::new(storage), account);
+    let mut create = body("protected", "{}");
+    create["DeletionProtectionEnabled"] = json!(true);
+    handle_create_table(create, &ctx).await.unwrap();
+    let rows = [
+        (
+            format!(r#"{{"Enabled":true,"KMSMasterKeyId":{{"{RAW}":"x"}}}}"#),
+            OBJECT,
+        ),
+        (format!(r#"{{"Enabled":[{{"{RAW}":"x"}}]}}"#), ""),
+        (r#"{"Enabled":{"a":1}}"#.to_owned(), OBJECT),
+        (r#"{"Enabled":[1]}"#.to_owned(), ""),
+    ];
+    for (sse, message) in &rows {
+        for beside in ["", r#""DeletionProtectionEnabled":false,"#] {
+            let text = format!(r#"{{"TableName":"protected",{beside}"SSESpecification":{sse}}}"#);
+            let update = extenddb_core::plain_json::from_str(&text).unwrap();
+            match crate::handle_update_table(update, &ctx).await {
+                Err(DynamoDbError::SerializationException(m)) => assert_eq!(&m, message, "{text}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+    let table = crate::handle_describe_table(json!({"TableName": "protected"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(table["Table"]["DeletionProtectionEnabled"], json!(true));
 }

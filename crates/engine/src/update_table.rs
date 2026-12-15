@@ -50,6 +50,15 @@ pub async fn handle_update_table(
     let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
     let mut input: UpdateTableInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    // An object or array as an SSESpecification member's value is refused
+    // before the request is read further, as CreateTable refuses it (#2076).
+    if let Some(refusal) = input
+        .sse_specification
+        .as_ref()
+        .and_then(extenddb_core::types::SseSpecification::refusal)
+    {
+        return Err(refusal);
+    }
     enum_faults.check()?;
     input.resolve_table_throughput_mode();
 

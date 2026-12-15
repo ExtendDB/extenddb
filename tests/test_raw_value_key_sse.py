@@ -22,6 +22,9 @@ Amazon DynamoDB reads three members of an ``SSESpecification``, ``Enabled``,
   the override with ``SerializationException``: the message ``Start of
   structure or map found where not expected`` for an object, none for an
   array (twice each, 2026-12-13).
+- UpdateTable refuses the same member values the same way, alone or beside
+  ``DeletionProtectionEnabled``, and changes nothing: a table with deletion
+  protection on keeps it (twice each, 2026-12-15).
 
 Dual-target: runs against the service and against ExtendDB.
 """
@@ -55,6 +58,12 @@ REFUSED = {
         "Start of structure or map found where not expected",
     ),
     "key-in-an-array": (json.dumps({"Enabled": [{RAW: "x"}]}), None),
+}
+# (UpdateTable SSESpecification text, the Message of the SerializationException)
+UPDATE_REFUSED = {
+    **REFUSED,
+    "object-without-the-key": (json.dumps({"Enabled": {"a": 1}}), REFUSED["key-in-an-object"][1]),
+    "array-without-the-key": (json.dumps({"Enabled": [1]}), None),
 }
 # (SSESpecificationOverride text, the SSEDescription status DynamoDB reports)
 OVERRIDES = {
@@ -176,3 +185,34 @@ def test_an_object_or_array_member_value_is_refused(dynamodb_client, case):
         assert answer.get("Message") == message, answer
     finally:
         _cleanup(client, backup, name + "-x", name)
+
+
+def test_update_table_refuses_an_object_or_array_member_value(dynamodb_client):
+    client = dynamodb_client
+    name = f"extenddb-test-{uuid.uuid4().hex[:8]}"
+    client.create_table(
+        TableName=name,
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        BillingMode="PAY_PER_REQUEST",
+        DeletionProtectionEnabled=True,
+    )
+    try:
+        wait_for_active(client, name)
+        for case, (sse, message) in UPDATE_REFUSED.items():
+            for beside in ("", '"DeletionProtectionEnabled":false,'):
+                body = f'{{"TableName":{json.dumps(name)},{beside}"SSESpecification":{sse}}}'
+                status, answer = _post(client, "UpdateTable", body.encode())
+                assert (status, answer.get("__type", "").rpartition("#")[2]) == (
+                    400,
+                    "SerializationException",
+                ), (case, beside, answer)
+                assert answer.get("Message") == message, (case, beside, answer)
+        table = client.describe_table(TableName=name)["Table"]
+        assert table["DeletionProtectionEnabled"] is True, table
+    finally:
+        try:
+            client.update_table(TableName=name, DeletionProtectionEnabled=False)
+            wait_for_active(client, name)
+        finally:
+            _cleanup(client, None, name)
