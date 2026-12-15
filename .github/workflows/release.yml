@@ -65,10 +65,11 @@
 # RELEASE_APP_CLIENT_ID and its private key the secret
 # RELEASE_APP_PRIVATE_KEY of the `release-please` environment, whose
 # deployment branch rule is `branch: main` and which has no required
-# reviewers. Without the variable every job is skipped; packaging/README.md,
-# "The release PR", says when to set it. The App needs read and write
-# access to contents, pull requests and issues (release-please labels its
-# PR).
+# reviewers and administrator bypass off. Without the variable every job
+# is skipped; packaging/README.md, "The release PR", says when to set it.
+# The App needs read and write access to contents, pull requests, issues
+# (release-please labels its PR) and workflows (see the release-please
+# job's token).
 #
 # Repository settings this relies on (packaging/README.md): squash is the
 # only merge method on main, with the PR title as the commit subject and the
@@ -114,6 +115,15 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
+          # release-please creates the draft release on the release PR's
+          # merge commit. GitHub refuses that for an App token without the
+          # workflows permission when the commit adds or modifies a file
+          # under .github/workflows relative to main, which it does once
+          # main has moved past it with a workflow change. push-release-pr
+          # asks only for contents, but it holds the same private key, so
+          # any step there could mint a token with every permission of the
+          # installation.
+          permission-workflows: write
 
       - name: Run release-please
         id: release
