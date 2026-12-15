@@ -7,10 +7,11 @@ projection other than ALL.
 Measured on Amazon DynamoDB in us-east-1 on 15 Dec 2026, each request twice
 on separate items with the same answer, on a table whose items were written
 before UpdateTable added a three-dimension COSINE index ``vix`` on ``emb``,
-once with an ALL projection and once with KEYS_ONLY. The stored values are a
-map, a boolean, a number set, a string set, a binary set, a binary, a list of
-four numbers, a list of a number, a string and a number, and a list of
-strings, and under KEYS_ONLY a string, a map and the list of four numbers.
+once with an ALL projection, once with KEYS_ONLY and once with INCLUDE of
+``extra``. The stored values are a map, a boolean, a number set, a string
+set, a binary set, a binary, a list of four numbers, a list of a number, a
+string and a number, and a list of strings, under INCLUDE also a string, and
+under KEYS_ONLY a string, a map and the list of four numbers.
 
 ``SET extra = :o``, ``ADD cnt :one`` and ``DELETE tags :t`` each change the
 item and get ``ValidationException`` ``Schema violation``; a
@@ -49,7 +50,12 @@ KINDS = {
     "mixed": {"L": [{"N": "1"}, {"S": "a"}, {"N": "0"}]},
     "strings": {"L": [{"S": "a"}, {"S": "b"}, {"S": "c"}]},
 }
-PROJECTED = {"ALL": list(KINDS), "KEYS_ONLY": ["string", "map", "long"]}
+PROJECTED = {"ALL": list(KINDS), "INCLUDE": ["string", *KINDS], "KEYS_ONLY": ["string", "map", "long"]}
+PROJECTIONS = {
+    "ALL": {"ProjectionType": "ALL"},
+    "INCLUDE": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["extra"]},
+    "KEYS_ONLY": {"ProjectionType": "KEYS_ONLY"},
+}
 VALUES = {**KINDS, "string": {"S": "not a vector"}}
 LISTS = [kind for kind, value in VALUES.items() if "L" in value]
 SCHEMA_VIOLATION = "Schema violation"
@@ -112,7 +118,7 @@ def table(request):
             "VectorAttribute": {"AttributeName": "emb"},
             "Dimensions": 3,
             "DistanceFunction": "COSINE",
-            "Projection": {"ProjectionType": projection},
+            "Projection": PROJECTIONS[projection],
         }
         resp = signed_post("UpdateTable", {"TableName": name, "VectorIndexUpdates": [{"Create": index}]})
         if resp.status_code == 400 and message(resp) == INDEX_NOT_SUPPORTED:
