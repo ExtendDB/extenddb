@@ -27,11 +27,17 @@ use crate::{DispatchMetrics, DispatchResult};
 /// `UnprocessedKeys`. Sizes are counted before the projection, as the service
 /// does.
 ///
-/// shortcut: the service stops at a point that varies with each call (measured
-/// 2026-12-15: items of 389 KB came back whole up to 8 keys, 9 of 10, 10 of 12,
-/// 16 or 17 of 45; every request under 2.4 MB came back whole). This is one
-/// fixed point inside that range. Revisit if a measurement finds the rule.
-const RESPONSE_BYTES_BUDGET: usize = 3_000_000;
+/// A read that starts below this total completes, so an answer can pass it by
+/// one item.
+///
+/// shortcut: the service's cut varies with each call. Measured 2026-12-15,
+/// two to four sends per row: items of 389 KB came back whole up to 8 keys,
+/// 9 of 10, 10 of 12 and 11 of 16; items of 200 KB, 16 of 20 in seven sends of
+/// eight; items of 100 KB, 42 to 45 of 45; every request under 2.4 MB came
+/// back whole. No one value fits every row. This one gives the 389 KB rows of
+/// 8 and 10 keys the service's answer and sits in the 3.2 MB to 3.6 MB range
+/// of the 200 KB rows. Revisit if a measurement finds the rule.
+const RESPONSE_BYTES_BUDGET: usize = 3_500_000;
 
 /// Handle a `BatchGetItem` request.
 ///
@@ -227,12 +233,13 @@ pub async fn handle_batch_get_item(
     }
 
     let mut unprocessed_keys: HashMap<String, KeysAndAttributes> = HashMap::new();
-    for table_name in input.request_items.keys() {
-        responses.insert(table_name.clone(), Vec::new());
-    }
+    // Tables in name order, so a request that leaves a table over leaves the
+    // same one each time.
+    let mut tables: Vec<_> = input.request_items.iter().zip(&key_infos).collect();
+    tables.sort_by_key(|((table_name, _), _)| *table_name);
     let longest = input.request_items.values().map(|ka| ka.keys.len()).max();
     for index in 0..longest.unwrap_or(0) {
-        for ((table_name, ka), key_info) in input.request_items.iter().zip(&key_infos) {
+        for &((table_name, ka), key_info) in &tables {
             let Some(key) = ka.keys.get(index) else {
                 continue;
             };
@@ -265,6 +272,10 @@ pub async fn handle_batch_get_item(
             let item_rcu = capacity_helpers::read_capacity_units(size, strongly_consistent);
             total_rcu += item_rcu;
             *per_table_rcu.entry(table_name.clone()).or_default() += item_rcu;
+            // A table appears in Responses once a key of it was read, as the
+            // service lists it (measured 2026-12-15: a table with every key
+            // left over is absent, a table of absent keys holds []).
+            let table_items = responses.entry(table_name.clone()).or_default();
             let Some(item) = item else {
                 continue;
             };
@@ -274,7 +285,7 @@ pub async fn handle_batch_get_item(
                 Some(projection) => projection.apply(&item),
                 None => item,
             };
-            responses.entry(table_name.clone()).or_default().push(item);
+            table_items.push(item);
         }
     }
 
