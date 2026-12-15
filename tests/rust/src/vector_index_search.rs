@@ -2204,7 +2204,7 @@ pub(crate) async fn set_allocation_phase_delay(ms: u64) {
 }
 
 /// Write one vector test lever through the management API.
-async fn set_vector_setting(key: &str, ms: u64) {
+pub(crate) async fn set_vector_setting(key: &str, ms: u64) {
     let user = std::env::var("EXTENDDB_ADMIN_USER").unwrap_or_else(|_| "admin".into());
     let Ok(pass) = std::env::var("EXTENDDB_ADMIN_PASSWORD") else {
         assert!(
@@ -2237,6 +2237,19 @@ async fn set_vector_setting(key: &str, ms: u64) {
         status.is_success(),
         "setting {key} failed ({status}): {body}"
     );
+}
+
+/// Delete a test table, retrying for up to 60 s while the server refuses
+/// because an index build is in flight. Best effort: any other answer ends it.
+pub(crate) async fn delete_table_after_builds(table: &str) {
+    let body = format!(r#"{{"TableName": "{table}"}}"#);
+    for _ in 0..120 {
+        let (status, text) = call("DeleteTable", &body).await;
+        if status != 400 || !text.contains("Cannot delete table while indexes") {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 /// Poll until a named vector index reports `ACTIVE`.

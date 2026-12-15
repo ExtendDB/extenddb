@@ -525,6 +525,7 @@ const ADDRESS_SPACE_CHILD: &str = "EXTENDDB_TEST_ADDRESS_SPACE_CHILD";
 #[cfg(target_os = "linux")]
 #[test]
 fn a_store_the_machine_cannot_map_is_refused_whatever_the_settings() {
+    let _children = crate::child_process_lock();
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([
             "--exact",

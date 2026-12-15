@@ -31,9 +31,9 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::{
     BackupCatalog, BackupRestoreSource, BoxedFuture, BulkLoadFile, DataEngine, Finished,
     IdempotencyKey, ItemPairResult, JobClaim, JobPermit, LegacyBackupReader, MaintenanceClaim,
-    MetadataEngine, QueryResult, RestoreEngine, RestoreRequest, SnapshotEngine, StreamCapture,
-    StreamEngine, StreamListResult, StreamRecordsResult, TableEngine, TableSnapshot, TransactGetOp,
-    TransactWriteImages, TransactWriteOp, TtlTableInfo, WorkerStore,
+    MetadataEngine, QueryResult, ReadOptions, RestoreEngine, RestoreRequest, SnapshotEngine,
+    StreamCapture, StreamEngine, StreamListResult, StreamRecordsResult, TableEngine, TableSnapshot,
+    TransactGetOp, TransactWriteImages, TransactWriteOp, TtlTableInfo, WorkerStore,
 };
 use futures::stream::BoxStream;
 
@@ -296,6 +296,7 @@ impl DataEngine for FailingStore {
         &self,
         _key_info: &TableKeyInfo,
         key: &Item,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, Result<Option<Item>, StorageError>> {
         let result = if let Some(e) = self.failure(key) {
             Err(e)
@@ -349,6 +350,7 @@ impl DataEngine for FailingStore {
         _limit: Option<i64>,
         _exclusive_start_key: Option<&Item>,
         _index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, QueryResult> {
         unimplemented!("not exercised")
     }
@@ -361,6 +363,7 @@ impl DataEngine for FailingStore {
         _segment: Option<i64>,
         _total_segments: Option<i64>,
         _index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, QueryResult> {
         unimplemented!("not exercised")
     }

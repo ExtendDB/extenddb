@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+import uuid
 
 import boto3
 import pytest
@@ -43,7 +44,7 @@ import requests
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
-from raw_signed_request import signed_post
+from raw_signed_request import client_post, signed_post
 
 NEST = "Nesting Levels have exceeded supported limits"
 NEST_FULL = (
@@ -359,3 +360,81 @@ def test_a_complete_deep_body_reaches_authentication(
     assert resp.json()["__type"].startswith(
         f"com.amazon.coral.service#{expected}"
     ), resp.text
+
+
+def _lists(levels: int) -> list:
+    """`levels` nested JSON arrays, the innermost one empty."""
+    value: list = []
+    for _ in range(levels - 1):
+        value = [value]
+    return value
+
+
+EXPECTED_33 = {"a": {"Value": _deep(33)}}
+
+# Members beside an `Expected` value that make a PutItem, UpdateItem or
+# DeleteItem body 128 JSON levels deep or more, and the operations that read
+# the member. The service sends the nesting text without `1 validation error
+# detected: ` only when the members that the operation reads hold 128 levels
+# or more; an `Expected` value of 33 maps holds 70. The rows: a member that no
+# operation reads (`Zzz`), at the top level or in the entry; an
+# `AttributeValueList` member of 61 maps (127 levels) beside such a member; and
+# `Key`, `Item` and `AttributeUpdates` values of 63 maps, which only some of
+# the three operations read (us-east-1, 2026-12-14, 2 of 2 sends per row and
+# operation, on a table name that no table carries).
+READ_MEMBER_ROWS = [
+    pytest.param({"Zzz": _lists(127)}, EXPECTED_33, (), id="unknown-member-128-levels"),
+    pytest.param({"Zzz": _lists(130)}, EXPECTED_33, (), id="unknown-member-131-levels"),
+    pytest.param(
+        {}, {"a": {"Value": _deep(33), "Zzz": _lists(127)}}, (), id="unknown-member-in-the-entry"
+    ),
+    pytest.param(
+        {"Zzz": _lists(127)},
+        {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep(61)]}},
+        (),
+        id="list-member-127-levels-beside-an-unknown-member",
+    ),
+    pytest.param(
+        {"Key": {"pk": _deep(63), "sk": {"S": "1"}}},
+        EXPECTED_33,
+        ("UpdateItem", "DeleteItem"),
+        id="key-maps-63",
+    ),
+    pytest.param(
+        {"Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "d": _deep(63)}},
+        EXPECTED_33,
+        ("PutItem",),
+        id="item-maps-63",
+    ),
+    pytest.param(
+        {"AttributeUpdates": {"c": {"Action": "PUT", "Value": _deep(63)}}},
+        EXPECTED_33,
+        ("UpdateItem",),
+        id="attribute-updates-maps-63",
+    ),
+]
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "UpdateItem", "DeleteItem"])
+@pytest.mark.parametrize(("members", "expected", "bare_on"), READ_MEMBER_ROWS)
+def test_only_the_members_read_drop_the_prefix_of_the_nesting_text(
+    dynamodb_client, operation, members, expected, bare_on
+):
+    # Sent as a raw body: no client library sends a member that the operation
+    # does not have.
+    key = {"pk": {"S": "a"}, "sk": {"S": "1"}}
+    body = {
+        "TableName": "extenddb-test-missing-" + uuid.uuid4().hex[:12],
+        ("Item" if operation == "PutItem" else "Key"): key,
+        "Expected": expected,
+    }
+    if operation == "UpdateItem":
+        body["AttributeUpdates"] = {"c": {"Action": "PUT", "Value": {"S": "z"}}}
+    body.update(members)
+    status, answer = client_post(dynamodb_client, operation, body)
+    message = NEST_FULL if operation in bare_on else "1 validation error detected: " + NEST_FULL
+    assert status == 400, answer
+    assert (
+        answer.get("__type", "").split("#")[-1],
+        answer.get("message", answer.get("Message")),
+    ) == ("ValidationException", message), answer
