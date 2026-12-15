@@ -188,9 +188,54 @@ fn a_timestamp_type_takes_no_time_zone_and_no_precision() {
         err(&format!("{base}TIMESTAMP WITH TIME ZONE")),
         wf("Unexpected token after expression")
     );
+    for (tail, text) in [
+        (
+            "TIMESTAMP(3)",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "TIMESTAMP(3) WITH TIME ZONE",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "TIMESTAMP(a)",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "TIMESTAMP(1 + 2)",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "TIMESTAMP(3 AND y = 1)",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "NOT TIMESTAMP(3)",
+            "is_not type argument timestamp must have arity of 0..0",
+        ),
+        ("TIMESTAMP(3", "Expected RIGHT_PAREN"),
+        ("TIMESTAMP(1 2)", "Expected RIGHT_PAREN"),
+        ("TIMESTAMP(3 WITH", "Expected RIGHT_PAREN"),
+        ("TIMESTAMP(3 foo)", "Expected RIGHT_PAREN"),
+        ("NOT TIMESTAMP(3", "Expected RIGHT_PAREN"),
+        ("TIMESTAMP()", "Unexpected term"),
+        ("TIMESTAMP(", "Unexpected term"),
+        ("TIMESTAMP(3,)", "Unexpected term"),
+        ("TIMESTAMP(,)", "Unexpected term"),
+        ("TIMESTAMP(3,,4)", "Unexpected term"),
+        ("TIMESTAMP(=)", "Unexpected operator"),
+        ("TIMESTAMP(AND)", "Unexpected operator"),
+    ] {
+        assert_eq!(err(&format!("{base}{tail}")), wf(text), "{tail}");
+    }
+}
+
+#[test]
+fn a_time_type_with_a_precision_is_read_and_refused_for_its_type() {
     assert_eq!(
-        err(&format!("{base}TIMESTAMP(3) WITH TIME ZONE")),
-        wf("is type argument timestamp must have arity of 0..0")
+        err("SELECT * FROM \"t\" WHERE pk = 'a' AND x IS TIME(3)"),
+        "Unsupported data type for IS operator: TimeType. Supported data types are \
+         [MISSING, NULL, BOOLEAN, BLOB, STRING, NUMERIC, STRUCT, TUPLE, LIST] at 1:38:1"
     );
 }
 

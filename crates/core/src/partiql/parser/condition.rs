@@ -386,7 +386,9 @@ impl Parser {
     /// The type name after `IS` / `IS NOT`: one of the service's type keywords
     /// (`DOUBLE PRECISION` and `CHARACTER VARYING` are two words), else
     /// "Expected type name" (measured 2026-11-02).
-    pub(super) fn type_name(&mut self) -> PResult<TypeName> {
+    ///
+    /// `op` names the operator in a refusal of the arguments: `is` or `is_not`.
+    pub(super) fn type_name(&mut self, op: &str) -> PResult<TypeName> {
         let word = match &self.peek().kind {
             TokenKind::Ident(w) => w.to_ascii_lowercase(),
             _ => return Err(ParseError::well_formed("Expected type name")),
@@ -409,12 +411,22 @@ impl Parser {
         // A length or precision in parentheses, and the time zone of a time,
         // are read and do not change the type (measured 2026-11-02:
         // `IS VARCHAR(10)` and `IS TIME WITH TIME ZONE` parse). A timestamp
-        // takes neither: its `WITH` is left for `trailing_error` and its
-        // parentheses are refused (measured 2026-11-16).
-        if matches!(ty, TypeName::Timestamp) && matches!(self.peek().kind, TokenKind::LParen) {
-            return Err(ParseError::well_formed(
-                "is type argument timestamp must have arity of 0..0",
-            ));
+        // takes neither: its `WITH` is left for `trailing_error`, and its
+        // parentheses are read as a list of expressions and then refused for
+        // their count (measured 2026-11-16, 2026-12-14).
+        if matches!(ty, TypeName::Timestamp) && self.eat(&TokenKind::LParen) {
+            loop {
+                self.or_expr()?;
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            if !self.eat(&TokenKind::RParen) {
+                return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
+            }
+            return Err(ParseError::well_formed(&format!(
+                "{op} type argument timestamp must have arity of 0..0"
+            )));
         }
         if self.eat(&TokenKind::LParen) {
             loop {
