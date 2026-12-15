@@ -6,6 +6,7 @@ mod key_size;
 pub mod number;
 pub mod provisioned_limits;
 pub mod restorable_item;
+pub mod stream_tag;
 pub mod tag;
 pub mod vector_item;
 mod vector_members;
@@ -19,6 +20,10 @@ pub use key_size::validate_query_key_sizes;
 pub use restorable_item::{
     RestorableItemError, RestorableItemReason, RestorableKeySchema, RestorableLimits,
     SHOWN_VALUE_BYTES, validate_restorable_item,
+};
+pub use stream_tag::{
+    check_stream_arn, check_stream_arn_length, check_stream_tag_key_lengths,
+    check_stream_tag_lengths, check_tag_resource_arn_size, is_stream_tag_arn,
 };
 pub use tag::{validate_folded_tag_prefix, validate_tag_keys, validate_tags, validate_tags_member};
 pub use vector_item::{
