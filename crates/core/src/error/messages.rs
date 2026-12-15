@@ -60,6 +60,20 @@ pub fn missed_key_schema_element(attribute: &str) -> String {
     format!("Query condition missed key schema element: {attribute}")
 }
 
+/// The service's answer to a `Query` clause outside a one-HASH key schema: it
+/// names the RANGE attribute, or the HASH attribute when there is none.
+#[must_use]
+pub fn missed_range_element(key_schema: &[crate::types::KeySchemaElement]) -> String {
+    let range = key_schema
+        .iter()
+        .find(|ks| ks.key_type == crate::types::KeyType::Range);
+    missed_key_schema_element(
+        range
+            .or_else(|| key_schema.first())
+            .map_or("", |ks| ks.attribute_name.as_str()),
+    )
+}
+
 /// The service's answer to a `Query` key condition of `conditions` clauses on
 /// a key schema of `key_attributes` attributes, when there are more clauses.
 #[must_use]

@@ -409,20 +409,11 @@ class TestHashOnlyTable:
             **_expression(table_b, "pk = :p AND zz = :v", PS, FilterExpression="("),
         )
 
-    def test_the_count_answers_ahead_of_a_key_path_in_a_filter_or_projection(
-        self, dynamodb_client, table_b
-    ):
+    def test_the_count_answers_ahead_of_a_projection_fault(self, dynamodb_client, table_b):
         _refused(
             dynamodb_client,
             _count(2, 1),
-            **_expression(
-                table_b, "pk = :p AND zz = :v", {**PS, ":f": S}, FilterExpression="pk = :f"
-            ),
-        )
-        _refused(
-            dynamodb_client,
-            _count(2, 1),
-            **_expression(table_b, "pk = :p AND zz = :v", PS, ProjectionExpression="pk"),
+            **_expression(table_b, "pk = :p AND zz = :v", PS, ProjectionExpression="pk.x"),
         )
 
     def test_an_unused_value_answers_ahead_of_the_count(self, dynamodb_client, table_b):
@@ -468,6 +459,15 @@ class TestLegacyKeyConditions:
     )
     def test_table_with_range(self, dynamodb_client, table_a, conditions, message):
         _refused(dynamodb_client, message, TableName=table_a, KeyConditions=conditions)
+
+    def test_hash_only_index_answers_the_count(self, dynamodb_client, table_b):
+        _refused(
+            dynamodb_client,
+            _count(2, 1),
+            TableName=table_b,
+            IndexName="gsi",
+            KeyConditions={"g": _eq(S), "pk": _eq(S)},
+        )
 
     def test_the_select_checks_answer_ahead_of_the_refusals(
         self, dynamodb_client, table_a, table_b

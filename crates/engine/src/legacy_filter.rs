@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use extenddb_core::error::{DynamoDbError, missed_key_schema_element};
+use extenddb_core::error::{DynamoDbError, missed_range_element};
 use extenddb_core::expression::{
     CompareOp, Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
     attribute_type_code, compare_orderable,
@@ -137,20 +137,13 @@ pub fn refuse_non_key_entry(
     conditions: &HashMap<String, Condition>,
     key_schema: &[KeySchemaElement],
 ) -> Result<(), DynamoDbError> {
-    let attr_of = |key_type| {
-        key_schema
-            .iter()
-            .find(|ks| ks.key_type == key_type)
-            .map(|ks| ks.attribute_name.as_str())
-    };
-    let (hash, range) = (attr_of(KeyType::Hash), attr_of(KeyType::Range));
     if conditions
         .keys()
-        .any(|name| Some(name.as_str()) != hash && Some(name.as_str()) != range)
+        .any(|name| key_schema.iter().all(|ks| ks.attribute_name != *name))
     {
-        return Err(DynamoDbError::ValidationException(
-            missed_key_schema_element(range.or(hash).unwrap_or_default()),
-        ));
+        return Err(DynamoDbError::ValidationException(missed_range_element(
+            key_schema,
+        )));
     }
     Ok(())
 }

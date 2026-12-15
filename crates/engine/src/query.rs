@@ -245,8 +245,9 @@ pub async fn handle_query(
     // checks (measured 2026-11-06). The classifier does not run the type check
     // there, and `validate_key_condition_types` reports the value below. `pk =
     // :n` on an S key with a second clause on a non-key attribute reports the
-    // type, not a missing key schema element (measured 2026-10-21). This path
-    // has no non-key rule, so that query also reaches the check below.
+    // type, not a missing key schema element (measured 2026-10-21). That
+    // query gets its type answer from `refuse_non_key_clause`, which checks
+    // the HASH value before it refuses the clause.
     // Legacy `KeyConditions` are checked by the classifier: against the key
     // schema's definitions on a multi-attribute key schema and against the
     // table's on a single-attribute one. The check below runs only where the
@@ -636,14 +637,25 @@ fn refuse_without_hash_equality(
     attribute_definitions: &[extenddb_core::types::AttributeDefinition],
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    if !extenddb_core::types::is_multipart_key_schema(key_schema)
-        && let Some(hash) = key_schema.iter().find(|ks| ks.key_type == KeyType::Hash)
-    {
+    if !extenddb_core::types::is_multipart_key_schema(key_schema) {
+        check_hash_value_types(key_condition, key_schema, attribute_definitions, maps)?;
+    }
+    key_condition.refuse_without_hash_equality(key_schema, &maps.names)
+}
+
+/// Check the value type of every clause operand on the HASH attribute.
+fn check_hash_value_types(
+    key_condition: &extenddb_core::expression::KeyCondition,
+    key_schema: &[extenddb_core::types::KeySchemaElement],
+    attribute_definitions: &[extenddb_core::types::AttributeDefinition],
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    if let Some(hash) = key_schema.iter().find(|ks| ks.key_type == KeyType::Hash) {
         for (path, value) in key_condition.operands_naming(&hash.attribute_name, &maps.names) {
             check_key_value_type(path, value, attribute_definitions, maps)?;
         }
     }
-    key_condition.refuse_without_hash_equality(key_schema, &maps.names)
+    Ok(())
 }
 
 /// The Select and ProjectionExpression checks shared with Scan.
@@ -671,11 +683,7 @@ fn refuse_non_key_clause(
     attribute_definitions: &[extenddb_core::types::AttributeDefinition],
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    if let Some(hash) = key_schema.iter().find(|ks| ks.key_type == KeyType::Hash) {
-        for (path, value) in key_condition.operands_naming(&hash.attribute_name, &maps.names) {
-            check_key_value_type(path, value, attribute_definitions, maps)?;
-        }
-    }
+    check_hash_value_types(key_condition, key_schema, attribute_definitions, maps)?;
     key_condition.refuse_non_key_clause(key_schema, &maps.names)
 }
 

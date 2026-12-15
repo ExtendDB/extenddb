@@ -5,7 +5,9 @@
 //! a key schema of one HASH and at most one RANGE attribute.
 //!
 //! On such a schema the service refuses more clauses than key attributes with
-//! a count message before it reads any clause, and a clause on a non-key
+//! a count message after the table and index lookup. It checks each clause
+//! first: a reversed `BETWEEN` bound, or two clauses on one attribute under a
+//! key schema with a sort key, answers its own message ahead of the count. A clause on a non-key
 //! attribute with the missed-element message naming the RANGE attribute
 //! (`tests/python/test_query_non_key_clause.py` lists the measured rows). A
 //! storage backend that received such a condition would apply the clause to
@@ -15,7 +17,7 @@ use std::collections::HashMap;
 
 use super::no_hash_equality::attr_of;
 use super::{KeyCondition, PathElement, parse_clauses};
-use crate::error::{DynamoDbError, missed_key_schema_element};
+use crate::error::{DynamoDbError, missed_range_element};
 use crate::expression::tokenizer::Token;
 use crate::types::{KeySchemaElement, KeyType, is_multipart_key_schema};
 
@@ -68,10 +70,9 @@ impl KeyCondition {
         if names_range(sk.path()) {
             return Ok(());
         }
-        let missing = range.or_else(|| key_schema.first());
-        Err(DynamoDbError::ValidationException(
-            missed_key_schema_element(missing.map_or("", |ks| ks.attribute_name.as_str())),
-        ))
+        Err(DynamoDbError::ValidationException(missed_range_element(
+            key_schema,
+        )))
     }
 }
 
