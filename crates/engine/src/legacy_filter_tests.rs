@@ -389,6 +389,7 @@ fn the_depth_comes_after_the_numbers_and_ahead_of_the_operator() {
         "GT",
         "GE",
         "NULL",
+        "NOT_NULL",
         "BADOP",
     ] {
         assert_eq!(

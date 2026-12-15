@@ -9,8 +9,9 @@ refused with the item nesting text before the table is looked up, so a table
 that does not exist gets the same answer. An empty map or list at the bottom
 counts as a level. Within a condition each value in list order gets its number
 check, then its depth check; then come the operator, the value count and the
-value types. The depth is
-also checked ahead of the KeyConditions checks, a QueryFilter on a key
+value types. A value with a fault of its own (an empty or duplicate set, a
+NULL of false) is reported ahead of the depth of a later value in the same
+condition. The depth is also checked ahead of the KeyConditions checks, a QueryFilter on a key
 attribute, the index lookup and the ExclusiveStartKey checks.
 
 Runs against real DynamoDB (EXTENDDB_TEST_ENDPOINT unset, AWS credentials) and
@@ -191,6 +192,7 @@ AHEAD_OF_THE_CONDITION_CHECKS = [
         "GT",
         "GE",
         "NULL",
+        "NOT_NULL",
         "BADOP",
     )
 ] + [
@@ -244,12 +246,28 @@ def test_a_malformed_number_at_the_bottom_comes_first(
     )
 
 
+INVALID = "One or more parameter values were invalid: "
+EMPTY_SS = INVALID + "An string set  may not be empty"
+EMPTY_NS = INVALID + "An number set  may not be empty"
+EMPTY_BS = INVALID + "Binary sets should not be empty"
+NULL_FALSE = INVALID + "Null attribute value types must have the value of true"
+
 VALUE_ORDER = [
     pytest.param(cond("IN", DEEP, BAD_NUMBER), NESTED, id="deep-then-number"),
     pytest.param(cond("IN", {"S": "x"}, DEEP, BAD_NUMBER), NESTED, id="third-value-number"),
     pytest.param(cond("BETWEEN", DEEP, BAD_NUMBER), NESTED, id="BETWEEN-deep-then-number"),
     pytest.param(cond("EQ", in_lists(33), BAD_NUMBER), NESTED, id="lists-then-number"),
     pytest.param(cond("IN", BAD_NUMBER, DEEP), BOB, id="number-then-deep"),
+] + [
+    pytest.param(cond("IN", first, DEEP), message, id=f"{name}-then-deep")
+    for name, first, message in (
+        ("empty-SS", {"SS": []}, EMPTY_SS),
+        ("empty-NS", {"NS": []}, EMPTY_NS),
+        ("empty-BS", {"BS": []}, EMPTY_BS),
+        ("NULL-false", {"NULL": False}, NULL_FALSE),
+        ("empty-SS-in-M", {"M": {"k": {"SS": []}}}, EMPTY_SS),
+        ("empty-SS-in-L", {"L": [{"SS": []}]}, EMPTY_SS),
+    )
 ]
 
 

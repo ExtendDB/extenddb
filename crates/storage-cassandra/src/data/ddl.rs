@@ -449,9 +449,11 @@ pub(crate) async fn backfill_gsi(
     // A page that ends inside a partition is followed by the rest of that
     // partition, after the last row's sort key, before the cursor moves on:
     // rows that hold no item count toward the page, and a partition can
-    // hold more rows than a page.
+    // hold more rows than a page. A row PREPARE planted is not indexed; its
+    // commit writes the index rows.
     let select = format!(
-        "SELECT pk, item_data, version{} FROM {account_keyspace}.{base_table}",
+        "SELECT pk, item_data, version, {}{} FROM {account_keyspace}.{base_table}",
+        super::rows::PLANTED_COLUMNS,
         base_sk_type
             .map(|sk_type| format!(", {}", sk_column(sk_type)))
             .unwrap_or_default()
@@ -520,6 +522,9 @@ pub(crate) async fn backfill_gsi(
         let mut batch_has_rows = false;
 
         for row in &rows {
+            if super::rows::planted_by_prepare(row)? {
+                continue;
+            }
             // A row without `item_data` holds no item: the static-only row of
             // an emptied partition, the row a TTL claim on an absent key
             // writes, or the row a prepare leaves on an item deleted after

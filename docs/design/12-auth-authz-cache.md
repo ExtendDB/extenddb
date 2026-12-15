@@ -104,8 +104,10 @@ When the management API **or the web console** mutates IAM data, it invalidates 
 | `TagResource`, `UntagResource` | resource-tags cache for that ARN |
 | `CreateTable`, `DeleteTable`, `UpdateTable` (key schema, indexes, streams, throughput) | TableKeyInfo cache for `(account_id, table_name)`; `CreateTable` and `DeleteTable` also invalidate `resource_tags` for the table ARN |
 | `ImportTable`, `RestoreTableFromBackup` | TableKeyInfo cache for the new table |
-| `DeleteUser` | credential (per-key + principal-fanout), user-policies, user-group-policies, user-boundary, user-tags |
-| `DeleteRole` | credential (principal-fanout for ASIA*), role-policies, role-boundary, role-tags, all session_data for the role |
+| `CreateUser` | user creation time, dropped after the store call on every outcome (a cached "no such user" would otherwise hide the new user's creation time in `aws:userid`; some stores answer an error after the row is committed) |
+| `CreateRole` | role creation time, dropped after the store call on every outcome, for the same reason |
+| `DeleteUser` | credential (per-key + principal-fanout), user-policies, user-group-policies, user-boundary, user-tags, user creation time |
+| `DeleteRole` | credential (principal-fanout for ASIA*), role-policies, role-boundary, role-tags, role creation time, all session_data for the role |
 | `DeleteGroup` | user-group-policies for every member |
 | `DeleteAccount` | every cached entry across every authz subcache + credentials, scoped to the account_id |
 

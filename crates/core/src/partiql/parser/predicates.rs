@@ -6,9 +6,39 @@
 
 use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser};
 use crate::partiql::ast::{CompareOp, Operand, Path, PathStep, TypeName, WhereExpr};
-use crate::partiql::lexer::{TokenKind, WordClass, is_function_keyword, word_class};
+use crate::partiql::lexer::{Token, TokenKind, WordClass, is_function_keyword, word_class};
 use crate::partiql::operand_types::ordering_fault;
 use crate::types::AttributeValue;
+
+/// For each token, whether it opens a bracket, a brace, a parenthesis or a
+/// bag that holds a comma of its own, outside any of them inside it. One pass
+/// over the statement decides it for every group, so the parse of nested
+/// groups stays linear in their depth.
+pub(super) fn lists(tokens: &[Token]) -> Vec<bool> {
+    let mut lists = vec![false; tokens.len()];
+    let mut open = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::LBrace
+            | TokenKind::LDoubleAngle => open.push(i),
+            TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::RDoubleAngle => {
+                open.pop();
+            }
+            TokenKind::Comma => {
+                if let Some(&at) = open.last() {
+                    lists[at] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    lists
+}
 
 impl Parser {
     /// `<operand> NOT IN ...` and `NOT BETWEEN ...`, with the current token on
@@ -315,28 +345,7 @@ impl Parser {
     /// Whether the parentheses opening at the current token hold a comma of
     /// their own, outside any bracket, brace or parenthesis inside them.
     pub(super) fn list_in_parentheses_ahead(&self) -> bool {
-        let mut depth = 0usize;
-        for token in &self.tokens[self.pos..] {
-            match token.kind {
-                TokenKind::LParen
-                | TokenKind::LBracket
-                | TokenKind::LBrace
-                | TokenKind::LDoubleAngle => depth += 1,
-                TokenKind::RParen
-                | TokenKind::RBracket
-                | TokenKind::RBrace
-                | TokenKind::RDoubleAngle => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return false;
-                    }
-                }
-                TokenKind::Comma if depth == 1 => return true,
-                TokenKind::Eof => return false,
-                _ => {}
-            }
-        }
-        false
+        self.lists[self.pos]
     }
 
     /// A list literal written in parentheses, at `path` inside the value

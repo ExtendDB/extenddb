@@ -22,7 +22,7 @@ use crate::legacy_filter::desugar_filter;
 /// field, the service does not always name the same one (rows P26 and P27,
 /// each sent four times). Each `QueryFilter` value is also refused when it is
 /// nested past the depth limit, after its own numbers and ahead of the next
-/// value (see [`refuse_too_deep`]).
+/// value.
 ///
 /// The service makes these checks ahead of the values (rows P1 to P25,
 /// measured 2026-12-03, and P28 to P30, measured 2026-12-07, each request
@@ -51,12 +51,16 @@ pub(super) fn validate_condition_value_numbers(body: &Value) -> Result<(), Dynam
     if fails_check_ahead_of_values(body) {
         return Ok(());
     }
-    values(body, "QueryFilter")
-        .take_while(|value| !unreadable(value))
-        .try_for_each(|value| {
-            refuse_first_fault(std::iter::once(value))?;
-            refuse_too_deep(value)
-        })?;
+    for value in values(body, "QueryFilter").take_while(|value| !unreadable(value)) {
+        refuse_first_fault(std::iter::once(value))?;
+        // A value with a fault of its own (empty or duplicate set, `NULL`
+        // false) ends the check: the service reports it ahead of a later
+        // value's depth.
+        let Ok(parsed) = AttributeValue::deserialize(value) else {
+            break;
+        };
+        extenddb_core::validation::validate_expression_value_nesting_depth(&parsed)?;
+    }
     if values(body, "QueryFilter").any(unreadable) || refuses_a_filter_condition(body) {
         return Ok(());
     }
@@ -114,17 +118,6 @@ fn fails_check_ahead_of_values(body: &Value) -> bool {
 fn refuses_expression_values(values: &Map<String, Value>) -> bool {
     extenddb_core::serde_helpers::deserialize_expression_values(&Value::Object(values.clone()))
         .is_err()
-}
-
-/// Refuse a `QueryFilter` value nested past the depth `desugar_filter`
-/// allows, after the value's own numbers and ahead of the next value. The
-/// service makes this check ahead of the IAM decision (measured 2026-12-10
-/// with a caller no policy allows). A value that does not deserialize is left
-/// to the deserializer.
-fn refuse_too_deep(value: &Value) -> Result<(), DynamoDbError> {
-    AttributeValue::deserialize(value).map_or(Ok(()), |value| {
-        extenddb_core::validation::validate_expression_value_nesting_depth(&value)
-    })
 }
 
 /// Whether `desugar_filter` refuses a `QueryFilter` condition, for its
