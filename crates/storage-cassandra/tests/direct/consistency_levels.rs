@@ -679,7 +679,7 @@ mod tests {
             Expr, ExpressionMaps, KeyCondition, PathElement, UpdateAction,
         };
         use extenddb_core::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
-        use extenddb_storage::{DataEngine as _, TransactGetOp, TransactWriteOp};
+        use extenddb_storage::{DataEngine as _, ReadOptions, TransactGetOp, TransactWriteOp};
 
         if crate::helpers::skip_without_cassandra() {
             return;
@@ -745,13 +745,16 @@ mod tests {
         for (operation, result, class) in [
             (
                 "GetItem",
-                engine.get_item(k, &key).await.map(drop),
+                engine
+                    .get_item(k, &key, ReadOptions::default())
+                    .await
+                    .map(drop),
                 "Transient",
             ),
             (
                 "GetItem with a sort key",
                 engine
-                    .get_item(&sorted.key_info, &sorted_key)
+                    .get_item(&sorted.key_info, &sorted_key, ReadOptions::default())
                     .await
                     .map(drop),
                 "Transient",
@@ -769,7 +772,10 @@ mod tests {
             ),
             (
                 "Scan",
-                engine.scan(k, None, None, None, None, None).await.map(drop),
+                engine
+                    .scan(k, None, None, None, None, None, ReadOptions::default())
+                    .await
+                    .map(drop),
                 "Transient",
             ),
             (
@@ -799,7 +805,16 @@ mod tests {
             (
                 "Query",
                 engine
-                    .query(k, &partition, &maps, true, None, None, None)
+                    .query(
+                        k,
+                        &partition,
+                        &maps,
+                        true,
+                        None,
+                        None,
+                        None,
+                        ReadOptions::default(),
+                    )
                     .await
                     .map(drop),
                 "Transient",
@@ -852,7 +867,7 @@ mod tests {
         use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction};
         use extenddb_core::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
         use extenddb_storage::management_store::SettingsStore as _;
-        use extenddb_storage::{DataEngine as _, TransactWriteOp};
+        use extenddb_storage::{DataEngine as _, ReadOptions, TransactWriteOp};
         use extenddb_storage_cassandra::test_hooks;
 
         if crate::helpers::skip_without_cassandra() {
@@ -938,7 +953,10 @@ mod tests {
         test_hooks::fail_reads_after_write(&keyspace, 0);
 
         let read = |id: &'static str| async move {
-            engine.get_item(k, &key(id)).await.expect("read an item")
+            engine
+                .get_item(k, &key(id), ReadOptions::default())
+                .await
+                .expect("read an item")
         };
         assert!(read("put").await.is_some(), "PutItem did not apply");
         assert_eq!(

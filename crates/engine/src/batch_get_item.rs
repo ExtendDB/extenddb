@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::Projection;
+use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
 use extenddb_core::types::{
     BatchGetItemInput, BatchGetItemOutput, Item, KeysAndAttributes, item_size_bytes,
 };
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use crate::OperationContext;
@@ -85,7 +86,7 @@ pub(crate) async fn batch_get_item(
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
     // Compiled projections are reused below; per-key schema check stays in the loop.
-    let mut table_projections: HashMap<String, Option<Projection>> = HashMap::new();
+    let mut table_projections: HashMap<String, (Option<Projection>, Vec<String>)> = HashMap::new();
     for (table_name, ka) in &input.request_items {
         extenddb_core::expression::validate_expression_param_usage(
             ka.expression_attribute_names.as_ref(),
@@ -135,8 +136,9 @@ pub(crate) async fn batch_get_item(
         // paths. DynamoDB checks overlap before the unused-name check, so this
         // runs first. Overlap rejection is scoped to a user-supplied expression.
         let projection = match parsed_projection {
-            Some(ref paths) => Some(Projection::compile(
+            Some((ref paths, ref list_index)) => Some(Projection::compile(
                 paths,
+                list_index.as_deref(),
                 &maps,
                 ka.projection_expression.is_some(),
             )?),
@@ -146,7 +148,7 @@ pub(crate) async fn batch_get_item(
         // references, matching Amazon DynamoDB. Scoped to a user-supplied
         // ProjectionExpression.
         if ka.projection_expression.is_some()
-            && let Some(ref paths) = parsed_projection
+            && let Some((ref paths, _)) = parsed_projection
         {
             crate::read_helpers::validate_projection_unused_names(
                 ka.expression_attribute_names.as_ref(),
@@ -164,7 +166,11 @@ pub(crate) async fn batch_get_item(
             }
         }
 
-        table_projections.insert(table_name.clone(), projection);
+        let roots = match parsed_projection {
+            Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
+            None => Vec::new(),
+        };
+        table_projections.insert(table_name.clone(), (projection, roots));
     }
 
     // A number the service cannot read in a key is checked after every
@@ -181,6 +187,12 @@ pub(crate) async fn batch_get_item(
         let keys = &input.request_items[table_name].keys;
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
+
+    extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchGetItem",
+        input.request_items.keys(),
+        &ctx.limits,
+    )?;
 
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
     // Keys a backend throttled, grouped by table. The service serves the rest
@@ -201,22 +213,37 @@ pub(crate) async fn batch_get_item(
     // different orders (measured 2026-10-24).
     let mut per_table_rcu: BTreeMap<String, f64> = BTreeMap::new();
 
-    for (table_name, ka) in &input.request_items {
+    // Every table is looked up before the path and key checks of any table
+    // (measured 2026-12-12: a path into a key attribute, or a key that does
+    // not match the schema, beside a table that does not exist answers
+    // ResourceNotFoundException).
+    let mut key_infos = Vec::with_capacity(input.request_items.len());
+    for table_name in input.request_items.keys() {
         let key_info = ctx
             .table_key_info_uncached(table_name)
             .await
             .map_err(storage_err_to_dynamo)?;
+        key_infos.push(key_info);
+    }
 
-        let projection = table_projections.get(table_name).and_then(Option::as_ref);
+    for ((table_name, ka), key_info) in input.request_items.iter().zip(&key_infos) {
+        let (projection, roots) = &table_projections[table_name];
+        let projection = projection.as_ref();
+        // A projection path into a key attribute comes ahead of the key
+        // checks (measured 2026-12-12).
+        refuse_read_path_into_key(roots, key_info, false)?;
+        // Each table carries its own ConsistentRead; one derivation serves both
+        // the read that reaches storage and the capacity it is charged.
+        let strongly_consistent = ka.consistent_read == Some(true);
+        let read_opts = ReadOptions::new(strongly_consistent);
 
         let mut table_items: Vec<Item> = Vec::new();
         let mut table_unprocessed: Vec<Item> = Vec::new();
-        let strongly_consistent = ka.consistent_read == Some(true);
         for key in &ka.keys {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             validate_key_sizes(key, &key_info.key_schema, &ctx.limits)?;
 
-            let item = match ctx.storage.get_item(&key_info, key).await {
+            let item = match ctx.storage.get_item(key_info, key, read_opts).await {
                 Ok(item) => item,
                 // A throttled key is not an error for the batch: it is reported
                 // back unprocessed and the loop continues. Every other storage
