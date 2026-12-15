@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
+use extenddb_core::map_order::hash_map_order;
 use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
 
@@ -16,6 +17,7 @@ use crate::OperationContext;
 use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::build_expression_maps;
+use crate::query_key_values::unreadable::{null_value, unreadable};
 use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
@@ -285,15 +287,27 @@ pub async fn handle_batch_get_item(
 /// `body` with each key value `{"NULL": false}` made `{"NULL": true}`, so the
 /// duplicate key loop refuses it as a key value of type NULL. The service
 /// answers the two values with the same text, at the same step (measured
-/// 2026-12-13). The body stays as it is when a key value of any table, or a
-/// value an `L` or `M` in it holds, is one the service cannot read as one
-/// type: the service then answers the first of these values and the
-/// `{"NULL": false}` values in body order, with the deserializer's texts
-/// (measured 2026-12-15). Inside an `L` or `M`, `{"NULL": false}` stays as it
-/// is, and the deserializer refuses it. #2143 covers its order against the
-/// other key faults.
+/// 2026-12-13). It answers otherwise when a key value of any table, or a value
+/// an `L` or `M` in it holds, is one it cannot read as one type, when a key is
+/// a JSON null, and when a `NULL` or `BOOL` is a string (measured 2026-12-15).
+/// Then it gives the deserializer's text for the first of the values it
+/// cannot read and the `{"NULL": false}` values, in the order it reads them:
+/// the tables and the members of a key in [`hash_map_order`], the keys in list
+/// order. So that first value stays as it is and the others become `{"NULL":
+/// true}`. A body with no `{"NULL": false}` key value stays as it is, as on
+/// `main`. The deserializer reads the rest of the body as written, so a value
+/// of the wrong JSON type is refused where the body writes it, as the service
+/// refuses it while it reads the JSON. The deserializer also refuses a null
+/// key and a string `NULL` or `BOOL` where the body writes them, as on `main`:
+/// the service answers a null key with a text of its own, and reads the
+/// string as a boolean (#984). Inside an `L` or `M`, `{"NULL": false}` stays
+/// as it is, and the deserializer refuses it. #2143 covers its order against
+/// the other key faults.
 fn null_false_keys_as_null(mut body: Value) -> Value {
-    let any_unreadable = body
+    let null_false = |value: &Value| value.get("NULL") == Some(&Value::Bool(false));
+    // A shallow scan, which reads no `L` or `M`, finds a body with no top-level
+    // `{"NULL": false}` key value. That body stays as it is.
+    let any_null_false = body
         .get("RequestItems")
         .and_then(Value::as_object)
         .into_iter()
@@ -302,22 +316,64 @@ fn null_false_keys_as_null(mut body: Value) -> Value {
         .flatten()
         .filter_map(Value::as_object)
         .flat_map(|key| key.values())
-        .any(crate::query_key_values::unreadable::unreadable);
-    if any_unreadable {
+        .any(null_false);
+    if !any_null_false {
         return body;
     }
-    let tables = body.get_mut("RequestItems").and_then(Value::as_object_mut);
-    for table in tables.into_iter().flat_map(|tables| tables.values_mut()) {
-        let keys = table.get_mut("Keys").and_then(Value::as_array_mut);
-        for key in keys.into_iter().flatten().filter_map(Value::as_object_mut) {
-            for value in key.values_mut().filter_map(Value::as_object_mut) {
-                if value.get("NULL") == Some(&Value::Bool(false)) {
-                    value.insert("NULL".to_owned(), Value::Bool(true));
+    // One walk classifies each key value once. `faults` holds the values that
+    // are `{"NULL": false}` or that `unreadable` marks, in the order the
+    // service reads them.
+    let mut faults = Vec::new();
+    let mut keep_first = false;
+    if let Some(tables) = body.get_mut("RequestItems").and_then(Value::as_object_mut) {
+        for (_, table) in hash_map_order(tables.iter_mut()) {
+            let keys = table.get_mut("Keys").and_then(Value::as_array_mut);
+            for key in keys.into_iter().flatten() {
+                keep_first |= key.is_null();
+                let Some(key) = key.as_object_mut() else {
+                    continue;
+                };
+                let mut members = Vec::with_capacity(key.len());
+                let mut key_fault = false;
+                for (name, value) in key.iter_mut() {
+                    let is_unreadable = unreadable(value);
+                    keep_first = keep_first || is_unreadable || boolean_string(value);
+                    let fault = null_false(value) || is_unreadable;
+                    key_fault |= fault;
+                    members.push((name, (fault, value)));
+                }
+                // Only the members of a key that holds one of these values
+                // need the service's order.
+                if key_fault {
+                    let ordered = hash_map_order(members).into_iter();
+                    faults.extend(
+                        ordered
+                            .filter(|(_, (fault, _))| *fault)
+                            .map(|(_, (_, value))| value),
+                    );
                 }
             }
         }
     }
+    for value in faults.into_iter().skip(usize::from(keep_first)) {
+        *value = null_value();
+    }
     body
+}
+
+/// Whether `value`, or a value an `L` or `M` in it holds, gives `NULL` or
+/// `BOOL` as a JSON string.
+fn boolean_string(value: &Value) -> bool {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(tag, payload)| match (tag.as_str(), payload) {
+            ("NULL" | "BOOL", Value::String(_)) => true,
+            ("L", Value::Array(items)) => items.iter().any(boolean_string),
+            ("M", Value::Object(members)) => members.values().any(boolean_string),
+            _ => false,
+        })
 }
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {

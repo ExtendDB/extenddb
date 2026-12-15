@@ -741,33 +741,78 @@ _NULL_KEY_ROWS = [
                  {"-a": [{"pk": _A}]}, id="null_false_in_the_second_table"),
 ]
 
+# Tables that do not exist. The service reads the tables of RequestItems, and
+# the members of one key, in the order of a Java HashMap
+# (extenddb_core::map_order::hash_map_order), and the keys in list order. It
+# reads "-f" ahead of "-c", the order they are written in below, and "-h"
+# ahead of "-e", the reverse. It reads "x" ahead of "pk", and "a" ahead of "b".
+_F, _C = "extenddb-test-absent-f", "extenddb-test-absent-c"
+_E, _H = "extenddb-test-absent-e", "extenddb-test-absent-h"
+
 # (keys of each table, error code, message). A {"NULL": false} key value
 # beside a value the service cannot read as one type, in any key, at any depth
-# and in any table: the service answers the first of the two in body order
-# with the text of that value. A key that is a string is refused while the
-# body is read. Each body is posted as written, since boto3 cannot send these
-# values, to tables that do not exist, named in body order. A None message is
-# not compared (#1012). Measured in us-east-1 on 2026-12-15, each body twice
-# with the same answer both times.
+# and in any table: the service answers the first of the two in the order it
+# reads them, with the text of that value. Beside a NULL or BOOL given as a
+# string (#984), and ahead of a key that is a JSON null, {"NULL": false} gets
+# its own text too. A key that is a string, and a value of the wrong JSON
+# type, are refused while the body is read. Each body is posted as written,
+# since boto3 cannot send these values. A None message is not compared
+# (#1012). Measured in us-east-1 on 2026-12-15, each body twice with the same
+# answer both times.
 _NULL_FALSE_BESIDE_UNREADABLE_ROWS = [
-    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {}}]], "ValidationException", _NULL_NOT_TRUE,
-                 id="null_false_then_empty"),
-    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {"X": "1"}}]], "ValidationException",
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_empty"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"X": "1"}}]}, "ValidationException",
                  _NULL_NOT_TRUE, id="null_false_then_unknown_type"),
-    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {"S": None}}]], "ValidationException",
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"S": None}}]}, "ValidationException",
                  _NULL_NOT_TRUE, id="null_false_then_null_payload"),
-    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {"S": "a", "N": "1"}}]], "ValidationException",
-                 _NULL_NOT_TRUE, id="null_false_then_two_types"),
-    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {"L": [{}]}}]], "ValidationException",
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"S": "a", "N": "1"}}]},
+                 "ValidationException", _NULL_NOT_TRUE, id="null_false_then_two_types"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"L": [{}]}}]}, "ValidationException",
                  _NULL_NOT_TRUE, id="null_false_then_empty_in_a_list"),
-    pytest.param([[{"pk": {}}, {"pk": _NUL_FALSE}]], "ValidationException", _EMPTY_VALUE,
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"M": {"a": {}}}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_empty_in_a_map"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"S": "a", "X": "1"}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_unknown_type_beside_a_known_one"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": None}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_a_null_value"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, None]}, "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_a_null_key"),
+    pytest.param({_F: [{"pk": {}}, {"pk": _NUL_FALSE}]}, "ValidationException", _EMPTY_VALUE,
                  id="empty_then_null_false"),
-    pytest.param([[{"pk": _NUL_FALSE}], [{"pk": {}}]], "ValidationException", _NULL_NOT_TRUE,
-                 id="null_false_then_empty_in_the_second_table"),
-    pytest.param([[{"pk": {}}], [{"pk": _NUL_FALSE}]], "ValidationException", _EMPTY_VALUE,
-                 id="empty_then_null_false_in_the_second_table"),
-    pytest.param([[{"pk": _NUL_FALSE}, "x"]], "SerializationException", None,
+    pytest.param({_F: [{"pk": _NUL_FALSE, "x": {}}]}, "ValidationException", _EMPTY_VALUE,
+                 id="null_false_pk_then_empty_x"),
+    pytest.param({_F: [{"pk": {}, "x": _NUL_FALSE}]}, "ValidationException", _NULL_NOT_TRUE,
+                 id="empty_pk_then_null_false_x"),
+    pytest.param({_F: [{"b": {}, "a": _NUL_FALSE}]}, "ValidationException", _NULL_NOT_TRUE,
+                 id="empty_b_then_null_false_a"),
+    pytest.param({_F: [{"b": _NUL_FALSE, "a": {}}]}, "ValidationException", _EMPTY_VALUE,
+                 id="null_false_b_then_empty_a"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}], _C: [{"pk": {}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_empty_in_the_second_table"),
+    pytest.param({_F: [{"pk": {}}], _C: [{"pk": _NUL_FALSE}]}, "ValidationException",
+                 _EMPTY_VALUE, id="empty_then_null_false_in_the_second_table"),
+    pytest.param({_E: [{"pk": _NUL_FALSE}], _H: [{"pk": {}}]}, "ValidationException",
+                 _EMPTY_VALUE, id="null_false_then_empty_in_a_table_read_first"),
+    pytest.param({_E: [{"pk": {}}], _H: [{"pk": _NUL_FALSE}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="empty_then_null_false_in_a_table_read_first"),
+    pytest.param({_F: [{"pk": _NUL_FALSE, "x": {"NULL": "true"}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_null_as_a_string_read_first"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"NULL": "false"}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_null_false_as_a_string"),
+    pytest.param({_F: [{"a": _NUL_FALSE, "b": {"BOOL": "true"}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_bool_as_a_string"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"L": [{"NULL": "true"}]}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_null_as_a_string_in_a_list"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, "x"]}, "SerializationException", None,
                  id="null_false_then_a_key_that_is_a_string"),
+    pytest.param({_F: [{"pk": {"S": 5}, "x": {}}, {"pk": _NUL_FALSE}]},
+                 "SerializationException", None, id="wrong_type_written_ahead_of_empty"),
+    pytest.param({_E: [{"pk": {"S": 5}}], _H: [{"pk": _NUL_FALSE}, {"pk": {}}]},
+                 "SerializationException", None,
+                 id="wrong_type_written_ahead_of_null_false_in_a_table_read_first"),
 ]
 
 
@@ -798,13 +843,9 @@ class TestBatchGetItemNullKeyValue:
 
     @pytest.mark.parametrize(("tables", "code", "message"), _NULL_FALSE_BESIDE_UNREADABLE_ROWS)
     def test_null_false_beside_a_value_of_no_one_type(
-        self, dynamodb_client_no_validation, hash_range_table, tables, code, message
+        self, dynamodb_client_no_validation, tables, code, message
     ):
-        body = {
-            "RequestItems": {
-                f"{hash_range_table}-absent-{i}": {"Keys": keys} for i, keys in enumerate(tables)
-            }
-        }
+        body = {"RequestItems": {name: {"Keys": keys} for name, keys in tables.items()}}
         status, payload = client_post(dynamodb_client_no_validation, "BatchGetItem", body)
         answer = payload.get("__type", "").rsplit("#", 1)[-1]
         assert (status, answer) == (400, code), payload

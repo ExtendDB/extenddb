@@ -119,7 +119,7 @@ fn make_readable(value: &mut Value) {
 }
 
 /// `{"NULL": true}`, a value the deserializer reads.
-fn null_value() -> Value {
+pub(crate) fn null_value() -> Value {
     Value::Object(Map::from_iter([("NULL".to_owned(), Value::Bool(true))]))
 }
 
