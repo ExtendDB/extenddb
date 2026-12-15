@@ -240,6 +240,15 @@ ARITY = "type argument timestamp must have arity of 0..0"
         ("IS TIMESTAMP(SELECT * FROM t)", "is " + ARITY),
         ("IS TIMESTAMP((SELECT * FROM t))", "is " + ARITY),
         ("IS TIMESTAMP(1, SELECT * FROM t)", "is " + ARITY),
+        ("IS TIMESTAMP(((SELECT * FROM t)))", "is " + ARITY),
+        ("IS TIMESTAMP(1 + (SELECT * FROM t))", "is " + ARITY),
+        ("IS TIMESTAMP(EXISTS(SELECT * FROM t))", "is " + ARITY),
+        ("IS TIMESTAMP((SELECT * FROM t) + 1)", "is " + ARITY),
+        ("IS TIMESTAMP((SELECT * FROM t) = 1)", "is " + ARITY),
+        ("IS NOT TIMESTAMP(((SELECT * FROM t)))", "is_not " + ARITY),
+        ("IS TIMESTAMP(select * from t)", "is " + ARITY),
+        ("IS TIMESTAMP((SELECT * FROM t)", "Expected RIGHT_PAREN"),
+        ("IS TIMESTAMP(1 + (select * from t))", "is " + ARITY),
         ("IS TIMESTAMP(3", "Expected RIGHT_PAREN"),
         ("IS TIMESTAMP(1 2)", "Expected RIGHT_PAREN"),
         ("IS TIMESTAMP(3 WITH", "Expected RIGHT_PAREN"),
@@ -260,6 +269,26 @@ def test_a_timestamp_type_takes_no_time_zone_and_no_precision(dynamodb_client, s
         f"a {test}",
     ):
         assert _message(dynamodb_client, statement) == WF + message, statement
+
+
+@pytest.mark.parametrize(
+    "argument",
+    ["(SELECT * FROM t)", "((SELECT * FROM t))", "1 + (SELECT * FROM t)", "EXISTS(SELECT * FROM t)"],
+)
+def test_a_subquery_in_an_is_timestamp_argument_list_in_each_operation(dynamodb_client, stable, argument):
+    statement = f"SELECT * FROM \"{stable}\" WHERE pk = 'x' AND a IS TIMESTAMP({argument})"
+    expected = WF + "is " + ARITY
+    assert _message(dynamodb_client, statement) == expected
+    resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert resp["Responses"] == [{"Error": {"Code": "ValidationError", "Message": expected}}]
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == f"Validation failed in TransactStatements[0]: {expected}"
+
+
+def test_a_subquery_in_an_is_timestamp_argument_list_in_a_set_value(dynamodb_client, stable):
+    statement = f"UPDATE \"{stable}\" SET b = a IS TIMESTAMP(1 + (SELECT * FROM t)) WHERE pk = 'x'"
+    assert _message(dynamodb_client, statement) == WF + "is " + ARITY
 
 
 def test_an_is_timestamp_precision_in_a_set_value(dynamodb_client, stable):

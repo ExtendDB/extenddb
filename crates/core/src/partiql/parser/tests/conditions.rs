@@ -225,6 +225,39 @@ fn a_timestamp_type_takes_no_time_zone_and_no_precision() {
             "TIMESTAMP(1, SELECT * FROM t)",
             "is type argument timestamp must have arity of 0..0",
         ),
+        (
+            "TIMESTAMP(((SELECT * FROM t)))",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "TIMESTAMP(1 + (SELECT * FROM t))",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "TIMESTAMP(EXISTS(SELECT * FROM t))",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "TIMESTAMP((SELECT * FROM t) + 1)",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "TIMESTAMP((SELECT * FROM t) = 1)",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "NOT TIMESTAMP(((SELECT * FROM t)))",
+            "is_not type argument timestamp must have arity of 0..0",
+        ),
+        (
+            "TIMESTAMP(select * from t)",
+            "is type argument timestamp must have arity of 0..0",
+        ),
+        ("TIMESTAMP((SELECT * FROM t)", "Expected RIGHT_PAREN"),
+        (
+            "TIMESTAMP(1 + (select * from t))",
+            "is type argument timestamp must have arity of 0..0",
+        ),
         ("TIMESTAMP(3", "Expected RIGHT_PAREN"),
         ("TIMESTAMP(1 2)", "Expected RIGHT_PAREN"),
         ("TIMESTAMP(3 WITH", "Expected RIGHT_PAREN"),
