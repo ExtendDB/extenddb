@@ -203,7 +203,7 @@ impl PostgresEngine {
             // table's vector indexes: vector validity is a property of the stored
             // value, and expression-form checks cannot cover if_not_exists /
             // list_append / copy-from-attribute forms.
-            expression::apply_update_validated(
+            let stored_vectors = expression::apply_update_keeping_stored(
                 actions,
                 &mut item,
                 maps,
@@ -238,6 +238,15 @@ impl PostgresEngine {
                     validation::SecondaryIndexEmptyContext::UpdateExpression,
                 )
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
+            }
+            // A stored vector attribute left in place that is not a vector is
+            // refused after the item size and the index keys (measured
+            // 2026-12-15), and ahead of an index key this backend cannot
+            // store, which the service accepts.
+            stored_vectors
+                .validate(&item, &key_info.vector_indexes)
+                .map_err(|e| StorageError::Validation(e.to_string()))?;
+            if !indexes.is_empty() {
                 refuse_nul_index_keys(&item, &indexes)?;
             }
 

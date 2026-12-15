@@ -94,10 +94,11 @@ pub(crate) fn apply_update(
 /// Returns `ValidationException` for unresolvable placeholders or type errors
 /// while applying the actions, or when the resulting image has a CHANGED
 /// vector or search-schema attribute that is invalid for one of
-/// `vector_indexes`. Unchanged values are not re-validated: the service does
-/// not reject an unrelated update to an item carrying a pre-existing invalid
-/// value (measured 2026-08-14), and whole-image validation would make items
-/// the backfill deliberately skipped permanently un-updatable.
+/// `vector_indexes`. Unchanged search-schema values are not re-validated: the
+/// service does not reject an unrelated update to an item carrying a
+/// pre-existing invalid one (measured 2026-08-14). An update that changes the
+/// item and leaves in place a stored vector attribute that is not a vector is
+/// refused with `Schema violation` (see [`crate::validation::vector_stored`]).
 pub fn apply_update_validated(
     actions: &[UpdateAction],
     item: &mut BTreeMap<String, AttributeValue>,
@@ -105,31 +106,14 @@ pub fn apply_update_validated(
     vector_indexes: &[VectorIndexKeyInfo],
     attribute_definitions: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
-    // Snapshot only the vector-relevant attributes (the vector attribute and
-    // the search-schema attributes of each index) rather than cloning the
-    // whole item, which can be up to 400KB.
-    let mut before = BTreeMap::new();
-    for index in vector_indexes {
-        for name in std::iter::once(index.vector_attribute_name.as_str()).chain(
-            index
-                .search_schema
-                .iter()
-                .map(|e| e.attribute_name.as_str()),
-        ) {
-            if let Some(value) = item.get(name) {
-                before
-                    .entry(name.to_owned())
-                    .or_insert_with(|| value.clone());
-            }
-        }
-    }
-    apply_update(actions, item, maps)?;
-    crate::validation::validate_vector_write_changed(
+    crate::validation::vector_stored::apply_update_keeping_stored(
+        actions,
         item,
-        &before,
+        maps,
         vector_indexes,
         attribute_definitions,
-    )
+    )?
+    .validate(item, vector_indexes)
 }
 
 /// Evaluate a SET value expression to produce an `AttributeValue`.

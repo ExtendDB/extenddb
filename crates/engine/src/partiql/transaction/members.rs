@@ -16,6 +16,51 @@ use crate::OperationContext;
 use crate::create_table::storage_err_to_dynamo;
 use crate::partiql::{SingleRequest, common, write};
 
+/// For each member, the reason `TransactWriteItems` gives an `UPDATE` that
+/// assigns a value that is not a vector to a vector attribute, with the
+/// message the statement surface gives it instead (see
+/// `write::vector_value_refusal`); `None` for any other member.
+pub(super) async fn vector_messages(
+    ctx: &OperationContext,
+    parsed: &[(SingleRequest, Statement)],
+) -> Vec<Option<(String, String)>> {
+    let mut messages = Vec::with_capacity(parsed.len());
+    for (req, stmt) in parsed {
+        let message = match stmt {
+            Statement::Update(update) => match ctx.table_key_info(&update.table).await {
+                Ok(key_info) if !key_info.vector_indexes.is_empty() => write::vector_value_refusal(
+                    update, req, &key_info,
+                )
+                .map(|(classic, statement)| {
+                    (classic.message().to_owned(), statement.message().to_owned())
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        messages.push(message);
+    }
+    messages
+}
+
+/// Give a `ValidationError` reason of an `UPDATE` member that carries the
+/// `TransactWriteItems` vector message the statement's message instead
+/// (measured 2026-12-14: the type, size, element and range forms, on a
+/// missing item and with a WHERE that fails, beside a member that passes).
+pub(super) fn reword_vector_reasons(
+    reasons: &mut [CancellationReason],
+    messages: &[Option<(String, String)>],
+) {
+    for (reason, message) in reasons.iter_mut().zip(messages) {
+        if let Some((classic, statement)) = message
+            && reason.code == "ValidationError"
+            && reason.message.as_deref() == Some(classic.as_str())
+        {
+            reason.message = Some(statement.clone());
+        }
+    }
+}
+
 /// Translate one PartiQL write statement (at position `index`) into its
 /// `TransactWriteItems` member, returning the member and whether it is an
 /// `INSERT`.
@@ -348,125 +393,4 @@ fn insert_key_reason(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use extenddb_core::partiql::parse;
-    use extenddb_core::types::{
-        AttributeDefinition, KeySchemaElement, KeyType, ScalarAttributeType,
-    };
-
-    /// A pk(S)/sk(S) table.
-    fn composite_table() -> TableKeyInfo {
-        let key = |name: &str, key_type| KeySchemaElement {
-            attribute_name: name.to_owned(),
-            key_type,
-        };
-        let string = |name: &str| AttributeDefinition {
-            attribute_name: name.to_owned(),
-            attribute_type: ScalarAttributeType::S,
-        };
-        TableKeyInfo {
-            table_name: "t".to_owned(),
-            key_schema: vec![key("pk", KeyType::Hash), key("sk", KeyType::Range)],
-            attribute_definitions: vec![string("pk"), string("sk")],
-            ..TableKeyInfo::default()
-        }
-    }
-
-    /// The reason message a write member reports on the composite table.
-    fn member_message(sql: &str) -> Option<String> {
-        let table = composite_table();
-        let stmt = parse(sql).unwrap();
-        let reason = match &stmt {
-            Statement::Insert(insert) => insert_key_reason(insert, &table, &[]).unwrap(),
-            Statement::Update(update) => key_reason(&stmt, &table, &[])
-                .unwrap()
-                .or_else(|| key_update_reason(update, &table)),
-            Statement::Delete(_) => key_reason(&stmt, &table, &[]).unwrap(),
-            Statement::Select(_) | Statement::Exists(_) => unreachable!("not a write"),
-        };
-        reason.map(|r| {
-            assert_eq!(r.code, "ValidationError", "{sql}");
-            r.message.unwrap()
-        })
-    }
-
-    #[test]
-    fn a_member_without_the_full_key_does_not_match_the_schema() {
-        for sql in [
-            "UPDATE \"t\" SET a = 1 WHERE pk = 'k'",
-            "UPDATE \"t\" SET a = 1 WHERE a = 2",
-            "DELETE FROM \"t\" WHERE pk = 'k'",
-            "UPDATE \"t\" SET a = 1 WHERE pk = 'k' AND sk = 1",
-            "DELETE FROM \"t\" WHERE pk = 'k' AND sk = 1",
-        ] {
-            assert_eq!(
-                member_message(sql).as_deref(),
-                Some("The provided key element does not match the schema"),
-                "{sql}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_member_with_the_full_key_translates() {
-        for sql in [
-            "UPDATE \"t\" SET a = 1 WHERE pk = 'k' AND sk = 's'",
-            "UPDATE \"t\" SET a = 1 WHERE pk = 'k' AND sk = 's' AND a = 2",
-            "DELETE FROM \"t\" WHERE sk = 's' AND pk = 'k'",
-            "INSERT INTO \"t\" VALUE {'pk': 'k', 'sk': 's', 'a': 1}",
-        ] {
-            assert_eq!(member_message(sql), None, "{sql}");
-        }
-    }
-
-    #[test]
-    fn an_update_of_a_key_attribute_names_it() {
-        for (sql, name) in [
-            (
-                "UPDATE \"t\" SET pk = 'z' WHERE pk = 'k' AND sk = 's'",
-                "pk",
-            ),
-            ("UPDATE \"t\" REMOVE sk WHERE pk = 'k' AND sk = 's'", "sk"),
-            (
-                "UPDATE \"t\" SET a = 1, sk = 'z' WHERE pk = 'k' AND sk = 's'",
-                "sk",
-            ),
-        ] {
-            assert_eq!(
-                member_message(sql),
-                Some(format!(
-                    "One or more parameter values were invalid: Cannot update attribute \
-                     {name}. This attribute is part of the key"
-                )),
-                "{sql}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_insert_key_problem_takes_the_put_message() {
-        for (sql, message) in [
-            (
-                "INSERT INTO \"t\" VALUE {'pk': 'k'}",
-                "Missing the key sk in the item",
-            ),
-            (
-                "INSERT INTO \"t\" VALUE {'sk': 's'}",
-                "Missing the key pk in the item",
-            ),
-            (
-                "INSERT INTO \"t\" VALUE {'pk': 'k', 'sk': 1}",
-                "Type mismatch for key sk expected: S actual: N",
-            ),
-        ] {
-            assert_eq!(
-                member_message(sql),
-                Some(format!(
-                    "One or more parameter values were invalid: {message}"
-                )),
-                "{sql}"
-            );
-        }
-    }
-}
+mod tests;

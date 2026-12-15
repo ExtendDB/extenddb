@@ -198,6 +198,8 @@ mod restore_index_fit_tests;
 #[cfg(test)]
 mod restore_job_tests;
 #[cfg(test)]
+mod restore_unindexed_vector_tests;
+#[cfg(test)]
 #[path = "../../config/src/sample_toml_support.rs"]
 mod sample_toml_support;
 #[cfg(test)]

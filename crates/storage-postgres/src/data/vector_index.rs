@@ -306,12 +306,13 @@ pub(crate) async fn apply_vector_index(
 /// where only some items carry the vector.
 ///
 /// Stored bytes that cannot enter the index are also non-indexable rather than an
-/// error, and that is the difference from the SQLite implementation. Live writes
-/// are validated by core before they reach storage, so a malformed or
-/// wrong-dimension vector here belongs to an item written before the index
-/// existed, which the backfill skipped and counted. Failing would make every
-/// later update to that item fail too, including an update that has nothing to do
-/// with the vector.
+/// error, as in the SQLite implementation. Live writes are validated by core
+/// before they reach storage, so a malformed or wrong-dimension vector here
+/// belongs to an item written before the index existed, which the backfill
+/// skipped and counted. Such an item reaches the write path through an update
+/// that changes nothing, and the restore through a backup that holds it, both by
+/// way of [`VectorInsertPlan::insert`]; failing would answer the update with an
+/// internal error and fail the restore.
 pub(crate) async fn insert_vector_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     meta: &VectorIndexMeta,

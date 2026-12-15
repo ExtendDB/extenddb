@@ -29,6 +29,10 @@ use crate::serialize_output;
 use crate::stream_capture;
 use crate::{DispatchMetrics, DispatchResult};
 
+#[path = "update_item_attribute_updates.rs"]
+mod attribute_updates;
+use attribute_updates::desugar_attribute_updates;
+
 /// Handle an `UpdateItem` request.
 ///
 /// Validates the input, applies the update expression, and returns the
@@ -255,18 +259,21 @@ pub(crate) async fn handle_update_item_with(
         &key_info.attribute_definitions,
     )?;
 
-    // Vector and search-schema attributes are deliberately NOT validated here.
-    // Their validity is a property of the stored value, and the stored value
-    // does not exist until the actions have been evaluated against the
-    // pre-update image, which only the storage layer holds. Validating
-    // expression forms here instead would silently miss every RHS that is not
-    // a bare placeholder (`list_append`, `if_not_exists`, attribute copies, and
-    // anything added later). The authoritative check is
-    // `expression::apply_update_validated`, which every backend applies to the
-    // evaluated image and which no expression form can bypass.
-
     // Validate that no update action targets a key attribute (REQ-DATA-003)
     validate_no_key_updates(&actions, &key_info, &maps)?;
+
+    // A value placeholder assigned to a vector attribute is checked after a
+    // value nested past 32 levels and the key attributes and ahead of the
+    // secondary index keys, a 32-level value and the condition, as DynamoDB
+    // checks it (measured 2026-12-13 and 2026-12-14). Every other vector or
+    // search-schema value exists only once the actions have been evaluated
+    // against the stored item, so `expression::apply_update_validated`
+    // checks the evaluated item instead.
+    extenddb_core::validation::vector_stored::validate_vector_literal_operands(
+        &actions,
+        &maps,
+        &key_info.vector_indexes,
+    )?;
 
     // A literal operand assigned to a secondary-index key must carry the key's
     // declared type, and so must a list_append or arithmetic value, whose type
@@ -573,97 +580,4 @@ fn merge_maps(a: &AttributeValue, b: &AttributeValue) -> Option<AttributeValue> 
         }
         _ => None,
     }
-}
-
-/// Desugared legacy `AttributeUpdates`: (expression, values, names).
-type DesugarResult = (
-    Option<String>,
-    HashMap<String, AttributeValue>,
-    HashMap<String, String>,
-);
-
-/// Desugar legacy `AttributeUpdates` into an `UpdateExpression` string and
-/// corresponding `ExpressionAttributeValues` and `ExpressionAttributeNames`.
-///
-/// The legacy API uses `AttributeValueUpdate` objects with `Action` (PUT, DELETE, ADD)
-/// and an optional `Value`. This converts them to the modern expression syntax:
-/// - `PUT` → `SET #attr = :val`
-/// - `DELETE` with value (set type) → `DELETE #attr :val`
-/// - `DELETE` without value → `REMOVE #attr`
-/// - `ADD` → `ADD #attr :val`
-fn desugar_attribute_updates(
-    updates: &HashMap<String, extenddb_core::types::AttributeValueUpdate>,
-) -> Result<DesugarResult, DynamoDbError> {
-    if updates.is_empty() {
-        return Ok((None, HashMap::new(), HashMap::new()));
-    }
-
-    let mut set_clauses = Vec::new();
-    let mut remove_clauses = Vec::new();
-    let mut add_clauses = Vec::new();
-    let mut delete_clauses = Vec::new();
-    let mut expr_values = HashMap::new();
-    let mut expr_names = HashMap::new();
-
-    for (idx, (attr_name, update)) in updates.iter().enumerate() {
-        let action = update.action.to_uppercase();
-        let val_placeholder = format!(":_au{idx}");
-        // Use name placeholders to avoid reserved-word collisions.
-        let name_placeholder = format!("#_an{idx}");
-        expr_names.insert(name_placeholder.clone(), attr_name.clone());
-
-        match action.as_str() {
-            "PUT" => {
-                let value = update.value.clone().ok_or_else(|| {
-                    DynamoDbError::ValidationException(format!(
-                        "One or more parameter values were invalid: Value must be specified for PUT action on attribute {attr_name}"
-                    ))
-                })?;
-                set_clauses.push(format!("{name_placeholder} = {val_placeholder}"));
-                expr_values.insert(val_placeholder, value);
-            }
-            "DELETE" => {
-                if let Some(value) = &update.value {
-                    // DELETE with value removes elements from a set.
-                    delete_clauses.push(format!("{name_placeholder} {val_placeholder}"));
-                    expr_values.insert(val_placeholder, value.clone());
-                } else {
-                    // DELETE without value removes the attribute entirely.
-                    remove_clauses.push(name_placeholder);
-                }
-            }
-            "ADD" => {
-                let value = update.value.clone().ok_or_else(|| {
-                    DynamoDbError::ValidationException(format!(
-                        "One or more parameter values were invalid: Value must be specified for ADD action on attribute {attr_name}"
-                    ))
-                })?;
-                add_clauses.push(format!("{name_placeholder} {val_placeholder}"));
-                expr_values.insert(val_placeholder, value);
-            }
-            other => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "1 validation error detected: Value '{other}' at 'attributeUpdates.{attr_name}.member.action' \
-                     failed to satisfy constraint: Member must satisfy enum value set: [ADD, PUT, DELETE]"
-                )));
-            }
-        }
-    }
-
-    let mut parts = Vec::new();
-    if !set_clauses.is_empty() {
-        parts.push(format!("SET {}", set_clauses.join(", ")));
-    }
-    if !remove_clauses.is_empty() {
-        parts.push(format!("REMOVE {}", remove_clauses.join(", ")));
-    }
-    if !add_clauses.is_empty() {
-        parts.push(format!("ADD {}", add_clauses.join(", ")));
-    }
-    if !delete_clauses.is_empty() {
-        parts.push(format!("DELETE {}", delete_clauses.join(", ")));
-    }
-
-    let expr = parts.join(" ");
-    Ok((Some(expr), expr_values, expr_names))
 }

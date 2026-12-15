@@ -11,10 +11,11 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{ExpressionMaps, ResolvedElement, UpdateAction};
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{
-    Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
+    Operand, Path, PathStep, SetMembersAction, SetMembersOp, UpdateStatement,
 };
 use extenddb_core::types::{AttributeValue, TableKeyInfo};
 use extenddb_core::validation::validate_index_key_literal_operands;
+use extenddb_core::validation::vector_statement::statement_vector_refusal;
 
 use super::expr_builder::ExprBuilder;
 use super::{
@@ -54,6 +55,9 @@ pub(super) async fn run_update(
             return Err(DynamoDbError::ValidationException(refusal.clone()));
         }
     }
+    if let Some(err) = vector_refusal(ctx, update, req, &parts).await? {
+        return Err(crate::partiql::bare_expression_error(err));
+    }
     if item_depth::sets_a_value_past_the_item_limit(update, &req.parameters)
         && let Some(err) = item_depth::unwritable_update_error(ctx, &parts, req).await
     {
@@ -87,9 +91,100 @@ pub(super) async fn run_update(
     let finished_item_sizing = true;
     let mut result = handle_update_item_with(body, ctx, finished_item_sizing)
         .await
-        .map_err(crate::partiql::bare_expression_error)?;
+        .map_err(|err| stored_vector_error(crate::partiql::bare_expression_error(err)))?;
     crate::partiql::returning::project_modified(&mut result.body, update)?;
     Ok(reshape(result))
+}
+
+/// The refusal of an `UPDATE` that assigns a value that is not a vector to a
+/// vector attribute, in the statement's words (see
+/// `statement_vector_refusal`). The statement is refused for a key
+/// attribute update and a secondary index key of the wrong type first, and
+/// the condition and the item nesting check come after. A parameter nested
+/// past 32 levels is refused before this, with the parameters; a 32-level
+/// parameter, which only makes the item too deep, gets this refusal
+/// (measured 2026-12-14 in ExecuteStatement and BatchExecuteStatement, on a
+/// missing item and with a WHERE that fails or passes). `UpdateItem` checks the index key after the vector instead.
+///
+/// # Errors
+///
+/// A missing table.
+async fn vector_refusal(
+    ctx: &OperationContext,
+    update: &UpdateStatement,
+    req: &SingleRequest,
+    parts: &UpdateParts,
+) -> Result<Option<DynamoDbError>, DynamoDbError> {
+    let key_info = ctx
+        .table_key_info(&update.table)
+        .await
+        .map_err(storage_err_to_dynamo)?;
+    let Some((_, vector)) = vector_value_refusal(update, req, &key_info) else {
+        return Ok(None);
+    };
+    // A request that does not read back is answered by the update below.
+    Ok(update_refusal(&ctx.limits, parts, &key_info)
+        .ok()
+        .map(|earlier| earlier.unwrap_or(vector)))
+}
+
+/// The value `update` assigns to the vector attribute of an index of
+/// `key_info` that the index does not accept, for the first such index in
+/// the order of `key_info`, whatever the order of the actions: the refusal
+/// `UpdateItem` and `TransactWriteItems` give the value, and the refusal in
+/// the statement's words (see `statement_vector_refusal`).
+pub(crate) fn vector_value_refusal(
+    update: &UpdateStatement,
+    req: &SingleRequest,
+    key_info: &TableKeyInfo,
+) -> Option<(DynamoDbError, DynamoDbError)> {
+    let assigned: Vec<(&str, &AttributeValue, Option<&Value>)> = update
+        .sets
+        .iter()
+        .filter(|action| action.path.steps.is_empty())
+        .filter_map(|action| {
+            let (value, given) = match &action.value {
+                Operand::Literal(value) => (value, None),
+                Operand::Parameter(i) => (req.parameters.get(*i)?, req.given_parameters.get(*i)),
+                _ => return None,
+            };
+            Some((action.path.root.as_str(), value, given))
+        })
+        .collect();
+    key_info.vector_indexes.iter().find_map(|index| {
+        assigned
+            .iter()
+            .filter(|(root, ..)| index.vector_attribute_name == *root)
+            .find_map(|&(root, value, given)| {
+                let statement = statement_vector_refusal(value, given, index)?;
+                let item = extenddb_core::types::Item::from([(root.to_owned(), value.clone())]);
+                let classic = extenddb_core::validation::validate_vector_write(
+                    &item,
+                    std::slice::from_ref(index),
+                    &[],
+                )
+                .err()?;
+                Some((classic, statement))
+            })
+    })
+}
+
+/// The refusal of an `UPDATE` that changes an item whose stored vector
+/// attribute is not a vector.
+pub(crate) const STORED_VECTOR_MESSAGE: &str =
+    "One or more parameter values were invalid: Schema violation against backfilling index";
+
+/// The text an `UPDATE` gets where `UpdateItem` answers `Schema violation`:
+/// the update changes an item whose stored vector attribute is not a vector
+/// (measured 2026-12-13).
+fn stored_vector_error(err: DynamoDbError) -> DynamoDbError {
+    use extenddb_core::validation::vector_stored::STORED_VECTOR_SCHEMA_VIOLATION;
+    match err {
+        DynamoDbError::ValidationException(m) if m == STORED_VECTOR_SCHEMA_VIOLATION => {
+            DynamoDbError::ValidationException(STORED_VECTOR_MESSAGE.to_owned())
+        }
+        other => other,
+    }
 }
 
 /// The translated classic `UpdateItem` pieces for an `UPDATE`: the key, the

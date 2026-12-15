@@ -85,6 +85,7 @@ fn a_transaction_takes_the_item_check_path_only_for_a_value_it_stores() {
             statement: String::new(),
             parameters: vec![deep(levels)],
             parameter_numbers: vec![None],
+            given_parameters: Vec::new(),
             consistent_read: false,
             limit: None,
             next_token: None,

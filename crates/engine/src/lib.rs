@@ -109,6 +109,8 @@ mod transact_write_helpers;
 mod transact_write_items;
 mod ttl;
 mod update_item;
+#[cfg(test)]
+mod update_item_vector_order_tests;
 mod update_table;
 mod vector_gate;
 mod warm_throughput;
