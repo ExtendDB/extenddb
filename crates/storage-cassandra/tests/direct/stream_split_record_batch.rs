@@ -22,8 +22,10 @@ use crate::streams::{
 /// During it the held record is not stored yet, a `PutItem` on another item
 /// of the same shard stores its record, and one `GetRecords` call reads from
 /// the shard's start. After the release, the stream record hook must pause
-/// the write before that same batch, and the next call, from the position
-/// the first returned, reads the held record.
+/// the write before that same batch. The batch then lands 1 s after the
+/// hook, and a call 300 ms after the hook, from the position the first
+/// returned, must not pass the held number. The last call, from the position
+/// that call returned, reads the held record.
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn a_reader_does_not_pass_a_number_held_before_its_split_record_batch() {
@@ -170,7 +172,16 @@ async fn a_reader_does_not_pass_a_number_held_before_its_split_record_batch() {
             let hooked = tokio::time::timeout(wait, record_pause.reached())
                 .await
                 .is_ok();
+            if hooked {
+                // The record batch is the next batch the write runs.
+                fault::land_next_batch_after(&keyspace, 1_000);
+            }
             record_pause.release();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let in_flight = engine
+                .get_stream_records(&account_id, &arn, &shard_id, page.1.as_deref(), 100)
+                .await
+                .unwrap();
             if early.iter().any(|(pk, _)| *pk == held_pk) {
                 return Err(format!(
                     "{name}: the record was stored before batch 1: {early:?}"
@@ -181,11 +192,11 @@ async fn a_reader_does_not_pass_a_number_held_before_its_split_record_batch() {
                     "{name}: the stream record hook did not pause before batch 1"
                 ));
             }
-            Ok(page)
+            Ok((page.0, in_flight))
         };
         let ((), outcome) = tokio::join!(held_write, during);
-        let (first_page, position) = match outcome {
-            Ok(page) => page,
+        let (first_page, (in_flight_page, position)) = match outcome {
+            Ok(pages) => pages,
             Err(failure) => {
                 failures.push(failure);
                 continue;
@@ -198,6 +209,7 @@ async fn a_reader_does_not_pass_a_number_held_before_its_split_record_batch() {
         let stored = stored().await;
         let stored_pks: Vec<&str> = stored.iter().map(|(pk, _)| pk.as_str()).collect();
         let mut read = read_keys(&first_page);
+        read.extend(read_keys(&in_flight_page));
         read.extend(read_keys(&second_page));
         if stored_pks != [held_pk.as_str(), other_pk.as_str()] {
             failures.push(format!(
@@ -205,8 +217,10 @@ async fn a_reader_does_not_pass_a_number_held_before_its_split_record_batch() {
             ));
         } else if read != stored {
             failures.push(format!(
-                "{name}: the reader skipped a record: first page {:?}, second page {:?}",
+                "{name}: the reader skipped a record: first page {:?}, page during the \
+                 record batch {:?}, last page {:?}",
                 read_keys(&first_page),
+                read_keys(&in_flight_page),
                 read_keys(&second_page)
             ));
         }

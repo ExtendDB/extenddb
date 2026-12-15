@@ -346,7 +346,7 @@ impl CassandraEngine {
         let (batches, record) = sequence_batches(steps)?;
         let hooks = Hooks {
             stops: true,
-            in_flight: false,
+            in_flight: true,
         };
         self.run_batches(keyspace, batches, record, hooks, context)
             .await

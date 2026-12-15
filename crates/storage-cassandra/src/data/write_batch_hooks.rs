@@ -169,8 +169,8 @@ pub fn pause_delete_after_hold(keyspace: &str) -> Arc<SplitPause> {
 }
 
 /// Make the next batch of a write in `keyspace` that runs through
-/// `run_units` land `milliseconds` later on a task of its own, as a batch
-/// still in flight when its request is dropped. Fires once.
+/// `run_units` or `run_sequence` land `milliseconds` later on a task of its
+/// own, as a batch still in flight when its request is dropped. Fires once.
 #[cfg(feature = "test-hooks")]
 pub fn land_next_batch_after(keyspace: &str, milliseconds: u64) {
     set(
