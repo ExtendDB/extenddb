@@ -58,7 +58,7 @@ fn a_claimed_delete_on_a_hash_key_table_names_the_partition_key() {
 #[test]
 fn a_hold_takes_the_row_at_the_version_read_when_it_has_no_owner() {
     let sk = SortKeyValue::S("s1".to_owned());
-    let owner = super::super::delete_item::delete_hold_id();
+    let owner = crate::data::delete_item::delete_hold_id();
     let (cql, bound) = row(Some((&sk, "sk_s"))).hold(Some(5), owner);
     assert_eq!(
         cql,
@@ -73,10 +73,10 @@ fn a_hold_takes_the_row_at_the_version_read_when_it_has_no_owner() {
 
 #[test]
 fn a_hold_is_told_apart_from_a_transaction_and_a_ttl_claim() {
-    assert!(super::super::delete_item::is_delete_hold(
-        super::super::delete_item::delete_hold_id()
+    assert!(crate::data::delete_item::is_delete_hold(
+        crate::data::delete_item::delete_hold_id()
     ));
-    assert!(!super::super::delete_item::is_delete_hold(
+    assert!(!crate::data::delete_item::is_delete_hold(
         uuid::Uuid::new_v4()
     ));
 }

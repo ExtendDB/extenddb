@@ -30,6 +30,9 @@ use super::index::IndexMeta;
 use super::write_batches::{BATCH_BUDGET_BYTES, Units};
 use crate::CassandraEngine;
 
+#[path = "claimed_row.rs"]
+mod claimed_row;
+
 impl CassandraEngine {
     /// The index tombstones of `old_item` at `index_stamp` (the batch's
     /// timestamp when `None`), a queue row per asynchronous GSI applied at
@@ -506,8 +509,8 @@ pub(super) struct HeldStamps {
     pub(super) row: i64,
 }
 
-pub(super) use super::claimed_row::ClaimedRow;
 pub(super) use super::index::QueueRead;
+pub(super) use claimed_row::ClaimedRow;
 
 /// The inputs of a delete's index tombstones, GSI queue rows and TTL queue
 /// delete ([`CassandraEngine::delete_effect_units`]).
