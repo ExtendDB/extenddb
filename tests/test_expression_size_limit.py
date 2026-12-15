@@ -109,7 +109,7 @@ def _put(values, cond=None):
             "Item": {"pk": {"S": "sz-new"}},
             "ExpressionAttributeValues": values(),
         }
-        if cond:
+        if cond is not None:
             kwargs["ConditionExpression"] = cond
         return "put_item", kwargs
 
@@ -187,6 +187,16 @@ SUBSTITUTED_ROWS = {
         _update("attribute_exists(pk) OR #f = :a", lambda: {":a": _s(N - 1)}, {"#f": "foo"}),
         CONDITION_REFUSED,
     ),
+    # A name counts at each use (measured 2026-12-15: a name of 65,535 bytes
+    # used 15 times passes, used 17 times is refused).
+    "condition-name-used-15-times": (
+        _update(" OR ".join(["#f = :a"] * 15), lambda: {":a": _s(1)}, {"#f": "f" * 65_535}),
+        ("ConditionalCheckFailedException", "The conditional request failed"),
+    ),
+    "condition-name-used-17-times": (
+        _update(" OR ".join(["#f = :a"] * 17), lambda: {":a": _s(1)}, {"#f": "f" * 65_535}),
+        CONDITION_REFUSED,
+    ),
     "values-at-bound": (_update(COND, lambda: {":a": _s(VALUES_MAX - 2)}), CONDITION_REFUSED),
     "values-past-bound": (_update(COND, lambda: {":a": _s(VALUES_MAX - 1)}), VALUES_REFUSED),
     "values-long-placeholder": (
@@ -198,6 +208,12 @@ SUBSTITUTED_ROWS = {
         VALUES_REFUSED,
     ),
     "values-before-empty-condition": (_update("", lambda: {":big": _s(BIG)}), VALUES_REFUSED),
+    # PutItem and DeleteItem too (measured 2026-12-15).
+    "put-values-before-empty-condition": (_put(lambda: {":big": _s(BIG)}, ""), VALUES_REFUSED),
+    "delete-values-before-empty-condition": (
+        _delete("", lambda: {":big": _s(BIG)}),
+        VALUES_REFUSED,
+    ),
     # Query and Scan size the values ahead of an empty filter or key condition
     # too (measured 2026-12-15).
     "query-values-before-empty-filter": (
@@ -260,6 +276,19 @@ SUBSTITUTED_ROWS = {
             lambda: {"Item": {"pk": {"S": "sz-put"}}, "ExpressionAttributeValues": {":big": _s(BIG)}},
         ),
         None,
+    ),
+    # An Update member with no condition gets the values check (measured
+    # 2026-12-15).
+    "transact-update-values-no-condition": (
+        _transact(
+            "Update",
+            lambda: {
+                "Key": {"pk": {"S": "k1"}},
+                "UpdateExpression": "SET bar = :big",
+                "ExpressionAttributeValues": {":big": _s(BIG)},
+            },
+        ),
+        VALUES_REFUSED_BARE,
     ),
     "query-filter-past-bound": (
         _query("foo = :a", lambda: {":a": _s(RESOLVED_MAX - 7)}),
