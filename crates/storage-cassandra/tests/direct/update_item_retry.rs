@@ -229,7 +229,11 @@ async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
         .expect("get_item")
         .expect("the item");
     engine
-        .acquire_ttl_mutation_claim(key_info, &key(), Some(&held))
+        .acquire_ttl_mutation_claim(
+            key_info,
+            &key(),
+            Some(serde_json::to_string(&held).unwrap().as_str()),
+        )
         .await
         .expect("claim the item");
     // The operation, and the sleeps of a call that loses every attempt.
@@ -377,7 +381,14 @@ async fn a_write_dropped_before_its_release_leaves_the_key_writable(
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let stored = engine.get_item(key_info, &key).await.expect("get_item");
     let claim = engine
-        .acquire_ttl_mutation_claim(key_info, &key, stored.as_ref())
+        .acquire_ttl_mutation_claim(
+            key_info,
+            &key,
+            stored
+                .as_ref()
+                .map(|item| serde_json::to_string(item).unwrap())
+                .as_deref(),
+        )
         .await;
     assert!(
         matches!(claim, Err(StorageError::TransactionConflict(_))),
@@ -411,7 +422,14 @@ async fn claim_within(
     for _ in 0..=within_ms / 100 {
         let stored = engine.get_item(key_info, key).await.expect("get_item");
         match engine
-            .acquire_ttl_mutation_claim(key_info, key, stored.as_ref())
+            .acquire_ttl_mutation_claim(
+                key_info,
+                key,
+                stored
+                    .as_ref()
+                    .map(|item| serde_json::to_string(item).unwrap())
+                    .as_deref(),
+            )
             .await
         {
             Ok(claim) => {
@@ -501,11 +519,19 @@ async fn a_claim_taken_after_a_write_on_a_ttl_table_is_seen_by_the_next_claim(
         }
         .unwrap_or_else(|e| panic!("{label}: the write: {e:?}"));
         let first = engine
-            .acquire_ttl_mutation_claim(key_info, &key, Some(&image))
+            .acquire_ttl_mutation_claim(
+                key_info,
+                &key,
+                Some(serde_json::to_string(&image).unwrap().as_str()),
+            )
             .await
             .unwrap_or_else(|e| panic!("{label}: the first claim after the write: {e:?}"));
         let second = engine
-            .acquire_ttl_mutation_claim(key_info, &key, Some(&image))
+            .acquire_ttl_mutation_claim(
+                key_info,
+                &key,
+                Some(serde_json::to_string(&image).unwrap().as_str()),
+            )
             .await;
         // A loaded node can close the connection (#2085) or time out the
         // claim, so the second claim can answer an error and not a conflict.

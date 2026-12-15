@@ -119,7 +119,7 @@ impl<'a> MarkedRows<'a> {
         {
             match (op.op.as_str(), op.item_data.as_deref()) {
                 ("PUT" | "UPDATE", Some(image)) => {
-                    return Ok(Step::Done(RowRead::Item(json_to_item(image.to_owned())?)));
+                    return Ok(Step::Done(RowRead::Item(json_to_item(image)?)));
                 }
                 ("DELETE", _) => {
                     return Ok(Step::Done(RowRead::Held(extract_key(

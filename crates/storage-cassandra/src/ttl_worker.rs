@@ -739,14 +739,15 @@ pub(crate) async fn drain_retired_generation(
         }
 
         // EFFECTS_APPLIED.
-        let current = storage.get_item_quorum(&key_info, &key).await?;
-        let exact_deleted = if current.as_ref() == Some(&work_data.old_item)
+        let current = storage.get_stored_item_quorum(&key_info, &key).await?;
+        let exact_deleted = if let Some((item, stored)) = &current
+            && item == &work_data.old_item
             && storage
-                .ensure_ttl_work_claim(&key_info, &key, &work_data.old_item, work_id)
+                .ensure_ttl_work_claim(&key_info, &key, stored, work_id)
                 .await?
         {
             storage
-                .delete_ttl_base_exact(&key_info, &key, &work_data.old_item, work_id)
+                .delete_ttl_base_exact(&key_info, &key, stored, work_id)
                 .await?
         } else {
             false
@@ -1003,17 +1004,18 @@ async fn process_ttl_work_row(
     }
 
     if work.state == TtlWorkState::Claimed {
-        let current = storage.get_item_quorum(key_info, &key).await?;
-        match current {
-            Some(ref item) if item == &work_data.old_item => {
+        let current = storage.get_stored_item_quorum(key_info, &key).await?;
+        let stored = match current {
+            Some((item, stored)) if item == work_data.old_item => {
                 if !storage
-                    .ensure_ttl_work_claim(key_info, &key, &work_data.old_item, work_id)
+                    .ensure_ttl_work_claim(key_info, &key, &stored, work_id)
                     .await?
                 {
                     return Ok(false);
                 }
+                stored
             }
-            Some(item) => {
+            Some((item, _)) => {
                 if !crate::data::ttl::mark_ttl_claim_aborting(
                     storage,
                     &account_keyspace,
@@ -1068,7 +1070,7 @@ async fn process_ttl_work_row(
                 .await?;
                 return Ok(false);
             }
-        }
+        };
 
         // Last gates before irreversible effects. First renew the exact
         // generation-bound sweep lease, then refresh the exact base-row owner
@@ -1094,7 +1096,7 @@ async fn process_ttl_work_row(
             return Ok(false);
         }
         let owner_current = match storage
-            .seal_ttl_work_claim(key_info, &key, &work_data.old_item, work_id)
+            .seal_ttl_work_claim(key_info, &key, &stored, work_id)
             .await
         {
             Ok(current) => current,
@@ -1166,17 +1168,17 @@ async fn process_ttl_work_row(
         work.state = TtlWorkState::EffectsApplied;
     }
 
-    let current = storage.get_item_quorum(key_info, &key).await?;
+    let current = storage.get_stored_item_quorum(key_info, &key).await?;
     let deleted = match current {
-        Some(ref item) if item == &work_data.old_item => {
+        Some((ref item, ref stored)) if item == &work_data.old_item => {
             if !storage
-                .ensure_ttl_work_claim(key_info, &key, &work_data.old_item, work_id)
+                .ensure_ttl_work_claim(key_info, &key, stored, work_id)
                 .await?
             {
                 return Ok(false);
             }
             let deleted = storage
-                .delete_ttl_base_exact(key_info, &key, &work_data.old_item, work_id)
+                .delete_ttl_base_exact(key_info, &key, stored, work_id)
                 .await?;
             if !deleted {
                 // The Paxos delete read a different image than the quorum read
@@ -1229,7 +1231,7 @@ async fn process_ttl_work_row(
             }
             deleted
         }
-        Some(item) => {
+        Some((item, _)) => {
             // The replayed effects deleted the OLD image's index rows, and any
             // of the current item's index rows sharing those keys lost to the
             // replay's newer tombstones. Rebuild them from the current image

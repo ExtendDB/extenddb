@@ -60,8 +60,8 @@ type CassandraSession = Session<
 >;
 
 /// Deserialize an `item_data` text value into an `Item`.
-pub(crate) fn json_to_item(text: String) -> Result<Item, StorageError> {
-    serde_json::from_str(&text).map_err(|e| StorageError::Internal(e.to_string()))
+pub(crate) fn json_to_item(text: impl AsRef<str>) -> Result<Item, StorageError> {
+    serde_json::from_str(text.as_ref()).map_err(|e| StorageError::Internal(e.to_string()))
 }
 
 /// Convert a DynamoDB numeric value (`BigDecimal`) into the `cdrs_tokio`

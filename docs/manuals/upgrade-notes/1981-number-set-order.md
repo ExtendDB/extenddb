@@ -1,0 +1,5 @@
+### an item lists the members of a number set in numeric order
+
+**What changed** (fixes #1981). An item that a request returns lists the members of a number set (`NS`) in numeric order, as DynamoDB does (measured 2026-12-15). For example, a set written as `["10", "9", "-1", "1e2"]` comes back as `["-1", "9", "10", "100"]`. Items that an earlier release stored come back in this order too. Stream records and `ExecuteStatement` answers also list the members in numeric order, where DynamoDB uses another order. In 1.1.0, the members came back in the byte order of their texts, so `-0.5` came before `-1` and `100` came before `9`.
+
+**Who is affected.** A client or a test that reads the members of a number set in the order that 1.1.0 returned. A client that reads them as a set sees no change. After the upgrade, a PartiQL `NextToken` that 1.1.0 issued for a statement with an `NS` parameter can get the error "NextToken does not match request". The client then runs the statement again without the token. No catalog migration or configuration change is required.

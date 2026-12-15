@@ -47,7 +47,7 @@ impl Serialize for AttributeValue {
             Self::N(v) => map.serialize_entry("N", v)?,
             Self::B(v) => map.serialize_entry("B", &BASE64.encode(v))?,
             Self::SS(v) => map.serialize_entry("SS", &v.iter().collect::<Vec<_>>())?,
-            Self::NS(v) => map.serialize_entry("NS", &v.iter().collect::<Vec<_>>())?,
+            Self::NS(v) => map.serialize_entry("NS", &numeric_order(v))?,
             Self::BS(v) => {
                 let encoded: Vec<String> = v.iter().map(|b| BASE64.encode(b)).collect();
                 map.serialize_entry("BS", &encoded)?;
@@ -59,6 +59,17 @@ impl Serialize for AttributeValue {
         }
         map.end()
     }
+}
+
+/// The members of an `NS` in the order the service lists them in an item it
+/// returns: by value, as the expression evaluator compares numbers (measured
+/// 2026-12-15). A member that is not a number the service can store comes
+/// first, in text order: only a request that the number check refuses, or an
+/// item that an older release stored, can hold one.
+fn numeric_order(set: &BTreeSet<String>) -> Vec<&String> {
+    let mut members: Vec<&String> = set.iter().collect();
+    members.sort_by_cached_key(|n| crate::expression::number_value(n));
+    members
 }
 
 impl<'de> Deserialize<'de> for AttributeValue {
@@ -475,6 +486,40 @@ mod tests {
         let json = serde_json::to_string(&val).unwrap();
         let parsed: AttributeValue = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, val);
+    }
+
+    /// An `NS` is written in numeric order, whatever order it was read in, as
+    /// the service lists the members of a set it returns (measured
+    /// 2026-12-15). Members whose nearest binary64 values are equal keep
+    /// their exact order. A member that is not a number goes first.
+    #[test]
+    fn a_number_set_is_written_in_numeric_order() {
+        let low = "-12345678901234567890123456789012345679";
+        let high = "-12345678901234567890123456789012345678";
+        let below = "9999999999999999999999999999999999999.9";
+        let above = "10000000000000000000000000000000000001";
+        let tenth = "-0.1000000000000000055511151231257827";
+        for (read, written) in [
+            (
+                serde_json::json!(["10", "9", "-1", "1.5", "0", "1e2", "0.001", "-0.5"]),
+                serde_json::json!(["-1", "-0.5", "0", "0.001", "1.5", "9", "10", "100"]),
+            ),
+            (
+                serde_json::json!([
+                    high, low, above, below, "-0.1", tenth, "-0", "2.5E-3", "-7E1"
+                ]),
+                serde_json::json!([low, high, "-70", tenth, "-0.1", "0", "0.0025", below, above]),
+            ),
+            (
+                serde_json::json!(["1", "abc", "-1"]),
+                serde_json::json!(["abc", "-1", "1"]),
+            ),
+        ] {
+            let value: AttributeValue =
+                serde_json::from_value(serde_json::json!({ "NS": read })).unwrap();
+            let json = serde_json::to_value(&value).unwrap();
+            assert_eq!(json, serde_json::json!({ "NS": written }), "{read}");
+        }
     }
 
     #[test]

@@ -109,7 +109,11 @@ async fn test_a_ttl_claimed_row_reads_as_its_item() {
         .unwrap();
     let k = key("p", "t");
     let claim = engine
-        .acquire_ttl_mutation_claim(&table, &k, Some(&stored))
+        .acquire_ttl_mutation_claim(
+            &table,
+            &k,
+            Some(serde_json::to_string(&stored).unwrap().as_str()),
+        )
         .await
         .expect("claim");
     assert!(claim.is_some(), "no TTL claim was taken");
