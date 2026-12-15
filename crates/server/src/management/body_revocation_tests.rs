@@ -7,12 +7,13 @@
 //! with 401 and counts as a failed login, as it did when the check ran after
 //! the body; a password set to the same value does not. The body of a
 //! refused request is read and dropped before the answer, up to the body
-//! limit and a time cap, a frame at a time.
+//! limit, a frame at a time; `refused_body_timing_tests` covers the time
+//! bounds.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
@@ -446,24 +447,6 @@ async fn an_endless_refused_body_is_read_up_to_the_limit() {
     let read = read.load(Ordering::SeqCst);
     assert!(read > 2 * 1024 * 1024, "read {read}");
     assert!(read <= 2 * 1024 * 1024 + 64 * 1024, "read {read}");
-}
-
-/// A body that never ends is waited for 10 seconds, then the answer is sent.
-#[tokio::test]
-async fn a_refused_body_that_never_ends_is_waited_for_ten_seconds() {
-    let f = Fixture::new().await;
-    let body = Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
-    let started = Instant::now();
-    let (status, _) = tokio::time::timeout(
-        Duration::from_secs(30),
-        send_refused(&f, "198.51.100.84", body),
-    )
-    .await
-    .expect("answered");
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let waited = started.elapsed();
-    assert!(waited >= Duration::from_secs(10), "{waited:?}");
-    assert!(waited < Duration::from_secs(20), "{waited:?}");
 }
 
 /// The failed logins recorded for `principal` from `ip`.

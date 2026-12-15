@@ -22,6 +22,7 @@ import http.client
 import json
 import os
 import ssl
+import time
 import urllib.parse
 import uuid
 
@@ -186,7 +187,7 @@ def _connection(base: str) -> http.client.HTTPConnection:
     return http.client.HTTPConnection(url.hostname, url.port, timeout=60)
 
 
-@pytest.mark.parametrize("size", [64 * 1024, 1024 * 1024], ids=["64KiB", "1MiB"])
+@pytest.mark.parametrize("size", [12, 64 * 1024, 1024 * 1024], ids=["small", "64KiB", "1MiB"])
 def test_a_client_that_sends_the_whole_body_first_gets_401_and_keeps_the_connection(api, size):
     """`http.client` sends the whole body before it reads the answer. The
     server reads and drops the body of the refused request, so the client
@@ -209,3 +210,42 @@ def test_a_client_that_sends_the_whole_body_first_gets_401_and_keeps_the_connect
         assert resp.read() == b"Missing Authorization header"
     finally:
         conn.close()
+
+
+def _announce_and_hold(base: str, method: str, route: str) -> tuple[int, bytes, str, float]:
+    """Send the headers of `method route` with `Content-Length: 1000` and no
+    body; return the status, text, Connection header and seconds to the
+    answer."""
+    path = urllib.parse.urlsplit(base).path
+    conn = _connection(base)
+    try:
+        conn.putrequest(method, f"{path}{route}")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", "1000")
+        conn.endheaders()
+        started = time.monotonic()
+        resp = conn.getresponse()
+        text = resp.read()
+        took = time.monotonic() - started
+        return resp.status, text, (resp.getheader("Connection") or "").lower(), took
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("method,route", [("GET", "/admins"), ("DELETE", "/admins/nobody")])
+def test_a_route_without_a_body_answers_at_once_when_the_body_is_not_sent(api, method, route):
+    base, _ = api
+    status, text, _, took = _announce_and_hold(base, method, route)
+    assert status == 401
+    assert text == b"Missing Authorization header"
+    assert took < 2, took
+
+
+@pytest.mark.parametrize("route", ["/admins", f"/accounts/{ACCOUNT}/roles/nobody/assume"])
+def test_a_body_that_is_not_sent_is_answered_within_two_seconds_and_closes(api, route):
+    base, _ = api
+    status, text, connection, took = _announce_and_hold(base, "POST", route)
+    assert status == 401
+    assert text == b"Missing Authorization header"
+    assert connection == "close"
+    assert took < 2, took

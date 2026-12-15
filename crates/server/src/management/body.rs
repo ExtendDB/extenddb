@@ -22,10 +22,13 @@
 //! the request and counts as a failed login, as it did when the check ran
 //! after the body, and a password set to the same value passes.
 //!
-//! [`discard_refused`] wraps the router: when a handler refuses a request
-//! before reading its body, it reads the rest of the body and drops it, so
-//! the client that sends the whole body before it reads the answer gets that
-//! answer.
+//! [`discard_refused`] wraps the router, and [`takes_body`] marks the
+//! answers of the routes that take a body. When such a route refuses a
+//! request before reading its body, the rest of the body is read and dropped
+//! while it keeps arriving, for a short time, so the client that sends the
+//! whole body before it reads the answer gets that answer and keeps its
+//! connection. A body that has not arrived by then is answered with
+//! `Connection: close`. A route without a body answers at once.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,7 +38,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{FromRequest, Request};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use extenddb_storage::CatalogStore;
@@ -49,9 +52,14 @@ use super::auth::{Verified, verify_again};
 /// reads: the body limit of the management routes, axum's default.
 const DISCARD_LIMIT: usize = 2 * 1024 * 1024;
 
-/// The longest [`discard_refused`] waits for the body of a refused request.
-/// The body timeout does not bound it, since it restarts with every frame.
-const DISCARD_TIME: Duration = Duration::from_secs(10);
+/// The longest [`discard_refused`] reads the body of a refused request. The
+/// body timeout does not bound it, since it restarts with every frame.
+const DISCARD_TIME: Duration = Duration::from_secs(1);
+
+/// The longest [`discard_refused`] waits for the next frame of the body of a
+/// refused request. A body that has arrived is read without such a wait; a
+/// body announced and not sent is answered after it.
+const DISCARD_PAUSE: Duration = Duration::from_millis(100);
 
 /// Why a body was not read.
 pub(crate) enum BodyError<R> {
@@ -128,37 +136,76 @@ impl HttpBody for Shared {
     }
 }
 
-/// Answer a request that the handler refused with 401, 403 or 429 once the
-/// rest of its body is read and dropped, up to [`DISCARD_LIMIT`] bytes and
-/// [`DISCARD_TIME`]. Nothing of it is kept or parsed. Without this, the
-/// connection closes with the body unread, and a client still sending it can
-/// get a reset instead of the answer.
+/// The mark that [`takes_body`] puts on the answer of a route that takes a
+/// body.
+#[derive(Clone, Copy)]
+struct TakesBody;
+
+/// Mark the answer of a route that takes a body, for [`discard_refused`].
+pub(crate) async fn takes_body(mut response: Response) -> Response {
+    response.extensions_mut().insert(TakesBody);
+    response
+}
+
+/// Whether `response` carries the mark of [`takes_body`].
+#[cfg(test)]
+pub(crate) fn marked_takes_body(response: &Response) -> bool {
+    response.extensions().get::<TakesBody>().is_some()
+}
+
+/// Answer a request that a route that takes a body refused with 401, 403 or
+/// 429 once the rest of its body is read and dropped, while each frame
+/// arrives within [`DISCARD_PAUSE`] of the one before, up to
+/// [`DISCARD_LIMIT`] bytes and [`DISCARD_TIME`]. Nothing of it is kept or
+/// parsed. A body not read to its end by then is answered with
+/// `Connection: close`. Without this, the connection closes with the body
+/// unread, and a client still sending it can get a reset instead of the
+/// answer. A route without a body, or a request that is not refused, is
+/// answered at once.
 pub(crate) async fn discard_refused(request: Request, next: Next) -> Response {
     let (parts, body) = request.into_parts();
     let rest = Arc::new(Mutex::new(Some(body)));
-    let response = next
+    let mut response = next
         .run(Request::from_parts(parts, Body::new(Shared(rest.clone()))))
         .await;
-    if matches!(
-        response.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
-    ) {
+    let takes_body = response.extensions_mut().remove::<TakesBody>().is_some();
+    if takes_body
+        && matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
         let body = rest.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(body) = body {
-            let mut stream = body.into_data_stream();
-            let mut read = 0usize;
-            let _ = tokio::time::timeout(DISCARD_TIME, async {
-                while let Some(Ok(chunk)) = stream.next().await {
-                    read += chunk.len();
-                    if read > DISCARD_LIMIT {
-                        break;
-                    }
-                }
-            })
-            .await;
+        if let Some(body) = body
+            && !read_to_end(body).await
+        {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
     }
     response
+}
+
+/// Read and drop `body` within the bounds of [`discard_refused`]. Whether it
+/// was read to its end.
+async fn read_to_end(body: Body) -> bool {
+    let mut stream = body.into_data_stream();
+    let mut read = 0usize;
+    let deadline = tokio::time::Instant::now() + DISCARD_TIME;
+    loop {
+        let wait = deadline.min(tokio::time::Instant::now() + DISCARD_PAUSE);
+        match tokio::time::timeout_at(wait, stream.next()).await {
+            Ok(None) => return true,
+            Ok(Some(Ok(chunk))) => {
+                read += chunk.len();
+                if read > DISCARD_LIMIT {
+                    return false;
+                }
+            }
+            Ok(Some(Err(_))) | Err(_) => return false,
+        }
+    }
 }
 
 /// A request whose body is `value` as JSON, as the test admin sends it.
