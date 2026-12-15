@@ -31,6 +31,8 @@
 //!   `"10" > "9"` is false string-wise, true numerically)
 //! - `size(...)` (MongoDB's `$strLenBytes` and `$strLenCP` don't match
 //!   DDB's UTF-16 code unit count for strings)
+//! - A function whose first operand is a `:value` or a call, as in
+//!   `begins_with(:a, :b)` or `contains(size(a), :b)`
 //! - `NOT` around anything except `attribute_exists` /
 //!   `attribute_not_exists` (three-valued logic on missing paths
 //!   diverges from MongoDB's `$nor` semantics)
@@ -127,6 +129,11 @@ fn unsafe_attribute_reason(expr: &Expr, maps: &ExpressionMaps) -> Option<&'stati
 
 fn walk(expr: &Expr, maps: &ExpressionMaps) -> Pushable {
     match expr {
+        // The compiler in condition.rs reads the first operand of every
+        // function as a document path.
+        Expr::Function { args, .. } if !matches!(args.first(), Some(Expr::Path(_))) => {
+            Pushable::No("function operand is not a document path")
+        }
         Expr::Function { name, args } => match name.to_lowercase().as_str() {
             "attribute_exists" | "attribute_not_exists" => {
                 // Always pushable; missing-path semantics match MongoDB's
