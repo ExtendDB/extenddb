@@ -119,8 +119,8 @@ impl Parser {
             // An IS test as the value parses and is refused (measured
             // 2026-11-02 with `SET a = b IS NULL`).
             if self.eat_keyword("IS") {
-                self.eat_keyword("NOT");
-                self.type_name()?;
+                let negated = self.eat_keyword("NOT");
+                self.type_name(if negated { "is_not" } else { "is" })?;
                 self.defer("IS operator is not supported in update expressions");
             }
             clauses.sets.push(SetAction { path, value });
