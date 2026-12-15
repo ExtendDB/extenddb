@@ -19,9 +19,11 @@
 //! the index in step with it.
 //!
 //! The tests run each batch in live mode, which claims each item, and in
-//! restore mode, which writes its rows in bulk with no claim. The restore
-//! half checks that both modes index the same items; it does not reach the
-//! claim filter.
+//! restore mode, which writes its rows in bulk with no claim. A restore
+//! batch writes its rows only while the catalog holds the index as a restore
+//! index still CREATING, so the restore half first writes that catalog
+//! document as a restore's CreateTable does. The restore half checks that
+//! both modes index the same items; it does not reach the claim filter.
 //!
 //! They read the replica set URI from `EXTENDDB_TEST_MONGODB_URI` and skip
 //! without it; `EXTENDDB_TEST_MONGODB_REQUIRED` turns the skip into a
@@ -176,6 +178,45 @@ async fn assert_no_guard(engine: &MongoEngine) {
     assert_eq!(guarded, 0, "a claim guard was left on a base document");
 }
 
+/// The catalog document a restore's CreateTable writes for the GSI
+/// `INDEX_ID` keyed `idx_key_schema`: a restore index still CREATING, the
+/// state in which a restore batch writes its rows.
+async fn catalog_restore_index(
+    engine: &MongoEngine,
+    info: &TableKeyInfo,
+    idx_key_schema: &[KeySchemaElement],
+    projection: &Projection,
+) {
+    engine
+        .catalog_db
+        .collection::<Document>("indexes")
+        .insert_one(doc! {
+            "_id": { "table_id": &info.table_id, "index_name": INDEX_ID },
+            "index_id": INDEX_ID,
+            "index_type": "GSI",
+            "key_schema": bson::to_bson(idx_key_schema).expect("key schema"),
+            "projection": bson::to_bson(projection).expect("projection"),
+            "index_status": "CREATING",
+            "provisioned_throughput": bson::Bson::Null,
+            "backfill_mode": "restore",
+        })
+        .await
+        .expect("catalog restore index");
+}
+
+/// The `restore_batches` count on the catalog document of `INDEX_ID`.
+async fn restore_batches(engine: &MongoEngine) -> i64 {
+    engine
+        .catalog_db
+        .collection::<Document>("indexes")
+        .find_one(doc! { "index_id": INDEX_ID })
+        .await
+        .expect("find catalog index")
+        .expect("catalog index")
+        .get_i64("restore_batches")
+        .expect("restore_batches")
+}
+
 /// Load [`ITEMS`] items into a table with hash key `hash`, run one backfill
 /// batch in `mode` into an index keyed `idx_key_schema`, and check that every
 /// item is in the index with all of its attributes.
@@ -183,6 +224,9 @@ async fn check(hash: &str, attrs: &[Attr<'_>], idx_key_schema: &[KeySchemaElemen
     for mode in [GsiBackfillMode::Live, GsiBackfillMode::Restore] {
         with_engine(|engine| async move {
             let (info, projection) = table(hash, idx_key_schema);
+            if mode == GsiBackfillMode::Restore {
+                catalog_restore_index(&engine, &info, idx_key_schema, &projection).await;
+            }
             for i in 0..ITEMS {
                 let document = item_to_document(
                     &item(hash, attrs, i),
@@ -213,6 +257,13 @@ async fn check(hash: &str, attrs: &[Attr<'_>], idx_key_schema: &[KeySchemaElemen
             let want: Vec<Item> = (0..ITEMS).map(|i| item(hash, attrs, i)).collect();
             assert_eq!(rows, want, "every base item has its index row ({mode:?})");
             assert_no_guard(&engine).await;
+            if mode == GsiBackfillMode::Restore {
+                assert_eq!(
+                    restore_batches(&engine).await,
+                    1,
+                    "the batch passed the fence"
+                );
+            }
         })
         .await;
     }
@@ -252,24 +303,27 @@ async fn live_backfill_indexes_items_whose_names_are_all_query_operators() {
     check("$eq", &[("$ne", "g", 2)], &[key("$ne", KeyType::Hash)]).await;
 }
 
-/// The batch read an item whose first name is `$abc`; the stored item then
-/// changed before the claim. The claim matches nothing, so no index row is
-/// written for the old image, and no guard is left.
-#[tokio::test]
-async fn live_backfill_claim_skips_an_item_that_changed_after_the_batch_read() {
+/// The batch read `read`, an item whose first name is `$abc`; the stored
+/// item is then `stored`, a different document, before the claim. The claim
+/// matches nothing, so no index row is written for the read image, and no
+/// guard is left.
+async fn check_claim_skips(read: Item, stored: impl FnOnce(&Document) -> Document) {
     with_engine(|engine| async move {
         let idx_key_schema = [key("$abc", KeyType::Hash)];
         let (info, projection) = table("pk", &idx_key_schema);
-        let read = item("pk", &[("$abc", "old", 1)], 0);
         let read_doc = item_to_document(&read, &info.key_schema, &info.attribute_definitions)
             .expect("read document");
-        let changed = item("pk", &[("$abc", "new", 1)], 0);
-        let changed_doc = item_to_document(&changed, &info.key_schema, &info.attribute_definitions)
-            .expect("changed document");
+        let stored_doc = stored(&read_doc);
+        // `Document` equality ignores field order, so compare the encoded bytes.
+        assert_ne!(
+            bson::to_vec(&stored_doc).expect("encode stored"),
+            bson::to_vec(&read_doc).expect("encode read"),
+            "the stored document differs"
+        );
         base_coll(&engine)
-            .insert_one(changed_doc)
+            .insert_one(stored_doc)
             .await
-            .expect("insert changed item");
+            .expect("insert stored item");
 
         let context = GsiBackfillContext {
             key_info: &info,
@@ -289,9 +343,68 @@ async fn live_backfill_claim_skips_an_item_that_changed_after_the_batch_read() {
         let rows = index_rows(&engine, "pk").await;
         assert!(
             rows.is_empty(),
-            "an index row was written for the old image: {rows:?}"
+            "an index row was written for the read image: {rows:?}"
         );
         assert_no_guard(&engine).await;
     })
+    .await;
+}
+
+/// `read_doc` with its `item_data` replaced by `item`'s.
+fn with_item_data(read_doc: &Document, item: &Item) -> Document {
+    let (info, _) = table("pk", &[key("$abc", KeyType::Hash)]);
+    let mut stored = read_doc.clone();
+    let changed = item_to_document(item, &info.key_schema, &info.attribute_definitions)
+        .expect("changed document");
+    stored.insert(
+        "item_data",
+        changed.get("item_data").expect("item_data").clone(),
+    );
+    stored
+}
+
+/// The stored item's `$abc` value changed after the batch read.
+#[tokio::test]
+async fn live_backfill_claim_skips_an_item_that_changed_after_the_batch_read() {
+    check_claim_skips(item("pk", &[("$abc", "old", 1)], 0), |read_doc| {
+        with_item_data(read_doc, &item("pk", &[("$abc", "new", 1)], 0))
+    })
+    .await;
+}
+
+/// The stored item lost an attribute the batch read; its other names and
+/// values are those the batch read.
+#[tokio::test]
+async fn live_backfill_claim_skips_an_item_that_lost_an_attribute_after_the_batch_read() {
+    check_claim_skips(
+        item("pk", &[("$abc", "g", 1), ("$x", "x", 1)], 0),
+        |read_doc| with_item_data(read_doc, &item("pk", &[("$abc", "g", 1)], 0)),
+    )
+    .await;
+}
+
+/// The stored `item_data` holds the names and values the batch read, in
+/// another order. The claim compares the whole document, so it matches
+/// only the one the batch read.
+#[tokio::test]
+async fn live_backfill_claim_skips_an_item_whose_names_changed_order_after_the_batch_read() {
+    check_claim_skips(
+        item("pk", &[("$abc", "g", 1), ("$x", "x", 1)], 0),
+        |read_doc| {
+            let data = read_doc.get_document("item_data").expect("item_data");
+            let mut reversed = Document::new();
+            for (name, value) in data.iter().collect::<Vec<_>>().into_iter().rev() {
+                reversed.insert(name.clone(), value.clone());
+            }
+            assert_ne!(
+                data.keys().collect::<Vec<_>>(),
+                reversed.keys().collect::<Vec<_>>(),
+                "the order changed"
+            );
+            let mut stored = read_doc.clone();
+            stored.insert("item_data", reversed);
+            stored
+        },
+    )
     .await;
 }
