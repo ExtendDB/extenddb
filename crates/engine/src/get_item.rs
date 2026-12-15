@@ -161,10 +161,13 @@ pub async fn handle_get_item(
         .await
         .map_err(storage_err_to_dynamo)?;
 
-    // Capacity metering: full item size pre-projection, rounded up to 4 KB.
+    // Capacity metering: billed item size pre-projection, rounded up to 4 KB.
     let pre_projection_bytes = item.as_ref().map_or(0, item_size_bytes);
+    let billed_bytes = item.as_ref().map_or(0, |item| {
+        capacity_helpers::billed_item_bytes(item, &key_info.vector_indexes)
+    });
     let strongly_consistent = input.consistent_read == Some(true);
-    let rcu = capacity_helpers::read_capacity_units(pre_projection_bytes, strongly_consistent);
+    let rcu = capacity_helpers::read_capacity_units(billed_bytes, strongly_consistent);
 
     let item = match (projection, item) {
         (Some(projection), Some(fetched)) => Some(projection.apply(&fetched)),

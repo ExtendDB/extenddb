@@ -21,13 +21,13 @@ use extenddb_core::expression::{
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{SelectStatement, WhereExpr};
 use extenddb_core::types::{
-    AttributeValue, IndexInfo, Item, KeySchemaElement, TableKeyInfo, extract_key, item_size_bytes,
+    AttributeValue, IndexInfo, Item, KeySchemaElement, TableKeyInfo, extract_key,
 };
 
 use super::SingleRequest;
 use super::expr_bridge::ExprBridge;
 use super::index_read;
-use crate::capacity_helpers::read_capacity_units;
+use crate::capacity_helpers::{billed_item_bytes, read_capacity_units};
 use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::{
     build_expression_maps, parse_condition_checked, prefix_expression_error,
@@ -139,7 +139,8 @@ impl BaseTableJoin {
                 .await
                 .map_err(storage_err_to_dynamo)?;
             table_units += read_capacity_units(
-                base.as_ref().map_or(0, item_size_bytes),
+                base.as_ref()
+                    .map_or(0, |item| billed_item_bytes(item, &key_info.vector_indexes)),
                 strongly_consistent,
             );
             // An item deleted since its index row was read is served from the
