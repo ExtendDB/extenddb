@@ -478,3 +478,57 @@ async fn the_login_form_still_reads_its_body() {
     assert_eq!(got.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(got.text, NO_FORM_TYPE);
 }
+
+/// A second IAM user of the same account, with its own session and CSRF
+/// value, is sent to the console home page from the access key forms of
+/// `bob`.
+#[tokio::test]
+async fn another_user_of_the_account_is_refused_the_access_key_forms() {
+    let f = Fixture::new().await;
+    let console = console(&f).await;
+    f.catalog
+        .create_user(ACCOUNT, "carol", Some(&f.admin_hash))
+        .await
+        .expect("create carol");
+    let carol = CallerIdentity::IamUser {
+        account_id: ACCOUNT.to_owned(),
+        user_name: "carol".to_owned(),
+    };
+    let (token, csrf) = console
+        .state
+        .sessions
+        .create(carol, CredentialStamp::of(&f.admin_hash))
+        .await;
+    let cookie = format!("extenddb_session={token}");
+    for route in ACCESS_KEYS {
+        let path = route.path.replace("{a}", ACCOUNT);
+        let body = format!("_csrf={csrf}");
+        let got = post(&console, &path, Some(&cookie), Some(FORM), body).await;
+        assert_eq!(got.status, StatusCode::SEE_OTHER, "{path}: {}", got.text);
+        assert_eq!(got.location.as_deref(), Some("/console"), "{path}");
+    }
+}
+
+/// The account check of a form refuses an IAM-user session the forms of
+/// another account, before any check of the handler.
+#[tokio::test]
+async fn the_account_form_check_refuses_another_account() {
+    let f = Fixture::new().await;
+    let console = console(&f).await;
+    let request = crate::console::form::request(&[("_csrf", "x")]);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(COOKIE, console.iam_user.parse().expect("cookie"));
+    let answer = super::account_scope::require_account_form::<super::CsrfOnly>(
+        &headers,
+        &console.state,
+        OTHER_ACCOUNT,
+        request,
+    )
+    .await;
+    let response = answer.err().expect("another account was let in");
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers().get(LOCATION).map(|v| v.as_bytes()),
+        Some(&b"/console"[..])
+    );
+}

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The body of a console request that fails the session check is not
-//! parsed, is read for at most `DISCARD_TIME`, and is dropped a frame at a
-//! time as it arrives.
+//! parsed, is read for at most 10 seconds, and is dropped a frame at a time
+//! as it arrives. A session check that cannot read the catalog gets 503.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,8 +20,9 @@ use tower::ServiceExt;
 
 use super::form_after_session_tests::{FORM, console};
 use crate::console::ConsoleState;
-use crate::console::form::DISCARD_TIME;
-use crate::management::create_cached_created_at_tests::Fixture;
+use crate::console::session::{CredentialStamp, SessionStore};
+use crate::management::CallerIdentity;
+use crate::management::create_cached_created_at_tests::{ADMIN, Fixture};
 
 /// How many times a [`Counted`] form was parsed.
 static PARSED: AtomicUsize = AtomicUsize::new(0);
@@ -96,9 +97,9 @@ async fn route(state: &Arc<ConsoleState>, request: Request) -> Response {
 }
 
 /// A refused body that sends one byte and then nothing gets the redirect
-/// once `DISCARD_TIME` has passed.
+/// 10 seconds after the request starts, and not before.
 #[tokio::test]
-async fn a_refused_body_is_read_for_at_most_the_discard_time() {
+async fn a_refused_body_is_read_for_at_most_ten_seconds() {
     let f = Fixture::new().await;
     let console = console(&f).await;
     // The catalog is set up on real time; the wait below is on paused time,
@@ -109,17 +110,62 @@ async fn a_refused_body_is_read_for_at_most_the_discard_time() {
             .chain(futures::stream::pending());
     let request = form_post(None, Body::from_stream(stalled));
     let start = tokio::time::Instant::now();
-    let response = tokio::time::timeout(DISCARD_TIME * 2, route(&console.state, request))
+    let mut answer = std::pin::pin!(route(&console.state, request));
+    let early = tokio::time::timeout(Duration::from_millis(9_900), &mut answer).await;
+    assert!(early.is_err(), "the body was cut before 9.9 s");
+    let response = tokio::time::timeout(Duration::from_millis(200), &mut answer)
         .await
-        .expect("the redirect within twice the discard time");
+        .expect("the body was cut by 10.1 s");
     assert_login_redirect("a stalled body", &response);
     // The timer wheel of tokio counts in whole milliseconds and rounds a
     // deadline up to the next one.
     let waited = start.elapsed();
+    let ten = Duration::from_secs(10);
     assert!(
-        waited >= DISCARD_TIME && waited <= DISCARD_TIME + Duration::from_millis(1),
+        waited >= ten && waited <= ten + Duration::from_millis(1),
         "the wait for the body: {waited:?}"
     );
+}
+
+/// A session check that cannot read the catalog gets 503 before the body is
+/// read, not the redirect to the login page.
+#[tokio::test]
+async fn a_session_check_without_the_catalog_gets_503() {
+    let f = Fixture::new().await;
+    // A database without the catalog tables: every read of it fails.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("open in-memory sqlite");
+    let state = Arc::new(ConsoleState {
+        sessions: SessionStore::new(),
+        version_info: Arc::from("test-version"),
+        listen_url: "https://127.0.0.1:8000".to_owned(),
+        config_entries: Vec::new(),
+        catalog_store: Arc::new(extenddb_storage_sqlite::SqliteCatalogStore::new(pool)),
+        docs_store: None,
+        auth_cache: f.auth_cache.clone(),
+        metrics: Arc::new(extenddb_core::metrics::MetricsCollector::new()),
+        max_policy_document_bytes: extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
+        secure_cookies: false,
+    });
+    let (token, csrf) = state
+        .sessions
+        .create(
+            CallerIdentity::Admin(ADMIN.to_owned()),
+            CredentialStamp::of(&f.admin_hash),
+        )
+        .await;
+    let cookie = format!("extenddb_session={token}");
+    let body = format!("account_name=a&_csrf={csrf}");
+    let response = route(&state, form_post(Some(&cookie), Body::from(body))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers().get(LOCATION), None);
+    let text = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!(&text[..], b"The catalog is unavailable. Try again.");
 }
 
 /// The frames of a test body alive now, and the most alive at once.
