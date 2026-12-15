@@ -61,6 +61,8 @@ mod returning;
 mod select;
 mod snapshot;
 #[cfg(test)]
+mod stored_vector_tests;
+#[cfg(test)]
 pub(crate) mod test_context;
 mod transaction;
 mod write;
