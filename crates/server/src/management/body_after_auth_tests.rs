@@ -198,6 +198,8 @@ struct Answer {
     www_authenticate: Option<String>,
     text: String,
     body_read: bool,
+    /// The answer carries the mark of a route that takes a body.
+    takes_body: bool,
 }
 
 /// Send `body` to `method path` through the management routes, from `ip`,
@@ -228,6 +230,7 @@ async fn send(
         .await
         .expect("response");
     let status = response.status();
+    let takes_body = super::body::marked_takes_body(&response);
     let www_authenticate = response
         .headers()
         .get(header::WWW_AUTHENTICATE)
@@ -240,6 +243,7 @@ async fn send(
         www_authenticate,
         text: String::from_utf8(bytes.to_vec()).expect("utf8"),
         body_read: read.load(Ordering::SeqCst),
+        takes_body,
     }
 }
 
@@ -455,4 +459,113 @@ async fn the_named_iam_user_still_gets_the_parse_error_of_the_body() {
             answer.text
         );
     }
+}
+
+/// The routes of [`super::routes`], as `(method, path)`, read from its
+/// source: each `.route("path", method(handler))`, the method router
+/// optionally wrapped in `with_body(...)`.
+fn router_routes() -> Vec<(String, String)> {
+    let source = include_str!("mod.rs");
+    let start = source
+        .find("fn routes() -> Router")
+        .expect("fn routes in mod.rs");
+    let end = start + source[start..].find("\n}\n").expect("end of fn routes");
+    let body = &source[start..end];
+    let mut routes = Vec::new();
+    for call in body.split(".route(").skip(1) {
+        let mut quoted = call.splitn(3, '"');
+        let _ = quoted.next();
+        let path = quoted.next().expect("a quoted path").to_owned();
+        let rest = quoted.next().expect("a method router");
+        let rest = rest.trim_start_matches([',', ' ', '\n']);
+        let rest = rest.strip_prefix("with_body(").unwrap_or(rest);
+        let method = rest
+            .split('(')
+            .next()
+            .expect("a method")
+            .to_ascii_uppercase();
+        assert!(
+            ["GET", "POST", "PUT", "DELETE"].contains(&method.as_str()),
+            "{path}: {method}"
+        );
+        routes.push((method, path));
+    }
+    assert_eq!(
+        routes.len(),
+        body.matches(".route(").count(),
+        "every route was read"
+    );
+    routes
+}
+
+/// Whether the concrete `path` is an instance of the route `pattern`.
+fn matches_route(pattern: &str, path: &str) -> bool {
+    let (pattern, path): (Vec<_>, Vec<_>) =
+        (pattern.split('/').collect(), path.split('/').collect());
+    pattern.len() == path.len()
+        && pattern
+            .iter()
+            .zip(&path)
+            .all(|(p, s)| p == s || (p.starts_with('{') && p.ends_with('}')))
+}
+
+/// A concrete path for the route `pattern`: the one in [`ROUTES`] when it
+/// lists the route, else each parameter replaced by a name.
+fn concrete(method: &str, pattern: &str) -> String {
+    if let Some(&(_, path, _, _)) = ROUTES
+        .iter()
+        .find(|(m, path, _, _)| *m == method && matches_route(pattern, path))
+    {
+        return path.to_owned();
+    }
+    pattern
+        .split('/')
+        .map(|segment| match segment {
+            "{id}" => "999999999999",
+            s if s.starts_with('{') => "alice",
+            s => s,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// [`ROUTES`] is every route of the router that reads its body, and each of
+/// them carries the mark that has its refused body read: an admin's request
+/// to each route of the router reads the body exactly when the route is in
+/// the list, and the answer carries the mark exactly then.
+#[tokio::test]
+async fn the_list_is_every_route_of_the_router_that_reads_its_body() {
+    let f = Fixture::new().await;
+    let admin = basic(ADMIN);
+    let routes = router_routes();
+    assert!(routes.len() > ROUTES.len(), "{} routes", routes.len());
+    let mut listed = 0;
+    for (method, pattern) in &routes {
+        let path = concrete(method, pattern);
+        let answer = send(
+            &f,
+            "198.51.100.44",
+            (method, &path),
+            Some(&admin),
+            Some("application/json"),
+            "{}".to_owned(),
+        )
+        .await;
+        let in_list = ROUTES
+            .iter()
+            .any(|(m, p, _, _)| m == method && matches_route(pattern, p));
+        listed += usize::from(in_list);
+        let case = format!("{method} {pattern}");
+        assert_eq!(
+            answer.body_read, in_list,
+            "{case}: reads its body {}, in ROUTES {in_list}",
+            answer.body_read
+        );
+        assert_eq!(
+            answer.takes_body, in_list,
+            "{case}: marked {}, in ROUTES {in_list}",
+            answer.takes_body
+        );
+    }
+    assert_eq!(listed, ROUTES.len(), "every listed route is in the router");
 }

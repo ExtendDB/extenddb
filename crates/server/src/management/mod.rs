@@ -372,6 +372,9 @@ pub(crate) mod hooked_catalog_tests;
 mod refused_body_timing_tests;
 
 #[cfg(test)]
+mod verify_again_tests;
+
+#[cfg(test)]
 mod tag_validation_tests {
     use super::{duplicate_tag_key_ci, validate_iam_tags};
 

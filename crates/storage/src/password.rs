@@ -66,6 +66,25 @@ tokio::task_local! {
     static VERIFICATIONS: std::cell::RefCell<Vec<u32>>;
 }
 
+#[cfg(any(test, feature = "test-util"))]
+tokio::task_local! {
+    /// Inside an [`overloaded_while`] scope: while it is set,
+    /// [`verify_password`] fails as when no bcrypt slot became free.
+    static OVERLOADED: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Run `future`; while `overloaded` is set, each [`verify_password`] in it
+/// fails with [`VERIFY_OVERLOADED`] at once, as when no bcrypt slot became
+/// free within [`VERIFY_WAIT`]. Verifications in tasks that `future` spawns,
+/// and in other tests, are not affected.
+#[cfg(any(test, feature = "test-util"))]
+pub async fn overloaded_while<F: std::future::Future>(
+    overloaded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    future: F,
+) -> F::Output {
+    OVERLOADED.scope(overloaded, future).await
+}
+
 /// Run `future` and return its output with the bcrypt cost of each
 /// verification it ran through [`verify_password`], in order. A verification
 /// is recorded when bcrypt has checked the password against the hash, with
@@ -134,6 +153,13 @@ pub async fn hash_password(password: String, cost: u32) -> OpResult<String> {
               of which checks a password"
 )]
 pub async fn verify_password(password: String, hash: String) -> OpResult<bool> {
+    #[cfg(any(test, feature = "test-util"))]
+    if OVERLOADED
+        .try_with(|overloaded| overloaded.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        return Err(OpError::Internal(VERIFY_OVERLOADED.to_owned()));
+    }
     let Ok(acquired) = tokio::time::timeout(VERIFY_WAIT, BCRYPT_SEMAPHORE.acquire()).await else {
         tracing::warn!(
             "password verification waited {}s for a bcrypt slot; rejecting",
