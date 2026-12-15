@@ -457,6 +457,144 @@ fn the_first_written_number_set_of_a_map_is_the_one_refused() {
     }
 }
 
+/// A set written with a member twice is refused at its path (measured
+/// 2026-12-07 for numbers, 2026-11-02 for strings).
+#[test]
+fn a_set_with_a_member_written_twice_is_refused_at_its_path() {
+    for (sql, list, path) in [
+        (
+            "UPDATE \"t\" SET v = <<1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "UPDATE \"t\" SET v = <<+1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1, 1>>}",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','m':{'v':<<1, 1>>}}",
+            "1, 1",
+            "root.v",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':[<<2, 1, 1>>]}",
+            "2, 1, 1",
+            "root[0]",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1e2, 1e2>>}",
+            "1E+2, 1E+2",
+            "root",
+        ),
+    ] {
+        assert_eq!(
+            written(sql),
+            Err(format!(
+                "One or more parameter values were invalid: Input collection [{list}] \
+                 contains duplicates! under {path}"
+            )),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "INSERT INTO \"t\" VALUE {'pk':'a','s':<<'a','a'>>}",
+        "UPDATE \"t\" SET ss = set_add(ss, <<'a', 'a'>>) WHERE pk = 'p'",
+    ] {
+        assert_eq!(
+            written(sql),
+            Err(
+                "One or more parameter values were invalid: Input collection [a, a] \
+                 contains duplicates."
+                    .to_owned()
+            ),
+            "{sql}"
+        );
+    }
+}
+
+/// A set written with a member twice is refused where the walk meets it, in
+/// the order written, so an earlier written set wins over it and over the
+/// set that repeats an equal value (measured 2026-12-15).
+#[test]
+fn a_set_written_with_a_member_twice_is_met_in_the_order_written() {
+    let refused = |list: &str, path: &str| {
+        Err(format!(
+            "One or more parameter values were invalid: Input collection [{list}] \
+             contains duplicates! under {path}"
+        ))
+    };
+    let key = "pk = 'h' AND sk = 's'";
+    for (sql, path) in [
+        (
+            "UPDATE \"tbl\" SET v = {'z': <<1.0, 1>>, 'a': <<2, 2>>} WHERE pk = 'h'",
+            "root.z",
+        ),
+        (
+            "INSERT INTO \"tbl\" VALUE {'pk':'a','m':{'z': <<1.0, 1>>, 'a': <<2, 2>>}}",
+            "root.z",
+        ),
+        (
+            "UPDATE \"tbl\" SET v = <<1.0, 1>>, w = <<2, 2>> WHERE pk = 'h'",
+            "root",
+        ),
+        (
+            "INSERT INTO \"tbl\" VALUE {'pk':'a','v':<<1.0, 1>>,'w':<<2, 2>>}",
+            "root",
+        ),
+    ] {
+        assert_eq!(written(sql), refused("1.0, 1", path), "{sql}");
+    }
+    let sql = format!(
+        "UPDATE \"tbl\" SET a = 1 WHERE {key} AND m = {{'k': <<1.0, 1>>, 'j': <<1, 1.0>>}}"
+    );
+    assert_eq!(condition_values(&sql), refused("1.0, 1", "root.k"), "{sql}");
+    let sql = format!(
+        "UPDATE \"tbl\" SET a = <<5, 5>> WHERE {key} AND m = {{'z': <<1.0, 1>>, 'a': <<2, 2>>}}"
+    );
+    assert_eq!(
+        condition_values(&sql).and_then(|()| written(&sql)),
+        refused("1.0, 1", "root.z"),
+        "{sql}"
+    );
+    let sql = "UPDATE \"tbl\" SET v = {'z': <<'x', 'x'>>, 'a': <<'y', 'y'>>} WHERE pk = 'h'";
+    assert_eq!(
+        written(sql),
+        Err(
+            "One or more parameter values were invalid: Input collection [x, x] \
+             contains duplicates."
+                .to_owned()
+        )
+    );
+}
+
+/// The checks the walk makes on an earlier written member come ahead of a
+/// later set that repeats a value (measured 2026-12-15).
+#[test]
+fn a_member_written_ahead_of_a_repeating_set_is_checked_first() {
+    for (value, refusal) in [
+        (
+            "{'z': <<1.0, 1, 1e200>>, 'a': <<2, 2.0>>}",
+            "Number overflow. Attempting to store a number with magnitude larger than \
+             supported range under root.z",
+        ),
+        ("{'b': <<>>, 'z': <<1.0, 1>>, 'a': <<1, 1.0>>}", EMPTY_BAG),
+    ] {
+        let sql = format!("UPDATE \"tbl\" SET v = {value} WHERE pk = 'h'");
+        let refused = written(&sql).expect_err("the statement is refused");
+        assert!(
+            refused.contains(refusal.split(" under ").next().unwrap()),
+            "{sql}: {refused}"
+        );
+        assert!(!refused.contains("duplicates"), "{sql}: {refused}");
+    }
+}
+
 /// The refused set lists its own members in the order written: the WHERE
 /// condition's sets are checked ahead of the SET values', and an earlier set
 /// in the text with the same members in another order is not the one refused
