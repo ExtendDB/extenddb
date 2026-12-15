@@ -533,6 +533,16 @@ class TestConditionFunctions:
                 err = exc.response["Error"]
             assert (err.get("Code"), err.get("Message")) == ("ValidationException", prefix + message), operation
 
+    # Measured in us-east-1 on 2026-12-15 (#1861): a PartiQL WHERE clause gets
+    # the same refusal, with no label in ExecuteStatement and as the statement's
+    # error in BatchExecuteStatement.
+    def test_partiql_where_clause_gets_the_same_refusal(self, dynamodb_client, table):
+        statement = f"UPDATE \"{table}\" SET s = 'x' WHERE pk = 'w' AND begins_with(1, s)"
+        message = OPERAND_TYPE.format("begins_with", "N")
+        _expect(lambda: dynamodb_client.execute_statement(Statement=statement), message)
+        response = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+        assert response["Responses"][0]["Error"] == {"Code": "ValidationError", "Message": message}
+
     def test_function_name_beats_unused(self, dynamodb_client, table):
         _expect(_put_cond(dynamodb_client, table, "foo(pk)", {":u": N}), P + C + INVALID_FN.format("foo"))
 
