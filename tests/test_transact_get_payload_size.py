@@ -14,14 +14,16 @@ of the name's length, and its value:
 - a set: the varint of its element count, and each element's size after the
   varint of that size;
 - a list or a map: P bytes after the varint of P, where P is the varint of
-  the element count, the varint of E and E, and E gives each element 1 byte
-  and its value (a map entry also its name after the varint of its length).
+  the element count, the varint of the list's or map's item size, and E. E
+  gives each element 1 byte and its value (a map entry also its name after
+  the varint of its length).
 
 A key with no item, and an item with no attribute, count 4 bytes. A
 projection counts only what it returns. A missing table, a key of the wrong
 type and a repeated key are reported first.
 
-Measured in us-east-1 on 2026-12-13, each bound twice (issue #1929).
+Measured in us-east-1 on 2026-12-13 and 2026-12-15, each bound twice (issue
+#1929).
 Dual-target (all backends).
 """
 
@@ -80,6 +82,21 @@ COUNTED = {
     "nested": (NESTED, 703),
     "value-200": ({"q": {"S": "q" * 200}}, 205),
     "name-200": ({"n" * 200: {"S": "q"}}, 205),
+    # A list or a map whose item size is on one side of 128 or 16,384, where
+    # the varint of that size grows by a byte.
+    "list-size-127": ({"t": {"L": [{"S": "x" * 123}]}}, 131),
+    "list-size-128": ({"t": {"L": [{"S": "x" * 124}]}}, 134),
+    "map-size-127": ({"t": {"M": {"n" * 122: {"NULL": True}}}}, 130),
+    "map-size-128": ({"t": {"M": {"n" * 123: {"NULL": True}}}}, 133),
+    "list-size-16383": ({"t": {"L": [{"S": "x" * 16_379}]}}, 16_391),
+    "list-size-16384": ({"t": {"L": [{"S": "x" * 16_380}]}}, 16_393),
+    # 130 BOOL entries with 124-byte names; the last name is 125 bytes in the second.
+    "map-size-16383": ({"t": {"M": {f"{i:03d}".ljust(124, "n"): {"BOOL": True} for i in range(130)}}}, 16_520),
+    "map-size-16384": ({"t": {"M": {f"{i:03d}".ljust(124 + (i == 129), "n"): {"BOOL": True} for i in range(130)}}}, 16_522),
+    # 16,384 elements: the element count takes 3 bytes.
+    "list-16384": ({"t": {"L": [{"NULL": True}] * 16_384}}, 16_396),
+    "string-set-16384": ({"t": {"SS": [f"{i:05d}" for i in range(16_384)]}}, 98_310),
+    "map-16384": ({"t": {"M": {f"{i:05d}": {"NULL": True} for i in range(16_384)}}}, 114_700),
 }
 # Fifteen items of 262,144 bytes that also hold the 200-byte value or name.
 VALUE_200 = [f"value-200-item-{i:02d}" for i in range(15)]
@@ -115,8 +132,9 @@ ROWS = [
     # 84 keys with no item count 336 bytes.
     pytest.param("get", ITEMS[:15] + ["fill-261552"] + ABSENT, None, None, SERVED, id="4193712-and-84-absent-keys"),
     pytest.param("get", ITEMS[:15] + ["fill-261553"] + ABSENT, None, None, TOO_LARGE, id="4193713-and-84-absent-keys"),
-    # A projection counts what it returns: here 4,194,096 and 4,194,097 bytes
-    # of `v`, which count 208 bytes over that.
+    # A projection counts what it returns. Here the sixteen items of `v` alone
+    # have an item size of 4,194,096 or 4,194,097 bytes (their values hold
+    # 4,194,080 or 4,194,081 bytes) and count 4,194,304 or 4,194,305 bytes.
     pytest.param("get", ITEMS[:16], "pk", None, SERVED, id="projection-pk-of-4194304"),
     pytest.param("get", ITEMS[:15] + ["fill-262129"], "v", None, SERVED, id="projection-v-4194096"),
     pytest.param("get", ITEMS[:15] + ["fill-262130"], "v", None, TOO_LARGE, id="projection-v-4194097"),
@@ -164,6 +182,24 @@ ROWS = [
     pytest.param("get", ITEMS[:15] + ["map-4194305"], None, None, TOO_LARGE, id="map-counted-4194305"),
     pytest.param("get", ITEMS[:15] + ["nested-4194304"], None, None, SERVED, id="nested-counted-4194304"),
     pytest.param("get", ITEMS[:15] + ["nested-4194305"], None, None, TOO_LARGE, id="nested-counted-4194305"),
+    # The size below a step is served at 4,194,304 counted bytes, and the size
+    # at the step refused at 4,194,305.
+    pytest.param("get", ITEMS[:15] + ["list-size-127-4194304"], None, None, SERVED, id="list-size-127-counted-4194304"),
+    pytest.param("get", ITEMS[:15] + ["list-size-128-4194305"], None, None, TOO_LARGE, id="list-size-128-counted-4194305"),
+    pytest.param("get", ITEMS[:15] + ["map-size-127-4194304"], None, None, SERVED, id="map-size-127-counted-4194304"),
+    pytest.param("get", ITEMS[:15] + ["map-size-128-4194305"], None, None, TOO_LARGE, id="map-size-128-counted-4194305"),
+    pytest.param("get", ITEMS[:15] + ["list-size-16383-4194304"], None, None, SERVED, id="list-size-16383-counted-4194304"),
+    pytest.param("get", ITEMS[:15] + ["list-size-16384-4194305"], None, None, TOO_LARGE, id="list-size-16384-counted-4194305"),
+    pytest.param("get", ITEMS[:15] + ["map-size-16383-4194304"], None, None, SERVED, id="map-size-16383-counted-4194304"),
+    pytest.param("get", ITEMS[:15] + ["map-size-16384-4194305"], None, None, TOO_LARGE, id="map-size-16384-counted-4194305"),
+    # A list, a string set and a map of 16,384 elements, where the element
+    # count takes 3 bytes.
+    pytest.param("get", ITEMS[:15] + ["list-16384-4194304"], None, None, SERVED, id="list-16384-counted-4194304"),
+    pytest.param("get", ITEMS[:15] + ["list-16384-4194305"], None, None, TOO_LARGE, id="list-16384-counted-4194305"),
+    pytest.param("get", ITEMS[:15] + ["string-set-16384-4194304"], None, None, SERVED, id="string-set-16384-counted-4194304"),
+    pytest.param("get", ITEMS[:15] + ["string-set-16384-4194305"], None, None, TOO_LARGE, id="string-set-16384-counted-4194305"),
+    pytest.param("get", ITEMS[:15] + ["map-16384-4194304"], None, None, SERVED, id="map-16384-counted-4194304"),
+    pytest.param("get", ITEMS[:15] + ["map-16384-4194305"], None, None, TOO_LARGE, id="map-16384-counted-4194305"),
     # Sixteen items with a 200-byte value or name: 4,193,984 bytes of items
     # are served and 4,193,985 refused.
     pytest.param("get", VALUE_200 + ["value-200-4194304"], None, None, SERVED, id="value-200-counted-4194304"),

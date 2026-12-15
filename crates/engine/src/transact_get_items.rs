@@ -251,9 +251,12 @@ pub(crate) async fn transact_get(
 /// attribute (a `PartiQL` `SELECT` of attributes the item does not hold),
 /// counts 4 bytes. A projection makes the total count only what it returns.
 /// A total over 4 MiB is refused after the read, so every earlier check of
-/// the request comes first. Measured on `DynamoDB` on 2026-12-13 for
-/// `TransactGetItems` and `ExecuteTransaction` reads: this count gives the
-/// bound to the byte on 29 configurations of every attribute type.
+/// the request comes first. Measured on `DynamoDB`, this count gives the
+/// bound to the byte: on 2026-12-13 for `TransactGetItems` and
+/// `ExecuteTransaction` reads of 29 configurations of every attribute type,
+/// and on 2026-12-15 for `TransactGetItems` reads of a list and a map whose
+/// item size is 127, 128, 16,383 or 16,384 bytes, and of a list, a string set
+/// and a map of 16,384 elements.
 ///
 /// # Errors
 ///
@@ -303,13 +306,10 @@ fn with_len(n: usize) -> usize {
 /// after the varint of that size. `BOOL` counts 1 byte and `NULL` none. A set
 /// counts the varint of its element count, and each element its size after
 /// the varint of that size. A list or a map counts `P` bytes after the varint
-/// of `P`, where `P` is the varint of the element count, the varint of `E`
-/// and `E`, and `E` gives each element 1 byte and its encoded value (a map
-/// entry also its name after the varint of the name's length).
-///
-/// shortcut: measured on sets, lists and maps of up to 200 elements; measure
-/// one of 16,384 elements or more (a 3-byte varint count) before relying on
-/// its count.
+/// of `P`, where `P` is the varint of the element count, the varint of the
+/// list's or map's item size ([`attribute_value_size`]) and `E`, and `E`
+/// gives each element 1 byte and its encoded value (a map entry also its name
+/// after the varint of the name's length).
 fn encoded_len(value: &AttributeValue) -> usize {
     match value {
         AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_) => {
@@ -332,14 +332,14 @@ fn encoded_len(value: &AttributeValue) -> usize {
         }
         AttributeValue::L(list) => {
             let e: usize = list.iter().map(|v| 1 + encoded_len(v)).sum();
-            with_len(varint_len(list.len()) + with_len(e))
+            with_len(varint_len(list.len()) + varint_len(attribute_value_size(value)) + e)
         }
         AttributeValue::M(map) => {
             let e: usize = map
                 .iter()
                 .map(|(k, v)| 1 + with_len(k.len()) + encoded_len(v))
                 .sum();
-            with_len(varint_len(map.len()) + with_len(e))
+            with_len(varint_len(map.len()) + varint_len(attribute_value_size(value)) + e)
         }
     }
 }
