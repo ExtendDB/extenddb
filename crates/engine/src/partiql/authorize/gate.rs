@@ -33,7 +33,7 @@ use crate::OperationContext;
 use crate::partiql::SingleRequest;
 use crate::partiql::batch::PRIMARY_KEY_REQUIRED;
 use crate::partiql::next_token::{INVALID_NEXT_TOKEN, TOKEN_MISMATCH};
-use crate::partiql::select::{GSI_STRONG_READ, TOO_MANY_DECOMPOSED_READS};
+use crate::partiql::select::{GSI_STRONG_READ, ORDER_BY_WITHOUT_WHERE, TOO_MANY_DECOMPOSED_READS};
 use crate::partiql::write::INVALID_RETURNING;
 
 /// The authorization of one statement, made once, the first time the
@@ -109,7 +109,7 @@ impl<'a> Gate<'a> {
     ) -> Result<Result<T, DynamoDbError>, DynamoDbError> {
         if !self.decided()
             && let Err(error) = &result
-            && made_before_authorization(error, self.stmt)
+            && made_before_authorization(error, self.stmt, self.surface)
         {
             return Ok(result);
         }
@@ -128,12 +128,15 @@ impl<'a> Gate<'a> {
 /// index, a path into a key attribute, overlapping disjuncts, more than 50
 /// disjuncts, a NextToken that is invalid or another statement's, a DELETE
 /// with a `RETURNING` clause other than `ALL OLD *`, and a
-/// `BatchExecuteStatement` read without the full primary key. The checks of
+/// `BatchExecuteStatement` read without the full primary key. A batch read
+/// with an ORDER BY and no WHERE is refused before authorization as well; in
+/// `ExecuteStatement` that refusal comes after it. The checks of
 /// a request, the parse of a statement and the checks that need no catalog
 /// are made before any [`Gate`] is made.
 pub(in crate::partiql) fn made_before_authorization(
     error: &DynamoDbError,
     stmt: &Statement,
+    surface: Surface,
 ) -> bool {
     let DynamoDbError::ValidationException(message) = error else {
         return false;
@@ -156,6 +159,7 @@ pub(in crate::partiql) fn made_before_authorization(
             .iter()
             .any(|prefix| message.starts_with(prefix))
         || projection_error == Some(message.as_str())
+        || (surface == Surface::Batch && message == ORDER_BY_WITHOUT_WHERE)
 }
 
 #[cfg(test)]

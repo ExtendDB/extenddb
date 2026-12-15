@@ -432,7 +432,8 @@ impl Parser {
         // aliases (`AT x AT y`, `AT x foo`, `AT x.y`, `AT x AS y`, `BY x BY
         // y`, `AT x 1` and `AT x SET` are "Unexpected token after
         // expression", and so are `"t" 1`, `"t" SET a = 1` and `"t" foo bar`,
-        // measured 2026-12-08).
+        // measured 2026-12-08). A bracket step (`"t"[0]`) is "Invalid list
+        // expression in source." on the service; that is not done here.
         if !(self.is_keyword("WHERE")
             || self.is_keyword("RETURNING")
             || matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof))
