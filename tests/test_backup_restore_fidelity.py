@@ -1707,7 +1707,7 @@ _TIME_BOUND_CASES = [
     (100000000000, None, _AFTER.format(_LOWER)),
     (-1, 100000000000, _BEFORE.format(_LOWER)),
     (-2, -1, _BEFORE.format(_LOWER)),
-    (100000000000, 200000000000, _AFTER.format(_LOWER)),
+    (100000000000, 200000000000, _AFTER.format(_LOWER)),  # account-ids: not an account ID
     (0.0025, 0.0021, _REVERSED),
     (100000000000, 1, _REVERSED),
     (100000000000, -0.001, _REVERSED),
