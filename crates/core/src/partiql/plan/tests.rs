@@ -642,6 +642,29 @@ fn an_or_nested_in_an_or_is_read_once_per_level() {
 }
 
 #[test]
+fn the_size_of_a_key_before_in_or_between_is_a_filter_on_the_key() {
+    let refusal = |condition: &str| {
+        let w = where_of(&select(&format!("pk = 'p' AND {condition}")));
+        let analysis = WhereAnalysis::new(&w, KEYS, &literal);
+        analysis
+            .single()
+            .and_then(|read| filter_key_refusal(&read.filter, KEYS))
+    };
+    let named = |key: &str| {
+        Some(format!(
+            "Filter Expression can only contain non-primary key attributes: Primary key \
+             attribute: {key}"
+        ))
+    };
+    assert_eq!(refusal("size(sk) IN [1]"), named("sk"));
+    assert_eq!(refusal("size(sk) BETWEEN 1 AND 1"), named("sk"));
+    assert_eq!(refusal("size(m) IN [size(sk)]"), named("sk"));
+    assert_eq!(refusal("size(pk) IN [11]"), named("pk"));
+    assert_eq!(refusal("size(sk) = 1"), None);
+    assert_eq!(refusal("size(m) IN [1]"), None);
+}
+
+#[test]
 fn a_path_into_a_key_is_refused_anywhere_in_the_where() {
     let refusal = |condition: &str| {
         let w = where_of(&select(condition));

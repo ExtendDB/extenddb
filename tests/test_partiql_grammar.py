@@ -1908,8 +1908,6 @@ def test_a_value_after_in_and_a_name_as_a_key_keep_their_refusals(dynamodb_clien
         ("pk = '{p}' AND (a) > (b)", []),
         ("pk = '{p}' AND begins_with((sk), 'b')", ["b"]),
         ("pk = '{p}' AND size((m)) > 1", ["b", "c"]),
-        ("pk = '{p}' AND size(m) IN [size(m)]", ["b", "c"]),
-        ("pk = '{p}' AND size(m) BETWEEN 0 AND size(m)", ["b", "c"]),
         ("pk = '{p}' AND attribute_exists((a))", ["b", "c"]),
         ("pk = '{p}' AND (m).k = 1", ["b", "c"]),
         ("pk = '{p}' AND (m)['k'] = 1", ["b", "c"]),
@@ -1927,6 +1925,61 @@ def test_a_parameter_in_parentheses_and_a_key_in_parentheses_read_by_key(dynamod
     assert _sorts(dynamodb_client, statement, Parameters=[{"S": pair}]) == ["b", "c"]
     statement = f"SELECT * FROM \"{ctable}\" WHERE (pk) = '{pair}' ORDER BY sk DESC"
     assert [i["sk"]["S"] for i in _select(dynamodb_client, statement)] == ["c", "b"]
+
+
+# ---- size before IN and BETWEEN (#1673) -------------------------------------------
+#
+# Measured 2026-12-07. A size call is the first operand of IN, BETWEEN and
+# their NOT forms. The items of `pair` have a map m of two members. Of a key
+# attribute, size is refused before IN and BETWEEN (also inside the list) and
+# answered before `=`.
+
+_SIZE_KEY_REFUSAL = (
+    "Filter Expression can only contain non-primary key attributes: Primary key attribute: "
+)
+
+
+@pytest.mark.parametrize(
+    ("condition", "sorts"),
+    [
+        ("size(m) IN [2]", ["b", "c"]),
+        ("size(m) IN [1]", []),
+        ("size(m) BETWEEN 2 AND 2", ["b", "c"]),
+        ("size(m) BETWEEN 3 AND 4", []),
+        ("size(m) IN [size(m)]", ["b", "c"]),
+        ("size(m) BETWEEN 0 AND size(m)", ["b", "c"]),
+        ("size(sk) = 1", ["b", "c"]),
+    ],
+)
+def test_a_size_call_is_the_first_operand_of_in_and_between(dynamodb_client, ctable, pair, condition, sorts):
+    statement = f"SELECT * FROM \"{ctable}\" WHERE pk = '{pair}' AND {condition}"
+    assert _sorts(dynamodb_client, statement) == sorts
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["size(m) NOT IN [size(m)]", "size(m) NOT IN [3]", "size(m) NOT BETWEEN 2 AND 3"],
+)
+def test_a_size_call_is_the_first_operand_of_not_in_and_not_between(dynamodb_client, ctable, pair, condition):
+    _select(dynamodb_client, f"SELECT * FROM \"{ctable}\" WHERE pk = '{pair}' AND {condition}")
+
+
+@pytest.mark.parametrize(
+    ("condition", "key"),
+    [
+        ("size(sk) IN [1]", "sk"),
+        ("size(sk) BETWEEN 1 AND 1", "sk"),
+        ("size(m) IN [size(sk)]", "sk"),
+    ],
+)
+def test_the_size_of_a_key_before_in_or_between_is_refused(dynamodb_client, ctable, pair, condition, key):
+    statement = f"SELECT * FROM \"{ctable}\" WHERE pk = '{pair}' AND {condition}"
+    assert _message(dynamodb_client, statement) == _SIZE_KEY_REFUSAL + key
+
+
+def test_the_size_of_the_partition_key_before_in_is_refused(dynamodb_client, ctable, pair):
+    statement = f"SELECT * FROM \"{ctable}\" WHERE pk = '{pair}' AND size(pk) IN [11]"
+    assert _message(dynamodb_client, statement) == _SIZE_KEY_REFUSAL + "pk"
 
 
 @pytest.mark.parametrize(
