@@ -63,11 +63,10 @@ pub async fn handle_update_table(
         input.vector_index_updates.as_ref(),
         ctx.storage.as_vector_search(),
     )?;
-    // Same per-index rules CreateTable applies, so a malformed index is rejected
-    // identically whichever path it arrives by.
-    extenddb_core::validation::validate_vector_index_updates(
+    // The member constraints of the vector index changes come first. Their
+    // other rules follow the index rules below.
+    extenddb_core::validation::validate_vector_index_update_members(
         input.vector_index_updates.as_ref(),
-        input.attribute_definitions.as_deref().unwrap_or_default(),
     )?;
     // Same collapse CreateTable applies, for the same reason: an index added by
     // either path must reach every backend in one shape.
@@ -155,6 +154,27 @@ pub async fn handle_update_table(
     // PAY_PER_REQUEST with throughput and a table throughput of 0 each
     // answered before the stream rule and the index length).
     crate::gsi_updates::validate_gsi_updates(&input)?;
+
+    // A switch to PROVISIONED beside a vector index Create or Delete gets the
+    // text the stores give for a table with vector indexes, before the table
+    // is read: after the throughput and index update rules above and before
+    // the vector index rules below (measured 2026-12-15 on a table that does
+    // not exist). The stores keep the checks that need the table.
+    if matches!(input.billing_mode, Some(BillingMode::Provisioned)) && has_vector_updates {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_TABLE_REQUIRES_PAY_PER_REQUEST_MODE.to_owned(),
+        ));
+    }
+
+    // The other vector index rules, with the per-index rules CreateTable
+    // applies, so a malformed index is rejected identically whichever path it
+    // arrives by. The service answers them after the billing, throughput and
+    // index update rules above, and the projection count before the stream
+    // rules below (measured 2026-12-15 on a table that does not exist).
+    extenddb_core::validation::validate_vector_index_updates(
+        input.vector_index_updates.as_ref(),
+        input.attribute_definitions.as_deref().unwrap_or_default(),
+    )?;
 
     validate_stream_specification(&input)?;
     // A disable carries no view type (measured 2026-10-24 on a never-streamed

@@ -210,13 +210,13 @@ pub fn validate_create_table(
 }
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
-/// It applies the rules of [`validate_create_table`] except two. The
+/// It applies the rules of [`validate_create_table`] except three. The
 /// projection limit of a vector index is skipped: 1.1.0's `CreateTable` and
-/// `UpdateTable` accepted a vector index over it. The other refuses a key
-/// schema naming an attribute twice: 1.0.0's `CreateTable`
+/// `UpdateTable` accepted a vector index over it. So is the rule that refuses
+/// a key schema naming an attribute twice: 1.0.0's `CreateTable`
 /// accepted three such global secondary index rows and an UpdateTable index
 /// `Create` accepted them too, so the backup of such a table must restore.
-/// The table's own repeated-name rule is skipped as well.
+/// The third is the table's own repeated-name rule.
 ///
 /// # Errors
 ///
@@ -346,7 +346,9 @@ fn validate_create_table_definition_with(
                     .map(|i| &i.projection),
             ),
     ))?;
-    // A recorded table skips the projection limit of a vector index too.
+    // `refuse_repeated_key_attribute` is `false` only for a recorded table
+    // (`validate_recorded_table`). Such a table also skips the projection
+    // limit of a vector index, so the flag switches off that rule too.
     validate_vector_indexes(input, refuse_repeated_key_attribute)?;
     validate_stream_specification(input)?;
     validate_create_table_warm_throughput(input)?;
@@ -750,7 +752,7 @@ fn validate_vector_index_attribute_definitions(
 
 use vector_members::{
     validate_vector_attribute_named, validate_vector_index_dimensions_at_least_one,
-    validate_vector_index_projection_present,
+    validate_vector_index_members, validate_vector_index_projection_present,
 };
 
 /// `member_path` is the request-model path to the index element, without the
@@ -830,8 +832,10 @@ fn validate_vector_indexes(
     // reports first is unobservable from outside, because botocore rejects a
     // malformed index client-side before the request is sent, so the order that
     // preserves the already-measured per-index messages is the right one to keep.
-    // The service checks the projection count of each index after its shape and
-    // before the shape of the next index (measured 2026-12-15).
+    // The service checks the member constraints of every index first, then the
+    // projection count of each index after its shape and before the shape of
+    // the next index (measured 2026-12-15).
+    vector_members::validate_vector_index_member_constraints(input)?;
     for (position, vi) in vis.iter().enumerate() {
         validate_one_vector_index(vi, &format!("vectorIndexes.{}.member", position + 1))?;
         if check_projected_attributes {
@@ -887,6 +891,33 @@ fn validate_vector_indexes(
     Ok(())
 }
 
+/// The member constraints of each element of an `UpdateTable` request's
+/// `VectorIndexUpdates`, at `vectorIndexUpdates.<n>.member` from 1: those of a
+/// `Create`, and the index name of a `Delete`. The service checks every
+/// element's before its billing and index update rules, and before the rules of
+/// [`validate_vector_index_updates`] (measured 2026-12-15).
+///
+/// # Errors
+///
+/// `ValidationException` for the first failed constraint.
+pub fn validate_vector_index_update_members(
+    updates: Option<&Vec<crate::types::VectorIndexUpdate>>,
+) -> Result<(), DynamoDbError> {
+    for (position, update) in updates.into_iter().flatten().enumerate() {
+        let member_path = format!("vectorIndexUpdates.{}.member", position + 1);
+        if let Some(create) = &update.create {
+            validate_vector_index_members(create, &format!("{member_path}.create"))?;
+        }
+        if let Some(delete) = &update.delete {
+            validate_index_name(
+                &delete.index_name,
+                &format!("{member_path}.delete.indexName"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Validate the vector index changes on an `UpdateTable` request.
 ///
 /// Deliberately limited to what core can decide from the request alone. It does
@@ -899,6 +930,8 @@ fn validate_vector_indexes(
 /// [`VECTOR_INDEX_ALREADY_EXISTS`](crate::types::VECTOR_INDEX_ALREADY_EXISTS) and
 /// [`VECTOR_INDEX_CREATE_IN_USE_PREFIX`](crate::types::VECTOR_INDEX_CREATE_IN_USE_PREFIX)
 /// so both backends produce identical text.
+///
+/// The caller checks [`validate_vector_index_update_members`] first.
 ///
 /// # Errors
 /// Returns [`DynamoDbError::ValidationException`] if a create action carries a
@@ -913,15 +946,14 @@ pub fn validate_vector_index_updates(
     if updates.is_empty() {
         return Ok(());
     }
-    // Per-element request-model validation FIRST, then the one-action rule.
-    // The ordering is measured, not chosen: probed live 2026-08-24
-    // (us-east-1), a two-action request carrying a malformed create (a
-    // Dimensions of 0, or a missing Projection) answers the model-layer
-    // ValidationException for the malformed element, not the subscriber
-    // limit, so the model layer runs over every element before any online
-    // rule. (The service aggregates multiple model faults into one "N
-    // validation errors detected" message; single-fault reporting here is the
-    // same deliberate divergence documented on validate_one_vector_index.)
+    // Per-element validation FIRST, then the one-action rule. The ordering is
+    // measured, not chosen: probed live 2026-08-24 (us-east-1), a two-action
+    // request carrying a malformed create (a Dimensions of 0, or a missing
+    // Projection) answers the model-layer ValidationException for the
+    // malformed element, not the subscriber limit. (The service aggregates
+    // multiple model faults into one "N validation errors detected" message;
+    // single-fault reporting here is the same deliberate divergence documented
+    // on validate_one_vector_index.)
     for (position, update) in updates.iter().enumerate() {
         if let Some(create) = update.create.as_ref() {
             validate_one_vector_index(
@@ -929,17 +961,12 @@ pub fn validate_vector_index_updates(
                 &format!("vectorIndexUpdates.{}.member.create", position + 1),
             )?;
             validate_vector_index_attribute_definitions(create, attribute_definitions)?;
-            // After the attribute definitions here (measured 2026-12-15).
+            // The projection type, then the count, after the attribute
+            // definitions (measured 2026-12-15).
+            if let Some(projection) = &create.projection {
+                check_projection(projection)?;
+            }
             validate_vector_index_projected_attributes(create)?;
-        }
-        if let Some(delete) = update.delete.as_ref() {
-            validate_index_name(
-                &delete.index_name,
-                &format!(
-                    "vectorIndexUpdates.{}.member.delete.indexName",
-                    position + 1
-                ),
-            )?;
         }
     }
     // One online index action per call, enforced with the online-index
