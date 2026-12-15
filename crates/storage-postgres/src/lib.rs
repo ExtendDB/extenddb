@@ -27,6 +27,7 @@ pub mod migrations;
 mod operations;
 mod password_hash_store;
 mod pg_util;
+mod redact;
 mod restore_engine;
 #[cfg(test)]
 #[path = "../../config/src/sample_toml_support.rs"]

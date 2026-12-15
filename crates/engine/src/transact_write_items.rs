@@ -69,7 +69,32 @@ pub async fn handle_transact_write_items(
     // before authorization.
     request_limits::check_transact_count(input.transact_items.len(), "TransactWriteItem")?;
 
-    // Validate each item has exactly one operation
+    // The client request token's length is checked after the item count and
+    // the enum members read during deserialization, and ahead of the table
+    // names, the one-operation check and each item's own checks (measured
+    // 2026-10-27: a 37-character token is reported ahead of a missing table,
+    // a condition syntax error and a malformed key number; measured
+    // 2026-11-11: ahead of an attribute name over the size limit and a
+    // number the service cannot read; measured 2026-12-03: ahead of a table
+    // name of 2 characters and an action with two members). DynamoDB checks
+    // it ahead of the count and the enum members too, and lists it with a
+    // count fault or a table name over 1024 characters in one message
+    // (measured 2026-11-24 and 2026-12-03).
+    if let Some(ref token) = input.client_request_token {
+        validate_client_request_token(token)?;
+    }
+
+    // A table name of a bad length comes ahead of an action with two members,
+    // an attribute name over the size limit and an `ExpressionAttributeNames`
+    // value over it (measured 2026-12-03). The same call refuses an action
+    // with no operation, after a name over 1024 characters and ahead of the
+    // other name faults (measured 2026-12-07).
+    extenddb_core::validation::table_name_length::validate_transact_write_names(
+        &input.transact_items,
+        &ctx.limits,
+    )?;
+
+    // An action with two or more operations.
     for (i, twi) in input.transact_items.iter().enumerate() {
         let count = [
             twi.condition_check.is_some(),
@@ -80,23 +105,11 @@ pub async fn handle_transact_write_items(
         .iter()
         .filter(|&&b| b)
         .count();
-        if count != 1 {
+        if count > 1 {
             return Err(DynamoDbError::ValidationException(format!(
                 "TransactItems[{i}] must contain exactly one of ConditionCheck, Put, Delete, or Update"
             )));
         }
-    }
-
-    // The client request token's length is checked after the item count,
-    // the one-operation check above and the enum members read during
-    // deserialization, and ahead of each item's own checks (measured
-    // 2026-10-27: a 37-character token is reported ahead of a missing table,
-    // a condition syntax error and a malformed key number; measured
-    // 2026-11-11: ahead of an attribute name over the size limit and a
-    // number the service cannot read). DynamoDB checks it ahead of all three,
-    // and lists it with a count fault in one message (measured 2026-11-24).
-    if let Some(ref token) = input.client_request_token {
-        validate_client_request_token(token)?;
     }
 
     // Validation runs in the order the service applies it, each phase over
@@ -105,17 +118,18 @@ pub async fn handle_transact_write_items(
     //      of the item's expression maps and, for a Put, of its item, the
     //      numbers of the item's ExpressionAttributeValues (for a Put or
     //      Delete, only with a ConditionExpression) and of its key or item,
-    //      the nesting of the item's ExpressionAttributeValues, expression
-    //      grammar, the semantic walk, unused names and values, then for a
-    //      Put the item size and the item nesting (top-level
-    //      ValidationException),
+    //      the nesting of the item's ExpressionAttributeValues (with the same
+    //      exception), expression grammar, the semantic walk, unused names
+    //      and values, then for a Put the item size and the item nesting
+    //      (top-level ValidationException),
     //   2. table lookup (ResourceNotFoundException),
     //   3. the 4 MB request total (top-level ValidationException),
-    //   4. the key pass, per item in order: a key that does not fit the schema
-    //      or a key attribute named in an Update (TransactionCanceledException
-    //      with a ValidationError reason on the first offending item and None
-    //      on every other; conditions are not evaluated when any item fails
-    //      here), then an empty key value (top-level ValidationException),
+    //   4. the key pass, per item in order: a key that does not fit the
+    //      schema, a key attribute named in an Update or a path into a key
+    //      attribute (TransactionCanceledException with a ValidationError
+    //      reason on the first offending item and None on every other;
+    //      conditions are not evaluated when any item fails here), then an
+    //      empty key value (top-level ValidationException),
     //   5. duplicate targets (top-level ValidationException),
     //   6. a value an Update stores that is as deep as an item may not hold
     //      (ValidationError reason on that item).
@@ -347,30 +361,7 @@ fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<Ca
     let mut reasons = Vec::with_capacity(prepared.len());
     let mut any_error = false;
     for op in prepared {
-        let result = match op {
-            PreparedOp::Put { key_info, item, .. } => {
-                extenddb_core::validation::validate_vector_write(
-                    item,
-                    &key_info.vector_indexes,
-                    &key_info.attribute_definitions,
-                )
-            }
-            PreparedOp::Update {
-                key_info,
-                actions,
-                maps,
-                ..
-            } => {
-                let assigned = assigned_vector_attributes(actions, maps);
-                extenddb_core::validation::validate_vector_write(
-                    &assigned,
-                    &key_info.vector_indexes,
-                    &key_info.attribute_definitions,
-                )
-            }
-            _ => Ok(()),
-        };
-        match result {
+        match vector_write_check(op) {
             Ok(()) => reasons.push(CancellationReason::none()),
             Err(DynamoDbError::ValidationException(message)) => {
                 any_error = true;
@@ -385,6 +376,29 @@ fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<Ca
     any_error.then_some(reasons)
 }
 
+/// The vector-valued and search-schema check of one prepared write: a `Put`'s
+/// item, or the attributes an `Update` assigns from a bare placeholder.
+pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
+    match op {
+        PreparedOp::Put { key_info, item, .. } => extenddb_core::validation::validate_vector_write(
+            item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        ),
+        PreparedOp::Update {
+            key_info,
+            actions,
+            maps,
+            ..
+        } => extenddb_core::validation::validate_vector_write(
+            &assigned_vector_attributes(actions, maps),
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Collect direct `SET attr = :value` assignments into a partial item for
 /// vector validation.
 ///
@@ -397,7 +411,7 @@ fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<Ca
 /// is invisible here and is caught instead by
 /// `expression::apply_update_validated` on the evaluated image inside the
 /// transaction, which every backend applies.
-fn assigned_vector_attributes(actions: &[UpdateAction], maps: &ExpressionMaps) -> Item {
+pub(crate) fn assigned_vector_attributes(actions: &[UpdateAction], maps: &ExpressionMaps) -> Item {
     let mut assigned = Item::new();
     for action in actions {
         if let UpdateAction::Set {
@@ -543,39 +557,56 @@ fn parse_write_expressions(
     // the first thing the service checks about an item's expressions
     // (measured: it beats the same item's syntax error, undefined reference
     // and unused value, and a later item's expression errors, and yields to
-    // an earlier item's).
-    validate_value_map_nesting(values)?;
+    // an earlier item's). A Put or Delete with no ConditionExpression has no
+    // expression, and the service does not check the nesting of its values
+    // (served at every depth sent, up to 1000 maps). An empty
+    // ConditionExpression gets the check (measured 2026-12-12).
+    // The size of the values follows, with the same exception (measured
+    // 2026-12-13: a Put with no ConditionExpression and values past 2 MiB is
+    // served).
+    if condition_expression.is_some() || update_expression.is_some() {
+        validate_value_map_nesting(values)?;
+        extenddb_core::expression::check_expression_values_size(values, limits)?;
+    }
 
-    // Inside a transaction the service checks an Update item's
-    // UpdateExpression (syntax, the ordered semantic walk, overlapping paths)
-    // before its ConditionExpression, the reverse of UpdateItem; then the
-    // unused names and values; then, for a Put, the item's size and the
-    // item's nesting (measured: an oversize Put with an unused value reports
-    // the value, an oversize item one reports its size ahead of the next
-    // item's defects, and one item with a long attribute name, an oversize
-    // item and a deep item reports the name first and the nesting last).
+    // The service answers a fault of an Update item's ConditionExpression (a
+    // syntax error, a reserved word, an undefined name or value, an operand
+    // type) ahead of any fault of its UpdateExpression, as on UpdateItem
+    // (measured 2026-12-09); then the unused names and values;
+    // then, for a Put, the item's size and the item's nesting (measured: an
+    // oversize Put with an unused value reports the value, an oversize item
+    // one reports its size ahead of the next item's defects, and one item with
+    // a long attribute name, an oversize item and a deep item reports the name
+    // first and the nesting last). An empty ConditionExpression is refused by
+    // the condition parse (see `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
+    let condition = match condition_expression {
+        Some(expr) => Some(crate::expression_helpers::parse_condition_checked(
+            expr,
+            &maps,
+            limits,
+            true,
+            ExpressionKind::Condition,
+        )?),
+        None => None,
+    };
+    // Then the size of the condition with its names and values. A member's
+    // operator count is missing (#1045). The service counts the operators
+    // first, so until the count lands this check answers a member that the
+    // service refuses for its operator count (measured 2026-12-15).
+    if let Some(expr) = condition_expression {
+        extenddb_core::expression::check_resolved_expression_size(
+            expr,
+            &maps,
+            ExpressionKind::Condition,
+            limits,
+        )?;
+    }
     let actions = match update_expression {
         Some(expr) => Some(crate::expression_helpers::parse_update_expr_checked(
             expr, &maps, limits,
         )?),
         None => None,
-    };
-    let condition = match condition_expression {
-        // A ConditionCheck's expression is required, so an empty string is
-        // parsed and refused as empty (measured 2026-10-27: `Invalid
-        // ConditionExpression: The expression can not be empty;`). Put,
-        // Delete and Update treat an empty string as no condition.
-        Some(expr) if twi.condition_check.is_some() || !expr.is_empty() => {
-            Some(crate::expression_helpers::parse_condition_checked(
-                expr,
-                &maps,
-                limits,
-                true,
-                ExpressionKind::Condition,
-            )?)
-        }
-        _ => None,
     };
     // Transactions accept names/values with no expression (unlike single-item
     // APIs); only check for unused refs when some expression is present.
@@ -687,7 +718,7 @@ async fn prepare_write_op(
             .map_err(storage_err_to_dynamo)?;
         let Some(condition) = condition else {
             // `parse_write_expressions` returns a condition for every
-            // ConditionCheck, an empty expression included, or its error.
+            // ConditionCheck, or its error (an empty one is refused there).
             return Err(DynamoDbError::ValidationException(
                 "ConditionCheck requires a ConditionExpression".to_owned(),
             ));

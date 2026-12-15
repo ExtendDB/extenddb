@@ -15,9 +15,11 @@ use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
 /// Validate a parsed update expression against the service's semantic rules,
-/// in the service's order, then reject overlapping paths.
+/// in the service's order, then reject paths that overlap or conflict.
 ///
-/// Messages carry the `Invalid UpdateExpression:` prefix.
+/// Messages carry the `Invalid UpdateExpression:` prefix. `list_index` is
+/// the first list index of the expression above 2147483647 (see
+/// `check_path_refs`).
 ///
 /// # Errors
 ///
@@ -25,6 +27,7 @@ use crate::types::AttributeValue;
 /// expression breaks in the order described in the module documentation.
 pub fn validate_update_semantics(
     parsed: &ParsedUpdate,
+    list_index: Option<&str>,
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
     let kind = ExpressionKind::Update;
@@ -33,16 +36,16 @@ pub fn validate_update_semantics(
         for action in &parsed.actions[section.actions.clone()] {
             match action {
                 UpdateAction::Set { path, value } => {
-                    check_path_refs(path, maps, kind)?;
-                    walk_set_value(value, maps, false)?;
+                    check_path_refs(path, list_index, maps, kind)?;
+                    walk_set_value(value, list_index, maps, false)?;
                 }
-                UpdateAction::Remove { path } => check_path_refs(path, maps, kind)?,
+                UpdateAction::Remove { path } => check_path_refs(path, list_index, maps, kind)?,
                 UpdateAction::Add { path, value } => {
-                    check_path_refs(path, maps, kind)?;
+                    check_path_refs(path, list_index, maps, kind)?;
                     check_add_delete_value("ADD", value, maps)?;
                 }
                 UpdateAction::Delete { path, value } => {
-                    check_path_refs(path, maps, kind)?;
+                    check_path_refs(path, list_index, maps, kind)?;
                     check_add_delete_value("DELETE", value, maps)?;
                 }
             }
@@ -52,19 +55,24 @@ pub fn validate_update_semantics(
         }
         seen.push(section.keyword);
     }
-    super::super::resolver::validate_update_paths_disjoint(&parsed.actions, maps)
+    super::super::resolver::validate_update_paths(&parsed.actions, maps)
 }
 
 /// Walk a SET value. `nested` is true inside a function's operands or an
 /// arithmetic operand, where `list_append` is refused.
-fn walk_set_value(expr: &Expr, maps: &ExpressionMaps, nested: bool) -> Result<(), DynamoDbError> {
+fn walk_set_value(
+    expr: &Expr,
+    list_index: Option<&str>,
+    maps: &ExpressionMaps,
+    nested: bool,
+) -> Result<(), DynamoDbError> {
     let kind = ExpressionKind::Update;
     match expr {
-        Expr::Path(path) => check_path_refs(path, maps, kind),
+        Expr::Path(path) => check_path_refs(path, list_index, maps, kind),
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Arithmetic { left, op, right } => {
-            walk_set_value(left, maps, true)?;
-            walk_set_value(right, maps, true)?;
+            walk_set_value(left, list_index, maps, true)?;
+            walk_set_value(right, list_index, maps, true)?;
             let symbol = match op {
                 ArithOp::Add => "+",
                 ArithOp::Sub => "-",
@@ -81,7 +89,7 @@ fn walk_set_value(expr: &Expr, maps: &ExpressionMaps, nested: bool) -> Result<()
         }
         Expr::Function { name, args } => {
             for arg in args {
-                walk_set_value(arg, maps, true)?;
+                walk_set_value(arg, list_index, maps, true)?;
             }
             if nested && name == "list_append" {
                 return Err(validation(
@@ -114,9 +122,8 @@ fn walk_set_value(expr: &Expr, maps: &ExpressionMaps, nested: bool) -> Result<()
 }
 
 /// `ADD` takes a number or a set; `DELETE` takes a set. The service names
-/// the offending type in its own vocabulary and the same allowed set for
-/// both operators (measured: `DELETE s :n` reports `NUMBER`, `typeSet:
-/// ALLOWED_FOR_ADD_OPERAND`).
+/// the offending type in its own vocabulary and the allowed set of the
+/// operator (measured 2026-11-16).
 fn check_add_delete_value(
     operator: &str,
     value: &Expr,
@@ -144,7 +151,7 @@ fn check_add_delete_value(
     Err(validation(
         kind,
         &format!(
-            "Incorrect operand type for operator or function; operator: {operator}, operand type: {type_name}, typeSet: ALLOWED_FOR_ADD_OPERAND"
+            "Incorrect operand type for operator or function; operator: {operator}, operand type: {type_name}, typeSet: ALLOWED_FOR_{operator}_OPERAND"
         ),
     ))
 }

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use super::grammar::{Call, Element, Node, Operand};
 use crate::expression::CompareOp;
-use crate::expression::resolver::attribute_type_code;
+use crate::expression::resolver::{ANY_TYPE, attribute_type_code};
 use crate::types::AttributeValue;
 
 /// The most values an IN list takes.
@@ -76,7 +76,8 @@ fn check_leaf(node: &Node, maps: &Maps<'_>) -> Result<(), String> {
                     unordered_value(side, maps, symbol)?;
                 }
             }
-            distinct_first_operand(compare_symbol(*op), left, [right], maps)
+            let symbol = crate::expression::resolver::compare_op_symbol(*op);
+            distinct_first_operand(symbol, left, [right], maps)
         }
         Node::Between { subject, low, high } => {
             for o in [subject, low, high] {
@@ -252,10 +253,6 @@ fn function(call: &Call, condition: bool, maps: &Maps<'_>) -> Result<(), String>
     }
 }
 
-/// The type of every attribute a path may name, as the service lists it.
-const ANY_TYPE: &str = "{S,SS,N,NS,B,BS,BOOL,NULL,L,M,HD,DOUBLE,FLOAT,HDS,FS,DOUBLESET,DICT,\
-                        DECIMAL,INT,DECIMALSET,INTSET}";
-
 /// The type code of an operand whose type is known before evaluation: a
 /// value's own type, and `N` for a call, which can only be size.
 fn operand_code(o: &Operand, maps: &Maps<'_>) -> Option<&'static str> {
@@ -294,14 +291,6 @@ fn ordering_symbol(op: CompareOp) -> Option<&'static str> {
     }
 }
 
-pub(super) fn compare_symbol(op: CompareOp) -> &'static str {
-    match op {
-        CompareOp::Eq => "=",
-        CompareOp::Ne => "<>",
-        other => ordering_symbol(other).unwrap_or_default(),
-    }
-}
-
 /// An ordering operator takes only S, N and B values.
 fn unordered_value(o: &Operand, maps: &Maps<'_>, operator: &str) -> Result<(), String> {
     match literal(o, maps) {
@@ -333,9 +322,9 @@ fn distinct_first_operand<'o>(
         if let Operand::Path(p) = other
             && resolved_path(p, maps) == resolved
         {
-            return Err(format!(
-                "The first operand must be distinct from the remaining operands for this \
-                 operator or function; operator: {operator}, first operand: [{resolved}]"
+            return Err(crate::expression::distinct_first_operand_text(
+                operator,
+                &format!("[{resolved}]"),
             ));
         }
     }

@@ -103,11 +103,25 @@ extenddb serve --port 19443 --config extenddb.toml  # use a different port
 
 ### `another extenddb process is already using <database> (lock held on <database>.lock)`
 
-**Cause:** A SQLite database file has one owner at a time. `extenddb serve` takes an exclusive lock on `<database>.lock` (next to the file SQLite opens, after resolving any `sqlite:` or `file:` form, relative path, or symlink) before it opens the database and holds it until it exits. `init` (through to the admin user being written), `migrate --yes`, and `destroy` take the same lock for as long as they run, because they rewrite or remove the file; `migrate --yes` waits for it for up to `--lock-timeout` seconds (60 by default) and then exits 6. The backend serializes writers inside one process and recovers interrupted work at startup, so a second server, or a migration or destroy under a running server, would corrupt the first one's work. Read-only commands (`settings`, `manage`, `verify`, `status`, and `migrate` without `--yes`) take no lock and run alongside a server.
+**Cause:** A SQLite database file has one owner at a time. `extenddb serve` takes an exclusive lock on `<database>.lock` (next to the file SQLite opens, after resolving any `sqlite:` or `file:` form, relative path, or symlink) before it opens the database and holds it until it exits. `init` (through to the admin user being written), `migrate --yes`, and `destroy` take the same lock for as long as they run, because they rewrite or remove the file; `migrate --yes` waits for it for up to `--lock-timeout` seconds (60 by default) and then exits 6. The backend serializes writers inside one process and recovers interrupted work at startup, so a second server, or a migration or destroy under a running server, would corrupt the first one's work. Read-only commands (`settings`, `manage`, `verify`, `status`, and `migrate` without `--yes`) take no lock and run alongside a server. `settings`, `verify`, `encryption-key status`, `encryption-key rewrap`, `encryption-key set-data-connection`, `backup list` and `backup purge` without `--confirm` open the database without the lock. They set the database file and its `-wal`, `-shm` and `-journal` files to mode 0600 when those are wider. They fail if they cannot (see the next entry).
 
 **Fix:** Stop the other process (`extenddb stop --config <config>` for a server), or point this command at a different database (`--sqlite-path` at `init` time). The lock is released by the operating system when the holder exits, including after a crash, so a leftover `<database>.lock` file is harmless and needs no cleanup.
 
 **Scope:** The lock is `flock(2)`, taken on Linux and macOS. It is advisory, and on network filesystems (NFS, SMB) its behavior depends on the server and mount options; keep SQLite databases on local disk. On other platforms no lock is taken and the server logs a warning at startup. The directory holding the database must be writable so the lock file can be created; a database in a read-only directory now fails to start with `cannot open lock file`. The lock file is created mode 0600 like the database itself; a world-readable lock file would let any local user hold the lock and keep the server from starting.
+
+### `cannot set the mode of SQLite file <path>: <error>` or `cannot set the mode of SQLite database <path>: <error>`
+
+**Cause:** The SQLite database file is the catalog, so it must be readable by its owner only. Without `[auth.encryption] key_file` it holds the encryption key next to the secrets it protects. With a KEK file it holds the wrapped data encryption key and the secrets encrypted under it. `init`, `migrate --yes`, `serve`, `settings`, `verify`, `destroy`, the `encryption-key` commands (`status`, `switch`, `rewrap`, `rotate`, `reset` and `set-data-connection`) and the `backup` commands (`list`, `purge`, `sync` and `remove-target`) set the database file and its `-wal`, `-shm` and `-journal` files to 0600 when they are wider. A command that creates a missing database file creates it with mode 0600, also under a umask that removes the owner's bits. The commands change only regular files, and leave a file already at 0600 or narrower as it is. They follow a symlink at the database name to the file SQLite opens. The `SQLite file` message means that a file wider than 0600 could not be set to 0600. It can also mean that the command could not look up the database file or one of its `-wal`, `-shm` or `-journal` files. The `SQLite database` message means the filesystem refused to set the mode of the database file the command created. Causes of the `SQLite file` message:
+- The database is on a read-only mount (`Read-only file system (os error 30)`) and its files are wider than 0600, for example files left at 0644 by an earlier version.
+- The database files belong to another user (`Operation not permitted (os error 1)`), for example a database shared through group permissions, or a host directory mounted into a container that runs as a different user.
+- The user running the command cannot search the directory that holds the database (`Permission denied (os error 13)`).
+- On Linux, `/proc` is not mounted, so the command cannot change a mode through `/proc/self/fd` (`/proc/self/fd/<n> is not available`).
+
+**Fix:** For a read-only mount, run one command against the same files on a writable mount first, as the user who owns them, for example `extenddb verify --config <config>`. It sets the files to 0600, and later commands on the read-only mount find nothing to change. Or set the modes yourself as the owner:
+```bash
+chmod 600 extenddb.sqlite extenddb.sqlite-wal extenddb.sqlite-shm
+```
+For files that belong to another user, run extenddb as that user. The lock file next to the database has the same requirement for `serve`, `migrate --yes`, `init` and `destroy`. For a directory the user cannot search, run extenddb as a user who can, or give that user search permission on the directory.
 
 ### `Failed to load TLS certificates: <error>`
 
@@ -345,7 +359,7 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Cause:** The server keeps the key that opens stored secrets and the cached signing keys in memory it locks out of swap and core dumps, sized by `[auth.cache] max_entries` (two 32-byte slots per entry, 640,000 bytes for the default, plus one buffer per runtime worker thread). The process's memlock limit is below that size: 64 KiB is the kernel default before Linux 5.16, and `mlock` of 1 MiB fails with `ENOMEM` under it. With `key_file` set the server refuses to start and names the memlock limit it needs; without `key_file` it logs a warning and starts with the keys in unlocked memory.
 
-**Fix:** Raise the limit: `LimitMEMLOCK=16M` in the systemd unit, `--ulimit memlock=` for a container, or a smaller `max_entries`. To start anyway with `key_file` set, `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. On kernels that count `memfd_secret` pages per user, locked pages can also mean that this user's stores together exceed the limit. See the admin guide's Memory locking section. `serve` checks the catalog, and under `catalog_upgrade = "apply"` migrates it, before it sets the key store up. A catalog refusal (one of the entries above) therefore comes first. This refusal can follow once the catalog is current.
+**Fix:** Raise the limit: `LimitMEMLOCK=16M` in the systemd unit, `--ulimit memlock=` for a container, or a smaller `max_entries`. To start anyway with `key_file` set, `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. A message that the key store cannot hold or cannot allocate the configured slots does not change with that setting: lower `max_entries`. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. On kernels that count `memfd_secret` pages per user, locked pages can also mean that this user's stores together exceed the limit. See the admin guide's Memory locking section. `serve` checks the catalog, and under `catalog_upgrade = "apply"` migrates it, before it sets the key store up. A catalog refusal (one of the entries above) therefore comes first. This refusal can follow once the catalog is current.
 
 ### The server dies with a bus error at startup
 
@@ -367,6 +381,8 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Fix:** Check that ExtendDB is running with `extenddb status`. If using a non-default port or config, pass the same `--config` or `--port` to `extenddb stop`.
 
+For a server started with `--port 0`, pass the port that `serve` printed.
+
 ### `Failed to read PID file <path>: <error>`
 
 **Cause:** The PID file exists but cannot be read (permission denied, I/O error).
@@ -379,15 +395,27 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Fix:** Delete the PID file manually and use `extenddb status` or `ps` to find the ExtendDB process. Stop it with `kill <pid>`.
 
+### `PID file <path> names process <pid>, which is not an extenddb server`
+
+**Cause:** A running server holds a lock on its PID file, and nothing holds this one. The process it names is alive, but nothing accepts connections on the port at the bind address `stop` reads from the config file and the `EXTENDDB__` variables, or at 127.0.0.1. `stop` takes the process for one the system gave the PID to after the server exited without removing its file, for example after a crash. It does not signal it, removes the stale file, and exits 0.
+
+**Fix:** If no server should be running, none. A server that an earlier release started with `serve --foreground --write-pid-file`, bound to an address the config `stop` read does not name, also holds no lock: if `extenddb serve` then fails to bind the port, find that server with `ss -ltnp` and stop it with `kill <pid>`.
+
+### `PID file <path> names process <pid>, but no extenddb server holds the file`
+
+**Cause:** Nothing holds the PID file's lock, but the process it names is alive and something accepts connections on the server's address, so `stop` cannot tell whether that process is the server and does not signal it. A server that an earlier release started with `serve --foreground --write-pid-file` holds no lock on its PID file.
+
+**Fix:** Check the process with `ps -p <pid>`. If it is the server, stop it with `kill <pid>`; a server started by this release holds the lock, and `extenddb stop` works with it.
+
 ### `Failed to send SIGTERM to pid <pid>: <error>`
 
 **Cause:** `extenddb stop` found a valid PID but could not send SIGTERM. Common causes: permission denied (the ExtendDB process is owned by a different user) or the process exited between the liveness check and the signal send.
 
 **Fix:** If permission denied, run `extenddb stop` as the same user that started ExtendDB. If the process already exited, the stale PID file will be cleaned up on the next `extenddb stop` invocation.
 
-### `extenddb (pid <pid>) did not exit within 76s after SIGTERM`
+### `extenddb (pid <pid>) did not exit within 106s after SIGTERM`
 
-**Cause:** The server received SIGTERM but did not shut down within the 76-second timeout, the sum of its shutdown bounds (5 s to drain connections, 30 s for running backup jobs to end, 36 s to stop its background workers and give up its serving registration, 5 s for its runtime). It may be stuck draining long-running requests or waiting on a database operation.
+**Cause:** The server received SIGTERM but did not shut down within the 106-second timeout, the sum of its shutdown bounds (5 s to drain connections, 30 s for requests still running to end, 30 s for running backup jobs to end, 36 s to stop its background workers and give up its serving registration, 5 s for its runtime). It may be stuck on a request or a backup job that outlived its bound, or waiting on a database operation.
 
 **Fix:** Send SIGKILL to force termination: `kill -9 <pid>`. Check PostgreSQL for long-running queries that may be blocking shutdown.
 
@@ -1063,11 +1091,17 @@ the file's directory entry.
 
 **Fix:** Check file permissions. The ExtendDB process must have read access to the file.
 
-### `Invalid JSON at line N`
+### An import ends `FAILED` with `ItemValidationError`
 
-**Cause:** A line in the DYNAMODB_JSON import file is not valid JSON.
+**Cause:** The import refused a line or an item of the file, as DynamoDB does. These end the import of their file:
 
-**Fix:** Each line must be a valid JSON object. The format is one item per line: `{"Item": {"pk": {"S": "val"}, ...}}` or bare `{"pk": {"S": "val"}, ...}`.
+- a DYNAMODB_JSON line that is not a JSON object, has no `Item` member, or holds a `B` value that is not padded base64
+- a line whose `Item` the reader cannot read, such as one with an unknown type descriptor
+- an item holding a value that is not a number
+
+The items ahead of the line or item that ends the file are imported, and the lines after it are not read. An item that fails a check is skipped, and the import reads the next line. The checks are a missing key, a key of another type, a number out of range, and a size or nesting limit. Each counts as one error in `ErrorCount`. `ProcessedItemCount` is the imported items plus the errors. The table keeps the imported items.
+
+**Fix:** The server log has one line per refused line or item, with the import ARN, the line or item number and the cause. Each line must be one JSON object of the form `{"Item": {"pk": {"S": "val"}, ...}}`. This holds for an `ION` import too, because ExtendDB reads an `ION` file with the `DYNAMODB_JSON` reader. A file in Amazon Ion text, whose lines start with an Ion version marker such as `$ion_1_0`, ends at line 1 with nothing imported. Fix the file and import it into a new table.
 
 ### `Cannot create export file`
 

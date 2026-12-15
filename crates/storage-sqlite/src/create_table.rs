@@ -744,6 +744,7 @@ impl SqliteEngine {
         } else {
             TableStatus::Creating
         };
+        let vector_index_status = extenddb_storage::vector_catalog::index_status(initial_status)?;
         let sse_description = input.sse_specification.as_ref().and_then(|spec| {
             let enabled = spec
                 .get("Enabled")
@@ -761,8 +762,8 @@ impl SqliteEngine {
 
         // Echo the vector indexes we just created. Built from the request plus the
         // ids assigned above rather than re-read from the catalog, which would add
-        // a round trip to say something already known. A CreateTable's table is
-        // empty, so each index is ACTIVE with no `backfilling` member.
+        // a round trip to say something already known. Each index has the table's
+        // status, as its catalog row does, and no `backfilling` member.
         let vector_index_descs: Option<Vec<extenddb_core::types::VectorIndexDescription>> = input
             .vector_indexes
             .as_ref()
@@ -774,7 +775,7 @@ impl SqliteEngine {
                         dimensions: vi.dimensions,
                         search_schema: vi.search_schema_for_storage().map(<[_]>::to_vec),
                         distance_function: vi.distance_function,
-                        index_status: extenddb_core::types::IndexStatus::Active,
+                        index_status: vector_index_status,
                         backfilling: None,
                         index_size_bytes: 0,
                         item_count: 0,

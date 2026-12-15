@@ -52,7 +52,7 @@ pub async fn new_user_form(
 <input id="user_name" name="user_name" type="text" required>
 <label for="password">Console Password (optional)</label>
 <input id="password" name="password" type="password" autocomplete="new-password">
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts/{eid}" class="btn">Cancel</a>
 </div>
@@ -154,11 +154,22 @@ pub async fn create_user(
         None => None,
     };
 
-    match state
+    let result = state
         .catalog_store
         .create_user(&account_id, &form.user_name, password_hash.as_deref())
-        .await
-    {
+        .await;
+    // Drop the cached creation time on every outcome, after the store call
+    // returns. A cached "no such user" left by a request signed before a
+    // delete would otherwise hide the new user's creation time in
+    // `aws:userid`. The store can answer an error after the row is committed
+    // (#1841 measured it on MongoDB), so an `Err` must drop it too.
+    // The drop must come after the create: a read that lands between a
+    // drop above the create and the commit would cache the miss again.
+    state
+        .auth_cache
+        .invalidate_user_created_at(&account_id, &form.user_name)
+        .await;
+    match result {
         Ok(()) => Redirect::to(&format!(
             "/console/accounts/{}/users/{}",
             account_id, form.user_name
@@ -318,7 +329,7 @@ fn render_user_page(
     let _ = write!(content, "<h2>Policies ({})</h2>", detail.policies.len());
     let _ = write!(
         content,
-        r#"<a href="/console/accounts/{eid}/users/{eun}/policies/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">Add Policy</a>"#
+        r#"<a href="/console/accounts/{eid}/users/{eun}/policies/new" class="btn btn-primary btn-sm con-btn-add">Add Policy</a>"#
     );
     content.push_str(r"<table><thead><tr><th>Policy Name</th><th></th></tr></thead><tbody>");
     for pname in &detail.policies {

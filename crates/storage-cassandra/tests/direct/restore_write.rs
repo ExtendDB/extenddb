@@ -19,13 +19,14 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{
-    DataEngine, JobPermit, LegacyBackupReader, RestoreTableOverrides, TableEngine, TransactWriteOp,
+    DataEngine, JobPermit, LegacyBackupReader, ReadOptions, RestoreTableOverrides, TableEngine,
+    TransactWriteOp,
 };
 use extenddb_storage_cassandra::CassandraEngine;
 
 use crate::backup_engine::{
     assert_index_rows_carry_the_base_versions, attr, create_active_table, item, key, ks,
-    make_gsis_synchronous, put_all, query_index, restore, wait_active,
+    make_gsis_synchronous, put_all, query_index, restore, scan_count, wait_active,
 };
 use crate::helpers::{TestAccount, setup_engine};
 
@@ -337,7 +338,7 @@ async fn test_restored_rows_carry_a_version_and_take_every_later_write() {
         .expect("conditional put over a restored item");
     assert_eq!(
         engine
-            .get_item(&restored, &key("b", Some("1")))
+            .get_item(&restored, &key("b", Some("1")), ReadOptions::default())
             .await
             .expect("get b/1"),
         Some(replacement)
@@ -407,7 +408,7 @@ async fn test_restored_rows_carry_a_version_and_take_every_later_write() {
     );
     assert_eq!(
         engine
-            .get_item(&restored, &key("a", Some("2")))
+            .get_item(&restored, &key("a", Some("2")), ReadOptions::default())
             .await
             .expect("get a/2"),
         None
@@ -449,7 +450,7 @@ async fn test_restored_rows_carry_a_version_and_take_every_later_write() {
         .expect("transaction over restored items");
     assert_eq!(
         engine
-            .get_item(&restored, &key("c", Some("2")))
+            .get_item(&restored, &key("c", Some("2")), ReadOptions::default())
             .await
             .expect("get c/2"),
         Some(c2)
@@ -479,7 +480,7 @@ async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
     let account = TestAccount::new(&engine, "extenddb_ttl_test").await;
     extenddb_storage_cassandra::test_hooks::set_restore_clock_lead(
         &account.account_id,
-        Duration::from_secs(60),
+        chrono::Duration::seconds(60),
     );
     let items = vec![
         indexed_item("a", "1", "g1", 1, 10, "v-a1"),
@@ -517,7 +518,7 @@ async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
         .await
         .expect("delete through the ACTIVE target");
     let updated = engine
-        .get_item(&restored, &key("a", Some("1")))
+        .get_item(&restored, &key("a", Some("1")), ReadOptions::default())
         .await
         .expect("get a/1");
     assert_eq!(
@@ -526,7 +527,7 @@ async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
     );
     assert_eq!(
         engine
-            .get_item(&restored, &key("b", Some("1")))
+            .get_item(&restored, &key("b", Some("1")), ReadOptions::default())
             .await
             .expect("get b/1"),
         None
@@ -598,11 +599,12 @@ async fn test_restored_pk_only_rows_take_later_writes() {
     .await
     .expect("restore");
     let active = wait_active(&engine, &account_id, target, Duration::from_secs(120)).await;
-    assert_eq!(active.item_count, 70);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let restored = engine
         .table_key_info(&account_id, target)
         .await
         .expect("target key info");
+    assert_eq!(scan_count(&engine, &restored).await, 70);
     let maps = ExpressionMaps::default();
 
     // Items from the first and the second payload bucket (64 per bucket).
@@ -697,7 +699,7 @@ async fn test_restored_pk_only_rows_take_later_writes() {
     );
     assert_eq!(
         engine
-            .get_item(&restored, &key("k69", None))
+            .get_item(&restored, &key("k69", None), ReadOptions::default())
             .await
             .expect("get k69"),
         None

@@ -17,11 +17,15 @@ pub(super) fn select(sql: &str) -> SelectStatement {
 pub(super) const KEYS: KeyNames<'static> = KeyNames {
     partition: "pk",
     sort: Some("sk"),
+    table: None,
+    global: false,
 };
 
 pub(super) const HASH_ONLY: KeyNames<'static> = KeyNames {
     partition: "pk",
     sort: None,
+    table: None,
+    global: false,
 };
 
 fn projection_refusal(projection: &str) -> Option<String> {

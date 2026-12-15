@@ -37,14 +37,31 @@ pub(crate) fn success_response(body: &Value, request_id: &str) -> Response {
 /// key `error_document` picks. REQ-ERR-003: Omit the message field when empty
 /// (real `DynamoDB` behavior, verified 2026-05-04).
 pub(crate) fn error_response(error: &DynamoDbError, request_id: &str) -> Response {
-    // The body (`__type`, then `CancellationReasons` or `Item`, then the
-    // message) is written by the shared `error_document` helper so the wire
-    // body and the in-process body come from the same code; this transport adds
-    // the HTTP status and headers.
-    let body_bytes = error_document(error);
-    let crc = crc32fast::hash(&body_bytes);
     let status =
         StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    error_response_with_status(error, request_id, status)
+}
+
+/// Build the same wire-format error body as [`error_response`] but with an
+/// explicit HTTP status instead of the error's own catalog status.
+///
+/// The dev-mode host guard refuses a browser request with HTTP 403 while still
+/// returning the JSON error body the `DynamoDB` API uses, so it sets the status
+/// itself. `AccessDeniedException` carries a 400 in the real `DynamoDB` catalog;
+/// here the guard pairs it with 403, which is why the status cannot come from
+/// the error.
+pub(crate) fn error_response_with_status(
+    error: &DynamoDbError,
+    request_id: &str,
+    status: StatusCode,
+) -> Response {
+    // The body (`__type`, then `CancellationReasons`, `Item` or
+    // `ThrottlingReasons`, then the message, then the `throttlingReasons` of a
+    // `ThrottlingException`) is written by the shared `error_document` helper
+    // so the wire body and the in-process body come from the same code; this
+    // transport adds the HTTP status and headers.
+    let body_bytes = error_document(error);
+    let crc = crc32fast::hash(&body_bytes);
 
     (
         status,
@@ -80,6 +97,10 @@ pub(crate) fn record_error_metrics(
 ) {
     match error {
         DynamoDbError::InternalServerError(_) | DynamoDbError::ServiceUnavailable(_) => {
+            metrics.record_system_error(account_id, table_name, operation);
+        }
+        // HTTP 500 like InternalServerError (M-2 counts a 5xx as a system error).
+        DynamoDbError::InternalFailure => {
             metrics.record_system_error(account_id, table_name, operation);
         }
         DynamoDbError::ConditionalCheckFailedException(..) => {
@@ -160,6 +181,7 @@ mod tests {
         let cases = [
             (DynamoDbError::ServiceUnavailable(String::new()), 1, 0),
             (DynamoDbError::InternalServerError(String::new()), 1, 0),
+            (DynamoDbError::InternalFailure, 1, 0),
             (DynamoDbError::ValidationException(String::new()), 0, 1),
             (DynamoDbError::AccessDeniedException(String::new()), 0, 1),
         ];

@@ -33,7 +33,7 @@ use extenddb_core::types::{
     AttributeDefinition, AttributeValue, BillingMode, CreateTableInput, Item, KeySchemaElement,
     KeyType, ScalarAttributeType, TableKeyInfo, UpdateTableInput,
 };
-use extenddb_storage::{DataEngine, TableEngine};
+use extenddb_storage::{DataEngine, ReadOptions, TableEngine};
 use extenddb_storage_postgres::{PostgresConfig, PostgresEngine};
 use fixture::{ACCOUNT, REGION, base_conn, shipped_migrations};
 use sqlx::PgPool;
@@ -90,8 +90,12 @@ async fn scratch() -> Scratch {
     .await
     .expect("create the scratch database");
     let url = format!("{base}/{db_name}");
+    // Three connections: a transaction that a test holds open to keep a row
+    // locked, the status read of `wait_named_active` in a build future that a
+    // test stops polling (the future keeps its connection until it is polled
+    // again or dropped), and the test's own reads.
     let db = PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(3)
         .connect(&url)
         .await
         .expect("connect to the scratch database");
@@ -1160,7 +1164,10 @@ async fn a_write_to_a_dropped_data_table_is_table_not_found() {
             .map(|_| "ok")
             .unwrap_or("an error other than TableNotFound")
     );
-    let get = s.engine.get_item(&key_info, &item(1, None, None)).await;
+    let get = s
+        .engine
+        .get_item(&key_info, &item(1, None, None), ReadOptions::default())
+        .await;
     assert!(
         matches!(
             get,
