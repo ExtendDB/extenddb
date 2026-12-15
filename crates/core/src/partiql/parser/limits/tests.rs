@@ -890,7 +890,7 @@ fn deepest_that_parse() -> Vec<String> {
 fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
     use crate::partiql::operand_types::check_ordering_operands;
     use crate::partiql::plan::{
-        KeyNames, WhereAnalysis, condition_key_path, keyed_condition, path_tested_against_values,
+        KeyNames, WhereAnalysis, keyed_condition, path_tested_against_values, where_path_roots,
     };
     use crate::partiql::values::{check_condition_values, check_written_values};
     // The checks the server runs on a parsed statement and the plan walk its
@@ -942,7 +942,7 @@ fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
                     let _ = analysis.path_into_key_refusal(keys);
                     let _ = keyed_condition(condition, keys);
                     let _ = path_tested_against_values(condition, keys);
-                    let _ = condition_key_path(&[condition], keys);
+                    let _ = where_path_roots([condition]);
                 }
             }
         })

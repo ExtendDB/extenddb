@@ -31,7 +31,6 @@ fn refusal(tail: &str) -> Option<String> {
         s.order_by.as_ref(),
         KEYS,
         &info,
-        true,
         &[],
         &value_of,
     )

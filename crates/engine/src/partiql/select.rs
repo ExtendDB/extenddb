@@ -21,8 +21,9 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::refuse_statement_path_into_key;
 use extenddb_core::partiql::ast::{Operand, Projection, SelectStatement, WhereExpr};
-use extenddb_core::partiql::plan::{KeyNames, WhereAnalysis, keyed_condition};
+use extenddb_core::partiql::plan::{KeyNames, WhereAnalysis, keyed_condition, where_path_roots};
 use extenddb_core::types::{IndexType, KeySchemaElement};
 use extenddb_storage::error::StorageError;
 
@@ -196,11 +197,9 @@ pub(super) async fn run(
     // values, the WHERE an ORDER BY reads, overlapping disjuncts and the
     // number of disjuncts (see `check_keys`). The checks a disjunct gets
     // when it is read come last (measured 2026-11-03: `pk IN [51 values]
-    // AND sk = a` gets the refusal of too many disjuncts). A read of a
-    // table refuses a path into a key attribute wherever the WHERE has one
-    // (see `WhereAnalysis::path_into_key_refusal`), a read of an index only
-    // in a disjunct read by key; a scan of an index with one is not
-    // measured.
+    // AND sk = a` gets the refusal of too many disjuncts). A path into a
+    // key attribute of the target is refused wherever the WHERE has one
+    // (see `WhereAnalysis::path_into_key_refusal`).
     let value_of = |op: &Operand| bound_value(op, &req.parameters).cloned();
     let analysis = stmt
         .where_clause
@@ -211,11 +210,9 @@ pub(super) async fn run(
         stmt.order_by.as_ref(),
         keys,
         &key_info,
-        index_info.is_none(),
         &req.parameters,
         &value_of,
     )?;
-
     // A NextToken is opaque and bound to the exact statement that produced
     // it. It is checked before the statement is authorized (measured
     // 2026-11-03), so ahead of the checks a disjunct gets when it is read.
@@ -229,6 +226,20 @@ pub(super) async fn run(
     // disjunct of a read by key by itself, and hold back the ones the caller
     // may not read.
     let refused = gate.pass().await?;
+    // In a read by key of an index, a WHERE path into a key of the table
+    // that the index does not have comes ahead of the checks a disjunct
+    // gets when it is read (measured 2026-12-13: on an index keyed on gk
+    // and gs, `gk = 'g' AND gk < pk.x` names `Key: pk`, where the filter
+    // refusal would name gk).
+    let roots = where_path_roots(&stmt.where_clause);
+    let target_key = |root: &str| root == keys.partition || Some(root) == keys.sort;
+    if let Some((partition, sort)) = keys.table
+        && analysis.as_ref().is_some_and(WhereAnalysis::is_keyed)
+    {
+        let mut into_table = roots.clone();
+        into_table.retain(|r| (r == partition || Some(r.as_str()) == sort) && !target_key(r));
+        refuse_statement_path_into_key(&into_table, &key_info)?;
+    }
     let checked = match &analysis {
         Some(analysis) => Some(check_reads(
             analysis,
@@ -241,6 +252,22 @@ pub(super) async fn run(
         )?),
         None => None,
     };
+    // A path into another key attribute of the table or of one of its
+    // indexes comes next: in the projection, then in the WHERE (measured
+    // 2026-12-15: after a key value of the wrong type, the ORDER BY
+    // refusals, an invalid NextToken and the filter refusal of `pk =
+    // 'key-paths' AND sk = note`; `SELECT lsi2sk.a FROM "t"."gsi1" WHERE
+    // pk.leaf = 'x'` names lsi2sk, `SELECT pk.a FROM "t"."gsi1" WHERE
+    // lsi2sk.leaf = 'x'` names pk). A WHERE with a path into a key of the
+    // target that the checks above leave, as in `pk = sk.leaf`, is left to
+    // the read (measured 2026-12-15: `pk = sk.leaf AND lsi1sk.leaf = 'x'`
+    // names `Key: sk`).
+    if let Projection::Paths(paths) = &stmt.projection {
+        refuse_statement_path_into_key(&common::deep_roots(paths), &key_info)?;
+    }
+    if !roots.iter().any(|root| target_key(root)) {
+        refuse_statement_path_into_key(&roots, &key_info)?;
+    }
 
     // An index that does not project every attribute refuses some reads and
     // serves others from the base table (see `index_read`).

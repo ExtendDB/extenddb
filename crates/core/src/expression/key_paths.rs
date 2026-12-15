@@ -204,6 +204,35 @@ pub fn refuse_operand_path_into_index_key<'a>(
     refuse_index_paths(&roots, key_info, INDEX_KEY_REFUSAL, true)
 }
 
+/// Refuse a path of a `PartiQL` statement into a key attribute: a key of the
+/// table with [`CONDITION_KEY_REFUSAL`], the sort key ahead of the partition
+/// key, then a key of a secondary index with the `IndexKey:` text, the
+/// indexes in index name order. A key that an index shares with the table is
+/// a key of the table (measured 2026-12-15: `SELECT pk.b, sk.a` names `sk`;
+/// `SELECT lsi1sk.a, pk.b FROM "t"."gsi1"` names `pk`; `SELECT pk.leaf FROM
+/// "t"."lsi1"` and `SET note = pk.leaf` name `Key: pk` on a table with a
+/// local index; `SELECT lsi1sk.leaf FROM "t"` names `IndexKey: lsi1sk`).
+///
+/// # Errors
+///
+/// Returns `ValidationException` with the refusal and the key.
+pub fn refuse_statement_path_into_key(
+    roots: &[String],
+    key_info: &TableKeyInfo,
+) -> Result<(), DynamoDbError> {
+    for key_type in [KeyType::Range, KeyType::Hash] {
+        refuse_first(
+            roots,
+            |root| {
+                let mut keys = key_info.key_schema.iter();
+                keys.any(|e| e.key_type == key_type && e.attribute_name == root)
+            },
+            CONDITION_KEY_REFUSAL,
+        )?;
+    }
+    refuse_index_paths(roots, key_info, INDEX_KEY_REFUSAL, false)
+}
+
 /// Refuse the first of `roots` that is a key of a secondary index of
 /// `key_info`, the indexes in index name order, the local ones first when
 /// `local_first`. The key of a vector index is the `HASH` attribute of its

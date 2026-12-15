@@ -105,7 +105,7 @@ pub(crate) async fn build_delete_parts(
     let (key, residual) = split_key_where(&delete.where_clause, pk_name, sk_name, params)?;
     common::check_key_types(&key, &key_info)?;
     let condition_key_refusal =
-        common::condition_key_refusal(&delete.where_clause, pk_name, sk_name, params);
+        common::condition_key_refusal(&delete.where_clause, &key_info, params);
 
     let mut builder = ExprBuilder::default();
     let condition = delete_condition(&mut builder, pk_name, &residual, params)?;

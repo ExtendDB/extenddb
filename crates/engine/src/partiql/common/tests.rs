@@ -4,6 +4,7 @@
 //! Unit tests for the helpers the batch and transaction executors share.
 
 use super::*;
+use extenddb_core::partiql::plan::CONDITION_KEY_REFUSAL;
 use serde_json::json;
 
 #[test]
@@ -115,12 +116,42 @@ fn a_path_into_a_key_tested_against_values_is_refused_in_statement_order() {
     }
 }
 
+/// A table keyed on `pk` and `sk`, with the local index `lsi2` (sort key
+/// `lsi2sk`).
+fn indexed_table() -> TableKeyInfo {
+    use extenddb_core::types::{IndexType, Projection, ProjectionType};
+    let key = |name: &str, key_type| KeySchemaElement {
+        attribute_name: name.to_owned(),
+        key_type,
+    };
+    TableKeyInfo {
+        key_schema: vec![key("pk", KeyType::Hash), key("sk", KeyType::Range)],
+        local_secondary_indexes: vec![IndexInfo {
+            index_name: "lsi2".to_owned(),
+            index_id: "lsi2".to_owned(),
+            index_type: IndexType::Lsi,
+            key_schema: vec![key("pk", KeyType::Hash), key("lsi2sk", KeyType::Range)],
+            projection: Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            },
+        }],
+        ..TableKeyInfo::default()
+    }
+}
+
 #[test]
 fn a_path_into_a_key_among_the_other_conditions_names_the_sort_key_first() {
     let refusal = |condition: &str| {
-        condition_key_refusal(&where_of(condition), "pk", Some("sk"), &[])
-            .map(|m| m.strip_prefix(CONDITION_KEY_REFUSAL).unwrap().to_owned())
+        condition_key_refusal(&where_of(condition), &indexed_table(), &[]).map(|m| {
+            let key = m.strip_prefix(CONDITION_KEY_REFUSAL).map(str::to_owned);
+            key.unwrap_or(m)
+        })
     };
+    let index_key = format!(
+        "{}lsi2sk",
+        CONDITION_KEY_REFUSAL.replace("Key: ", "IndexKey: ")
+    );
     for (condition, want) in [
         ("pk = 'k' AND sk = 'b' AND NOT pk.c = 1", Some("pk")),
         ("pk = 'k' AND sk = 'b' AND (a = 1 OR pk.c = 1)", Some("pk")),
@@ -143,9 +174,28 @@ fn a_path_into_a_key_among_the_other_conditions_names_the_sort_key_first() {
             Some("pk"),
         ),
         ("pk = 'k' AND sk = 'b' AND NOT a.c = 1", None),
+        // A key of a secondary index, after the table's keys (measured
+        // 2026-12-15).
+        (
+            "pk = 'k' AND sk = 'b' AND lsi2sk.c = 1",
+            Some(index_key.as_str()),
+        ),
+        (
+            "pk = 'k' AND sk = 'b' AND NOT lsi2sk.c = 1",
+            Some(index_key.as_str()),
+        ),
+        (
+            "pk = 'k' AND sk = 'b' AND a = lsi2sk.c",
+            Some(index_key.as_str()),
+        ),
+        (
+            "pk = 'k' AND sk = 'b' AND lsi2sk.c = 1 AND NOT pk.c = 1",
+            Some("pk"),
+        ),
         // Not a pinned item: refused before.
         ("pk = 'k' AND NOT pk.c = 1", None),
         ("pk = 'k' AND sk = 'b' AND pk.c = 1", None),
+        ("pk = 'k' AND lsi2sk.c = 1", None),
     ] {
         assert_eq!(refusal(condition).as_deref(), want, "{condition}");
     }

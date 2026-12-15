@@ -436,8 +436,7 @@ pub const SCALAR_KEY_REFUSAL: &str = "Key attributes must be scalars; list rando
      allowed: Key ";
 
 /// The refusal of a path into a key attribute among the conditions a write
-/// checks against its item, before the key's name (see
-/// [`condition_key_path`]).
+/// checks against its item, before the key's name.
 pub use crate::expression::CONDITION_KEY_REFUSAL;
 
 /// The key attribute of a condition of a write's WHERE that tests a path
@@ -454,25 +453,17 @@ pub fn path_tested_against_values<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -
     roles::value_test_of_path_into_key(expr, keys)
 }
 
-/// The key attribute the refusal of a path into a key attribute among a
-/// write's other conditions names: the sort key when any of `conditions`
-/// reads a path into it, else the partition key when one reads a path into
-/// that (measured 2026-11-05: `NOT pk.c = 1 AND NOT sk.d = 1`, either way
-/// round, and `pk.c = sk.d` name sk; `pk.c = 1 OR sk = 'b'` names pk).
-/// These are the conditions [`path_tested_against_values`] does not take:
-/// OR, NOT, a function of the path, IS MISSING, IS NOT, and the path
-/// compared with another path.
+/// The attribute that each path of `conditions` into a map member or a list
+/// element starts at, in statement order: through OR, NOT, a function of the
+/// path, IS MISSING, IS NOT, and the path compared with another path, which
+/// are the conditions [`path_tested_against_values`] does not take.
 #[must_use]
-pub fn condition_key_path<'a>(conditions: &[&'a WhereExpr], keys: KeyNames<'_>) -> Option<&'a str> {
-    let mut named = Vec::new();
+pub fn where_path_roots<'a>(conditions: impl IntoIterator<Item = &'a WhereExpr>) -> Vec<String> {
+    let mut roots = Vec::new();
     for condition in conditions {
-        roles::keys_with_paths_into_them(condition, keys, &mut named);
+        roles::path_roots(condition, &mut roots);
     }
-    named
-        .iter()
-        .find(|name| keys.sort == Some(**name))
-        .or_else(|| named.first())
-        .copied()
+    roots.into_iter().map(str::to_owned).collect()
 }
 
 /// The refusal of a path into the key attribute `key`.

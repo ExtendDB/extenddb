@@ -19,7 +19,7 @@ use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{CompareOp, Operand, OrderBy, WhereExpr};
 use extenddb_core::partiql::plan::{
     Direction, KeyNames, KeyRead, SortCondition, WhereAnalysis, filter_key_refusal, read_order,
-    read_order_in, scalar_key_refusal,
+    read_order_in,
 };
 use extenddb_core::types::{AttributeValue, Item, KeySchemaElement, KeyType, TableKeyInfo};
 use extenddb_core::validation::validate_key_size_limits;
@@ -184,9 +184,10 @@ pub(in crate::partiql) const MAX_DECOMPOSED_READS: usize = 50;
 /// service does, in its order, before anything is read (measured 2026-11-03
 /// for a permitted caller):
 ///
-/// 1. a path into a key attribute ("Key attributes must be scalars"): on a
-///    table anywhere in the WHERE, on an index in the filter of a disjunct
-///    read by key;
+/// 1. a path into a key attribute of the target ("Key attributes must be
+///    scalars"), anywhere in the WHERE (measured 2026-12-15 on an index:
+///    `lsi1sk.leaf = 'x'` and `note = 'x' OR lsi1sk.leaf = 'x'` on an index
+///    keyed on lsi1sk);
 /// 2. an ORDER BY with no WHERE, then an ORDER BY term that is a path or
 ///    is not a key attribute (see `order::check_order_by_terms`);
 /// 3. the key values of each disjunct read by key, in statement order;
@@ -219,21 +220,10 @@ pub(super) fn check_keys(
     order: Option<&OrderBy>,
     keys: KeyNames<'_>,
     key_info: &TableKeyInfo,
-    table: bool,
     params: &[AttributeValue],
     value_of: &dyn Fn(&Operand) -> Option<AttributeValue>,
 ) -> Result<(), DynamoDbError> {
-    let path_into_key = analysis.and_then(|analysis| {
-        if table {
-            analysis.path_into_key_refusal(keys)
-        } else {
-            analysis
-                .reads()
-                .iter()
-                .find_map(|read| scalar_key_refusal(&read.filter, keys))
-        }
-    });
-    if let Some(message) = path_into_key {
+    if let Some(message) = analysis.and_then(|analysis| analysis.path_into_key_refusal(keys)) {
         return Err(DynamoDbError::ValidationException(message));
     }
     check_order_by_terms(order, analysis.is_some(), keys)?;
