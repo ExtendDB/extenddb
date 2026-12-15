@@ -4984,6 +4984,33 @@ fn an_sse_override_keeps_only_the_members_dynamodb_reads() {
     }
 }
 
+/// An object or array `SSESpecificationOverride` member value is refused
+/// before a `BillingModeOverride` outside its set. Measured on DynamoDB,
+/// us-east-1, 2026-12-15, twice each (live/r5/live.jsonl, R-bm rows):
+/// `SerializationException`, with the message for an object and no message
+/// for an array.
+#[test]
+fn an_sse_override_member_value_is_refused_before_the_billing_mode_override() {
+    const RAW: &str = "$serde_json::private::RawValue";
+    const OBJECT: &str = "Start of structure or map found where not expected";
+    for (sse, message) in [
+        (
+            format!(r#"{{"Enabled":true,"KMSMasterKeyId":{{"{RAW}":"x"}}}}"#),
+            OBJECT,
+        ),
+        (format!(r#"{{"Enabled":[{{"{RAW}":"x"}}]}}"#), ""),
+        (r#"{"Enabled":{"a":1}}"#.to_owned(), OBJECT),
+        (r#"{"Enabled":[1]}"#.to_owned(), ""),
+    ] {
+        let text = format!(r#"{{"BillingModeOverride":"NOPE","SSESpecificationOverride":{sse}}}"#);
+        let body = extenddb_core::plain_json::from_str(&text).unwrap();
+        match parse_restore_table_overrides(&body) {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, message, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn null_override_members_are_absent() {
     let body = restore_body(json!({

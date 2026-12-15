@@ -28,8 +28,18 @@ pub async fn handle_update_table(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
-    // Per-member enum validation precedes everything else, including the table
-    // lookup, matching the measured service ordering.
+    // An object or array as an SSESpecification member's value is refused
+    // before any other check, as CreateTable refuses it: the service answers
+    // it before an enum value outside its set, a StreamSpecification without
+    // StreamEnabled and a missing TableName (measured 2026-12-15, #2076).
+    if let Some(refusal) = body
+        .get("SSESpecification")
+        .and_then(extenddb_core::types::SseSpecification::refusal)
+    {
+        return Err(refusal);
+    }
+    // Per-member enum validation precedes the other checks, including the
+    // table lookup, matching the measured service ordering.
     crate::validate_enum_fields(
         &body,
         &[
@@ -50,15 +60,6 @@ pub async fn handle_update_table(
     let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
     let mut input: UpdateTableInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
-    // An object or array as an SSESpecification member's value is refused
-    // before the request is read further, as CreateTable refuses it (#2076).
-    if let Some(refusal) = input
-        .sse_specification
-        .as_ref()
-        .and_then(extenddb_core::types::SseSpecification::refusal)
-    {
-        return Err(refusal);
-    }
     enum_faults.check()?;
     input.resolve_table_throughput_mode();
 

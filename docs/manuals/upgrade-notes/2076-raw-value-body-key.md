@@ -28,6 +28,11 @@ UpdateTable refuses such an `SSESpecification` the same way and changes
 nothing, where earlier releases answered `ValidationException` for one alone
 and applied a `DeletionProtectionEnabled` beside it, with the same exception
 (measured 2026-12-15).
+The refusal comes before the request's other checks: beside a `BillingMode` or
+`TableThroughputMode` outside its set, a `StreamSpecification` without
+`StreamEnabled` or a `BillingModeOverride` outside its set, earlier releases
+answered `ValidationException` for that member when the value did not hold the
+key (measured 2026-12-15).
 A table's stored `SSESpecification` and a backup's copy of it are read back with
 every key a member.
 

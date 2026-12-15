@@ -1085,6 +1085,16 @@ fn validate_override_shape(overrides: &RestoreTableOverrides) -> Result<(), Dyna
 }
 
 fn parse_restore_table_overrides(body: &Value) -> Result<RestoreTableOverrides, DynamoDbError> {
+    // An object or array as an SSESpecificationOverride member's value is
+    // refused before the other override checks, as CreateTable and
+    // UpdateTable refuse it (measured 2026-12-15 beside a BillingModeOverride
+    // outside its set, #2076).
+    if let Some(refusal) = body
+        .get("SSESpecificationOverride")
+        .and_then(extenddb_core::types::SseSpecification::refusal)
+    {
+        return Err(refusal);
+    }
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {
@@ -1112,15 +1122,10 @@ fn parse_restore_table_overrides(body: &Value) -> Result<RestoreTableOverrides, 
         .map_err(crate::deserialize_error)?;
     let sse_specification = match field("SSESpecificationOverride") {
         None => None,
-        // An object or array member value is refused, and only the members
-        // DynamoDB reads are kept, so the restored table stores and reports
-        // what the service does (#2076).
-        Some(v @ Value::Object(_)) => {
-            if let Some(refusal) = extenddb_core::types::SseSpecification::refusal(&v) {
-                return Err(refusal);
-            }
-            Some(extenddb_core::types::SseSpecification::normalize(v))
-        }
+        // Only the members DynamoDB reads are kept, so the restored table
+        // stores and reports what the service does (#2076). An object or
+        // array member value was refused above.
+        Some(v @ Value::Object(_)) => Some(extenddb_core::types::SseSpecification::normalize(v)),
         Some(_) => {
             return Err(DynamoDbError::SerializationException(
                 "Start of structure or map found where not expected: SSESpecificationOverride"

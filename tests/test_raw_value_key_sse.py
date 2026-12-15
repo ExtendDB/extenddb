@@ -25,6 +25,12 @@ Amazon DynamoDB reads three members of an ``SSESpecification``, ``Enabled``,
 - UpdateTable refuses the same member values the same way, alone or beside
   ``DeletionProtectionEnabled``, and changes nothing: a table with deletion
   protection on keeps it (twice each, 2026-12-15).
+- CreateTable and UpdateTable refuse such a member value before the rest of
+  the request: beside a ``BillingMode`` or ``TableThroughputMode`` outside its
+  set, beside a ``StreamSpecification`` without ``StreamEnabled`` and with no
+  ``TableName``, the answer is the same ``SerializationException``. The
+  restore override is refused the same way beside a ``BillingModeOverride``
+  outside its set (twice each, 2026-12-15).
 
 Dual-target: runs against the service and against ExtendDB.
 """
@@ -64,6 +70,13 @@ UPDATE_REFUSED = {
     **REFUSED,
     "object-without-the-key": (json.dumps({"Enabled": {"a": 1}}), REFUSED["key-in-an-object"][1]),
     "array-without-the-key": (json.dumps({"Enabled": [1]}), None),
+}
+# The members beside the refused SSESpecification whose own fault DynamoDB
+# answers only after it, for CreateTable and UpdateTable.
+SECOND_FAULTS = {
+    "billing-mode": '"BillingMode":"NOPE",',
+    "stream-without-enabled": '"StreamSpecification":{"StreamViewType":"NEW_IMAGE"},',
+    "throughput-mode": '"TableThroughputMode":"NOPE",',
 }
 # (SSESpecificationOverride text, the SSEDescription status DynamoDB reports)
 OVERRIDES = {
@@ -216,3 +229,88 @@ def test_update_table_refuses_an_object_or_array_member_value(dynamodb_client):
             wait_for_active(client, name)
         finally:
             _cleanup(client, None, name)
+
+
+def _refused(reply: tuple[int, dict], message: str | None, *context) -> None:
+    status, answer = reply
+    assert (status, answer.get("__type", "").rpartition("#")[2]) == (
+        400,
+        "SerializationException",
+    ), (*context, answer)
+    assert answer.get("Message") == message, (*context, answer)
+
+
+@pytest.mark.parametrize("case", list(UPDATE_REFUSED))
+def test_create_table_refuses_the_member_value_before_the_other_checks(dynamodb_client, case):
+    client = dynamodb_client
+    sse, message = UPDATE_REFUSED[case]
+    name = f"extenddb-test-{uuid.uuid4().hex[:8]}"
+    definition = (
+        '"AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],'
+        '"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}]'
+    )
+    try:
+        for fault, member in SECOND_FAULTS.items():
+            billing = "" if fault == "billing-mode" else '"BillingMode":"PAY_PER_REQUEST",'
+            body = (
+                f'{{"TableName":{json.dumps(name)},{definition},{billing}{member}'
+                f'"SSESpecification":{sse}}}'
+            )
+            _refused(_post(client, "CreateTable", body.encode()), message, fault)
+        body = f'{{{definition},"BillingMode":"PAY_PER_REQUEST","SSESpecification":{sse}}}'
+        _refused(_post(client, "CreateTable", body.encode()), message, "no-table-name")
+        with pytest.raises(client.exceptions.ResourceNotFoundException):
+            client.describe_table(TableName=name)
+    finally:
+        _cleanup(client, None, name)
+
+
+def test_update_table_refuses_the_member_value_before_the_other_checks(dynamodb_client):
+    client = dynamodb_client
+    name = f"extenddb-test-{uuid.uuid4().hex[:8]}"
+    client.create_table(
+        TableName=name,
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        BillingMode="PAY_PER_REQUEST",
+        DeletionProtectionEnabled=True,
+    )
+    try:
+        wait_for_active(client, name)
+        for case, (sse, message) in UPDATE_REFUSED.items():
+            for fault, member in SECOND_FAULTS.items():
+                body = f'{{"TableName":{json.dumps(name)},{member}"SSESpecification":{sse}}}'
+                _refused(_post(client, "UpdateTable", body.encode()), message, case, fault)
+            body = f'{{"DeletionProtectionEnabled":false,"SSESpecification":{sse}}}'
+            _refused(_post(client, "UpdateTable", body.encode()), message, case, "no-table-name")
+        table = client.describe_table(TableName=name)["Table"]
+        assert table["DeletionProtectionEnabled"] is True, table
+        assert "StreamSpecification" not in table, table
+    finally:
+        try:
+            client.update_table(TableName=name, DeletionProtectionEnabled=False)
+            wait_for_active(client, name)
+        finally:
+            _cleanup(client, None, name)
+
+
+def test_the_override_member_value_is_refused_before_the_billing_mode_override(
+    dynamodb_client,
+):
+    client = dynamodb_client
+    name = f"extenddb-test-{uuid.uuid4().hex[:8]}"
+    backup = None
+    try:
+        _create_table(client, name, "{}")
+        wait_for_active(client, name)
+        backup = _create_backup(client, name)
+        for case, (sse, message) in UPDATE_REFUSED.items():
+            body = json.dumps(
+                {"TargetTableName": name + "-x", "BackupArn": backup, "BillingModeOverride": "NOPE"}
+            )
+            text = body[:-1] + f',"SSESpecificationOverride":{sse}}}'
+            _refused(_post(client, "RestoreTableFromBackup", text.encode()), message, case)
+        with pytest.raises(client.exceptions.ResourceNotFoundException):
+            client.describe_table(TableName=name + "-x")
+    finally:
+        _cleanup(client, backup, name + "-x", name)
