@@ -20,8 +20,8 @@
 //! by the session's access key, and checks that each read returns that
 //! session's own policy and tags, and an issue time (`created_at`) inside the
 //! window of the session's `store_session` call: from `CLOCK_MARGIN` before
-//! the call started, rounded down to the whole second (the Cassandra store
-//! reads an issue time in whole seconds), to `CLOCK_MARGIN` after the call
+//! the call started, rounded down to the whole second (so that a store may
+//! read an issue time in whole seconds), to `CLOCK_MARGIN` after the call
 //! returned. Before it reads, it checks that the later session of each name
 //! started at least `BETWEEN_SESSIONS` after the earlier one's call returned:
 //! without that pause, a store that answers the time of the read, or the
@@ -77,9 +77,9 @@ const CLOCK_MARGIN: Duration = Duration::from_millis(100);
 /// `store_session` call returned. The earlier session of each name is then
 /// read at least this long after its call returned, so a store that answers
 /// the time of the read for the issue time fails the check, even one that
-/// reads an issue time in whole seconds, as the Cassandra store does, on a
-/// clock up to [`CLOCK_MARGIN`] behind. So does a store that answers the
-/// issue time of the other session of the name.
+/// reads an issue time in whole seconds on a clock up to [`CLOCK_MARGIN`]
+/// behind. So does a store that answers the issue time of the other session
+/// of the name.
 const BETWEEN_SESSIONS: Duration = Duration::from_secs(1)
     .saturating_add(CLOCK_MARGIN)
     .saturating_add(CLOCK_MARGIN);
@@ -275,7 +275,6 @@ impl Window {
     fn around(started: OffsetDateTime, returned: OffsetDateTime) -> Self {
         let earliest = started - CLOCK_MARGIN;
         Self {
-            // The Cassandra store reads an issue time in whole seconds.
             from: earliest.replace_nanosecond(0).unwrap_or(earliest),
             until: returned + CLOCK_MARGIN,
         }

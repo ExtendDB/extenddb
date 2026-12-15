@@ -671,7 +671,9 @@ where
 
 /// Convert a Cassandra timestamp (milliseconds since Unix epoch) to [`time::OffsetDateTime`].
 ///
-/// Cassandra stores timestamps as milliseconds; this divides by 1000 before converting.
+/// It keeps the milliseconds. A user's or role's creation time is an input to
+/// its `aws:userid`, and in whole seconds a principal deleted and created again
+/// in the same second kept its id (#1831).
 ///
 /// # Errors
 /// Returns an error if the timestamp value is out of range.
@@ -679,7 +681,7 @@ pub fn timestamp_to_datetime<E: FromDbError>(
     millis: i64,
     context: &str,
 ) -> Result<time::OffsetDateTime, E> {
-    time::OffsetDateTime::from_unix_timestamp(millis / 1000).map_err(|e| {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).map_err(|e| {
         tracing::error!("{context} convert timestamp {millis}: {e}");
         E::db_error("Database error".to_owned())
     })
@@ -1152,6 +1154,19 @@ mod tests {
             let found = matches!(mapped, StorageError::Transient(_));
             assert_eq!(found, transient, "{kind:?}: {error}");
         }
+    }
+
+    #[test]
+    fn a_timestamp_keeps_its_milliseconds() {
+        let read = super::timestamp_to_datetime::<extenddb_storage::management_store::OpError>(
+            1_765_316_646_123,
+            "test",
+        )
+        .expect("a time in range");
+        assert_eq!(
+            (read.unix_timestamp(), read.millisecond()),
+            (1_765_316_646, 123)
+        );
     }
 
     #[test]
