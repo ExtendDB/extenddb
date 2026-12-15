@@ -68,6 +68,9 @@ mod large_item_delete_outcomes;
 #[path = "direct/large_item_deletes.rs"]
 mod large_item_deletes;
 #[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_dropped_split.rs"]
+mod large_item_dropped_split;
+#[cfg(feature = "test-hooks")]
 #[path = "direct/large_item_fence_race.rs"]
 mod large_item_fence_race;
 #[cfg(feature = "test-hooks")]

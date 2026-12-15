@@ -302,9 +302,7 @@ impl CassandraEngine {
             }
             .delete_base_row(row, &mut base);
             if base.bytes() + sized.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {
-                let times = self
-                    .claimed_row_times(row, held.claim(), timestamp)
-                    .await?;
+                let times = self.claimed_row_times(row, held.claim(), timestamp).await?;
                 let (units, enqueued) = self
                     .effects_of(effects, false, QueueRead::AfterHold)
                     .await?;
@@ -340,8 +338,10 @@ impl CassandraEngine {
             ClaimedPlan::Held(units, stamps) => {
                 let steps = self.held_delete_steps(row, units, after, stamps);
                 let (engine, keyspace) = (self.clone(), row.keyspace.to_owned());
-                held.commit_held(async move { engine.run_sequence(&keyspace, steps, "delete").await })
-                    .await?;
+                held.commit_held(
+                    async move { engine.run_sequence(&keyspace, steps, "delete").await },
+                )
+                .await?;
             }
         }
         Ok(enqueued)

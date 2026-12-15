@@ -27,13 +27,13 @@ use crate::large_item_support::{
     Shape, assert_deleted, create, future_expiry, query_index, s, sized_item, stream_capture,
 };
 
-/// A TTL table with a synchronous GSI on `g`, an LSI that projects every
-/// attribute and a stream.
 /// `lead` in microseconds, as the lead hook takes it.
 fn micros(lead: Duration) -> i64 {
     i64::try_from(lead.as_micros()).unwrap()
 }
 
+/// A TTL table with a synchronous GSI on `g`, an LSI that projects every
+/// attribute and a stream.
 fn ttl_table() -> Shape {
     Shape {
         gsi: true,

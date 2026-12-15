@@ -382,9 +382,11 @@ impl CassandraEngine {
     /// write (`test_hooks::before_stream_record_batch`). The record's number
     /// stays held until that batch returns, whether it stored the record or
     /// failed, so a reader never moves past a number whose record can still
-    /// be stored. When the number is held, the batches run in a task that
-    /// owns it: a caller dropped while they run (a client that disconnects)
-    /// does not release the number, and the batches still run.
+    /// be stored. When there is more than one batch, or the number is held,
+    /// the batches run in a task of their own: a caller dropped while they
+    /// run (a client that disconnects) neither stops them part way, which
+    /// would leave the item without some of its index rows or its record,
+    /// nor releases the number.
     async fn run_batches(
         &self,
         keyspace: &str,
@@ -393,9 +395,10 @@ impl CassandraEngine {
         hooks: Hooks,
         context: &str,
     ) -> Result<(), StorageError> {
-        let held = record
-            .as_ref()
-            .is_some_and(|record| record.unstored.is_some());
+        let owned = batches.len() > 1
+            || record
+                .as_ref()
+                .is_some_and(|record| record.unstored.is_some());
         let run = run_batches(
             self.session_arc(),
             keyspace.to_owned(),
@@ -404,7 +407,7 @@ impl CassandraEngine {
             hooks,
             context.to_owned(),
         );
-        if !held {
+        if !owned {
             return run.await;
         }
         tokio::spawn(run)
@@ -422,7 +425,7 @@ struct Hooks {
 }
 
 /// The batches of [`CassandraEngine::run_batches`], on a task of their own when
-/// they hold a stream record's number.
+/// there is more than one or they hold a stream record's number.
 async fn run_batches(
     session: std::sync::Arc<crate::cassandra_util::CassandraSession>,
     keyspace: String,

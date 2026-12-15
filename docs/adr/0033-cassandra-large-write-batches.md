@@ -111,9 +111,14 @@ The paths that go through the units, and their order past the budget:
   is sent as one batch whatever its size.
 - On every path that writes a stream record, the record's sequence number
   stays held (ADR-0018, #660) until the batch that stores the record returns,
-  whether that batch stored it or failed. While a request holds a number its
-  batches run in a task that owns it, so a request dropped part way leaves the
-  number held and its batches still run. The TTL sweep keeps its REMOVE
+  whether that batch stored it or failed.
+- When a write or delete runs more than one batch, or holds a stream record's
+  number, its batches run in a task of their own, which the request awaits.
+  A request dropped part way, as when its client disconnects, leaves its
+  remaining batches running and the number held until the record's batch
+  returns. The steps a put or update takes after its batches (its claim's
+  release, a repair marker's hand over) do not run once it is dropped; a
+  claimed delete runs its batches and the end of its claim in one such task. The TTL sweep keeps its REMOVE
   record's number as ADR-0018 describes.
 - **The TTL sweep's effects** (index tombstones, queue rows, the REMOVE record,
   replayed at the recorded delete timestamp), and its restore of a surviving
