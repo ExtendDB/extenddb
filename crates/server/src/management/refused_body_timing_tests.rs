@@ -4,8 +4,9 @@
 //! How long a refused request waits for its body. A route without a body
 //! answers at once and does not read the body. A route that takes a body
 //! reads a body that arrives and keeps the connection; a body announced and
-//! not sent, or one still arriving after a second, is answered within two
-//! seconds with `Connection: close`.
+//! not sent is answered once no frame arrives for 100 ms, and one still
+//! arriving after a second is answered then, both within two seconds and
+//! with `Connection: close`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -107,7 +108,8 @@ async fn a_route_without_a_body_answers_at_once() {
 }
 
 /// A body route whose body is announced and not sent answers within two
-/// seconds and closes the connection.
+/// seconds and closes the connection. It is answered once no frame arrives
+/// for 100 ms, before the 1 s bound of a body that keeps arriving.
 #[tokio::test]
 async fn a_body_that_is_not_sent_is_answered_within_two_seconds_and_closes() {
     let f = Fixture::new().await;
@@ -120,7 +122,11 @@ async fn a_body_that_is_not_sent_is_answered_within_two_seconds_and_closes() {
     )
     .await;
     assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
-    assert!(answer.took < Duration::from_secs(2), "{:?}", answer.took);
+    assert!(
+        answer.took < Duration::from_millis(900),
+        "{:?}",
+        answer.took
+    );
     assert_eq!(answer.connection.as_deref(), Some("close"));
 }
 
