@@ -158,15 +158,32 @@ pub fn parse_for_execute_statement(
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, inline))
 }
 
-/// The number sets the statement `input` writes, in the order written, each
-/// with whether the set is inside the WHERE condition, its path inside its
-/// value and its members' texts in the order written. A statement that does not parse has none.
-pub(crate) fn written_number_sets(input: &str) -> Vec<(bool, String, Vec<String>)> {
-    let sets = std::sync::Mutex::new(Vec::new());
+/// A map or a set the statement writes, as written: whether it is inside the
+/// WHERE condition, its path inside its value, and its member names or texts
+/// in the order written (a set's with a repeated member kept). The literal
+/// holds them sorted and without a repeat.
+pub(crate) enum Shape {
+    Map {
+        in_where: bool,
+        path: String,
+        names: Vec<String>,
+    },
+    Set {
+        in_where: bool,
+        path: String,
+        texts: Vec<String>,
+    },
+}
+
+/// The maps of two or more members and the sets the statement `input`
+/// writes, in the order their closing brace or bracket is read. A statement
+/// that does not parse has none.
+pub(crate) fn written_shapes(input: &str) -> Vec<Shape> {
+    let shapes = std::sync::Mutex::new(Vec::new());
     let _ = limits::parse_on_a_fitting_stack(|inline| {
-        parse_attempt_into(input, None, false, inline, &sets)
+        parse_attempt_into(input, None, false, inline, &shapes)
     });
-    sets.into_inner().unwrap_or_default()
+    shapes.into_inner().unwrap_or_default()
 }
 
 /// [`parse`] with the full caps on the calling thread, for the tests that
@@ -195,14 +212,14 @@ fn parse_attempt(
     )
 }
 
-/// [`parse_attempt`] that also leaves the number sets the statement wrote in
-/// `sets` (see [`written_number_sets`]).
+/// [`parse_attempt`] that also leaves the shapes the statement wrote in
+/// `shapes` (see [`written_shapes`]).
 fn parse_attempt_into(
     input: &str,
     parameters: Option<&[AttributeValue]>,
     refuse_exists: bool,
     inline: bool,
-    sets: &std::sync::Mutex<Vec<(bool, String, Vec<String>)>>,
+    shapes: &std::sync::Mutex<Vec<Shape>>,
 ) -> Option<PResult<Statement>> {
     // A lexing failure carries nothing after the prefix (see the lexer).
     let Ok(tokens) = lex(input) else {
@@ -244,7 +261,7 @@ fn parse_attempt_into(
         operator_refusals: 0,
         brackets: Brackets::Refused,
         bracket_groups: None,
-        number_sets: Vec::new(),
+        shapes: Vec::new(),
     };
     p.refuse_exists = refuse_exists && p.at_exists_statement();
 
@@ -258,9 +275,9 @@ fn parse_attempt_into(
     if p.nesting.out_of_budget {
         return None;
     }
-    *sets
+    *shapes
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut p.number_sets);
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut p.shapes);
     // The service reads the whole statement before it checks what the
     // statement names, so a syntax error anywhere wins over an alias, an
     // empty table name or a refused FROM path, and those win over the checks
@@ -346,9 +363,8 @@ struct Parser {
     /// what encloses the condition being read (see
     /// [`Parser::negated_predicate`]).
     bracket_groups: Option<usize>,
-    /// The number sets read so far: whether each is in the WHERE condition and
-    /// its members' texts in the order written.
-    number_sets: Vec<(bool, String, Vec<String>)>,
+    /// The maps and sets read so far, as written (see [`Shape`]).
+    shapes: Vec<Shape>,
 }
 
 impl Parser {

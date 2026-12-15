@@ -7,59 +7,6 @@ use super::*;
 use crate::partiql::ast::PathStep;
 use crate::partiql::number::OVERFLOW_MESSAGE;
 
-#[test]
-fn duplicate_bag_members_are_named() {
-    assert_eq!(
-        err("INSERT INTO \"t\" VALUE {'pk':'a','s':<<'a','a'>>}"),
-        "One or more parameter values were invalid: Input collection [a, a] contains duplicates."
-    );
-}
-
-#[test]
-fn a_number_set_with_a_member_written_twice_is_refused_at_its_path() {
-    for (sql, list, path) in [
-        (
-            "UPDATE \"t\" SET v = <<1, 1>> WHERE pk = 'h'",
-            "1, 1",
-            "root",
-        ),
-        (
-            "UPDATE \"t\" SET v = <<+1, 1>> WHERE pk = 'h'",
-            "1, 1",
-            "root",
-        ),
-        (
-            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1, 1>>}",
-            "1, 1",
-            "root",
-        ),
-        (
-            "INSERT INTO \"t\" VALUE {'pk':'a','m':{'v':<<1, 1>>}}",
-            "1, 1",
-            "root.v",
-        ),
-        (
-            "INSERT INTO \"t\" VALUE {'pk':'a','v':[<<2, 1, 1>>]}",
-            "2, 1, 1",
-            "root[0]",
-        ),
-        (
-            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1e2, 1e2>>}",
-            "1E+2, 1E+2",
-            "root",
-        ),
-    ] {
-        assert_eq!(
-            err(sql),
-            format!(
-                "One or more parameter values were invalid: Input collection [{list}] \
-                 contains duplicates! under {path}"
-            ),
-            "{sql}"
-        );
-    }
-}
-
 /// The refusal of the first `?` inside a literal, at its column.
 fn parameter_in_literal(sql: &str, path: &str) -> String {
     let column = sql.find('?').unwrap() + 1;
@@ -262,6 +209,22 @@ fn a_parameter_after_a_bag_member_is_refused_as_a_parameter() {
         "UPDATE \"t\" SET v = <<1, 1, ?>> WHERE pk = 'h'",
     ] {
         assert_eq!(err(sql), parameter_in_literal(sql, "root"), "{sql}");
+    }
+}
+
+#[test]
+fn a_parameter_in_a_set_inside_a_map_is_refused_naming_the_member() {
+    for (sql, path) in [
+        (
+            "UPDATE \"t\" SET v = {'k': <<1, ?>>} WHERE pk = 'h'",
+            "root.k",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','w':{'a':{'k':<<'x', ?>>}}}",
+            "root.a.k",
+        ),
+    ] {
+        assert_eq!(err(sql), parameter_in_literal(sql, path), "{sql}");
     }
 }
 

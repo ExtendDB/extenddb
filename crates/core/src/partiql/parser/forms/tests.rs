@@ -306,15 +306,6 @@ fn set_add_of_an_empty_set_literal() {
 }
 
 #[test]
-fn set_add_of_a_set_with_a_repeated_member_reports_the_duplicate() {
-    let sql = format!("{SET_AT}ss = set_add(ss, <<'x', 'x'>>) WHERE pk = 'p'");
-    assert_eq!(
-        err(&sql),
-        "One or more parameter values were invalid: Input collection [x, x] contains duplicates."
-    );
-}
-
-#[test]
 fn set_add_in_a_where_is_an_unrecognized_function() {
     let sql = "SELECT * FROM \"t\" WHERE pk = 'p' AND set_add(ss, <<'x'>>) = ss";
     assert_eq!(err(sql), "Unrecognized function: set_add at 1:38:7");

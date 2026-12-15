@@ -32,18 +32,21 @@
 //! the bag, `SET a = 'x' + 1e126` and `SET a = 'x' + 1, b = 1e126` for the
 //! number). The translation of the statement checks it.
 //!
-//! A map literal holds its members in name order, not in the order they are
-//! written, so where two members of one map both have a problem the one
-//! reported can differ from the service's. A refusal of a number set that
-//! repeats a value names the first such set of the clause (WHERE, or the
-//! written values) as written, and lists its members in the order written.
+//! The service reads a map's members, and a set's members, in the order they
+//! are written, and a set written with a member twice is refused where the
+//! walk meets it, not as the statement is read. The literal holds a map's
+//! members in name order and a set's without a repeat, so the walk takes the
+//! order and the repeats from the shapes the parser noted (see
+//! [`written_shapes`]). A refusal of a set that repeats a value lists its
+//! members in the order written.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::ast::{Operand, SetAction, SetMembersAction, Statement, UpdateStatement, WhereExpr};
 use super::lexer::{Token, TokenKind, lex};
 use super::number::literal_number_refusal;
-use super::parser::written_number_sets;
+use super::parser::{Shape, written_shapes};
 use crate::types::AttributeValue;
 use crate::validation::number::validate_and_normalize_number;
 
@@ -101,6 +104,7 @@ pub fn check_condition_values_in(stmt: &Statement, source: &str) -> Result<(), S
             Written {
                 source,
                 in_where: true,
+                shapes: &OnceCell::new(),
             },
         ),
         None => Ok(()),
@@ -115,12 +119,14 @@ pub fn check_condition_values_in(stmt: &Statement, source: &str) -> Result<(), S
 ///
 /// Returns the service's message for the first problem.
 pub fn check_written_values(stmt: &Statement, source: &str) -> Result<(), String> {
+    let shapes = OnceCell::new();
     match stmt {
         // A call as an INSERT value is refused by the parser.
         Statement::Insert(insert) => {
             let sets = Written {
                 source,
                 in_where: false,
+                shapes: &shapes,
             };
             insert
                 .value
@@ -132,6 +138,7 @@ pub fn check_written_values(stmt: &Statement, source: &str) -> Result<(), String
             let sets = Written {
                 source,
                 in_where: false,
+                shapes: &shapes,
             };
             let mut walk = SetWalk {
                 tokens: &tokens,
@@ -179,12 +186,77 @@ fn condition(expr: &WhereExpr, sets: Written) -> Result<(), String> {
     }
 }
 
-/// Where a refused number set is read from: the statement's text, and whether
-/// the literal is in its WHERE condition.
+/// Where the order of a literal's members is read from: the statement's text
+/// (its shapes are read once, when a walk first needs them), and whether the
+/// literal is in its WHERE condition.
 #[derive(Clone, Copy)]
 struct Written<'a> {
     source: &'a str,
     in_where: bool,
+    shapes: &'a OnceCell<Vec<Shape>>,
+}
+
+impl Written<'_> {
+    fn shapes(&self) -> &[Shape] {
+        self.shapes.get_or_init(|| written_shapes(self.source))
+    }
+
+    /// The names of the map at `path` with these members, in the order
+    /// written, or in name order when the text does not say. shortcut: two
+    /// maps of one clause at one path with the same names are taken as the
+    /// first one written; carry the order in the literal if that is measured
+    /// to matter.
+    fn names<'m>(
+        &self,
+        members: &'m BTreeMap<String, AttributeValue>,
+        path: &str,
+    ) -> Vec<&'m String> {
+        self.shapes()
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Map {
+                    in_where,
+                    path: at,
+                    names,
+                } if *in_where == self.in_where
+                    && at == path
+                    && names.len() == members.len()
+                    && names.iter().all(|name| members.contains_key(name)) =>
+                {
+                    Some(
+                        names
+                            .iter()
+                            .filter_map(|name| members.get_key_value(name))
+                            .map(|(k, _)| k)
+                            .collect(),
+                    )
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| members.keys().collect())
+    }
+
+    /// The texts of a set at `path` with these members that writes a value
+    /// twice, in the order written, when one does. shortcut: a set written
+    /// without a repeat shares its members with one that has a repeat only
+    /// when both are in one clause at one path; the statement is refused
+    /// either way, naming the one with the repeat.
+    fn repeated(&self, members: &BTreeSet<&String>, path: &str) -> Option<&[String]> {
+        self.shapes().iter().find_map(|shape| match shape {
+            Shape::Set {
+                in_where,
+                path: at,
+                texts,
+            } if *in_where == self.in_where
+                && at == path
+                && texts.iter().collect::<BTreeSet<_>>() == *members
+                && has_equal_values(texts.iter()) =>
+            {
+                Some(texts.as_slice())
+            }
+            _ => None,
+        })
+    }
 }
 
 /// The literals of an operand outside a SET value, where the parser has
@@ -211,6 +283,10 @@ fn literal(value: &AttributeValue, path: &mut String, sets: Written) -> Result<(
             number_set(members, path, sets)
         }
         AttributeValue::SS(members) if members.is_empty() => Err(EMPTY_BAG.to_owned()),
+        AttributeValue::SS(members) => match sets.repeated(&members.iter().collect(), path) {
+            Some(texts) => Err(duplicate_bag_message(texts)),
+            None => Ok(()),
+        },
         AttributeValue::L(items) => {
             for (index, item) in items.iter().enumerate() {
                 let len = path.len();
@@ -221,11 +297,11 @@ fn literal(value: &AttributeValue, path: &mut String, sets: Written) -> Result<(
             Ok(())
         }
         AttributeValue::M(members) => {
-            for (name, member) in members {
+            for name in sets.names(members, path) {
                 let len = path.len();
                 path.push('.');
                 path.push_str(name);
-                literal(member, path, sets)?;
+                literal(&members[name], path, sets)?;
                 path.truncate(len);
             }
             Ok(())
@@ -243,35 +319,34 @@ fn number(text: &str, path: &str) -> Result<(), String> {
     }
 }
 
-/// Refuse a number set two of whose members have one value, listing the
-/// members as decimals (see [`decimal_text`]) in the order they are written
-/// (see [`written_number_sets`]) and naming the set's path
-/// (measured 2026-11-06: `<<1, 1.0>>` is "One or more parameter values were
-/// invalid: Input collection [1, 1.0] contains duplicates! under root", in
-/// a map member `root.x`, in a list `root[0]`, also in a set_add, in an IN
-/// list and in a call's argument).
+/// Refuse a number set that writes a value twice, listing the members as
+/// decimals (see [`decimal_text`]) in the order they are written (measured
+/// 2026-11-06: `<<1, 1.0>>` is "One or more parameter values were invalid:
+/// Input collection [1, 1.0] contains duplicates! under root", in a map
+/// member `root.x`, in a list `root[0]`, also in a set_add, in an IN list and
+/// in a call's argument; 2026-12-07: `<<1, 1>>` and `<<+1, 1>>`).
 fn number_set(members: &BTreeSet<String>, path: &str, sets: Written) -> Result<(), String> {
-    if !has_equal_values(members.iter()) {
-        return Ok(());
-    }
-    // The service reads a map's members in the order written, and this walk
-    // meets them in name order, so the set refused is the first one of the
-    // clause, as written, that repeats a value (measured 2026-12-08: `{'z':
-    // <<1.0, 1>>, 'a': <<1, 1.0>>}` is refused under `root.z`).
-    let (path, listed) = written_number_sets(sets.source)
-        .into_iter()
-        .filter(|(in_where, ..)| *in_where == sets.in_where)
-        .find(|(.., texts)| has_equal_values(texts.iter()))
-        .map_or_else(
-            || (path.to_owned(), members.iter().cloned().collect()),
-            |(_, written_path, texts)| (written_path, texts),
-        );
-    let listed: Vec<String> = listed.iter().map(|text| decimal_text(text)).collect();
+    let texts = match sets.repeated(&members.iter().collect(), path) {
+        Some(texts) => texts.to_vec(),
+        // No text to read the order from, as in the stack depth tests.
+        None if has_equal_values(members.iter()) => members.iter().cloned().collect(),
+        None => return Ok(()),
+    };
+    let listed: Vec<String> = texts.iter().map(|text| decimal_text(text)).collect();
     Err(format!(
         "One or more parameter values were invalid: Input collection [{}] contains duplicates! \
          under {path}",
         listed.join(", ")
     ))
+}
+
+/// The refusal of a string set with a member written twice, which echoes the
+/// whole collection in the order written.
+fn duplicate_bag_message(members: &[String]) -> String {
+    format!(
+        "One or more parameter values were invalid: Input collection [{}] contains duplicates.",
+        members.join(", ")
+    )
 }
 
 /// Whether two of the number texts read as one value.
