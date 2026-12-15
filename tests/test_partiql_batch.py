@@ -1487,10 +1487,20 @@ def test_an_order_by_with_no_where_is_refused_for_it(dynamodb_client, gtable, se
 
 
 @pytest.mark.parametrize("write_first", [False, True])
-def test_an_order_by_with_no_where_does_not_count_as_a_read(dynamodb_client, gtable, write_first):
+@pytest.mark.parametrize(
+    "order_by",
+    [
+        "SELECT * FROM {t} ORDER BY pk",
+        'SELECT * FROM {t}."gsi" ORDER BY g',
+        'SELECT * FROM {t}."gsi" ORDER BY pk',
+    ],
+)
+def test_an_order_by_with_no_where_does_not_count_as_a_read(
+    dynamodb_client, gtable, write_first, order_by
+):
     """Measured 2026-12-15 (#1696): a write beside it runs; the batch is not refused as mixed."""
     name = f"ob-{uuid.uuid4().hex[:8]}"
-    select = {"Statement": _sql("SELECT * FROM {t} ORDER BY pk", gtable)}
+    select = {"Statement": _sql(order_by, gtable)}
     insert = {
         "Statement": _sql("INSERT INTO {t} VALUE {{'pk':'{k}','sk':'b'}}", gtable, k=name)
     }
