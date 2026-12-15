@@ -20,6 +20,10 @@ times):
   GetItem, Query (on the table and on a global secondary index), Scan,
   BatchGetItem, TransactGetItems, TransactWriteItems, the ``ReturnValues`` of
   UpdateItem and DeleteItem, and the images of a stream record.
+- Such an item is copied by CreateBackup and RestoreTableFromBackup: the
+  restored table returns it as written to a consistent GetItem and to a
+  PartiQL SELECT (measured 2026-12-15, two on-demand backups of a one-item
+  table).
 - A ``Key``, an ``Item`` or an ``ExpressionAttributeValues`` whose only member
   is the key with a string value is refused as the same map with any other
   member name is (``SerializationException``), and so is an attribute value
