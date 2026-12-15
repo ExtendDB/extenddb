@@ -318,6 +318,12 @@ fn fill(head: &str, open: &str, inner: &str, close: &str, tail: &str) -> String 
     )
 }
 
+/// Trailing spaces up to the length limit.
+fn pad(sql: String) -> String {
+    let spaces = MAX_STATEMENT_LENGTH - sql.len();
+    sql + &" ".repeat(spaces)
+}
+
 /// What a statement is answered: `Ok(())` when it parses, else the message.
 fn answer(sql: &str) -> Result<(), String> {
     parse(sql).map(|_| ()).map_err(|e| e.message)
@@ -349,6 +355,14 @@ fn nesting_forms() -> Vec<(&'static str, String, Result<(), String>)> {
         fill(&format!("UPDATE \"t\" SET {head}"), open, inner, close, KEY)
     };
     vec![
+        (
+            "IS TIMESTAMP arguments",
+            // Padded: the 16-byte unit leaves a gap below the length limit.
+            pad(keyed("", "x IS TIMESTAMP(", "1", ")", "")),
+            Err(format!(
+                "{WF}is type argument timestamp must have arity of 0..0"
+            )),
+        ),
         (
             "brackets",
             keyed("m[", "k[", "k", "]", "] = 1"),
