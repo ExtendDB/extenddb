@@ -342,6 +342,10 @@ async fn check_read(
             names_table: false,
         })
     };
+    // An ORDER BY with no WHERE is refused for that, not for the key (measured
+    // 2026-12-08 on a table and an index). It is a per-statement error that
+    // does not count as a read: a write beside it runs.
+    let order_by_without_where = select.order_by.is_some() && select.where_clause.is_none();
     // An unknown table is a per-statement ResourceNotFound (the call stays 200).
     let Some(key_info) = key_info else {
         return untranslated(DynamoDbError::ResourceNotFoundException(String::new()));
@@ -382,6 +386,11 @@ async fn check_read(
                 }
             }
         }
+        if order_by_without_where {
+            return untranslated(DynamoDbError::ValidationException(
+                ORDER_BY_WITHOUT_WHERE.to_owned(),
+            ));
+        }
         return primary_key_required();
     }
 
@@ -398,13 +407,10 @@ async fn check_read(
         ));
     };
 
-    // An ORDER BY with no WHERE is refused for that, not for the key (measured
-    // 2026-12-08 on a table; an index and a WHERE with an ORDER BY are not).
-    if select.order_by.is_some() && select.where_clause.is_none() {
-        return Ok(Translation::Refused {
-            error: DynamoDbError::ValidationException(ORDER_BY_WITHOUT_WHERE.to_owned()),
-            names_table: false,
-        });
+    if order_by_without_where {
+        return untranslated(DynamoDbError::ValidationException(
+            ORDER_BY_WITHOUT_WHERE.to_owned(),
+        ));
     }
     // A batch SELECT must be a full-primary-key point read; a partial key is a
     // per-statement ValidationError.
