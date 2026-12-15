@@ -7,7 +7,7 @@
 use super::super::ast::Expr;
 use super::super::kind::ExpressionKind;
 use super::super::resolver::{
-    ExpressionMaps, attribute_type_code, validate_ordering_operand_types,
+    ANY_TYPE, ExpressionMaps, attribute_type_code, validate_ordering_operand_types,
 };
 use super::check_condition_call_name;
 use super::errors::{
@@ -133,22 +133,35 @@ fn walk_condition_function(
             Expr::Placeholder(p) => maps.values.get(p),
             _ => None,
         },
+        Some(&|arg| operand_code(arg, maps)),
     )
 }
 
 /// The checks on the operands of a condition function call: the operand
 /// count, the document path of `attribute_exists` and `attribute_not_exists`,
-/// and the type of the second operand of `begins_with` and `attribute_type`
-/// and the type name `attribute_type` takes. `is_path` tells whether an
-/// operand is a document path, and `value` gives the value of an operand
-/// that has one. The `PartiQL` parser makes the same checks on a call taken
-/// as an operand (see `Parser::refuse_repeated_first_operand`).
+/// the operand types of `begins_with` and `attribute_type`, and the type name
+/// `attribute_type` takes. `is_path` tells whether an operand is a document
+/// path, and `value` gives the value of an operand that has one.
+///
+/// `known_type` gives the type of an operand whose type is known before the
+/// item is read (see `operand_code`). With it, `begins_with` refuses the
+/// first such operand that is not S or B, the first operand first, and
+/// `attribute_type` refuses a second operand that has no value (measured
+/// 2026-12-12 in a `ConditionExpression` and a `FilterExpression`). Without
+/// it, only the value of the second operand is checked for its type. The
+/// `PartiQL` parser makes the checks without it on a call taken as an operand
+/// or a `begins_with` or `attribute_type` predicate (see
+/// `Parser::refuse_repeated_first_operand`). So the parse keeps a repeat
+/// written after `begins_with(1, c)`, where the service refuses the number
+/// first (#2164). The semantic pass of the condition a statement is
+/// translated into makes the checks with it.
 pub(crate) fn check_call_operands<'a, T>(
     name: &str,
     args: &'a [T],
     kind: ExpressionKind,
     is_path: impl Fn(&T) -> bool,
     value: impl Fn(&'a T) -> Option<&'a AttributeValue>,
+    known_type: Option<&dyn Fn(&'a T) -> Option<&'static str>>,
 ) -> Result<(), DynamoDbError> {
     let expected = match name {
         "attribute_exists" | "attribute_not_exists" | "size" => 1,
@@ -159,6 +172,20 @@ pub(crate) fn check_call_operands<'a, T>(
     }
     if matches!(name, "attribute_exists" | "attribute_not_exists") && !is_path(&args[0]) {
         return Err(requires_document_path(kind, name));
+    }
+    if let Some(known_type) = known_type {
+        if name == "begins_with"
+            && let Some(code) = args
+                .iter()
+                .filter_map(known_type)
+                .find(|code| !matches!(*code, "S" | "B"))
+        {
+            return Err(operand_type_err(kind, name, code));
+        }
+        if name == "attribute_type" && value(&args[1]).is_none() {
+            let code = known_type(&args[1]).unwrap_or(ANY_TYPE);
+            return Err(operand_type_err(kind, name, code));
+        }
     }
     match (name, args.get(1).and_then(value)) {
         ("begins_with", Some(AttributeValue::S(_) | AttributeValue::B(_))) => Ok(()),
@@ -179,5 +206,16 @@ pub(crate) fn check_call_operands<'a, T>(
             Err(operand_type_err(kind, name, attribute_type_code(other)))
         }
         _ => Ok(()),
+    }
+}
+
+/// The type code of an operand whose type is known before the item is read:
+/// a `:value`'s own type, and `N` for a call, which can only be `size` once
+/// the operands are walked. A document path may hold any type.
+fn operand_code(arg: &Expr, maps: &ExpressionMaps) -> Option<&'static str> {
+    match arg {
+        Expr::Placeholder(p) => maps.values.get(p).map(attribute_type_code),
+        Expr::Function { .. } => Some("N"),
+        _ => None,
     }
 }

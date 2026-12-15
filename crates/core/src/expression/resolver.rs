@@ -564,6 +564,11 @@ pub fn attribute_type_code(val: &AttributeValue) -> &'static str {
     }
 }
 
+/// The type of every attribute a path may name, as the service lists it in a
+/// `ConditionExpression`, `FilterExpression` or `SearchConditionExpression` refusal.
+pub(crate) const ANY_TYPE: &str = "{S,SS,N,NS,B,BS,BOOL,NULL,L,M,HD,DOUBLE,FLOAT,HDS,FS,DOUBLESET,\
+                                   DICT,DECIMAL,INT,DECIMALSET,INTSET}";
+
 /// Reject ordering comparisons (`<`, `<=`, `>`, `>=`) and `BETWEEN` whose
 /// literal (expression-attribute-value) operand is a non-orderable type. Only
 /// S, N and B are orderable in Amazon DynamoDB. A document path is not checked

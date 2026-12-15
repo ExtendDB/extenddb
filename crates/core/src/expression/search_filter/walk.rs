@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use super::grammar::{Call, Element, Node, Operand};
 use crate::expression::CompareOp;
-use crate::expression::resolver::attribute_type_code;
+use crate::expression::resolver::{ANY_TYPE, attribute_type_code};
 use crate::types::AttributeValue;
 
 /// The most values an IN list takes.
@@ -251,10 +251,6 @@ fn function(call: &Call, condition: bool, maps: &Maps<'_>) -> Result<(), String>
         _ => Ok(()),
     }
 }
-
-/// The type of every attribute a path may name, as the service lists it.
-const ANY_TYPE: &str = "{S,SS,N,NS,B,BS,BOOL,NULL,L,M,HD,DOUBLE,FLOAT,HDS,FS,DOUBLESET,DICT,\
-                        DECIMAL,INT,DECIMALSET,INTSET}";
 
 /// The type code of an operand whose type is known before evaluation: a
 /// value's own type, and `N` for a call, which can only be size.

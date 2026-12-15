@@ -211,6 +211,7 @@ impl Parser {
             ExpressionKind::Condition,
             |arg| matches!(arg, Operand::Path(_)),
             |arg| arg.value_in(&self.parameter_values),
+            None,
         ) else {
             return false;
         };
