@@ -696,11 +696,18 @@ async fn a_description_read_across_the_activation_reports_one_status() {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let done = s
-            .engine
-            .process_control_plane_transitions()
-            .await
-            .expect("a control-plane pass");
+        // The pass runs while this test holds ACCESS EXCLUSIVE on `indexes`:
+        // a pass that came to write `indexes` would wait on that lock.
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            s.engine.process_control_plane_transitions(),
+        )
+        .await
+        .expect(
+            "the control-plane pass did not finish in 30 s while the test holds \
+             ACCESS EXCLUSIVE on indexes: it waits on the test's own lock",
+        )
+        .expect("a control-plane pass");
         assert_eq!(done, [("t_held".to_owned(), "CREATING \u{2192} active")]);
         lock.rollback().await.expect("release the lock");
     };

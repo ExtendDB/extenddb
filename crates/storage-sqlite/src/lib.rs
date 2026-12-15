@@ -230,6 +230,8 @@ mod stream_shard_rows;
 mod stream_tests;
 mod table_engine;
 mod table_helpers;
+#[cfg(test)]
+mod test_engine;
 mod update_table;
 mod vector_bench;
 #[cfg(all(test, feature = "search-inequality-filters"))]

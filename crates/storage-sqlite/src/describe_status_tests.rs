@@ -32,26 +32,7 @@ async fn file_engine() -> (SqliteEngine, tempfile::TempDir) {
     std::fs::create_dir_all(&parent).expect("create the scratch parent");
     let dir = tempfile::tempdir_in(&parent).expect("scratch directory");
     let path = dir.path().join("catalog.sqlite");
-    let engine = SqliteEngine::new(path.to_str().expect("UTF-8 path"), 4, "us-east-1", 409_600)
-        .await
-        .expect("file engine");
-    crate::migrations::apply_for_tests(&engine.pool).await;
-    for (key, value) in [
-        ("control_plane_delay_seconds", "60"),
-        ("index_propagation_delay_ms", "0"),
-    ] {
-        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
-            .bind(key)
-            .bind(value)
-            .execute(&engine.pool)
-            .await
-            .expect("setting");
-    }
-    sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES (?, 'default')")
-        .bind(ACCOUNT)
-        .execute(&engine.pool)
-        .await
-        .expect("account");
+    let engine = crate::test_engine::file_engine(&path, 4, 60, ACCOUNT).await;
     (engine, dir)
 }
 
