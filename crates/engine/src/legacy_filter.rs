@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use extenddb_core::error::DynamoDbError;
+use extenddb_core::error::{DynamoDbError, missed_key_schema_element};
 use extenddb_core::expression::{
     CompareOp, Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
     attribute_type_code, compare_orderable,
@@ -36,9 +36,9 @@ use extenddb_core::validation::validate_no_empty_key_value;
 ///    `EQ` answers `Query key condition not supported` (the type is checked
 ///    first: `pk LT N` on an S key names the type);
 /// 2. a condition on an attribute outside the key schema answers `Query
-///    condition missed key schema element: <hash>` (the service names the
-///    first absent key, and refuses three conditions on a two-key schema with
-///    its own message; neither is changed here).
+///    condition missed key schema element: <range>`, the first absent key.
+///    More conditions than key attributes are refused by the caller with the
+///    count message before this runs.
 ///
 /// The Query handler runs [`validate_key_conditions`] before the table
 /// lookup, so every entry has passed the value checks and the non-indexable
@@ -94,13 +94,17 @@ pub fn desugar_key_conditions(
         check_key_schema_type(name, cond, attribute_definitions)?;
     }
 
-    // Check for non-key attributes in KeyConditions (invalid)
-    for attr_name in conditions.keys() {
-        if attr_name != hash_attr && range_attr != Some(attr_name.as_str()) {
-            return Err(DynamoDbError::ValidationException(format!(
-                "Query condition missed key schema element: {hash_attr}"
-            )));
-        }
+    // An entry on an attribute outside the key schema. The Query handler has
+    // already refused more entries than key attributes with the count
+    // message, so the RANGE attribute is the one without an entry, and the
+    // service names it (measured 2026-12-14).
+    if conditions
+        .keys()
+        .any(|name| name != hash_attr && range_attr != Some(name.as_str()))
+    {
+        return Err(DynamoDbError::ValidationException(
+            missed_key_schema_element(range_attr.unwrap_or(hash_attr)),
+        ));
     }
 
     let mut values = HashMap::new();

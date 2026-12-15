@@ -60,6 +60,16 @@ pub fn missed_key_schema_element(attribute: &str) -> String {
     format!("Query condition missed key schema element: {attribute}")
 }
 
+/// The service's answer to a `Query` key condition of `conditions` clauses on
+/// a key schema of `key_attributes` attributes, when there are more clauses.
+#[must_use]
+pub fn query_conditions_exceed_key_attributes(conditions: usize, key_attributes: usize) -> String {
+    format!(
+        "The number of query conditions ({conditions}) exceeds the number of key attributes \
+         defined in the schema ({key_attributes})"
+    )
+}
+
 /// The service's answer to a `Query` key condition on a key schema with
 /// several key attributes when the HASH attributes in `attributes` have no
 /// equality condition.

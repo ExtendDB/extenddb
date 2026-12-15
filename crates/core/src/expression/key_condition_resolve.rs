@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::ast::{CompareOp, Expr, PathElement};
 use super::key_condition::{KeyCondition, SortKeyCondition, undefined_name_err};
-use crate::error::DynamoDbError;
+use crate::error::{DynamoDbError, query_conditions_exceed_key_attributes};
 use crate::types::{
     KeySchemaElement, KeyType, hash_key_elements, is_multipart_key_schema, range_key_elements,
 };
@@ -219,10 +219,9 @@ impl KeyCondition {
             hash_eqs.len() + range_eqs.len() + other_eqs.len() + usize::from(non_eq.is_some());
         let key_attribute_count = hash_attrs.len() + range_attrs.len();
         if condition_count > key_attribute_count {
-            return Err(DynamoDbError::ValidationException(format!(
-                "The number of query conditions ({condition_count}) exceeds the number of key \
-                 attributes defined in the schema ({key_attribute_count})"
-            )));
+            return Err(DynamoDbError::ValidationException(
+                query_conditions_exceed_key_attributes(condition_count, key_attribute_count),
+            ));
         }
 
         // Every HASH attribute needs an equality condition. On a
