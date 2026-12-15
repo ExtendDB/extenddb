@@ -74,7 +74,8 @@ fn check_leaf(node: &Node, maps: &Maps<'_>) -> Result<(), String> {
                     unordered_value(side, maps, symbol)?;
                 }
             }
-            distinct_first_operand(compare_symbol(*op), left, [right], maps)
+            let symbol = crate::expression::resolver::compare_op_symbol(*op);
+            distinct_first_operand(symbol, left, [right], maps)
         }
         Node::Between { subject, low, high } => {
             for o in [subject, low, high] {
@@ -282,14 +283,6 @@ fn ordering_symbol(op: CompareOp) -> Option<&'static str> {
         CompareOp::Gt => Some(">"),
         CompareOp::Ge => Some(">="),
         CompareOp::Eq | CompareOp::Ne => None,
-    }
-}
-
-pub(super) fn compare_symbol(op: CompareOp) -> &'static str {
-    match op {
-        CompareOp::Eq => "=",
-        CompareOp::Ne => "<>",
-        other => ordering_symbol(other).unwrap_or_default(),
     }
 }
 

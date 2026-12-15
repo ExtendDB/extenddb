@@ -550,6 +550,97 @@ fn condition_operand_counts_and_types() {
     assert_eq!(condition_err("begins_with(:b, pk)", &m), "OK");
 }
 
+// us-east-1, 2026-12-12 and 2026-12-14, each sent twice: a first operand that
+// is a document path repeated among the other operands once each `#name` is
+// resolved, after the operands, their types, the operand count and the
+// position of a function, in written order with two BETWEEN value bounds of
+// two types or out of order. A value, a call, a prefix and a repeat among the
+// other operands are evaluated.
+#[test]
+fn repeated_first_operand() {
+    let m = maps(
+        &[("#one", "a"), ("#two", "a"), ("#l", "leaf"), ("#m", "m")],
+        &[
+            (":v", s()),
+            (":t", AttributeValue::Bool(true)),
+            (":hi", AttributeValue::N("9".to_owned())),
+            (":lo", n()),
+            (":s", AttributeValue::S("z".to_owned())),
+        ],
+    );
+    let repeat = |op: &str, path: &str| {
+        format!(
+            "{C}The first operand must be distinct from the remaining operands for this operator or function; operator: {op}, first operand: {path}"
+        )
+    };
+    let undefined = format!(
+        "{C}An expression attribute value used in expression is not defined; attribute value: :zz"
+    );
+    let count = |function: &str| {
+        format!(
+            "{C}Incorrect number of operands for operator or function; operator or function: {function}, number of operands: 3"
+        )
+    };
+    let order = format!(
+        "{C}The BETWEEN operator requires upper bound to be greater than or equal to lower bound; lower bound operand: AttributeValue: {{N:9}}, upper bound operand: AttributeValue: {{N:1}}"
+    );
+    for (expr, want) in [
+        ("a = a", repeat("=", "[a]")),
+        ("a <> a", repeat("<>", "[a]")),
+        ("a < a", repeat("<", "[a]")),
+        ("a <= a", repeat("<=", "[a]")),
+        ("a > a", repeat(">", "[a]")),
+        ("a >= a", repeat(">=", "[a]")),
+        ("a BETWEEN a AND :v", repeat("BETWEEN", "[a]")),
+        ("a BETWEEN :v AND a", repeat("BETWEEN", "[a]")),
+        ("a IN (:v, a)", repeat("IN", "[a]")),
+        ("begins_with(a, a)", repeat("begins_with", "[a]")),
+        ("contains(a, #one)", repeat("contains", "[a]")),
+        ("attribute_type(a, a)", repeat("attribute_type", "[a]")),
+        ("m.child[1] = m.child[1]", repeat("=", "[m, child, [1]]")),
+        ("#one = #two", repeat("=", "[a]")),
+        ("m.#l = #m.leaf", repeat("=", "[m, leaf]")),
+        ("NOT a = a", repeat("=", "[a]")),
+        ("a = a AND b = :zz", repeat("=", "[a]")),
+        ("b = :zz AND a = a", undefined.clone()),
+        ("a IN (a, :zz)", undefined.clone()),
+        ("a BETWEEN a AND :zz", undefined.clone()),
+        (
+            "b = contains(a, a)",
+            format!(
+                "{C}The function is not allowed to be used this way in an expression; function: contains"
+            ),
+        ),
+        (
+            "a BETWEEN a AND :t",
+            format!(
+                "{C}Incorrect operand type for operator or function; operator or function: BETWEEN, operand type: BOOL"
+            ),
+        ),
+        ("contains(a, a, a)", count("contains")),
+        ("begins_with(a, a, a)", count("begins_with")),
+        ("attribute_type(a, a, a)", count("attribute_type")),
+        ("score BETWEEN :hi AND :lo AND a = a", order.clone()),
+        ("score BETWEEN :hi AND :lo OR a = a", order.clone()),
+        ("score BETWEEN :hi AND :lo AND b = :zz", order.clone()),
+        (
+            "score BETWEEN :s AND :lo AND a = a",
+            format!(
+                "{C}The BETWEEN operator requires same data type for lower and upper bounds; lower bound operand: AttributeValue: {{S:z}}, upper bound operand: AttributeValue: {{N:1}}"
+            ),
+        ),
+        ("a = a AND score BETWEEN :hi AND :lo", repeat("=", "[a]")),
+        ("size(a) = size(a)", "OK".to_owned()),
+        ("contains(:v, :v)", "OK".to_owned()),
+        ("b BETWEEN a AND a", "OK".to_owned()),
+        ("b IN (a, a)", "OK".to_owned()),
+        ("m = m.leaf", "OK".to_owned()),
+        ("m.child[0] = m.child[1]", "OK".to_owned()),
+    ] {
+        assert_eq!(condition_err(expr, &m), want, "{expr}");
+    }
+}
+
 // Measured on Amazon DynamoDB on 2026-12-15 with Scan filters (#1943): an IN
 // list holds at most 100 operands, counted as written, and the walk refuses a
 // longer one after its operands and the nodes before it.
