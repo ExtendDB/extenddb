@@ -52,9 +52,20 @@
 //!   `ExclusiveStartStreamArn` takes the stream ARN rules of `arn_gate`
 //!   (measured 2026-11-06), after `TableName`: with both bad the service
 //!   answers the `TableName` sentence in either member order (measured
-//!   2026-11-07). U+0000 in the start ARN's account, region or
-//!   partition is accepted by the service and by storage, which binds only
-//!   the table segment and the label.
+//!   2026-11-07). A start ARN under 37 or over 1024 characters whose shape
+//!   is bad (a table segment outside the pattern, or U+0000 in the table
+//!   segment or the label) gets the length sentence from here, with the
+//!   `limit` sentence first when `Limit` is below 1, so it is still
+//!   answered before the IAM decision. The service applies the model's
+//!   length constraints before the ARN's shape (measured 2026-11-21 under
+//!   37 characters, and on 2026-12-12 over 1024). Any other value outside
+//!   the bounds is left to the engine, which gives the same sentence. The
+//!   bounds count characters: a character above U+FFFF counts as one
+//!   (measured 2026-12-12 and 2026-12-13, see the bounds in
+//!   `crates/engine/src/streams.rs`).
+//!   U+0000 in the start ARN's account, region or partition is accepted by
+//!   the service and by storage, which binds only the table segment and
+//!   the label.
 //! - A `RequestItems` key outside the pattern: `at 'requestItems'` with the
 //!   map-key constraint list. The service renders its own dump of the whole
 //!   map inside `Value '...'`; the first offending key the parsed map yields
@@ -211,8 +222,28 @@ pub(crate) fn check_table_name_chars(
                 _ => {}
             }
             // Storage binds the start ARN's table segment and label; the
-            // service refuses U+0000 in either (measured 2026-11-06).
-            with_str(input, "ExclusiveStartStreamArn", arn_gate::check_stream_arn)
+            // service refuses U+0000 in either (measured 2026-11-06). A value
+            // outside the length bounds gets the length sentence whatever its
+            // table segment says (measured 2026-11-21 under 37 characters,
+            // and on 2026-12-12 over 1024). A value this gate refused before
+            // the IAM decision stays refused before it, so when the shape
+            // check refuses a value outside the bounds, the gate answers the
+            // length clauses in its place, with `limit` first when `Limit` is
+            // below 1. A value outside the bounds that is not a bad shape is
+            // left to the engine.
+            with_str(input, "ExclusiveStartStreamArn", |arn| {
+                if extenddb_engine::list_streams_start_arn_in_bounds(arn) {
+                    return arn_gate::check_stream_arn(arn);
+                }
+                match arn_gate::check_stream_arn(arn) {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(extenddb_engine::list_streams_member_error(
+                        input.get("Limit").and_then(Value::as_i64),
+                        Some(arn),
+                    )
+                    .expect("a start ARN outside the length bounds has a length clause")),
+                }
+            })
         }
         _ if has_no_table_member(operation) => Ok(()),
         "Query" | "Scan" | "SearchVectors" => {
@@ -1035,6 +1066,140 @@ mod tests {
                 "{start:?}"
             );
         }
+    }
+
+    /// A start ARN under 37 or over 1024 characters with a bad shape gets the
+    /// length sentence from the gate, `limit` first when `Limit` is below 1;
+    /// from 37 to 1024 characters the gate gives `Invalid StreamArn`.
+    /// Characters are counted, not bytes.
+    #[test]
+    fn list_streams_answers_a_start_arn_outside_the_length_bounds_with_its_length() {
+        const LIMIT: &str = "Value at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
+        const MIN: &str = "Value at 'exclusiveStartStreamArn' failed to satisfy constraint: Member must have length greater than or equal to 37";
+        const MAX: &str = "Value at 'exclusiveStartStreamArn' failed to satisfy constraint: Member must have length less than or equal to 1024";
+        let one_clause = |clause: &str| format!("1 validation error detected: {clause}");
+        let min = one_clause(MIN);
+        let max = one_clause(MAX);
+        let both = |clause: &str| format!("2 validation errors detected: {LIMIT}; {clause}");
+        let answer = |start: &str, extra: Value| {
+            let mut input = json!({ "ExclusiveStartStreamArn": start });
+            for (member, value) in extra.as_object().unwrap() {
+                input[member] = value.clone();
+            }
+            message("ListStreams", input)
+        };
+        for start in [
+            "arn:aws:dynamodb:::table/ /stream/x".to_owned(),
+            "arn:aws:dynamodb:::table/\u{0}/stream/x".to_owned(),
+            "arn:aws:dynamodb:::table/t/stream/\u{0}".to_owned(),
+        ] {
+            assert_eq!(start.chars().count(), 35, "{start:?}");
+            assert_eq!(answer(&start, json!({})), Some(min.clone()), "{start:?}");
+            assert_eq!(
+                answer(&start, json!({ "TableName": "t367name" })),
+                Some(min.clone()),
+                "{start:?}"
+            );
+            assert_eq!(
+                answer(&start, json!({ "Limit": 0 })),
+                Some(both(MIN)),
+                "{start:?}"
+            );
+            // An invalid TableName comes first.
+            assert_eq!(
+                answer(&start, json!({ "TableName": "a" })).as_deref(),
+                Some(LIST_STREAMS_NAME),
+                "{start:?}"
+            );
+        }
+        // Not a bad shape: left to the engine.
+        for start in [
+            "x".repeat(35),
+            "arn:aws:dynamodb:::table/t/stream/x".to_owned(),
+        ] {
+            assert!(answer(&start, json!({})).is_none(), "{start:?}");
+        }
+        for start in [
+            "arn:aws:dynamodb:::table/ /stream/xyzw".to_owned(),
+            "arn:aws:dynamodb:::table/\u{0}/stream/xyzw".to_owned(),
+        ] {
+            assert_eq!(start.chars().count(), 38, "{start:?}");
+            assert_eq!(
+                answer(&start, json!({})).as_deref(),
+                Some("Invalid StreamArn"),
+                "{start:?}"
+            );
+        }
+        for start in [
+            format!("arn:aws:dynamodb:::table/ {}/stream/x", " ".repeat(1000)),
+            format!(
+                "arn:aws:dynamodb:::table/a\u{0}b{}/stream/x",
+                "c".repeat(1000)
+            ),
+            format!(
+                "arn:aws:dynamodb:::table/t{}/stream/\u{0}",
+                "c".repeat(1000)
+            ),
+        ] {
+            assert!(start.chars().count() > 1024, "{start:?}");
+            assert_eq!(answer(&start, json!({})), Some(max.clone()), "{start:?}");
+            assert_eq!(
+                answer(&start, json!({ "Limit": 0 })),
+                Some(both(MAX)),
+                "{start:?}"
+            );
+        }
+        // Characters are counted, not bytes: a byte count gives `at_1024`
+        // (2013 bytes) the maximum sentence. `at_1025` is 2015 bytes.
+        let multibyte =
+            |n: usize| format!("arn:aws:dynamodb:::table/ {}/stream/x", "\u{e9}".repeat(n));
+        let at_1024 = multibyte(1024 - 35);
+        assert_eq!(at_1024.chars().count(), 1024);
+        assert_eq!(
+            answer(&at_1024, json!({})).as_deref(),
+            Some("Invalid StreamArn")
+        );
+        let at_1025 = multibyte(1024 - 35 + 1);
+        assert_eq!(at_1025.chars().count(), 1025);
+        assert_eq!(answer(&at_1025, json!({})), Some(max.clone()));
+        // 36 characters but 37 bytes: the minimum sentence only if characters are counted.
+        let short_multibyte = multibyte(1);
+        assert_eq!(
+            (short_multibyte.chars().count(), short_multibyte.len()),
+            (36, 37)
+        );
+        assert_eq!(answer(&short_multibyte, json!({})), Some(min.clone()));
+        // A character above U+FFFF counts as one character, as DynamoDB
+        // Streams counts it (us-east-1, 2026-12-12 and 2026-12-13: 18 and 19
+        // U+1F600 get the minimum sentence, 512 and 513 get `Invalid
+        // StreamArn`). After a 34 character prefix, 1 and 2 of them make 35
+        // and 36 characters (the minimum sentence), 3 make 37 and 990 make
+        // 1024 (`Invalid StreamArn`), and 991 make 1025 (the maximum sentence).
+        let emoji = |n: usize| {
+            format!(
+                "arn:aws:dynamodb:::table/ /stream/{}",
+                "\u{1F600}".repeat(n)
+            )
+        };
+        assert_eq!(emoji(2).chars().count(), 36);
+        assert_eq!(answer(&emoji(2), json!({})), Some(min.clone()));
+        assert_eq!(
+            answer(&emoji(3), json!({})).as_deref(),
+            Some("Invalid StreamArn")
+        );
+        assert_eq!(emoji(990).chars().count(), 1024);
+        assert_eq!(
+            answer(&emoji(990), json!({})).as_deref(),
+            Some("Invalid StreamArn")
+        );
+        assert_eq!(answer(&emoji(991), json!({})), Some(max.clone()));
+        assert_eq!(answer(&emoji(1), json!({})), Some(min.clone()));
+        let at_37 = "arn:aws:dynamodb:::table/ /stream/xyz".to_owned();
+        assert_eq!(at_37.chars().count(), 37);
+        assert_eq!(
+            answer(&at_37, json!({})).as_deref(),
+            Some("Invalid StreamArn")
+        );
     }
 
     #[test]
