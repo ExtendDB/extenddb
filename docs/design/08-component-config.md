@@ -54,9 +54,6 @@ Environment variables use double-underscore (`__`) as a nesting separator, prefi
 | `storage.postgres.connection_string` | `EXTENDDB__STORAGE__POSTGRES__CONNECTION_STRING` |
 | `storage.sqlite.path` | `EXTENDDB__STORAGE__SQLITE__PATH` |
 | `auth.provider` | `EXTENDDB__AUTH__PROVIDER` |
-| `auth.aws_iam.region` | `EXTENDDB__AUTH__AWS_IAM__REGION` |
-| `auth.aws_iam.identity_cache_ttl_seconds` | `EXTENDDB__AUTH__AWS_IAM__IDENTITY_CACHE_TTL_SECONDS` |
-| `auth.aws_iam.policy_cache_ttl_seconds` | `EXTENDDB__AUTH__AWS_IAM__POLICY_CACHE_TTL_SECONDS` |
 | `auth.encryption.key_file` | `EXTENDDB__AUTH__ENCRYPTION__KEY_FILE` |
 | `auth.encryption.require_locked_memory` | `EXTENDDB__AUTH__ENCRYPTION__REQUIRE_LOCKED_MEMORY` |
 | `limits.max_item_size_bytes` | `EXTENDDB__LIMITS__MAX_ITEM_SIZE_BYTES` |

@@ -86,4 +86,15 @@ fn design_08_sample_config_loads() {
         "postgresql://extenddb@localhost:5432/extenddb_catalog"
     );
     assert_eq!(config.logging.format, "json");
+
+    // Settings `serve` checks after the load, so a sample that loads but
+    // would not start fails here.
+    assert_eq!(
+        config.auth.provider, "builtin",
+        "`serve` accepts only the builtin provider"
+    );
+    assert!(
+        config.server.tls.enabled,
+        "`serve` refuses to start with [server.tls] enabled = false"
+    );
 }
