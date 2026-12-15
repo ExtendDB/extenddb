@@ -62,7 +62,10 @@ enum Step {
 /// no index of the pre-update item: SET replaces an element or appends one
 /// past the end, and ADD and DELETE here change a value inside an element.
 /// (On the service a DELETE that empties a set held directly by a list
-/// element removes that element; that DELETE is not applied here.)
+/// element removes that element, and a REMOVE of the same update still names
+/// the pre-update indexes: `REMOVE l[2] DELETE l[1] :all` on `[a, <x,y>, b, c]`
+/// stores `[a, c]` (measured 2026-12-15). That DELETE is not applied here
+/// (#812).)
 pub(super) fn apply_removals(
     actions: &[UpdateAction],
     snapshot: &BTreeMap<String, AttributeValue>,
