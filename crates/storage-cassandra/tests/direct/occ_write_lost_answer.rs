@@ -374,7 +374,7 @@ async fn set_on_row(
         .expect("write the row");
     assert!(
         extenddb_storage_cassandra::cassandra_util::lwt_applied(&result).unwrap(),
-        "{cql}"
+        "the row write did not apply"
     );
 }
 
