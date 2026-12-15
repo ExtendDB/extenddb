@@ -303,6 +303,32 @@ pub fn assign_shard_id(partition_key: &str, table_id: &str) -> String {
     format!("shardId-{table_id}-{idx:012}")
 }
 
+/// Make a stored record carry what its stream's view type allows: the view
+/// type a labelled shard id names, or the record's own for a legacy id.
+/// A record keeps only the images of the capture it was written with, so this
+/// drops images and never adds them.
+pub fn conform_to_stream(record: &mut StreamRecord, table_id: &str, shard_id: &str) {
+    let view_type = extenddb_storage::stream_lineage::shard_view_type(
+        table_id,
+        shard_id,
+        record.dynamodb.stream_view_type,
+    );
+    let data = &mut record.dynamodb;
+    if !matches!(
+        view_type,
+        StreamViewType::NewImage | StreamViewType::NewAndOldImages
+    ) {
+        data.new_image = None;
+    }
+    if !matches!(
+        view_type,
+        StreamViewType::OldImage | StreamViewType::NewAndOldImages
+    ) {
+        data.old_image = None;
+    }
+    data.stream_view_type = view_type;
+}
+
 /// Zero sequence number used as the starting point for new shards.
 pub const ZERO_SEQUENCE: &str = "00000000000000000000000"; // 23 zeros
 
@@ -412,14 +438,15 @@ pub fn stream_record_statement_with_identity(
         })
         .collect();
 
-    let new_image = match capture.view_type {
-        StreamViewType::NewImage | StreamViewType::NewAndOldImages => new_item.cloned(),
-        _ => None,
-    };
-    let old_image = match capture.view_type {
-        StreamViewType::OldImage | StreamViewType::NewAndOldImages => old_item.cloned(),
-        _ => None,
-    };
+    // The record keeps the images the capture names, so its size is what a
+    // write of that view type has always cost inside the LOGGED BATCH. When the
+    // capture is older than the stream (key info cached before a disable and an
+    // enable), `conform_to_stream` drops the images the stream excludes on read.
+    // shortcut: a capture narrower than its stream cannot get the missing images
+    // back, because a write does not read the shard rows; upgrade by reading the
+    // table's current stream view type in the write path.
+    let (old_image, new_image) =
+        extenddb_storage::stream_lineage::images_for(capture.view_type, old_item, new_item);
 
     let size = i64::try_from(item_size_bytes(source)).unwrap_or(i64::MAX);
 
@@ -461,6 +488,116 @@ pub fn stream_record_statement_with_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record holds the images its capture names and no more, so a write on
+    /// a KEYS_ONLY stream stays as small as it was before the view type was
+    /// taken from the stream.
+    #[test]
+    fn a_record_holds_only_the_images_its_capture_names() {
+        use extenddb_core::types::{
+            AttributeDefinition, KeySchemaElement, KeyType, ScalarAttributeType,
+        };
+        let schema = vec![KeySchemaElement {
+            attribute_name: "pk".to_owned(),
+            key_type: KeyType::Hash,
+        }];
+        let key_info = TableKeyInfo {
+            table_name: "t".to_owned(),
+            account_id: "123456789012".to_owned(),
+            table_id: "tid".to_owned(),
+            key_schema: schema.clone(),
+            base_key_schema: schema,
+            attribute_definitions: vec![AttributeDefinition {
+                attribute_name: "pk".to_owned(),
+                attribute_type: ScalarAttributeType::S,
+            }],
+            has_lsi: false,
+            global_secondary_indexes: Vec::new(),
+            local_secondary_indexes: Vec::new(),
+            vector_indexes: Vec::new(),
+            stream_specification: None,
+            creation_date_time: 0.0,
+        };
+        let item = |v: &str| -> Item {
+            [
+                ("pk".to_owned(), AttributeValue::S("a".into())),
+                ("v".to_owned(), AttributeValue::S(v.into())),
+            ]
+            .into()
+        };
+        let identity = StreamRecordIdentity {
+            event_id: "e".into(),
+            sequence_number: "1".into(),
+            created_at_ms: 0,
+        };
+        for (view, new_image, old_image) in [
+            (StreamViewType::KeysOnly, false, false),
+            (StreamViewType::NewImage, true, false),
+            (StreamViewType::OldImage, false, true),
+            (StreamViewType::NewAndOldImages, true, true),
+        ] {
+            let capture = StreamCapture {
+                view_type: view,
+                user_identity: None,
+                region: "us-east-1".into(),
+            };
+            let statement = stream_record_statement_with_identity(
+                "ks",
+                "tid",
+                &key_info,
+                Some(&item("old")),
+                Some(&item("new")),
+                &capture,
+                &identity,
+                60,
+            )
+            .unwrap();
+            assert_eq!(statement.contains("\"NewImage\""), new_image, "{view:?}");
+            assert_eq!(statement.contains("\"OldImage\""), old_image, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn conform_to_stream_drops_the_images_the_stream_excludes() {
+        use extenddb_storage::stream_lineage::shard_id;
+        const TID: &str = "0865b556-c8dd-433c-bb2a-f6a8fb6b6e65";
+        let item: Item = [("pk".to_owned(), AttributeValue::S("a".into()))].into();
+        let record = |own| StreamRecord {
+            event_id: String::new(),
+            event_name: StreamEventName::Modify,
+            event_version: "1.1".into(),
+            event_source: "aws:dynamodb".into(),
+            aws_region: "us-east-1".into(),
+            dynamodb: StreamRecordData {
+                approximate_creation_date_time: 0,
+                keys: item.clone(),
+                new_image: Some(item.clone()),
+                old_image: Some(item.clone()),
+                sequence_number: String::new(),
+                size_bytes: 0,
+                stream_view_type: own,
+            },
+            user_identity: None,
+        };
+        let labelled =
+            shard_id(TID, "2026-10-24T08:54:14.037", StreamViewType::KeysOnly, 0).unwrap();
+        let mut r = record(StreamViewType::NewAndOldImages);
+        conform_to_stream(&mut r, TID, &labelled);
+        assert_eq!(r.dynamodb.stream_view_type, StreamViewType::KeysOnly);
+        assert!(r.dynamodb.new_image.is_none() && r.dynamodb.old_image.is_none());
+
+        let labelled =
+            shard_id(TID, "2026-10-24T08:54:14.037", StreamViewType::NewImage, 0).unwrap();
+        let mut r = record(StreamViewType::NewAndOldImages);
+        conform_to_stream(&mut r, TID, &labelled);
+        assert!(r.dynamodb.new_image.is_some() && r.dynamodb.old_image.is_none());
+
+        let legacy = format!("shardId-{TID}-{:012}", 0);
+        let mut r = record(StreamViewType::OldImage);
+        conform_to_stream(&mut r, TID, &legacy);
+        assert_eq!(r.dynamodb.stream_view_type, StreamViewType::OldImage);
+        assert!(r.dynamodb.new_image.is_none() && r.dynamodb.old_image.is_some());
+    }
 
     #[test]
     fn test_sequence_ordering() {

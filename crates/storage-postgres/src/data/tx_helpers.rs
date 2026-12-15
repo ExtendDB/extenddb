@@ -7,8 +7,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use extenddb_core::types::{
-    AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, StreamViewType,
-    TableKeyInfo, item_size_bytes,
+    AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, TableKeyInfo,
+    item_size_bytes,
 };
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
@@ -392,15 +392,15 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
         })
         .collect();
 
-    // Build images based on view type.
-    let new_image = match capture.view_type {
-        StreamViewType::NewImage | StreamViewType::NewAndOldImages => new_item.cloned(),
-        _ => None,
-    };
-    let old_image = match capture.view_type {
-        StreamViewType::OldImage | StreamViewType::NewAndOldImages => old_item.cloned(),
-        _ => None,
-    };
+    // The shard's stream decides the view type, not the capture, which can
+    // come from key info cached before the stream was replaced.
+    let view_type = extenddb_storage::stream_lineage::shard_view_type(
+        &key_info.table_id,
+        shard_id,
+        capture.view_type,
+    );
+    let (old_image, new_image) =
+        extenddb_storage::stream_lineage::images_for(view_type, old_item, new_item);
 
     let size = source_item.map_or(0, |i| i64::try_from(item_size_bytes(i)).unwrap_or(i64::MAX));
 
@@ -444,7 +444,7 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
             // Set when the record is numbered, after this write commits.
             sequence_number: String::new(),
             size_bytes: size,
-            stream_view_type: capture.view_type,
+            stream_view_type: view_type,
         },
         user_identity: capture.user_identity.clone(),
     };

@@ -244,10 +244,10 @@ impl StreamEngine for CassandraEngine {
                 let data: String = row
                     .get_r_by_name("record_data")
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
-                records.push(
-                    serde_json::from_str(&data)
-                        .map_err(|e| StorageError::Internal(e.to_string()))?,
-                );
+                let mut record: StreamRecord = serde_json::from_str(&data)
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
+                crate::stream_util::conform_to_stream(&mut record, &table.table_id, &shard_id);
+                records.push(record);
             }
 
             let last_seq = records

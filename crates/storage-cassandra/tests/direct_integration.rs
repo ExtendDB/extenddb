@@ -92,6 +92,8 @@ mod stream_disable;
 mod stream_endings;
 #[path = "direct/stream_ownership.rs"]
 mod stream_ownership;
+#[path = "direct/stream_stale_capture.rs"]
+mod stream_stale_capture;
 #[path = "direct/streams.rs"]
 mod streams;
 #[path = "direct/table_engine.rs"]

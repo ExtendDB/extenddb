@@ -22,7 +22,7 @@
 //! refusal messages are written once.
 
 use extenddb_core::types::{
-    KeySchemaElement, SequenceNumberRange, Shard, StreamDescription, StreamSpecification,
+    Item, KeySchemaElement, SequenceNumberRange, Shard, StreamDescription, StreamSpecification,
     StreamStatus, StreamViewType,
 };
 
@@ -288,6 +288,44 @@ pub fn parse_shard_id(table_id: &str, shard_id: &str) -> Option<(ShardStream, u3
         ));
     }
     Some((ShardStream::Legacy, suffix.parse().ok()?))
+}
+
+/// The view type a record written into shard `shard_id` carries: the view
+/// type its stream was created with, which a labelled shard id names, and
+/// `fallback` (the capture's) for a legacy id, which names none.
+///
+/// A write takes its capture from the table's cached key info, which a server
+/// that did not run the `UpdateTable` keeps until its soft TTL expires, so the
+/// capture can belong to an earlier stream than the shard the write records
+/// into.
+#[must_use]
+pub fn shard_view_type(table_id: &str, shard_id: &str, fallback: StreamViewType) -> StreamViewType {
+    match parse_shard_id(table_id, shard_id) {
+        Some((ShardStream::Labelled { view_type, .. }, _)) => view_type,
+        _ => fallback,
+    }
+}
+
+/// The images a record of `view_type` keeps, out of the old and new items.
+#[must_use]
+pub fn images_for(
+    view_type: StreamViewType,
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
+) -> (Option<Item>, Option<Item>) {
+    let new_image = matches!(
+        view_type,
+        StreamViewType::NewImage | StreamViewType::NewAndOldImages
+    )
+    .then(|| new_item.cloned())
+    .flatten();
+    let old_image = matches!(
+        view_type,
+        StreamViewType::OldImage | StreamViewType::NewAndOldImages
+    )
+    .then(|| old_item.cloned())
+    .flatten();
+    (old_image, new_image)
 }
 
 /// One shard row as a backend stores it.

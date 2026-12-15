@@ -11,15 +11,17 @@
 //! `cargo test -p extenddb-storage-mongodb --lib -- --ignored live_stream`.
 //! Each test uses its own catalog and data databases and drops them.
 
+use std::sync::Arc;
+
 use mongodb::bson::{Document, doc};
 
 use extenddb_core::types::{
-    AttributeDefinition, BillingMode, CreateTableInput, DescribeStreamInput, DescribeTableInput,
-    KeySchemaElement, KeyType, ScalarAttributeType, StreamSpecification, StreamStatus,
-    StreamViewType, TableDescription,
+    AttributeDefinition, AttributeValue, BillingMode, CreateTableInput, DescribeStreamInput,
+    DescribeTableInput, Item, KeySchemaElement, KeyType, ScalarAttributeType, StreamSpecification,
+    StreamStatus, StreamViewType, TableDescription,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{StreamEngine, TableEngine};
+use extenddb_storage::{DataEngine, StreamCapture, StreamEngine, TableEngine};
 
 use crate::MongoEngine;
 
@@ -256,5 +258,117 @@ async fn live_stream_disable_closes_and_enable_replaces() {
     assert!(matches!(d.stream_status, StreamStatus::Enabled));
     assert_eq!(d.stream_view_type, StreamViewType::NewImage);
     audit(&engine, "lifecycle").await;
+    finish(engine).await;
+}
+
+/// The `StreamViewType` and the `v` of the new and old image of every record
+/// of one key, oldest first (sequence numbers only order within a shard). `None` is a missing image.
+async fn record_views(
+    engine: &MongoEngine,
+    pk: &str,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    use futures::TryStreamExt;
+    let docs: Vec<Document> = engine
+        .data_db
+        .collection::<Document>("stream_records")
+        .find(doc! { "record_data.dynamodb.Keys.pk.S": pk })
+        .sort(doc! { "sequence_number": 1 })
+        .await
+        .expect("read records")
+        .try_collect()
+        .await
+        .expect("collect records");
+    docs.iter()
+        .map(|d| {
+            let r = d
+                .get_document("record_data")
+                .and_then(|r| r.get_document("dynamodb"))
+                .expect("record_data.dynamodb");
+            let image_v = |k: &str| {
+                r.get_document(k)
+                    .ok()
+                    .and_then(|i| i.get_document("v").ok())
+                    .and_then(|v| v.get_str("S").ok())
+                    .map(str::to_owned)
+            };
+            (
+                r.get_str("StreamViewType").expect("view type").to_owned(),
+                image_v("NewImage"),
+                image_v("OldImage"),
+            )
+        })
+        .collect()
+}
+
+/// A write whose capture came from key info cached before a disable and an
+/// enable records with the new stream's view type and the right image of each
+/// side, for every pair of earlier and new view types.
+#[tokio::test]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_stream_a_stale_capture_records_with_the_view_type_of_the_stream_it_lands_in() {
+    use StreamViewType::{KeysOnly, NewAndOldImages, NewImage, OldImage};
+    let engine = engine().await;
+    stream_table(&engine, "stale").await;
+    let name = |v: StreamViewType| {
+        serde_json::to_value(v)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let owned = |x: Option<&str>| x.map(str::to_owned);
+    let maps = extenddb_core::expression::ExpressionMaps::default();
+    let mut earlier = NewAndOldImages;
+    for (n, view) in [KeysOnly, NewAndOldImages, NewImage, OldImage, KeysOnly]
+        .into_iter()
+        .enumerate()
+    {
+        for spec in [
+            serde_json::json!({"StreamEnabled": false}),
+            serde_json::json!({"StreamEnabled": true, "StreamViewType": name(view)}),
+        ] {
+            engine
+                .update_table(ACCOUNT, set_stream("stale", spec))
+                .await
+                .expect("change the stream");
+        }
+        let key_info = engine
+            .table_key_info(ACCOUNT, "stale")
+            .await
+            .expect("key info");
+        let capture = StreamCapture {
+            view_type: earlier,
+            user_identity: None,
+            region: Arc::from("us-east-1"),
+        };
+        let pk = format!("k{n}");
+        for v in ["1", "2"] {
+            let item: Item = [
+                ("pk".to_owned(), AttributeValue::S(pk.clone())),
+                ("v".to_owned(), AttributeValue::S(v.to_owned())),
+            ]
+            .into_iter()
+            .collect();
+            engine
+                .put_item(&key_info, item, false, None, &maps, Some(&capture))
+                .await
+                .expect("put");
+        }
+        let new_image = matches!(view, NewImage | NewAndOldImages);
+        let old_image = matches!(view, OldImage | NewAndOldImages);
+        assert_eq!(
+            record_views(&engine, &pk).await,
+            [
+                (name(view), owned(new_image.then_some("1")), None),
+                (
+                    name(view),
+                    owned(new_image.then_some("2")),
+                    owned(old_image.then_some("1"))
+                ),
+            ],
+            "stale capture {earlier:?} on a {view:?} stream"
+        );
+        earlier = view;
+    }
     finish(engine).await;
 }
