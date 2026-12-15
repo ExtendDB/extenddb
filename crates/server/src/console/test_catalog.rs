@@ -247,6 +247,7 @@ pub(crate) fn console_state(store: Arc<CountingStore>) -> Arc<ConsoleState> {
         docs_store: None,
         auth_cache: extenddb_auth::AuthCacheRegistry::empty(),
         metrics: Arc::new(MetricsCollector::new()),
+        max_policy_document_bytes: extenddb_core::limits::DEFAULT_MAX_POLICY_DOCUMENT_BYTES,
         secure_cookies: false,
     })
 }

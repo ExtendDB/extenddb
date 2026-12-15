@@ -152,6 +152,11 @@ pub enum DynamoDbError {
     UnknownOperationException(String),
     #[error("{0}")]
     InternalServerError(String),
+    /// HTTP 500, `com.amazon.coral.service#InternalFailure` with no message.
+    /// DescribeStream answers so a `ShardFilter` without `Type` (measured in
+    /// us-east-1 on 2026-12-12: `{"__type":"com.amazon.coral.service#InternalFailure"}`).
+    #[error("internal failure")]
+    InternalFailure,
     #[error("{0}")]
     AccessDeniedException(String),
     /// SP-ERR-002: HTTP 400.
@@ -313,6 +318,7 @@ impl DynamoDbError {
             // SP-ERR-002: body too large is 413
             Self::RequestEntityTooLargeException(_) => 413,
             Self::InternalServerError(_) => 500,
+            Self::InternalFailure => 500,
             Self::ServiceUnavailable(_) => 503,
         }
     }
@@ -337,6 +343,7 @@ impl DynamoDbError {
             Self::SerializationException(_) => "SerializationException",
             Self::UnknownOperationException(_) => "UnknownOperationException",
             Self::InternalServerError(_) => "InternalServerError",
+            Self::InternalFailure => "InternalFailure",
             Self::AccessDeniedException(_) => "AccessDeniedException",
             Self::MissingAuthenticationToken(_) => "MissingAuthenticationTokenException",
             Self::IncompleteSignature(_) => "IncompleteSignatureException",
@@ -402,6 +409,7 @@ impl DynamoDbError {
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
                 "com.amazonaws.dynamodb.streams.v20120810#"
             }
+            Self::InternalFailure => "com.amazon.coral.service#",
             _ => "com.amazonaws.dynamodb.v20120810#",
         };
         format!("{prefix}{}", self.error_type())
@@ -447,6 +455,7 @@ impl DynamoDbError {
             | Self::RequestTimeoutException(m)
             | Self::InvalidSignatureException(m) => m,
             Self::TransactionCanceledException { message, .. } => message,
+            Self::InternalFailure => "",
         }
     }
 
@@ -605,16 +614,21 @@ fn error_body(error: &DynamoDbError) -> serde_json::Result<Vec<u8>> {
 
 /// The key that carries the error message: `Message` on the errors matched
 /// below, as `DynamoDB` sends them (us-east-1, raw bodies, 2026-10-29 to
-/// 2026-11-20), `message` on the others. `DynamoDB` also sends `Message` on
+/// 2026-11-20, and 2026-12-12 for `UnknownOperationException`), `message` on
+/// the others. `DynamoDB` also sends `Message` on
 /// `TransactionInProgressException`, which ExtendDB does not raise, and on
 /// `AccessDeniedException` (2026-11-12 and 2026-11-19), which keeps `message`
-/// here. REQ-ERR-002 in `docs/design/01-requirements.md` lists the errors
-/// measured.
+/// here. An `UnknownOperationException` has a message only in an engine
+/// build without its `backup` feature; `DynamoDB` sends its message under
+/// `Message` for an operation the endpoint does not serve (`SearchVectors` on
+/// us-east-1). REQ-ERR-002 in `docs/design/01-requirements.md` lists the
+/// errors measured.
 fn message_key(error: &DynamoDbError) -> &'static str {
     match error {
         DynamoDbError::TransactionCanceledException { .. }
         | DynamoDbError::IdempotentParameterMismatchException(_)
-        | DynamoDbError::SerializationException(_) => "Message",
+        | DynamoDbError::SerializationException(_)
+        | DynamoDbError::UnknownOperationException(_) => "Message",
         _ => "message",
     }
 }
@@ -667,6 +681,7 @@ mod tests {
             ),
             (DynamoDbError::IncompleteSignature(String::new()), 400),
             (DynamoDbError::InternalServerError(String::new()), 500),
+            (DynamoDbError::InternalFailure, 500),
             (DynamoDbError::LimitExceededException(String::new()), 400),
             (
                 DynamoDbError::ItemCollectionSizeLimitExceededException(String::new()),
@@ -806,7 +821,9 @@ mod tests {
     /// The bytes of each body: `__type`, then `CancellationReasons` or `Item`,
     /// then the message, which is omitted when empty (REQ-ERR-003), and a
     /// cancellation reason as `Code`, `Item`, `Message`. DynamoDB wrote these
-    /// orders in us-east-1 on 2026-11-20 (raw bodies, each request twice). An
+    /// orders in us-east-1 on 2026-11-20 (raw bodies, each request twice),
+    /// and the `UnknownOperationException` with a message on 2026-12-12
+    /// (`SearchVectors`, which that endpoint does not serve, twice). An
     /// `Item` here holds one attribute, because DynamoDB changed the order of
     /// the attributes inside an `Item` between two sends of one request.
     #[test]
@@ -821,6 +838,16 @@ mod tests {
             (
                 DynamoDbError::UnknownOperationException(String::new()),
                 r#"{"__type":"com.amazon.coral.service#UnknownOperationException"}"#,
+            ),
+            (
+                DynamoDbError::InternalFailure,
+                r#"{"__type":"com.amazon.coral.service#InternalFailure"}"#,
+            ),
+            (
+                DynamoDbError::UnknownOperationException(
+                    "This operation is not supported by this endpoint".to_owned(),
+                ),
+                r#"{"__type":"com.amazon.coral.service#UnknownOperationException","Message":"This operation is not supported by this endpoint"}"#,
             ),
             (
                 DynamoDbError::TransactionCanceledException {

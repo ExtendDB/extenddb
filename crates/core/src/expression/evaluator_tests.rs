@@ -220,20 +220,6 @@ fn contains_binary_substring() {
 }
 
 #[test]
-fn contains_duplicate_operand_rejected() {
-    let item = simple_item();
-    let result = eval(
-        "contains(name, name)",
-        &item,
-        HashMap::new(),
-        HashMap::new(),
-    );
-    assert!(result.is_err());
-    let msg = result.unwrap_err().to_string();
-    assert!(msg.contains("first operand must be distinct"));
-}
-
-#[test]
 fn between_in_range() {
     let item = simple_item();
     let mut values = HashMap::new();

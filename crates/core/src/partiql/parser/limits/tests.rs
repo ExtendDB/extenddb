@@ -11,6 +11,8 @@ use crate::types::AttributeValue;
 
 const WF: &str = "Statement wasn't well formed, can't be processed: ";
 const SELECT: &str = "SELECT * FROM \"t\" WHERE ";
+const KEYED: &str = "SELECT * FROM \"t\" WHERE pk = 'q' AND ";
+const KEY: &str = " WHERE pk = 'q'";
 
 fn err(sql: &str) -> String {
     parse(sql).unwrap_err().message
@@ -119,6 +121,21 @@ fn a_run_of_nots_keeps_its_parity() {
 }
 
 #[test]
+fn a_run_of_not_case_and_pivot_words_gets_the_answer_of_its_last_word() {
+    let set = |words: &str| format!("UPDATE \"t\" SET x = {words} a{KEY}");
+    let operator = || Err(format!("{WF}Unexpected operator"));
+    let keyword = || Err(format!("{WF}Unexpected keyword"));
+    assert_eq!(answer(&set("CASE NOT")), operator());
+    assert_eq!(answer(&set("NOT CASE")), keyword());
+    assert_eq!(answer(&set("PIVOT CASE NOT")), operator());
+    assert_eq!(answer(&set("NOT PIVOT CASE")), keyword());
+}
+
+// The thread a deep statement is parsed on keeps about five times the 26.9
+// MB that the worst parse used on a debug build (see the module comment).
+const _: () = assert!(LARGE_STACK_BYTES >= 4 * 26_900_000);
+
+#[test]
 fn a_long_condition_is_refused_without_overflowing() {
     // 8,189 and about 7,700 characters.
     assert_eq!(err(&nots(2040)), too_many_operators());
@@ -127,7 +144,7 @@ fn a_long_condition_is_refused_without_overflowing() {
 }
 
 #[test]
-fn a_condition_may_nest_1000_groups() {
+fn a_condition_may_nest_2000_groups() {
     assert!(parse(&groups(MAX_GROUP_DEPTH)).is_ok());
     assert_eq!(err(&groups(MAX_GROUP_DEPTH + 1)), too_deep());
     // 8,029 characters.
@@ -243,27 +260,28 @@ fn a_literal_may_nest_1000_containers() {
 }
 
 #[test]
-fn an_operand_may_nest_100_operands() {
-    // The innermost `x` is the hundredth operand.
-    assert!(parse(&calls(MAX_OPERAND_DEPTH - 1)).is_ok());
+fn nested_calls_parse_to_499_and_500_are_too_deep() {
+    // The innermost `x` is the five hundredth operand. The parser leaves the
+    // operator count of the 499 calls to the engine, which refuses the
+    // unknown function `f` first (see `walk`).
+    assert_eq!(answer(&calls(MAX_OPERAND_DEPTH - 1)), Ok(()));
     assert_eq!(err(&calls(MAX_OPERAND_DEPTH)), too_deep());
     assert_eq!(err(&calls(2700)), too_deep());
-    assert_eq!(
-        err(&format!("{SELECT}a = {}b", "not ".repeat(2000))),
-        too_deep()
-    );
 }
 
-/// The worst parse the caps allow: groups, operands and a literal each
-/// at their cap.
+/// The deepest statement found within the length limit: groups round a
+/// condition, round a bracket in a bracket, round calls with a bracket in
+/// their argument, round nested `FROM ... WHERE` forms, round lists (the
+/// module comment of `limits.rs` gives the stack it uses).
 fn worst() -> String {
     format!(
-        "{SELECT}{}a = {}{}1{}{}{}",
+        "{SELECT}{}m[k[{}a = {}b = {}1{}{}]] = 1{}",
         "(".repeat(MAX_GROUP_DEPTH),
-        "size(".repeat(MAX_OPERAND_DEPTH - 1),
-        "{'a': ".repeat(MAX_LITERAL_DEPTH),
-        "}".repeat(MAX_LITERAL_DEPTH),
-        ")".repeat(MAX_OPERAND_DEPTH - 1),
+        "f(j[".repeat(131),
+        "FROM a WHERE ".repeat(104),
+        "[".repeat(MAX_LITERAL_DEPTH),
+        "]".repeat(MAX_LITERAL_DEPTH),
+        "])".repeat(131),
         ")".repeat(MAX_GROUP_DEPTH)
     )
 }
@@ -271,13 +289,21 @@ fn worst() -> String {
 #[test]
 fn the_worst_parse_fits_half_the_large_stack() {
     let statement = worst();
+    assert!(
+        statement.len() <= MAX_STATEMENT_LENGTH,
+        "{}",
+        statement.len()
+    );
     let answer = std::thread::Builder::new()
         .stack_size(LARGE_STACK_BYTES / 2)
         .spawn(move || parse_with_full_caps(&statement).map(|_| ()))
         .unwrap()
         .join()
         .unwrap();
-    assert_eq!(answer.unwrap_err().message, nesting(".a"));
+    assert_eq!(
+        answer.unwrap_err().message,
+        format!("{WF}Expected data manipulation")
+    );
 }
 
 /// `head`, as many `open` as fit in the length limit, `inner`, as many
@@ -303,8 +329,6 @@ fn answer(sql: &str) -> Result<(), String> {
 /// error, the parser refuses the statement as nested too deep.
 fn nesting_forms() -> Vec<(&'static str, String, Result<(), String>)> {
     const WHERE: &str = "SELECT * FROM \"t\" WHERE ";
-    const KEYED: &str = "SELECT * FROM \"t\" WHERE pk = 'p' AND ";
-    const KEY: &str = " WHERE pk = 'p'";
     const INSERT: &str = "INSERT INTO \"t\" VALUE {'pk': 'x', 'v': ";
     let deep = || Err(too_deep());
     let refused_at = |column: usize, length: usize| {
@@ -492,23 +516,33 @@ fn nesting_forms() -> Vec<(&'static str, String, Result<(), String>)> {
             fill(WHERE, "NOT ", "a = 1", "", ""),
             Err(too_many_operators()),
         ),
-        ("NOTs in a SET value", set("x = ", "NOT ", "a", ""), deep()),
+        (
+            "NOTs in a SET value",
+            set("x = ", "NOT ", "a", ""),
+            Err(format!("{WF}Unexpected operator")),
+        ),
         (
             "NOTs in a bare statement",
             fill("", "NOT ", "a", "", ""),
             Err(crate::partiql::parser::EXISTS_OUTSIDE_TRANSACTION.to_owned()),
         ),
+        // 1,359 `+`, past the operators the SET values may hold, which the
+        // engine reports (see `walk`).
         (
             "arithmetic in parentheses",
             set("x = ", "(", "a", " + 1)"),
-            deep(),
+            Ok(()),
         ),
         (
             "signs before parentheses",
             set("x = ", "-(", "a", ")"),
             deep(),
         ),
-        ("CASE words", keyed("a = ", "CASE ", "b", "", ""), deep()),
+        (
+            "CASE words",
+            keyed("a = ", "CASE ", "b", "", ""),
+            Err(format!("{WF}Unexpected keyword")),
+        ),
         (
             "lists in an INSERT value",
             fill(INSERT, "[", "1", "]", "}"),
@@ -566,10 +600,205 @@ fn every_nesting_form_at_the_length_limit_parses_on_a_small_stack() {
     }
 }
 
+/// The depths the service was measured at, with the answer each statement
+/// gets: `Ok(())` where it parses. Measured 2026-11-24 on a table that does
+/// not exist, each statement twice: the service read every statement here
+/// that parses (it answered for the table), except that it failed with an
+/// internal error once each 1500 and 1800 levels of parentheses round a
+/// name, 1500 round a path and 1500 round an INSERT value; it failed 2000
+/// nested bags, which the parser refuses as nested past the literal cap,
+/// and it refused 301 and 440 nested `if_not_exists` calls for their
+/// operators, as the engine does. Where the service refused a statement for
+/// another reason (nested `size` calls for the operand type, `NOT` before a
+/// SET value, `CASE` words, 1160 nested maps for their nesting), the
+/// parser's own answer is given. The rows past a cap give the parser's own
+/// bound, where the service reads on: 700 levels of `size` calls in
+/// parentheses six times of six, and on some connections 2001 to 2700 groups
+/// round a name and 2500 round a path, an INSERT value and an IN member
+/// (measured 2026-11-28 and 2026-12-08, see
+/// docs/differences-from-dynamodb.md). On 2026-12-13 one connection read
+/// each depth past a cap here that it was sent, each twice (2001 to 2800
+/// round a name and round a condition, 2500 and 3000 round the other forms),
+/// and refused the `size` calls for the operand type of `size`.
+fn measured_depths() -> Vec<(&'static str, String, Result<(), String>)> {
+    let deep = || Err(too_deep());
+    let parens = |n: usize, inner: &str| format!("{}{inner}{}", "(".repeat(n), ")".repeat(n));
+    let set_value = |n: usize, open: &str, inner: &str, close: &str| {
+        format!(
+            "UPDATE \"t\" SET x = {}{inner}{}{KEY}",
+            open.repeat(n),
+            close.repeat(n)
+        )
+    };
+    let mut rows = Vec::new();
+    for n in [99, 100, 101, 1000, 1001, 1200, 1500, 1800, MAX_GROUP_DEPTH] {
+        rows.push((
+            "a name in parentheses",
+            format!("{KEYED}a = {}", parens(n, "b")),
+            Ok(()),
+        ));
+    }
+    for n in [MAX_GROUP_DEPTH + 1, 2500, 2700, 2800] {
+        rows.push((
+            "a name in parentheses",
+            format!("{KEYED}a = {}", parens(n, "b")),
+            deep(),
+        ));
+    }
+    for n in [MAX_GROUP_DEPTH + 1, 2700, 2800] {
+        rows.push((
+            "groups round a condition",
+            format!("{KEYED}{}", parens(n, "a = 1")),
+            deep(),
+        ));
+    }
+    for n in [100, 1001] {
+        rows.push((
+            "a string in parentheses",
+            format!("{KEYED}a = {}", parens(n, "'x'")),
+            Ok(()),
+        ));
+    }
+    for (n, want) in [
+        (100, Ok(())),
+        (1001, Ok(())),
+        (2500, deep()),
+        (3000, deep()),
+    ] {
+        rows.push((
+            "a SET value in parentheses",
+            format!("UPDATE \"t\" SET x = {}{KEY}", parens(n, "a")),
+            want,
+        ));
+    }
+    for n in [1000, 1001, 1500, MAX_GROUP_DEPTH] {
+        rows.push((
+            "a path in groups",
+            format!("{KEYED}{} = 1", parens(n, "a")),
+            Ok(()),
+        ));
+    }
+    for n in [MAX_GROUP_DEPTH + 1, 2500, 3000] {
+        rows.push((
+            "a path in groups",
+            format!("{KEYED}{} = 1", parens(n, "a")),
+            deep(),
+        ));
+    }
+    for (n, want) in [
+        (1001, Ok(())),
+        (1500, Ok(())),
+        (MAX_GROUP_DEPTH + 1, deep()),
+        (2500, deep()),
+        (3000, deep()),
+    ] {
+        rows.push((
+            "an INSERT value in parentheses",
+            format!(
+                "INSERT INTO \"t\" VALUE {{'pk': 'q', 'x': {}}}",
+                parens(n, "'v'")
+            ),
+            want,
+        ));
+    }
+    // The outer pair of parentheses is the IN list's.
+    for (n, want) in [
+        (1002, Ok(())),
+        (1500, Ok(())),
+        (MAX_GROUP_DEPTH + 2, deep()),
+        (2501, deep()),
+        (3001, deep()),
+    ] {
+        rows.push((
+            "an IN member in parentheses",
+            format!("{KEYED}a IN {}", parens(n, "1")),
+            want,
+        ));
+    }
+    for n in [100, 101, 300] {
+        rows.push((
+            "nested if_not_exists calls",
+            set_value(n, "if_not_exists(x, ", "1", ")"),
+            Ok(()),
+        ));
+        rows.push((
+            "nested list_append calls",
+            set_value(n, "list_append(", "l", ", [1])"),
+            Ok(()),
+        ));
+    }
+    // The engine refuses these for their operators (see `walk`).
+    for n in [301, 440] {
+        rows.push((
+            "nested if_not_exists calls",
+            set_value(n, "if_not_exists(x, ", "1", ")"),
+            Ok(()),
+        ));
+    }
+    // A size call in parentheses is a syntax error within the operand cap,
+    // where the service refuses the operand type.
+    for (n, want) in [
+        (101, Err(format!("{WF}Expected a comparison operator"))),
+        (700, deep()),
+        (1000, deep()),
+    ] {
+        rows.push((
+            "nested size calls in parentheses",
+            format!("{KEYED}{}a{} = 1", "(size(".repeat(n), "))".repeat(n)),
+            want,
+        ));
+    }
+    rows.push((
+        "nested size calls",
+        format!("{KEYED}{}a{} = 1", "size(".repeat(1354), ")".repeat(1354)),
+        deep(),
+    ));
+    for n in [100, 2031] {
+        rows.push((
+            "NOTs before a SET value",
+            set_value(n, "NOT ", "a", ""),
+            Err(format!("{WF}Unexpected operator")),
+        ));
+    }
+    for n in [100, 1626] {
+        rows.push((
+            "CASE words",
+            format!("{KEYED}a = {}b", "CASE ".repeat(n)),
+            Err(format!("{WF}Unexpected keyword")),
+        ));
+    }
+    // The service reads 1160 nested maps, the most the length limit holds,
+    // and refuses them for their nesting; the literal cap is 1000.
+    rows.push((
+        "maps in an INSERT value",
+        format!(
+            "INSERT INTO \"t\" VALUE {{'pk': 'q', 'x': {}1{}}}",
+            "{'a': ".repeat(1160),
+            "}".repeat(1160)
+        ),
+        deep(),
+    ));
+    rows.push((
+        "bags",
+        format!("{KEYED}a = {}1{}", "<<".repeat(2000), ">>".repeat(2000)),
+        deep(),
+    ));
+    rows
+}
+
+#[test]
+fn every_measured_depth_gets_its_answer() {
+    for (form, sql, want) in measured_depths() {
+        assert!(sql.len() <= MAX_STATEMENT_LENGTH, "{form}: {}", sql.len());
+        assert_eq!(answer(&sql), want, "{form}: {}", sql.len());
+    }
+}
+
 #[test]
 fn a_deep_statement_takes_little_of_the_callers_stack() {
-    // The inline budget keeps the caller's share to about 310 KB on a
-    // debug build; the rest of the parse runs on its own thread.
+    // The inline budget keeps the caller's share within 700 KB on a debug
+    // build (a chain of `FROM ... WHERE`; 324 KB for these two); the rest of
+    // the parse runs on its own thread.
     let answers = std::thread::Builder::new()
         .stack_size(1 << 20)
         .spawn(|| {
@@ -582,14 +811,21 @@ fn a_deep_statement_takes_little_of_the_callers_stack() {
         .join()
         .unwrap();
     assert_eq!(answers[0], Ok(()));
-    assert_eq!(answers[1].clone().unwrap_err().message, nesting(".a"));
+    assert_eq!(
+        answers[1].clone().unwrap_err().message,
+        format!("{WF}Expected data manipulation")
+    );
 }
 
 /// The most deeply nested statements that parse, by the bound on each: the
-/// operator count for a condition's tree, the operand cap for calls, the
+/// operator count for a condition's tree, calls in it included, the
+/// operator count of the SET values for calls and arithmetic in a value,
+/// the operand cap and the length limit for SET values past that count,
+/// which the engine refuses for a written value or for the count, the
 /// literal nesting rule for a value, and the literal cap for the condition
 /// of a SELECT with a call in its select list, which the parser leaves to
-/// the engine (see `walk`).
+/// the engine (see `walk`). 499 nested `if_not_exists` calls do not fit the
+/// length limit; 479 do.
 fn deepest_that_parse() -> Vec<String> {
     vec![
         nots(MAX_OPERATORS - 1),
@@ -606,15 +842,42 @@ fn deepest_that_parse() -> Vec<String> {
         format!("{SELECT}a = 1{}", " = true".repeat(MAX_OPERATORS - 1)),
         format!(
             "{SELECT}{}a{} = 1",
-            "size(".repeat(MAX_OPERAND_DEPTH - 1),
-            ")".repeat(MAX_OPERAND_DEPTH - 1)
+            "size(".repeat(MAX_OPERATORS - 1),
+            ")".repeat(MAX_OPERATORS - 1)
         ),
         format!(
             "{SELECT}x = {}1{}",
             "[".repeat(MAX_LITERAL_NESTING - 1),
             "]".repeat(MAX_LITERAL_NESTING - 1)
         ),
+        calls(MAX_OPERATORS),
+        format!(
+            "UPDATE \"t\" SET x = {}a{} WHERE pk = 'p'",
+            "(".repeat(MAX_OPERATORS),
+            " + 1)".repeat(MAX_OPERATORS)
+        ),
         calls(MAX_OPERAND_DEPTH - 1),
+        fill(
+            "UPDATE \"t\" SET x = ",
+            "if_not_exists(a,",
+            "1",
+            ")",
+            " WHERE pk = 'p'",
+        ),
+        fill(
+            "UPDATE \"t\" SET y = 1e200, x = ",
+            "(",
+            "a",
+            " + 1)",
+            " WHERE pk = 'p'",
+        ),
+        fill(
+            "UPDATE \"t\" SET x = ",
+            "(",
+            "a",
+            " + 1)",
+            " WHERE pk = 'p'",
+        ),
         format!(
             "SELECT COUNT(*) FROM \"t\" WHERE x = {}1{}",
             "[".repeat(MAX_LITERAL_DEPTH),
@@ -635,10 +898,18 @@ fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
     // worker, whose stack is tokio's default of 2 MiB. The parser's bounds
     // keep each walk and the drop of the tree within that stack on a debug
     // build. The most is for the literal checks of the last statement's
-    // condition, a value 1000 levels deep: 870 KB on Linux x86_64 (measured
-    // 2026-11-06), and about 1.1 MB on macOS arm64, whose debug frames are
-    // larger. The server refuses that statement for its projected call
-    // before these checks run.
+    // condition, a value 1000 levels deep: 880 KB on Linux x86_64 (measured
+    // 2026-11-24 with mincore; 870 KB on 2026-11-06), and about 1.1 MB on
+    // macOS arm64, whose debug frames are larger (measured 2026-11-06). The
+    // 300 nested calls take 200 KB and the 300 levels of arithmetic 150 KB
+    // (measured 2026-11-24). These checks, and the operator count after
+    // them, refuse the SET values past the count before the translation,
+    // except arithmetic on a literal that is not a number, or a `?` bound to
+    // such a value, within the count, which the translation refuses after at
+    // most 300 operators written before it and 300 written after it. The
+    // engine's write tests run that translation on a 2 MiB thread. The
+    // server refuses the last statement for its projected call before these
+    // checks run.
     const WORKER_STACK_BYTES: usize = 2 << 20;
     let statements: Vec<(String, Statement)> = deepest_that_parse()
         .into_iter()
@@ -653,6 +924,8 @@ fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
             let keys = KeyNames {
                 partition: "pk",
                 sort: Some("sk"),
+                table: None,
+                global: false,
             };
             for (sql, statement) in statements {
                 let _ = statement.parameter_count();

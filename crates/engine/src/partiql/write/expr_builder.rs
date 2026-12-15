@@ -79,14 +79,14 @@ impl ExprBuilder {
                     ArithOp::Sub => "-",
                 };
                 // The service type-checks an inline literal operand of an
-                // arithmetic expression up front: a non-number literal is an
-                // operand-type error naming the operator and the type, distinct
-                // from the generic runtime message a string ATTRIBUTE operand
-                // produces in the classic evaluator.
+                // arithmetic expression up front, and a `?` bound to a value
+                // as it does the same literal (measured 2026-12-13): a value
+                // that is not a number is an operand-type error naming the
+                // operator and the type, distinct from the generic runtime
+                // message a string ATTRIBUTE operand produces in the classic
+                // evaluator.
                 for side in [left.as_ref(), right.as_ref()] {
-                    if let Operand::Literal(av) = side
-                        && !matches!(av, AttributeValue::N(_))
-                    {
+                    if let Some(av) = side.not_a_number(params) {
                         return Err(DynamoDbError::ValidationException(format!(
                             "Incorrect operand type for operator or function; operator or function: {symbol}, operand type: {}",
                             av_type_label(av)

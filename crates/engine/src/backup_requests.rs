@@ -21,6 +21,7 @@
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::BackupSummary;
+pub(crate) use extenddb_core::validation::table_name_length::table_name_bounds;
 use extenddb_core::validation::validate_name_member;
 use extenddb_storage::backup_catalog::TimeBounds;
 use extenddb_storage::error::StorageError;
@@ -51,15 +52,31 @@ pub(crate) fn canonical_backup_arn(
 /// measured on DynamoDB; its text was not captured, so the "not valid" one
 /// is used), before the account is looked at.
 ///
+/// An ARN that starts with whitespace is `Invalid Backup ARN`, also when one
+/// line terminator follows it (the rows measured in
+/// `tests/test_backup_restore_fidelity.py`). So is an ARN whose backup id,
+/// counted as sent, is one or two characters and ends in whitespace
+/// ([`extenddb_core::backup_format::short_backup_id`]), such as `1 `, which
+/// the parser would refuse as "not valid" for the space. The parser answers
+/// `Invalid Backup ARN` to the other ids of one or two printable characters.
+///
 /// [`ARN_PARTITION`]: extenddb_storage::util::ARN_PARTITION
 pub(crate) fn check_backup_arn(
     backup_arn: &str,
 ) -> Result<extenddb_storage::util::BackupArnParts<'_>, DynamoDbError> {
     use extenddb_storage::util::BackupArnError;
+    if backup_arn.starts_with(char::is_whitespace)
+        || extenddb_core::backup_format::short_backup_id(backup_arn)
+            .is_some_and(|id| id.ends_with(char::is_whitespace))
+    {
+        return Err(DynamoDbError::ValidationException(
+            INVALID_BACKUP_ARN.to_owned(),
+        ));
+    }
     let parts = extenddb_storage::util::check_backup_arn(backup_arn).map_err(|e| {
         DynamoDbError::ValidationException(match e {
             BackupArnError::Invalid => BACKUP_ARN_NOT_VALID.to_owned(),
-            BackupArnError::Id => "Invalid Backup ARN".to_owned(),
+            BackupArnError::Id => INVALID_BACKUP_ARN.to_owned(),
         })
     })?;
     if parts.partition != extenddb_storage::util::ARN_PARTITION {
@@ -74,6 +91,11 @@ pub(crate) fn check_backup_arn(
 /// shape (measured on DynamoDB).
 pub(crate) const BACKUP_ARN_NOT_VALID: &str = "Invalid Request: BackupArn is not valid";
 
+/// The service's text for a `BackupArn` that starts with whitespace, whose
+/// backup id is not one, or whose backup id is one or two characters
+/// (measured on DynamoDB).
+const INVALID_BACKUP_ARN: &str = "Invalid Backup ARN";
+
 pub(crate) fn required_str<'a>(
     body: &'a Value,
     member: &str,
@@ -85,13 +107,6 @@ pub(crate) fn required_str<'a>(
              failed to satisfy constraint: Member must not be null"
         ))
     })
-}
-
-/// The length bounds for a `TableName` member: the deployment's, which
-/// default to the model's 3 to 255. `CreateTable` takes the same bounds, so a
-/// table the deployment could create can be backed up and listed.
-pub(crate) fn table_name_bounds(limits: &LimitsConfig) -> (usize, usize) {
-    (limits.min_table_name_length, limits.max_table_name_length)
 }
 
 /// The `TableName` of `CreateBackup` and `ListBackups`, which the service
@@ -230,6 +245,7 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
             ));
         }
     };
+    let filter = ListBackupsFilter::backup_type(body)?;
     let start = match body.get("ExclusiveStartBackupArn") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -242,7 +258,7 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
             Some(list_backups_cursor(arn, account_id, region, table_name)?)
         }
     };
-    let filter = ListBackupsFilter::parse(body)?;
+    let filter = filter.with_bounds(body)?;
 
     let bounds = TimeBounds {
         lower: filter.lower,
@@ -317,7 +333,7 @@ pub(crate) async fn list_backups<S: BackupCatalog + LegacyBackupReader + ?Sized>
 /// the region and table-name texts were captured as fragments ("does not
 /// match the region", "does not match the table name predicate") and are
 /// completed on the account text's pattern. Returns the cursor as this
-/// deployment issued it (whitespace trimmed).
+/// deployment issued it (one trailing line terminator stripped).
 fn list_backups_cursor(
     arn: &str,
     account_id: &str,
@@ -408,7 +424,11 @@ struct ListBackupsFilter {
 }
 
 impl ListBackupsFilter {
-    fn parse(body: &Value) -> Result<Self, DynamoDbError> {
+    /// The filter with its `BackupType` only. The service checks that member
+    /// before `ExclusiveStartBackupArn` (measured on 2026-12-08).
+    /// `list_backups` reads the time bounds with `with_bounds` after the cursor
+    /// (#1556 tracks that order).
+    fn backup_type(body: &Value) -> Result<Self, DynamoDbError> {
         let backup_type = match body.get("BackupType") {
             // The service model's default.
             None | Some(Value::Null) => Some("USER".to_owned()),
@@ -422,6 +442,14 @@ impl ListBackupsFilter {
                 ));
             }
         };
+        Ok(Self {
+            backup_type,
+            ..Self::default()
+        })
+    }
+
+    /// `self` with the time bounds of `body`.
+    fn with_bounds(self, body: &Value) -> Result<Self, DynamoDbError> {
         let bound = |member: &str| match body.get(member) {
             None | Some(Value::Null) => Ok(None),
             Some(v) => {
@@ -449,9 +477,9 @@ impl ListBackupsFilter {
             ));
         }
         Ok(Self {
-            backup_type,
             lower,
             upper,
+            ..self
         })
     }
 

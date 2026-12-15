@@ -31,9 +31,9 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::{
     BackupCatalog, BackupRestoreSource, BoxedFuture, BulkLoadFile, DataEngine, Finished,
     IdempotencyKey, ItemPairResult, JobClaim, JobPermit, LegacyBackupReader, MaintenanceClaim,
-    MetadataEngine, QueryResult, RestoreEngine, RestoreRequest, SnapshotEngine, StreamCapture,
-    StreamEngine, StreamListResult, StreamRecordsResult, TableEngine, TableSnapshot, TransactGetOp,
-    TransactWriteImages, TransactWriteOp, TtlTableInfo, WorkerStore,
+    MetadataEngine, QueryResult, ReadOptions, RestoreEngine, RestoreRequest, SnapshotEngine,
+    StreamCapture, StreamEngine, StreamListResult, StreamRecordsResult, TableEngine, TableSnapshot,
+    TransactGetOp, TransactWriteImages, TransactWriteOp, TtlTableInfo, WorkerStore,
 };
 use futures::stream::BoxStream;
 
@@ -65,7 +65,7 @@ pub struct FailingStore {
 impl FailingStore {
     pub fn new(error: DynamoDbError) -> Self {
         Self {
-            tables: HashMap::from([("T".to_owned(), true), ("U".to_owned(), false)]),
+            tables: HashMap::from([("TTT".to_owned(), true), ("UUU".to_owned(), false)]),
             items: BTreeMap::new(),
             failing: HashMap::new(),
             error,
@@ -136,13 +136,13 @@ pub fn table_arn(table: &str) -> String {
 }
 
 /// The three throttle errors a backend can report, each with its service
-/// message and one reason naming table T: the provisioned capacity error,
+/// message and one reason naming table TTT: the provisioned capacity error,
 /// the on-demand `ThrottlingException` and the account `RequestLimitExceeded`.
 pub fn throttle_errors(reason: &str) -> [DynamoDbError; 3] {
     let reasons = || {
         vec![ThrottlingReason {
             reason: reason.to_owned(),
-            resource: table_arn("T"),
+            resource: table_arn("TTT"),
         }]
     };
     [
@@ -296,6 +296,7 @@ impl DataEngine for FailingStore {
         &self,
         _key_info: &TableKeyInfo,
         key: &Item,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, Result<Option<Item>, StorageError>> {
         let result = if let Some(e) = self.failure(key) {
             Err(e)
@@ -349,6 +350,7 @@ impl DataEngine for FailingStore {
         _limit: Option<i64>,
         _exclusive_start_key: Option<&Item>,
         _index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, QueryResult> {
         unimplemented!("not exercised")
     }
@@ -361,6 +363,7 @@ impl DataEngine for FailingStore {
         _segment: Option<i64>,
         _total_segments: Option<i64>,
         _index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, QueryResult> {
         unimplemented!("not exercised")
     }

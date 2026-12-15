@@ -13,6 +13,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
+use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare};
 use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -307,11 +308,10 @@ pub(crate) async fn handle_request(
             // A throttle error from a batch is the engine's answer to a batch
             // whose every entry a backend throttled: its entries are throttle
             // events, as on a 200. A throttle that the backend reports on a
-            // table lookup also comes out as the batch's throttle error. That
-            // batch records the events of the keys throttled before the
-            // lookup, and its `ThrottledRequests` point names a table only
-            // when those keys are in one table, which need not be the table
-            // whose lookup failed. The service has no such failure.
+            // table lookup also comes out as the batch's throttle error. Every
+            // table is looked up before the first read or write, so that
+            // batch records no throttle events and its `ThrottledRequests`
+            // point names no table. The service has no such failure.
             if e.is_throttle() {
                 record_partial_batch_throttle(
                     &state.metrics,
@@ -554,7 +554,13 @@ async fn serve_request(
     // the checks' time as the dispatch segment.
     let mut checked_search = None;
     if operation == "SearchVectors"
-        && (crate::table_name_gate::check_table_name_chars(operation, &input, &account_id).is_ok()
+        && (crate::table_name_gate::check_table_name_chars(
+            operation,
+            &input,
+            &account_id,
+            &state.region,
+        )
+        .is_ok()
             || extenddb_engine::search_vectors_lacks_required_member(&input))
     {
         let check_start = std::time::Instant::now();
@@ -762,6 +768,8 @@ async fn serve_request(
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
+    let bare_nesting = expected_nesting_is_bare(operation, depth, &input);
+
     // --- Dispatch segment ---
     // The throttle events of a batch whose every entry a backend throttled:
     // the engine answers that one with the error alone and keeps its events
@@ -804,6 +812,9 @@ async fn serve_request(
             }
             Err(e) => Err(e),
         };
+    }
+    if bare_nesting {
+        dispatch_result = dispatch_result.map_err(bare_nesting_text);
     }
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;
@@ -880,6 +891,8 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+mod expected_nesting;
+
 #[cfg(test)]
 mod observer_tests;
 #[cfg(test)]
@@ -888,3 +901,7 @@ mod request_scope_tests;
 mod start_server_tests;
 #[cfg(test)]
 mod throttle_wire_tests;
+
+#[cfg(test)]
+#[path = "handler_member_order_tests.rs"]
+mod member_order_tests;

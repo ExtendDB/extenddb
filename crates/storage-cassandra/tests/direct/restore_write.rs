@@ -19,7 +19,8 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{
-    DataEngine, JobPermit, LegacyBackupReader, RestoreTableOverrides, TableEngine, TransactWriteOp,
+    DataEngine, JobPermit, LegacyBackupReader, ReadOptions, RestoreTableOverrides, TableEngine,
+    TransactWriteOp,
 };
 use extenddb_storage_cassandra::CassandraEngine;
 
@@ -337,7 +338,7 @@ async fn test_restored_rows_carry_a_version_and_take_every_later_write() {
         .expect("conditional put over a restored item");
     assert_eq!(
         engine
-            .get_item(&restored, &key("b", Some("1")))
+            .get_item(&restored, &key("b", Some("1")), ReadOptions::default())
             .await
             .expect("get b/1"),
         Some(replacement)
@@ -407,7 +408,7 @@ async fn test_restored_rows_carry_a_version_and_take_every_later_write() {
     );
     assert_eq!(
         engine
-            .get_item(&restored, &key("a", Some("2")))
+            .get_item(&restored, &key("a", Some("2")), ReadOptions::default())
             .await
             .expect("get a/2"),
         None
@@ -449,7 +450,7 @@ async fn test_restored_rows_carry_a_version_and_take_every_later_write() {
         .expect("transaction over restored items");
     assert_eq!(
         engine
-            .get_item(&restored, &key("c", Some("2")))
+            .get_item(&restored, &key("c", Some("2")), ReadOptions::default())
             .await
             .expect("get c/2"),
         Some(c2)
@@ -517,7 +518,7 @@ async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
         .await
         .expect("delete through the ACTIVE target");
     let updated = engine
-        .get_item(&restored, &key("a", Some("1")))
+        .get_item(&restored, &key("a", Some("1")), ReadOptions::default())
         .await
         .expect("get a/1");
     assert_eq!(
@@ -526,7 +527,7 @@ async fn test_writes_after_a_restore_on_a_host_whose_clock_leads_are_kept() {
     );
     assert_eq!(
         engine
-            .get_item(&restored, &key("b", Some("1")))
+            .get_item(&restored, &key("b", Some("1")), ReadOptions::default())
             .await
             .expect("get b/1"),
         None
@@ -698,7 +699,7 @@ async fn test_restored_pk_only_rows_take_later_writes() {
     );
     assert_eq!(
         engine
-            .get_item(&restored, &key("k69", None))
+            .get_item(&restored, &key("k69", None), ReadOptions::default())
             .await
             .expect("get k69"),
         None
