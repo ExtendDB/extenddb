@@ -47,38 +47,56 @@ impl Parser {
             // bare SELECT; one after them is a token left over.
             if self.is_keyword("LIMIT") {
                 self.bump();
-                // No value to read: a closer, the end, an operator or a
-                // reserved word is a term error, not an unsupported LIMIT.
-                let no_value = match &self.peek().kind {
-                    TokenKind::Ident(w) => matches!(
-                        word_class(w),
-                        WordClass::Keyword | WordClass::Operator | WordClass::Special
-                    ),
-                    TokenKind::Eof
-                    | TokenKind::RParen
-                    | TokenKind::Semicolon
-                    | TokenKind::Comma
-                    | TokenKind::Eq
-                    | TokenKind::Ne
-                    | TokenKind::Lt
-                    | TokenKind::Le
-                    | TokenKind::Gt
-                    | TokenKind::Ge
-                    | TokenKind::Plus
-                    | TokenKind::Minus => true,
+                // A sign, NOT or an opening parenthesis may precede the value
+                // (measured 2026-12: `LIMIT -1)`, `NOT 1)` and `(1)` are an
+                // unsupported LIMIT, `-)` and `NOT)` a term error). The
+                // clause is placed at the NOT itself, at the token after a
+                // sign or parenthesis.
+                let first = self.peek().clone();
+                let not = self.is_keyword("NOT");
+                if not
+                    || matches!(
+                        first.kind,
+                        TokenKind::Plus | TokenKind::Minus | TokenKind::LParen
+                    )
+                {
+                    self.bump();
+                }
+                // No term starts here (a closer, the end, punctuation, an
+                // operator or a reserved word): a term error, not an
+                // unsupported LIMIT.
+                let value = match &self.peek().kind {
+                    TokenKind::Number(_)
+                    | TokenKind::String(_)
+                    | TokenKind::QuotedIdent(_)
+                    | TokenKind::Ion(_)
+                    | TokenKind::Param => true,
+                    TokenKind::Ident(w) => {
+                        matches!(word_class(w), WordClass::Name | WordClass::Literal)
+                    }
                     _ => false,
                 };
-                if no_value {
-                    // SELECT starts a term, so the service calls it "term".
-                    if self.is_keyword("SELECT") {
-                        return Err(ParseError::well_formed("Unexpected term"));
-                    }
-                    return Err(self.term_error());
+                if !value {
+                    return Err(match self.peek().kind {
+                        // SELECT starts a term, so the service calls it "term".
+                        _ if self.is_keyword("SELECT") => {
+                            ParseError::well_formed("Unexpected term")
+                        }
+                        TokenKind::Slash | TokenKind::Concat => {
+                            ParseError::well_formed("Unexpected operator")
+                        }
+                        _ => self.term_error(),
+                    });
                 }
-                let t = self.bump();
+                let (at, length) = if not {
+                    (first, 3)
+                } else {
+                    (self.peek().clone(), 1)
+                };
+                self.bump();
                 self.refuse_clause(format!(
-                    "Unsupported clause: LIMIT at {}:{}:1",
-                    t.line, t.column
+                    "Unsupported clause: LIMIT at {}:{}:{length}",
+                    at.line, at.column
                 ));
             }
             for _ in 0..=depth {

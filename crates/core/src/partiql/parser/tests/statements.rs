@@ -686,19 +686,52 @@ fn a_limit_around_a_parenthesised_select() {
 
 #[test]
 fn a_limit_inside_parentheses_without_a_value_is_a_term_error() {
-    // Measured on the service (us-east-1): the token after LIMIT is no value.
+    // Measured on the service (us-east-1): what follows LIMIT decides the
+    // answer. A term (a sign or NOT, or a parenthesis, then a value) is an
+    // unsupported LIMIT; where none starts, the token gives the term error.
     let s = "SELECT * FROM \"t\"";
-    for (sql, want) in [
-        (format!("({s} LIMIT)"), "Unexpected term"),
-        (format!("(({s} LIMIT))"), "Unexpected term"),
-        (format!("({s} LIMIT))"), "Unexpected term"),
-        (format!("({s} LIMIT ;)"), "Unexpected term"),
-        (format!("({s} LIMIT);"), "Unexpected term"),
-        (format!("({s} LIMIT"), "Unexpected term"),
-        (format!("({s} LIMIT SELECT)"), "Unexpected term"),
-        (format!("({s} LIMIT LIMIT)"), "Unexpected keyword"),
-        (format!("({s} LIMIT ORDER)"), "Unexpected keyword"),
+    for (tail, want) in [
+        (")", "Unexpected term"),
+        ("))", "Unexpected term"),
+        (" ;)", "Unexpected term"),
+        (");", "Unexpected term"),
+        ("", "Unexpected term"),
+        (" SELECT)", "Unexpected term"),
+        (" LIMIT)", "Unexpected keyword"),
+        (" ORDER)", "Unexpected keyword"),
+        (" -)", "Unexpected term"),
+        (" NOT)", "Unexpected term"),
+        (" *)", "Unexpected term"),
+        (" [)", "Unexpected term"),
+        (" ])", "Unexpected term"),
+        (" {)", "Unexpected term"),
+        (" })", "Unexpected term"),
+        (" .)", "Unexpected term"),
+        (" <<)", "Unexpected term"),
+        (" >>)", "Unexpected term"),
+        (" ,)", "Unexpected term"),
+        (" / 1)", "Unexpected operator"),
+        (" || 1)", "Unexpected operator"),
+        (" = 1)", "Unexpected operator"),
+        (" <> 1)", "Unexpected operator"),
+        (" AND)", "Unexpected operator"),
+        (" IN)", "Unexpected operator"),
     ] {
+        let sql = format!("({s} LIMIT{tail}");
         assert_eq!(err(&sql), wf(want), "{sql}");
+    }
+    assert_eq!(err(&format!("(({s} LIMIT))")), wf("Unexpected term"));
+    // A sign, NOT or a parenthesis before a value: the LIMIT is unsupported,
+    // placed at the NOT (its length 3) or at the token after the rest.
+    for (tail, want) in [
+        ("1)", "Unsupported clause: LIMIT at 1:26:1"),
+        ("-1)", "Unsupported clause: LIMIT at 1:27:1"),
+        ("+1)", "Unsupported clause: LIMIT at 1:27:1"),
+        ("- 1)", "Unsupported clause: LIMIT at 1:28:1"),
+        ("NOT 1)", "Unsupported clause: LIMIT at 1:26:3"),
+        ("(1)", "Unsupported clause: LIMIT at 1:27:1"),
+    ] {
+        let sql = format!("({s} LIMIT {tail}");
+        assert_eq!(err(&sql), want, "{sql}");
     }
 }

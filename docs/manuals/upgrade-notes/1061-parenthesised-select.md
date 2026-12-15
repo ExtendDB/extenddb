@@ -6,8 +6,8 @@ Earlier releases answered `ValidationException` "Statement wasn't well formed, c
 
 - A missing closing parenthesis, such as `(SELECT * FROM "t"`, is "Expected RIGHT_PAREN".
 - A clause after the closing parenthesis (WHERE, ORDER BY, an extra `)`, LIMIT) is "Unexpected token after expression" (was "Unexpected term").
-- A LIMIT inside the parentheses with no value after it (`)`, `;`, an operator or a reserved word) is "Unexpected term" or "Unexpected keyword".
-- A LIMIT inside the parentheses is "Unsupported clause: LIMIT at <line>:<column>:1".
+- A LIMIT inside the parentheses with no value after it is a term error, by what follows: `)`, `;`, a comma, the end of the statement, `*`, `[`, `<<` and a sign or NOT with nothing after it are "Unexpected term"; an operator (`=`, `<>`, `/`, `||`, AND, IN) is "Unexpected operator"; a reserved word is "Unexpected keyword". A value after the LIMIT, with or without a sign, NOT or an opening parenthesis before it, is "Unsupported clause: LIMIT" (next item).
+- A LIMIT with a value inside the parentheses is "Unsupported clause: LIMIT at <line>:<column>:1", at the value, or after a sign or parenthesis at the token after it; after NOT it is at the NOT, with length 3.
 - BatchExecuteStatement and ExecuteTransaction returned the syntax error for `(SELECT ... WHERE <key>)` and now return the item.
 - The pairs are not held to the 2000-group nesting cap: a SELECT in 2001 or more pairs, which earlier releases refused with "expression nesting depth exceeded", now runs. The service reads about 2000 to 2200 pairs and answers InternalFailure from about 2500.
 
