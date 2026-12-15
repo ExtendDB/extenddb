@@ -14,7 +14,7 @@ mod migrations_support;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bson::{Document, doc};
+use bson::{Bson, Document, doc};
 use extenddb_storage::migrations::{
     CatalogStatus, MigrationError, MigrationId, Prepared, Startup, Target, exit, prepare_to_serve,
 };
@@ -52,11 +52,40 @@ async fn state(d: &Deployment) -> Vec<(String, Vec<Document>)> {
     found
 }
 
+/// The released catalog `name`, loaded into `d`, with every date a TTL
+/// index covers moved to one day after now before it is inserted. The
+/// fixtures' `stream_records` expired one day after they were dumped, and
+/// MongoDB's TTL monitor, which runs every 60 s by default, would delete
+/// them between two reads of [`state`] with nothing written. One day ahead
+/// keeps every re-dated document live through the test under each TTL
+/// index the catalogs carry, including those with an expiry of 0 s, whose
+/// field is the expiry time itself.
+async fn load(d: &Deployment, name: &str) {
+    let mut fixture = fixture::read(name);
+    let live = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() + 86_400_000);
+    for collection in fixture.databases.values_mut().flatten() {
+        let fields: Vec<String> = collection
+            .indexes
+            .iter()
+            .filter(|index| index.contains_key("expireAfterSeconds"))
+            .filter_map(|index| index.get_document("key").ok()?.keys().next().cloned())
+            .collect();
+        for document in &mut collection.documents {
+            for field in &fields {
+                if matches!(document.get(field), Some(Bson::DateTime(_))) {
+                    document.insert(field.clone(), live);
+                }
+            }
+        }
+    }
+    fixture::load(d, &fixture).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn apply_migrates_a_released_catalog_and_refuse_writes_nothing() {
     let Some(uri) = server() else { return };
     let d = Deployment::new(&uri, "start_apply").await;
-    fixture::load(&d, &fixture::read("0.1.14")).await;
+    load(&d, "0.1.14").await;
     let before = state(&d).await;
     let err = prepare(&d, &startup(false, Duration::from_secs(10)))
         .await
@@ -82,7 +111,7 @@ async fn apply_migrates_a_released_catalog_and_refuse_writes_nothing() {
 async fn apply_on_a_current_catalog_writes_nothing() {
     let Some(uri) = server() else { return };
     let d = Deployment::new(&uri, "start_current").await;
-    fixture::load(&d, &fixture::read("0.1.14")).await;
+    load(&d, "0.1.14").await;
     d.migrate().await.expect("migrate");
     let before = state(&d).await;
     let prepared = prepare(&d, &startup(true, Duration::from_secs(10)))
@@ -100,7 +129,7 @@ async fn apply_on_a_current_catalog_writes_nothing() {
 async fn apply_on_a_catalog_that_needs_attention_exits_5_and_writes_nothing() {
     let Some(uri) = server() else { return };
     let d = Deployment::new(&uri, "start_attention").await;
-    fixture::load(&d, &fixture::read("0.1.14")).await;
+    load(&d, "0.1.14").await;
     // An IAM user whose policy migration 2 cannot rewrite: both forms of
     // one tag key, with different values.
     let catalog = d.catalog();
@@ -178,7 +207,7 @@ async fn apply_on_a_catalog_that_needs_attention_exits_5_and_writes_nothing() {
 async fn apply_waits_for_a_held_migration_lock_and_exits_6() {
     let Some(uri) = server() else { return };
     let d = Deployment::new(&uri, "start_locked").await;
-    fixture::load(&d, &fixture::read("0.1.14")).await;
+    load(&d, "0.1.14").await;
     another_migrations_lock(&d).await;
     let before = state(&d).await;
     let started = Instant::now();
