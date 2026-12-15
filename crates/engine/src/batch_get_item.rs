@@ -46,6 +46,15 @@ pub async fn handle_batch_get_item(
         .collect();
     request_limits::check_batch_counts("BatchGetItem", &counts)?;
 
+    // A table name of a bad length comes ahead of the parameter, projection,
+    // duplicate key, NULL key and number checks of every table (measured
+    // 2026-12-15).
+    extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchGetItem",
+        input.request_items.keys(),
+        &ctx.limits,
+    )?;
+
     // Reject mixing expression and non-expression parameters anywhere in the
     // request. The check is request-wide: ProjectionExpression on one table and
     // AttributesToGet on another is still a mix, matching Amazon DynamoDB.
@@ -182,12 +191,6 @@ pub async fn handle_batch_get_item(
         let keys = &input.request_items[table_name].keys;
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
-
-    extenddb_core::validation::table_name_length::validate_request_items_keys(
-        "BatchGetItem",
-        input.request_items.keys(),
-        &ctx.limits,
-    )?;
 
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
     let mut total_rcu: f64 = 0.0;
