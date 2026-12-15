@@ -111,15 +111,20 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
     }
 }
 
+/// A `ValidationException` of a check of an `Expected` value, with the prefix
+/// `PutItem`, `UpdateItem` and `DeleteItem` give its text. Any other error
+/// stays as it is.
+fn prefixed(err: DynamoDbError) -> DynamoDbError {
+    match err {
+        DynamoDbError::ValidationException(text) => single_write(text),
+        other => other,
+    }
+}
+
 /// The nesting check of an `Expected` value, with the prefix `PutItem`,
 /// `UpdateItem` and `DeleteItem` give its text (measured 2026-12-12).
 fn check_value_depth(value: &AttributeValue) -> Result<(), DynamoDbError> {
-    extenddb_core::validation::validate_expression_value_nesting_depth(value).map_err(|err| {
-        match err {
-            DynamoDbError::ValidationException(text) => single_write(text),
-            other => other,
-        }
-    })
+    extenddb_core::validation::validate_expression_value_nesting_depth(value).map_err(prefixed)
 }
 
 /// Desugar a single `ExpectedAttributeValue` into a condition expression.
@@ -224,10 +229,7 @@ fn desugar_one(
     // table that does not exist (measured 2026-12-12 and 2026-12-13 on
     // PutItem, UpdateItem and DeleteItem). The count above is the only count
     // check of an entry.
-    crate::legacy_filter::validate_legacy_values(op_str, vals).map_err(|err| match err {
-        DynamoDbError::ValidationException(text) => single_write(text),
-        other => other,
-    })?;
+    crate::legacy_filter::validate_legacy_values(op_str, vals).map_err(prefixed)?;
 
     match op_str {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" => {
