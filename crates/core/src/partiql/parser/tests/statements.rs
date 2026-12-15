@@ -634,6 +634,10 @@ fn a_bad_returning_clause_is_a_syntax_error() {
         "RETURNING ALL ALL *",
         "RETURNING MODIFIED",
         "RETURNING MODIFIED BOGUS *",
+        "RETURNING NEW *",
+        "RETURNING OLD *",
+        "RETURNING MODIFIED ALL NEW *",
+        "RETURNING MODIFIED ALL OLD *",
     ] {
         for head in [
             "DELETE FROM \"t\" WHERE pk = 'a'",
@@ -652,6 +656,8 @@ fn a_returning_syntax_error_comes_ahead_of_an_alias_refusal() {
     for sql in [
         "DELETE FROM \"t\" AT x WHERE pk = 'a' RETURNING BOGUS *",
         "UPDATE \"t\" t SET a = 1 WHERE pk = 'a' RETURNING BOGUS *",
+        "DELETE FROM \"ab\" WHERE pk = ? RETURNING BOGUS *",
+        "UPDATE \"ab\" SET a = 1 WHERE pk = ? RETURNING BOGUS *",
     ] {
         assert_eq!(err(sql), element, "{sql}");
     }

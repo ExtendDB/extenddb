@@ -462,7 +462,7 @@ impl Parser {
     }
 
     /// The RETURNING clause of an UPDATE or a DELETE. Anything but
-    /// `[MODIFIED | ALL] (NEW | OLD) [*]` is a syntax error with one text
+    /// `(MODIFIED | ALL) (NEW | OLD) [*]` is a syntax error with one text
     /// (measured on us-east-1 for both statements and all three operations).
     pub(super) fn returning(&mut self) -> PResult<Option<Returning>> {
         if !self.eat_keyword("RETURNING") {
