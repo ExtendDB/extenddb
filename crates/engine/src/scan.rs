@@ -95,6 +95,7 @@ pub async fn handle_scan(
     // together, and Segment is below TotalSegments, is checked after the
     // expressions (see below).
     validate_scan_ranges(&input)?;
+    extenddb_core::validation::table_name_length::validate_table_arn_length(&input.table_name)?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[

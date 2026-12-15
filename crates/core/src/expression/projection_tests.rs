@@ -371,6 +371,21 @@ fn overlap_reports_first_pair_in_order() {
 }
 
 #[test]
+fn conflict_names_the_latest_earlier_path() {
+    // Measured 2026-12-13 in us-east-1.
+    assert_eq!(
+        overlap_msg("a.b, a[1]"),
+        "Invalid ProjectionExpression: Two document paths conflict with each other; \
+         must remove or rewrite one of these paths; path one: [a, b], path two: [a, [1]]"
+    );
+    assert_eq!(
+        overlap_msg("a.b, a.c, a[1]"),
+        "Invalid ProjectionExpression: Two document paths conflict with each other; \
+         must remove or rewrite one of these paths; path one: [a, c], path two: [a, [1]]"
+    );
+}
+
+#[test]
 fn overlap_uses_resolved_names() {
     let mut names = HashMap::new();
     names.insert("p".into(), "a".into());
