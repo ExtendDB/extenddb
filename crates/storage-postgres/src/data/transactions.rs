@@ -800,13 +800,6 @@ async fn execute_transact_write_op(
                 .map_err(|e| {
                     TxnOpError::Cancel(CancellationReason::index_key_empty_abort(e.to_string()))
                 })?;
-                // An index key this backend cannot store, computed by the
-                // update.
-                if refuse_nul_index_keys(&item, indexes).is_err() {
-                    return Err(TxnOpError::Cancel(CancellationReason::validation_error(
-                        NUL_IN_KEY,
-                    )));
-                }
                 // A stored vector attribute left in place that is not a
                 // vector, after the item size and the index keys (measured
                 // 2026-12-15).
@@ -815,6 +808,14 @@ async fn execute_transact_write_op(
                     .map_err(|e| {
                         TxnOpError::Cancel(CancellationReason::update_validation_error(&e))
                     })?;
+                // An index key this backend cannot store, computed by the
+                // update. The service stores it, so its own refusals come
+                // first.
+                if refuse_nul_index_keys(&item, indexes).is_err() {
+                    return Err(TxnOpError::Cancel(CancellationReason::validation_error(
+                        NUL_IN_KEY,
+                    )));
+                }
                 Ok(item)
             };
             // Evaluate condition against empty item if non-existent (DynamoDB semantics)

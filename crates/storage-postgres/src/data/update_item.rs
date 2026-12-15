@@ -238,14 +238,17 @@ impl PostgresEngine {
                     validation::SecondaryIndexEmptyContext::UpdateExpression,
                 )
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
-                refuse_nul_index_keys(&item, &indexes)?;
             }
             // A stored vector attribute left in place that is not a vector is
             // refused after the item size and the index keys (measured
-            // 2026-12-15).
+            // 2026-12-15), and ahead of an index key this backend cannot
+            // store, which the service accepts.
             stored_vectors
                 .validate(&item, &key_info.vector_indexes)
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
+            if !indexes.is_empty() {
+                refuse_nul_index_keys(&item, &indexes)?;
+            }
 
             // REMOVE and DELETE on a key that holds no row change nothing: the
             // service writes no item and emits no stream record (issue #478).
