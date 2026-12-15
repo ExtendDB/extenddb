@@ -1,0 +1,204 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+//! The nesting text of an `Expected` value without `1 validation error
+//! detected: `, for a `PutItem`, `UpdateItem` or `DeleteItem` whose members
+//! that the operation reads are 128 JSON levels deep or more.
+
+use extenddb_core::error::DynamoDbError;
+use extenddb_core::partiql::params::NESTING_MESSAGE;
+use serde_json::Value;
+
+use crate::request_parse::nesting_depth;
+
+/// Whether the service reads this request in its older form for the nesting
+/// refusal of an `Expected` value: a `PutItem`, `UpdateItem` or `DeleteItem`
+/// whose members that the operation reads are 128 JSON levels deep or more
+/// ([`read_levels`]). There it sends the nesting text without
+/// `1 validation error detected: ` (measured 2026-12-14, us-east-1: a `Value`
+/// of 62 nested maps, 128 levels, gets the text alone, and one of 61 maps
+/// around a string set, 127 levels, gets the prefix). `depth` is the depth of
+/// the whole body, never less than that of the members read, so a body of
+/// fewer than 128 levels is not walked. A body with `ExpressionAttributeValues`
+/// is left out: the nesting text there comes from those values, which the
+/// service names in its older form (#1858).
+pub(super) fn expected_nesting_is_bare(operation: &str, depth: usize, input: &Value) -> bool {
+    depth >= 128
+        && matches!(operation, "PutItem" | "UpdateItem" | "DeleteItem")
+        && input
+            .get("ExpressionAttributeValues")
+            .is_none_or(Value::is_null)
+        && read_levels(operation, input) >= 128
+}
+
+/// The JSON levels of `input` counted over the members that the operation
+/// reads: `Item` (`PutItem`) or `Key`, the `Value` of each `AttributeUpdates`
+/// entry (`UpdateItem`), and the `Value` and `AttributeValueList` of each
+/// `Expected` entry. The service counts no other member (measured 2026-12-14,
+/// us-east-1, beside a `Value` of 33 maps: an unknown member of 127 to 130
+/// nested lists, at the top level or in the entry, keeps the prefix, and so
+/// does a `Key`, `Item` or `AttributeUpdates` value of 63 maps in an
+/// operation that does not have that member).
+fn read_levels(operation: &str, input: &Value) -> usize {
+    let levels = |value: Option<&Value>| {
+        value.map_or(0, |value| {
+            nesting_depth(&serde_json::to_vec(value).unwrap_or_default())
+        })
+    };
+    // A map of entries is one level and each entry one more, around the
+    // deepest of the members of an entry that are read.
+    let entries = |member: &str, read: &[&str]| {
+        input
+            .get(member)
+            .and_then(Value::as_object)
+            .map_or(0, |entries| {
+                let entry = |entry: &Value| {
+                    1 + read.iter().map(|m| levels(entry.get(m))).max().unwrap_or(0)
+                };
+                1 + entries.values().map(entry).max().unwrap_or(0)
+            })
+    };
+    // `put_item_item` refuses a PutItem `Item` this deep first, with the text
+    // alone (#814). The `Item` arm changes no answer until that text carries
+    // the prefix.
+    let item = if operation == "PutItem" {
+        "Item"
+    } else {
+        "Key"
+    };
+    let updates = if operation == "UpdateItem" {
+        entries("AttributeUpdates", &["Value"])
+    } else {
+        0
+    };
+    1 + levels(input.get(item))
+        .max(entries("Expected", &["Value", "AttributeValueList"]))
+        .max(updates)
+}
+
+/// `err` without `1 validation error detected: ` when it is the nesting text,
+/// and unchanged otherwise.
+pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
+    match err {
+        DynamoDbError::ValidationException(message)
+            if message.strip_prefix("1 validation error detected: ") == Some(NESTING_MESSAGE) =>
+        {
+            DynamoDbError::ValidationException(NESTING_MESSAGE.to_owned())
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bare_nesting_text, expected_nesting_is_bare};
+    use crate::request_parse::nesting_depth;
+    use extenddb_core::error::DynamoDbError;
+    use extenddb_core::partiql::params::NESTING_MESSAGE;
+    use serde_json::{Value, json};
+
+    fn maps(n: usize, leaf: &Value) -> Value {
+        (0..n).fold(leaf.clone(), |v, _| json!({"M": {"a": v}}))
+    }
+
+    fn lists(n: usize) -> Value {
+        (1..n).fold(json!([]), |v, _| json!([v]))
+    }
+
+    #[test]
+    fn the_prefix_goes_when_the_members_read_reach_128_levels() {
+        // Each body, and whether the `PutItem`, `UpdateItem` and `DeleteItem`
+        // nesting text goes bare (measured 2026-12-14, us-east-1).
+        let leaf = json!({"S": "leaf"});
+        let set = json!({"SS": ["x"]});
+        let deep = json!({"a": {"Value": maps(33, &leaf)}});
+        let rows = [
+            (
+                "value-maps-62",
+                json!({"Expected": {"a": {"Value": maps(62, &leaf)}}}),
+                [true; 3],
+            ),
+            (
+                "value-maps-61-around-set",
+                json!({"Expected": {"a": {"Value": maps(61, &set)}}}),
+                [false; 3],
+            ),
+            (
+                "list-maps-61-around-set",
+                json!({"Expected": {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [maps(61, &set)]}}}),
+                [true; 3],
+            ),
+            (
+                "top-level-unknown-lists-127",
+                json!({"Expected": deep, "Zzz": lists(127)}),
+                [false; 3],
+            ),
+            (
+                "unknown-lists-127-in-the-entry",
+                json!({"Expected": {"a": {"Value": maps(33, &leaf), "Zzz": lists(127)}}}),
+                [false; 3],
+            ),
+            (
+                "key-maps-63",
+                json!({"Expected": deep, "Key": {"pk": maps(63, &leaf)}}),
+                [false, true, true],
+            ),
+            (
+                "item-maps-63",
+                json!({"Expected": deep, "Item": {"d": maps(63, &leaf)}}),
+                [true, false, false],
+            ),
+            (
+                "attribute-updates-maps-63",
+                json!({"Expected": deep, "AttributeUpdates": {"c": {"Value": maps(63, &leaf)}}}),
+                [false, true, false],
+            ),
+            // The `ExpressionAttributeValues` exclusion: the service answers
+            // this body with its usage text, not the nesting text (#1858).
+            (
+                "values-beside-value-maps-62",
+                json!({"Expected": {"a": {"Value": maps(62, &leaf)}}, "ExpressionAttributeValues": {}}),
+                [false; 3],
+            ),
+        ];
+        for (name, body, bare) in rows {
+            let depth = nesting_depth(body.to_string().as_bytes());
+            for (op, bare) in ["PutItem", "UpdateItem", "DeleteItem"]
+                .into_iter()
+                .zip(bare)
+            {
+                assert_eq!(
+                    expected_nesting_is_bare(op, depth, &body),
+                    bare,
+                    "{name} {op}"
+                );
+            }
+            assert!(
+                !expected_nesting_is_bare("TransactWriteItems", depth, &body),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_prefixed_nesting_text_changes() {
+        let text = |err| match err {
+            DynamoDbError::ValidationException(message) => message,
+            other => panic!("{other:?}"),
+        };
+        let wrapped = format!("1 validation error detected: {NESTING_MESSAGE}");
+        assert_eq!(
+            text(bare_nesting_text(DynamoDbError::ValidationException(
+                wrapped
+            ))),
+            NESTING_MESSAGE
+        );
+        let other =
+            "1 validation error detected: The parameter cannot be converted to a numeric value: x";
+        assert_eq!(
+            text(bare_nesting_text(DynamoDbError::ValidationException(
+                other.to_owned()
+            ))),
+            other
+        );
+    }
+}

@@ -703,11 +703,11 @@ COMPUTED_WORDING = "The update expression attempted to update the secondary inde
 
 
 class TestLiteralVersusComputedIndexKeyValues:
-    """Two type checks, as measured. A literal operand on an index key is checked on the
-    statement before the condition and before any action is applied, with the per-index
-    wording. A value computed from the item (an attribute reference, the fallback of
-    if_not_exists) is checked after the condition passes and the statement is applied,
-    with a wording that names neither attribute nor index."""
+    """Two type checks, as measured. An operand whose type the statement fixes (a literal,
+    list_append, arithmetic) is checked on the statement before the condition and before
+    any action is applied, with the per-index wording. A value written from an attribute
+    reference or from if_not_exists is checked after the condition passes and the
+    statement is applied, with a wording that names neither attribute nor index."""
 
     def test_attribute_reference_of_the_wrong_type_uses_the_computed_wording(self, dynamodb_client, indexed_table):
         key = _key("lc-ref")
@@ -761,6 +761,36 @@ class TestLiteralVersusComputedIndexKeyValues:
             )
         assert _err(exc_info)["Code"] == "ValidationException"
         assert _err(exc_info)["Message"] == TYPE_WORDING.format(attr="sidx", expected="S", actual="L", index="sidx-index")
+
+    @pytest.mark.parametrize(
+        "sk, update",
+        [
+            ("lc-sum", {"UpdateExpression": "SET sidx = z + sidx"}),
+            (
+                "lc-list-append",
+                {
+                    "UpdateExpression": "SET sidx = list_append(z, :l)",
+                    "ExpressionAttributeValues": {":l": {"L": [{"N": "1"}]}},
+                },
+            ),
+        ],
+        ids=["sum", "list-append"],
+    )
+    def test_a_sum_or_list_append_of_item_values_is_checked_on_the_statement(
+        self, dynamodb_client, indexed_table, sk, update
+    ):
+        # Measured 2026-12-14, on this item and on a missing item. For a sum the
+        # service names a set of number types after Actual: (#702), so the rows
+        # check the text before and after it.
+        key = _key(sk)
+        dynamodb_client.put_item(TableName=indexed_table, Item={**key, "sidx": {"S": "x"}})
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.update_item(TableName=indexed_table, Key=key, **update)
+        head, tail = TYPE_WORDING.split("{actual}")
+        assert _err(exc_info)["Code"] == "ValidationException"
+        assert _err(exc_info)["Message"].startswith(head.format(attr="sidx", expected="S"))
+        assert _err(exc_info)["Message"].endswith(tail.format(index="sidx-index"))
+        assert _item(dynamodb_client, indexed_table, key)["sidx"] == {"S": "x"}
 
     @pytest.mark.parametrize(
         "expr, vals, actual",

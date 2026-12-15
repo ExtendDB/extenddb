@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement};
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
+use extenddb_core::validation::number::operations::single_write;
 
 /// Desugar a legacy `Expected` map into a condition expression AST and maps.
 ///
@@ -39,6 +40,12 @@ pub fn desugar_expected(
     let mut sorted_entries: Vec<_> = expected.iter().collect();
     sorted_entries.sort_by_key(|(name, _)| *name);
 
+    // The service answers a shape fault in one entry ahead of a value fault
+    // in another (measured 2026-12-14, us-east-1).
+    for (attr_name, expected_val) in &sorted_entries {
+        check_shape(attr_name, expected_val)?;
+    }
+
     for (attr_name, expected_val) in sorted_entries {
         let path = Expr::Path(vec![PathElement::Attribute(attr_name.clone())]);
 
@@ -57,15 +64,18 @@ pub fn desugar_expected(
     Ok((combined, maps))
 }
 
-/// Desugar a single `ExpectedAttributeValue` into a condition expression.
-#[allow(clippy::too_many_lines)]
-fn desugar_one(
-    path: &Expr,
-    expected: &ExpectedAttributeValue,
-    values: &mut HashMap<String, AttributeValue>,
-    counter: &mut u32,
-) -> Result<Expr, DynamoDbError> {
-    // Case 1: Exists = true/false
+/// The text `DynamoDB` gives a `ComparisonOperator` with the wrong number of values.
+fn invalid_argument_count(op: &str) -> String {
+    format!(
+        "One or more parameter values were invalid: Invalid number of argument(s) for the {op} ComparisonOperator"
+    )
+}
+
+/// The checks of the fields an entry holds: `Exists` beside a
+/// `ComparisonOperator`, or false beside a `Value`; neither a `Value` nor a
+/// `ComparisonOperator`; and a `ComparisonOperator` beside both a `Value` and
+/// an `AttributeValueList`, or beside neither when it takes values.
+fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(), DynamoDbError> {
     if let Some(exists) = expected.exists {
         if expected.comparison_operator.is_some() {
             return Err(DynamoDbError::ValidationException(
@@ -79,8 +89,64 @@ fn desugar_one(
                     .to_owned(),
             ));
         }
+        return Ok(());
+    }
+    let Some(op_str) = expected.comparison_operator.as_deref() else {
+        if expected.value.is_none() {
+            return Err(DynamoDbError::ValidationException(
+                "One or more parameter values were invalid: Value or ComparisonOperator must be specified"
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    };
+    match (&expected.attribute_value_list, &expected.value) {
+        (Some(_), Some(_)) => Err(single_write(format!(
+            "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: {attr_name}"
+        ))),
+        (None, None) if !matches!(op_str, "NULL" | "NOT_NULL") => Err(single_write(format!(
+            "One or more parameter values were invalid: Value or AttributeValueList must be used with ComparisonOperator: {op_str} for Attribute: {attr_name}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The nesting check of an `Expected` value, with the prefix `PutItem`,
+/// `UpdateItem` and `DeleteItem` give its text (measured 2026-12-12).
+fn check_value_depth(value: &AttributeValue) -> Result<(), DynamoDbError> {
+    extenddb_core::validation::validate_expression_value_nesting_depth(value).map_err(|err| {
+        match err {
+            DynamoDbError::ValidationException(text) => single_write(text),
+            other => other,
+        }
+    })
+}
+
+/// Desugar a single `ExpectedAttributeValue` into a condition expression.
+///
+/// The `Value` of an entry, and every value of an entry with a
+/// `ComparisonOperator` whatever the operator, may hold 32 nested maps or
+/// lists, one more than an item attribute. A deeper value is refused with the
+/// nesting text after the field checks of every entry ([`check_shape`]) and
+/// ahead of the operator and value count checks of its own entry. The refusal
+/// comes before the table lookup, so a table that does not exist gets it too
+/// (measured 2026-12-12 on `PutItem`, `UpdateItem` and `DeleteItem`). The text
+/// carries the `1 validation error detected: ` prefix ([`check_value_depth`]).
+/// The service sends the text alone when the members of the request that the
+/// operation reads are 128 JSON levels deep or more (measured 2026-12-14), and
+/// the server's handler removes the prefix there.
+#[allow(clippy::too_many_lines)]
+fn desugar_one(
+    path: &Expr,
+    expected: &ExpectedAttributeValue,
+    values: &mut HashMap<String, AttributeValue>,
+    counter: &mut u32,
+) -> Result<Expr, DynamoDbError> {
+    // Case 1: Exists = true/false
+    if let Some(exists) = expected.exists {
         // Exists: true + Value → EQ comparison (legacy shorthand)
         if exists && let Some(val) = &expected.value {
+            check_value_depth(val)?;
             let placeholder = next_placeholder(counter);
             values.insert(placeholder.clone(), val.clone());
             return Ok(Expr::Compare {
@@ -101,13 +167,10 @@ fn desugar_one(
     }
 
     // Case 2: Value shorthand (no ComparisonOperator) → EQ
-    if expected.comparison_operator.is_none() {
-        let val = expected.value.as_ref().ok_or_else(|| {
-            DynamoDbError::ValidationException(
-                "One or more parameter values were invalid: Value or ComparisonOperator must be specified"
-                    .to_owned(),
-            )
-        })?;
+    if expected.comparison_operator.is_none()
+        && let Some(val) = &expected.value
+    {
+        check_value_depth(val)?;
         let placeholder = next_placeholder(counter);
         values.insert(placeholder.clone(), val.clone());
         return Ok(Expr::Compare {
@@ -117,12 +180,10 @@ fn desugar_one(
         });
     }
 
-    // Case 3: ComparisonOperator with AttributeValueList (or Value fallback).
-    // comparison_operator is guaranteed Some here: Case 1 handles exists,
-    // Case 2 handles comparison_operator.is_none().
-    // Real DynamoDB accepts Value as a single-element AttributeValueList when
-    // ComparisonOperator is present. The Java SDK uses this pattern for
-    // Expected conditions on set attributes (REQ-DATA-013).
+    // Case 3: ComparisonOperator. `Value` counts as a list of one (the Java
+    // SDK sends `Value` for Expected conditions on set attributes,
+    // REQ-DATA-013), an empty list as zero values, and NULL and NOT_NULL take
+    // zero values (measured in us-east-1 on 2026-11-14 and 2026-11-17).
     let Some(op_str) = expected.comparison_operator.as_deref() else {
         return Err(DynamoDbError::ValidationException(
             "One or more parameter values were invalid: Value or ComparisonOperator must be specified"
@@ -130,24 +191,35 @@ fn desugar_one(
         ));
     };
     let value_as_list;
-    let vals: &[AttributeValue] = match expected.attribute_value_list.as_deref() {
-        Some(list) if !list.is_empty() => list,
-        _ => match &expected.value {
-            Some(v) => {
-                value_as_list = [v.clone()];
-                &value_as_list
-            }
-            None => &[],
-        },
+    let vals: &[AttributeValue] = match (expected.attribute_value_list.as_deref(), &expected.value)
+    {
+        (Some(list), _) => list,
+        (None, Some(v)) => {
+            value_as_list = [v.clone()];
+            &value_as_list
+        }
+        (None, None) => &[],
     };
+    vals.iter().try_for_each(check_value_depth)?;
+    let count_ok = match op_str {
+        "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" | "BEGINS_WITH" | "CONTAINS" | "NOT_CONTAINS" => {
+            vals.len() == 1
+        }
+        "BETWEEN" => vals.len() == 2,
+        "IN" => !vals.is_empty(),
+        "NULL" | "NOT_NULL" => vals.is_empty(),
+        other => {
+            return Err(DynamoDbError::ValidationException(format!(
+                "One or more parameter values were invalid: unknown ComparisonOperator: {other}"
+            )));
+        }
+    };
+    if !count_ok {
+        return Err(single_write(invalid_argument_count(op_str)));
+    }
 
     match op_str {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" => {
-            if vals.len() != 1 {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "One or more parameter values were invalid: {op_str} requires exactly one AttributeValueList member"
-                )));
-            }
             let op = match op_str {
                 "EQ" => CompareOp::Eq,
                 "NE" => CompareOp::Ne,
@@ -166,12 +238,6 @@ fn desugar_one(
             })
         }
         "BETWEEN" => {
-            if vals.len() != 2 {
-                return Err(DynamoDbError::ValidationException(
-                    "One or more parameter values were invalid: BETWEEN requires exactly two AttributeValueList members"
-                        .to_owned(),
-                ));
-            }
             let p_low = next_placeholder(counter);
             let p_high = next_placeholder(counter);
             values.insert(p_low.clone(), vals[0].clone());
@@ -183,12 +249,6 @@ fn desugar_one(
             })
         }
         "BEGINS_WITH" => {
-            if vals.len() != 1 {
-                return Err(DynamoDbError::ValidationException(
-                    "One or more parameter values were invalid: BEGINS_WITH requires exactly one AttributeValueList member"
-                        .to_owned(),
-                ));
-            }
             let placeholder = next_placeholder(counter);
             values.insert(placeholder.clone(), vals[0].clone());
             Ok(Expr::Function {
@@ -197,12 +257,6 @@ fn desugar_one(
             })
         }
         "CONTAINS" => {
-            if vals.len() != 1 {
-                return Err(DynamoDbError::ValidationException(
-                    "One or more parameter values were invalid: CONTAINS requires exactly one AttributeValueList member"
-                        .to_owned(),
-                ));
-            }
             let placeholder = next_placeholder(counter);
             values.insert(placeholder.clone(), vals[0].clone());
             Ok(Expr::Function {
@@ -211,26 +265,11 @@ fn desugar_one(
             })
         }
         "NOT_CONTAINS" => {
-            if vals.len() != 1 {
-                return Err(DynamoDbError::ValidationException(
-                    "One or more parameter values were invalid: NOT_CONTAINS requires exactly one AttributeValueList member"
-                        .to_owned(),
-                ));
-            }
             let placeholder = next_placeholder(counter);
             values.insert(placeholder.clone(), vals[0].clone());
-            Ok(Expr::Not(Box::new(Expr::Function {
-                name: "contains".to_owned(),
-                args: vec![path.clone(), Expr::Placeholder(placeholder)],
-            })))
+            Ok(not_contains(path, placeholder))
         }
         "IN" => {
-            if vals.is_empty() {
-                return Err(DynamoDbError::ValidationException(
-                    "One or more parameter values were invalid: IN requires at least one AttributeValueList member"
-                        .to_owned(),
-                ));
-            }
             let list: Vec<Expr> = vals
                 .iter()
                 .map(|v| {
@@ -252,9 +291,7 @@ fn desugar_one(
             name: "attribute_not_exists".to_owned(),
             args: vec![path.clone()],
         }),
-        other => Err(DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: unknown ComparisonOperator: {other}"
-        ))),
+        _ => unreachable!(),
     }
 }
 
@@ -278,15 +315,35 @@ fn next_placeholder(counter: &mut u32) -> String {
     name
 }
 
+/// The legacy `NOT_CONTAINS` condition (`Expected`, `ScanFilter` and
+/// `QueryFilter`): `attribute_exists(path) AND NOT contains(path, value)`. A
+/// missing attribute fails it, where the expression `NOT contains(path, :v)`
+/// holds of a missing attribute (measured 2026-12-11).
+pub(crate) fn not_contains(path: &Expr, placeholder: String) -> Expr {
+    let exists = Expr::Function {
+        name: "attribute_exists".to_owned(),
+        args: vec![path.clone()],
+    };
+    let contains = Expr::Function {
+        name: "contains".to_owned(),
+        args: vec![path.clone(), Expr::Placeholder(placeholder)],
+    };
+    Expr::And(Box::new(exists), Box::new(Expr::Not(Box::new(contains))))
+}
+
+#[cfg(test)]
+#[path = "not_contains_tests.rs"]
+mod not_contains_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use extenddb_core::types::ConditionalOperator;
 
     fn make_expected(
-        value: Option<AttributeValue>,
         comparison_operator: Option<&str>,
         attribute_value_list: Option<Vec<AttributeValue>>,
+        value: Option<AttributeValue>,
     ) -> ExpectedAttributeValue {
         ExpectedAttributeValue {
             value,
@@ -296,49 +353,172 @@ mod tests {
         }
     }
 
+    fn s(v: &str) -> AttributeValue {
+        AttributeValue::S(v.to_owned())
+    }
+
+    fn desugar_tested(
+        tested: ExpectedAttributeValue,
+    ) -> Result<(Expr, ExpressionMaps), DynamoDbError> {
+        let mut expected = HashMap::new();
+        expected.insert("tested".to_owned(), tested);
+        desugar_expected(&expected, ConditionalOperator::And)
+    }
+
+    fn message(result: Result<(Expr, ExpressionMaps), DynamoDbError>) -> String {
+        match result {
+            Err(DynamoDbError::ValidationException(text)) => text,
+            other => panic!("expected a ValidationException, got {other:?}"),
+        }
+    }
+
+    /// The texts measured in us-east-1 for an entry `tested` of a PutItem,
+    /// UpdateItem or DeleteItem: a wrong number of values (2026-11-13,
+    /// 2026-11-14 and 2026-11-17, and NOT_NULL with a one-value list on
+    /// 2026-12-13), both `Value` and `AttributeValueList` (2026-11-17), and
+    /// neither (2026-11-14).
     #[test]
-    fn eq_with_value_and_comparison_operator() {
-        // Java SDK pattern: ComparisonOperator=EQ + Value (no AttributeValueList).
-        // Real DynamoDB treats Value as a single-element AttributeValueList.
+    fn refused_entries_get_the_measured_text() {
+        const PREFIX: &str =
+            "1 validation error detected: One or more parameter values were invalid: ";
+        const BOTH: &str =
+            "Value and AttributeValueList cannot be used together for Attribute: tested";
+        const NEITHER: &str = "Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: tested";
+        let count =
+            |op: &str| format!("Invalid number of argument(s) for the {op} ComparisonOperator");
+        let two = || Some(vec![s("READY"), s("OTHER")]);
+        let mut rows: Vec<(ExpectedAttributeValue, String)> = vec![
+            (make_expected(Some("EQ"), Some(vec![]), None), count("EQ")),
+            (make_expected(Some("EQ"), two(), None), count("EQ")),
+            (make_expected(Some("NE"), two(), None), count("NE")),
+            (make_expected(Some("IN"), Some(vec![]), None), count("IN")),
+            (
+                make_expected(Some("BETWEEN"), None, Some(s("READY"))),
+                count("BETWEEN"),
+            ),
+            (
+                make_expected(Some("BETWEEN"), Some(vec![s("x")]), None),
+                count("BETWEEN"),
+            ),
+            (
+                make_expected(Some("BETWEEN"), Some(vec![s("A"), s("M"), s("Z")]), None),
+                count("BETWEEN"),
+            ),
+            (
+                make_expected(Some("NULL"), None, Some(s("READY"))),
+                count("NULL"),
+            ),
+            (
+                make_expected(Some("NULL"), Some(vec![s("READY")]), None),
+                count("NULL"),
+            ),
+            (
+                make_expected(Some("NOT_NULL"), None, Some(s("READY"))),
+                count("NOT_NULL"),
+            ),
+            (
+                make_expected(Some("NOT_NULL"), Some(vec![s("READY")]), None),
+                count("NOT_NULL"),
+            ),
+            (
+                make_expected(Some("EQ"), Some(vec![s("READY")]), Some(s("READY"))),
+                BOTH.to_owned(),
+            ),
+            (
+                make_expected(Some("EQ"), Some(vec![]), Some(s("READY"))),
+                BOTH.to_owned(),
+            ),
+            (
+                make_expected(Some("NOT_NULL"), Some(vec![s("READY")]), Some(s("READY"))),
+                BOTH.to_owned(),
+            ),
+            (make_expected(Some("EQ"), None, None), NEITHER.to_owned()),
+            // An unknown operator gets the text of its value shape first
+            // (measured 2026-11-17).
+            (
+                make_expected(Some("FOO"), None, None),
+                "Value or AttributeValueList must be used with ComparisonOperator: FOO for Attribute: tested".to_owned(),
+            ),
+            (
+                make_expected(Some("FOO"), Some(vec![s("READY")]), Some(s("READY"))),
+                BOTH.to_owned(),
+            ),
+        ];
+        for op in [
+            "LE",
+            "LT",
+            "GE",
+            "GT",
+            "BEGINS_WITH",
+            "CONTAINS",
+            "NOT_CONTAINS",
+        ] {
+            rows.push((make_expected(Some(op), Some(vec![]), None), count(op)));
+            rows.push((make_expected(Some(op), two(), None), count(op)));
+        }
+        for (tested, want) in rows {
+            let label = format!("{tested:?}");
+            let got = message(desugar_tested(tested));
+            assert_eq!(got, format!("{PREFIX}{want}"), "{label}");
+        }
+    }
+
+    /// A wrong entry is refused beside a valid one, with no `ConditionalOperator`
+    /// (measured 2026-11-14): the two-entry PutItem of #1042.
+    #[test]
+    fn wrong_entry_beside_a_valid_one_is_refused() {
         let mut expected = HashMap::new();
         expected.insert(
-            "attr".to_owned(),
-            make_expected(
-                Some(AttributeValue::S("hello".to_owned())),
-                Some("EQ"),
-                None,
-            ),
+            "a".to_owned(),
+            make_expected(Some("BETWEEN"), Some(vec![s("x")]), None),
         );
-        let result = desugar_expected(&expected, ConditionalOperator::And);
-        assert!(
-            result.is_ok(),
-            "should accept Value + ComparisonOperator=EQ"
+        expected.insert(
+            "b".to_owned(),
+            make_expected(Some("EQ"), Some(vec![s("y")]), None),
+        );
+        assert_eq!(
+            message(desugar_expected(&expected, ConditionalOperator::And)),
+            format!(
+                "1 validation error detected: {}",
+                invalid_argument_count("BETWEEN")
+            )
         );
     }
 
+    /// The shapes that desugar. The service applied EQ, NE and IN with a
+    /// `Value` and BETWEEN with two values on 2026-11-14, and NOT_NULL with an
+    /// empty list or no field on 2026-11-17; NULL with no field was refused by
+    /// its condition on the seeded item (2026-11-17). NULL with an empty list
+    /// passed the value checks to the table lookup on 2026-12-13. One value
+    /// with the other operators, a list with IN and a one-value list with EQ
+    /// are the operators' documented shape.
     #[test]
-    fn eq_with_attribute_value_list() {
-        // Standard pattern: ComparisonOperator=EQ + AttributeValueList=[value].
-        let mut expected = HashMap::new();
-        expected.insert(
-            "attr".to_owned(),
-            make_expected(
-                None,
-                Some("EQ"),
-                Some(vec![AttributeValue::S("hello".to_owned())]),
-            ),
-        );
-        let result = desugar_expected(&expected, ConditionalOperator::And);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn eq_with_no_value_and_no_list_fails() {
-        // ComparisonOperator=EQ with neither Value nor AttributeValueList.
-        let mut expected = HashMap::new();
-        expected.insert("attr".to_owned(), make_expected(None, Some("EQ"), None));
-        let result = desugar_expected(&expected, ConditionalOperator::And);
-        assert!(result.is_err());
+    fn accepted_entries_desugar() {
+        let one = |v: &str| Some(vec![s(v)]);
+        let rows = vec![
+            make_expected(Some("EQ"), None, Some(s("READY"))),
+            make_expected(Some("EQ"), one("READY"), None),
+            make_expected(Some("NE"), None, Some(s("READY"))),
+            make_expected(Some("IN"), None, Some(s("READY"))),
+            make_expected(Some("IN"), Some(vec![s("a"), s("b"), s("c")]), None),
+            make_expected(Some("BETWEEN"), Some(vec![s("a"), s("z")]), None),
+            make_expected(Some("LE"), one("z"), None),
+            make_expected(Some("LT"), one("z"), None),
+            make_expected(Some("GE"), one("a"), None),
+            make_expected(Some("GT"), one("a"), None),
+            make_expected(Some("BEGINS_WITH"), one("R"), None),
+            make_expected(Some("CONTAINS"), one("R"), None),
+            make_expected(Some("NOT_CONTAINS"), one("x"), None),
+            make_expected(Some("NULL"), None, None),
+            make_expected(Some("NULL"), Some(vec![]), None),
+            make_expected(Some("NOT_NULL"), None, None),
+            make_expected(Some("NOT_NULL"), Some(vec![]), None),
+        ];
+        for tested in rows {
+            let label = format!("{tested:?}");
+            let result = desugar_tested(tested);
+            assert!(result.is_ok(), "{label}: {result:?}");
+        }
     }
 
     #[test]
@@ -347,9 +527,53 @@ mod tests {
         let mut expected = HashMap::new();
         expected.insert(
             "attr".to_owned(),
-            make_expected(Some(AttributeValue::N("42".to_owned())), None, None),
+            make_expected(None, None, Some(AttributeValue::N("42".to_owned()))),
         );
         let result = desugar_expected(&expected, ConditionalOperator::And);
         assert!(result.is_ok());
+    }
+
+    /// A field fault in entry `z` gets the answer it gets alone when entry `a`
+    /// holds a value nested 33 levels (measured 2026-12-14 on `PutItem`,
+    /// `UpdateItem` and `DeleteItem`, each request twice). The service also
+    /// answers `{"Exists": true}` with no `Value` first, which the engine
+    /// does not refuse (#1077).
+    #[test]
+    fn a_field_fault_comes_ahead_of_a_deep_value_in_another_entry() {
+        let mut deep = s("leaf");
+        for _ in 0..33 {
+            deep = AttributeValue::M(std::collections::BTreeMap::from([("a".to_owned(), deep)]));
+        }
+        let deep_entry = make_expected(None, None, Some(deep));
+        assert_eq!(
+            message(desugar_tested(deep_entry.clone())),
+            "1 validation error detected: Nesting Levels have exceeded supported limits: \
+             Attributes in the item have nested levels beyond supported limit"
+        );
+        let exists = |exists, tested| ExpectedAttributeValue {
+            exists: Some(exists),
+            ..tested
+        };
+        let faults = [
+            exists(false, make_expected(None, None, Some(s("1")))),
+            exists(true, make_expected(Some("EQ"), Some(vec![s("1")]), None)),
+            make_expected(None, None, None),
+            make_expected(None, Some(vec![s("1")]), None),
+            make_expected(Some("EQ"), Some(vec![s("1")]), Some(s("1"))),
+            make_expected(Some("EQ"), None, None),
+        ];
+        for fault in faults {
+            let label = format!("{fault:?}");
+            let alone = HashMap::from([("z".to_owned(), fault.clone())]);
+            let beside = HashMap::from([
+                ("a".to_owned(), deep_entry.clone()),
+                ("z".to_owned(), fault),
+            ]);
+            assert_eq!(
+                message(desugar_expected(&beside, ConditionalOperator::And)),
+                message(desugar_expected(&alone, ConditionalOperator::And)),
+                "{label}"
+            );
+        }
     }
 }

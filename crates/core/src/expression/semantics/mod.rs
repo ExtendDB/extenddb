@@ -11,7 +11,11 @@
 //! the service on 2026-10-14; each rule names the request that pinned it.
 //!
 //! Update expression, per node:
-//! - a document path: every `#name` element is defined;
+//! - a document path: its elements in written order, every `#name` element
+//!   is defined and every list index is at most 2147483647 (measured
+//!   2026-12-13: `SET #n[2147483648] = :v` reports `#n`, `SET
+//!   l[2147483648].#n = :v` reports the index, and `SET a = :w,
+//!   l[2147483648] = :v` reports `:w`);
 //! - a `:value` placeholder: defined;
 //! - `+` and `-`: after both operands, a placeholder operand must be a
 //!   number (`SET a = :s + :n` with a string `:s`);
@@ -29,6 +33,8 @@
 //!   reports the repeated `SET`).
 //!
 //! Condition expression, per node:
+//! - a document path: as in an update expression (measured 2026-12-13:
+//!   `foo(a) AND l[2147483648] = :v` reports `foo`);
 //! - operands of a comparison, `BETWEEN`, or `IN` are walked first; a
 //!   function in operand position must be `size`, and `size` in condition
 //!   position is refused (`attribute_exists(pk) = :v`, `size(pk)`);
@@ -36,9 +42,11 @@
 //!   condition functions as written (`ATTRIBUTE_EXISTS(pk)` is refused),
 //!   `if_not_exists` and `list_append` are refused by name, the operand count
 //!   is fixed per function, `attribute_exists` and `attribute_not_exists`
-//!   take a document path (`attribute_type(:v, :t)` is accepted), the second operand of
-//!   `begins_with` is a string or binary, and the second operand of
-//!   `attribute_type` is a string naming a type;
+//!   take a document path (`attribute_type(:v, :t)` is accepted), a `:value`
+//!   operand of `begins_with` is a string or binary and a `size` call operand
+//!   is refused as a number, the first operand checked first, and the second
+//!   operand of `attribute_type` is a `:value` string naming a type (a `size`
+//!   call is refused as a number, a document path with the list of every type);
 //! - a comparison or `BETWEEN` with an ordering operator: a placeholder
 //!   operand is a string, number, or binary.
 
@@ -120,4 +128,5 @@ mod tests;
 mod update_rules;
 
 pub use condition_rules::validate_condition_semantics;
+pub(crate) use refs::check_path_refs;
 pub use update_rules::validate_update_semantics;

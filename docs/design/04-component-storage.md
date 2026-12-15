@@ -224,7 +224,8 @@ Login rate limiting per user and source address:
 - `count_principal_failures`, `count_ip_failures`, `record_failed_login`,
   `cleanup_old_attempts`
 
-Records failed login attempts with the principal and the source address, and
+Records failed login attempts with a keyed hash of the principal
+(`extenddb_storage::login_principal`) and the source address, and
 counts them per (principal, source address) pair and per source address, so
 the server can refuse an address that has failed too often for one principal
 or overall without locking the principal out of other addresses.

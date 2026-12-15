@@ -35,7 +35,9 @@ use extenddb_core::partiql::operand_types::check_ordering_operands;
 use extenddb_core::partiql::params::{
     check_parameter_types, check_parameter_values, modelled_value,
 };
-use extenddb_core::partiql::parser::{MAX_STATEMENT_LENGTH, parse_for_execute_statement};
+use extenddb_core::partiql::parser::{
+    MAX_STATEMENT_LENGTH, PARAMETER_COUNT_MISMATCH, parse_for_execute_statement, too_many_operators,
+};
 use extenddb_core::partiql::values::{check_condition_values_in, check_written_values};
 use extenddb_core::partiql::{Statement, table_name_refusal};
 use extenddb_core::types::AttributeValue;
@@ -123,7 +125,12 @@ impl PartiqlExecutor for OperationContext {
     }
 
     async fn batch_execute_statement(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
-        batch::run(&translation_context(self), &body).await
+        // One contention deadline for the batch's statements: see `request_clock`.
+        extenddb_storage::request_clock::scope(
+            web_time::Instant::now(),
+            batch::run(&translation_context(self), &body),
+        )
+        .await
     }
 
     async fn execute_transaction(&self, body: Value) -> Result<DispatchResult, DynamoDbError> {
@@ -184,17 +191,23 @@ const TRANSLATED_EXPRESSION_LIMIT: usize = 16 * MAX_STATEMENT_LENGTH;
 
 /// The limits the requests a statement is translated into run with: `limits`
 /// with the size and token limits of an expression raised to
-/// [`TRANSLATED_EXPRESSION_LIMIT`]. The classic limits (4096 bytes and 4096
-/// tokens) apply to the expressions a caller writes. The text written for a
-/// statement is longer than the statement wherever a name or a value becomes
-/// a placeholder, and the service runs a statement within its own limits
-/// (8192 characters, 300 operators in its condition) whose text would be past
-/// the classic ones (measured 2026-11-02: a condition of 150 `begins_with`
-/// calls ANDed, 4275 bytes as classic text).
+/// [`TRANSLATED_EXPRESSION_LIMIT`], and no operator cap. The classic limits
+/// (4096 bytes, 4096 tokens and 300 operators) apply to the expressions a
+/// caller writes. The text written for a statement is longer than the
+/// statement wherever a name or a value becomes a placeholder, and the service
+/// runs a statement within its own limits (8192 characters, 300 operators in
+/// its condition) whose text would be past the classic ones (measured
+/// 2026-11-02: a condition of 150 `begins_with` calls ANDed, 4275 bytes as
+/// classic text). The PartiQL parser applies the operator cap to the
+/// statement. The written text holds more operators wherever a NOT is pushed
+/// onto the predicates under it or a key existence condition is added
+/// (measured 2026-11-19: a SELECT whose WHERE is NOT over 150 ANDed
+/// comparisons, 449 operators as classic text, returns the item).
 fn translation_limits(limits: &LimitsConfig) -> LimitsConfig {
     LimitsConfig {
         max_expression_length_bytes: TRANSLATED_EXPRESSION_LIMIT,
         max_expression_tokens: TRANSLATED_EXPRESSION_LIMIT,
+        max_expression_operators: usize::MAX,
         ..limits.clone()
     }
 }
@@ -350,13 +363,11 @@ pub(crate) fn member_parameters(list: Option<&Value>) -> impl Iterator<Item = Op
 /// statement-position prefix (measured 2026-11-02 and 2026-11-06), so it runs
 /// before the statement is parsed.
 ///
-/// The walk follows the parsed body: parameters and list elements in request
-/// order, the members of a map in the order the parsed request holds them,
-/// which is the request's when the build includes the MongoDB storage crate
-/// (any build of the whole workspace) and name order otherwise. The service
-/// walks map members in request order (measured 2026-11-02), so in name order,
-/// when two members of one map both have a problem, the one reported here can
-/// differ.
+/// The walk follows the parsed body, with parameters and list elements in
+/// request order. It visits the members of a map in the order the service
+/// checks them, the order a Java `HashMap` of the map yields them (see
+/// `extenddb_core::map_order::hash_map_order`; measured 2026-11-12 and
+/// 2026-11-19).
 ///
 /// # Errors
 ///
@@ -373,13 +384,16 @@ pub(crate) fn check_parameters(parameters: Option<&Value>) -> Result<(), String>
 /// literals of the condition (number literals against the item number
 /// rules, empty bags, number sets with two equal members), the operand types
 /// of ordering comparisons, the values an INSERT or an UPDATE writes (the
-/// same literal checks, and the calls of a SET value), then update paths that
-/// overlap or conflict. `source` is the statement's text. The first three
-/// come in that order on all three operations (measured 2026-11-02), except
-/// that `ExecuteStatement` reports a projected call once the target is
-/// resolved; the condition's literals come ahead of the operand types and
-/// the written values after them, and the written values ahead of
-/// overlapping paths (measured 2026-11-06, see `values`).
+/// same literal checks, and the calls of a SET value), update paths that
+/// overlap or conflict, then the operator count of the SET values, which a
+/// `?` with no parameter comes ahead of. `source` is the statement's text.
+/// The first three come in that order on all three operations (measured
+/// 2026-11-02), except that `ExecuteStatement` reports a projected call once
+/// the target is resolved; the condition's literals come ahead of the
+/// operand types and the written values after them, and the written values
+/// ahead of overlapping paths (measured 2026-11-06, see `values`). The
+/// operator count comes after all of them (measured 2026-12-13, see the
+/// parser's `walk`).
 ///
 /// # Errors
 ///
@@ -398,10 +412,28 @@ pub(crate) fn check_statement(
     check_condition_values_in(stmt, source)?;
     check_ordering_operands(stmt, params)?;
     check_written_values(stmt, source)?;
-    match stmt {
-        Statement::Update(update) => write::check_overlapping_paths(update),
-        _ => Ok(()),
+    let Statement::Update(update) = stmt else {
+        return Ok(());
+    };
+    write::check_overlapping_paths(update)?;
+    if update.operator_count_refused {
+        check_parameter_count(stmt, params.len())?;
+        return Err(too_many_operators());
     }
+    Ok(())
+}
+
+/// Refuse a statement with more `?` placeholders than the `supplied`
+/// parameters. Supplying more parameters than placeholders is not an error.
+///
+/// # Errors
+///
+/// Returns the service's count-mismatch message.
+pub(crate) fn check_parameter_count(stmt: &Statement, supplied: usize) -> Result<(), String> {
+    if supplied < stmt.parameter_count() {
+        return Err(PARAMETER_COUNT_MISMATCH.to_owned());
+    }
+    Ok(())
 }
 
 /// The table name rule, the first check a parsed statement gets.
@@ -490,6 +522,9 @@ mod tests {
             translated.max_attribute_name_bytes,
             classic.max_attribute_name_bytes
         );
+        // The PartiQL parser counts the statement's operators instead.
+        assert_eq!(classic.max_expression_operators, 300);
+        assert_eq!(translated.max_expression_operators, usize::MAX);
     }
 
     #[test]
@@ -712,6 +747,259 @@ mod tests {
             ),
         ] {
             assert_eq!(checked(sql, params), Err(OPERAND_TYPE.to_owned()), "{sql}");
+        }
+    }
+
+    /// UPDATE statements whose SET values hold 301 operators, alone or with
+    /// one more assignment or condition, the parameters of the request, and
+    /// the answer of these checks: the service's answer before it reads the
+    /// table, or `Ok(())` for arithmetic on a literal, or on a `?` bound to
+    /// a value, that is not a number, which the translation refuses for its
+    /// type (measured in us-east-1 on 2026-11-24 and 2026-11-28, each
+    /// statement twice, with the assignment beside the 301, on 2026-11-29
+    /// with it written first and written last, on 2026-12-12 for the
+    /// repeated key, on 2026-12-13, each statement twice, in both places,
+    /// on a table that exists and on one that does not, and on 2026-12-14
+    /// four times for a sign on the right of the 301st operator). The answer
+    /// of a sign, of a call with the wrong number of arguments and of
+    /// arithmetic on a value that is not a number depends on where it is
+    /// written; the rest do not. tests/test_partiql_limits.py sends the same
+    /// statements.
+    fn set_operator_counts() -> Vec<(String, Vec<AttributeValue>, Result<(), String>)> {
+        let ops = |n: usize| {
+            (0..n)
+                .map(|i| format!("x{i} = a + 1"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let flat = ops(301);
+        let groups = |n: usize| format!("y = {}'x'{}", "(".repeat(n), " + 1)".repeat(n));
+        let calls_and_groups = |n: usize| {
+            format!(
+                "y = {}'x'+1{}",
+                "(if_not_exists(b,".repeat(n),
+                ")+1)+1".repeat(n)
+            )
+        };
+        let update = |sets: &str| format!("UPDATE \"tbl\" SET {sets} WHERE pk = 'q'");
+        let count = || Err(too_many_operators());
+        let overflow = "Number overflow. Attempting to store a number with magnitude larger than \
+                        supported range under root";
+        let nesting = |step: &str| {
+            format!(
+                "Nesting Levels have exceeded supported limits under root{}",
+                step.repeat(32)
+            )
+        };
+        let lists = format!("y = {}1{}", "[".repeat(33), "]".repeat(33));
+        let maps = format!("y = {}1{}", "{'a': ".repeat(33), "}".repeat(33));
+        let operands = |name: &str, count: usize| {
+            Err(format!(
+                "Incorrect number of operands for operator or function; operator or function: \
+                 {name}, number of operands: {count}"
+            ))
+        };
+        let mut rows = vec![
+            (update(&ops(300)), Ok(())),
+            (update(&flat), count()),
+            (format!("{} RETURNING ALL NEW *", update(&flat)), count()),
+            (
+                format!("UPDATE \"tbl\" SET {flat} WHERE pk = 'q' AND pk = 'r'"),
+                count(),
+            ),
+            (
+                update(&format!(
+                    "x = {}1{}",
+                    "if_not_exists(x, ".repeat(301),
+                    ")".repeat(301)
+                )),
+                count(),
+            ),
+            (update(&format!("y = -a, {flat}")), operands("-", 1)),
+            (update(&format!("{flat}, y = -a")), count()),
+            (update(&format!("{}, y = -(a + 1)", ops(300))), count()),
+            (
+                update(&format!("{}, y = 'x' + -b", ops(300))),
+                operands("-", 1),
+            ),
+            // Not measured: a sign or a string sum in a call that is the
+            // 301st operator, or on the right of the 301st (main's answers).
+            (
+                update(&format!("{}, y = if_not_exists(c, -b)", ops(300))),
+                operands("-", 1),
+            ),
+            (
+                update(&format!("{}, y = 'x' + if_not_exists(c, -b)", ops(300))),
+                operands("-", 1),
+            ),
+            (
+                update(&format!("{}, y = if_not_exists(c, 'x' + a)", ops(300))),
+                Ok(()),
+            ),
+            (update(&format!("{}, y = 1 + ('x' + a)", ops(300))), Ok(())),
+            // A SET value that holds more than 301 operators round the
+            // string and before it: 299 calls, each on the right of a `1+`,
+            // round 300 sums and the string. The count keeps the
+            // translation within the stack (see the parser's `walk`).
+            (
+                update(&format!(
+                    "y = {}{}1{} + ('x' + 1){}",
+                    "1+if_not_exists(b,".repeat(299),
+                    "(".repeat(300),
+                    "+1)".repeat(300),
+                    ")".repeat(299)
+                )),
+                count(),
+            ),
+            (
+                update(&format!("y = if_not_exists(a, 1, 2), {flat}")),
+                operands("if_not_exists", 3),
+            ),
+            (
+                format!("UPDATE \"tbl\" SET {flat} WHERE pk = 'q' AND x < true"),
+                Err(OPERAND_TYPE.to_owned()),
+            ),
+            (
+                format!("UPDATE \"tbl\" SET {flat} WHERE pk = 'q' AND b = <<>>"),
+                Err("Empty bags are not supported".to_owned()),
+            ),
+            // The service names another path second when other paths come
+            // before the pair (`[x129]` after the 301, `[x2]` after three).
+            (
+                update(&format!("q = 1, q = 2, {flat}")),
+                Err(
+                    "Two document paths overlap with each other; must remove or rewrite one \
+                     of these paths; path one: [q], path two: [q]"
+                        .to_owned(),
+                ),
+            ),
+            // Arithmetic on a literal that holds no more than the 301st
+            // operator, then past it.
+            (update(&format!("y = 'x' - a, {flat}")), Ok(())),
+            (update(&format!("{}, y = 'x' + a", ops(300))), Ok(())),
+            (update(&format!("{}, y = a + 'x'", ops(300))), Ok(())),
+            (
+                update(&format!("{}, y = 'x' + a, z = a + 1", ops(299))),
+                Ok(()),
+            ),
+            (update(&format!("{}, y = (a + 1) + 'x'", ops(300))), count()),
+            (
+                update(&format!("y = if_not_exists(b, 'x' + a), {flat}")),
+                Ok(()),
+            ),
+            // The string in 300 groups, each closed by a `+ 1`, then in 301,
+            // and in 150 and 151 levels of a call in a group, each closed by a
+            // `+1`. The service gives the operand type for 301 groups and 151
+            // levels too (measured at 301, 400 and 1000 groups, and at 151 and
+            // 300 levels); the count keeps the translation within 300 groups
+            // and calls (see the parser's `walk`).
+            (update(&groups(300)), Ok(())),
+            (update(&groups(301)), count()),
+            (update(&calls_and_groups(150)), Ok(())),
+            (update(&calls_and_groups(151)), count()),
+        ];
+        for literal in ["'x'", "true", "null", "[1]", "{'a': 1}", "<<1>>", "<<'a'>>"] {
+            for value in [format!("y = {literal} + a"), format!("y = a + {literal}")] {
+                rows.push((update(&format!("{value}, {flat}")), Ok(())));
+                rows.push((update(&format!("{flat}, {value}")), count()));
+            }
+        }
+        for (value, want) in [
+            ("y = 1e200", overflow.to_owned()),
+            ("y = 1e126", overflow.to_owned()),
+            (
+                "y = size(a)",
+                "The function is not allowed in an update expression; function: size".to_owned(),
+            ),
+            (lists.as_str(), nesting("[0]")),
+            (maps.as_str(), nesting(".a")),
+            ("y = ?", PARAMETER_COUNT_MISMATCH.to_owned()),
+            (
+                "y = <<1, 'a'>>",
+                "Unsupported data type in Bag. DynamoDB only supports either numbers or \
+                 strings in bags"
+                    .to_owned(),
+            ),
+            (
+                "\"\" = 1",
+                "Path component cannot be an empty string".to_owned(),
+            ),
+            ("y = <<>>", "Empty bags are not supported".to_owned()),
+            (
+                "y = <<1, 1.0>>",
+                "One or more parameter values were invalid: Input collection [1, 1.0] contains \
+                 duplicates! under root"
+                    .to_owned(),
+            ),
+            (
+                "y = <<'a', 'a'>>",
+                "One or more parameter values were invalid: Input collection [a, a] contains \
+                 duplicates."
+                    .to_owned(),
+            ),
+        ] {
+            rows.push((update(&format!("{value}, {flat}")), Err(want.clone())));
+            rows.push((update(&format!("{flat}, {value}")), Err(want)));
+        }
+        // The refusals that name where the call or the number is written.
+        for sets in [format!("y = foo(a), {flat}"), format!("{flat}, y = foo(a)")] {
+            let sql = update(&sets);
+            let column = sql.find("foo(").unwrap() + 1;
+            rows.push((
+                sql,
+                Err(format!("Unrecognized function: foo at 1:{column}:3")),
+            ));
+        }
+        for sets in [format!("y = -0.0, {flat}"), format!("{flat}, y = -0.0")] {
+            let sql = update(&sets);
+            let column = sql.find("-0.0").unwrap() + 2;
+            rows.push((
+                sql,
+                Err(format!(
+                    "Negative zero decimal is not supported under key root at 1:{column}:3"
+                )),
+            ));
+        }
+        let mut rows: Vec<_> = rows
+            .into_iter()
+            .map(|(sql, want)| (sql, Vec::new(), want))
+            .collect();
+        // A `?` bound to a value is answered as the same literal is.
+        let string = AttributeValue::S("x".to_owned());
+        for (sets, value, want) in [
+            (format!("y = ? + a, {flat}"), string.clone(), Ok(())),
+            (format!("{flat}, y = ? + a"), string, count()),
+            (
+                format!("y = ? + a, {flat}"),
+                AttributeValue::N("1".to_owned()),
+                count(),
+            ),
+        ] {
+            rows.push((update(&sets), vec![value], want));
+        }
+        rows
+    }
+
+    #[test]
+    fn too_few_parameters_are_refused_and_more_are_not() {
+        let stmt = parse("UPDATE \"t\" SET a = ? WHERE pk = ? AND sk = 's'").unwrap();
+        assert_eq!(
+            check_parameter_count(&stmt, 1),
+            Err(PARAMETER_COUNT_MISMATCH.to_owned())
+        );
+        assert!(check_parameter_count(&stmt, 2).is_ok());
+        assert!(check_parameter_count(&stmt, 3).is_ok());
+        let quoted = parse("UPDATE \"t\" SET a = '?' WHERE pk = 'k'").unwrap();
+        assert!(check_parameter_count(&quoted, 0).is_ok());
+    }
+
+    #[test]
+    fn the_operator_count_of_the_set_values_comes_after_the_other_checks() {
+        for (sql, params, want) in set_operator_counts() {
+            let got = parse_for_execute_statement(&sql, &params)
+                .map_err(|e| e.message)
+                .and_then(|statement| check_statement(&statement, &params, &sql));
+            assert_eq!(got, want, "{} ... {}", &sql[..40], &sql[sql.len() - 60..]);
         }
     }
 
