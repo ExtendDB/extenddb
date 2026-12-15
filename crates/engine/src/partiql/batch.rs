@@ -273,7 +273,8 @@ pub(super) async fn run(
                     && let Statement::Update(update) = &stmt
                     && matches!(&error, DynamoDbError::ValidationException(m) if m == write::STORED_VECTOR_MESSAGE)
                 {
-                    // An item a concurrent write changed is not charged.
+                    // A statement whose second evaluation errs is not
+                    // charged (see `refused_stored_vector_units`).
                     let units = super::item_depth::refused_stored_vector_units(ctx, update, &req);
                     if let Ok(units) = units.await {
                         capacity.add_failed(&table, units);

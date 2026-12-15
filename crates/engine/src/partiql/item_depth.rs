@@ -123,19 +123,20 @@ pub(super) async fn unwritable_update_error(
     req: &SingleRequest,
 ) -> Option<DynamoDbError> {
     match evaluate_without_writing(ctx, parts, req).await {
-        Ok(item) => validate_item_nesting_depth(&item)
+        Ok((_, item)) => validate_item_nesting_depth(&item)
             .is_err()
             .then(|| DynamoDbError::ValidationException(ITEM_NESTING_MESSAGE.to_owned())),
         Err(err) => Some(err),
     }
 }
 
-/// The item an update would store, or the error it meets on the way.
+/// The stored item, read once, and the item the update would store in its
+/// place, or the error the update meets on the way.
 async fn evaluate_without_writing(
     ctx: &OperationContext,
     parts: &UpdateParts,
     req: &SingleRequest,
-) -> Result<Item, DynamoDbError> {
+) -> Result<(Option<Item>, Item), DynamoDbError> {
     let key_info = ctx
         .table_key_info(&parts.table)
         .await
@@ -165,7 +166,7 @@ async fn evaluate_without_writing(
         return_values_on_failure(req.return_values_on_condition_check_failure.as_deref());
     let stored =
         stored_item_if_condition_holds(ctx, &key_info, &key, &condition, &maps, on_failure).await?;
-    let mut item = stored.unwrap_or(key);
+    let mut item = stored.clone().unwrap_or(key);
     // The item nesting refusal comes before the refusal of an update that
     // leaves a stored non-vector in place (measured 2026-12-13), and an update
     // the nesting check passes goes on to `UpdateItem`, which makes that one.
@@ -176,7 +177,7 @@ async fn evaluate_without_writing(
         &key_info.vector_indexes,
         &key_info.attribute_definitions,
     )?;
-    Ok(item)
+    Ok((stored, item))
 }
 
 /// The write units `BatchExecuteStatement` charges an `UPDATE` refused for
@@ -184,23 +185,18 @@ async fn evaluate_without_writing(
 /// it is served, which are those of the larger of the stored and the updated
 /// item (measured 2026-12-13 on items of 1 and 3 units, grown and shrunk,
 /// with one and two vector indexes and with a secondary index).
+///
+/// The item is read again here, after the refused write and outside its
+/// transaction, and both sizes come from that one read. A write that lands
+/// between the two can change the size charged; one that makes the
+/// condition fail or the update err leaves the statement uncharged.
 pub(super) async fn refused_stored_vector_units(
     ctx: &OperationContext,
     update: &UpdateStatement,
     req: &SingleRequest,
 ) -> Result<f64, DynamoDbError> {
     let parts = build_update_parts(ctx, update, &req.parameters).await?;
-    let key_info = ctx
-        .table_key_info(&parts.table)
-        .await
-        .map_err(storage_err_to_dynamo)?;
-    let key: Item = from_wire(&parts.key)?;
-    let stored = ctx
-        .storage
-        .get_item(&key_info, &key)
-        .await
-        .map_err(storage_err_to_dynamo)?;
-    let updated = evaluate_without_writing(ctx, &parts, req).await?;
+    let (stored, updated) = evaluate_without_writing(ctx, &parts, req).await?;
     let bytes = stored
         .as_ref()
         .map_or(0, item_size_bytes)
