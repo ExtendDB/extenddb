@@ -203,11 +203,19 @@ const TRANSLATED_EXPRESSION_LIMIT: usize = 16 * MAX_STATEMENT_LENGTH;
 /// onto the predicates under it or a key existence condition is added
 /// (measured 2026-11-19: a SELECT whose WHERE is NOT over 150 ANDed
 /// comparisons, 449 operators as classic text, returns the item).
+///
+/// A statement's parameters are not `ExpressionAttributeValues`, and the size
+/// limits of those values and of a condition with its values do not apply
+/// (measured 2026-12-13: a `SELECT` that compares a parameter of 2,097,153
+/// bytes is served, an `UPDATE` that compares one of 1,048,600 bytes fails
+/// its condition).
 fn translation_limits(limits: &LimitsConfig) -> LimitsConfig {
     LimitsConfig {
         max_expression_length_bytes: TRANSLATED_EXPRESSION_LIMIT,
         max_expression_tokens: TRANSLATED_EXPRESSION_LIMIT,
         max_expression_operators: usize::MAX,
+        max_expression_values_bytes: usize::MAX,
+        max_resolved_expression_bytes: usize::MAX,
         ..limits.clone()
     }
 }
@@ -513,6 +521,8 @@ mod tests {
         let translated = translation_limits(&classic);
         assert_eq!(translated.max_expression_length_bytes, 131_072);
         assert_eq!(translated.max_expression_tokens, 131_072);
+        assert_eq!(translated.max_expression_values_bytes, usize::MAX);
+        assert_eq!(translated.max_resolved_expression_bytes, usize::MAX);
         // The other limits are the caller's.
         assert_eq!(
             translated.max_expression_depth,

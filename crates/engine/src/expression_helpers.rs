@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
-    UpdateAction, check_expression_size, check_expression_size_with, list_index_out_of_range,
-    parse_condition_classified, parse_condition_from, parse_key_condition_with_maps,
-    parse_projection_from, parse_update_from, parse_update_sections, tokenize_for,
-    tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
-    validate_operator_count, validate_update_semantics,
+    UpdateAction, check_expression_size, check_expression_size_with,
+    check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
+    parse_condition_from, parse_key_condition_with_maps, parse_projection_from, parse_update_from,
+    parse_update_sections, tokenize_for, tokenize_with_limit, validate_condition_semantics,
+    validate_no_reserved_words, validate_operator_count, validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -63,8 +63,9 @@ pub fn build_expression_maps(
 /// Amazon DynamoDB wraps the expression-stage errors of the single-item write
 /// APIs (PutItem, UpdateItem, DeleteItem) in `1 validation error detected: `:
 /// every `Invalid ConditionExpression:` and `Invalid UpdateExpression:` message,
-/// the unused-name and unused-value messages, and the names-or-values-without-
-/// expression messages. The read APIs, the batch APIs, and the transactions
+/// the unused-name and unused-value messages, the names-or-values-without-
+/// expression messages, and the size refusal of the values (measured
+/// 2026-12-13). The read APIs, the batch APIs, and the transactions
 /// return the same messages bare. Apply this at the expression stage of those
 /// three handlers only; other validation messages there ("Cannot update
 /// attribute pk", key schema, item size) carry no prefix on the service.
@@ -83,12 +84,13 @@ pub fn single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
 }
 
 /// The starts of the messages [`single_item_write_prefix`] wraps.
-const SINGLE_ITEM_WRITE_WRAPPED: [&str; 5] = [
+const SINGLE_ITEM_WRITE_WRAPPED: [&str; 6] = [
     "Invalid ConditionExpression:",
     "Invalid UpdateExpression:",
     "Value provided in ExpressionAttribute",
     "ExpressionAttributeNames can only be specified",
     "ExpressionAttributeValues can only be specified",
+    "ExpressionAttributeValues exceeds max size",
 ];
 
 /// Undo [`single_item_write_prefix`] on a message it wrapped, and leave every
@@ -308,6 +310,8 @@ pub fn resolve_condition(
     // count follows the semantic pass, before the unused placeholder check and
     // the table lookup. TransactWriteItems has no count: it does not call this
     // function, and the service counts it the same way (measured 2026-11-19).
+    // The size of the condition with its names and values follows the count
+    // (measured 2026-12-15).
     let condition = match condition_expression {
         Some(s) => {
             let expr = parse_condition_checked(s, &maps, limits, false, ExpressionKind::Condition)?;
@@ -316,6 +320,7 @@ pub fn resolve_condition(
                 ExpressionKind::Condition,
                 limits.max_expression_operators,
             )?;
+            check_resolved_expression_size(s, &maps, ExpressionKind::Condition, limits)?;
             Some(expr)
         }
         _ => None,

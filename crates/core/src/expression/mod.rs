@@ -44,7 +44,10 @@ pub use key_paths::{
     CONDITION_KEY_REFUSAL, deep_path_roots, expression_paths, refuse_operand_path_into_index_key,
     refuse_read_path_into_key, refuse_write_path_into_key, update_operand_paths, update_paths,
 };
-pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
+pub use kind::{
+    ExpressionKind, check_expression_size, check_expression_size_with,
+    check_expression_values_size, check_resolved_expression_size,
+};
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
 pub use parser::{
     ConditionFault, parse_condition, parse_condition_classified, parse_condition_from,

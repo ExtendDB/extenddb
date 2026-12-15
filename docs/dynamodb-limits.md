@@ -71,9 +71,10 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Condition expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Update expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Key condition expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
+| Condition or filter expression with its names and values | 1 MB (1,048,576 bytes): the text plus, once per use, each name and value it holds | Enforced | `check_resolved_expression_size`, `LimitsConfig::max_resolved_expression_bytes`; not applied to PartiQL statements |
 | Operators and functions in an expression | 300 | Enforced | `validate_operator_count`, `LimitsConfig::max_expression_operators`; condition, filter and key condition expressions, not on TransactWriteItems |
 | Expression attribute names | 2 MB total | Not enforced | Per-entry key/value validated (`serde_helpers`); no aggregate size validation |
-| Expression attribute values | 2 MB total | Not enforced | Per-entry key/value validated (`serde_helpers`); no aggregate size validation |
+| Expression attribute values | 2 MB (2,097,152 bytes) total, each placeholder counted with its value | Enforced | `check_expression_values_size`, `LimitsConfig::max_expression_values_bytes`; not applied to PartiQL statements |
 
 ## Batch Operations
 
@@ -182,7 +183,7 @@ The following unenforced limits are tracked in the repository's [technical debt 
 
 1. **Provisioned capacity decrease limit** (27/day): would require per-table decrease counter with hourly replenishment
 2. **LSI item collection size** (10 GB): requires per-partition size tracking in storage layer
-3. **Expression aggregate size limits** (2 MB total expression attribute names/values): requires aggregate byte-length tracking across all expression parameters. (Per-expression 4 KB limits for condition/filter/projection/update/key-condition are enforced via `check_expression_size`.)
+3. **Expression aggregate size limits**: the 2 MB total of names and values together requires adding the names to `check_expression_values_size`. The 1 MB limit of an update expression or a key condition expression with the values it uses, and of a projection expression with the names it uses, requires `check_resolved_expression_size` on those expressions. (The 2 MB values limit, the 1 MB condition and filter limit, and the per-expression 4 KB limits for condition/filter/projection/update/key-condition are enforced.)
 4. **BatchGetItem response size** (16 MB): requires aggregate response size tracking
 5. **BatchWriteItem request size** (16 MB): requires aggregate request size tracking
 6. **Transaction request size** (4 MB): requires aggregate request size tracking
