@@ -23,6 +23,7 @@ from botocore.exceptions import ClientError
 
 from conftest import scoped_table
 from raw_signed_request import client_post
+from search_vectors_wire import create_vector_table, delete_table, refused, signed_post, table_name
 
 V = {":v": {"S": "a"}}
 KEY = {"pk": {"S": "a"}, "sk": {"S": "b"}}
@@ -260,33 +261,143 @@ def test_the_total_segments_range_comes_first(
     assert "can not be empty" not in err["Message"], err
 
 
-# A whitespace-only member is not an empty one: the service answers a syntax
-# error, `Invalid FilterExpression: Syntax error; token: "<EOF>", near: " "`.
-# ExtendDB's syntax text differs whatever the expression holds, so the rows
-# read the member's prefix and that the empty-expression text is absent.
-WHITESPACE_ROWS = [
-    ("query", lambda t: _query(t, FilterExpression=" "), "Invalid FilterExpression: "),
-    ("scan", lambda t: _scan(t, FilterExpression=" "), "Invalid FilterExpression: "),
-    ("put", lambda t: _put(t, ConditionExpression=" "), COUNTED + "Invalid ConditionExpression: "),
-    ("transact-delete", lambda t: _transact(
-        {"Delete": {"TableName": t, "Key": KEY, "ConditionExpression": " "}}),
-     "Invalid ConditionExpression: "),
-]
+# A member of spaces, tabs, line feeds and carriage returns only is not an
+# empty one: the service answers the syntax error at the end of the
+# expression, with the whole input in `near`. #1817 records one space on the
+# five members and operations below, each on a table that exists and on one
+# that does not, each request twice (2026-12-09, us-east-1). The comment of
+# 2026-12-10 on #839 and a comparison with us-east-1 on 2026-12-12, each
+# request twice, give the same text for two spaces, a tab, a line feed, a
+# carriage return, `" \t\n\r "` and runs of 3, 10, 20, 40, 100, 300, 500,
+# 1000 and 4096 spaces. PutItem, UpdateItem and DeleteItem wrap the
+# `ConditionExpression` and `UpdateExpression` answers in COUNTED; the other
+# operations answer them bare.
+
+def _whitespace_rows() -> list[tuple]:
+    """(id, request builder taking the table name and the expression, member, prefix)."""
+    def cond(operation: str, **extra):
+        return lambda t, e: (operation, {"TableName": t, "ConditionExpression": e, **extra})
+
+    def action(kind: str, **extra):
+        return lambda t, e: ("transact_write_items", {"TransactItems": [
+            {kind: {"TableName": t, "ConditionExpression": e, **extra}}]})
+
+    update_values = {"UpdateExpression": "SET a = :v", "ExpressionAttributeValues": V}
+    return [
+        ("query-filter", lambda t, e: _query(t, FilterExpression=e), "FilterExpression", ""),
+        ("query-key-condition",
+         lambda t, e: ("query", {"TableName": t, "KeyConditionExpression": e}),
+         "KeyConditionExpression", ""),
+        ("scan-filter", lambda t, e: _scan(t, FilterExpression=e), "FilterExpression", ""),
+        ("put-condition", cond("put_item", Item=KEY), "ConditionExpression", COUNTED),
+        ("update-condition", cond("update_item", Key=KEY), "ConditionExpression", COUNTED),
+        ("delete-condition", cond("delete_item", Key=KEY), "ConditionExpression", COUNTED),
+        ("update-update-expression",
+         lambda t, e: ("update_item", {"TableName": t, "Key": KEY, "UpdateExpression": e}),
+         "UpdateExpression", COUNTED),
+        ("transact-condition-check", action("ConditionCheck", Key=KEY), "ConditionExpression", ""),
+        ("transact-put", action("Put", Item=KEY), "ConditionExpression", ""),
+        ("transact-delete", action("Delete", Key=KEY), "ConditionExpression", ""),
+        ("transact-update", action("Update", Key=KEY, **update_values), "ConditionExpression", ""),
+        ("transact-update-expression",
+         lambda t, e: ("transact_write_items", {"TransactItems": [
+             {"Update": {"TableName": t, "Key": KEY, "UpdateExpression": e}}]}),
+         "UpdateExpression", ""),
+        ("projection-query",
+         lambda t, e: ("query", {"TableName": t, "KeyConditionExpression": "pk = :v",
+                                 "ExpressionAttributeValues": V, "ProjectionExpression": e}),
+         "ProjectionExpression", ""),
+        ("projection-scan",
+         lambda t, e: ("scan", {"TableName": t, "ProjectionExpression": e}),
+         "ProjectionExpression", ""),
+        ("projection-get-item",
+         lambda t, e: ("get_item", {"TableName": t, "Key": KEY, "ProjectionExpression": e}),
+         "ProjectionExpression", ""),
+        ("projection-batch-get-item",
+         lambda t, e: ("batch_get_item", {"RequestItems": {
+             t: {"Keys": [KEY], "ProjectionExpression": e}}}),
+         "ProjectionExpression", ""),
+        ("projection-transact-get-items",
+         lambda t, e: ("transact_get_items", {"TransactItems": [
+             {"Get": {"TableName": t, "Key": KEY, "ProjectionExpression": e}}]}),
+         "ProjectionExpression", ""),
+    ]
+
+
+WHITESPACE_ROWS = _whitespace_rows()
+# Every row of WHITESPACE_ROWS takes each of these.
+WHITESPACE_INPUTS = [" ", "  ", "\t", "\n", "\r", " \t\n\r "]
+# Runs of spaces, on four rows. The service refuses a run of 4097 for its size.
+SPACE_RUNS = [3, 10, 100, 1000, 4096]
+RUN_ROWS = [r for r in WHITESPACE_ROWS if r[0] in (
+    "query-filter", "query-key-condition", "update-update-expression", "projection-get-item")]
+
+
+def _syntax(prefix: str, member: str, text: str) -> str:
+    return f'{prefix}Invalid {member}: Syntax error; token: "<EOF>", near: "{text}"'
+
+
+def _refused_whitespace(client, table, missing_table, exists, row, text):
+    operation, body = row[1](table if exists else missing_table, text)
+    with pytest.raises(ClientError) as exc_info:
+        getattr(client, operation)(**body)
+    err = exc_info.value.response["Error"]
+    assert err["Code"] == "ValidationException", err
+    assert err["Message"] == _syntax(row[3], row[2], text), err
 
 
 @pytest.mark.parametrize("exists", [True, False], ids=["table", "missing-table"])
-@pytest.mark.parametrize(("build", "prefix"), [r[1:] for r in WHITESPACE_ROWS],
-                         ids=[r[0] for r in WHITESPACE_ROWS])
+@pytest.mark.parametrize("text", WHITESPACE_INPUTS, ids=["space", "two-spaces", "tab", "lf", "cr", "mixed"])
+@pytest.mark.parametrize("row", WHITESPACE_ROWS, ids=[r[0] for r in WHITESPACE_ROWS])
 def test_a_whitespace_member_is_a_syntax_error(
-    dynamodb_client_no_validation, table, missing_table, exists, build, prefix
+    dynamodb_client_no_validation, table, missing_table, exists, row, text
 ):
-    operation, body = build(table if exists else missing_table)
-    with pytest.raises(ClientError) as exc_info:
-        getattr(dynamodb_client_no_validation, operation)(**body)
-    err = exc_info.value.response["Error"]
-    assert err["Code"] == "ValidationException", err
-    assert err["Message"].startswith(prefix), err
-    assert "can not be empty" not in err["Message"], err
+    _refused_whitespace(dynamodb_client_no_validation, table, missing_table, exists, row, text)
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["table", "missing-table"])
+@pytest.mark.parametrize("run", SPACE_RUNS, ids=[str(n) for n in SPACE_RUNS])
+@pytest.mark.parametrize("row", RUN_ROWS, ids=[r[0] for r in RUN_ROWS])
+def test_a_run_of_spaces_is_echoed_whole(
+    dynamodb_client_no_validation, table, missing_table, exists, row, run
+):
+    _refused_whitespace(dynamodb_client_no_validation, table, missing_table, exists, row, " " * run)
+
+
+@pytest.fixture(scope="module")
+def vector_table():
+    """A table with one vector index; skips when the backend has no vector indexes."""
+    name = table_name()
+    create_vector_table(name, {
+        "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}],
+        "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],
+        "BillingMode": "PAY_PER_REQUEST",
+        "VectorIndexes": [{
+            "IndexName": "vix", "Dimensions": 4, "DistanceFunction": "COSINE",
+            "VectorAttribute": {"AttributeName": "emb"},
+            "SearchSchema": [], "Projection": {"ProjectionType": "ALL"},
+        }],
+    })
+    try:
+        yield name
+    finally:
+        delete_table(name)
+
+
+@pytest.mark.parametrize("text", [" ", "\t\n"], ids=["space", "tab-lf"])
+@pytest.mark.parametrize("target", ["index", "missing-index", "missing-table"])
+def test_a_whitespace_search_vectors_projection_is_a_syntax_error(vector_table, target, text):
+    """The refusal comes in `search_vectors_params::check`, ahead of the table
+    and index lookups."""
+    body = {"TableName": vector_table, "IndexName": "vix", "TopK": 10,
+            "SearchVector": [{"N": "1"}, {"N": "0"}, {"N": "0"}, {"N": "0"}],
+            "ProjectionExpression": text}
+    if target == "missing-index":
+        body["IndexName"] = "no-such-index"
+    elif target == "missing-table":
+        body["TableName"] = f"extenddb-missing-{uuid.uuid4().hex[:12]}"
+    refused(signed_post("SearchVectors", body),
+            _syntax("", "ProjectionExpression", text))
 
 
 def _refused(call, message: str) -> None:
