@@ -7,11 +7,11 @@ use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, MAX_IN_OPERANDS,
-    PathElement, Token, UpdateAction, check_expression_size, check_expression_size_with,
-    list_index_out_of_range, parse_condition_classified, parse_condition_from,
-    parse_key_condition_with_maps, parse_projection_from, parse_update_from, parse_update_sections,
-    tokenize_for, tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
+    ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
+    UpdateAction, check_expression_size, check_expression_size_with, list_index_out_of_range,
+    parse_condition_classified, parse_condition_from, parse_key_condition_with_maps,
+    parse_projection_from, parse_update_from, parse_update_sections, tokenize_for,
+    tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
     validate_operator_count, validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
@@ -374,7 +374,8 @@ pub fn parse_projection_expr(
 /// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
 /// reserved-word errors, for the faults above, and for a fault of the
 /// semantic pass in a key condition over the operator cap or with an IN list
-/// of more than [`MAX_IN_OPERANDS`] operands. A fault in the key condition's
+/// of more than [`MAX_IN_OPERANDS`](extenddb_core::expression::MAX_IN_OPERANDS)
+/// operands. A fault in the key condition's
 /// shape is the `Err` inside `Ok`, as [`parse_key_condition_with_maps`]
 /// returns it.
 pub fn parse_key_condition_expr(
@@ -437,14 +438,14 @@ pub fn parse_key_condition_expr(
 }
 
 /// Whether `condition` holds an IN list of more than
-/// [`MAX_IN_OPERANDS`] operands.
+/// [`MAX_IN_OPERANDS`](extenddb_core::expression::MAX_IN_OPERANDS) operands.
 fn holds_long_in_list(condition: &Expr) -> bool {
     match condition {
         Expr::And(left, right) | Expr::Or(left, right) => {
             holds_long_in_list(left) || holds_long_in_list(right)
         }
         Expr::Not(inner) => holds_long_in_list(inner),
-        Expr::In { list, .. } => list.len() > MAX_IN_OPERANDS,
+        Expr::In { list, .. } => list.len() > extenddb_core::expression::MAX_IN_OPERANDS,
         _ => false,
     }
 }
