@@ -1043,9 +1043,13 @@ pub async fn reconcile_incomplete_vector_indexes(
 /// Without this, a build that dies after its first batch leaves its index
 /// `CREATING` and its queue hold in place, so the table's whole index propagation
 /// stops, and the only exit is a restart.
+///
+/// Only an `ACTIVE` table's indexes are candidates. A `CREATING` table's index was
+/// created with the table, by `CreateTable` or a restore, has no build, and becomes
+/// `ACTIVE` with the table; rebuilding it would report it `ACTIVE` first.
 const REBUILD_CANDIDATES_SQL: &str = "SELECT v.index_id, v.table_id, v.dimensions, t.key_schema, t.attribute_definitions \
      FROM vector_indexes v JOIN tables t ON t.table_id = v.table_id \
-     WHERE v.index_status = 'CREATING' AND t.table_status <> 'DELETING' \
+     WHERE v.index_status = 'CREATING' AND t.table_status = 'ACTIVE' \
      AND ($1::float8 IS NULL \
           OR v.build_heartbeat_at IS NULL \
           OR v.build_heartbeat_at < NOW() - make_interval(secs => $1)) \
@@ -1223,6 +1227,6 @@ mod tests {
     #[test]
     fn stale_recovery_candidates_exclude_deleting_parents() {
         assert!(REBUILD_CANDIDATES_SQL.contains("JOIN tables t ON t.table_id = v.table_id"));
-        assert!(REBUILD_CANDIDATES_SQL.contains("t.table_status <> 'DELETING'"));
+        assert!(REBUILD_CANDIDATES_SQL.contains("t.table_status = 'ACTIVE'"));
     }
 }

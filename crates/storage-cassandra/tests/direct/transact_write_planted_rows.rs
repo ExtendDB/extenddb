@@ -204,6 +204,7 @@ fn late_index(table_name: &str) -> UpdateTableInput {
     };
     UpdateTableInput {
         sse_specification: None,
+        replica_updates: None,
         warm_throughput: None,
         table_name: table_name.to_owned(),
         billing_mode: None,

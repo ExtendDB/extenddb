@@ -188,8 +188,8 @@ fn expression_values_and_a_start_key_keep_the_raw_value_key() {
 
 #[test]
 fn the_free_form_fields_of_update_table_keep_the_raw_value_key() {
-    // `UpdateTable` keeps `SSESpecification` and an index update's throughput
-    // as JSON trees. Each keeps the key as a member, where `Value`'s own
+    // `UpdateTable` keeps `SSESpecification`, an index update's throughput
+    // and each of `ReplicaUpdates` as JSON trees. Each keeps the key as a member, where `Value`'s own
     // reader would put the text `{"Enabled":true}` in its place.
     let member = json!({ RAW: "{\"Enabled\":true}" });
     let body = json!({
@@ -198,16 +198,33 @@ fn the_free_form_fields_of_update_table_keep_the_raw_value_key() {
         "GlobalSecondaryIndexUpdates": [
             { "Update": { "IndexName": "g", "ProvisionedThroughput": member,
                           "OnDemandThroughput": member } }
-        ]
+        ],
+        "ReplicaUpdates": [{ "Create": member }]
     });
     let read: crate::types::UpdateTableInput = serde_json::from_value(body.clone()).unwrap();
     assert_eq!(read.sse_specification, Some(member.clone()));
     let updates = read.global_secondary_index_updates.unwrap();
     let update = updates[0].update.as_ref().unwrap();
     assert_eq!(update.provisioned_throughput, Some(member.clone()));
-    assert_eq!(update.on_demand_throughput, Some(member));
+    assert_eq!(update.on_demand_throughput, Some(member.clone()));
+    let replica = json!({ "Create": member });
+    assert_eq!(
+        read.replica_updates,
+        Some(vec![replica.as_object().unwrap().clone()])
+    );
     let text: crate::types::UpdateTableInput = serde_json::from_str(&body.to_string()).unwrap();
     assert_eq!(text.sse_specification, read.sse_specification);
+    assert_eq!(text.replica_updates, read.replica_updates);
+    // A value that is not a list of objects gets the type errors `Vec` and
+    // `Map` give.
+    for (replicas, error) in [
+        (json!(1), "invalid type: integer `1`, expected a sequence"),
+        (json!([1]), "invalid type: integer `1`, expected a map"),
+    ] {
+        let body = json!({ "TableName": "t", "ReplicaUpdates": replicas });
+        let refused = serde_json::from_value::<crate::types::UpdateTableInput>(body).err();
+        assert_eq!(refused.map(|e| e.to_string()), Some(error.to_owned()));
+    }
 }
 
 #[test]

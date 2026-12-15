@@ -74,21 +74,29 @@ use extenddb_storage::settings_store::SettingsStoreError;
 use crate::sqlite_util::sqlite_url;
 
 /// Open a small catalog-only pool for the settings/diagnostics factories,
-/// with the pragmas of every SQLite pool. With `write` false the pool opens
-/// the file read-only, as a status read does: nothing in the file changes
-/// (no journal mode switch) and a missing file is not created.
+/// with the pragmas of every SQLite pool. With `write` the pool opens the
+/// file for writing whatever `mode` the location gives, and it sets the file
+/// modes the engine sets. With `write` false the pool opens the file
+/// read-only, as a status read does: nothing in the file changes (no journal
+/// mode switch, no mode change) and a missing file is not created.
 pub(crate) async fn catalog_pool(
     connection_string: &str,
     write: bool,
-) -> Result<sqlx::SqlitePool, sqlx::Error> {
-    let options: sqlx::sqlite::SqliteConnectOptions = sqlite_url(connection_string).parse()?;
-    sqlx::sqlite::SqlitePoolOptions::new()
+) -> Result<sqlx::SqlitePool, String> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(4)
         .after_connect(move |conn, _| {
             Box::pin(async move { crate::sqlite_util::set_connection_pragmas(conn, write).await })
-        })
-        .connect_with(options.read_only(!write))
+        });
+    if write {
+        return crate::file_mode::connect(connection_string, pool, true).await;
+    }
+    let options: sqlx::sqlite::SqliteConnectOptions = sqlite_url(connection_string)
+        .parse()
+        .map_err(|e: sqlx::Error| e.to_string())?;
+    pool.connect_with(options.read_only(true))
         .await
+        .map_err(|e| e.to_string())
 }
 
 // ── Bootstrapper ───────────────────────────────────────────────────────

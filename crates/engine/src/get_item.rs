@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::Projection;
+use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
 use extenddb_core::types::GetItemInput;
 use extenddb_core::types::GetItemOutput;
 use extenddb_core::types::item_size_bytes;
@@ -102,16 +102,22 @@ pub async fn handle_get_item(
 
     // Parse and validate the projection once, before existence and before the
     // item fetch, so validation runs whether or not the table or item exists.
+    let mut key_path_roots = Vec::new();
     let projection = match effective_projection {
         Some(ref proj_str) => {
-            let parsed = crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
+            let (parsed, list_index) =
+                crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
             // Compile once: resolves #names and rejects overlapping paths.
             // DynamoDB checks overlap before the unused-name check, so this
             // runs first. Overlap rejection is scoped to a user-supplied
             // expression.
             let maps = build_expression_maps(effective_proj_names.as_ref(), None);
-            let compiled =
-                Projection::compile(&parsed, &maps, input.projection_expression.is_some())?;
+            let compiled = Projection::compile(
+                &parsed,
+                list_index.as_deref(),
+                &maps,
+                input.projection_expression.is_some(),
+            )?;
             // Then reject ExpressionAttributeNames entries the projection never
             // references. Scoped to a user-supplied ProjectionExpression.
             if input.projection_expression.is_some() {
@@ -120,10 +126,19 @@ pub async fn handle_get_item(
                     &parsed,
                 )?;
             }
+            key_path_roots = deep_path_roots(parsed.iter().map(Vec::as_slice), &maps)?;
             Some(compiled)
         }
         None => None,
     };
+
+    // See core's table_name_length for this order. An ARN is checked after the lookup.
+    if !input.table_name.starts_with("arn:") {
+        extenddb_core::validation::table_name_length::validate_item_table_name(
+            &input.table_name,
+            &ctx.limits,
+        )?;
+    }
 
     let key_info = ctx
         .table_key_info(&input.table_name)
@@ -136,6 +151,9 @@ pub async fn handle_get_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // A projection path into a key attribute comes after the key checks
+    // (measured 2026-12-12).
+    refuse_read_path_into_key(&key_path_roots, &key_info, false)?;
 
     let item = ctx
         .storage
@@ -172,3 +190,7 @@ pub async fn handle_get_item(
         },
     })
 }
+
+#[cfg(all(test, feature = "partiql"))]
+#[path = "table_name_length_tests.rs"]
+mod table_name_length_tests;

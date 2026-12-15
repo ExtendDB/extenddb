@@ -184,6 +184,20 @@ pub fn option_object<'de, D: Deserializer<'de>>(
     Option::<PlainObject>::deserialize(deserializer).map(|v| v.map(|o| o.0))
 }
 
+/// Read an optional list of JSON objects as `Option<Vec<Map<String, Value>>>`
+/// does, with every key an ordinary member.
+///
+/// # Errors
+///
+/// The deserializer's error, and the type errors `Vec` and `Map` give for a
+/// value that is not a list or a member that is not an object.
+pub fn option_objects<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Map<String, Value>>>, D::Error> {
+    Option::<Vec<PlainObject>>::deserialize(deserializer)
+        .map(|v| v.map(|list| list.into_iter().map(|o| o.0).collect()))
+}
+
 /// A JSON object read as `Map<String, Value>` does, with every key an
 /// ordinary member.
 struct PlainObject(Map<String, Value>);
