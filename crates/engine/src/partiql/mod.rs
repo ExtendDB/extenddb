@@ -412,7 +412,8 @@ pub(crate) fn check_parameters(parameters: Option<&Value>) -> Result<(), String>
 /// `walk`), the values an INSERT or an UPDATE writes (the same literal
 /// checks, and the calls of a SET value), update paths that overlap or
 /// conflict, then the operator count of the SET values, which a `?` with no
-/// parameter comes ahead of. `source` is the statement's text.
+/// parameter comes ahead of, then the operand types of the SET values' `+`
+/// and `-`, which it also comes ahead of. `source` is the statement's text.
 /// The first three come in that order on all three operations (measured
 /// 2026-11-02), except that `ExecuteStatement` reports a projected call once
 /// the target is resolved; the condition's literals come ahead of the
@@ -452,12 +453,15 @@ pub(crate) fn check_statement(
         return Err(too_many_operators());
     }
     // After the operator count, which the parser leaves unrefused when the
-    // operand that is not a number comes before the count passes 300.
+    // operand that is not a number comes before the count passes 300. The
+    // parameter count comes ahead of the operand type, wherever the `?` sits
+    // (measured 2026-12-15).
     if let Some(message) = update
         .sets
         .iter()
         .find_map(|set| write::operand_type_refusal(&set.value, params))
     {
+        check_parameter_count(stmt, params.len())?;
         return Err(message);
     }
     Ok(())
@@ -721,6 +725,31 @@ mod tests {
                  operand type: BOOL"
                     .to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn the_innermost_operand_type_and_the_parameter_count_come_first() {
+        // Measured 2026-12-15: the nested operators and call arguments are
+        // checked before the operator above them, and the parameter count
+        // before any operand type.
+        let operand = |symbol: &str, ty: &str| {
+            Err(format!(
+                "Incorrect operand type for operator or function; operator or function: \
+                 {symbol}, operand type: {ty}"
+            ))
+        };
+        for (value, symbol, ty) in [
+            ("('x' + a) - true", "+", "S"),
+            ("'x' - (true + a)", "+", "BOOL"),
+            ("if_not_exists(a, 'x' + 1) + true", "+", "S"),
+        ] {
+            let sql = format!("UPDATE \"tbl\" SET y = {value} WHERE pk = 'q'");
+            assert_eq!(checked(&sql, &[]), operand(symbol, ty), "{value}");
+        }
+        assert_eq!(
+            checked("UPDATE \"tbl\" SET z = ?, y = 'x' + a WHERE pk = 'q'", &[]),
+            Err(PARAMETER_COUNT_MISMATCH.to_owned())
         );
     }
 
