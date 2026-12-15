@@ -3,10 +3,10 @@
 
 //! How long a refused request waits for its body. A route without a body
 //! answers at once and does not read the body. A route that takes a body
-//! reads a body that arrives and keeps the connection; a body announced and
-//! not sent is answered once no frame arrives for 100 ms, and one still
-//! arriving after a second is answered then, both within two seconds and
-//! with `Connection: close`.
+//! reads a body that arrives and keeps the connection, though its parts
+//! arrive 150 ms apart; a body announced and not sent is answered once no
+//! byte arrives for 100 ms, and one still arriving after a second is answered
+//! then, both within two seconds and with `Connection: close`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
+use futures::StreamExt as _;
 use tower::ServiceExt;
 
 use super::create_cached_created_at_tests::Fixture;
@@ -78,6 +79,23 @@ fn trickle() -> Body {
     Body::from_stream(frames)
 }
 
+/// A body of parts of `sizes` bytes, the first at once and each next one
+/// `gap` after the one before, that ends after the last.
+fn in_parts(sizes: &[usize], gap: Duration) -> Body {
+    let parts: Vec<(usize, bool)> = sizes
+        .iter()
+        .enumerate()
+        .map(|(n, size)| (*size, n > 0))
+        .collect();
+    let frames = futures::stream::iter(parts).then(move |(size, after_gap)| async move {
+        if after_gap {
+            tokio::time::sleep(gap).await;
+        }
+        Ok::<_, std::io::Error>(Bytes::from(vec![b' '; size]))
+    });
+    Body::from_stream(frames)
+}
+
 /// A route without a body answers at once, and does not read the body.
 #[tokio::test]
 async fn a_route_without_a_body_answers_at_once() {
@@ -108,7 +126,7 @@ async fn a_route_without_a_body_answers_at_once() {
 }
 
 /// A body route whose body is announced and not sent answers within two
-/// seconds and closes the connection. It is answered once no frame arrives
+/// seconds and closes the connection. It is answered once no byte arrives
 /// for 100 ms, before the 1 s bound of a body that keeps arriving.
 #[tokio::test]
 async fn a_body_that_is_not_sent_is_answered_within_two_seconds_and_closes() {
@@ -128,6 +146,32 @@ async fn a_body_that_is_not_sent_is_answered_within_two_seconds_and_closes() {
         answer.took
     );
     assert_eq!(answer.connection.as_deref(), Some("close"));
+}
+
+/// A body route whose 40 KiB body arrives in 16 KiB parts 150 ms apart, as
+/// from a client a round trip of 150 ms away, is read to its end and keeps
+/// the connection.
+#[tokio::test]
+async fn a_body_in_parts_150_ms_apart_is_read_and_keeps_the_connection() {
+    let f = Fixture::new().await;
+    let answer = send(
+        &f,
+        "198.51.100.173",
+        ("POST", "/admins"),
+        in_parts(
+            &[16 * 1024, 16 * 1024, 8 * 1024],
+            Duration::from_millis(150),
+        ),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        answer.took >= Duration::from_millis(300),
+        "the body was not read: {:?}",
+        answer.took
+    );
+    assert!(answer.took < Duration::from_secs(1), "{:?}", answer.took);
+    assert_eq!(answer.connection, None);
 }
 
 /// A body route whose body never ends is answered within two seconds and
