@@ -17,6 +17,8 @@ fn a_translated_expression_may_reach_sixteen_bytes_a_statement_character() {
     let translated = translation_limits(&classic);
     assert_eq!(translated.max_expression_length_bytes, 131_072);
     assert_eq!(translated.max_expression_tokens, 131_072);
+    assert_eq!(translated.max_expression_values_bytes, usize::MAX);
+    assert_eq!(translated.max_resolved_expression_bytes, usize::MAX);
     // The other limits are the caller's.
     assert_eq!(
         translated.max_expression_depth,

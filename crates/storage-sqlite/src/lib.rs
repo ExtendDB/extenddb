@@ -182,6 +182,8 @@ mod file_mode;
 // `ServerRuntimeHooks`: the server's background workers, not run on wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;
+#[cfg(test)]
+mod login_attempts_tests;
 mod management_store;
 mod metadata;
 pub mod migrations;

@@ -167,6 +167,14 @@ pub(crate) async fn handle_update_item_with(
     // 2026-12-14 for the nesting).
     extenddb_core::validation::number::operations::update_item_values(&input)?;
 
+    // Values over the size limit come next, ahead of an empty
+    // ConditionExpression (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
+
     // An empty ConditionExpression comes next, with the single-item prefix.
     // PutItem and DeleteItem leave it to `resolve_condition`.
     crate::expression_helpers::empty::refuse_empty_expression(
