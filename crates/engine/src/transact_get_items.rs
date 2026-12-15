@@ -38,16 +38,19 @@ pub async fn handle_transact_get_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    transact_get(body, ctx, true).await
+    transact_get(body, ctx, &[]).await
 }
 
-/// The read of [`handle_transact_get_items`]. With `check_size` false the
-/// caller checks the size of the response: the `PartiQL` read form projects
-/// the items after this read and checks the projected items.
+/// The read of [`handle_transact_get_items`]. The `PartiQL` read form sends no
+/// `ProjectionExpression` and passes `select`, the projection of each member's
+/// `SELECT` list (`None` for `SELECT *`). An item that holds none of the paths
+/// of a `SELECT` list is returned with no attribute, where a
+/// `ProjectionExpression` drops it, and a missing item is returned as no item
+/// (measured 2026-11-05).
 pub(crate) async fn transact_get(
     body: Value,
     ctx: &OperationContext,
-    check_size: bool,
+    select: &[Option<Projection>],
 ) -> Result<DispatchResult, DynamoDbError> {
     let input: TransactGetItemsInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
@@ -207,20 +210,24 @@ pub(crate) async fn transact_get(
     let returned_count = items.iter().filter(|opt| opt.is_some()).count() as u64;
 
     // Apply per-item projection using the projections compiled before the read.
+    let select = select
+        .iter()
+        .map(Option::as_ref)
+        .chain(std::iter::repeat(None));
     let responses: Vec<ItemResponse> = items
         .into_iter()
         .zip(projections)
-        .map(|(opt, proj)| {
-            let item = match proj {
-                Some(p) => opt.map(|item| p.apply(&item)).filter(|i| !i.is_empty()),
-                None => opt,
+        .zip(select)
+        .map(|((opt, proj), select)| {
+            let item = match (proj, select) {
+                (Some(p), _) => opt.map(|item| p.apply(&item)).filter(|i| !i.is_empty()),
+                (None, Some(p)) => opt.map(|item| p.apply(&item)),
+                (None, None) => opt,
             };
             ItemResponse { item }
         })
         .collect();
-    if check_size {
-        check_response_size(responses.iter().map(|r| r.item.as_ref()))?;
-    }
+    check_response_size(responses.iter().map(|r| r.item.as_ref()))?;
 
     let consumed_capacity = capacity_helpers::transact_read_capacity(
         input.return_consumed_capacity,
@@ -262,7 +269,7 @@ pub(crate) async fn transact_get(
 ///
 /// `ValidationException` "Payload in response is too large." for a total
 /// over 4 MiB.
-pub(crate) fn check_response_size<'a>(
+fn check_response_size<'a>(
     items: impl IntoIterator<Item = Option<&'a Item>>,
 ) -> Result<(), DynamoDbError> {
     let total: usize = items
