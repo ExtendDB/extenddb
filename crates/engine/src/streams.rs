@@ -186,7 +186,12 @@ pub async fn handle_get_shard_iterator(
             let raw = input.sequence_number.as_deref().unwrap_or_default();
             resolve_at_sequence(ctx.storage.as_ref(), &input.shard_id, raw, width, ending).await?
         }
-        ShardIteratorType::AfterSequenceNumber => input.sequence_number.clone().unwrap_or_default(),
+        ShardIteratorType::AfterSequenceNumber => {
+            crate::streams_sequence_number::after_sequence_position(
+                input.sequence_number.as_deref().unwrap_or_default(),
+                width,
+            )?
+        }
         ShardIteratorType::AtTimestamp => {
             resolve_at_timestamp(
                 ctx.storage.as_ref(),
@@ -230,8 +235,9 @@ pub async fn handle_get_shard_iterator(
 /// An absent, null or empty `StreamArn` is `Invalid StreamArn` on its own,
 /// before any clause (measured 2026-11-23, us-east-1; the server refuses a
 /// malformed one before the handler). Then the constraints join one message:
-/// the `SequenceNumber` is at least 21 characters (measured 2026-10-24 with
-/// "0"), the `ShardIteratorType` is present and a member, the `ShardId` is
+/// the `SequenceNumber` is 21 to 40 characters (measured 2026-10-24 with "0"
+/// and 2026-12-08 and 2026-12-14 with 41 digits, which joins the other
+/// clauses in the same order), the `ShardIteratorType` is present and a member, the `ShardId` is
 /// present and at least 28 characters. The service joins every violation under
 /// one `N validation errors detected`, in this order and with no value quoted
 /// (measured 2026-11-20 and 2026-11-23, us-east-1). The `ShardId` maximum is
@@ -249,15 +255,19 @@ fn constraint_violations(body: &Value) -> Result<(), DynamoDbError> {
         ));
     }
     let mut clauses = Vec::new();
-    if body
-        .get("SequenceNumber")
-        .and_then(Value::as_str)
-        .is_some_and(|n| n.chars().count() < 21)
-    {
-        clauses.push(clause(
-            "sequenceNumber",
-            "have length greater than or equal to 21",
-        ));
+    if let Some(n) = body.get("SequenceNumber").and_then(Value::as_str) {
+        let len = n.chars().count();
+        if len < 21 {
+            clauses.push(clause(
+                "sequenceNumber",
+                "have length greater than or equal to 21",
+            ));
+        } else if len > 40 {
+            clauses.push(clause(
+                "sequenceNumber",
+                "have length less than or equal to 40",
+            ));
+        }
     }
     match body.get("ShardIteratorType") {
         None | Some(Value::Null) => clauses.push(clause("shardIteratorType", "not be null")),
@@ -295,7 +305,7 @@ pub(crate) async fn resolve_at_sequence(
     width: usize,
     ending: Option<String>,
 ) -> Result<String, DynamoDbError> {
-    iterator_params::parse_sequence_number(raw)?;
+    crate::streams_sequence_number::parse_sequence_number(raw)?;
     let last = match ending {
         Some(_) => storage
             .latest_sequence_number(shard_id)
