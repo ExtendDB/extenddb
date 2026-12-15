@@ -133,6 +133,8 @@ mod tests {
                 body[member] = value;
                 assert!(shape(body, scan), "{member} scan={scan}");
             }
+            // These rows pin ExtendDB's valueless clause. The service answers
+            // other messages for them (#2046).
             for (member, value) in [
                 ("Limit", json!(0)),
                 ("ConsistentRead", json!("true")),
@@ -151,5 +153,17 @@ mod tests {
         assert!(
             check_read_index_name(&json!({ "TableName": "t", "IndexName": "ggg" }), false).is_ok()
         );
+    }
+
+    #[test]
+    fn a_number_member_of_a_scan_is_read_as_a_number() {
+        for member in ["Segment", "TotalSegments"] {
+            let body = json!({ "TableName": "t", "IndexName": "a*", member: 1.0 });
+            let Err(DynamoDbError::ValidationException(m)) = check_read_index_name(&body, true)
+            else {
+                panic!("{member}");
+            };
+            assert_eq!(m, SHORT, "{member}");
+        }
     }
 }

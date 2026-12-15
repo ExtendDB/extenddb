@@ -164,23 +164,6 @@ fn attach_rvoccf(member: &mut Value, req: &SingleRequest) {
     }
 }
 
-/// Refuse a member whose statement has more `?` placeholders than the request
-/// gives it parameters, naming its position (measured 2026-11-02). Extra
-/// parameters are ignored, as for a single statement.
-pub(super) fn check_parameter_count(
-    stmt: &Statement,
-    supplied: usize,
-    index: usize,
-) -> Result<(), DynamoDbError> {
-    if supplied < stmt.parameter_count() {
-        return Err(DynamoDbError::ValidationException(format!(
-            "Validation failed in TransactStatements[{index}]: Number of parameters in request \
-             and statement don't match."
-        )));
-    }
-    Ok(())
-}
-
 /// The reason a write member cancels the request with when it cannot be
 /// translated against its table, or `None` when it can.
 ///
@@ -485,24 +468,5 @@ mod tests {
                 "{sql}"
             );
         }
-    }
-
-    #[test]
-    fn too_few_parameters_name_the_member() {
-        let stmt = parse("UPDATE \"t\" SET a = ? WHERE pk = ? AND sk = 's'").unwrap();
-        assert_eq!(
-            check_parameter_count(&stmt, 1, 2)
-                .err()
-                .map(|e| e.message().to_owned())
-                .as_deref(),
-            Some(
-                "Validation failed in TransactStatements[2]: Number of parameters in request \
-                 and statement don't match."
-            )
-        );
-        assert!(check_parameter_count(&stmt, 2, 2).is_ok());
-        assert!(check_parameter_count(&stmt, 3, 2).is_ok());
-        let quoted = parse("UPDATE \"t\" SET a = '?' WHERE pk = 'k'").unwrap();
-        assert!(check_parameter_count(&quoted, 0, 0).is_ok());
     }
 }

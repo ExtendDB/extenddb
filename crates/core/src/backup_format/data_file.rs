@@ -39,14 +39,14 @@
 //! (`read_dynamodb_json` in `crates/engine/src/import_export_io.rs`), which
 //! reads `ExtendDB`'s own exports. It is laxer than the contract above and is
 //! not bound to it: it skips blank and whitespace-only lines and trims
-//! Unicode whitespace around each line; it reads an object without an `Item`
-//! member as a bare item, and ignores other members beside `Item`; it keeps
-//! the last of two top-level attributes with one name (and the last of two
-//! `Item` members); it has no line cap, and reads the whole file into
-//! memory through a `serde_json::Value` and a clone of the item; its errors
-//! name the line but not the cause. Nothing here changes it; a restore reads
-//! data files only through [`DataFileDecoder`], which
-//! [`super::ExtenddbManifest::reader`] wraps.
+//! Unicode whitespace around each line; it ignores other members beside
+//! `Item`; it keeps the last of two top-level attributes with one name (and
+//! the last of two `Item` members); it has no line cap, and reads the whole
+//! file into memory through a `serde_json::Value`; a line it cannot read
+//! ends its reading of the file and is one error of the import, not of the
+//! request (a line that is not UTF-8 is still an I/O error of the request).
+//! Nothing here changes it; a restore reads data files only through
+//! [`DataFileDecoder`], which [`super::ExtenddbManifest::reader`] wraps.
 //!
 //! Checksums: `sha256` and `md5` are computed over the compressed bytes, the
 //! object as stored, which is what `extenddb-manifest.json` records per data
@@ -795,9 +795,9 @@ where
 /// the item being built, whatever the nesting depth. Peak heap growth while
 /// decoding one line, per line byte (requested bytes counted by a global
 /// allocator, release build, `serde_json` 1.0.150 without `preserve_order`,
-/// which is the default `extenddb` binary and `cargo test -p extenddb-core`;
-/// a build that includes the MongoDB backend enables `preserve_order`
-/// through `bson`, replaces `serde_json`'s `BTreeMap` with `indexmap`, and
+/// which is `cargo test -p extenddb-core`; every build that includes the
+/// server enables `preserve_order` (the server crate turns it on, and so
+/// does `bson`), replaces `serde_json`'s `BTreeMap` with `indexmap`, and
 /// measures about two thirds of each figure, 51 for the flat list, so the
 /// table is the larger of the two; the `VmHWM` growth on Linux x86-64 with
 /// glibc malloc is within 4% of it):

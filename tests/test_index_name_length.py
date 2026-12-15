@@ -118,6 +118,12 @@ def test_a_member_of_the_wrong_json_type_is_reported_ahead_of_the_length(table, 
     assert (status, kind) == (400, "SerializationException")
 
 
+@pytest.mark.parametrize("member", ["Segment", "TotalSegments"])
+def test_a_float_segment_beside_a_bad_length_is_a_validation_fault(table, member):
+    got = answer("Scan", read("Scan", table, "a*", **{member: 1.0}))
+    assert got[:2] == (400, "ValidationException")
+
+
 @pytest.mark.parametrize("operation", ["Query", "Scan"])
 @pytest.mark.parametrize("table_name", [None, "absent"])
 @pytest.mark.parametrize("index", ["gg", "a*", "g" * 256], ids=["two", "two-outside-pattern", "256"])
@@ -157,6 +163,21 @@ def test_search_vectors_bounds_the_index_name(table, index, extra, expected):
 
 @pytest.mark.parametrize(("index", "missing"), [("g" * 256, "TopK"), ("gg", "TableName")],
                          ids=["topk", "table-name"])
+@pytest.mark.parametrize(("index", "expected"), [
+    ("\u00e9\u00e9", SHORT), ("\u00e9" * 3, None), (SMILE * 128, None), ("ggg", False), ("g" * 255, False),
+], ids=["two-two-byte-characters", "three-two-byte-characters", "128-astral-characters", "three", "255"])
+def test_search_vectors_counts_the_index_name_in_characters(table, index, expected):
+    got = answer("SearchVectors", search(table, index))
+    if got[2] == SEARCH_NOT_SUPPORTED:
+        pytest.skip("the backend does not serve SearchVectors")
+    if expected:
+        assert got == (400, "ValidationException", expected)
+    elif expected is None:
+        assert got == (400, "ValidationException", pattern(index))
+    else:
+        assert got[2] not in (SHORT, LONG), got
+
+
 def test_search_vectors_reports_a_missing_member_ahead_of_the_length(table, index, missing):
     got = answer("SearchVectors", search(table, index, **{missing: None}))
     assert got[:2] == (400, "ValidationException")
