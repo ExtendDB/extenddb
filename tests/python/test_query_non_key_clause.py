@@ -17,7 +17,11 @@ HASH ``g`` (S) alone.
   ``Query condition missed key schema element`` naming the RANGE attribute,
   whatever the value's type. A wrong-typed value in the HASH clause answers
   first. A bad ``ExclusiveStartKey`` and an over-size key value answer after it.
-- Legacy ``KeyConditions`` follows the same two rules.
+- Legacy ``KeyConditions`` follows the same two rules. Both answer after the
+  Select checks (``ALL_PROJECTED_ATTRIBUTES`` without an index,
+  ``SPECIFIC_ATTRIBUTES`` without a projection).
+- Index ``multi`` of table ``a`` has HASH ``m1`` and RANGE ``m2``, ``m3``. More
+  than three clauses answer the count there too, whatever the operators.
 """
 
 from __future__ import annotations
@@ -44,6 +48,14 @@ TYPE_MISMATCH = (
     "schema type"
 )
 NOT_SUPPORTED = "Query key condition not supported"
+SELECT_NEEDS_INDEX = (
+    "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when "
+    "Querying using an IndexName"
+)
+SELECT_NEEDS_PROJECTION = (
+    "1 validation error detected: Must specify the AttributesToGet or ProjectionExpression "
+    "when choosing to get SPECIFIC_ATTRIBUTES"
+)
 UNUSED_VALUE = "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}"
 
 S = {"S": "p1"}
@@ -71,7 +83,15 @@ def table_a(dynamodb_client):
     name = unique_name("qnk-a")
     dynamodb_client.create_table(
         TableName=name,
-        AttributeDefinitions=[_attr("pk"), _attr("sk", "N"), _attr("h"), _attr("a")],
+        AttributeDefinitions=[
+            _attr("pk"),
+            _attr("sk", "N"),
+            _attr("h"),
+            _attr("a"),
+            _attr("m1"),
+            _attr("m2"),
+            _attr("m3"),
+        ],
         KeySchema=[_key("pk", "HASH"), _key("sk", "RANGE")],
         BillingMode="PAY_PER_REQUEST",
         GlobalSecondaryIndexes=[
@@ -79,7 +99,12 @@ def table_a(dynamodb_client):
                 "IndexName": "gsi",
                 "KeySchema": [_key("h", "HASH"), _key("a", "RANGE")],
                 "Projection": {"ProjectionType": "ALL"},
-            }
+            },
+            {
+                "IndexName": "multi",
+                "KeySchema": [_key("m1", "HASH"), _key("m2", "RANGE"), _key("m3", "RANGE")],
+                "Projection": {"ProjectionType": "ALL"},
+            },
         ],
     )
     try:
@@ -359,6 +384,47 @@ class TestHashOnlyTable:
             ),
         )
 
+    def test_the_select_checks_answer_ahead_of_the_count(self, dynamodb_client, table_a, table_b):
+        select = {"Select": "ALL_PROJECTED_ATTRIBUTES"}
+        _refused(
+            dynamodb_client,
+            SELECT_NEEDS_INDEX,
+            **_expression(table_b, "pk = :p AND zz = :v", PS, **select),
+        )
+        _refused(
+            dynamodb_client,
+            SELECT_NEEDS_INDEX,
+            **_expression(
+                table_a,
+                "pk = :p AND sk = :s AND zz = :v",
+                {":p": S, ":s": N, ":v": N},
+                **select,
+            ),
+        )
+
+    def test_a_filter_fault_answers_ahead_of_the_count(self, dynamodb_client, table_b):
+        _refused(
+            dynamodb_client,
+            'Invalid FilterExpression: Syntax error; token: "<EOF>", near: "("',
+            **_expression(table_b, "pk = :p AND zz = :v", PS, FilterExpression="("),
+        )
+
+    def test_the_count_answers_ahead_of_a_key_path_in_a_filter_or_projection(
+        self, dynamodb_client, table_b
+    ):
+        _refused(
+            dynamodb_client,
+            _count(2, 1),
+            **_expression(
+                table_b, "pk = :p AND zz = :v", {**PS, ":f": S}, FilterExpression="pk = :f"
+            ),
+        )
+        _refused(
+            dynamodb_client,
+            _count(2, 1),
+            **_expression(table_b, "pk = :p AND zz = :v", PS, ProjectionExpression="pk"),
+        )
+
     def test_an_unused_value_answers_ahead_of_the_count(self, dynamodb_client, table_b):
         _refused(
             dynamodb_client,
@@ -403,6 +469,32 @@ class TestLegacyKeyConditions:
     def test_table_with_range(self, dynamodb_client, table_a, conditions, message):
         _refused(dynamodb_client, message, TableName=table_a, KeyConditions=conditions)
 
+    def test_the_select_checks_answer_ahead_of_the_refusals(
+        self, dynamodb_client, table_a, table_b
+    ):
+        select = {"Select": "ALL_PROJECTED_ATTRIBUTES"}
+        _refused(
+            dynamodb_client,
+            SELECT_NEEDS_INDEX,
+            TableName=table_a,
+            KeyConditions={"pk": _eq(S), "zz": _eq(S)},
+            **select,
+        )
+        _refused(
+            dynamodb_client,
+            SELECT_NEEDS_INDEX,
+            TableName=table_b,
+            KeyConditions={"pk": _eq(S), "zz": _eq(S)},
+            **select,
+        )
+        _refused(
+            dynamodb_client,
+            _missed("sk"),
+            TableName=table_a,
+            KeyConditions={"pk": _eq(S), "zz": _eq(S)},
+            Select="COUNT",
+        )
+
     @pytest.mark.parametrize(
         "conditions, message",
         [
@@ -419,5 +511,56 @@ class TestLegacyKeyConditions:
             message,
             TableName=table_a,
             IndexName="gsi",
+            KeyConditions=conditions,
+        )
+
+
+class TestMultiAttributeIndex:
+    """Index ``multi`` of table ``a``: HASH ``m1``, RANGE ``m2`` and ``m3``."""
+
+    VALUES = {":h": {"S": "h"}, ":x": {"S": "x"}, ":y": {"S": "y"}, ":w": {"S": "w"}}
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "m1 = :h AND m2 = :x AND m3 = :y AND zz = :w",
+            "m1 = :h AND m2 > :x AND m3 > :y AND zz > :w",
+        ],
+    )
+    def test_four_clauses_answer_the_count(self, dynamodb_client, table_a, expression):
+        _refused(
+            dynamodb_client,
+            _count(4, 3),
+            **_expression(table_a, expression, self.VALUES, IndexName="multi"),
+        )
+
+    def test_the_select_checks_answer_ahead_of_the_count(self, dynamodb_client, table_a):
+        _refused(
+            dynamodb_client,
+            SELECT_NEEDS_PROJECTION,
+            **_expression(
+                table_a,
+                "m1 = :h AND m2 = :x AND m3 = :y AND zz = :w",
+                self.VALUES,
+                IndexName="multi",
+                Select="SPECIFIC_ATTRIBUTES",
+            ),
+        )
+
+    def test_legacy_four_entries_answer_the_count(self, dynamodb_client, table_a):
+        conditions = {name: _eq(S) for name in ("m1", "m2", "m3", "zz")}
+        _refused(
+            dynamodb_client,
+            _count(4, 3),
+            TableName=table_a,
+            IndexName="multi",
+            KeyConditions=conditions,
+        )
+        _refused(
+            dynamodb_client,
+            SELECT_NEEDS_PROJECTION,
+            TableName=table_a,
+            IndexName="multi",
+            Select="SPECIFIC_ATTRIBUTES",
             KeyConditions=conditions,
         )

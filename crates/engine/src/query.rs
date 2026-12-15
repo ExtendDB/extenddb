@@ -152,14 +152,12 @@ pub async fn handle_query(
         Some(Ok(kc)) if kc.lacks_hash_equality(&query_key_info.key_schema, &maps.names)
     );
 
-    // On a key schema with one HASH and at most one RANGE attribute, more
-    // clauses than key attributes answer the count message ahead of the
-    // HASH wording, a value type and the shape faults of the parser (measured
-    // 2026-12-14, two sends each, legacy KeyConditions too). The Select
-    // checks are reported before it.
-    if !vector_index_named
-        && !extenddb_core::types::is_multipart_key_schema(&query_key_info.key_schema)
-    {
+    // More clauses than key attributes answer the count message ahead of the
+    // HASH wording, a value type and the shape faults of the parser, on every
+    // key schema (measured 2026-12-14, two sends each, legacy KeyConditions
+    // too, and a three-attribute index). The Select checks are reported
+    // before it.
+    if !vector_index_named {
         let clauses = match (&key_condition_expression, &input.key_conditions) {
             (Some(Ok(kc)), _) => kc.clause_count(),
             (Some(Err(_)), _) => input
@@ -326,11 +324,23 @@ pub async fn handle_query(
             &query_key_info.attribute_definitions,
             effective_maps,
         )?;
-    } else if legacy_kc_maps.is_none() {
+    } else if let Some(kc) = input
+        .key_conditions
+        .as_ref()
+        .filter(|_| legacy_kc_maps.is_some())
+    {
+        // Legacy KeyConditions: an entry outside the key schema, after the
+        // Select checks (measured 2026-12-14, Select ALL_PROJECTED_ATTRIBUTES
+        // without an index answers its own message, Select COUNT the
+        // missed element).
+        if !multipart {
+            crate::legacy_filter::refuse_non_key_entry(kc, &query_key_info.key_schema)?;
+        }
+    } else {
         // A clause on an attribute outside the key schema: the service names
         // the RANGE attribute, after a wrong-typed value in the HASH clause
         // and ahead of the ExclusiveStartKey and key size checks (measured
-        // 2026-12-14). Legacy KeyConditions refuses it in its desugar.
+        // 2026-12-14).
         refuse_non_key_clause(
             &key_condition,
             &query_key_info.key_schema,

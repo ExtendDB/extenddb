@@ -35,10 +35,10 @@ use extenddb_core::validation::validate_no_empty_key_value;
 ///    does not match schema type`, and a hash key with an operator other than
 ///    `EQ` answers `Query key condition not supported` (the type is checked
 ///    first: `pk LT N` on an S key names the type);
-/// 2. a condition on an attribute outside the key schema answers `Query
-///    condition missed key schema element: <range>`, the first absent key.
-///    More conditions than key attributes are refused by the caller with the
-///    count message before this runs.
+/// 2. a condition on an attribute outside the key schema is left out here;
+///    [`refuse_non_key_entry`] refuses it after the Select checks, which the
+///    service reports first. More conditions than key attributes are refused
+///    by the caller with the count message before this runs.
 ///
 /// The Query handler runs [`validate_key_conditions`] before the table
 /// lookup, so every entry has passed the value checks and the non-indexable
@@ -94,19 +94,6 @@ pub fn desugar_key_conditions(
         check_key_schema_type(name, cond, attribute_definitions)?;
     }
 
-    // An entry on an attribute outside the key schema. The Query handler has
-    // already refused more entries than key attributes with the count
-    // message, so the RANGE attribute is the one without an entry, and the
-    // service names it (measured 2026-12-14).
-    if conditions
-        .keys()
-        .any(|name| name != hash_attr && range_attr != Some(name.as_str()))
-    {
-        return Err(DynamoDbError::ValidationException(
-            missed_key_schema_element(range_attr.unwrap_or(hash_attr)),
-        ));
-    }
-
     let mut values = HashMap::new();
     let pk_placeholder = "_kc_pk".to_owned();
     values.insert(
@@ -134,6 +121,38 @@ pub fn desugar_key_conditions(
         },
         maps,
     ))
+}
+
+/// Refuse an entry of legacy `KeyConditions` on an attribute outside a
+/// one-HASH key schema with the missed-element message for the RANGE
+/// attribute, the first absent key (measured 2026-12-14). The Query handler
+/// calls it after the Select checks and after [`desugar_key_conditions`]
+/// found the HASH entry, and has already refused a count over the key
+/// attributes.
+///
+/// # Errors
+///
+/// Returns `ValidationException` for such an entry.
+pub fn refuse_non_key_entry(
+    conditions: &HashMap<String, Condition>,
+    key_schema: &[KeySchemaElement],
+) -> Result<(), DynamoDbError> {
+    let attr_of = |key_type| {
+        key_schema
+            .iter()
+            .find(|ks| ks.key_type == key_type)
+            .map(|ks| ks.attribute_name.as_str())
+    };
+    let (hash, range) = (attr_of(KeyType::Hash), attr_of(KeyType::Range));
+    if conditions
+        .keys()
+        .any(|name| Some(name.as_str()) != hash && Some(name.as_str()) != range)
+    {
+        return Err(DynamoDbError::ValidationException(
+            missed_key_schema_element(range.or(hash).unwrap_or_default()),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse a key condition value whose type is not the key's
