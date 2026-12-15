@@ -373,9 +373,10 @@ pub fn parse_projection_expr(
 ///
 /// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
 /// reserved-word errors, for the faults above, and for a fault of the
-/// semantic pass in a key condition over the operator cap. A fault in the key
-/// condition's shape is the `Err` inside `Ok`, as
-/// [`parse_key_condition_with_maps`] returns it.
+/// semantic pass in a key condition over the operator cap or with an IN list
+/// of more than [`MAX_IN_OPERANDS`] operands. A fault in the key condition's
+/// shape is the `Err` inside `Ok`, as [`parse_key_condition_with_maps`]
+/// returns it.
 pub fn parse_key_condition_expr(
     expr: &str,
     maps: &ExpressionMaps,

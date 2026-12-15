@@ -84,11 +84,12 @@ def query(n):
     }
 
 
-def key_condition(n):
-    refs, values = operands(n)
+def key_condition(expr, values=None):
+    """A Query with the key condition `expr`, where `{}` stands for 101 operands."""
+    refs, list_values = operands(101)
     return "query", {
-        "KeyConditionExpression": f"pk IN ({refs})",
-        "ExpressionAttributeValues": values,
+        "KeyConditionExpression": expr.format(refs),
+        "ExpressionAttributeValues": {**list_values, **(values or {})},
     }
 
 
@@ -115,6 +116,7 @@ def legacy(n):
 
 IN_101, VALUES_101 = in_list(101)
 W = {**VALUES_101, ":w": {"S": "w"}}
+P = {":p": {"S": "p1"}}
 TERMS = chain("a = :w", 150)
 
 ROWS = [
@@ -136,7 +138,14 @@ ROWS = [
     ("t100", *write("Put", 100, Item=ITEM), CANCELLED),
     ("t101", *write("Put", 101, Item=ITEM), refused("ConditionExpression", 101)),
     ("c101", *write("ConditionCheck", 101, Key=KEY), refused("ConditionExpression", 101)),
-    ("k101", *key_condition(101), refused("KeyConditionExpression", 101)),
+    ("k101", *key_condition("pk IN ({})"), refused("KeyConditionExpression", 101)),
+    # A key condition with the list under AND, OR and NOT, and over the operator cap.
+    ("ksk", *key_condition("pk = :p AND sk IN ({})", P), refused("KeyConditionExpression", 101)),
+    ("kq", *key_condition("pk IN ({}) AND #q = :w", W), refused("KeyConditionExpression", 101)),
+    ("kops", *key_condition("pk IN ({}) OR " + TERMS, W), refused("KeyConditionExpression", 101)),
+    ("knot", *key_condition("NOT pk IN ({})"), refused("KeyConditionExpression", 101)),
+    ("knotp", *key_condition("NOT (pk IN ({}))"), refused("KeyConditionExpression", 101)),
+    ("kor", *key_condition("pk = :p OR pk IN ({})", P), refused("KeyConditionExpression", 101)),
     # Where the count stands against the other checks.
     ("o1", *scan(f"{IN_101} AND", VALUES_101), ("ValidationException", syntax("FilterExpression", "<EOF>", "AND"))),
     ("o2", *scan(f"{IN_101} OR {TERMS}", W), refused("FilterExpression", 101)),
