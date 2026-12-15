@@ -23,9 +23,6 @@ type Seen = (StreamViewType, Option<String>, Option<String>);
 /// Write two versions of one item with a capture of `capture_view` into a
 /// table whose current stream has `stream_view`, and read the records back.
 async fn read_back(capture_view: StreamViewType, stream_view: StreamViewType) -> Vec<Seen> {
-    if crate::helpers::skip_without_cassandra() {
-        return Vec::new();
-    }
     let engine = setup_engine().await;
     let account = crate::helpers::unique_test_account();
     crate::helpers::ensure_test_account(&engine, &account)
@@ -121,6 +118,9 @@ fn s(x: &str) -> Option<String> {
 
 #[tokio::test]
 async fn a_stale_wider_capture_is_read_with_the_view_type_of_its_stream() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
     use StreamViewType::{KeysOnly, NewAndOldImages, NewImage, OldImage};
     assert_eq!(
         read_back(NewAndOldImages, KeysOnly).await,
@@ -138,6 +138,9 @@ async fn a_stale_wider_capture_is_read_with_the_view_type_of_its_stream() {
 
 #[tokio::test]
 async fn a_stale_narrower_capture_keeps_its_own_view_type() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
     use StreamViewType::{KeysOnly, NewAndOldImages, NewImage, OldImage};
     assert_eq!(
         read_back(KeysOnly, NewAndOldImages).await,
