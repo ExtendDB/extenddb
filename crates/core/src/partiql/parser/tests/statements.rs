@@ -632,8 +632,31 @@ fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
 
 #[test]
 fn a_bare_count_star_is_an_unsupported_call_agg() {
-    for sql in ["count(*)", "COUNT( * )", "count(*);"] {
+    for sql in [
+        "count(*)",
+        "COUNT( * )",
+        "count(*);",
+        "(count(*))",
+        "((count(*)))",
+        "( count(*) )",
+        "(count(*));",
+    ] {
         assert_eq!(err(sql), "Unsupported operation: CallAgg", "{sql}");
     }
-    assert_eq!(err("count(* )x"), wf("Unexpected term"));
+    // After NOT and OR the statement is a condition, refused as one.
+    for sql in ["NOT count(*)", "x OR count(*)"] {
+        assert_eq!(
+            err(sql),
+            crate::partiql::parser::EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        err("count(*); x"),
+        wf("Unexpected token after semicolon. (Only one query is allowed.)")
+    );
+    // Only `count` over `*` with matching parentheses is the call.
+    for sql in ["sum(*)", "count(1)", "(count(*)", "count(*))"] {
+        assert_ne!(err(sql), "Unsupported operation: CallAgg", "{sql}");
+    }
 }
