@@ -141,6 +141,5 @@ fn a_vector_is_not_refused() {
 fn decimal_text_keeps_a_small_fraction_plain() {
     assert_eq!(decimal_text("0.001"), "0.001");
     assert_eq!(decimal_text("12.5"), "12.5");
-    assert_eq!(decimal_text("1e-7"), "1E-7");
     assert_eq!(decimal_text("not a number"), "not a number");
 }

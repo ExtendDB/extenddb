@@ -125,8 +125,7 @@ fn decimal_text(number: &str) -> String {
     if scale == 0 {
         return format!("{sign}{digits}");
     }
-    let adjusted = digit_count - 1 - scale;
-    if scale > 0 && adjusted >= -6 {
+    if scale > 0 {
         let Ok(point) = usize::try_from(scale) else {
             return number.to_owned();
         };
@@ -137,10 +136,11 @@ fn decimal_text(number: &str) -> String {
             format!("{sign}0.{}{digits}", "0".repeat(point - digits.len()))
         };
     }
+    // The exponent is past the fraction digits, so this is positive.
+    let adjusted = digit_count - 1 - scale;
     let (first, others) = digits.split_at(1);
     let point = if others.is_empty() { "" } else { "." };
-    let exponent_sign = if adjusted >= 0 { "+" } else { "" };
-    format!("{sign}{first}{point}{others}E{exponent_sign}{adjusted}")
+    format!("{sign}{first}{point}{others}E+{adjusted}")
 }
 
 #[cfg(test)]
