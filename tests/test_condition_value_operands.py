@@ -6,14 +6,14 @@
 ``begins_with``, ``contains`` and ``attribute_type`` take a ``:value`` or a
 ``size()`` call as their first operand, and the service evaluates the function
 on it. Every row was measured against Amazon DynamoDB in us-east-1 on
-2026-12-15 at 13:44 UTC, each request twice: a holding condition applies the
-write, and a failing one answers ConditionalCheckFailedException and leaves
-the item as stored.
+2026-12-15, each request twice: a holding condition applies the write, and a
+failing one answers ConditionalCheckFailedException and leaves the item as
+stored.
 
-On MongoDB, a condition on a table with no index and no stream is compiled to
-a MongoDB filter while the server's cache records that the table has no index
-(#2124). Each test puts its item immediately before the conditional write, so
-the write finds that entry.
+On MongoDB (#2124), a condition on a table with no index and no stream is
+compiled to a MongoDB filter while the server's cache records that the table
+has no index. Each test puts its item immediately before the conditional
+write, so the write finds that entry.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -39,6 +39,11 @@ ROWS = [
     ("attribute_type(:a, :t)", {":a": {"S": "x"}, ":t": {"S": "S"}}, True),
     ("attribute_type(:a, :t)", {":a": {"S": "x"}, ":t": {"S": "N"}}, False),
     ("attribute_type(size(s), :t)", {":t": {"S": "N"}}, True),
+    # The function inside AND, OR and parentheses.
+    ("attribute_exists(pk) AND begins_with(:a, :b)", {":a": {"S": "ab"}, ":b": {"S": "a"}}, True),
+    ("begins_with(:a, :c) OR attribute_exists(pk)", {":a": {"S": "ab"}, ":c": {"S": "c"}}, True),
+    ("(begins_with(:a, :b))", {":a": {"S": "a"}, ":b": {"S": "b"}}, False),
+    ("s = :a OR contains(:a, :b)", {":a": {"S": "a"}, ":b": {"S": "b"}}, False),
 ]
 
 
