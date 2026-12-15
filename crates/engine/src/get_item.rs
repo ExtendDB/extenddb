@@ -14,6 +14,7 @@ use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_in
 use extenddb_core::types::GetItemInput;
 use extenddb_core::types::GetItemOutput;
 use extenddb_core::types::item_size_bytes;
+use extenddb_storage::ReadOptions;
 
 use crate::OperationContext;
 use crate::capacity_helpers;
@@ -155,9 +156,10 @@ pub async fn handle_get_item(
     // (measured 2026-12-12).
     refuse_read_path_into_key(&key_path_roots, &key_info, false)?;
 
+    let strongly_consistent = input.consistent_read == Some(true);
     let item = ctx
         .storage
-        .get_item(&key_info, &input.key)
+        .get_item(&key_info, &input.key, ReadOptions::new(strongly_consistent))
         .await
         .map_err(storage_err_to_dynamo)?;
 
@@ -166,7 +168,6 @@ pub async fn handle_get_item(
     let billed_bytes = item.as_ref().map_or(0, |item| {
         capacity_helpers::billed_item_bytes(item, &key_info.vector_indexes)
     });
-    let strongly_consistent = input.consistent_read == Some(true);
     let rcu = capacity_helpers::read_capacity_units(billed_bytes, strongly_consistent);
 
     let item = match (projection, item) {
