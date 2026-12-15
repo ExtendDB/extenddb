@@ -21,7 +21,7 @@ use extenddb_core::expression::{
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::ast::{SelectStatement, WhereExpr};
 use extenddb_core::types::{
-    AttributeValue, IndexInfo, Item, KeySchemaElement, TableKeyInfo, extract_key,
+    AttributeValue, IndexInfo, Item, KeySchemaElement, TableKeyInfo, extract_key, item_size_bytes,
 };
 use extenddb_storage::ReadOptions;
 
@@ -140,8 +140,9 @@ impl BaseTableJoin {
                 .await
                 .map_err(storage_err_to_dynamo)?;
             table_units += read_capacity_units(
-                base.as_ref()
-                    .map_or(0, |item| billed_item_bytes(item, &key_info.vector_indexes)),
+                base.as_ref().map_or(0, |item| {
+                    billed_item_bytes(item, item_size_bytes(item), &key_info.vector_indexes)
+                }),
                 strongly_consistent,
             );
             // An item deleted since its index row was read is served from the

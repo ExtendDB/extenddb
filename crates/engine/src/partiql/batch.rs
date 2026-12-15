@@ -33,7 +33,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{FromSource, Projection, SelectStatement};
 use extenddb_core::partiql::parser::parse_for_execute_statement;
-use extenddb_core::types::{Item, TableKeyInfo};
+use extenddb_core::types::{Item, TableKeyInfo, item_size_bytes};
 use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
@@ -530,7 +530,11 @@ async fn failed_write_units(
         .map_err(storage_err_to_dynamo)?;
     Ok(capacity_helpers::write_capacity_units(
         stored.as_ref().map_or(0, |item| {
-            capacity_helpers::billed_item_bytes(item, &key_info.vector_indexes)
+            capacity_helpers::billed_item_bytes(
+                item,
+                item_size_bytes(item),
+                &key_info.vector_indexes,
+            )
         }),
     ))
 }

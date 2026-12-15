@@ -228,7 +228,7 @@ pub async fn handle_batch_get_item(
             // each).
             let size = item.as_ref().map_or(0, item_size_bytes);
             let billed = item.as_ref().map_or(0, |item| {
-                capacity_helpers::billed_item_bytes(item, &key_info.vector_indexes)
+                capacity_helpers::billed_item_bytes(item, size, &key_info.vector_indexes)
             });
             let item_rcu = capacity_helpers::read_capacity_units(billed, strongly_consistent);
             total_rcu += item_rcu;

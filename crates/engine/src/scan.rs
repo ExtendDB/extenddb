@@ -528,7 +528,8 @@ pub async fn handle_scan(
     .await?;
     let result = page.post;
 
-    // Capacity metering: RCU based on the pre-projection size of the evaluated items.
+    // Capacity metering: RCU based on the billed size of the evaluated items
+    // before projection, which is their stored size on a secondary index.
     let pre_projection_bytes = page.evaluated_bytes;
     let rcu = capacity_helpers::read_capacity_units(page.billed_bytes, strongly_consistent);
 

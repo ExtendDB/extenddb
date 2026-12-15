@@ -181,7 +181,11 @@ pub async fn handle_transact_get_items(
         .map(|(opt, ki)| {
             let base_rcu = match opt {
                 Some(item) => capacity_helpers::read_capacity_units(
-                    capacity_helpers::billed_item_bytes(item, &ki.vector_indexes),
+                    capacity_helpers::billed_item_bytes(
+                        item,
+                        item_size_bytes(item),
+                        &ki.vector_indexes,
+                    ),
                     true,
                 ),
                 None => 1.0, // minimum 1 RCU for missing item

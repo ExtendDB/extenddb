@@ -166,7 +166,7 @@ pub async fn handle_get_item(
     // Capacity metering: billed item size pre-projection, rounded up to 4 KB.
     let pre_projection_bytes = item.as_ref().map_or(0, item_size_bytes);
     let billed_bytes = item.as_ref().map_or(0, |item| {
-        capacity_helpers::billed_item_bytes(item, &key_info.vector_indexes)
+        capacity_helpers::billed_item_bytes(item, pre_projection_bytes, &key_info.vector_indexes)
     });
     let rcu = capacity_helpers::read_capacity_units(billed_bytes, strongly_consistent);
 

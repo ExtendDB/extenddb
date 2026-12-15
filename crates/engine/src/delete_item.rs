@@ -206,7 +206,13 @@ pub async fn handle_delete_item(
     // Capacity metering: WCU based on deleted item size (or key size if item didn't exist).
     let wcu = capacity_helpers::write_capacity_units(old_item.as_ref().map_or_else(
         || item_size_bytes(&input.key),
-        |item| capacity_helpers::billed_item_bytes(item, &key_info.vector_indexes),
+        |item| {
+            capacity_helpers::billed_item_bytes(
+                item,
+                item_size_bytes(item),
+                &key_info.vector_indexes,
+            )
+        },
     ));
 
     // Consumed capacity — INDEXES mode uses the deleted (old) item to determine

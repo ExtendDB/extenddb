@@ -160,10 +160,7 @@ impl<'a> PostReadAccumulator<'a> {
             return Ok(Pushed::PageFull);
         }
         self.evaluated_bytes += item_bytes;
-        self.billed_bytes += match self.post.vector_indexes {
-            [] => item_bytes,
-            indexes => billed_item_bytes(item, indexes),
-        };
+        self.billed_bytes += billed_item_bytes(item, item_bytes, self.post.vector_indexes);
         self.scanned_count += 1;
         self.last_processed_key = Some(extract_key(item, self.post.lek_key_schema));
 

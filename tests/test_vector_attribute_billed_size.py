@@ -7,7 +7,7 @@ DynamoDB bills a read or a write of an item with each attribute that a vector
 index covers sized as its name plus 4 bytes per dimension. The rows measure a
 list of numbers and an S value stored before the index was created. The units
 of a GSI or LSI copy count the stored size, and so does the 1 MB page of a
-PartiQL read. Measured in us-east-1 on 15 Dec 2026: each row went out twice
+Scan or a PartiQL read. Measured in us-east-1 on 15 Dec 2026: each row went out twice
 and got the same answer both times. A vector number here is ``0.1``, 18 digits
 or 38 digits (2, 10 or 20 bytes stored), so the stored size of each item
 crosses another 1 KB or 4 KB boundary than its billed size.
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import pytest
 
+from conftest import _is_real_dynamodb
 from search_vectors_wire import (
     INDEX_NOT_SUPPORTED,
     expect_vectors,
@@ -65,6 +66,20 @@ R6 = item("r6", 4056, "sixdimvec", 6)  # 4,096 bytes
 T6 = item("t6", 4057, "sixdimvec", 6)  # 4,097 bytes
 U6 = item("u6", 4053, "sixdimvec", 6, g={"S": "g6"})  # 4,096 bytes, 4,201 stored
 R4 = item("r4", 4062, sk={"S": "s"}, l={"S": "l1"})  # 4,096 bytes, 4,150 stored
+U3 = item("u3", 2020)  # 2,048 bytes, 2,102 stored
+
+# Each item is 86,036 bytes stored and 16,401 billed (4,096 dimensions, KEYS_ONLY).
+PAGE_TABLE = {
+    "AttributeDefinitions": [PK, {"AttributeName": "sk", "AttributeType": "S"}],
+    "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "RANGE"}],
+    "BillingMode": "PAY_PER_REQUEST",
+    "VectorIndexes": [index("vix", "embedding", 4096, "KEYS_ONLY")],
+}
+
+
+def page_item(pk: str, sk: str) -> dict:
+    return {"pk": {"S": pk}, "sk": {"S": sk}, "embedding": vector(4096, "0." + N38)}
+
 
 TABLES = {
     # Between 4 KB and 8 KB billed: 3,086 and 11,276 bytes stored.
@@ -110,6 +125,8 @@ TABLES = {
         ],
         "VectorIndexes": [index("vix", "embedding", 3)],
     },
+    # 16 items in one partition.
+    "pages": PAGE_TABLE,
 }
 ITEMS = {
     "reads": [
@@ -118,6 +135,7 @@ ITEMS = {
     ],
     "writes": [R6, T6, U6],
     "lsi": [R4],
+    "pages": [page_item("p1", f"{r:02d}") for r in range(1, 17)],
 }
 
 
@@ -299,6 +317,14 @@ ROWS = [
                 "ExpressionAttributeValues": {":p": {"S": "q" * 996}},
                 "ReturnConsumedCapacity": "TOTAL"},
      lambda t: capacity(t, 1.0), stored(C3)),
+    # The vector is rewritten with numbers of 2 bytes and pad shortened:
+    # u3 is billed 2,048 bytes before and 1,024 after.
+    ("update-vector-and-pad", "writes", "UpdateItem",
+     lambda t: {"TableName": t, "Key": key_of(U3), "UpdateExpression": "SET #e = :e, #p = :p",
+                "ExpressionAttributeNames": {"#e": "embedding", "#p": "pad"},
+                "ExpressionAttributeValues": {":e": vector(3, "0.1"), ":p": {"S": "q" * 996}},
+                "ReturnConsumedCapacity": "TOTAL"},
+     lambda t: capacity(t, 2.0), stored(U3)),
     ("delete-1024-bytes", "writes", "DeleteItem",
      lambda t: {"TableName": t, "Key": key_of(C3), "ReturnConsumedCapacity": "TOTAL"},
      lambda t: capacity(t, 1.0), stored(C3)),
@@ -338,6 +364,21 @@ ROWS = [
                 "ConsistentRead": True, "ReturnConsumedCapacity": "INDEXES"},
      lambda t: capacity(t, 2.0, Table={"CapacityUnits": 1.0},
                         LocalSecondaryIndexes={"lsk": {"CapacityUnits": 1.0}}), None),
+    # A Scan bills more on DynamoDB than the sizes of its items add up to, on
+    # a table with no vector index too (#2298). These rows hold DynamoDB's
+    # answer and ExtendDB's: the lsa copy of r4 is read by its 4,150 stored
+    # bytes, and the page of the Scan of pages ends after 12 items by their
+    # stored size.
+    ("lsi-scan-all-projection", "lsi", "Scan",
+     lambda t: {"TableName": t, "IndexName": "lsa", "ConsistentRead": True,
+                "ReturnConsumedCapacity": "TOTAL"},
+     lambda t: capacity(t, 5.0 if _is_real_dynamodb() else 2.0), None),
+    ("scan-page-consistent", "pages", "Scan",
+     lambda t: {"TableName": t, "ConsistentRead": True, "ReturnConsumedCapacity": "TOTAL"},
+     lambda t: capacity(t, 50.0 if _is_real_dynamodb() else 49.0), None),
+    ("scan-page-eventual", "pages", "Scan",
+     lambda t: {"TableName": t, "ReturnConsumedCapacity": "TOTAL"},
+     lambda t: capacity(t, 25.0 if _is_real_dynamodb() else 24.5), None),
 ]
 
 
@@ -367,20 +408,11 @@ def page_table(dynamodb_client):
     stored and 16,401 bytes billed (4,096 dimensions, KEYS_ONLY)."""
     name = table_name()
     try:
-        post_vector_table(
-            name,
-            {
-                "AttributeDefinitions": [PK, {"AttributeName": "sk", "AttributeType": "S"}],
-                "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "RANGE"}],
-                "BillingMode": "PAY_PER_REQUEST",
-                "VectorIndexes": [index("vix", "embedding", 4096, "KEYS_ONLY")],
-            },
-        )
+        post_vector_table(name, PAGE_TABLE)
         wait_active(name)
         for m in range(1, 5):
             for r in range(1, 5):
-                one = {"pk": {"S": f"m{m}"}, "sk": {"S": f"r{r}"},
-                       "embedding": vector(4096, "0." + N38)}
+                one = page_item(f"m{m}", f"r{r}")
                 resp = signed_post("PutItem", {"TableName": name, "Item": one})
                 assert resp.status_code == 200, resp.text
         yield name

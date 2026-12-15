@@ -18,6 +18,7 @@ use extenddb_core::expression::{
 };
 use extenddb_core::types::{
     AttributeValue, Item, ReturnValues, TableKeyInfo, UpdateItemInput, UpdateItemOutput,
+    item_size_bytes,
 };
 
 use crate::OperationContext;
@@ -349,7 +350,11 @@ pub(crate) async fn handle_update_item_with(
     // Capacity metering: WCU based on the larger of old/new billed item size.
     let billed = |item: Option<&Item>| {
         item.map_or(0, |item| {
-            capacity_helpers::billed_item_bytes(item, &key_info.vector_indexes)
+            capacity_helpers::billed_item_bytes(
+                item,
+                item_size_bytes(item),
+                &key_info.vector_indexes,
+            )
         })
     };
     let old_bytes = billed(old_item.as_ref());

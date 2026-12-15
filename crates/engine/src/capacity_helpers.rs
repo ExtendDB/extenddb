@@ -491,8 +491,9 @@ pub fn write_capacity_units(item_size_bytes: usize) -> f64 {
 }
 
 /// The size a read or a write of `item` is billed by on a table with
-/// `vector_indexes`. It is [`item_size_bytes`], with each attribute a vector
-/// index covers counted as its name plus
+/// `vector_indexes`, given its [`item_size_bytes`] `stored_bytes`. It is
+/// `stored_bytes`, with each attribute a vector index covers counted as its
+/// name plus
 /// [`BYTES_PER_DIMENSION`](extenddb_core::vector_capacity::BYTES_PER_DIMENSION)
 /// bytes per dimension of that index, whatever value it holds.
 ///
@@ -500,18 +501,25 @@ pub fn write_capacity_units(item_size_bytes: usize) -> f64 {
 /// in fewer than 4 bytes each. A `PutItem` of 1,024 bytes at this size costs
 /// 1 write unit and one of 1,025 bytes 2, also when it replaces an item. A
 /// consistent `GetItem` of 4,096 bytes costs 1 read unit and one of 4,097
-/// bytes 2. `UpdateItem`, `DeleteItem`, `BatchWriteItem`, `TransactWriteItems`,
-/// `Query`, `BatchGetItem`, `TransactGetItems` and `PartiQL` statements bill
-/// the same size. So do a failed `PartiQL` write and the table read behind a
-/// `PartiQL` read of an LSI. The measured values are lists of numbers and an
-/// S value of 2,000 bytes stored before the index was created. That S counts
-/// 12 bytes under a three-dimension index. `DynamoDB` refuses a write of
-/// another type under the attribute. The 400 KB item limit, the 1 MB page of a
-/// `Query` or `Scan` and the units of a GSI or LSI copy keep
-/// [`item_size_bytes`].
+/// bytes 2. The callers bill this size for `UpdateItem` (the larger of the
+/// old and the new item), `DeleteItem`, a `BatchWriteItem` put, a `Put` of
+/// `TransactWriteItems`, `Query`, `Scan`, `BatchGetItem`, `TransactGetItems`,
+/// a failed `PartiQL` write and the table read behind a `PartiQL` read of an
+/// LSI. A `BatchWriteItem` delete and the `Update`, `Delete` and
+/// `ConditionCheck` members of `TransactWriteItems` bill the size of the key
+/// (#1925). The measured values are lists of numbers and an S value of 2,000
+/// bytes stored before the index was created. That S counts 12 bytes under a
+/// three-dimension index. `DynamoDB` refuses a write of another type under
+/// the attribute. The 400 KB item limit, the 1 MB page of a `Query` or `Scan`,
+/// a `Query` or `Scan` of a secondary index and the units of a GSI or LSI copy
+/// keep [`item_size_bytes`].
 #[must_use]
-pub fn billed_item_bytes(item: &Item, vector_indexes: &[VectorIndexKeyInfo]) -> usize {
-    let mut bytes = item_size_bytes(item);
+pub fn billed_item_bytes(
+    item: &Item,
+    stored_bytes: usize,
+    vector_indexes: &[VectorIndexKeyInfo],
+) -> usize {
+    let mut bytes = stored_bytes;
     for (i, index) in vector_indexes.iter().enumerate() {
         let name = &index.vector_attribute_name;
         // An attribute that two indexes cover counts once.
@@ -746,7 +754,7 @@ mod tests {
         ];
         for (case, item, indexes, stored, billed) in rows {
             assert_eq!(item_size_bytes(&item), stored, "{case}");
-            assert_eq!(billed_item_bytes(&item, indexes), billed, "{case}");
+            assert_eq!(billed_item_bytes(&item, stored, indexes), billed, "{case}");
         }
     }
 

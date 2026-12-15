@@ -287,7 +287,11 @@ async fn write_batch(
             let (item_or_key, item_wcu, written) = match (&wr.put_request, &wr.delete_request) {
                 (Some(put), None) => {
                     let item_wcu = capacity_helpers::write_capacity_units(
-                        capacity_helpers::billed_item_bytes(&put.item, &key_info.vector_indexes),
+                        capacity_helpers::billed_item_bytes(
+                            &put.item,
+                            item_size_bytes(&put.item),
+                            &key_info.vector_indexes,
+                        ),
                     );
                     let written = data
                         .put_item(
