@@ -195,9 +195,6 @@ pub fn parse_update_expr_checked(
         ExpressionKind::Update,
     )
     .and_then(|update_tokens| {
-        if limits.enforce_reserved_keywords {
-            validate_no_reserved_words(&update_tokens)?;
-        }
         let parsed =
             parse_update_sections(&update_tokens, update_expr, limits.max_expression_depth)?;
         Ok((
@@ -206,7 +203,12 @@ pub fn parse_update_expr_checked(
         ))
     })
     .map_err(|e| prefix_expression_error(e, ExpressionKind::Update))?;
-    validate_update_semantics(&parsed, list_index.as_deref(), maps)?;
+    validate_update_semantics(
+        &parsed,
+        list_index.as_deref(),
+        maps,
+        limits.enforce_reserved_keywords,
+    )?;
     Ok(parsed.actions)
 }
 

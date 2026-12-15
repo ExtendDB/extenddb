@@ -134,6 +134,8 @@ mod condition_rules;
 mod errors;
 mod refs;
 #[cfg(test)]
+mod reserved_tests;
+#[cfg(test)]
 mod tests;
 mod update_rules;
 
