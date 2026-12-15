@@ -655,7 +655,7 @@ mod tests {
         let shape = json!({ "TableName": "t*", "IndexName": "gg", "Limit": "x" });
         for op in ["Query", "Scan"] {
             assert!(matches!(
-                check_table_name_chars(op, &shape, "123456789012"),
+                check_table_name_chars(op, &shape, "123456789012", "us-east-1"),
                 Err(DynamoDbError::SerializationException(_))
             ));
         }
