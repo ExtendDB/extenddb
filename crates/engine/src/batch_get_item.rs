@@ -9,7 +9,9 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
-use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
+use extenddb_core::types::{
+    BatchGetItemInput, BatchGetItemOutput, Item, KeysAndAttributes, item_size_bytes,
+};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
 use extenddb_storage::ReadOptions;
 
@@ -21,11 +23,23 @@ use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
+/// Item bytes a `BatchGetItem` reads before it leaves the remaining keys in
+/// `UnprocessedKeys`. Sizes are counted before the projection, as the service
+/// does.
+///
+/// shortcut: the service stops at a point that varies with each call (measured
+/// 2026-12-15: items of 389 KB came back whole up to 8 keys, 9 of 10, 10 of 12,
+/// 16 or 17 of 45; every request under 2.4 MB came back whole). This is one
+/// fixed point inside that range. Revisit if a measurement finds the rule.
+const RESPONSE_BYTES_BUDGET: usize = 3_000_000;
+
 /// Handle a `BatchGetItem` request.
 ///
 /// Reads items from one or more tables by primary key. Each table's keys are
-/// fetched individually via `get_item`. `DynamoDB` limits: max 100 keys total,
-/// max 16 MB response size.
+/// fetched individually via `get_item`, one key of each table in turn. Once
+/// the items read reach [`RESPONSE_BYTES_BUDGET`], the keys not yet read go to
+/// `UnprocessedKeys` under their table, with the table's request fields.
+/// `DynamoDB` limit: max 100 keys total.
 ///
 /// # Errors
 ///
@@ -166,8 +180,8 @@ pub async fn handle_batch_get_item(
     // the duplicate, as before this check.
     let mut table_names: Vec<&String> = input.request_items.keys().collect();
     table_names.sort();
-    for table_name in table_names {
-        let keys = &input.request_items[table_name].keys;
+    for table_name in &table_names {
+        let keys = &input.request_items[*table_name].keys;
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
 
@@ -200,25 +214,46 @@ pub async fn handle_batch_get_item(
         key_infos.push(key_info);
     }
 
+    // Check every table and key before the first read.
     for ((table_name, ka), key_info) in input.request_items.iter().zip(&key_infos) {
-        let (projection, roots) = &table_projections[table_name];
-        let projection = projection.as_ref();
+        let (_, roots) = &table_projections[table_name];
         // A projection path into a key attribute comes ahead of the key
         // checks (measured 2026-12-12).
         refuse_read_path_into_key(roots, key_info, false)?;
-        // Each table carries its own ConsistentRead; one derivation serves both
-        // the read that reaches storage and the capacity it is charged.
-        let strongly_consistent = ka.consistent_read == Some(true);
-        let read_opts = ReadOptions::new(strongly_consistent);
-
-        let mut table_items: Vec<Item> = Vec::new();
         for key in &ka.keys {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             validate_key_sizes(key, &key_info.key_schema, &ctx.limits)?;
+        }
+    }
 
+    let mut unprocessed_keys: HashMap<String, KeysAndAttributes> = HashMap::new();
+    for table_name in input.request_items.keys() {
+        responses.insert(table_name.clone(), Vec::new());
+    }
+    let longest = input.request_items.values().map(|ka| ka.keys.len()).max();
+    for index in 0..longest.unwrap_or(0) {
+        for ((table_name, ka), key_info) in input.request_items.iter().zip(&key_infos) {
+            let Some(key) = ka.keys.get(index) else {
+                continue;
+            };
+            // The first key is always read, so a call makes progress.
+            if total_pre_proj_bytes >= RESPONSE_BYTES_BUDGET {
+                unprocessed_keys
+                    .entry(table_name.clone())
+                    .or_insert_with(|| KeysAndAttributes {
+                        keys: Vec::new(),
+                        ..ka.clone()
+                    })
+                    .keys
+                    .push(key.clone());
+                continue;
+            }
+            // Each table carries its own ConsistentRead; one derivation serves both
+            // the read that reaches storage and the capacity it is charged.
+            let strongly_consistent = ka.consistent_read == Some(true);
             let item = ctx
                 .storage
-                .get_item(key_info, key, read_opts)
+                .get_item(key_info, key, ReadOptions::new(strongly_consistent))
                 .await
                 .map_err(storage_err_to_dynamo)?;
             // An absent key is charged the minimum read (0.5 eventually
@@ -235,14 +270,12 @@ pub async fn handle_batch_get_item(
             };
             total_pre_proj_bytes += size;
             returned_count += 1;
-            let item = if let Some(projection) = projection {
-                projection.apply(&item)
-            } else {
-                item
+            let item = match &table_projections[table_name].0 {
+                Some(projection) => projection.apply(&item),
+                None => item,
             };
-            table_items.push(item);
+            responses.entry(table_name.clone()).or_default().push(item);
         }
-        responses.insert(table_name.clone(), table_items);
     }
 
     let consumed_capacity = capacity_helpers::batch_read_capacity(
@@ -255,7 +288,7 @@ pub async fn handle_batch_get_item(
 
     let output = BatchGetItemOutput {
         responses,
-        unprocessed_keys: HashMap::new(),
+        unprocessed_keys,
         consumed_capacity,
     };
     let body = serialize_output(&output)?;
