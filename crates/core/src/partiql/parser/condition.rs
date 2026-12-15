@@ -416,7 +416,31 @@ impl Parser {
         // their count (measured 2026-11-16, 2026-12-14).
         if matches!(ty, TypeName::Timestamp) && self.eat(&TokenKind::LParen) {
             loop {
-                self.or_expr()?;
+                // A subquery is read as an argument too; each argument counts
+                // toward the nesting caps so `IS TIMESTAMP(` repeated cannot
+                // overflow a small stack.
+                self.nested(Nest::Group, |p| {
+                    let select_at = |p: &Self, at: usize| {
+                        matches!(
+                            p.tokens.get(at).map(|t| &t.kind),
+                            Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("SELECT")
+                        )
+                    };
+                    let paren = p.peek().kind == TokenKind::LParen && select_at(p, p.pos + 1);
+                    if paren {
+                        p.bump();
+                    }
+                    if paren || select_at(p, p.pos) {
+                        p.bump();
+                        p.select(false)?;
+                        if paren && !p.eat(&TokenKind::RParen) {
+                            return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
+                        }
+                        Ok(())
+                    } else {
+                        p.or_expr().map(|_| ())
+                    }
+                })?;
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
