@@ -21,8 +21,8 @@ use extenddb_storage::util::{
     composite_pk_to_text, encode_netstring_composite, pk_to_text, scan_segment, sk_info,
 };
 use extenddb_storage::{
-    DataEngine, IdempotencyKey, ItemPairResult, QueryResult, StreamCapture, TransactGetOp,
-    TransactWriteOp,
+    DataEngine, IdempotencyKey, ItemPairResult, QueryResult, ReadOptions, StreamCapture,
+    TransactGetOp, TransactWriteOp,
 };
 
 use crate::MongoEngine;
@@ -185,10 +185,21 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    /// `_opts.consistent_read` is accepted and not acted on. On a replica-set
+    /// connection every read goes to the primary: `guarded_client_options`
+    /// (behind `connect_guarded` and `MongoEngine::new`) refuses a connection
+    /// string with a non-primary read preference. A `directConnection=true`
+    /// string pins one member instead, and the driver sends its reads with
+    /// `$readPreference: primaryPreferred`, as the server selection
+    /// specification asks for a direct connection, so a member that stepped
+    /// down keeps answering reads. A routing change would select
+    /// `secondaryPreferred` per operation on a `false` read against a replica
+    /// set; `true` stays on the primary.
     fn get_item(
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
+        _opts: ReadOptions,
     ) -> BoxFuture<'_, Result<Option<Item>, StorageError>> {
         let key_info = key_info.clone();
         let key = key.clone();
@@ -254,6 +265,7 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    /// `_opts`: see `get_item`.
     fn query(
         &self,
         key_info: &TableKeyInfo,
@@ -263,6 +275,7 @@ impl DataEngine for MongoEngine {
         limit: Option<i64>,
         exclusive_start_key: Option<&Item>,
         index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxFuture<'_, QueryResult> {
         let key_info = key_info.clone();
         let key_condition = key_condition.clone();
@@ -283,6 +296,7 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    /// `_opts`: see `get_item`.
     fn scan(
         &self,
         key_info: &TableKeyInfo,
@@ -291,6 +305,7 @@ impl DataEngine for MongoEngine {
         segment: Option<i64>,
         total_segments: Option<i64>,
         index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxFuture<'_, QueryResult> {
         let key_info = key_info.clone();
         let exclusive_start_key = exclusive_start_key.cloned();
@@ -1135,10 +1150,11 @@ impl MongoEngine {
                 )
                 .map_err(|e| TxErr::Fatal(StorageError::Validation(e.to_string())))?;
 
-                // Secondary-index keys on the written item. Literal operands
-                // were checked by the engine ahead of the condition; a value
-                // computed from the existing item is only known now and
-                // carries the service's computed-value wording, and a key the
+                // Secondary-index keys on the written item. Operands whose
+                // type the statement fixes were checked by the engine ahead of
+                // the condition; a value written from an attribute reference or
+                // from if_not_exists is only known now and carries the
+                // service's computed-value wording, and a key the
                 // statement leaves empty carries the update-expression wording.
                 self.validate_index_keys_after_update(key_info, &new_item)
                     .await
@@ -2941,9 +2957,10 @@ impl MongoEngine {
                     TransactOpError::Cancel(CancellationReason::key_type_mismatch(e.to_string()))
                 })?;
 
-                // A literal operand of the wrong type on a secondary-index key
-                // is reported on the statement, ahead of the condition and
-                // ahead of applying any action.
+                // An operand whose type the statement fixes (a placeholder,
+                // list_append, arithmetic) is checked against the type of a
+                // secondary-index key on the statement, ahead of the condition
+                // and ahead of applying any action.
                 let idx_pairs = self
                     .fetch_index_key_schemas(&key_info.table_id)
                     .await
@@ -3463,6 +3480,8 @@ impl MongoEngine {
             .and_then(|d| d.get("_id").ok().flatten())
             .and_then(|id| bson::Bson::try_from(id.to_raw_bson()).ok());
 
+        restore_backfill::test_hold(context.index_id, restore_backfill::HoldPoint::Read).await;
+
         // The test gate is outside any transaction. It lets an API test commit
         // a DeleteItem after this batch has been read but before the per-item
         // claim transaction begins, without consuming transaction lifetime.
@@ -3472,7 +3491,7 @@ impl MongoEngine {
         }
 
         let mut skipped_items = 0usize;
-        let mut restore_rows = restore_backfill::RestoreRows::new(&self.data_db, &idx_coll_name);
+        let mut restore_rows = restore_backfill::RestoreRows::new(self, context.index_id);
         for (n, raw) in docs.iter().enumerate() {
             restore_backfill::pace(restore, n).await;
             // A stored document that does not decode fails the batch, as a

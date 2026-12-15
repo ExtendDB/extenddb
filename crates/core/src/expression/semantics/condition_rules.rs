@@ -5,7 +5,9 @@
 //! documentation in the parent module for the order the service checks them in.
 
 use super::super::ast::Expr;
+use super::super::evaluator::between_bounds_fault;
 use super::super::kind::ExpressionKind;
+use super::super::projection::{render_path, resolve_paths};
 use super::super::resolver::{
     ANY_TYPE, ExpressionMaps, attribute_type_code, validate_ordering_operand_types,
 };
@@ -83,6 +85,30 @@ fn walk_condition(
         // the grammar pass already reported; `Expected` desugaring never
         // produces one either.
         Expr::Path(_) | Expr::Placeholder(_) | Expr::Arithmetic { .. } => Ok(()),
+    }?;
+    // After the operands and their types: `a BETWEEN a AND :t` with a BOOL
+    // `:t` names the type (measured 2026-12-12).
+    match expr {
+        Expr::Compare { left, op, right } => {
+            let operator = crate::expression::resolver::compare_op_symbol(*op);
+            distinct_first_operand(operator, left, [&**right], maps, kind)
+        }
+        Expr::Between { operand, low, high } => {
+            // Two value bounds of two types or out of order, in written order
+            // with the other faults of the walk (measured 2026-12-14: `score
+            // BETWEEN :hi AND :lo AND a = a` names the bounds, and `a = a AND
+            // score BETWEEN :hi AND :lo` the repeat). A repeat needs a path
+            // bound, so the two never apply to one node.
+            if let (Expr::Placeholder(lo), Expr::Placeholder(hi)) = (&**low, &**high)
+                && let (Some(lo), Some(hi)) = (maps.values.get(lo), maps.values.get(hi))
+                && let Some(fault) = between_bounds_fault(lo, hi, None, None)
+            {
+                return Err(validation(kind, &fault));
+            }
+            distinct_first_operand("BETWEEN", operand, [&**low, &**high], maps, kind)
+        }
+        Expr::In { operand, list } => distinct_first_operand("IN", operand, list, maps, kind),
+        _ => Ok(()),
     }
 }
 
@@ -107,11 +133,44 @@ fn walk_condition_operand(
     }
 }
 
+/// Refuse a first operand that is a document path repeated among the other
+/// operands of `operator` once each `#name` is resolved (measured
+/// 2026-12-12: `a = a`, `a IN (:v, a)`, `#one = #two` and `m.#l = #m.leaf`
+/// are refused). A value or a call is not compared, and
+/// neither are the other operands with each other: `size(a) = size(a)`,
+/// `contains(:v, :v)` and `b BETWEEN a AND a` are evaluated, and so is
+/// `m = m.leaf`, whose paths differ.
+fn distinct_first_operand<'e>(
+    operator: &str,
+    first: &Expr,
+    rest: impl IntoIterator<Item = &'e Expr>,
+    maps: &ExpressionMaps,
+    kind: ExpressionKind,
+) -> Result<(), DynamoDbError> {
+    let Expr::Path(first) = first else {
+        return Ok(());
+    };
+    let resolved = resolve_paths(std::slice::from_ref(first), maps)?;
+    let [path] = resolved.as_slice() else {
+        return Ok(());
+    };
+    for other in rest {
+        if let Expr::Path(other) = other
+            && resolve_paths(std::slice::from_ref(other), maps)? == resolved
+        {
+            let text = crate::expression::distinct_first_operand_text(operator, &render_path(path));
+            return Err(validation(kind, &text));
+        }
+    }
+    Ok(())
+}
+
 /// The checks on a condition function call, after its operands: the name,
 /// then its position (`size` returns a value and is refused in condition
 /// position; the five boolean functions are refused in operand position:
 /// `attribute_type(pk, :v) = :v` reports the position, not the operand type),
-/// then the operand count, the document-path rule, and the operand types.
+/// then the operand count, the document-path rule, a repeated first operand,
+/// and the operand types.
 fn walk_condition_function(
     name: &str,
     args: &[Expr],
@@ -134,14 +193,16 @@ fn walk_condition_function(
             _ => None,
         },
         Some(&|arg| operand_code(arg, maps)),
+        Some(&|first, second| distinct_first_operand(name, first, [second], maps, kind)),
     )
 }
 
 /// The checks on the operands of a condition function call: the operand
 /// count, the document path of `attribute_exists` and `attribute_not_exists`,
-/// the operand types of `begins_with` and `attribute_type`, and the type name
-/// `attribute_type` takes. `is_path` tells whether an operand is a document
-/// path, and `value` gives the value of an operand that has one.
+/// a repeated first operand, the operand types of `begins_with` and
+/// `attribute_type`, and the type name `attribute_type` takes. `is_path`
+/// tells whether an operand is a document path, and `value` gives the value
+/// of an operand that has one.
 ///
 /// `known_type` gives the type of an operand whose type is known before the
 /// item is read (see `operand_code`). With it, `begins_with` refuses the
@@ -155,6 +216,14 @@ fn walk_condition_function(
 /// written after `begins_with(1, c)`, where the service refuses the number
 /// first (#2164). The semantic pass of the condition a statement is
 /// translated into makes the checks with it.
+///
+/// `distinct_first` refuses the first operand of a function of two operands
+/// when the second operand repeats it (see `distinct_first_operand`). The
+/// semantic pass gives it. The `PartiQL` parser gives `None`, because a fault
+/// found here is a fault of the call there, which `ExecuteStatement` leaves to
+/// the semantic pass after the table lookup (see `Parser::call_fault`). The
+/// parser keeps a repeat with its own check, which refuses it before the
+/// table lookup (see `Parser::refuse_repeated_first_operand`).
 pub(crate) fn check_call_operands<'a, T>(
     name: &str,
     args: &'a [T],
@@ -162,6 +231,7 @@ pub(crate) fn check_call_operands<'a, T>(
     is_path: impl Fn(&T) -> bool,
     value: impl Fn(&'a T) -> Option<&'a AttributeValue>,
     known_type: Option<&dyn Fn(&'a T) -> Option<&'static str>>,
+    distinct_first: Option<&dyn Fn(&'a T, &'a T) -> Result<(), DynamoDbError>>,
 ) -> Result<(), DynamoDbError> {
     let expected = match name {
         "attribute_exists" | "attribute_not_exists" | "size" => 1,
@@ -172,6 +242,11 @@ pub(crate) fn check_call_operands<'a, T>(
     }
     if matches!(name, "attribute_exists" | "attribute_not_exists") && !is_path(&args[0]) {
         return Err(requires_document_path(kind, name));
+    }
+    if expected == 2
+        && let Some(distinct_first) = distinct_first
+    {
+        distinct_first(&args[0], &args[1])?;
     }
     if let Some(known_type) = known_type {
         if name == "begins_with"

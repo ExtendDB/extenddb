@@ -206,12 +206,20 @@ const TRANSLATED_EXPRESSION_LIMIT: usize = 16 * MAX_STATEMENT_LENGTH;
 /// A translated condition also takes a condition function as an operand, as
 /// the service runs a statement with one (measured 2026-12-12:
 /// `pk = attribute_exists(a)` runs).
+///
+/// A statement's parameters are not `ExpressionAttributeValues`, and the size
+/// limits of those values and of a condition with its values do not apply
+/// (measured 2026-12-13: a `SELECT` that compares a parameter of 2,097,153
+/// bytes is served, an `UPDATE` that compares one of 1,048,600 bytes fails
+/// its condition).
 fn translation_limits(limits: &LimitsConfig) -> LimitsConfig {
     LimitsConfig {
         max_expression_length_bytes: TRANSLATED_EXPRESSION_LIMIT,
         max_expression_tokens: TRANSLATED_EXPRESSION_LIMIT,
         max_expression_operators: usize::MAX,
         condition_function_operands: true,
+        max_expression_values_bytes: usize::MAX,
+        max_resolved_expression_bytes: usize::MAX,
         ..limits.clone()
     }
 }
@@ -529,6 +537,8 @@ mod tests {
         let translated = translation_limits(&classic);
         assert_eq!(translated.max_expression_length_bytes, 131_072);
         assert_eq!(translated.max_expression_tokens, 131_072);
+        assert_eq!(translated.max_expression_values_bytes, usize::MAX);
+        assert_eq!(translated.max_resolved_expression_bytes, usize::MAX);
         // The other limits are the caller's.
         assert_eq!(
             translated.max_expression_depth,

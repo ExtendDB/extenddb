@@ -212,6 +212,7 @@ impl Parser {
             |arg| matches!(arg, Operand::Path(_)),
             |arg| arg.value_in(&self.parameter_values),
             None,
+            None,
         ) else {
             return false;
         };
