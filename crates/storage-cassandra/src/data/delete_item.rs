@@ -100,8 +100,8 @@ pub(crate) fn is_delete_hold(owner: uuid::Uuid) -> bool {
     owner.get_version_num() == 8
 }
 
-/// The times, in microseconds, at which a claimed delete within the batch
-/// budget removes the cells of its base row (`claimed_row_times`).
+/// The times, in microseconds, at which a claimed delete removes the cells
+/// of its base row (`claimed_row_times`), within the batch budget or past it.
 ///
 /// The delete leaves the claim columns to the conditional release, so its
 /// tombstones cover no claim a later writer takes (#1585). A put or update
@@ -184,12 +184,13 @@ impl ClaimedRowTimes {
 /// one of the engine's `ttl_release_permits` and waits at most 10 s for the
 /// release. A drop leaves a claim that the caller passed in to the caller.
 ///
-/// A delete makes the guard when its claim answers, and runs its batches in
-/// the task of [`Self::commit`] or [`Self::commit_held`]. A put or update runs its batch on the request, so
-/// it makes the guard only after the batch answers. A request dropped while
-/// its batch is in flight may have sent the batch already, and a release that
-/// reached Cassandra before it would let the next writer claim the image that
-/// the batch replaces. That request keeps the claim until the claim expires.
+/// A claimed delete makes the guard when its claim answers, and runs its
+/// batches and the release in the task of [`Self::commit`]. A put or update
+/// makes the guard only after its batches answer, on the request. A request
+/// dropped before then may have sent a batch already (a split write runs its
+/// batches on a task of its own), and a release that reached Cassandra
+/// before that batch would let the next writer claim the image the batch
+/// replaces, so that request keeps the claim until the claim expires.
 pub(super) struct HeldClaim {
     engine: CassandraEngine,
     key_info: TableKeyInfo,
@@ -217,24 +218,22 @@ impl HeldClaim {
         self.claim
     }
 
-    /// Run `units`, the delete's one batch, at `timestamp` in `keyspace`, wait
-    /// out its tombstones and release the claim in a task of its own, which
-    /// the request awaits. A client that gives up drops the request and not
-    /// the task. The task holds the stream number of the batch's record until
-    /// the batch returns.
-    pub(super) async fn commit(
+    /// Run `writes`, a claimed delete's batches, wait out its tombstones and
+    /// release the claim in a task of its own, which the request awaits. The
+    /// batches delete the base row's cells at `times`. A client that gives
+    /// up drops the request and not the task. The batches hold the stream
+    /// number of the delete's record until the batch that stores it returns.
+    pub(super) async fn commit<F>(
         mut self,
-        keyspace: String,
-        units: super::write_batches::Units,
-        timestamp: i64,
+        writes: F,
         times: ClaimedRowTimes,
         pinned_at: tokio::time::Instant,
-    ) -> Result<(), StorageError> {
+    ) -> Result<(), StorageError>
+    where
+        F: std::future::Future<Output = Result<(), StorageError>> + Send + 'static,
+    {
         tokio::spawn(async move {
-            let written = self
-                .engine
-                .run_units(&keyspace, units, Some(timestamp), "Batch execution")
-                .await;
+            let written = writes.await;
             // A batch that timed out can still land, so it waits too.
             times.wait_for_coordinator(pinned_at).await;
             self.release().await;
@@ -242,27 +241,6 @@ impl HeldClaim {
         })
         .await
         .map_err(|error| StorageError::Internal(format!("Batch execution: {error}")))?
-    }
-
-    /// Run `writes`, a delete's writes past the batch budget, the last of
-    /// which deletes the row and the claim with it, in a task of its own,
-    /// which the request awaits, as [`Self::commit`] runs its batch. A failure
-    /// releases the claim.
-    pub(super) async fn commit_held<F>(mut self, writes: F) -> Result<(), StorageError>
-    where
-        F: std::future::Future<Output = Result<(), StorageError>> + Send + 'static,
-    {
-        tokio::spawn(async move {
-            let written = writes.await;
-            if written.is_ok() {
-                self.claim.take();
-            } else {
-                self.release().await;
-            }
-            written
-        })
-        .await
-        .map_err(|error| StorageError::Internal(format!("delete: {error}")))?
     }
 }
 

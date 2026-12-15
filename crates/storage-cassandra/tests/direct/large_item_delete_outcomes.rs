@@ -208,15 +208,3 @@ async fn test_a_large_delete_stopped_before_its_row_delete_is_done_with_its_reco
     )
     .await;
 }
-
-#[tokio::test]
-async fn test_a_claimed_large_delete_stopped_before_its_row_delete_is_done_with_its_record() {
-    if crate::helpers::skip_without_cassandra() {
-        return;
-    }
-    within_deadline(
-        "test_a_claimed_large_delete_stopped_before_its_row_delete_is_done_with_its_record",
-        a_delete_stopped_before_its_row_delete("LargeClaimedStopBeforeRow", true),
-    )
-    .await;
-}

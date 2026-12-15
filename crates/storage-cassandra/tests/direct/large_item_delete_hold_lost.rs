@@ -38,10 +38,15 @@ fn indexed(ttl: bool) -> Shape {
 
 /// A 100,000-byte item with `n`, and an expiry on a TTL table.
 fn item(ttl: bool, n: &str) -> Item {
+    item_of(ttl, n, 100_000)
+}
+
+/// An item of `size` bytes with `n`, and an expiry on a TTL table.
+fn item_of(ttl: bool, n: &str, size: usize) -> Item {
     let expiry = future_expiry();
     let mut item = sized_item(
         "p1",
-        100_000,
+        size,
         Some("g1"),
         Some("l1"),
         ttl.then_some(expiry.as_str()),
@@ -194,9 +199,16 @@ async fn test_an_update_after_a_hold_expired_with_the_version_ahead_keeps_its_in
     .await;
 }
 
+/// The index of a large delete's last step on `shape`: the row's delete on a
+/// table without TTL; on a TTL table the record, after which the claimed
+/// delete releases its claim.
+fn last_step(ttl: bool) -> usize {
+    if ttl { 1 } else { 2 }
+}
+
 /// An item created by TransactWriteItems and grown to 100,000 bytes, whose
-/// delete's hold expires before the row's delete with no other writer. The
-/// key then takes a TransactWriteItems Put.
+/// delete's hold expires before the delete's last step with no other
+/// writer. The key then takes a TransactWriteItems Put.
 async fn a_transaction_created_row_after_a_hold_expired_at_the_row_delete(name: &str, ttl: bool) {
     let shape = indexed(ttl);
     let engine = setup_engine().await;
@@ -233,7 +245,7 @@ async fn a_transaction_created_row_after_a_hold_expired_at_the_row_delete(name: 
         .await
         .unwrap();
     let grown = state(&engine, &key_info).await.0.expect("the grown item");
-    expire_before(&engine, &key_info, shape, &grown, 2, async {}).await;
+    expire_before(&engine, &key_info, shape, &grown, last_step(ttl), async {}).await;
     assert_eq!(state(&engine, &key_info).await, (None, 0, 0), "deleted");
     engine
         .transact_write_items(&ops, None)
@@ -262,7 +274,7 @@ async fn test_a_transaction_created_row_takes_a_transaction_after_a_hold_expired
 }
 
 /// A delete of a 100,000-byte item that a TransactWriteItems Put created and
-/// an UpdateItem grew stops before its row's delete, as when its process
+/// an UpdateItem grew stops before its last step, as when its process
 /// stops. Once its 2-second hold has expired, a TransactWriteItems Put of the
 /// key commits, and the item and both index rows are the transaction's.
 async fn a_transaction_after_a_delete_stopped_before_its_row_delete(name: &str, ttl: bool) {
@@ -300,8 +312,7 @@ async fn a_transaction_after_a_delete_stopped_before_its_row_delete(name: &str, 
         )
         .await
         .unwrap();
-    // The steps are the first batch, the record and the row's delete.
-    stop_split_write_before(&keyspace(&key_info), 2);
+    stop_split_write_before(&keyspace(&key_info), last_step(ttl));
     let stopped = engine
         .delete_item(
             &key_info,
@@ -316,7 +327,7 @@ async fn a_transaction_after_a_delete_stopped_before_its_row_delete(name: &str, 
     assert_eq!(state(&engine, &key_info).await, (None, 0, 0), "deleted");
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     // The first batch removed the row marker and every cell written before
-    // the hold, and the hold has expired, so no row is left.
+    // the hold, and the hold has expired or was released, so no row is left.
     assert_eq!(
         base_row_cells(&engine, &key_info).await,
         Vec::<String>::new(),
@@ -346,12 +357,12 @@ async fn test_a_transaction_commits_after_a_delete_stopped_before_its_row_delete
 }
 
 #[tokio::test]
-async fn test_a_transaction_commits_after_a_claimed_delete_stopped_before_its_row_delete() {
+async fn test_a_transaction_commits_after_a_claimed_delete_stopped_before_its_record() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
     within_deadline(
-        "test_a_transaction_commits_after_a_claimed_delete_stopped_before_its_row_delete",
+        "test_a_transaction_commits_after_a_claimed_delete_stopped_before_its_record",
         a_transaction_after_a_delete_stopped_before_its_row_delete("LargeStopTxnRowTtl", true),
     )
     .await;
@@ -406,12 +417,11 @@ async fn test_a_put_after_a_hold_expired_at_the_row_delete_is_kept() {
     .await;
 }
 
-/// A PutItem sent right after a large delete, run with the host clock 5 s
-/// ahead, is stored with both index rows. On a table without TTL the put's
-/// ballot is later than the hold's write time; on a TTL table the put's cells
-/// carry its host clock, which here agrees with the nodes'. A delete whose
-/// batches were stamped with a clock ahead (that host clock, or a
-/// coordinator's) would hide the put's item.
+/// A PutItem sent right after a large delete on a table without TTL, run
+/// with the host clock 5 s ahead, is stored with both index rows: the put's
+/// ballot is later than the hold's write time. A delete whose batches were
+/// stamped with a clock ahead (that host clock, or a coordinator's) would
+/// hide the put's item.
 async fn a_put_right_after_a_delete_stamped_ahead(name: &str, ttl: bool) {
     let shape = indexed(ttl);
     let engine = setup_engine().await;
@@ -428,6 +438,28 @@ async fn a_put_right_after_a_delete_stamped_ahead(name: &str, ttl: bool) {
     );
 }
 
+/// What a PutItem sent right after a claimed delete of an item of `size`
+/// bytes, run with the host clock 5 s ahead, leaves: the stored item's `n`,
+/// its gsi1 rows and its lsi1 rows.
+async fn a_put_right_after_a_claimed_delete_stamped_ahead(
+    name: &str,
+    size: usize,
+) -> (Option<String>, usize, usize) {
+    let shape = indexed(true);
+    let engine = setup_engine().await;
+    let (key_info, _guard) = create(&engine, name, shape).await;
+    let (first, second) = (item_of(true, "1", size), item_of(true, "2", size));
+    put(&engine, &key_info, shape, &first).await;
+    with_host_clock_behind(-5_000_000, delete(&engine, &key_info, shape, &first)).await;
+    put(&engine, &key_info, shape, &second).await;
+    let (stored, gsi, lsi) = state(&engine, &key_info).await;
+    let n = stored.and_then(|stored| match stored.get("n") {
+        Some(extenddb_core::types::AttributeValue::S(n)) => Some(n.clone()),
+        _ => None,
+    });
+    (n, gsi, lsi)
+}
+
 #[tokio::test]
 async fn test_a_put_right_after_a_delete_stamped_ahead_is_kept() {
     if crate::helpers::skip_without_cassandra() {
@@ -440,14 +472,32 @@ async fn test_a_put_right_after_a_delete_stamped_ahead_is_kept() {
     .await;
 }
 
+/// A claimed delete stamps its base row's cells and its effects no lower
+/// than the time it pins from its host clock, so a PutItem from a host that
+/// agrees with the nodes, sent within 5 s, lands below them. A delete of a
+/// 1,000-byte item, one batch, and of a 100,000-byte item, past the batch
+/// budget, leave the same item and index rows.
 #[tokio::test]
-async fn test_a_put_right_after_a_claimed_delete_stamped_ahead_is_kept() {
+async fn test_a_put_right_after_a_claimed_delete_stamped_ahead_does_not_depend_on_the_size() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
     within_deadline(
-        "test_a_put_right_after_a_claimed_delete_stamped_ahead_is_kept",
-        a_put_right_after_a_delete_stamped_ahead("LargeClaimedDeleteAhead", true),
+        "test_a_put_right_after_a_claimed_delete_stamped_ahead_does_not_depend_on_the_size",
+        async {
+            let small =
+                a_put_right_after_a_claimed_delete_stamped_ahead("SmallClaimedDeleteAhead", 1_000)
+                    .await;
+            let large = a_put_right_after_a_claimed_delete_stamped_ahead(
+                "LargeClaimedDeleteAhead",
+                100_000,
+            )
+            .await;
+            assert_eq!(
+                large, small,
+                "the put's item, gsi1 rows and lsi1 rows after a large and a small delete"
+            );
+        },
     )
     .await;
 }

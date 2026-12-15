@@ -54,6 +54,9 @@ mod keyspace_migrations;
 #[path = "direct/large_item_claimed_clock.rs"]
 mod large_item_claimed_clock;
 #[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_claimed_skew.rs"]
+mod large_item_claimed_skew;
+#[cfg(feature = "test-hooks")]
 #[path = "direct/large_item_delete_claim.rs"]
 mod large_item_delete_claim;
 #[cfg(feature = "test-hooks")]

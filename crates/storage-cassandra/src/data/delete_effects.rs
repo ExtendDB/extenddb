@@ -15,9 +15,13 @@
 //! row, and a delete that loses the row before holding it has written nothing.
 //! The delete then removes the item's index rows, its GSI queue rows, its TTL
 //! queue row and its image in one batch built from the item's keys alone;
-//! then writes the REMOVE record; then deletes the row, which ends the hold. A
-//! failure before the first batch leaves the item and its index rows as they
-//! were, and a failure after it leaves the item deleted with no REMOVE record.
+//! then writes the REMOVE record; then ends the hold. A delete without TTL
+//! ends it by deleting the row. A claimed delete deletes its base row's cells
+//! at the times a claimed delete within the budget uses (`ClaimedRowTimes`)
+//! and releases the claim as that delete does, so one DeleteItem leaves the
+//! same row at every item size. A failure before the first batch leaves the
+//! item and its index rows as they were, and a failure after it leaves the
+//! item deleted with no REMOVE record.
 
 use extenddb_core::types::{Item, TableKeyInfo};
 use extenddb_storage::error::StorageError;
@@ -268,14 +272,16 @@ impl CassandraEngine {
     /// The base row's delete and the effects of a claimed delete of `row`,
     /// which `held` holds. Returns the number of GSI queue rows written.
     ///
-    /// Within [`BATCH_BUDGET_BYTES`] this is one batch at `timestamp`, the
-    /// mutation timestamp pinned after the claim at `pinned_at`, the base
-    /// row's cell deletes first, each at its own time (`ClaimedRowTimes`),
-    /// then the claim's release once Cassandra's clock passes them. Past it
-    /// the claim is the delete's hold, and the delete runs
-    /// [`Self::run_held_delete`] at the claim's write time (`held_at`). Either way the
-    /// writes run in a task of their own, which the request awaits, and a
-    /// failure releases the claim.
+    /// The base row's cell deletes carry their own times (`ClaimedRowTimes`):
+    /// no lower than their write times and `timestamp`, the mutation
+    /// timestamp pinned after the claim at `pinned_at`. Within
+    /// [`BATCH_BUDGET_BYTES`] the cell deletes, the effects and the record are
+    /// one batch at `timestamp`. Past it the claim is the delete's hold: the
+    /// cell deletes and the effects, built from the item's keys alone, are one
+    /// batch, and the record a second, both at the time the item's cells are
+    /// deleted at. Either way the claim is released once Cassandra's clock
+    /// passes the cell deletes, and the writes and the release run in a task
+    /// of their own, which the request awaits. A failure releases the claim.
     pub(super) async fn run_claimed_delete(
         &self,
         row: &ClaimedRow<'_>,
@@ -300,48 +306,50 @@ impl CassandraEngine {
                 claim: None,
             }
             .delete_base_row(row, &mut base);
-            if base.bytes() + sized.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {
-                let times = self.claimed_row_times(row, held.claim(), timestamp).await?;
-                let (units, enqueued) = self
-                    .effects_of(effects, false, QueueRead::AfterHold)
-                    .await?;
-                let mut base = Units::default();
-                times.delete_base_row(row, &mut base);
-                base.append(units);
-                return Ok((ClaimedPlan::OneBatch(base, times), enqueued));
-            }
-            let stamps = match held.claim() {
-                Some(claim) => self.held_at(row, claim).await?,
-                None => HeldStamps {
-                    image: timestamp,
-                    row: timestamp,
-                },
-            };
-            let (units, enqueued) = self.effects_of(effects, true, QueueRead::AfterHold).await?;
-            Ok::<_, StorageError>((ClaimedPlan::Held(units, stamps), enqueued))
+            let split = base.bytes() + sized.bytes() + after.bytes() > BATCH_BUDGET_BYTES;
+            let times = self.claimed_row_times(row, held.claim(), timestamp).await?;
+            let (units, enqueued) = self
+                .effects_of(effects, split, QueueRead::AfterHold)
+                .await?;
+            let mut base = Units::default();
+            times.delete_base_row(row, &mut base);
+            base.append(units);
+            Ok::<_, StorageError>((split, base, times, enqueued))
         }
         .await;
-        let (plan, enqueued) = match planned {
+        let (split, mut units, times, enqueued) = match planned {
             Ok(planned) => planned,
             Err(error) => {
                 held.release().await;
                 return Err(error);
             }
         };
-        match plan {
-            ClaimedPlan::OneBatch(mut units, times) => {
-                units.append(after);
-                held.commit(row.keyspace.to_owned(), units, timestamp, times, pinned_at)
-                    .await?;
-            }
-            ClaimedPlan::Held(units, stamps) => {
-                let steps = self.held_delete_steps(row, units, after, stamps);
-                let (engine, keyspace) = (self.clone(), row.keyspace.to_owned());
-                held.commit_held(
-                    async move { engine.run_sequence(&keyspace, steps, "delete").await },
-                )
-                .await?;
-            }
+        let (engine, keyspace) = (self.clone(), row.keyspace.to_owned());
+        if split {
+            // The item's cells go no lower than the pinned time, so this is
+            // that time or the cells' write time when later. Index rows that
+            // a claimed write from a host ahead stored at that later time are
+            // deleted with the cells.
+            let at = times.item.unwrap_or(timestamp).max(timestamp);
+            let steps = vec![(units, Some(at)), (after, Some(at))];
+            held.commit(
+                async move { engine.run_sequence(&keyspace, steps, "delete").await },
+                times,
+                pinned_at,
+            )
+            .await?;
+        } else {
+            units.append(after);
+            held.commit(
+                async move {
+                    engine
+                        .run_units(&keyspace, units, Some(timestamp), "Batch execution")
+                        .await
+                },
+                times,
+                pinned_at,
+            )
+            .await?;
         }
         Ok(enqueued)
     }
@@ -420,7 +428,7 @@ impl CassandraEngine {
         })
     }
 
-    /// The writes of a delete that holds `row`, in order: one batch with
+    /// The writes of a delete without TTL that holds `row`, in order: one batch with
     /// `effects`, the delete of the item's image and version (the row then
     /// holds no item, which every read answers as absent, and keeps its
     /// owner) and the row's delete one below `stamps.row`, and the `record`,
@@ -481,13 +489,6 @@ impl CassandraEngine {
     }
 }
 
-/// What a claimed delete runs: one batch, with the times its base row's
-/// cells are deleted at, or a held delete's effects with its stamps.
-enum ClaimedPlan {
-    OneBatch(Units, super::delete_item::ClaimedRowTimes),
-    Held(Units, HeldStamps),
-}
-
 /// The write times of a held row's cells
 /// ([`CassandraEngine::row_write_times`]), in microseconds.
 pub(super) struct RowWriteTimes {
@@ -511,8 +512,8 @@ pub(super) struct HeldStamps {
     pub(super) row: i64,
 }
 
-pub(super) use super::index::QueueRead;
 pub(super) use super::claimed_row::ClaimedRow;
+pub(super) use super::index::QueueRead;
 
 /// The inputs of a delete's index tombstones, GSI queue rows and TTL queue
 /// delete ([`CassandraEngine::delete_effect_units`]).
