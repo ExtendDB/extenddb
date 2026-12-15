@@ -11,12 +11,13 @@
 //! The callers (the two TTL handlers and the tag path) are control-plane
 //! calls, so the read is not on a data-plane path.
 //!
-//! The read is `describe_table`: four catalog queries on PostgreSQL and SQLite
-//! (`tables`, `indexes`, `vector_indexes`, `table_restores`) and two on MongoDB
-//! and Cassandra (`tables`, `indexes`). `DescribeTimeToLive`,
+//! The read is `describe_table`: on PostgreSQL and SQLite four catalog queries
+//! (`tables`, `indexes`, `vector_indexes`, `table_restores`) in one read
+//! transaction, so six statements with its `BEGIN` and `COMMIT`, and two on
+//! MongoDB and Cassandra (`tables`, `indexes`). `DescribeTimeToLive`,
 //! `UpdateTimeToLive`, `TagResource`, `UntagResource` and `ListTagsOfResource`
 //! each make it once per call. `DescribeTimeToLive` on an `ACTIVE` table sends
-//! five and three, where it sent one. `UpdateTimeToLive` sends the four or two
+//! seven and three, where it sent one. `UpdateTimeToLive` sends the six or two
 //! more, after its write, and on a `DELETING` table it skips the TTL read after
 //! the write and the index statements.
 
