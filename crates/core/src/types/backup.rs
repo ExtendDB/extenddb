@@ -60,9 +60,22 @@ pub struct SourceTableDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisioned_throughput: Option<ProvisionedThroughput>,
     /// Not in the botocore 1.33.13 model; newer models carry it. Emitted only
-    /// when the backup recorded one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// when the backup recorded ceilings: [`OnDemandThroughput::UNSET`], which
+    /// a table stores once a switch to PROVISIONED clears its ceilings, is
+    /// left out, as a table description leaves it out.
+    #[serde(default, skip_serializing_if = "records_no_ceilings")]
     pub on_demand_throughput: Option<OnDemandThroughput>,
+}
+
+/// Whether `SourceTableDetails.OnDemandThroughput` is left out: the backup
+/// recorded none, or [`OnDemandThroughput::UNSET`]. Checked when the
+/// description is serialized, because `DescribeBackup` and `DeleteBackup`
+/// build it on two paths: a catalog row's recorded source, and a backend's
+/// row with the recorded definition.
+// serde passes the field to `skip_serializing_if` by reference.
+#[allow(clippy::ref_option)]
+fn records_no_ceilings(recorded: &Option<OnDemandThroughput>) -> bool {
+    recorded.is_none() || *recorded == Some(OnDemandThroughput::UNSET)
 }
 
 /// Features of the source table a backup recorded, for `DescribeBackup`.

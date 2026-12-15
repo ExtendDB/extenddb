@@ -243,6 +243,16 @@ pub struct OnDemandThroughput {
     pub max_write_request_units: Option<i64>,
 }
 
+impl OnDemandThroughput {
+    /// Neither member: no ceilings. `UpdateTable` stores it to clear a
+    /// table's ceilings, and a description reports no `OnDemandThroughput`
+    /// for it.
+    pub const UNSET: Self = Self {
+        max_read_request_units: None,
+        max_write_request_units: None,
+    };
+}
+
 /// Summary of the table's billing mode and last update timestamp.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BillingModeSummary {
@@ -857,8 +867,14 @@ impl TableDescription {
     ///   `ItemCount`, `ProvisionedThroughput`, `TableArn`, `TableName`,
     ///   `TableSizeBytes` and `TableStatus`. Neither later stage is
     ///   reproduced.
+    /// - [`OnDemandThroughput::UNSET`] is omitted: the service reports no
+    ///   `OnDemandThroughput` for a table whose ceilings went when it went
+    ///   PROVISIONED (measured 2026-12-15).
     pub fn prepare_for_response(&mut self) {
         self.populate_table_throughput_mode_summary();
+        if self.on_demand_throughput == Some(OnDemandThroughput::UNSET) {
+            self.on_demand_throughput = None;
+        }
         if self
             .stream_specification
             .as_ref()

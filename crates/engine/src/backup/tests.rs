@@ -7057,6 +7057,39 @@ async fn describe_backup_reports_features_of_an_on_demand_table() {
     );
 }
 
+/// A table whose ceilings a switch to PROVISIONED cleared stores
+/// `OnDemandThroughput::UNSET`, and a backup of it records that. `DescribeBackup`
+/// leaves it out of `SourceTableDetails`, from a backend's recorded definition
+/// and from a catalog row's recorded source alike, as a table description
+/// leaves it out.
+#[tokio::test]
+async fn describe_backup_leaves_cleared_ceilings_out() {
+    let mut def = definition("PROVISIONED");
+    def.on_demand_throughput = Some(OnDemandThroughput::UNSET);
+    let from_definition = fake_with_backup("AVAILABLE", source(Some(def)));
+    let from_catalog_row = fake_with_row(BackupStatus::Available);
+    from_catalog_row
+        .rows
+        .lock()
+        .unwrap()
+        .get_mut(&arn(ACCOUNT))
+        .unwrap()
+        .source_table_details_json["on_demand_throughput"] =
+        serde_json::to_value(OnDemandThroughput::UNSET).unwrap();
+    for (case, fake) in [
+        ("recorded definition", from_definition),
+        ("catalog row", from_catalog_row),
+    ] {
+        let v = describe(&fake).await;
+        assert_eq!(v["SourceTableDetails"]["TableName"], "Music", "{case}");
+        assert_eq!(
+            v["SourceTableDetails"].get("OnDemandThroughput"),
+            None,
+            "{case}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn describe_backup_reports_provisioned_throughput_and_omits_absent_members() {
     let fake = fake_with_backup("AVAILABLE", source(Some(definition("PROVISIONED"))));

@@ -5,8 +5,80 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
-from conftest import wait_for_active
+from conftest import _is_real_dynamodb, wait_for_active
+
+# One UpdateTable per row, in order, on a new on-demand table: a member the
+# request leaves out keeps its ceiling, unless that ceiling is -1. The
+# expected value is the OnDemandThroughput of the response, whose
+# TableStatus is ACTIVE, and of the DescribeTable after it. Measured in
+# us-east-1 on 13 and 14 Nov and 15 Dec 2026.
+ON_DEMAND_UPDATES = [
+    ({"MaxReadRequestUnits": 100}, {"MaxReadRequestUnits": 100}),
+    ({"MaxWriteRequestUnits": 7}, {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 7}),
+    (
+        {"MaxReadRequestUnits": 5, "MaxWriteRequestUnits": 9},
+        {"MaxReadRequestUnits": 5, "MaxWriteRequestUnits": 9},
+    ),
+    ({"MaxReadRequestUnits": -1}, {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 9}),
+    ({"MaxReadRequestUnits": 1}, {"MaxReadRequestUnits": 1, "MaxWriteRequestUnits": 9}),
+    (
+        {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1},
+        {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1},
+    ),
+    ({"MaxWriteRequestUnits": 40}, {"MaxWriteRequestUnits": 40}),
+    (
+        {"MaxReadRequestUnits": 5, "MaxWriteRequestUnits": -1},
+        {"MaxReadRequestUnits": 5, "MaxWriteRequestUnits": -1},
+    ),
+    ({"MaxReadRequestUnits": 6}, {"MaxReadRequestUnits": 6}),
+]
+
+# A table loses its on-demand ceilings when it goes PROVISIONED, and a switch
+# back to PAY_PER_REQUEST does not bring them back. Each case runs on its own
+# table, because the service limits how often a table switches its billing
+# mode. The expected value is the OnDemandThroughput of the DescribeTable once
+# the table has settled after the request. Measured in us-east-1 on 15 Dec 2026.
+CEILINGS = {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 7}
+TO_PROVISIONED = {
+    "BillingMode": "PROVISIONED",
+    "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1},
+}
+BILLING_SWITCHES = {
+    "back-with-one-member": [
+        ({"OnDemandThroughput": CEILINGS}, CEILINGS),
+        (TO_PROVISIONED, None),
+        (
+            {"BillingMode": "PAY_PER_REQUEST", "OnDemandThroughput": {"MaxWriteRequestUnits": 3}},
+            {"MaxWriteRequestUnits": 3},
+        ),
+    ],
+    "back-then-one-member": [
+        ({"OnDemandThroughput": CEILINGS}, CEILINGS),
+        (TO_PROVISIONED, None),
+        ({"BillingMode": "PAY_PER_REQUEST"}, None),
+        ({"OnDemandThroughput": {"MaxWriteRequestUnits": 3}}, {"MaxWriteRequestUnits": 3}),
+    ],
+}
+
+
+def _settled_table(client, name: str, mode: str) -> dict:
+    """The table once three DescribeTable reads in a row show it ACTIVE with
+    billing mode `mode`. Right after a billing switch the service can still
+    describe the table as it was before the switch."""
+    interval = 10 if _is_real_dynamodb() else 0.05
+    deadline = time.monotonic() + 600
+    good = 0
+    while time.monotonic() < deadline:
+        table = client.describe_table(TableName=name)["Table"]
+        billing = table.get("BillingModeSummary", {}).get("BillingMode", "PROVISIONED")
+        good = good + 1 if (table["TableStatus"], billing) == ("ACTIVE", mode) else 0
+        if good == 3:
+            return table
+        time.sleep(interval)
+    raise TimeoutError(f"{name} did not settle as ACTIVE {mode}")
 
 
 class TestTableClass:
@@ -95,3 +167,29 @@ class TestOnDemandThroughput:
         odt = desc["Table"]["OnDemandThroughput"]
         assert odt["MaxReadRequestUnits"] == 20
         assert odt["MaxWriteRequestUnits"] == 15
+
+    def test_update_keeps_the_ceiling_the_request_leaves_out(
+        self, create_and_cleanup_table, dynamodb_client
+    ):
+        name = create_and_cleanup_table()["TableDescription"]["TableName"]
+        for sent, expected in ON_DEMAND_UPDATES:
+            # The service answers UpdateTable calls sent back to back with
+            # ThrottlingException (measured 2026-12-15).
+            time.sleep(5 if _is_real_dynamodb() else 0)
+            update = dynamodb_client.update_table(TableName=name, OnDemandThroughput=sent)
+            describe = dynamodb_client.describe_table(TableName=name)
+            for desc in (update["TableDescription"], describe["Table"]):
+                got = (desc["TableStatus"], desc.get("OnDemandThroughput"))
+                assert got == ("ACTIVE", expected), sent
+
+    @pytest.mark.parametrize("steps", BILLING_SWITCHES.values(), ids=BILLING_SWITCHES.keys())
+    def test_a_table_that_goes_provisioned_loses_its_ceilings(
+        self, create_and_cleanup_table, dynamodb_client, steps
+    ):
+        name = create_and_cleanup_table()["TableDescription"]["TableName"]
+        mode = "PAY_PER_REQUEST"
+        for request, expected in steps:
+            dynamodb_client.update_table(TableName=name, **request)
+            mode = request.get("BillingMode", mode)
+            table = _settled_table(dynamodb_client, name, mode)
+            assert table.get("OnDemandThroughput") == expected, request
