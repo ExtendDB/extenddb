@@ -1,0 +1,638 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""A document path into a key attribute: a map member or a list element of a
+key in a projection, a filter, a condition or an update.
+
+The table ``T`` has ``pk`` (S) HASH and ``sk`` (S) RANGE, the local secondary
+indexes ``lsi1`` (sort key ``lsi1sk``), ``lsi2`` (``lsi2sk``) and ``a-lsi``
+(``la``), and the global secondary indexes ``gsi1`` (``lsi1sk``), ``gsi2``
+(``lsi1sk``, ``lsi2sk``), ``z-gsi`` (``gz``) and ``b-gsi`` (``gb``). It holds
+one item, ``pk`` ``key-paths``, ``sk`` ``1``, ``lsi1sk`` ``g``, ``lsi2sk``
+``h`` and the map ``note`` ``{leaf: n}``. The table ``PLAIN`` has the same key
+and no index. The table ``VEC`` has the same key, the global secondary index
+``zz-gsi`` (``aaa``) and the vector index ``aa-vix`` on ``emb`` (4
+dimensions), with ``Country`` (S) HASH and ``Price`` (N) INLINE_FILTER in its
+search schema. Its rows skip on a backend without vector indexes.
+
+Every answer in ROWS was measured against Amazon DynamoDB on 2026-12-12,
+2026-12-13 or 2026-12-14 in us-east-1, each request twice with the same
+answer both times.
+DynamoDB refuses a path into a key of the table, or of the index a read goes
+through, in a projection or a filter, and a path into a key of the table or
+of any of its indexes in a condition or an update, naming the key. The key of
+a vector index is the HASH attribute of its search schema. In a condition or
+an update the table's key is named first, then the key of each index in index
+name order; a projection or a filter names the first such path. A path inside
+a function or arithmetic operand of an update is checked after the other
+paths, against the index keys only, and the refusal names an ``IndexKey``.
+Of two such paths into keys of different indexes, DynamoDB names the table's
+partition key when a local index uses it, then a key of a local index, then a
+key that only global or vector indexes have. Between two keys of one of these
+kinds its choice depends on the table, and the file has no row of that kind.
+A filter path into a key of the table or index a Query reads is refused with
+another message and is not covered here. The rows that put another fault in
+the same request show which one is reported. A value of
+ExpressionAttributeValues 33 wrappers deep is refused ahead of the table
+lookup and of every path.
+
+Dual-target against Amazon DynamoDB and extenddb.
+"""
+
+from __future__ import annotations
+
+from contextlib import ExitStack
+
+import pytest
+from botocore.exceptions import ClientError
+
+from conftest import scoped_table
+from search_vectors_wire import INDEX_NOT_SUPPORTED, expect_vectors, signed_post, wait_active
+
+SCALAR = (
+    "Key attributes must be scalars; list random access '[]' and map lookup '.' "
+    "are not allowed: Key: "
+)
+INDEX_KEY = SCALAR.replace("Key: ", "IndexKey: ")
+NOT_IN_ITEM = "The provided expression refers to an attribute that does not exist in the item"
+VECTOR_SIZE = (
+    "One or more parameter values were invalid. Invalid size for parameter emb, Expected: 4, "
+    "Actual: 3 IndexName: aa-vix"
+)
+COUNTRY_TYPE = (
+    "One or more parameter values were invalid. Attribute 'Country' type mismatch. Expected: S, "
+    "Actual: N. IndexName: aa-vix"
+)
+MISMATCH = "The provided key element does not match the schema"
+TYPE_MISMATCH = (
+    "One or more parameter values were invalid: Type mismatch for Index Key "
+    "lsi1sk Expected: S Actual: N IndexName: gsi1"
+)
+
+T = "{table}"
+PLAIN = "{plain}"
+VEC = "{vector}"
+ABSENT = "{absent}"
+# The fixture of each table placeholder; a row asks only for the tables it names.
+TABLES = {T: "table", PLAIN: "plain_table", VEC: "vector_table"}
+KEY = {"pk": {"S": "key-paths"}, "sk": {"S": "1"}}
+OTHER_KEY = {"pk": {"S": "key-paths"}, "sk": {"S": "2"}}
+HASH_ONLY = {"pk": {"S": "key-paths"}}
+ITEM = {
+    **KEY,
+    "lsi1sk": {"S": "g"},
+    "lsi2sk": {"S": "h"},
+    "note": {"M": {"leaf": {"S": "n"}}},
+}
+V = {":v": {"S": "x"}}
+P = {":p": {"S": "key-paths"}}
+G = {":g": {"S": "g"}}
+N = {":n": {"N": "1"}}
+L = {":l": {"L": [{"S": "x"}]}}
+V3 = {":v3": {"L": [{"N": "0.5"}] * 3}}
+NOT_FOUND = ("error", "ResourceNotFoundException", "Requested resource not found")
+VECTOR_ITEM = {
+    **KEY,
+    "aaa": {"S": "a"},
+    "Country": {"S": "c"},
+    "Price": {"N": "1"},
+    "emb": {"L": [{"N": "0.5"}] * 4},
+    "note": {"M": {"leaf": {"S": "n"}}},
+}
+SHORT_VECTOR_ITEM = {**KEY, "emb": V3[":v3"]}
+
+
+def deep(wrappers: int, kind: str = "L") -> dict:
+    """`wrappers` lists, or maps, around a string leaf."""
+    value = {"S": "leaf"}
+    for _ in range(wrappers):
+        value = {"L": [value]} if kind == "L" else {"M": {"a": value}}
+    return value
+
+
+D32 = {":d": deep(32)}
+D33 = {":d": deep(33)}
+M33 = {":d": deep(33, "M")}
+NESTING = (
+    "1 validation error detected: Nesting Levels have exceeded supported limits: "
+    "Attributes in the item have nested levels beyond supported limit"
+)
+KEY_UPDATE = "One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key"
+PATH_OR_D = "attribute_exists(pk.leaf) OR note = :d"
+TWO_OPERANDS = "SET n1 = if_not_exists({}.leaf, :v), n2 = if_not_exists({}.leaf, :v)"
+GB_PATH_OR_D = "attribute_exists(gb[2]) OR note = :d"
+
+
+def refused(key: str) -> tuple:
+    return ("error", "ValidationException", SCALAR + key)
+
+
+def index_refused(key: str) -> tuple:
+    return ("error", "ValidationException", INDEX_KEY + key)
+
+
+def error(message: str) -> tuple:
+    return ("error", "ValidationException", message)
+
+
+def cancelled(*reasons: str | None) -> tuple:
+    return (
+        "cancelled",
+        [{"Code": "None"} if r is None else {"Code": "ValidationError", "Message": r} for r in reasons],
+    )
+
+
+def get(projection: str, key: dict = KEY, **extra) -> tuple:
+    return ("get_item", {"TableName": T, "Key": key, "ProjectionExpression": projection, **extra})
+
+
+def scan(**request) -> tuple:
+    return ("scan", {"TableName": T, **request})
+
+
+def query(**request) -> tuple:
+    return ("query", {"TableName": T, **request})
+
+
+def put(condition: str, item: dict = KEY, values: dict | None = None, table: str = T) -> tuple:
+    request = {"TableName": table, "Item": item, "ConditionExpression": condition}
+    if values:
+        request["ExpressionAttributeValues"] = values
+    return ("put_item", request)
+
+
+def update(expression: str, condition: str | None = None, values: dict | None = V, key: dict = KEY,
+           names: dict | None = None, table: str = T) -> tuple:
+    request = {"TableName": table, "Key": key, "UpdateExpression": expression}
+    if condition:
+        request["ConditionExpression"] = condition
+    if values:
+        request["ExpressionAttributeValues"] = values
+    if names:
+        request["ExpressionAttributeNames"] = names
+    return ("update_item", request)
+
+
+def delete(condition: str, key: dict = KEY, values: dict = V, table: str = T) -> tuple:
+    return ("delete_item", {"TableName": table, "Key": key, "ConditionExpression": condition,
+                            "ExpressionAttributeValues": values})
+
+
+def transact_update(*args, **kwargs) -> tuple:
+    """The request of `update` as the one Update of a TransactWriteItems."""
+    return transact_write(("Update", update(*args, **kwargs)[1]))
+
+
+def transact_get(*gets: dict) -> tuple:
+    return ("transact_get_items", {"TransactItems": [{"Get": {"TableName": T, **g}} for g in gets]})
+
+
+def transact_write(*members: tuple) -> tuple:
+    return ("transact_write_items", {"TransactItems": [{kind: {"TableName": T, **m}} for kind, m in members]})
+
+
+PATH_CHECK = ("ConditionCheck", {"Key": OTHER_KEY, "ConditionExpression": "attribute_exists(pk.leaf)"})
+BAD_UPDATE = ("Update", {"Key": KEY, "UpdateExpression": "SET lsi1sk = :n", "ExpressionAttributeValues": N})
+BAD_PUT = ("Put", {"Item": {**KEY, "lsi1sk": {"N": "1"}}})
+
+
+ROWS = [
+    # A projection path into a key of the table, or of the index read.
+    pytest.param(*get("pk.leaf"), refused("pk"), id="get-map-member-of-pk"),
+    pytest.param(*get("pk[0]"), refused("pk"), id="get-list-element-of-pk"),
+    pytest.param(*get("#alias.leaf", ExpressionAttributeNames={"#alias": "pk"}), refused("pk"), id="get-name-of-pk"),
+    pytest.param(*get("sk.leaf"), refused("sk"), id="get-sk"),
+    pytest.param(*get("sk.leaf, pk.leaf"), refused("sk"), id="get-first-path-named"),
+    pytest.param("batch_get_item", {"RequestItems": {T: {"Keys": [KEY], "ProjectionExpression": "pk.leaf"}}},
+                 refused("pk"), id="batch-get-pk"),
+    pytest.param(*query(KeyConditionExpression="pk = :p", ExpressionAttributeValues=P, ProjectionExpression="sk.leaf"),
+                 refused("sk"), id="query-projection-sk"),
+    pytest.param(*query(IndexName="gsi1", KeyConditionExpression="lsi1sk = :g", ExpressionAttributeValues=G,
+                        ProjectionExpression="lsi1sk.leaf"), refused("lsi1sk"), id="query-index-projection-index-key"),
+    pytest.param(*query(IndexName="gsi1", KeyConditionExpression="lsi1sk = :g", ExpressionAttributeValues=G,
+                        ProjectionExpression="pk.leaf"), refused("pk"), id="query-index-projection-table-key"),
+    pytest.param(*scan(ProjectionExpression="pk.leaf"), refused("pk"), id="scan-projection-pk"),
+    pytest.param(*scan(IndexName="gsi1", ProjectionExpression="lsi1sk.leaf"), refused("lsi1sk"),
+                 id="scan-index-projection-index-key"),
+    pytest.param(*scan(IndexName="gsi1", ProjectionExpression="pk.leaf"), refused("pk"),
+                 id="scan-index-projection-table-key"),
+    # A filter path into a key of the table, or of the index read.
+    pytest.param(*scan(FilterExpression="sk.leaf = :v", ExpressionAttributeValues=V), refused("sk"), id="scan-filter-sk"),
+    pytest.param(*scan(FilterExpression="size(sk.leaf) > :n", ExpressionAttributeValues=N), refused("sk"),
+                 id="scan-filter-function-of-sk"),
+    pytest.param(*scan(FilterExpression="sk.leaf = :v AND pk.leaf = :v", ExpressionAttributeValues=V), refused("sk"),
+                 id="scan-filter-first-path-named"),
+    pytest.param(*scan(IndexName="gsi1", FilterExpression="lsi1sk.leaf = :v", ExpressionAttributeValues=V),
+                 refused("lsi1sk"), id="scan-index-filter-index-key"),
+    pytest.param(*scan(IndexName="gsi1", FilterExpression="pk.leaf = :v", ExpressionAttributeValues=V),
+                 refused("pk"), id="scan-index-filter-table-key"),
+    pytest.param(*scan(IndexName="gsi1", FilterExpression="lsi1sk.leaf = :v AND pk.leaf = :v",
+                       ExpressionAttributeValues=V), refused("lsi1sk"), id="scan-index-filter-first-path-named"),
+    pytest.param(*scan(IndexName="lsi1", FilterExpression="lsi1sk.leaf = :v", ExpressionAttributeValues=V),
+                 refused("lsi1sk"), id="scan-local-index-filter-index-key"),
+    pytest.param(*scan(ProjectionExpression="pk.leaf", FilterExpression="sk.leaf = :v", ExpressionAttributeValues=V),
+                 refused("pk"), id="scan-projection-before-filter"),
+    pytest.param(*scan(ProjectionExpression="sk.leaf", FilterExpression="pk.leaf = :v", ExpressionAttributeValues=V),
+                 refused("sk"), id="scan-projection-before-filter-other-way"),
+    pytest.param(*query(IndexName="gsi1", KeyConditionExpression="lsi1sk = :g", FilterExpression="pk.leaf = :v",
+                        ExpressionAttributeValues={**G, **V}), refused("pk"), id="query-index-filter-table-hash-key"),
+    pytest.param(*query(IndexName="gsi1", KeyConditionExpression="lsi1sk = :g", FilterExpression="sk.leaf = :v",
+                        ExpressionAttributeValues={**G, **V}), refused("sk"), id="query-index-filter-table-sort-key"),
+    pytest.param(*query(IndexName="lsi1", KeyConditionExpression="pk = :p", FilterExpression="sk.leaf = :v",
+                        ExpressionAttributeValues={**P, **V}), refused("sk"), id="query-local-index-filter-table-sort-key"),
+    # A condition path into a key of the table or of any of its indexes.
+    pytest.param(*put("attribute_exists(pk.leaf)"), refused("pk"), id="put-condition-pk"),
+    pytest.param(*put("note = pk.leaf"), refused("pk"), id="put-condition-pk-as-operand"),
+    pytest.param(*put("attribute_exists(gz.leaf)"), refused("gz"), id="put-condition-global-index-key"),
+    pytest.param(*put("attribute_exists(lsi2sk.leaf) AND attribute_exists(pk.leaf)"), refused("pk"),
+                 id="put-condition-table-key-first"),
+    pytest.param(*put("attribute_exists(sk.leaf) AND attribute_exists(pk.leaf)"), refused("sk"),
+                 id="put-condition-table-keys-in-order"),
+    pytest.param(*put("attribute_exists(lsi2sk.leaf) AND attribute_exists(lsi1sk.leaf)"), refused("lsi1sk"),
+                 id="put-condition-index-name-order"),
+    pytest.param(*put("attribute_exists(gz.leaf) AND attribute_exists(la.leaf)"), refused("la"),
+                 id="put-condition-local-index-name-first"),
+    pytest.param(*put("attribute_exists(gz.leaf) AND attribute_exists(gb.leaf)"), refused("gb"),
+                 id="put-condition-global-index-name-first"),
+    pytest.param(*delete("lsi2sk.leaf = :v"), refused("lsi2sk"), id="delete-condition-index-key"),
+    pytest.param(*update("SET note = :v", "sk[0] = :v"), refused("sk"), id="update-condition-sk"),
+    # An update path into a key of an index.
+    pytest.param(*update("SET lsi1sk.leaf = :v"), refused("lsi1sk"), id="update-set-index-key"),
+    pytest.param(*update("SET lsi1sk[0] = :v"), refused("lsi1sk"), id="update-set-list-element-of-index-key"),
+    pytest.param(*update("REMOVE lsi1sk.leaf", values=None), refused("lsi1sk"), id="update-remove-index-key"),
+    pytest.param(*update("SET la.leaf = :v"), refused("la"), id="update-set-local-index-key"),
+    pytest.param(*update("SET gb.leaf = :v"), refused("gb"), id="update-set-global-index-key"),
+    pytest.param(*update("SET note = lsi1sk.leaf", values=None), refused("lsi1sk"), id="update-operand-index-key"),
+    pytest.param(*update("SET note = pk.leaf", values=None), refused("pk"), id="update-operand-table-key"),
+    pytest.param(*update("SET note = pk.leaf", "attribute_exists(nope)", values=None, table=PLAIN), refused("pk"),
+                 id="update-operand-table-key-no-index"),
+    pytest.param(*update("SET lsi1sk.leaf = :v, note = pk.leaf"), refused("pk"), id="update-table-key-first"),
+    pytest.param(*update("SET lsi2sk.leaf = :v, lsi1sk.leaf = :v"), refused("lsi1sk"), id="update-index-name-order"),
+    pytest.param(*update("SET lsi1sk.leaf = :v", "sk[0] = :v"), refused("sk"), id="update-condition-first"),
+    pytest.param(*update("SET note = lsi1sk.leaf", "lsi2sk.leaf = :v"), refused("lsi2sk"),
+                 id="update-condition-index-key-first"),
+    pytest.param(*update("SET note = pk.leaf", "lsi1sk.leaf = :v"), refused("lsi1sk"),
+                 id="update-condition-before-update-table-key"),
+    # A path inside a function or arithmetic operand of an update: checked
+    # against the index keys only, after the other paths, as an IndexKey.
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v)", table=PLAIN), ("ok", {}),
+                 id="operand-pk-no-index"),
+    pytest.param(*update("SET note = if_not_exists(sk.leaf, :v)", table=PLAIN), ("ok", {}),
+                 id="operand-sk-no-index"),
+    pytest.param(*update("SET note = sk.x + :n", values=N, table=PLAIN), error(NOT_IN_ITEM),
+                 id="operand-sk-arithmetic-no-index"),
+    pytest.param(*update("SET note = list_append(sk.x, :l)", values=L, table=PLAIN), error(NOT_IN_ITEM),
+                 id="operand-sk-list-append-no-index"),
+    pytest.param(*update("SET note = pk.x + :n", values=N, table=PLAIN), error(NOT_IN_ITEM),
+                 id="operand-pk-arithmetic-no-index"),
+    pytest.param(*transact_update("SET note = if_not_exists(pk.leaf, :v)", table=PLAIN), ("ok", {}),
+                 id="transact-operand-pk-no-index"),
+    pytest.param(*transact_update("SET note = pk.x + :n", values=N, table=PLAIN), cancelled(NOT_IN_ITEM),
+                 id="transact-operand-pk-arithmetic-no-index"),
+    pytest.param(*update("SET note = if_not_exists(sk.leaf, :v)"), ("ok", {}), id="operand-sk"),
+    pytest.param(*update("SET note = sk.x + :n", values=N), error(NOT_IN_ITEM), id="operand-sk-arithmetic"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v)"), index_refused("pk"),
+                 id="operand-pk-local-index-key"),
+    pytest.param(*update("SET note = list_append(lsi1sk.leaf, :l)", values=L), index_refused("lsi1sk"),
+                 id="operand-list-append-index-key"),
+    pytest.param(*update("SET note = :n + lsi1sk.x", values=N), index_refused("lsi1sk"),
+                 id="operand-arithmetic-index-key"),
+    pytest.param(*update("SET note = gz.x + :n", values=N), index_refused("gz"), id="operand-global-index-key"),
+    pytest.param(*transact_update("SET note = if_not_exists(pk.leaf, :v)"), cancelled(INDEX_KEY + "pk"),
+                 id="transact-operand-pk-local-index-key"),
+    pytest.param(*transact_update("SET note = list_append(lsi1sk.leaf, :l)", values=L),
+                 cancelled(INDEX_KEY + "lsi1sk"), id="transact-operand-list-append-index-key"),
+    pytest.param(*transact_update("SET note = :n + lsi1sk.x", values=N), cancelled(INDEX_KEY + "lsi1sk"),
+                 id="transact-operand-arithmetic-index-key"),
+    pytest.param(*transact_update("SET note = gz.x + :n", values=N), cancelled(INDEX_KEY + "gz"),
+                 id="transact-operand-global-index-key"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v), lsi1sk.x = :v"), refused("lsi1sk"),
+                 id="update-path-before-operand"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v) REMOVE gz.leaf"), refused("gz"),
+                 id="update-remove-before-operand"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v)", "attribute_exists(sk.leaf)"), refused("sk"),
+                 id="update-condition-before-operand"),
+    pytest.param(*transact_update("SET note = if_not_exists(pk.leaf, :v)", "attribute_exists(sk.leaf)"),
+                 cancelled(SCALAR + "sk"), id="transact-condition-before-operand"),
+    # Two operand paths into keys of different indexes: the table's partition
+    # key when a local index uses it, then a local index key, then a key that
+    # only global or vector indexes have. `la` stands first in the text, and
+    # `a-lsi` (`pk`, `la`) is the first index by name, so only the partition
+    # key step names `pk` there.
+    pytest.param(*update(TWO_OPERANDS.format("la", "pk")), index_refused("pk"),
+                 id="operand-two-index-keys-table-key-first"),
+    pytest.param(*transact_update(TWO_OPERANDS.format("la", "pk")), cancelled(INDEX_KEY + "pk"),
+                 id="transact-operand-two-index-keys-table-key-first"),
+    pytest.param(*update(TWO_OPERANDS.format("gb", "lsi1sk")), index_refused("lsi1sk"),
+                 id="operand-two-index-keys-local-index-first"),
+    pytest.param(*update(TWO_OPERANDS.format("lsi1sk", "gb")), index_refused("lsi1sk"),
+                 id="operand-two-index-keys-local-index-first-other-order"),
+    pytest.param(*transact_update(TWO_OPERANDS.format("gb", "lsi1sk")), cancelled(INDEX_KEY + "lsi1sk"),
+                 id="transact-operand-two-index-keys-local-index-first"),
+    # The HASH attribute of a vector index's search schema is an index key.
+    pytest.param(*put("attribute_exists(Country.leaf)", item=VECTOR_ITEM, table=VEC), refused("Country"),
+                 id="put-condition-vector-index-key"),
+    pytest.param(*delete("Country.leaf = :v", table=VEC), refused("Country"), id="delete-condition-vector-index-key"),
+    pytest.param(*transact_write(("ConditionCheck", {"TableName": VEC, "Key": KEY,
+                                                     "ConditionExpression": "attribute_exists(Country.leaf)"})),
+                 cancelled(SCALAR + "Country"), id="transact-condition-vector-index-key"),
+    pytest.param(*update("REMOVE Country.leaf", values=None, table=VEC), refused("Country"),
+                 id="update-remove-vector-index-key"),
+    pytest.param(*put("attribute_exists(aaa.leaf) AND attribute_exists(Country.leaf)", item=VECTOR_ITEM, table=VEC),
+                 refused("Country"), id="put-condition-vector-index-name-order"),
+    pytest.param(*update("SET note = if_not_exists(Country.leaf, :v)", table=VEC), index_refused("Country"),
+                 id="operand-vector-index-key"),
+    pytest.param(*update("SET note = if_not_exists(pk.leaf, :v)", "attribute_exists(nope)", table=VEC),
+                 ("error", "ConditionalCheckFailedException", "The conditional request failed"),
+                 id="served-operand-pk-not-an-index-key"),
+    pytest.param(*put("attribute_not_exists(Price.leaf)", item=VECTOR_ITEM, table=VEC), ("ok", {}),
+                 id="served-put-condition-inline-filter"),
+    pytest.param(*put("attribute_not_exists(emb.leaf)", item=VECTOR_ITEM, table=VEC), ("ok", {}),
+                 id="served-put-condition-vector-attribute"),
+    pytest.param("get_item", {"TableName": VEC, "Key": KEY, "ProjectionExpression": "Country.leaf",
+                              "ConsistentRead": True}, ("ok", {"Item": {}}), id="served-get-vector-index-key"),
+    pytest.param("search_vectors", {"TableName": VEC, "IndexName": "aa-vix", "SearchVector": VECTOR_ITEM["emb"]["L"],
+                                    "TopK": 1, "SearchConditionExpression": "Country = :c",
+                                    "ExpressionAttributeValues": {":c": {"S": "c"}},
+                                    "ProjectionExpression": "Country.leaf"}, ("ok", {}),
+                 id="served-search-vectors-projection-vector-index-key"),
+    # Another fault of the same request.
+    pytest.param(*get("pk.leaf, #missing"), error(
+        "Invalid ProjectionExpression: An expression attribute name used in the document path is not defined; "
+        "attribute name: #missing"), id="order-undefined-name"),
+    pytest.param(*get("pk.leaf", ExpressionAttributeNames={"#u": "note"}), error(
+        "Value provided in ExpressionAttributeNames unused in expressions: keys: {#u}"), id="order-unused-name"),
+    pytest.param(*get("pk.leaf, name"), error(
+        "Invalid ProjectionExpression: Attribute name is a reserved keyword; reserved keyword: name"),
+        id="order-reserved-word"),
+    pytest.param(*get("pk.leaf", key=HASH_ONLY), error(MISMATCH), id="order-get-key-first"),
+    pytest.param("batch_get_item", {"RequestItems": {T: {"Keys": [HASH_ONLY], "ProjectionExpression": "pk.leaf"}}},
+                 refused("pk"), id="order-batch-get-path-first"),
+    pytest.param("batch_get_item", {"RequestItems": {T: {"Keys": [KEY], "ProjectionExpression": "pk.leaf"},
+                                                     ABSENT: {"Keys": [KEY]}}},
+                 NOT_FOUND, id="order-batch-get-missing-table-first"),
+    pytest.param("batch_get_item", {"RequestItems": {T: {"Keys": [HASH_ONLY]}, ABSENT: {"Keys": [KEY]}}},
+                 NOT_FOUND, id="order-batch-get-missing-table-before-key"),
+    pytest.param(*scan(FilterExpression="sk.leaf = :v", ExpressionAttributeValues={**V, ":u": {"S": "u"}}), error(
+        "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}"), id="order-unused-value"),
+    pytest.param(*query(KeyConditionExpression="note = :v", ExpressionAttributeValues=V, ProjectionExpression="pk.leaf"),
+                 error("Query condition missed key schema element: pk"), id="order-query-key-condition-first"),
+    pytest.param(*query(KeyConditionExpression="pk = :n", ExpressionAttributeValues=N, ProjectionExpression="sk.leaf"),
+                 error("One or more parameter values were invalid: Condition parameter type does not match schema type"),
+                 id="order-query-key-value-type-first"),
+    pytest.param(*query(KeyConditionExpression="pk = :p", ExpressionAttributeValues=P, ProjectionExpression="sk.leaf",
+                        ExclusiveStartKey=HASH_ONLY), refused("sk"), id="order-query-path-before-start-key"),
+    pytest.param(*query(KeyConditionExpression="pk = :p", ExpressionAttributeValues={":p": {"S": "x" * 2049}},
+                        ProjectionExpression="sk.leaf"), refused("sk"), id="order-query-path-before-key-size"),
+    pytest.param(*scan(ProjectionExpression="pk.leaf", ExclusiveStartKey=HASH_ONLY), refused("pk"),
+                 id="order-scan-path-before-start-key"),
+    pytest.param(*put("attribute_exists(pk.leaf)", item=HASH_ONLY), error(
+        "One or more parameter values were invalid: Missing the key sk in the item"), id="order-put-key-first"),
+    pytest.param(*put("attribute_exists(pk.leaf)", item={**KEY, "lsi1sk": {"N": "1"}}), error(TYPE_MISMATCH),
+                 id="order-put-index-key-type-first"),
+    pytest.param(*delete("lsi2sk.leaf = :v", key=HASH_ONLY), error(MISMATCH), id="order-delete-key-first"),
+    pytest.param(*update("SET pk.leaf = :v", "sk[0] = :v"), error(KEY_UPDATE), id="order-update-key-attribute-first"),
+    pytest.param(*update("SET lsi1sk = :n", "sk[0] = :v", values={**V, **N}), error(TYPE_MISMATCH),
+                 id="order-update-index-key-type-first"),
+    pytest.param(*update("SET lsi1sk.leaf = :v", "attribute_exists(#missing)"), error(
+        "1 validation error detected: Invalid ConditionExpression: An expression attribute name used in the "
+        "document path is not defined; attribute name: #missing"), id="order-update-undefined-name"),
+    pytest.param(*put("attribute_exists(pk.leaf)", item=SHORT_VECTOR_ITEM, table=VEC), error(VECTOR_SIZE),
+                 id="order-put-vector-size-first"),
+    pytest.param(*put("attribute_exists(pk.leaf)", item={**KEY, "Country": {"N": "1"}}, table=VEC),
+                 error(COUNTRY_TYPE), id="order-put-search-key-type-first"),
+    pytest.param(*update("SET emb = :v3", "attribute_exists(pk.leaf)", values=V3, table=VEC), error(VECTOR_SIZE),
+                 id="order-update-vector-size-first"),
+    pytest.param(*update("SET Country = :n", "attribute_exists(pk.leaf)", values=N, table=VEC),
+                 error(COUNTRY_TYPE), id="order-update-search-key-type-first"),
+    # A value of 33 wrappers is refused ahead of the path and of the table
+    # lookup. A value of 32 wrappers is not refused there: in a condition the
+    # service serves it, and as an update value it refuses it after the path.
+    pytest.param(*put(PATH_OR_D, values=D33), error(NESTING), id="order-put-value-nesting-before-path"),
+    pytest.param(*put(PATH_OR_D, values=M33), error(NESTING), id="order-put-map-nesting-before-path"),
+    pytest.param(*delete(GB_PATH_OR_D, values=D33), error(NESTING), id="order-delete-value-nesting-before-path"),
+    pytest.param(*delete(GB_PATH_OR_D, values=M33), error(NESTING), id="order-delete-map-nesting-before-path"),
+    pytest.param(*update("SET n2 = :v", PATH_OR_D, values={**V, **D33}), error(NESTING),
+                 id="order-update-value-nesting-before-condition-path"),
+    pytest.param(*update("SET lsi1sk.leaf = :d", values=D33), error(NESTING),
+                 id="order-update-value-nesting-before-update-path"),
+    pytest.param(*update("SET note = if_not_exists(lsi1sk.leaf, :d)", values=D33), error(NESTING),
+                 id="order-update-value-nesting-before-operand-path"),
+    pytest.param(*put("note = :d", values=D33, table=ABSENT), error(NESTING),
+                 id="order-put-value-nesting-before-missing-table"),
+    pytest.param(*update("SET pk = :v", "note = :d", values={**V, **D33}), error(NESTING),
+                 id="order-update-value-nesting-before-key-attribute"),
+    pytest.param(*put(PATH_OR_D, values=D32), refused("pk"), id="order-put-path-with-32-wrappers"),
+    pytest.param(*delete(GB_PATH_OR_D, values=D32), refused("gb"), id="order-delete-path-with-32-wrappers"),
+    pytest.param(*update("SET n2 = :v", PATH_OR_D, values={**V, **D32}), refused("pk"),
+                 id="order-update-path-with-32-wrappers"),
+    pytest.param(*update("SET n3 = :d, lsi1sk.leaf = :v", values={**V, **D32}), refused("lsi1sk"),
+                 id="order-update-path-before-value-of-32-wrappers"),
+    pytest.param(*put("note = :d", values=D32, table=ABSENT), NOT_FOUND, id="order-put-missing-table-with-32-wrappers"),
+    pytest.param(*update("SET pk = :v", "note = :d", values={**V, **D32}), error(KEY_UPDATE),
+                 id="order-update-key-attribute-with-32-wrappers"),
+    # Transactions: a ValidationError reason on the item.
+    pytest.param(*transact_get({"Key": KEY, "ProjectionExpression": "pk.leaf"}), cancelled(SCALAR + "pk"),
+                 id="transact-get-pk"),
+    pytest.param(*transact_get({"Key": OTHER_KEY, "ProjectionExpression": "note"},
+                               {"Key": KEY, "ProjectionExpression": "pk.leaf"}), cancelled(None, SCALAR + "pk"),
+                 id="transact-get-second-item"),
+    pytest.param(*transact_get({"Key": HASH_ONLY, "ProjectionExpression": "pk.leaf"}), cancelled(MISMATCH),
+                 id="transact-get-key-first"),
+    pytest.param(*transact_write(("ConditionCheck", {"Key": KEY, "ConditionExpression": "attribute_exists(pk.leaf)"})),
+                 cancelled(SCALAR + "pk"), id="transact-condition-check-pk"),
+    pytest.param(*transact_write(("Update", {"Key": KEY, "UpdateExpression": "SET lsi1sk.leaf = :v",
+                                             "ExpressionAttributeValues": V})),
+                 cancelled(SCALAR + "lsi1sk"), id="transact-update-index-key"),
+    pytest.param(*transact_write(("Put", {"Item": KEY, "ConditionExpression": "sk[0] = :v",
+                                          "ExpressionAttributeValues": V})),
+                 cancelled(SCALAR + "sk"), id="transact-put-condition-sk"),
+    pytest.param(*transact_write(("Delete", {"Key": KEY, "ConditionExpression": "lsi2sk.leaf = :v",
+                                             "ExpressionAttributeValues": V})),
+                 cancelled(SCALAR + "lsi2sk"), id="transact-delete-condition-index-key"),
+    pytest.param(*transact_write(("ConditionCheck", {"Key": OTHER_KEY, "ConditionExpression": "attribute_not_exists(note)"}),
+                                 ("ConditionCheck", {"Key": KEY, "ConditionExpression": "attribute_exists(pk.leaf)"})),
+                 cancelled(None, SCALAR + "pk"), id="transact-second-item"),
+    pytest.param(*transact_write(("Put", {"Item": {**KEY, "lsi1sk": {"N": "1"}},
+                                          "ConditionExpression": "attribute_exists(pk.leaf)"})),
+                 cancelled(SCALAR + "pk"), id="transact-put-path-before-index-key-type"),
+    pytest.param(*transact_write(("Update", {"Key": KEY, "UpdateExpression": "SET lsi1sk = :n",
+                                             "ConditionExpression": "sk[0] = :v", "ExpressionAttributeValues": {**V, **N}})),
+                 cancelled(TYPE_MISMATCH), id="transact-update-index-key-type-first"),
+    pytest.param(*transact_write(("Update", {"Key": KEY, "UpdateExpression": "SET lsi1sk.leaf = :v",
+                                             "ConditionExpression": "sk[0] = :v", "ExpressionAttributeValues": V})),
+                 cancelled(SCALAR + "lsi1sk"), id="transact-update-before-condition"),
+    pytest.param(*transact_write(("ConditionCheck", {"Key": HASH_ONLY, "ConditionExpression": "attribute_exists(pk.leaf)"})),
+                 cancelled(MISMATCH), id="transact-key-first"),
+    pytest.param(*transact_get({"Key": KEY, "ProjectionExpression": "pk.leaf"}, {"Key": KEY}),
+                 cancelled(SCALAR + "pk", None), id="transact-get-path-before-repeated-item"),
+    pytest.param(*transact_write(("ConditionCheck", {"Key": KEY, "ConditionExpression": "attribute_exists(pk.leaf)"}),
+                                 ("ConditionCheck", {"Key": KEY, "ConditionExpression": "attribute_exists(note)"})),
+                 cancelled(SCALAR + "pk", None), id="transact-path-before-repeated-item"),
+    pytest.param(*transact_write(("ConditionCheck", {"Key": {"pk": {"S": ""}, "sk": {"S": "1"}},
+                                                     "ConditionExpression": "attribute_exists(pk.leaf)"})),
+                 cancelled(SCALAR + "pk"), id="transact-path-before-empty-key"),
+    pytest.param(*transact_write(BAD_UPDATE, PATH_CHECK), cancelled(TYPE_MISMATCH, None),
+                 id="transact-earlier-update-index-key-type-first"),
+    pytest.param(*transact_write(PATH_CHECK, BAD_UPDATE), cancelled(SCALAR + "pk", None),
+                 id="transact-path-before-later-update-index-key-type"),
+    pytest.param(*transact_write(BAD_PUT, PATH_CHECK), cancelled(TYPE_MISMATCH, None),
+                 id="transact-earlier-put-index-key-type-first"),
+    pytest.param(*transact_write(PATH_CHECK, BAD_PUT), cancelled(SCALAR + "pk", None),
+                 id="transact-path-before-later-put-index-key-type"),
+    pytest.param(*transact_write(("Put", {"TableName": VEC, "Item": SHORT_VECTOR_ITEM}),
+                                 ("ConditionCheck", {**PATH_CHECK[1], "TableName": VEC})),
+                 cancelled(VECTOR_SIZE, None), id="transact-earlier-vector-size-first"),
+    pytest.param(*transact_update("SET emb = :v3", "attribute_exists(pk.leaf)", values=V3, table=VEC),
+                 cancelled(VECTOR_SIZE), id="transact-update-vector-size-first"),
+    pytest.param(*transact_write(("Put", {"TableName": VEC, "Item": SHORT_VECTOR_ITEM,
+                                          "ConditionExpression": "attribute_exists(pk.leaf)"})),
+                 cancelled(SCALAR + "pk"), id="transact-put-path-before-own-vector-size"),
+    # Served: a path into a key the request does not check.
+    pytest.param(*get("lsi1sk.leaf", ConsistentRead=True), ("ok", {"Item": {}}), id="served-get-index-key"),
+    pytest.param(*get("lsi2sk[1].leaf", ConsistentRead=True), ("ok", {"Item": {}}), id="served-get-index-key-list"),
+    pytest.param(*get("gz.leaf", ConsistentRead=True), ("ok", {"Item": {}}), id="served-get-global-index-key"),
+    pytest.param(*transact_get({"Key": KEY, "ProjectionExpression": "lsi1sk.leaf"}), ("ok", {"Responses": [{}]}),
+                 id="served-transact-get-index-key"),
+    pytest.param(*query(KeyConditionExpression="pk = :p", ProjectionExpression="lsi1sk.leaf",
+                        ExpressionAttributeValues=P, ConsistentRead=True), ("ok", {"Items": [{}], "Count": 1}),
+                 id="served-query-projection-index-key"),
+    pytest.param(*query(KeyConditionExpression="pk = :p", FilterExpression="lsi1sk.leaf = :v",
+                        ExpressionAttributeValues={**P, **V}), ("ok", {"Items": [], "Count": 0}),
+                 id="served-query-filter-index-key"),
+    pytest.param(*query(IndexName="gsi1", KeyConditionExpression="lsi1sk = :g", FilterExpression="lsi2sk.leaf = :v",
+                        ExpressionAttributeValues={**G, **V}), ("ok", {"Items": [], "Count": 0}),
+                 id="served-query-index-filter-other-index-key"),
+    pytest.param(*scan(IndexName="lsi1", FilterExpression="lsi2sk.leaf = :v", ExpressionAttributeValues=V),
+                 ("ok", {"Items": [], "Count": 0}), id="served-scan-index-filter-other-index-key"),
+    pytest.param(*scan(IndexName="lsi1", ProjectionExpression="lsi2sk.leaf", ConsistentRead=True),
+                 ("ok", {"Items": [{}], "Count": 1}), id="served-scan-index-projection-other-index-key"),
+    pytest.param(*update("SET pk.leaf = :v"), error(KEY_UPDATE), id="table-key-update"),
+    # A Query filter on a key that the Query reads gets another refusal (#489).
+    pytest.param(*query(KeyConditionExpression="pk = :p", FilterExpression="sk.leaf = :v",
+                        ExpressionAttributeValues={**P, **V}), ("other", SCALAR + "sk"),
+                 id="query-filter-read-key-not-this-refusal"),
+    pytest.param("execute_statement", {"Statement": f"SELECT * FROM \"{T}\".\"gsi1\" WHERE pk.leaf = 'x'"},
+                 refused("pk"), id="partiql-select-index-table-key"),
+]
+
+
+def _fill(value, names: dict[str, str]):
+    """`value` with each table placeholder of `names` replaced by its table
+    name, and `ABSENT` by the name of a table that does not exist, in keys and
+    inside strings."""
+    if isinstance(value, dict):
+        return {_fill(k, names): _fill(v, names) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_fill(v, names) for v in value]
+    if isinstance(value, str):
+        value = value.replace(ABSENT, f"{names.get(T)}-absent")
+        for placeholder, name in names.items():
+            value = value.replace(placeholder, name)
+    return value
+
+
+def _keys(hash_key: str, range_key: str | None = None) -> list[dict]:
+    out = [{"AttributeName": hash_key, "KeyType": "HASH"}]
+    if range_key:
+        out.append({"AttributeName": range_key, "KeyType": "RANGE"})
+    return out
+
+
+def _index(name: str, *key: str) -> dict:
+    return {"IndexName": name, "KeySchema": _keys(*key), "Projection": {"ProjectionType": "ALL"}}
+
+
+def _attributes(**types: str) -> list[dict]:
+    return [{"AttributeName": a, "AttributeType": t} for a, t in types.items()]
+
+
+@pytest.fixture(scope="module")
+def plain_table(dynamodb_client):
+    with scoped_table(dynamodb_client, attribute_definitions=_attributes(pk="S", sk="S"),
+                      key_schema=_keys("pk", "sk")) as name:
+        dynamodb_client.put_item(TableName=name, Item={**KEY, "note": ITEM["note"]})
+        yield name
+
+
+@pytest.fixture(scope="module")
+def vector_table(dynamodb_client):
+    with ExitStack() as stack:
+        try:
+            name = stack.enter_context(scoped_table(
+                dynamodb_client,
+                attribute_definitions=_attributes(pk="S", sk="S", aaa="S", Country="S", Price="N"),
+                key_schema=_keys("pk", "sk"),
+                GlobalSecondaryIndexes=[_index("zz-gsi", "aaa")],
+                VectorIndexes=[{
+                    "IndexName": "aa-vix", "Dimensions": 4, "DistanceFunction": "COSINE",
+                    "VectorAttribute": {"AttributeName": "emb"},
+                    "SearchSchema": [{"AttributeName": "Country", "SearchSchemaElementType": "HASH"},
+                                     {"AttributeName": "Price", "SearchSchemaElementType": "INLINE_FILTER"}],
+                    "Projection": {"ProjectionType": "ALL"},
+                }],
+            ))
+        except ClientError as error:
+            if error.response["Error"]["Message"] != INDEX_NOT_SUPPORTED or expect_vectors():
+                raise
+            pytest.skip("target backend does not support vector indexes")
+        wait_active(name)
+        dynamodb_client.put_item(TableName=name, Item=VECTOR_ITEM)
+        yield name
+
+
+@pytest.fixture(scope="module")
+def table(dynamodb_client):
+    with scoped_table(
+        dynamodb_client,
+        attribute_definitions=_attributes(**dict.fromkeys(("pk", "sk", "lsi1sk", "lsi2sk", "la", "gz", "gb"), "S")),
+        key_schema=_keys("pk", "sk"),
+        LocalSecondaryIndexes=[_index("lsi1", "pk", "lsi1sk"), _index("lsi2", "pk", "lsi2sk"),
+                               _index("a-lsi", "pk", "la")],
+        GlobalSecondaryIndexes=[_index("gsi1", "lsi1sk"), _index("gsi2", "lsi1sk", "lsi2sk"),
+                                _index("z-gsi", "gz"), _index("b-gsi", "gb")],
+    ) as name:
+        dynamodb_client.put_item(TableName=name, Item=ITEM)
+        yield name
+
+
+@pytest.mark.parametrize("operation, request_shape, expected", ROWS)
+def test_document_path_into_key_attribute(request, dynamodb_client, operation, request_shape, expected):
+    text = repr(request_shape)
+    names = {p: request.getfixturevalue(f) for p, f in TABLES.items() if p in text}
+    request_shape = _fill(request_shape, names)
+    # BatchGetItem reads its tables in hash map order, so each of its rows is
+    # sent 20 times.
+    for _ in range(20 if operation == "batch_get_item" else 1):
+        _check(dynamodb_client, operation, request_shape, expected)
+
+
+def _check(dynamodb_client, operation: str, request_shape: dict, expected: tuple) -> None:
+    kind = expected[0]
+    if operation == "search_vectors":
+        response = signed_post("SearchVectors", request_shape)
+        assert (kind, response.status_code) == ("ok", 200), response.text
+        return
+    if kind == "ok":
+        response = getattr(dynamodb_client, operation)(**request_shape)
+        assert {k: response.get(k) for k in expected[1]} == expected[1]
+        return
+    if kind == "other":
+        try:
+            getattr(dynamodb_client, operation)(**request_shape)
+        except ClientError as raised:
+            assert raised.response["Error"]["Message"] != expected[1]
+        return
+    with pytest.raises(ClientError) as raised:
+        getattr(dynamodb_client, operation)(**request_shape)
+    err = raised.value.response
+    assert err["ResponseMetadata"]["HTTPStatusCode"] == 400
+    if kind == "error":
+        assert (err["Error"]["Code"], err["Error"]["Message"]) == expected[1:]
+        return
+    codes = ", ".join(r["Code"] for r in expected[1])
+    assert (err["Error"]["Code"], err["Error"]["Message"]) == (
+        "TransactionCanceledException",
+        f"Transaction cancelled, please refer cancellation reasons for specific reasons [{codes}]",
+    )
+    assert err["CancellationReasons"] == expected[1]

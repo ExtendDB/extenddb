@@ -539,11 +539,25 @@
 # #name and :value substitution.
 # max_expression_length_bytes = 4096
 
+# Maximum size of a request's ExpressionAttributeValues in bytes: each
+# placeholder's bytes plus its value's size as an item counts it.
+# max_expression_values_bytes = 2097152
+
+# Maximum size of one ConditionExpression or FilterExpression in bytes: its
+# text plus, for each use of a #name or :value, the bytes of the name or the
+# size of the value.
+# max_resolved_expression_bytes = 1048576
+
 # Maximum nesting depth of one expression. In a ConditionExpression or
 # FilterExpression a parenthesized group, a NOT and a `size` operand each nest
 # one level. AND and OR do not. In an UpdateExpression a parenthesized value
 # and a function call each nest one level.
 # max_expression_depth = 150
+
+# Maximum operators in one ConditionExpression, FilterExpression or
+# KeyConditionExpression. Each comparison, AND, OR, NOT, BETWEEN, IN and
+# function call counts one.
+# max_expression_operators = 300
 
 # Maximum size of a policy document in bytes, measured before JSON parsing.
 # The management API, the console and AssumeRole refuse a new policy above
