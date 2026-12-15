@@ -26,8 +26,11 @@ pub(super) enum Role<'a> {
     OnKeyAndPath,
     /// A key attribute compared with something that is not a value.
     KeyAndPath(&'a str),
-    /// A condition on another attribute with a key attribute after it (`a =
-    /// sk`, `a IN [sk]`), which stays in the filter and does not split an OR.
+    /// A comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`), BETWEEN, IN or
+    /// `begins_with` that tests another attribute, with a key attribute
+    /// after it (`a = sk`, `a IN [sk]`), or one of these or `contains` with
+    /// a path into a key attribute after it (`a = sk.x`, `contains(a,
+    /// sk.x)`). It stays in the filter and does not split an OR.
     PathAndKey(&'a str),
     /// A path into a key attribute.
     IntoKey(&'a str),
@@ -90,6 +93,13 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
             }
             let operands: Vec<&Operand> = std::iter::once(v).chain(items).collect();
             comparison_role(&operands, false, keys)
+        }
+        // contains tests its first operand as a comparison does. With a key
+        // attribute anywhere in it, it is a predicate on the key (see
+        // `other_role`; measured 2026-12-12: `pk = 'p' AND contains(sk,
+        // samesk)` is a scan).
+        WhereExpr::Contains(v, operand) if !mentions_key(expr, keys) => {
+            comparison_role(&[v, operand], false, keys)
         }
         // A NOT over an AND or an OR is not read for key conditions: it stays
         // in the disjunct's filter (measured 2026-11-02: `pk = 'a' AND NOT
@@ -263,7 +273,20 @@ pub(super) fn key_comparison<'a>(
 /// `a IN [sk]`) the condition is on that attribute and names the key. Of two
 /// keys it names the one [`named_key`] would (measured 2026-12-13: `a
 /// BETWEEN pk AND sk` and `a IN [pk, sk]` name sk).
+///
+/// Another attribute tested with a path into a key attribute after it is a
+/// condition with the key after it too (measured 2026-12-15 on a table keyed
+/// on pk and sk: `note = sk.leaf`, `note BETWEEN sk.leaf AND 'z'`, `note IN
+/// [sk.leaf]`, `begins_with(note, sk.leaf)` and `contains(note, sk.leaf)`
+/// name `Key: sk`; on an index keyed on lsi1sk, `note = lsi1sk.leaf` and the
+/// BETWEEN, IN and `begins_with` forms name `IndexKey: lsi1sk`, and beside
+/// `lsi1sk = 'g'` `note = lsi1sk.leaf` gets the filter refusal of lsi1sk). A
+/// path into the key that is tested, or that comes after a value, is a path
+/// into a key (`lsi1sk.leaf = note` and `'x' = lsi1sk.leaf` name `Key
+/// lsi1sk`).
 fn comparison_role<'a>(operands: &[&'a Operand], scan: bool, keys: KeyNames<'_>) -> Role<'a> {
+    let on_attribute =
+        matches!(operands.first(), Some(Operand::Path(path)) if !keys.is_key(&path.root));
     if let Some(key) = keys.named(operands.iter().filter_map(|op| bare_key(op, keys))) {
         if scan
             && operands
@@ -272,13 +295,22 @@ fn comparison_role<'a>(operands: &[&'a Operand], scan: bool, keys: KeyNames<'_>)
         {
             return Role::OnKeyAndPath;
         }
-        return match operands.first() {
-            Some(Operand::Path(path)) if !keys.is_key(&path.root) => Role::PathAndKey(key),
-            _ => Role::KeyAndPath(key),
+        return if on_attribute {
+            Role::PathAndKey(key)
+        } else {
+            Role::KeyAndPath(key)
         };
     }
     if operands.iter().any(|op| operand_key(op, keys).is_some()) {
         return Role::OnKey;
+    }
+    if on_attribute
+        && let Some(key) = operands.iter().skip(1).find_map(|&op| match op {
+            Operand::Path(path) => key_under(path, keys),
+            _ => None,
+        })
+    {
+        return Role::PathAndKey(key);
     }
     match operands
         .iter()
@@ -327,12 +359,15 @@ fn is_attribute(op: &Operand, keys: KeyNames<'_>) -> bool {
         if path.steps.is_empty() || !(keys.is_key(&path.root) || keys.is_table_key(&path.root)))
 }
 
+/// The key attribute that `path` is a path into (`sk.x`, `sk[0]`).
+fn key_under<'a>(path: &'a Path, keys: KeyNames<'_>) -> Option<&'a str> {
+    (!path.steps.is_empty() && keys.is_key(&path.root)).then_some(path.root.as_str())
+}
+
 /// The key attribute of the first path into one in the operand.
 fn operand_path_into_key<'a>(op: &'a Operand, keys: KeyNames<'_>) -> Option<&'a str> {
     match op {
-        Operand::Path(path) if !path.steps.is_empty() && keys.is_key(&path.root) => {
-            Some(path.root.as_str())
-        }
+        Operand::Path(path) => key_under(path, keys),
         Operand::Function(_, args) => args.iter().find_map(|a| operand_path_into_key(a, keys)),
         Operand::Arith(l, _, r) => {
             operand_path_into_key(l, keys).or_else(|| operand_path_into_key(r, keys))
@@ -444,9 +479,7 @@ pub(super) fn value_test_of_path_into_key<'a>(
     keys: KeyNames<'_>,
 ) -> Option<&'a str> {
     let into_key = |op: &'a Operand| match op {
-        Operand::Path(path) if !path.steps.is_empty() && keys.is_key(&path.root) => {
-            Some(path.root.as_str())
-        }
+        Operand::Path(path) => key_under(path, keys),
         _ => None,
     };
     match expr {
@@ -504,8 +537,6 @@ fn operand_path_roots<'a>(op: &'a Operand, out: &mut Vec<&'a str>) {
 fn path_into_key<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
     leaves(expr).into_iter().find_map(|leaf| match leaf {
         Leaf::Operand(op) => operand_path_into_key(op, keys),
-        Leaf::Missing(path) => {
-            (!path.steps.is_empty() && keys.is_key(&path.root)).then_some(path.root.as_str())
-        }
+        Leaf::Missing(path) => key_under(path, keys),
     })
 }

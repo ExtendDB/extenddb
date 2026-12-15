@@ -226,22 +226,25 @@ pub(super) async fn run(
     // disjunct of a read by key by itself, and hold back the ones the caller
     // may not read.
     let refused = gate.pass().await?;
-    // In a read by key of an index, a WHERE path into a key of the table
-    // that the index does not have comes ahead of the checks a disjunct
-    // gets when it is read (measured 2026-12-13: on an index keyed on gk
-    // and gs, `gk = 'g' AND gk < pk.x` names `Key: pk`, where the filter
-    // refusal would name gk).
-    let roots = where_path_roots(&stmt.where_clause);
-    let target_key = |root: &str| root == keys.partition || Some(root) == keys.sort;
-    if let Some((partition, sort)) = keys.table
+    // A key of an index compared with a path into a key of the table, by an
+    // operator that makes no key condition with a value in its place, is
+    // read as a key compared with another attribute: the read is a scan,
+    // so no disjunct gets the checks of a read by key (measured 2026-12-15:
+    // on an index keyed on gk and gs that projects its keys alone, `gk =
+    // 'g' AND gk < pk.x AND note = 1` names `Key: pk`; on an index keyed on
+    // lsi1sk, `lsi1sk = 'g' AND lsi1sk = sk.x` gets the filter refusal of
+    // lsi1sk, and `lsi1sk = 'g' AND lsi1sk < sk.x` names `Key: sk`).
+    let scanned = keys.table.is_some()
         && analysis.as_ref().is_some_and(WhereAnalysis::is_keyed)
-    {
-        let mut into_table = roots.clone();
-        into_table.retain(|r| (r == partition || Some(r.as_str()) == sort) && !target_key(r));
-        refuse_statement_path_into_key(&into_table, &key_info)?;
-    }
+        && stmt.where_clause.as_ref().is_some_and(|w| {
+            let as_attributes = KeyNames {
+                table: None,
+                ..keys
+            };
+            !WhereAnalysis::new(w, as_attributes, &value_of).is_keyed()
+        });
     let checked = match &analysis {
-        Some(analysis) => Some(check_reads(
+        Some(analysis) if !scanned => Some(check_reads(
             analysis,
             keys,
             &target_schema,
@@ -250,31 +253,49 @@ pub(super) async fn run(
             &value_of,
             &|read| refused.refusal(read, req),
         )?),
-        None => None,
+        _ => None,
     };
+
+    // An index that does not project every attribute refuses some reads and
+    // serves others from the base table (see `index_read`). It refuses them
+    // ahead of a path into a key attribute (measured 2026-12-15 on an index
+    // keyed on gk and gs that projects its keys alone: `SELECT lk.leaf` and
+    // `SELECT note ... WHERE gk = 'g' AND pk.leaf = 'x'` name the attribute
+    // it does not project, `SELECT * ... WHERE gk = 'g' AND lk.leaf = 'x'`
+    // names lk as a filter attribute it does not project).
+    if let Some(info) = &index_info {
+        let shared_filter = checked.as_ref().and_then(|c| c.shared_filter.as_deref());
+        index_read::check(stmt, info, &key_info.key_schema, shared_filter)?;
+    }
     // A path into another key attribute of the table or of one of its
     // indexes comes next: in the projection, then in the WHERE (measured
     // 2026-12-15: after a key value of the wrong type, the ORDER BY
     // refusals, an invalid NextToken and the filter refusal of `pk =
     // 'key-paths' AND sk = note`; `SELECT lsi2sk.a FROM "t"."gsi1" WHERE
     // pk.leaf = 'x'` names lsi2sk, `SELECT pk.a FROM "t"."gsi1" WHERE
-    // lsi2sk.leaf = 'x'` names pk). A WHERE with a path into a key of the
-    // target that the checks above leave, as in `pk = sk.leaf`, is left to
-    // the read (measured 2026-12-15: `pk = sk.leaf AND lsi1sk.leaf = 'x'`
-    // names `Key: sk`).
+    // lsi2sk.leaf = 'x'` names pk). A WHERE path into a key of the target
+    // that the checks above leave gets the same texts (measured 2026-12-15:
+    // `pk = sk.leaf` names `Key: sk`; on "t"."lsi1", `pk = lsi1sk.leaf`
+    // names `IndexKey: lsi1sk`). The paths of a disjunct held back for a
+    // refusal are not checked: the request whose page visits it gets that
+    // refusal (measured 2026-12-15: `(pk = 'key-paths' AND sk = pk.x) OR pk
+    // = 'b'` returns b/1 and a NextToken, and the request with that token
+    // gets the filter refusal of sk). A disjunct that is read keeps the
+    // check (measured 2026-12-15: `(pk = 'b' AND sk = note) OR (pk =
+    // 'key-paths' AND note = lk.leaf)` names `IndexKey: lk`). shortcut:
+    // DynamoDB checks these paths as each disjunct is read and refuses at
+    // once with the refusal of the failing disjunct read last, so `(pk =
+    // 'key-paths' AND sk = note) OR (pk = 'b' AND note = lk.leaf)` gets the
+    // filter refusal of sk there and `IndexKey: lk` here; move this check
+    // into the checks of each disjunct when that order gets its row.
     if let Projection::Paths(paths) = &stmt.projection {
         refuse_statement_path_into_key(&common::deep_roots(paths), &key_info)?;
     }
-    if !roots.iter().any(|root| target_key(root)) {
-        refuse_statement_path_into_key(&roots, &key_info)?;
-    }
-
-    // An index that does not project every attribute refuses some reads and
-    // serves others from the base table (see `index_read`).
-    if let Some(info) = &index_info {
-        let shared_filter = checked.as_ref().and_then(|c| c.shared_filter.as_deref());
-        index_read::check(stmt, info, &key_info.key_schema, shared_filter)?;
-    }
+    let where_roots = match checked.as_ref().filter(|c| c.deferred.is_some()) {
+        Some(c) => where_path_roots(c.reads.iter().flat_map(|read| read.filter.iter().copied())),
+        None => where_path_roots(&stmt.where_clause),
+    };
+    refuse_statement_path_into_key(&where_roots, &key_info)?;
 
     let direction = direction(stmt.order_by.as_ref(), keys);
     let plan = ReadPlan::of(

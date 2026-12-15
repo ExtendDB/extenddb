@@ -185,9 +185,13 @@ pub(in crate::partiql) const MAX_DECOMPOSED_READS: usize = 50;
 /// for a permitted caller):
 ///
 /// 1. a path into a key attribute of the target ("Key attributes must be
-///    scalars"), anywhere in the WHERE (measured 2026-12-15 on an index:
-///    `lsi1sk.leaf = 'x'` and `note = 'x' OR lsi1sk.leaf = 'x'` on an index
-///    keyed on lsi1sk);
+///    scalars"), anywhere in the WHERE, but not one after another attribute
+///    that a comparison, BETWEEN, IN, `begins_with` or `contains` tests
+///    (measured 2026-12-15 on an index keyed on lsi1sk: `lsi1sk.leaf =
+///    'x'`, `'x' = lsi1sk.leaf` and `note = 'x' OR lsi1sk.leaf = 'x'` are
+///    refused here; `note = lsi1sk.leaf`, `note IN [lsi1sk.leaf]` and
+///    `begins_with(note, lsi1sk.leaf)` get the later refusal of a statement
+///    path, `IndexKey: lsi1sk`);
 /// 2. an ORDER BY with no WHERE, then an ORDER BY term that is a path or
 ///    is not a key attribute (see `order::check_order_by_terms`);
 /// 3. the key values of each disjunct read by key, in statement order;

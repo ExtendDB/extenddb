@@ -213,13 +213,13 @@ pub(super) async fn member_reason(
                 |refusal: Option<String>| refusal.map(CancellationReason::validation_error);
             if let Some(reason) = key_reason(stmt, &key_info, params)?
                 .or_else(|| key_update_reason(update, &key_info))
-                .or_else(|| path_reason(write::target_key_refusal(update, &key_info)))
             {
                 return Ok(Some(reason));
             }
             Ok(match index_key_reason(ctx, stmt, &key_info, params).await {
                 Some(reason) => Some(reason),
-                None => path_reason(write::value_key_refusal(update, &key_info))
+                None => path_reason(write::target_key_refusal(update, &key_info))
+                    .or_else(|| path_reason(write::value_key_refusal(update, &key_info)))
                     .or_else(|| condition_key(update.where_clause.as_ref())),
             })
         }

@@ -42,9 +42,8 @@ pub(super) async fn run_update(
     gate.pass().await?;
     // A path into a key attribute is refused after the refusals of the
     // `UpdateItem` request that come ahead of it, which the update below
-    // gives: a SET or REMOVE of a key attribute, then, for a path that is
-    // not a target, a secondary index key given a value of the wrong type
-    // (measured 2026-11-05 and 2026-12-15).
+    // gives: a SET or REMOVE of a key attribute, then a secondary index key
+    // given a value of the wrong type (measured 2026-11-05 and 2026-12-15).
     if parts.target_key_refusal.is_some() || parts.condition_key_refusal.is_some() {
         let key_info = ctx
             .table_key_info(&update.table)
@@ -123,11 +122,11 @@ pub(crate) struct UpdateParts {
 /// The refusal `UpdateItem` gives the request of `parts` on the table
 /// `key_info` before it reads the item, in its words and in its order: a
 /// SET or REMOVE of a key attribute, then a secondary index key given a
-/// value of the wrong type. A path into a key attribute among the targets
-/// of the statement comes between the two. A statement is refused for a
-/// path into a key attribute among its other conditions only after these
-/// (measured 2026-11-05 on `ExecuteStatement` and `BatchExecuteStatement`,
-/// and 2026-12-15).
+/// value of the wrong type, then a path into a key attribute among the
+/// targets of the statement. A statement is refused for a path into a key
+/// attribute among its other conditions only after these (measured
+/// 2026-11-05 on `ExecuteStatement` and `BatchExecuteStatement`, and
+/// 2026-12-15).
 ///
 /// # Errors
 ///
@@ -145,8 +144,8 @@ pub(crate) fn update_refusal(
         None => Ok(()),
     };
     Ok(validate_no_key_updates(&actions, key_info, &maps)
-        .and_then(|()| target())
         .and_then(|()| check_index_keys(&actions, key_info, &maps))
+        .and_then(|()| target())
         .err())
 }
 
@@ -195,11 +194,13 @@ fn check_index_keys(
 
 /// The refusal of a path into a key attribute among the targets of
 /// `update`: a key of a secondary index, as the table's keys are refused as
-/// targets first (see [`update_refusal`]). It comes ahead of the refusal of
-/// a secondary index key given a value of the wrong type (measured
-/// 2026-12-15: `SET lsi1sk = 1, lsi2sk.leaf = 'x'` names `IndexKey:
-/// lsi2sk`), and of a path among the values (`SET note = sk.leaf,
-/// lsi1sk.leaf = 'x'` names `IndexKey: lsi1sk`).
+/// targets first (see [`update_refusal`]). It comes after the refusal of a
+/// secondary index key given a value of the wrong type, and ahead of a path
+/// among the values (measured 2026-12-15: `SET lsi1sk = 1, gz.leaf = 'x'`
+/// names lsi1sk's type, `SET note = sk.leaf, lsi1sk.leaf = 'x'` names
+/// `IndexKey: lsi1sk`). The service checks one index at a time, so it names
+/// some paths ahead of the type of another index's key (`SET lsi1sk = 1,
+/// lsi2sk.leaf = 'x'` names `IndexKey: lsi2sk`; #2280).
 pub(crate) fn target_key_refusal(
     update: &UpdateStatement,
     key_info: &TableKeyInfo,
