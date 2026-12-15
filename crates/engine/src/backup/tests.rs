@@ -7649,6 +7649,16 @@ async fn list_backups_filters_on_the_time_range_before_paging() {
             json!({ "TimeRangeLowerBound": 0, "TimeRangeUpperBound": 0 }),
             vec![],
         ),
+        // Both bounds are 2500 ms (measured on DynamoDB on 15 Dec 2026).
+        (
+            json!({ "TimeRangeLowerBound": 2.5, "TimeRangeUpperBound": 2.4999 }),
+            vec![],
+        ),
+        // A bound with a fraction of a millisecond filters at its rounded
+        // millisecond. This follows from the measured rounding; it was not
+        // measured with a backup.
+        (json!({ "TimeRangeLowerBound": 2.0004 }), vec![2, 3, 4, 5]),
+        (json!({ "TimeRangeUpperBound": 4.0004 }), vec![1, 2, 3]),
     ] {
         let page = list(&fake, body.clone()).await.unwrap();
         let want: Vec<String> = expected.into_iter().map(arn_of).collect();
@@ -7666,24 +7676,18 @@ async fn list_backups_filters_on_the_time_range_before_paging() {
             .await
             .unwrap_err()
         ),
-        "Time range lower bound must be less than or equal to upper bound"
-    );
-    assert_eq!(
-        validation_message(
-            list(
-                &fake,
-                json!({ "TimeRangeLowerBound": 2.5, "TimeRangeUpperBound": 2.4999 })
-            )
-            .await
-            .unwrap_err()
-        ),
-        "Time range lower bound must be less than or equal to upper bound"
+        "One or more parameter values were invalid: Time range lower bound must be less than \
+         or equal to upper bound"
     );
     for member in ["TimeRangeLowerBound", "TimeRangeUpperBound"] {
         for at in [-1, -1_000_000_000] {
             let msg = validation_message(list(&fake, json!({ member: at })).await.unwrap_err());
-            assert!(msg.contains(member), "{member} {at}: {msg}");
-            assert!(msg.contains("1970-01-01T00:00:00Z"), "{member} {at}: {msg}");
+            assert_eq!(
+                msg,
+                format!(
+                    "Invalid Request: The supplied {member} must not be before 1970-01-01T00:00:00Z"
+                )
+            );
         }
     }
 
@@ -7712,6 +7716,14 @@ async fn list_backups_filters_on_the_time_range_before_paging() {
             DynamoDbError::SerializationException(m) if m.contains(member)
         ));
     }
+    // A bound of another type comes before the other bound's epoch check
+    // (measured on DynamoDB on 15 Dec 2026).
+    assert!(matches!(
+        list(&fake, json!({ "TimeRangeLowerBound": -1, "TimeRangeUpperBound": "x" }))
+            .await
+            .unwrap_err(),
+        DynamoDbError::SerializationException(m) if m.contains("TimeRangeUpperBound")
+    ));
 }
 
 // --- the catalog index ---------------------------------------------------------

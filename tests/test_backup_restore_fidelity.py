@@ -1672,6 +1672,79 @@ def test_list_backups_other_bad_types_and_limits_list_both_clauses(
     )
 
 
+_LOWER, _UPPER = "TimeRangeLowerBound", "TimeRangeUpperBound"
+_BEFORE = "Invalid Request: The supplied {} must not be before 1970-01-01T00:00:00Z"
+_AFTER = "Invalid Request: The supplied {} must not be after 5138-11-16T09:46:39.999Z"
+_REVERSED = (
+    "One or more parameter values were invalid: "
+    "Time range lower bound must be less than or equal to upper bound"
+)
+# (TimeRangeLowerBound, TimeRangeUpperBound, the ValidationException text),
+# None for a member left out or for an answer of 200 with no summaries.
+# Measured on DynamoDB in us-east-1 on 15 Dec 2026, each body twice. Each
+# bound is read as whole milliseconds with a half rounded up, in a 64-bit
+# count that saturates. The two counts are compared first, then the lower
+# and then the upper bound are checked against the epoch and against
+# 5138-11-16T09:46:39.999Z.
+_TIME_BOUND_CASES = [
+    (-0.0004, None, None),
+    (-0.0005, None, None),
+    (None, -0.0005, None),
+    (None, 99999999999.999, None),
+    (None, 99999999999.9994, None),
+    (-0.0005, 99999999999.9994, None),
+    (99999999999.999, 99999999999.999, None),
+    (2.5, 2.4999, None),
+    (0.0024, 0.0021, None),
+    (-0.0006, None, _BEFORE.format(_LOWER)),
+    (-0.0009, None, _BEFORE.format(_LOWER)),
+    (-0.001, None, _BEFORE.format(_LOWER)),
+    (None, -0.001, _BEFORE.format(_UPPER)),
+    (None, 99999999999.9995, _AFTER.format(_UPPER)),
+    (None, 99999999999.9999, _AFTER.format(_UPPER)),
+    (None, 100000000000, _AFTER.format(_UPPER)),
+    (99999999999.9995, None, _AFTER.format(_LOWER)),
+    (100000000000, None, _AFTER.format(_LOWER)),
+    (-1, 100000000000, _BEFORE.format(_LOWER)),
+    (-2, -1, _BEFORE.format(_LOWER)),
+    (100000000000, 200000000000, _AFTER.format(_LOWER)),
+    (0.0025, 0.0021, _REVERSED),
+    (100000000000, 1, _REVERSED),
+    (100000000000, -0.001, _REVERSED),
+    (1000000000000, 100000000000, _REVERSED),
+    (9.2e15, 9.1e15, _REVERSED),
+    (1e16, 9e15, _REVERSED),
+    (9.2234e15, 9.2233e15, _REVERSED),
+    # Both counts saturate and compare equal.
+    (9.2234e15, 9.22338e15, _AFTER.format(_LOWER)),
+    (9.3e15, 9.25e15, _AFTER.format(_LOWER)),
+    (1e17, 1e16, _AFTER.format(_LOWER)),
+    (1e21, 1e20, _AFTER.format(_LOWER)),
+    (-1e16, -1e17, _BEFORE.format(_LOWER)),
+]
+# The listing of a table name that no table has.
+_NO_TABLE = f"list-bounds-{uuid.uuid4().hex[:10]}"
+
+
+@pytest.mark.parametrize(
+    ("lower", "upper", "refusal"),
+    _TIME_BOUND_CASES,
+    ids=[f"{lower}-{upper}" for lower, upper, _ in _TIME_BOUND_CASES],
+)
+def test_list_backups_time_bounds_as_the_service_reads_them(lower, upper, refusal):
+    """The body is sent raw so that each number reaches the server as
+    written: the SDK reads a timestamp member as a datetime first."""
+    body = {"TableName": _NO_TABLE}
+    for member, at in ((_LOWER, lower), (_UPPER, upper)):
+        if at is not None:
+            body[member] = at
+    resp = _signed("ListBackups", body)
+    if refusal is None:
+        assert (resp.status_code, resp.json()) == (200, {"BackupSummaries": []}), body
+    else:
+        assert (resp.status_code, _error(resp)) == (400, ("ValidationException", refusal)), body
+
+
 def _simple_source(client, name: str, **extra) -> None:
     client.create_table(
         TableName=name,
@@ -2824,8 +2897,9 @@ def test_list_backups_cursor_and_time_range_are_checked(dynamodb_client):
     ValidationException ("does not match the region", "does not match the
     table name predicate"); a time bound before the epoch is
     ValidationException; a lower bound above the upper bound is
-    ValidationException "Time range lower bound must be less than or equal to
-    upper bound" (all measured on DynamoDB).
+    ValidationException "One or more parameter values were invalid: Time
+    range lower bound must be less than or equal to upper bound" (all
+    measured on DynamoDB).
     """
     client = dynamodb_client
     source = f"restore-cursor-{uuid.uuid4().hex[:10]}"

@@ -158,18 +158,29 @@ pub(crate) fn refuse_sequence_number_after_shard(
 /// when the result is not at least one millisecond: zero, negative, NaN. The
 /// `i64` edge saturates; the future check refuses it.
 pub(crate) fn timestamp_to_millis(secs: f64) -> Option<i64> {
-    let ms = (secs * 1000.0).round();
-    if ms.is_nan() || ms < 1.0 {
-        return None;
-    }
-    Some(if ms >= 9.2e18 {
-        i64::MAX
+    let ms = epoch_millis_half_up(secs);
+    (ms >= 1).then_some(ms)
+}
+
+/// Epoch seconds to whole milliseconds, a half rounded toward positive
+/// infinity for either sign, in an `i64` that saturates at its range, NaN
+/// read as 0. `ListBackups` reads its time bounds so: `-0.0005` is the epoch,
+/// and two bounds of 2^63 ms or more compare equal (measured 2026-12-15,
+/// us-east-1).
+pub(crate) fn epoch_millis_half_up(secs: f64) -> i64 {
+    let ms = secs * 1000.0;
+    let floor = ms.floor();
+    // `ms - floor` is exact wherever it decides the answer, so a half
+    // rounds up whatever the sign.
+    let rounded = if ms - floor >= 0.5 {
+        floor + 1.0
     } else {
-        // Positive and in range after the guards above.
-        #[allow(clippy::cast_possible_truncation)]
-        let v = ms as i64;
-        v
-    })
+        floor
+    };
+    // `as` saturates at the `i64` range and reads NaN as 0.
+    #[allow(clippy::cast_possible_truncation)]
+    let v = rounded as i64;
+    v
 }
 
 /// A sequence number as a number, or "Invalid SequenceNumber".
