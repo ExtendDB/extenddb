@@ -49,6 +49,19 @@ mod table_name_gate;
 mod throttle_helpers;
 mod workers;
 
+/// Held by a test that starts a child process, from the start until the
+/// child exits, and by a test that releases a `flock` and then checks that
+/// the lock is free, across the release and the check. A child gets a copy
+/// of every descriptor this process has open when it starts, and the copy
+/// keeps the file's lock until the child execs, so a check made meanwhile
+/// sees the released lock still held.
+#[cfg(all(test, unix))]
+pub(crate) fn child_process_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub use dev_host_guard::{
     dropped_entry_note as dev_host_dropped_entry_note, parse_dev_allowed_hosts,
     rule_line as dev_host_rule_line,
