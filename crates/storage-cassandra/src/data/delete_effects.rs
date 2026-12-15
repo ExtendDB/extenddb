@@ -19,7 +19,6 @@
 //! failure before the first batch leaves the item and its index rows as they
 //! were, and a failure after it leaves the item deleted with no REMOVE record.
 
-use cdrs_tokio::query::QueryValues;
 use extenddb_core::types::{Item, TableKeyInfo};
 use extenddb_storage::error::StorageError;
 
@@ -513,6 +512,7 @@ pub(super) struct HeldStamps {
 }
 
 pub(super) use super::index::QueueRead;
+pub(super) use super::claimed_row::ClaimedRow;
 
 /// The inputs of a delete's index tombstones, GSI queue rows and TTL queue
 /// delete ([`CassandraEngine::delete_effect_units`]).
@@ -562,89 +562,3 @@ pub(super) struct UnclaimedDelete<'a> {
     pub(super) version: Option<i64>,
     pub(super) stream: Option<&'a extenddb_storage::StreamCapture>,
 }
-
-/// The base row a claimed delete removes, by its table and key.
-pub(super) struct ClaimedRow<'a> {
-    pub(super) keyspace: &'a str,
-    pub(super) table: &'a str,
-    pub(super) pk_text: &'a str,
-    /// The sort key value and its column, on a table with a sort key.
-    pub(super) sk: Option<(&'a extenddb_storage::util::SortKeyValue, &'static str)>,
-}
-
-impl ClaimedRow<'_> {
-    /// The row's key in a `WHERE` clause, its values appended to `values`.
-    fn key(&self, values: &mut Vec<cdrs_tokio::types::value::Value>) -> String {
-        values.push(cdrs_tokio::types::value::Value::from(self.pk_text));
-        match self.sk {
-            Some((sk, sk_col)) => {
-                values.push(super::index::sk_to_value(sk));
-                format!("pk = ? AND {sk_col} = ?")
-            }
-            None => "pk = ?".to_owned(),
-        }
-    }
-
-    /// `DELETE <columns> FROM` the row, every column when `columns` is empty.
-    fn delete(&self, columns: &str) -> (String, QueryValues) {
-        let (keyspace, table) = (self.keyspace, self.table);
-        let mut values = Vec::new();
-        let key = self.key(&mut values);
-        let cql = format!("DELETE {columns}FROM {keyspace}.{table} WHERE {key}");
-        (cql, QueryValues::SimpleValues(values))
-    }
-
-    /// The row's delete, the owner with it.
-    fn delete_row(&self) -> (String, QueryValues) {
-        self.delete("")
-    }
-
-    /// The row's delete at `stamp`, which keeps the cells written after it.
-    fn delete_row_at(&self, stamp: i64) -> (String, QueryValues) {
-        self.delete_at("", stamp)
-    }
-
-    /// `DELETE <columns> FROM` the row `USING TIMESTAMP stamp`, every column
-    /// when `columns` is empty.
-    pub(super) fn delete_at(&self, columns: &str, stamp: i64) -> (String, QueryValues) {
-        let (keyspace, table) = (self.keyspace, self.table);
-        let mut values = Vec::new();
-        let key = self.key(&mut values);
-        let cql =
-            format!("DELETE {columns}FROM {keyspace}.{table} USING TIMESTAMP {stamp} WHERE {key}");
-        (cql, QueryValues::SimpleValues(values))
-    }
-
-    /// The item's image and version, with the owner kept.
-    fn delete_image(&self) -> (String, QueryValues) {
-        self.delete("item_data, version ")
-    }
-
-    /// The lightweight transaction that makes `owner` the row's owner if the
-    /// row is at `version` and has none, for as long as a TTL claim lasts.
-    fn hold(&self, version: Option<i64>, owner: uuid::Uuid) -> (String, QueryValues) {
-        let (keyspace, table) = (self.keyspace, self.table);
-        let seconds = super::write_batches::fault::hold_seconds(
-            keyspace,
-            super::delete_item::TTL_REQUEST_CLAIM_SECONDS,
-        );
-        let mut values = vec![
-            cdrs_tokio::types::value::Value::from(cdrs_tokio::types::value::Bytes::new(
-                owner.as_bytes().to_vec(),
-            )),
-            cdrs_tokio::types::value::Value::from(chrono::Utc::now().timestamp_millis()),
-        ];
-        let key = self.key(&mut values);
-        values.push(super::version::fence_value(version));
-        let cql = format!(
-            "UPDATE {keyspace}.{table} USING TTL {seconds} \
-             SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
-             WHERE {key} IF version = ? AND prepared_txn_id = null"
-        );
-        (cql, QueryValues::SimpleValues(values))
-    }
-}
-
-#[cfg(test)]
-#[path = "delete_effects_tests.rs"]
-mod tests;
