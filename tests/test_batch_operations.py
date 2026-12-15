@@ -15,6 +15,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import wait_for_active, scoped_table
+from raw_signed_request import client_post
 @pytest.fixture(scope="class")
 def hash_table(dynamodb_client):
     """Create a hash-only table for the class, delete on teardown."""
@@ -684,6 +685,9 @@ _NULL_NOT_TRUE = (
     "One or more parameter values were invalid: "
     "Null attribute value types must have the value of true"
 )
+_EMPTY_VALUE = (
+    "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes"
+)
 _NUL = {"NULL": True}
 _NUL_FALSE = {"NULL": False}
 _ABC = {"N": "abc"}
@@ -737,6 +741,35 @@ _NULL_KEY_ROWS = [
                  {"-a": [{"pk": _A}]}, id="null_false_in_the_second_table"),
 ]
 
+# (keys of each table, error code, message). A {"NULL": false} key value
+# beside a value the service cannot read as one type, in any key, at any depth
+# and in any table: the service answers the first of the two in body order
+# with the text of that value. A key that is a string is refused while the
+# body is read. Each body is posted as written, since boto3 cannot send these
+# values, to tables that do not exist, named in body order. A None message is
+# not compared (#1012). Measured in us-east-1 on 2026-12-15, each body twice
+# with the same answer both times.
+_NULL_FALSE_BESIDE_UNREADABLE_ROWS = [
+    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {}}]], "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_empty"),
+    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {"X": "1"}}]], "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_unknown_type"),
+    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {"S": None}}]], "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_null_payload"),
+    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {"S": "a", "N": "1"}}]], "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_two_types"),
+    pytest.param([[{"pk": _NUL_FALSE}, {"pk": {"L": [{}]}}]], "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_empty_in_a_list"),
+    pytest.param([[{"pk": {}}, {"pk": _NUL_FALSE}]], "ValidationException", _EMPTY_VALUE,
+                 id="empty_then_null_false"),
+    pytest.param([[{"pk": _NUL_FALSE}], [{"pk": {}}]], "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_empty_in_the_second_table"),
+    pytest.param([[{"pk": {}}], [{"pk": _NUL_FALSE}]], "ValidationException", _EMPTY_VALUE,
+                 id="empty_then_null_false_in_the_second_table"),
+    pytest.param([[{"pk": _NUL_FALSE}, "x"]], "SerializationException", None,
+                 id="null_false_then_a_key_that_is_a_string"),
+]
+
 
 class TestBatchGetItemNullKeyValue:
     """BatchGetItem refuses a key value of type NULL as it compares a table's
@@ -762,3 +795,18 @@ class TestBatchGetItemNullKeyValue:
             response["Error"]["Code"],
             response["Error"]["Message"],
         ) == (400, code, message)
+
+    @pytest.mark.parametrize(("tables", "code", "message"), _NULL_FALSE_BESIDE_UNREADABLE_ROWS)
+    def test_null_false_beside_a_value_of_no_one_type(
+        self, dynamodb_client_no_validation, hash_range_table, tables, code, message
+    ):
+        body = {
+            "RequestItems": {
+                f"{hash_range_table}-absent-{i}": {"Keys": keys} for i, keys in enumerate(tables)
+            }
+        }
+        status, payload = client_post(dynamodb_client_no_validation, "BatchGetItem", body)
+        answer = payload.get("__type", "").rsplit("#", 1)[-1]
+        assert (status, answer) == (400, code), payload
+        if message is not None:
+            assert payload.get("message", payload.get("Message")) == message, payload

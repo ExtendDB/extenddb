@@ -48,7 +48,7 @@ pub async fn handle_batch_get_item(
 
     // A table name of a bad length comes ahead of the parameter, projection,
     // duplicate key, NULL key and number checks of every table (measured
-    // 2026-12-15).
+    // 2026-12-15). The call skips an empty name, which #1119 covers.
     extenddb_core::validation::table_name_length::validate_request_items_keys(
         "BatchGetItem",
         input.request_items.keys(),
@@ -285,16 +285,33 @@ pub async fn handle_batch_get_item(
 /// `body` with each key value `{"NULL": false}` made `{"NULL": true}`, so the
 /// duplicate key loop refuses it as a key value of type NULL. The service
 /// answers the two values with the same text, at the same step (measured
-/// 2026-12-13). Inside an `L` or `M` it stays as it is, and the deserializer
-/// refuses it with the service's text for that value. #2143 covers its order
-/// against a duplicate key.
+/// 2026-12-13). The body stays as it is when a key value of any table, or a
+/// value an `L` or `M` in it holds, is one the service cannot read as one
+/// type: the service then answers the first of these values and the
+/// `{"NULL": false}` values in body order, with the deserializer's texts
+/// (measured 2026-12-15). Inside an `L` or `M`, `{"NULL": false}` stays as it
+/// is, and the deserializer refuses it. #2143 covers its order against the
+/// other key faults.
 fn null_false_keys_as_null(mut body: Value) -> Value {
+    let any_unreadable = body
+        .get("RequestItems")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|tables| tables.values())
+        .filter_map(|table| table.get("Keys").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|key| key.values())
+        .any(crate::query_key_values::unreadable::unreadable);
+    if any_unreadable {
+        return body;
+    }
     let tables = body.get_mut("RequestItems").and_then(Value::as_object_mut);
     for table in tables.into_iter().flat_map(|tables| tables.values_mut()) {
         let keys = table.get_mut("Keys").and_then(Value::as_array_mut);
         for key in keys.into_iter().flatten().filter_map(Value::as_object_mut) {
             for value in key.values_mut().filter_map(Value::as_object_mut) {
-                if value.len() == 1 && value.get("NULL") == Some(&Value::Bool(false)) {
+                if value.get("NULL") == Some(&Value::Bool(false)) {
                     value.insert("NULL".to_owned(), Value::Bool(true));
                 }
             }
