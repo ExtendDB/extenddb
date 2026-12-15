@@ -130,6 +130,16 @@ const RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(
 /// the cap by the third attempt.
 const RECONNECT_MAX_ATTEMPTS: usize = 3;
 
+/// How long a heartbeat waits for the node's answer. After this time,
+/// cdrs-tokio 9.1.0 marks the connection broken and fails each request in
+/// flight on it. Its default is 10 s, and 9.0.2 waited with no limit. When a
+/// node stops for longer, as in a long garbage collection pause, the driver
+/// fails the requests that 9.0.2 only delayed. The CI node stops for up to
+/// 68 s (#2085). 120 s waits out such a pause. The driver still closes the
+/// connections of a node that stops answering within 150 s: the 30 s
+/// heartbeat interval plus this timeout.
+const HEARTBEAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// `(account_id, table_name)` → `(fetched_at, config)`; see the field docs.
 pub(crate) type TtlConfigCache = Arc<
     std::sync::Mutex<
@@ -223,6 +233,7 @@ impl CassandraEngine {
         let pool_config = ConnectionPoolConfigBuilder::new()
             .with_local_size(pool_size)
             .with_remote_size(pool_size)
+            .with_heartbeat_timeout(HEARTBEAT_TIMEOUT)
             .build();
         // Wrap in timeout to prevent indefinite hangs on connection/auth failures
         const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
