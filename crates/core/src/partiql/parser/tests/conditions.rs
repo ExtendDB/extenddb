@@ -16,11 +16,39 @@ fn empty_in_list_is_rejected() {
 
 #[test]
 fn a_size_call_is_the_first_operand_of_in_and_between() {
-    for condition in ["size(a) IN [size(a)]", "size(a) BETWEEN a AND a"] {
-        parse(&format!(
-            "SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}"
-        ))
-        .unwrap_or_else(|e| panic!("{condition}: {}", e.message));
+    let is_size = |op: &Operand| matches!(op, Operand::Function(name, _) if name == "size");
+    for condition in [
+        "size(a) IN [size(a)]",
+        "size(a) BETWEEN a AND a",
+        "NOT size(a) IN [1]",
+    ] {
+        let sql = format!("SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}");
+        let Some(WhereExpr::And(_, right)) =
+            (match parse(&sql).unwrap_or_else(|e| panic!("{condition}: {}", e.message)) {
+                Statement::Select(s) => s.where_clause,
+                _ => None,
+            })
+        else {
+            panic!("{condition}: not an AND");
+        };
+        let mut term = *right;
+        if let WhereExpr::Not(inner) = term {
+            term = *inner;
+        }
+        match term {
+            WhereExpr::In(first, _) | WhereExpr::Between(first, _, _) => {
+                assert!(is_size(&first), "{condition}")
+            }
+            other => panic!("{condition}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_size_call_is_the_first_operand_of_not_in_and_not_between() {
+    for condition in ["size(a) NOT IN [3]", "size(a) NOT BETWEEN 2 AND 3"] {
+        let sql = format!("SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}");
+        parse(&sql).unwrap_or_else(|e| panic!("{condition}: {}", e.message));
     }
 }
 
