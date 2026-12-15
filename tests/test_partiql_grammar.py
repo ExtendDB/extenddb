@@ -2272,9 +2272,45 @@ def test_the_operand_type_of_an_arithmetic_literal_comes_after_a_call_in_a_batch
 # ---- RETURNING ---------------------------------------------------------------
 
 
-def test_an_update_returning_an_unknown_word_is_a_syntax_error(dynamodb_client, stable):
-    """Measured 2026-12-07 (#1675). A DELETE's and `RETURNING ALL` alone are not measured."""
-    assert _message(
-        dynamodb_client,
-        f"UPDATE \"{stable}\" SET x = 1 WHERE pk = 'a' AND a = a RETURNING BOGUS *",
-    ) == WF + "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element."
+RETURNING_ELEMENT = "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element."
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' AND a = a RETURNING BOGUS *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING ALL",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING ALL BOGUS *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING MODIFIED",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' returning all",
+        "UPDATE \"{t}\" t SET x = 1 WHERE pk = 'a' RETURNING BOGUS *",
+        "UPDATE \"{t}\" SET x = 1 WHERE pk = 'a' RETURNING BOGUS * x",
+        "FROM \"{t}\" WHERE pk = 'a' SET x = 1 RETURNING BOGUS *",
+        "FROM \"{t}\" WHERE pk = 'a' SET x = 1 RETURNING ALL",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING BOGUS *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING BOGUS",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING NEW ALL *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING \"ALL\" OLD *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING ALL",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' RETURNING MODIFIED",
+        "DELETE FROM \"{t}\" t WHERE pk = 'a' RETURNING BOGUS *",
+        "DELETE FROM \"{t}\" WHERE pk = 'a' returning bogus *",
+    ],
+)
+def test_a_bad_returning_clause_is_a_syntax_error(dynamodb_client, stable, template):
+    """Measured on us-east-1 (#1675) for UPDATE and DELETE in all three operations."""
+    statement = template.format(t=stable)
+    assert _message(dynamodb_client, statement) == WF + RETURNING_ELEMENT
+    responses = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])[
+        "Responses"
+    ]
+    assert responses == [{"Error": {"Code": "ValidationError", "Message": WF + RETURNING_ELEMENT}}]
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == (
+        f"Validation failed in TransactStatements[0]: {WF}{RETURNING_ELEMENT}"
+    )

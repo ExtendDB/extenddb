@@ -615,26 +615,44 @@ fn delete_returning_all_old_parses() {
 }
 
 #[test]
-fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
+fn a_bad_returning_clause_is_a_syntax_error() {
+    // Measured on us-east-1 for UPDATE and DELETE alike.
     let element = wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.");
-    for sql in [
-        "DELETE FROM \"t\" WHERE pk = 'a' RETURNING ALL",
-        "DELETE FROM \"t\" WHERE pk = 'a' AND c = 1e126 RETURNING ALL",
+    for tail in [
+        "RETURNING BOGUS *",
+        "RETURNING BOGUS",
+        "RETURNING *",
+        "RETURNING",
+        "RETURNING NEW ALL *",
+        "RETURNING 1 *",
+        "RETURNING \"ALL\" OLD *",
+        "returning all",
+        "RETURNING BOGUS * x",
+        "RETURNING ALL",
+        "RETURNING ALL *",
+        "RETURNING ALL BOGUS *",
+        "RETURNING ALL ALL *",
+        "RETURNING MODIFIED",
+        "RETURNING MODIFIED BOGUS *",
     ] {
-        assert_eq!(err(sql), element, "{sql}");
+        for head in [
+            "DELETE FROM \"t\" WHERE pk = 'a'",
+            "UPDATE \"t\" SET x = 1 WHERE pk = 'a'",
+            "FROM \"t\" WHERE pk = 'a' SET x = 1",
+        ] {
+            let sql = format!("{head} {tail}");
+            assert_eq!(err(&sql), element, "{sql}");
+        }
     }
-    // An UPDATE's is not measured.
-    assert_eq!(
-        err("UPDATE \"t\" SET a = 1 WHERE pk = 'a' RETURNING ALL"),
-        "Invalid returning clause"
-    );
 }
 
 #[test]
-fn an_update_returning_an_unknown_word_is_a_syntax_error() {
-    // Measured 2026-12-07. A DELETE's is not measured.
-    assert_eq!(
-        err("UPDATE \"t\" SET x = 1 WHERE pk = 'a' AND a = a RETURNING BOGUS *"),
-        wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.")
-    );
+fn a_returning_syntax_error_comes_ahead_of_an_alias_refusal() {
+    let element = wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.");
+    for sql in [
+        "DELETE FROM \"t\" AT x WHERE pk = 'a' RETURNING BOGUS *",
+        "UPDATE \"t\" t SET a = 1 WHERE pk = 'a' RETURNING BOGUS *",
+    ] {
+        assert_eq!(err(sql), element, "{sql}");
+    }
 }

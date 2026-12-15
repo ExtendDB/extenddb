@@ -415,7 +415,7 @@ impl Parser {
         } else {
             None
         };
-        let returning = self.returning(false)?;
+        let returning = self.returning()?;
         Ok(UpdateStatement {
             table,
             sets: clauses.sets,
@@ -453,7 +453,7 @@ impl Parser {
             ));
         }
         let where_clause = self.where_expr()?;
-        let returning = self.returning(true)?;
+        let returning = self.returning()?;
         Ok(DeleteStatement {
             table,
             where_clause,
@@ -461,48 +461,31 @@ impl Parser {
         })
     }
 
-    /// The RETURNING clause of an UPDATE, or of a DELETE when `delete`.
-    pub(super) fn returning(&mut self, delete: bool) -> PResult<Option<Returning>> {
+    /// The RETURNING clause of an UPDATE or a DELETE. Anything but
+    /// `[MODIFIED | ALL] (NEW | OLD) [*]` is a syntax error with one text
+    /// (measured on us-east-1 for both statements and all three operations).
+    pub(super) fn returning(&mut self) -> PResult<Option<Returning>> {
         if !self.eat_keyword("RETURNING") {
             return Ok(None);
         }
-        let old_new;
         let modified = self.eat_keyword("MODIFIED");
-        if self.eat_keyword("ALL") {
-            old_new = match self.old_or_new() {
-                // A syntax error (measured 2026-11-02 with `RETURNING ALL` at
-                // the end of a DELETE). An UPDATE's is not measured.
-                Err(_) if delete => {
-                    return Err(ParseError::well_formed(
-                        "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.",
-                    ));
-                }
-                old_new => old_new?,
-            };
-            self.eat(&TokenKind::Star);
-            Ok(Some(match (modified, old_new) {
-                (false, false) => Returning::AllOld,
-                (false, true) => Returning::AllNew,
-                (true, false) => Returning::ModifiedOld,
-                (true, true) => Returning::ModifiedNew,
-            }))
-        } else if modified {
-            old_new = self.old_or_new()?;
-            self.eat(&TokenKind::Star);
-            Ok(Some(if old_new {
-                Returning::ModifiedNew
-            } else {
-                Returning::ModifiedOld
-            }))
-        } else if delete {
-            // A DELETE's is not measured.
-            Err(ParseError::new("Invalid returning clause"))
-        } else {
-            // Measured 2026-12-07 on `UPDATE ... RETURNING BOGUS *`.
-            Err(ParseError::well_formed(
-                "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.",
-            ))
+        if !modified && !self.eat_keyword("ALL") {
+            return Err(Self::returning_element());
         }
+        let new = self.old_or_new()?;
+        self.eat(&TokenKind::Star);
+        Ok(Some(match (modified, new) {
+            (false, false) => Returning::AllOld,
+            (false, true) => Returning::AllNew,
+            (true, false) => Returning::ModifiedOld,
+            (true, true) => Returning::ModifiedNew,
+        }))
+    }
+
+    fn returning_element() -> ParseError {
+        ParseError::well_formed(
+            "Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.",
+        )
     }
 
     /// Returns true for NEW, false for OLD.
@@ -512,7 +495,7 @@ impl Parser {
         } else if self.eat_keyword("NEW") {
             Ok(true)
         } else {
-            Err(ParseError::new("Invalid returning clause"))
+            Err(Self::returning_element())
         }
     }
 

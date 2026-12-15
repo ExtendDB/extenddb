@@ -57,7 +57,7 @@ impl Parser {
             None
         };
         let clauses = self.dml_clauses()?;
-        let returning = self.returning(false)?;
+        let returning = self.returning()?;
         Ok(UpdateStatement {
             table,
             sets: clauses.sets,

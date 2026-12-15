@@ -1,5 +1,5 @@
-### PartiQL: an UPDATE with an unknown word after RETURNING gives the syntax error text
+### PartiQL: a bad RETURNING clause in an UPDATE or a DELETE gives the syntax error text
 
-**What changed**: Issue #1675. `UPDATE ... RETURNING BOGUS *` in ExecuteStatement, BatchExecuteStatement and ExecuteTransaction now answers `Statement wasn't well formed, can't be processed: Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.`, as DynamoDB does. It answered `Invalid returning clause`.
+**What changed**: Issue #1675. In ExecuteStatement, BatchExecuteStatement and ExecuteTransaction, every UPDATE or DELETE whose RETURNING clause is not `[MODIFIED | ALL] (NEW | OLD) [*]` now answers `Statement wasn't well formed, can't be processed: Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.`, as DynamoDB does. This covers an unknown word (`RETURNING BOGUS *`), `RETURNING *`, `RETURNING` with nothing after it, `RETURNING ALL` and `RETURNING MODIFIED` without NEW or OLD, and the FROM-first UPDATE. Before, these answered `Invalid returning clause`, and a DELETE answered it for an unknown word. An UPDATE that also had an alias (`UPDATE "t" t SET ...`) answered `Aliasing is not supported`, and a DELETE's alias, table name and parameter-count refusals also came first. The syntax text now comes ahead of them. `RETURNING ALL OLD` without `*` and similar forms are not changed (#2240).
 
-**Who is affected**: Clients that match the old text of this refusal. No catalog migration or configuration change is required.
+**Who is affected**: Clients that match the old text of these refusals. No catalog migration or configuration change is required.
