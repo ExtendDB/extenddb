@@ -1360,28 +1360,64 @@ where
         .and_then(|row| IntoRustByName::<T>::get_by_name(row, column).expect(column))
 }
 
+/// One Scan page of `table` (or of one `(segment, total segments)` of it)
+/// from `start`, read again while it answers `StorageError::Transient`
+/// (503), up to five reads. On a node with a short range timeout a read can
+/// time out even at one row.
+pub async fn scan_page(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    limit: Option<i64>,
+    start: Option<&extenddb_core::types::Item>,
+    segment: Option<(i64, i64)>,
+) -> Result<
+    (
+        Vec<extenddb_core::types::Item>,
+        Option<extenddb_core::types::Item>,
+    ),
+    extenddb_storage::error::StorageError,
+> {
+    use extenddb_storage::DataEngine;
+    use extenddb_storage::error::StorageError;
+
+    let mut read = 1;
+    loop {
+        match engine
+            .scan(
+                &table.key_info,
+                limit,
+                start,
+                segment.map(|(s, _)| s),
+                segment.map(|(_, t)| t),
+                None,
+                ReadOptions::default(),
+            )
+            .await
+        {
+            Err(StorageError::Transient(text)) if read < 5 => {
+                eprintln!(
+                    "scan read {read} of a page answered Transient ({text}); reading it again"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(200 * read)).await;
+                read += 1;
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// Pages a Scan of `table` (or of one `(segment, total segments)` of it)
-/// with `limit` to the end, and returns the items in the order read.
+/// with `limit` to the end with [`scan_page`], and returns the items in the
+/// order read.
 pub async fn scan_all(
     engine: &CassandraEngine,
     table: &TestTable,
     limit: Option<i64>,
     segment: Option<(i64, i64)>,
 ) -> Vec<extenddb_core::types::Item> {
-    use extenddb_storage::DataEngine;
-
     let (mut all, mut start) = (Vec::new(), None);
     for _ in 0..3000 {
-        let (items, last_key) = engine
-            .scan(
-                &table.key_info,
-                limit,
-                start.as_ref(),
-                segment.map(|(s, _)| s),
-                segment.map(|(_, t)| t),
-                None,
-                ReadOptions::default(),
-            )
+        let (items, last_key) = scan_page(engine, table, limit, start.as_ref(), segment)
             .await
             .expect("scan");
         all.extend(items);

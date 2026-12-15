@@ -283,6 +283,9 @@ pub(super) async fn scan_rows(
 /// is lowered to it, so the reads after it do not grow back past it.
 /// `*timeouts` counts the reads of the call that timed out; only the first
 /// of them logs a warning, because a call can time out once at each size.
+/// A read that still times out at one row is `StorageError::Transient`,
+/// which the engine answers with 503: the read wrote nothing, and the same
+/// read answers once the node is less loaded.
 pub(super) async fn read_halving<F, Fut>(
     limit: &mut usize,
     ceiling: &mut usize,
@@ -322,7 +325,16 @@ where
                 *limit /= 2;
                 *ceiling = *limit;
             }
-            Err((context, error)) => return Err(read_failed(context, &error)),
+            Err((context, error)) => {
+                let timed_out = matches!(
+                    &error,
+                    CdrsError::Server { body, .. } if matches!(body.ty, ErrorType::ReadTimeout(_))
+                );
+                return Err(match read_failed(context, &error) {
+                    StorageError::Internal(text) if timed_out => StorageError::Transient(text),
+                    other => other,
+                });
+            }
         }
     }
 }
@@ -335,18 +347,20 @@ mod tests {
     /// `read_halving` from 1,025 rows, over a read that answers the error
     /// `code` when it asks for more than `answers` rows: the sizes it asks
     /// for, the size and the ceiling it leaves, the timeouts it counts, and
-    /// whether it answers rows. A read that times out at every size answers
-    /// the error at one row.
+    /// what it answers. A read that times out at every size answers the
+    /// retryable class at one row (#1624), and one that fails at every size
+    /// an internal error.
     #[tokio::test]
     async fn a_read_that_fails_or_times_out_runs_again_with_half_the_rows() {
         let halving: &[usize] = &[1025, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1];
-        // (error code, most rows that answer, sizes asked, timeouts, rows)
-        let cases: [(i32, usize, &[usize], usize, bool); 3] = [
-            (0x1200, 64, &halving[..5], 4, true),
-            (0x1300, 512, &halving[..2], 0, true),
-            (0x1200, 0, halving, 10, false),
+        // (error code, most rows that answer, sizes asked, timeouts, answer)
+        let cases: [(i32, usize, &[usize], usize, &str); 4] = [
+            (0x1200, 64, &halving[..5], 4, "rows"),
+            (0x1300, 512, &halving[..2], 0, "rows"),
+            (0x1200, 0, halving, 10, "Transient"),
+            (0x1300, 0, halving, 0, "Internal"),
         ];
-        for (code, answers, sizes, want_timeouts, rows) in cases {
+        for (code, answers, sizes, want_timeouts, want) in cases {
             let (mut limit, mut ceiling, mut timeouts, mut asked) = (1025, 1025, 0, Vec::new());
             let result = read_halving(&mut limit, &mut ceiling, &mut timeouts, |size| {
                 asked.push(size);
@@ -358,10 +372,16 @@ mod tests {
                 async move { answer }
             })
             .await;
+            let answer = match result {
+                Ok(_) => "rows",
+                Err(StorageError::Transient(_)) => "Transient",
+                Err(StorageError::Internal(_)) => "Internal",
+                Err(error) => panic!("{code:#x}: {error:?}"),
+            };
             let last = *sizes.last().expect("a size");
             assert_eq!(
-                (asked.as_slice(), limit, ceiling, timeouts, result.is_ok()),
-                (sizes, last, last, want_timeouts, rows),
+                (asked.as_slice(), limit, ceiling, timeouts, answer),
+                (sizes, last, last, want_timeouts, want),
                 "{code:#x}"
             );
         }
