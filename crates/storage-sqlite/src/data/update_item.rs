@@ -81,7 +81,7 @@ impl SqliteEngine {
 
         // Start from the existing image, or from the key for a fresh upsert.
         let mut item = old.clone().unwrap_or_else(|| key.clone());
-        expression::apply_update_validated(
+        let stored_vectors = expression::apply_update_keeping_stored(
             actions,
             &mut item,
             maps,
@@ -115,6 +115,12 @@ impl SqliteEngine {
             )
             .map_err(|e| StorageError::Validation(e.to_string()))?;
         }
+        // A stored vector attribute left in place that is not a vector is
+        // refused after the item size and the index keys (measured
+        // 2026-12-15).
+        stored_vectors
+            .validate(&item, &key_info.vector_indexes)
+            .map_err(|e| StorageError::Validation(e.to_string()))?;
 
         // REMOVE and DELETE on a key that holds no item change nothing: the
         // service writes no item and emits no stream record (issue #478). The

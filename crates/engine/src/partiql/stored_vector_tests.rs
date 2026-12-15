@@ -24,7 +24,10 @@ const STORED: &str =
 const TYPE_TEXT: &str = "One or more parameter values are not valid. One or more parameter \
                          values were invalid . Invalid type for parameter emb, Expected: L, \
                          Actual: S. IndexName: vix";
+const COMPUTED_KEY: &str =
+    "The update expression attempted to update the secondary index key to unsupported type";
 const NESTING: &str = "Nesting Levels have exceeded supported limits";
+const ITEM_SIZE: &str = "Item size to update has exceeded the maximum allowed size";
 
 async fn call(
     ctx: &OperationContext,
@@ -189,4 +192,62 @@ async fn a_batch_charges_a_refused_update_twice_the_units_it_would_use() {
         json!([{"TableName": "tbl", "CapacityUnits": 3.0}])
     );
     assert_eq!(body["Responses"][0]["Error"]["Message"], STORED);
+}
+
+/// A secondary index key of the wrong type computed by the update is refused
+/// ahead of the stored value that is not a vector, on every surface.
+#[tokio::test]
+async fn a_computed_index_key_is_refused_before_the_stored_non_vector() {
+    let (_dir, ctx) = context().await;
+    let key = json!({"pk": {"S": "bad"}});
+    for expression in ["SET g = s", "SET extra = :z, g = s"] {
+        let mut update = json!({"TableName": "tbl", "Key": key, "UpdateExpression": expression});
+        if expression.contains(":z") {
+            update["ExpressionAttributeValues"] = json!({":z": {"S": "z"}});
+        }
+        let result = call(&ctx, "UpdateItem", update.clone()).await;
+        assert_eq!(refused(result), COMPUTED_KEY, "{expression}");
+        let body = json!({"TransactItems": [{"Update": update}]});
+        let result = call(&ctx, "TransactWriteItems", body).await;
+        assert_eq!(
+            reasons(result),
+            [("ValidationError".to_owned(), Some(COMPUTED_KEY.to_owned()))],
+            "{expression}"
+        );
+    }
+    let sql = "UPDATE \"tbl\" SET g = s WHERE pk = 'bad'";
+    let result = call(&ctx, "ExecuteStatement", statement(sql, &[])).await;
+    assert_eq!(refused(result), COMPUTED_KEY);
+    let body = json!({"Statements": [statement(sql, &[])]});
+    let body = call(&ctx, "BatchExecuteStatement", body)
+        .await
+        .expect("BatchExecuteStatement");
+    assert_eq!(body["Responses"][0]["Error"]["Message"], COMPUTED_KEY);
+    let body = json!({"TransactStatements": [statement(sql, &[])]});
+    let result = call(&ctx, "ExecuteTransaction", body).await;
+    assert_eq!(
+        reasons(result),
+        [("ValidationError".to_owned(), Some(COMPUTED_KEY.to_owned()))]
+    );
+}
+
+/// An updated item past the size limit is refused ahead of the stored value
+/// that is not a vector.
+#[tokio::test]
+async fn the_item_size_is_refused_before_the_stored_non_vector() {
+    let (_dir, ctx) = context().await;
+    let update = json!({
+        "TableName": "tbl",
+        "Key": {"pk": {"S": "big"}},
+        "UpdateExpression": "SET extra2 = :big",
+        "ExpressionAttributeValues": {":big": {"S": "b".repeat(150_000)}}
+    });
+    let result = call(&ctx, "UpdateItem", update.clone()).await;
+    assert_eq!(refused(result), ITEM_SIZE);
+    let body = json!({"TransactItems": [{"Update": update}]});
+    let result = call(&ctx, "TransactWriteItems", body).await;
+    assert_eq!(
+        reasons(result),
+        [("ValidationError".to_owned(), Some(ITEM_SIZE.to_owned()))]
+    );
 }

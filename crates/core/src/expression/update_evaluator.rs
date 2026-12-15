@@ -106,24 +106,14 @@ pub fn apply_update_validated(
     vector_indexes: &[VectorIndexKeyInfo],
     attribute_definitions: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
-    use crate::validation::vector_stored;
-    let before = vector_stored::vector_snapshot(item, vector_indexes);
-    // An update can change only the attributes it names, so these are the
-    // ones copied to tell whether it changed the item.
-    let named = if vector_indexes.is_empty() {
-        Vec::new()
-    } else {
-        vector_stored::named_snapshot(actions, item, maps)
-    };
-    vector_stored::apply_update_checking_changes(
+    crate::validation::vector_stored::apply_update_keeping_stored(
         actions,
         item,
-        &before,
         maps,
         vector_indexes,
         attribute_definitions,
-    )?;
-    vector_stored::validate_stored_vectors_kept(&before, &named, item, vector_indexes)
+    )?
+    .validate(item, vector_indexes)
 }
 
 /// Evaluate a SET value expression to produce an `AttributeValue`.

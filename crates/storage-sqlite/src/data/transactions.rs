@@ -473,7 +473,7 @@ async fn execute_transact_write_op(
                 existing.as_ref(),
             )?;
             let mut item = existing.clone().unwrap_or_else(|| (*key).clone());
-            expression::apply_update_validated(
+            let stored_vectors = expression::apply_update_keeping_stored(
                 actions,
                 &mut item,
                 maps,
@@ -506,6 +506,11 @@ async fn execute_transact_write_op(
             .map_err(|e| {
                 TxnOpError::Cancel(CancellationReason::index_key_empty_abort(e.to_string()))
             })?;
+            // A stored vector attribute left in place that is not a vector,
+            // after the item size and the index keys (measured 2026-12-15).
+            stored_vectors
+                .validate(&item, &key_info.vector_indexes)
+                .map_err(|e| TxnOpError::Cancel(CancellationReason::update_validation_error(&e)))?;
             // REMOVE and DELETE on a key that holds no item change nothing: the
             // service writes no item and emits no stream record (issue #510).
             // The actions were still applied above so that their validation

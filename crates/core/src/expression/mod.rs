@@ -34,7 +34,9 @@ mod tokenizer;
 mod update_evaluator;
 mod update_parser;
 
-pub use crate::validation::vector_stored::apply_update_validated_changes;
+pub use crate::validation::vector_stored::{
+    StoredVectors, apply_update_keeping_stored, apply_update_validated_changes,
+};
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
 pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{

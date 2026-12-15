@@ -765,7 +765,7 @@ async fn execute_transact_write_op(
             // the real service on the non-transactional UpdateItem path).
             let compute_item = |base: Option<&Item>| -> Result<Item, TxnOpError> {
                 let mut item = base.cloned().unwrap_or_else(|| (*key).clone());
-                expression::apply_update_validated(
+                let stored_vectors = expression::apply_update_keeping_stored(
                     actions,
                     &mut item,
                     maps,
@@ -806,6 +806,14 @@ async fn execute_transact_write_op(
                         NUL_IN_KEY,
                     )));
                 }
+                // A stored vector attribute left in place that is not a
+                // vector, after the item size and the index keys (measured
+                // 2026-12-15).
+                stored_vectors
+                    .validate(&item, &key_info.vector_indexes)
+                    .map_err(|e| {
+                        TxnOpError::Cancel(CancellationReason::update_validation_error(&e))
+                    })?;
                 Ok(item)
             };
             // Evaluate condition against empty item if non-existent (DynamoDB semantics)

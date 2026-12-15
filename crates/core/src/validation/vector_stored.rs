@@ -56,6 +56,69 @@ pub fn apply_update_validated_changes(
     )
 }
 
+/// The stored vector values an update may leave in place, copied before it
+/// applies, with the attributes it names. [`Self::validate`] refuses the
+/// update that left one of them in place when it is not a vector.
+#[derive(Debug)]
+pub struct StoredVectors {
+    before: Item,
+    named: Vec<(String, Option<AttributeValue>)>,
+}
+
+impl StoredVectors {
+    /// Refuse the update that turned the item into `updated` when it changed
+    /// the item and left a stored non-vector in place (see
+    /// [`validate_stored_vectors_kept`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `ValidationException` with [`STORED_VECTOR_SCHEMA_VIOLATION`].
+    pub fn validate(
+        &self,
+        updated: &Item,
+        vector_indexes: &[VectorIndexKeyInfo],
+    ) -> Result<(), DynamoDbError> {
+        validate_stored_vectors_kept(&self.before, &self.named, updated, vector_indexes)
+    }
+}
+
+/// [`crate::expression::apply_update_validated`] with the refusal of an
+/// update that leaves a stored non-vector in place returned for the caller
+/// to run once the updated item has passed the item size limit and the
+/// secondary index key checks. DynamoDB answers an updated item past the
+/// size limit, and a secondary index key of the wrong type computed by the
+/// update, ahead of the stored non-vector (measured 2026-12-15 in UpdateItem
+/// and a TransactWriteItems Update, each request twice).
+///
+/// # Errors
+///
+/// As [`crate::expression::apply_update_validated`], less `Schema violation`.
+pub fn apply_update_keeping_stored(
+    actions: &[UpdateAction],
+    item: &mut BTreeMap<String, AttributeValue>,
+    maps: &ExpressionMaps,
+    vector_indexes: &[VectorIndexKeyInfo],
+    attribute_definitions: &[AttributeDefinition],
+) -> Result<StoredVectors, DynamoDbError> {
+    let before = vector_snapshot(item, vector_indexes);
+    // An update can change only the attributes it names, so these are the
+    // ones copied to tell whether it changed the item.
+    let named = if vector_indexes.is_empty() {
+        Vec::new()
+    } else {
+        named_snapshot(actions, item, maps)
+    };
+    apply_update_checking_changes(
+        actions,
+        item,
+        &before,
+        maps,
+        vector_indexes,
+        attribute_definitions,
+    )?;
+    Ok(StoredVectors { before, named })
+}
+
 pub(crate) fn apply_update_checking_changes(
     actions: &[UpdateAction],
     item: &mut BTreeMap<String, AttributeValue>,

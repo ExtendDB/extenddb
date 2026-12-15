@@ -201,7 +201,7 @@ impl PostgresEngine {
             // table's vector indexes: vector validity is a property of the stored
             // value, and expression-form checks cannot cover if_not_exists /
             // list_append / copy-from-attribute forms.
-            expression::apply_update_validated(
+            let stored_vectors = expression::apply_update_keeping_stored(
                 actions,
                 &mut item,
                 maps,
@@ -237,6 +237,12 @@ impl PostgresEngine {
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
                 refuse_nul_index_keys(&item, &indexes)?;
             }
+            // A stored vector attribute left in place that is not a vector is
+            // refused after the item size and the index keys (measured
+            // 2026-12-15).
+            stored_vectors
+                .validate(&item, &key_info.vector_indexes)
+                .map_err(|e| StorageError::Validation(e.to_string()))?;
 
             // REMOVE and DELETE on a key that holds no row change nothing: the
             // service writes no item and emits no stream record (issue #478).
