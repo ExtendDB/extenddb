@@ -36,7 +36,6 @@ pub fn validate_update_semantics(
     maps: &ExpressionMaps,
     enforce_reserved: bool,
 ) -> Result<(), DynamoDbError> {
-    let kind = ExpressionKind::Update;
     let refs = Refs {
         list_index,
         maps,
@@ -83,8 +82,6 @@ impl Refs<'_> {
         for element in path {
             if self.enforce_reserved
                 && let PathElement::Attribute(name) = element
-                && !name.starts_with('#')
-                && name.parse::<u64>().is_err()
                 && is_reserved(name)
             {
                 return Err(validation(

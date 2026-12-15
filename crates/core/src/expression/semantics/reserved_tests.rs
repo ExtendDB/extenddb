@@ -17,6 +17,8 @@ use std::collections::HashMap;
 
 const RESERVED: &str =
     "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: out";
+const RESERVED_UPPER: &str =
+    "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: OUT";
 const FOO: &str = "Invalid UpdateExpression: Invalid function name; function: foo";
 const SIZE: &str =
     "Invalid UpdateExpression: The function is not allowed in an update expression; function: size";
@@ -24,11 +26,19 @@ const UNDEFINED_U: &str = "Invalid UpdateExpression: An expression attribute val
 const UNDEFINED_NAME: &str = "Invalid UpdateExpression: An expression attribute name used in the document path is not defined; attribute name: #u";
 
 fn run(expr: &str, enforce: bool) -> String {
+    run_with_names(expr, enforce, &[])
+}
+
+fn run_with_names(expr: &str, enforce: bool, names: &[(&str, &str)]) -> String {
+    let names = names
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
     let values = HashMap::from([
         ("n".to_owned(), AttributeValue::N("1".to_owned())),
         ("s".to_owned(), AttributeValue::S("x".to_owned())),
     ]);
-    let maps = ExpressionMaps::new(HashMap::new(), values);
+    let maps = ExpressionMaps::new(names, values);
     let tokens = tokenize(expr).unwrap();
     let parsed =
         parse_update_sections(&tokens, expr, LimitsConfig::default().max_expression_depth).unwrap();
@@ -58,6 +68,11 @@ fn the_first_fault_in_written_order_wins() {
         ("SET a = size(out)", RESERVED),
         ("SET a.out = foo(:n)", RESERVED),
         ("ADD out :n ADD b :s", RESERVED),
+        ("DELETE out :n", RESERVED),
+        ("ADD out :s", RESERVED),
+        ("SET OUT = :n, a = foo(:n)", RESERVED_UPPER),
+        ("SET out.#u = :n", RESERVED),
+        ("SET #u.out = :n", UNDEFINED_NAME),
     ];
     for (expr, want) in rows {
         assert_eq!(run(expr, true), want, "{expr}");
@@ -68,4 +83,9 @@ fn the_first_fault_in_written_order_wins() {
 fn a_reserved_word_is_accepted_when_the_limit_is_off() {
     assert_eq!(run("SET out = :n", false), "OK");
     assert_eq!(run("SET a = foo(:n), out = :n", false), FOO);
+}
+
+#[test]
+fn a_name_placeholder_that_maps_to_a_reserved_word_is_accepted() {
+    assert_eq!(run_with_names("SET a.#o = :n", true, &[("o", "out")]), "OK");
 }

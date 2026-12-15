@@ -244,3 +244,19 @@ fn projection_syntax_error_quotes_the_source() {
         "got {err:?}"
     );
 }
+
+/// A reserved word in an update is a fault of the ordered walk, and the
+/// `enforce_reserved_keywords` limit switches it off.
+#[test]
+fn update_reserved_word_follows_the_limit() {
+    let maps = build_expression_maps(None, None);
+    let mut limits = LimitsConfig::default();
+    let err = parse_update_expr_checked("REMOVE out", &maps, &limits).unwrap_err();
+    assert!(
+        matches!(&err, DynamoDbError::ValidationException(msg)
+            if msg == "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: out"),
+        "got {err:?}"
+    );
+    limits.enforce_reserved_keywords = false;
+    assert!(parse_update_expr_checked("REMOVE out", &maps, &limits).is_ok());
+}

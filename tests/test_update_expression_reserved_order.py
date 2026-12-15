@@ -41,6 +41,11 @@ ROWS = [
     ("SET a = foo(out)", RESERVED),
     ("SET a.out = foo(:n)", RESERVED),
     ("ADD out :n ADD b :s", RESERVED),
+    ("DELETE out :n", RESERVED),
+    ("ADD out :s", RESERVED),
+    ("SET OUT = :n, a = foo(:n)", RESERVED.replace("out", "OUT")),
+    ("SET out.#u = :n", RESERVED),
+    ("SET #u.out = :n", UNDEFINED_NAME),
 ]
 
 
