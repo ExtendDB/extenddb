@@ -36,6 +36,9 @@ impl Parser {
             // BatchExecuteStatement and ExecuteTransaction). Each `(` wants
             // its `)`; a missing one is "Expected RIGHT_PAREN". A write in
             // parentheses is not measured and keeps its answer.
+            // shortcut: the pairs are not held to MAX_GROUP_DEPTH; the service
+            // reads about 2000 to 2200 and fails from about 2500 (500), so a
+            // deeper run is answered with the item here.
             for _ in 0..depth + 2 {
                 self.bump();
             }
@@ -44,7 +47,32 @@ impl Parser {
             // bare SELECT; one after them is a token left over.
             if self.is_keyword("LIMIT") {
                 self.bump();
-                if matches!(self.peek().kind, TokenKind::Eof) {
+                // No value to read: a closer, the end, an operator or a
+                // reserved word is a term error, not an unsupported LIMIT.
+                let no_value = match &self.peek().kind {
+                    TokenKind::Ident(w) => matches!(
+                        word_class(w),
+                        WordClass::Keyword | WordClass::Operator | WordClass::Special
+                    ),
+                    TokenKind::Eof
+                    | TokenKind::RParen
+                    | TokenKind::Semicolon
+                    | TokenKind::Comma
+                    | TokenKind::Eq
+                    | TokenKind::Ne
+                    | TokenKind::Lt
+                    | TokenKind::Le
+                    | TokenKind::Gt
+                    | TokenKind::Ge
+                    | TokenKind::Plus
+                    | TokenKind::Minus => true,
+                    _ => false,
+                };
+                if no_value {
+                    // SELECT starts a term, so the service calls it "term".
+                    if self.is_keyword("SELECT") {
+                        return Err(ParseError::well_formed("Unexpected term"));
+                    }
                     return Err(self.term_error());
                 }
                 let t = self.bump();
