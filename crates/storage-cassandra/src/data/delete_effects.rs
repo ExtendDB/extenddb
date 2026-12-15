@@ -151,7 +151,7 @@ impl CassandraEngine {
     /// lightweight transaction that deletes the base row if it is still at the
     /// version read, then one batch with the tombstones at that version and
     /// the record. Past it the delete holds the row at the version read and
-    /// runs [`Self::run_held_delete`], with the tombstones at the same stamp.
+    /// runs [`Self::held_delete_steps`], with the tombstones at the same stamp.
     /// A row with a null or counter version takes `version::delete_stamp`.
     pub(super) async fn run_unclaimed_delete<F>(
         &self,
@@ -208,24 +208,30 @@ impl CassandraEngine {
         if !self.hold_row(row, delete.version, hold).await? {
             return Ok(None);
         }
-        let held = async {
+        // From here a request dropped before its writes start releases the
+        // hold through the guard, and the writes run in the guard's task.
+        let mut held =
+            super::delete_item::HeldClaim::for_hold(self, delete.key_info, delete.key, hold);
+        let planned = async {
             super::write_batches::fault::after_hold(keyspace).await;
             let stamps = self.held_at(row, hold).await?;
             let (units, enqueued) = self
                 .effects_of(&effects, true, QueueRead::AfterHold)
                 .await?;
-            self.run_held_delete(row, units, record, stamps).await?;
-            Ok::<_, StorageError>(enqueued)
+            Ok::<_, StorageError>((self.held_delete_steps(row, units, record, stamps), enqueued))
         }
         .await;
-        match held {
-            Ok(enqueued) => Ok(Some(enqueued)),
+        let (steps, enqueued) = match planned {
+            Ok(planned) => planned,
             Err(error) => {
-                self.release_ttl_mutation_claim(delete.key_info, delete.key, Some(hold))
-                    .await;
-                Err(error)
+                held.release().await;
+                return Err(error);
             }
-        }
+        };
+        let (engine, keyspace) = (self.clone(), row.keyspace.to_owned());
+        held.commit_held(async move { engine.run_sequence(&keyspace, steps, "delete").await })
+            .await?;
+        Ok(Some(enqueued))
     }
 
     /// The effects `effects` describes, from the old item's keys alone when
@@ -455,18 +461,6 @@ impl CassandraEngine {
     /// item's cells when later: a claimed write stores its cells at its host's
     /// pinned clock, which can run ahead of the nodes', and a delete stamped
     /// below them would answer 200 and leave the item.
-    async fn run_held_delete(
-        &self,
-        row: &ClaimedRow<'_>,
-        effects: Units,
-        record: Units,
-        stamps: HeldStamps,
-    ) -> Result<(), StorageError> {
-        let steps = self.held_delete_steps(row, effects, record, stamps);
-        self.run_sequence(row.keyspace, steps, "delete").await
-    }
-
-    /// The steps of [`Self::run_held_delete`].
     fn held_delete_steps(
         &self,
         row: &ClaimedRow<'_>,

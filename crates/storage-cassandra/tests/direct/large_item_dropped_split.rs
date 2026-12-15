@@ -12,7 +12,9 @@ use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{ProjectionType, TableKeyInfo};
 use extenddb_storage::DataEngine;
 use extenddb_storage_cassandra::CassandraEngine;
-use extenddb_storage_cassandra::data::write_batches::fault::{disarm, pause_split_write_before};
+use extenddb_storage_cassandra::data::write_batches::fault::{
+    disarm, pause_delete_after_hold, pause_split_write_before,
+};
 
 use crate::helpers::setup_engine;
 use crate::large_item_fence_race::{base_row_cells, key_of, keyspace, within_deadline};
@@ -207,5 +209,94 @@ async fn test_a_held_delete_dropped_before_its_row_delete_ends_its_hold() {
         );
         assert_written(&engine, &key_info, shape, &small, &[]).await;
     })
+    .await;
+}
+
+/// A DeleteItem of a 100,000-byte item on a table without TTL, which holds
+/// the row past the batch budget, dropped right after its hold answers and
+/// before it writes anything: with a queued GSI and no stream, and with a
+/// synchronous GSI and a stream. The drop releases the hold, so a PutItem of
+/// the key lands within 5 s, where a hold left in place answers
+/// TransactionConflict until it expires after 120 s.
+#[tokio::test]
+async fn test_a_held_delete_dropped_after_its_hold_releases_it() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    within_deadline(
+        "test_a_held_delete_dropped_after_its_hold_releases_it",
+        async {
+            for (name, shape) in [
+                (
+                    "LargeDroppedAfterHold",
+                    Shape {
+                        gsi_queued: true,
+                        ..indexed()
+                    },
+                ),
+                (
+                    "LargeDroppedAfterHoldStream",
+                    Shape {
+                        stream: true,
+                        ..indexed()
+                    },
+                ),
+            ] {
+                let engine = setup_engine().await;
+                let (key_info, _guard) = create(&engine, name, shape).await;
+                let maps = ExpressionMaps::default();
+                let capture = crate::large_item_support::stream_capture(shape);
+                let item = sized_item("p1", 100_000, Some("g1"), Some("l1"), None);
+                engine
+                    .put_item(
+                        &key_info,
+                        item.clone(),
+                        false,
+                        None,
+                        &maps,
+                        capture.as_ref(),
+                    )
+                    .await
+                    .unwrap();
+                let pause = pause_delete_after_hold(&keyspace(&key_info));
+                let delete = engine.delete_item(
+                    &key_info,
+                    &key_of(&item),
+                    false,
+                    None,
+                    &maps,
+                    capture.as_ref(),
+                );
+                let reached = tokio::select! {
+                    _ = delete => false,
+                    () = pause.reached() => true,
+                };
+                pause.release();
+                assert!(reached, "{name}: the delete reached its hold");
+                let small = sized_item("p1", 1_000, Some("g2"), Some("l2"), None);
+                let put = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    engine.put_item(
+                        &key_info,
+                        small.clone(),
+                        false,
+                        None,
+                        &maps,
+                        capture.as_ref(),
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(put, Ok(Ok(_))),
+                    "{name}: a PutItem after the dropped delete: {put:?}"
+                );
+                assert_eq!(
+                    engine.get_item(&key_info, &key_of(&small)).await.unwrap(),
+                    Some(small),
+                    "{name}: the PutItem's item"
+                );
+            }
+        },
+    )
     .await;
 }

@@ -129,8 +129,11 @@ The paths that go through the units, and their order past the budget:
   remaining batches running and the number held until the record's batch
   returns. The steps a put or update takes after its batches (its claim's
   release, a repair marker's hand over) do not run once it is dropped; a
-  claimed delete runs its batches and the end of its claim in one such task. The TTL sweep keeps its REMOVE
-  record's number as ADR-0018 describes.
+  claimed delete runs its batches and the end of its claim in one such task,
+  and a delete without TTL runs its batches and the end of its hold in one.
+  A delete without TTL dropped after its hold answered and before that task
+  starts releases the hold in a task of its own. The TTL sweep keeps its
+  REMOVE record's number as ADR-0018 describes.
 - **The TTL sweep's effects** (index tombstones, queue rows, the REMOVE record,
   replayed at the recorded delete timestamp), and its restore of a surviving
   item's index rows. The base row is deleted after them, as before.
@@ -290,18 +293,19 @@ backfill of UpdateTable, which sends a page of index rows in one batch (issue
 - A delete past the budget that fails before its first batch leaves the item
   stored with its index rows, and the client's retry deletes it. One that
   fails after it and before its REMOVE record leaves the item deleted with no
-  REMOVE record; nothing writes that record later. One without TTL that
-  fails at the row's delete, or whose process stops before it, leaves the
-  item deleted with its record, and the hold until it is released or
-  expires; a claimed delete releases its claim after a failure as after
-  success. The first
-  batch removed the rest of the row, so after the hold the key takes a write,
-  or a TransactWriteItems Put, as an absent item's. A failure of the read of
-  the hold's write time leaves the item stored. On a failure after the hold the delete releases it. A hold
-  whose answer was lost, a release that fails twice, or a process that stops
-  while holding the row leaves the hold until its TTL (120 seconds), and until
-  then a write to the key answers TransactionConflictException after its
-  retries; the delete runs no further step in those cases.
+  REMOVE record; nothing writes that record later. One without TTL that fails
+  at the row's delete, or whose process stops before it, leaves the item
+  deleted with its record, and the hold until it is released or expires; a
+  claimed delete releases its claim after a failure as after success. The
+  first batch removed the rest of the row, so after the hold the key takes a
+  write, or a TransactWriteItems Put, as an absent item's. A failure of the
+  read of the hold's write time leaves the item stored. On a failure after the
+  hold the delete releases it, and a request dropped after the hold releases
+  it too. A hold whose answer was lost, a release that fails twice, or a
+  process that stops while holding the row leaves the hold until its TTL (120
+  seconds), and until then a write to the key answers
+  TransactionConflictException after its retries; the delete runs no further
+  step in those cases.
 - A first batch that timed out can land after the delete released its hold.
   It then deletes the image and index rows of the item it read. A write that
   landed on the key in between keeps its cells and index rows when they carry

@@ -185,12 +185,15 @@ impl ClaimedRowTimes {
 /// release. A drop leaves a claim that the caller passed in to the caller.
 ///
 /// A claimed delete makes the guard when its claim answers, and runs its
-/// batches and the release in the task of [`Self::commit`]. A put or update
-/// makes the guard only after its batches answer, on the request. A request
-/// dropped before then may have sent a batch already (a split write runs its
-/// batches on a task of its own), and a release that reached Cassandra
-/// before that batch would let the next writer claim the image the batch
-/// replaces, so that request keeps the claim until the claim expires.
+/// batches and the release in the task of [`Self::commit`]. A delete without
+/// TTL past the batch budget makes it when its hold answers
+/// ([`Self::for_hold`]), and runs its batches in the task of
+/// [`Self::commit_held`]. A put or update makes the guard only after its
+/// batches answer, on the request. A request dropped before then may have
+/// sent a batch already (a split write runs its batches on a task of its
+/// own), and a release that reached Cassandra before that batch would let
+/// the next writer claim the image the batch replaces, so that request keeps
+/// the claim until the claim expires.
 pub(super) struct HeldClaim {
     engine: CassandraEngine,
     key_info: TableKeyInfo,
@@ -202,6 +205,23 @@ pub(super) struct HeldClaim {
 }
 
 impl HeldClaim {
+    /// The guard of `hold`, the hold a delete without TTL took on the row of
+    /// `key` past the batch budget, which a drop releases.
+    pub(super) fn for_hold(
+        engine: &CassandraEngine,
+        key_info: &TableKeyInfo,
+        key: &Item,
+        hold: uuid::Uuid,
+    ) -> Self {
+        Self {
+            engine: engine.clone(),
+            key_info: key_info.clone(),
+            key: key.clone(),
+            claim: Some(hold),
+            taken_here: true,
+        }
+    }
+
     /// Release the claim now. The guard keeps the claim until the release
     /// answers, so a drop during the release releases it again, which does
     /// not apply once the first release did. A drop after this releases
@@ -241,6 +261,27 @@ impl HeldClaim {
         })
         .await
         .map_err(|error| StorageError::Internal(format!("Batch execution: {error}")))?
+    }
+
+    /// Run `writes`, the writes of a delete that holds the row past the
+    /// batch budget, the last of which deletes the row and the hold with it,
+    /// in a task of its own, which the request awaits, as [`Self::commit`]
+    /// runs its batches. A failure releases the hold.
+    pub(super) async fn commit_held<F>(mut self, writes: F) -> Result<(), StorageError>
+    where
+        F: std::future::Future<Output = Result<(), StorageError>> + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let written = writes.await;
+            if written.is_ok() {
+                self.claim.take();
+            } else {
+                self.release().await;
+            }
+            written
+        })
+        .await
+        .map_err(|error| StorageError::Internal(format!("delete: {error}")))?
     }
 }
 
