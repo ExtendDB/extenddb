@@ -364,6 +364,7 @@ fn condition_operand_counts_and_types() {
             (":t", AttributeValue::S("S".to_owned())),
             (":xx", AttributeValue::S("XX".to_owned())),
             (":l", l()),
+            (":b", AttributeValue::B(vec![1])),
         ],
     );
     assert_eq!(
@@ -433,6 +434,8 @@ fn condition_operand_counts_and_types() {
             "{expr}"
         );
     }
+    // Measured on 2026-12-12 (#1861): a B `:value` first operand is evaluated.
+    assert_eq!(condition_err("begins_with(:b, pk)", &m), "OK");
 }
 
 fn key_condition_err(expr: &str) -> String {
