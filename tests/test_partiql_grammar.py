@@ -2271,10 +2271,22 @@ def test_the_operand_type_of_an_arithmetic_literal_comes_after_a_call_in_a_batch
 
 def test_a_select_in_parentheses_is_the_statement(dynamodb_client, stable):
     """Measured 2026-11-16 (ExecuteStatement): `(SELECT * FROM "t")` runs and
-    returns the table items. Two pairs, a clause after the parenthesis, a
-    write in parentheses and the other operations are not measured."""
+    returns the table items. More than one pair runs too, and a SELECT with a
+    key in parentheses runs in BatchExecuteStatement and ExecuteTransaction."""
     pks = {f"paren-{uuid.uuid4().hex[:8]}" for _ in range(2)}
     for pk in pks:
         dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": pk}})
     resp = dynamodb_client.execute_statement(Statement=f'(SELECT * FROM "{stable}")')
     assert pks <= {i["pk"]["S"] for i in resp["Items"]}
+
+
+def test_a_select_in_two_pairs_of_parentheses_by_key_in_batch_and_transaction(
+    dynamodb_client, stable
+):
+    pk = f"paren-{uuid.uuid4().hex[:8]}"
+    dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": pk}})
+    statement = f"((SELECT * FROM \"{stable}\" WHERE pk = '{pk}'))"
+    resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert resp["Responses"][0]["Item"]["pk"]["S"] == pk
+    resp = dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert resp["Responses"][0]["Item"]["pk"]["S"] == pk

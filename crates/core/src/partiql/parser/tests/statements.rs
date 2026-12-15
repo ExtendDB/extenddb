@@ -641,6 +641,45 @@ fn a_select_in_parentheses_is_the_select() {
         parse("(select * from t where pk = 'a');").unwrap(),
         parse("select * from t where pk = 'a'").unwrap()
     );
-    // Not measured: an unclosed pair keeps the answer the statement had.
-    assert_eq!(err("(SELECT * FROM \"t\""), wf("Unexpected term"));
+    // Any number of pairs, with spaces, comments and a final semicolon.
+    let plain = parse("SELECT * FROM \"t\" WHERE pk = 'a'").unwrap();
+    for sql in [
+        "((SELECT * FROM \"t\" WHERE pk = 'a'))",
+        "( (SELECT * FROM \"t\" WHERE pk = 'a') )",
+        "(((SELECT * FROM \"t\" WHERE pk = 'a')))",
+        "((SELECT * FROM \"t\" WHERE pk = 'a'));",
+        "( /*x*/ ( /*y*/ SELECT * FROM \"t\" WHERE pk = 'a') )",
+    ] {
+        assert_eq!(parse(sql).unwrap(), plain, "{sql}");
+    }
+}
+
+#[test]
+fn a_select_in_parentheses_wants_every_closing_parenthesis() {
+    // Measured on the service (demohan, us-east-1): "Expected RIGHT_PAREN".
+    for sql in [
+        "(SELECT * FROM \"t\"",
+        "(SELECT * FROM \"t\" WHERE pk = 'a'",
+        "(SELECT * FROM \"t\";",
+        "(SELECT * FROM \"t\";)",
+        "(SELECT * FROM \"t\" WHERE pk = 'a' x)",
+        "(SELECT * FROM \"t\" -- note",
+        "((SELECT * FROM \"t\")",
+    ] {
+        assert_eq!(err(sql), wf("Expected RIGHT_PAREN"), "{sql}");
+    }
+}
+
+#[test]
+fn a_limit_around_a_parenthesised_select() {
+    // Measured on the service: inside the parentheses the LIMIT is refused by
+    // name; after them it is a token left over.
+    assert_eq!(
+        err("(SELECT * FROM \"t\" LIMIT 1)"),
+        "Unsupported clause: LIMIT at 1:26:1"
+    );
+    assert_eq!(
+        err("(SELECT * FROM \"t\") LIMIT 1"),
+        wf("Unexpected token after expression")
+    );
 }
