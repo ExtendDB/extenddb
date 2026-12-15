@@ -40,19 +40,25 @@ async fn claim(engine: &CassandraEngine, table: &TestTable, sk: &str) {
 }
 
 /// Writes a row without an item at each of `claims`, then an item at each
-/// of `items`, in partition `p`.
+/// of `items`, in partition `p`, one write at a time.
+///
+/// Each write is a lightweight transaction, and Cassandra keeps one Paxos
+/// ballot per partition. Writes to one partition sent together make each
+/// other lose rounds, and a write that is still losing after
+/// `cas_contention_timeout` (1 s) fails with a write timeout. 32 at once
+/// failed this way on loaded CI nodes (#2085).
 async fn fill(
     engine: &CassandraEngine,
     table: &TestTable,
     claims: &[impl AsRef<str>],
     items: &[impl AsRef<str>],
 ) {
-    futures::stream::iter(claims)
-        .for_each_concurrent(32, |sk| claim(engine, table, sk.as_ref()))
-        .await;
-    futures::stream::iter(items)
-        .for_each_concurrent(32, |sk| put(engine, table, at(sk.as_ref())))
-        .await;
+    for sk in claims {
+        claim(engine, table, sk.as_ref()).await;
+    }
+    for sk in items {
+        put(engine, table, at(sk.as_ref())).await;
+    }
 }
 
 async fn query(
@@ -514,16 +520,14 @@ async fn test_a_gsi_backfill_reads_the_rest_of_a_partition() {
         item.insert("status".to_string(), AttributeValue::S("x".to_string()));
         item
     };
-    let big: Vec<String> = (0..600).map(|i| format!("s{i:03}")).collect();
-    futures::stream::iter(&big)
-        .for_each_concurrent(32, |sk| put(&engine, &table, indexed("big", sk.clone())))
-        .await;
-    let claims: Vec<String> = (0..1000).map(|i| format!("a{i:04}")).collect();
-    futures::stream::iter(&claims)
-        .for_each_concurrent(32, |sk| {
-            claim_row(&engine, &table, "claimed", Some(Value::from(sk.as_str())))
-        })
-        .await;
+    // One write at a time in each partition, as in `fill`.
+    for i in 0..600 {
+        put(&engine, &table, indexed("big", format!("s{i:03}"))).await;
+    }
+    for i in 0..1000 {
+        let sk = format!("a{i:04}");
+        claim_row(&engine, &table, "claimed", Some(Value::from(sk.as_str()))).await;
+    }
     for sk in ["z1", "z2"] {
         put(&engine, &table, indexed("claimed", sk.to_string())).await;
     }

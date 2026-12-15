@@ -1254,11 +1254,14 @@ pub async fn prepare_row(
             cdrs_tokio::query_values!(txn_id, pk),
         ),
     };
-    let applied = extenddb_storage_cassandra::cassandra_util::apply_lwt::<
-        extenddb_storage::error::StorageError,
-    >(&engine.session_arc(), &cql, values, "prepare row")
-    .await
-    .expect("prepare row");
+    // `query_lwt` keeps the driver's error in its text; `apply_lwt` answers
+    // "Database error".
+    let answer =
+        extenddb_storage_cassandra::cassandra_util::query_lwt(engine.session(), &cql, values)
+            .await
+            .expect("prepare row");
+    let applied = extenddb_storage_cassandra::cassandra_util::lwt_applied(&answer)
+        .expect("prepare row [applied]");
     assert!(applied, "the marker of {txn_id} applied to {pk}");
 }
 
