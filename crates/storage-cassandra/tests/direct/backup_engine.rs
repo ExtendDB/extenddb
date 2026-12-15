@@ -27,7 +27,7 @@ use extenddb_storage::backup_catalog::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::migrations::{CatalogStatus, MigrationError, MigrationId};
 use extenddb_storage::{
-    BackupCatalog, BulkLoadFile, DataEngine, Finished, JobPermit, LegacyBackupReader,
+    BackupCatalog, BulkLoadFile, DataEngine, Finished, JobPermit, LegacyBackupReader, ReadOptions,
     RestoreEngine, RestoreRequest, RestoreTableOverrides, TableEngine,
 };
 use extenddb_storage_cassandra::CassandraEngine;
@@ -200,7 +200,15 @@ pub(crate) async fn scan_count(engine: &CassandraEngine, key_info: &TableKeyInfo
     let mut start: Option<Item> = None;
     loop {
         let (items, next) = engine
-            .scan(key_info, None, start.as_ref(), None, None, None)
+            .scan(
+                key_info,
+                None,
+                start.as_ref(),
+                None,
+                None,
+                None,
+                ReadOptions::default(),
+            )
             .await
             .expect("scan");
         count += items.len();
@@ -240,6 +248,7 @@ pub(crate) async fn query_index(
                 None,
                 start.as_ref(),
                 Some(index),
+                ReadOptions::default(),
             )
             .await
             .expect("query index");
@@ -468,27 +477,46 @@ async fn test_restore_uses_immutable_snapshot_with_sort_key() {
 
     let target_description =
         wait_active(&engine, &account_id, target, Duration::from_secs(60)).await;
-    assert_eq!(target_description.item_count, 2);
+    assert_eq!(
+        (
+            target_description.item_count,
+            target_description.table_size_bytes
+        ),
+        (0, 0)
+    );
 
     let restored_key_info = engine
         .table_key_info(&account_id, target)
         .await
         .expect("restored table key info");
+    assert_eq!(scan_count(&engine, &restored_key_info).await, 2);
     let restored_one = engine
-        .get_item(&restored_key_info, &key("partition", Some("one")))
+        .get_item(
+            &restored_key_info,
+            &key("partition", Some("one")),
+            ReadOptions::default(),
+        )
         .await
         .expect("get first restored item")
         .expect("first restored item exists");
     assert_eq!(restored_one.get("value"), original_one.get("value"));
     let restored_two = engine
-        .get_item(&restored_key_info, &key("partition", Some("two")))
+        .get_item(
+            &restored_key_info,
+            &key("partition", Some("two")),
+            ReadOptions::default(),
+        )
         .await
         .expect("get second restored item")
         .expect("second restored item exists");
     assert_eq!(restored_two.get("value"), original_two.get("value"));
     assert!(
         engine
-            .get_item(&restored_key_info, &key("partition", Some("three")))
+            .get_item(
+                &restored_key_info,
+                &key("partition", Some("three")),
+                ReadOptions::default()
+            )
             .await
             .expect("get post-backup item")
             .is_none()
@@ -605,7 +633,11 @@ async fn test_table_name_filter_spans_table_recreation() {
         .expect("restored table key info");
     assert_eq!(restored_key_info.key_schema.len(), 1);
     let restored = engine
-        .get_item(&restored_key_info, &key("original", None))
+        .get_item(
+            &restored_key_info,
+            &key("original", None),
+            ReadOptions::default(),
+        )
         .await
         .expect("read restored item")
         .expect("restored item exists");
@@ -744,7 +776,7 @@ async fn test_restore_reproduces_gsi_and_lsi_contents() {
     );
 
     let active = wait_active(&engine, &account_id, target, Duration::from_secs(120)).await;
-    assert_eq!(active.item_count, ITEMS);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let restored = engine
         .table_key_info(&account_id, target)
         .await
@@ -853,7 +885,12 @@ async fn test_restore_applies_billing_overrides() {
     );
     assert_eq!(target.provisioned_throughput.read_capacity_units, 7);
     assert_eq!(target.provisioned_throughput.write_capacity_units, 9);
-    assert_eq!(target.item_count, 5);
+    assert_eq!((target.item_count, target.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "ToProvisioned")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, 5);
 
     // PROVISIONED 3/4 source -> PAY_PER_REQUEST.
     let provisioned = create_active_table(
@@ -918,7 +955,12 @@ async fn test_restore_applies_billing_overrides() {
         Some(BillingMode::PayPerRequest)
     );
     assert_eq!(target.provisioned_throughput.read_capacity_units, 0);
-    assert_eq!(target.item_count, 3);
+    assert_eq!((target.item_count, target.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "ToOnDemand")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, 3);
 
     // Without an override the source's own billing is kept.
     restore(
@@ -987,9 +1029,7 @@ async fn test_restore_returns_creating_and_survives_the_request() {
         Duration::from_secs(180),
     )
     .await;
-    #[allow(clippy::cast_possible_wrap)]
-    let expected = ITEMS as i64;
-    assert_eq!(active.item_count, expected);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let key_info = observer
         .table_key_info(&account_id, "DetachedTarget")
         .await
@@ -1064,9 +1104,7 @@ async fn test_dropped_restore_request_still_reaches_active() {
         Duration::from_secs(180),
     )
     .await;
-    #[allow(clippy::cast_possible_wrap)]
-    let expected = ITEMS as i64;
-    assert_eq!(active.item_count, expected);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
     let key_info = engine
         .table_key_info(&account_id, "DroppedTarget")
         .await
@@ -1154,9 +1192,12 @@ async fn test_backup_and_target_are_held_while_restoring() {
     assert!(summary.restore_in_progress);
 
     let active = wait_active(&engine, &account_id, "HeldTarget", Duration::from_secs(180)).await;
-    #[allow(clippy::cast_possible_wrap)]
-    let expected = ITEMS as i64;
-    assert_eq!(active.item_count, expected);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "HeldTarget")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, ITEMS);
     assert!(
         !active
             .restore_summary
@@ -1488,7 +1529,12 @@ async fn test_backup_without_definition_restores_as_legacy() {
         Duration::from_secs(60),
     )
     .await;
-    assert_eq!(active.item_count, 70);
+    assert_eq!((active.item_count, active.table_size_bytes), (0, 0));
+    let key_info_after = engine
+        .table_key_info(&account_id, "LegacyTarget")
+        .await
+        .expect("key info");
+    assert_eq!(scan_count(&engine, &key_info_after).await, 70);
     assert!(
         active.global_secondary_indexes.is_none(),
         "legacy restores keys only"
@@ -1689,13 +1735,15 @@ async fn isolated_engine(
     } else {
         MigrationId::LATEST
     };
-    extenddb_storage_cassandra::migrations::migrate_catalog_keyspace_through(
-        session.clone(),
-        &config.keyspace_prefix,
-        "test",
-        std::time::Duration::from_secs(120),
-        through,
-    )
+    crate::helpers::rerun_migration(|| {
+        extenddb_storage_cassandra::migrations::migrate_catalog_keyspace_through(
+            session.clone(),
+            &config.keyspace_prefix,
+            "test",
+            std::time::Duration::from_secs(120),
+            through,
+        )
+    })
     .await
     .unwrap();
     if !before_migration_6 {
@@ -2219,14 +2267,18 @@ async fn remove_index_rows(engine: &CassandraEngine, rows: &[&BackupRow]) {
 }
 
 /// Run `cql` with `values` as a lightweight transaction and assert it applied.
-async fn apply(engine: &CassandraEngine, cql: &str, values: cdrs_tokio::query::QueryValues) {
+pub(crate) async fn apply(
+    engine: &CassandraEngine,
+    cql: &str,
+    values: cdrs_tokio::query::QueryValues,
+) {
     let result =
         extenddb_storage_cassandra::cassandra_util::query_lwt(engine.session(), cql, values)
             .await
             .expect("lwt");
     assert!(
         extenddb_storage_cassandra::cassandra_util::lwt_applied(&result).unwrap(),
-        "{cql}"
+        "the lightweight transaction did not apply"
     );
 }
 
@@ -10551,7 +10603,11 @@ async fn test_a_batch_landed_after_a_takeover_loses_to_the_successors_writes_and
         k.insert("id".to_owned(), AttributeValue::S(format!("p{}", i % 5)));
         k.insert("sk".to_owned(), AttributeValue::N(i.to_string()));
         assert!(
-            engine.get_item(&key_info, &k).await.expect("get").is_none(),
+            engine
+                .get_item(&key_info, &k, ReadOptions::default())
+                .await
+                .expect("get")
+                .is_none(),
             "item {i} was not resurrected"
         );
     }
@@ -10748,7 +10804,10 @@ async fn restore_then_write(
             image
         });
         assert_eq!(
-            engine.get_item(&key_info, &key_of(i)).await.expect("get"),
+            engine
+                .get_item(&key_info, &key_of(i), ReadOptions::default())
+                .await
+                .expect("get"),
             expected,
             "{target}: item {i} carries the write made after the restore"
         );

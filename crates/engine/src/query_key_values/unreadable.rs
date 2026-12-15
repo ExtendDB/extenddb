@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::map_order::hash_map_order;
 use extenddb_core::types::QueryInput;
 use serde_json::{Map, Value};
 
@@ -19,7 +20,6 @@ use super::{
     RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
     validate_name_keys, validate_names, validate_no_parameter_mix,
 };
-use crate::java_hash_order::print_order;
 
 /// Whether the service cannot read `value` as exactly one AttributeValue type:
 /// a null, no type descriptor it knows, more than one, one it does not know
@@ -27,7 +27,7 @@ use crate::java_hash_order::print_order;
 /// value an `L` or `M` holds (measured 2026-11-19: `{"S": null}` beside a
 /// `Limit` of 0 answers `Value '0' at 'limit'`, as `{"X": "1"}` does). A value
 /// of another JSON type is a shape fault instead.
-pub(super) fn unreadable(value: &Value) -> bool {
+pub(crate) fn unreadable(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::Object(map) => {
@@ -165,9 +165,9 @@ fn null_value() -> Value {
 /// twelve other shapes of `:z` beside that `:u` name `:z` too. Five shapes of
 /// `:a` beside that `:u` name `:a`. So the values the service cannot read are
 /// visited first, then the others, each group in placeholder order. Beside a
-/// null name, the others are visited in the order of [`print_order`] instead
-/// (`:a` with `{"N": "bob"}` beside `:b` with a duplicate `NS` names `:b`, as
-/// four other bodies with the set fault in `:a` do). Three
+/// null name, the others are visited in the order of [`hash_map_order`]
+/// instead (`:a` with `{"N": "bob"}` beside `:b` with a duplicate `NS` names
+/// `:b`, as four other bodies with the set fault in `:a` do). Three
 /// measured requests name another value than this order does. `:a` and `:b`
 /// with numbers that are not numbers beside `:z` with `{"X": "1"}` name `:b`.
 /// `:a` with `{"X": "1"}` beside `:b` with a null names `:b`, and `:a` with a
@@ -211,7 +211,7 @@ pub(super) fn unreadable_value_checks(
 
     // The values the service cannot read first, in placeholder order. Beside a
     // null name, the values it can read follow in the order it walks the map
-    // (see [`print_order`]); without one, in placeholder order. Measured
+    // (see [`hash_map_order`]); without one, in placeholder order. Measured
     // 2026-12-09 by a reviewer of #1617: `{"#a": null}` with `:a` `{"N":
     // "bob"}` beside `:b` `{"NS": ["1", "1"]}` names `:b`, in both value
     // orders, as do four other bodies with the set fault in `:a` and bob in
@@ -221,7 +221,7 @@ pub(super) fn unreadable_value_checks(
         .into_iter()
         .partition(|(_, value)| unreadable(value));
     let readable_entries = if null_name {
-        print_order(values)
+        hash_map_order(values)
             .into_iter()
             .filter(|(_, value)| !unreadable(value))
             .collect()
@@ -286,10 +286,10 @@ fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
 }
 
 /// The empty name refusal, naming one placeholder: the first empty or null
-/// name in the order the service walks the map ([`print_order`]: the buckets
-/// of a Java `HashMap` sized from the map, and the names of one bucket in the
-/// order written). Measured on DynamoDB, each body in both member orders
-/// (2026-12-07 to 2026-12-09, by the reviewers of #1617):
+/// name in the order the service walks the map ([`hash_map_order`]: the
+/// buckets of a Java `HashMap` sized from the map, and the names of one bucket
+/// in the order written). Measured on DynamoDB, each body in both member
+/// orders (2026-12-07 to 2026-12-09, by the reviewers of #1617):
 ///
 /// - `{"#a": null, "#b": null}`, `{"#a": null, "#b": ""}`, `{"#a": "", "#b":
 ///   null}`, `{"#z": null, "#a": null}` and `{"#b": "", "#a": null}` name
@@ -298,7 +298,7 @@ fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
 ///   depends on the member order for `#a` and `#e`, which share a bucket;
 /// - a map of 7 names with `#a` and `#z` null answers `#z`;
 /// - `{"#b": null, "#d": null}` answers `#d` in both member orders, as
-///   [`print_order`] gives.
+///   [`hash_map_order`] gives.
 ///
 /// The `MongoDB` build keeps the order written (`serde_json/preserve_order`);
 /// a build without it holds the names sorted, so the answer for `#e` written
@@ -311,7 +311,7 @@ fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
     else {
         return Ok(());
     };
-    let Some(key) = print_order(names)
+    let Some(key) = hash_map_order(names)
         .into_iter()
         .find(|(_, name)| name.is_null() || name.as_str() == Some(""))
         .map(|(key, _)| key)

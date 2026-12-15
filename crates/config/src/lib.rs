@@ -114,6 +114,12 @@ pub struct ServerConfig {
     /// not use the value, but an array or a table still stops it at startup.
     #[serde(default)]
     pub dev_allowed_hosts: Option<String>,
+    /// Run `serve` in the foreground, as `serve --foreground` does: no
+    /// daemon, logs to stderr, and a PID file only with `--write-pid-file`.
+    /// The flag turns foreground mode on whatever this says; the flag's
+    /// absence leaves the choice to this key. Default `false`.
+    #[serde(default)]
+    pub foreground: bool,
 }
 
 fn default_request_timeout_secs() -> u64 {
@@ -133,6 +139,7 @@ impl Default for ServerConfig {
             catalog_upgrade: catalog_upgrade::default_catalog_upgrade(),
             catalog_upgrade_lock_timeout: catalog_upgrade::default_catalog_upgrade_lock_timeout(),
             dev_allowed_hosts: None,
+            foreground: false,
         }
     }
 }

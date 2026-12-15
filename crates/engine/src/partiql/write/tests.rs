@@ -41,6 +41,111 @@ fn overlap_answer(sql: &str) -> Option<String> {
 }
 
 #[test]
+fn arithmetic_on_a_string_within_the_operator_count_is_translated_on_a_request_thread() {
+    // A literal, or a `?` bound to a value, that is not a number leaves the
+    // operator count unreported (see the parser's `walk`), so the statement
+    // reaches the translation past the count. The first two hold 479
+    // operators: 300 nested calls, the `+` and 178 nested calls, which the
+    // length limit holds. The third is the deepest the parser lets through:
+    // 300 nested calls, each the left operand of a `+ 1`, round the string.
+    // In the next two the innermost of those calls is a `list_append` whose
+    // first operand is the deepest literal the parser lets through, or a `?`
+    // bound to a value as deep as a request may give. The next two hold the
+    // string in 300 groups, each the left operand of a `+ 1` or the right
+    // operand of a `1 +`. The last puts an operator in a SET value before the
+    // `?` 32 deep: the parser bounds the operators of the value that holds
+    // the string on their own, and the translation of that value starts at
+    // its root. The translation refuses the string at its operator, on a
+    // thread with the 2 MiB stack of a server worker thread.
+    let calls = |n: usize| format!("{}1{}", "if_not_exists(a,".repeat(n), ")".repeat(n));
+    let beside = |string: &str| {
+        format!(
+            "UPDATE \"tbl\" SET x = {}, y = {string} + a, z = {} WHERE pk = 'p'",
+            calls(300),
+            calls(178)
+        )
+    };
+    let update = |value: &str| format!("UPDATE \"tbl\" SET y = {value} WHERE pk = 'p'");
+    let calls_before = |n: usize, inner: &str| {
+        let value = (0..n).fold(inner.to_owned(), |v, _| {
+            format!("if_not_exists(b, {v}) + 1")
+        });
+        update(&value)
+    };
+    let in_last_call = |list: &str| calls_before(299, &format!("list_append({list}, 'x' + 1) + 1"));
+    // A list and a map in turn, 32 deep, a list outermost. The literal ends in
+    // an empty map, and the value in a string.
+    let literal = (0..31).rev().fold("{}".to_owned(), |inner, depth: usize| {
+        if depth.is_multiple_of(2) {
+            format!("[{inner}]")
+        } else {
+            format!("{{'a': {inner}}}")
+        }
+    });
+    let value = (0..32)
+        .rev()
+        .fold(AttributeValue::S("x".to_owned()), |inner, depth: usize| {
+            if depth.is_multiple_of(2) {
+                AttributeValue::L(vec![inner])
+            } else {
+                AttributeValue::M([("a".to_owned(), inner)].into())
+            }
+        });
+    let deepest = calls_before(300, "'x' + 1");
+    let groups = format!("{}'x'{} + 1", "(".repeat(300), " + 1)".repeat(300));
+    let right = format!("{}'x' + 1{}", "1 + (".repeat(300), ")".repeat(300));
+    for (form, sql, params) in [
+        ("a literal", beside("'x'"), Vec::new()),
+        (
+            "a `?`",
+            beside("?"),
+            vec![AttributeValue::S("x".to_owned())],
+        ),
+        ("calls before a `+ 1`", deepest, Vec::new()),
+        ("a literal 32 deep", in_last_call(&literal), Vec::new()),
+        ("a `?` 32 deep", in_last_call("?"), vec![value.clone()]),
+        ("groups before a `+ 1`", update(&groups), Vec::new()),
+        ("groups after a `1 +`", update(&right), Vec::new()),
+        (
+            "a `?` 32 deep after an operator",
+            in_last_call("?").replace(" SET y", " SET x = a + 1, y"),
+            vec![value],
+        ),
+    ] {
+        assert!(sql.len() <= extenddb_core::partiql::parser::MAX_STATEMENT_LENGTH);
+        let answer = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let statement =
+                    extenddb_core::partiql::parser::parse_for_execute_statement(&sql, &params)
+                        .unwrap();
+                crate::partiql::check_statement(&statement, &params, &sql).unwrap();
+                let Statement::Update(update) = &statement else {
+                    panic!("expected an UPDATE");
+                };
+                let mut builder = ExprBuilder::default();
+                update
+                    .sets
+                    .iter()
+                    .try_for_each(|action| builder.operand(&action.value, &params).map(drop))
+                    .map_err(|e| e.message().to_owned())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            answer,
+            Err(
+                "Incorrect operand type for operator or function; operator or function: +, \
+                 operand type: S"
+                    .to_owned()
+            ),
+            "{form}"
+        );
+    }
+}
+
+#[test]
 fn a_deep_write_condition_is_written_for_the_classic_parser() {
     let condition_of = |sql: &str| match extenddb_core::partiql::parse(sql).unwrap() {
         Statement::Update(update) => update.where_clause.unwrap(),

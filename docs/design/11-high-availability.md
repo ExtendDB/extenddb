@@ -198,13 +198,13 @@ backend = "postgres"
 
 [storage.postgres]
 # Primary connection (writes + strongly consistent reads)
-primary = "postgresql://primary:5432/extenddb"
+primary = "postgresql://extenddb@primary:5432/extenddb"
 
 # Replica connections (eventually consistent reads)
 # If empty, all reads go to primary (Model 2 behavior)
 replicas = [
-    "postgresql://replica1:5432/extenddb",
-    "postgresql://replica2:5432/extenddb",
+    "postgresql://extenddb@replica1:5432/extenddb",
+    "postgresql://extenddb@replica2:5432/extenddb",
 ]
 ```
 
@@ -265,6 +265,15 @@ The `extenddb.toml` configuration accepts `pool_size` per connection target. The
 - No benefit over Model 3 where the catalog handles write routing.
 
 ## 8. Storage Adapter Interface Changes
+
+Status (2026-10-25): the plumbing in 8.1 and 8.2 landed with a different shape.
+`DataEngine::get_item`, `query` and `scan` take `extenddb_storage::ReadOptions
+{ consistent_read }` as their last parameter, a `#[non_exhaustive]` struct
+with `new` and `Default`, in place of the bare `bool` and the
+`ConsistencyLevel` enum below (ADR-0024). The `ReadOptions` documentation in
+`crates/storage/src/lib.rs` lists the value the engine passes on each read.
+The text below is the proposal as written; 8.2.1 through 8.3
+and Stage 2 onward build on the landed shape.
 
 ### 8.1 ConsistencyLevel Parameter
 
@@ -404,6 +413,10 @@ This avoids adding yet another trait that every storage backend must implement. 
 ## 9. Staged Implementation Plan
 
 ### Stage 1: Consistency Parameter Plumbing (No Behavioral Change)
+
+Status (2026-10-25): done, as `ReadOptions` rather than a bare `bool` and
+without the `ConsistencyLevel` enum (section 8 status note, ADR-0024). All
+four in-tree backends accept the parameter; none routes on it.
 
 **Deliverable:** Add `consistent_read: bool` parameter to `get_item`, `query`, and `scan` in the `DataEngine` trait. Thread it from the engine layer call sites. The PostgreSQL backend accepts the parameter but ignores it (all reads go to the single connection). All existing tests pass unchanged.
 

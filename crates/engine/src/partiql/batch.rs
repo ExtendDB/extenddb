@@ -34,6 +34,7 @@ use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{FromSource, Projection, SelectStatement};
 use extenddb_core::partiql::parser::parse_for_execute_statement;
 use extenddb_core::types::{Item, TableKeyInfo, item_size_bytes};
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use super::authorize::{Gate, Surface};
@@ -363,9 +364,20 @@ async fn check_read(
                     }
                 }
                 None => {
-                    return untranslated(DynamoDbError::ValidationException(
-                        "The table does not have the specified index".to_owned(),
-                    ));
+                    let missing = StorageError::IndexNotFound(index_name.clone());
+                    return untranslated(
+                        match crate::index_helpers::unresolved_index_error(ctx, key_info, missing)
+                            .await
+                        {
+                            StorageError::IndexNotFound(_) => DynamoDbError::ValidationException(
+                                "The table does not have the specified index".to_owned(),
+                            ),
+                            StorageError::TableNotFound(_) => {
+                                DynamoDbError::ResourceNotFoundException(String::new())
+                            }
+                            e => return Err(storage_err_to_dynamo(e)),
+                        },
+                    );
                 }
             }
         }
@@ -487,10 +499,13 @@ fn is_charged_failure(error: &DynamoDbError) -> bool {
     }
 }
 
-/// The refusals of an update that the stored item cannot take.
-const UPDATE_FAILURES: [&str; 2] = [
+/// The refusals of an update that the stored item cannot take (measured
+/// 2026-11-05, and 2026-11-19 and 2026-11-20 for an attribute the item does
+/// not have or a list index past the end of a list it has).
+const UPDATE_FAILURES: [&str; 3] = [
     "An operand in the update expression has an incorrect data type",
     "The document path provided in the update expression is invalid for update",
+    "The provided expression refers to an attribute that does not exist in the item",
 ];
 
 /// The write units a failed write is charged: those of the item stored under
@@ -506,9 +521,11 @@ async fn failed_write_units(
         tracing::error!(internal_error = %e, "failed to read a translated PartiQL key");
         DynamoDbError::InternalServerError("Internal server error".to_owned())
     })?;
+    // The charge is sized from the item the failed write ran against, so the
+    // read reflects every acknowledged write.
     let stored = ctx
         .storage
-        .get_item(key_info, &key)
+        .get_item(key_info, &key, ReadOptions::new(true))
         .await
         .map_err(storage_err_to_dynamo)?;
     Ok(capacity_helpers::write_capacity_units(
@@ -723,6 +740,10 @@ mod tests {
             ),
             DynamoDbError::ValidationException(UPDATE_FAILURES[0].to_owned()),
             DynamoDbError::ValidationException(UPDATE_FAILURES[1].to_owned()),
+            DynamoDbError::ValidationException(
+                "The provided expression refers to an attribute that does not exist in the item"
+                    .to_owned(),
+            ),
         ] {
             assert!(is_charged_failure(&error), "{error:?}");
         }

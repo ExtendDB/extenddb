@@ -6,11 +6,13 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::expression::PathElement;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, tokenize_for};
+use extenddb_core::expression::{deep_path_roots, expression_paths, refuse_read_path_into_key};
 use extenddb_core::types::{
     IndexType, KeyType, QueryOutput, Select, TableKeyInfo, VECTOR_INDEX_QUERY_NOT_SUPPORTED,
 };
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use crate::OperationContext;
@@ -18,7 +20,7 @@ use crate::capacity_helpers;
 use crate::create_table::storage_err_to_dynamo;
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
-    unresolved_index_error, validate_query_select_index_support,
+    index_read_result, unresolved_index_error, validate_query_select_index_support,
 };
 use crate::legacy_filter::{
     desugar_key_conditions, reject_empty_key_values, reject_query_filter_on_key,
@@ -58,22 +60,14 @@ pub async fn handle_query(
         key_condition_expression,
         extra_proj_names,
         compiled_projection,
+        projection_roots,
     } = request_checks::check_request(body, &ctx.limits)?;
 
     // P118: Fetch key_info first so we can use table_id for index lookup.
-    // The checks above run ahead of the lookup, but the filter check skips an
-    // empty FilterExpression. On a table that does not exist, Amazon DynamoDB
-    // answers an empty filter with the empty-expression error (measured
-    // 2026-12-03), which the tokenizer gives.
-    let key_info = match ctx.table_key_info(&input.table_name).await {
-        Ok(key_info) => key_info,
-        Err(err) => {
-            if input.filter_expression.as_deref() == Some("") {
-                tokenize_for("", ctx.limits.max_expression_tokens, ExpressionKind::Filter)?;
-            }
-            return Err(storage_err_to_dynamo(err));
-        }
-    };
+    let key_info = ctx
+        .table_key_info(&input.table_name)
+        .await
+        .map_err(storage_err_to_dynamo)?;
 
     // GSI/LSI: resolve index metadata if querying a secondary index.
     // Uses table_id from pre-fetched key_info to skip redundant table lookup (P118 #4).
@@ -95,7 +89,9 @@ pub async fn handle_query(
                 Err(err @ StorageError::IndexNotFound(_)) => {
                     match classify_unresolved_index_read(ctx, &key_info, idx_name).await? {
                         VectorIndexReadRefusal::NotFound => {
-                            return Err(unresolved_index_error(ctx, &key_info, err).await);
+                            return Err(storage_err_to_dynamo(
+                                unresolved_index_error(ctx, &key_info, err).await,
+                            ));
                         }
                         // Query refuses a backfilling vector index with the same
                         // message as an active one (measured 2026-08-20; Scan
@@ -369,6 +365,17 @@ pub async fn handle_query(
         )?;
     }
 
+    // A projection path into a key attribute of the table or of the index
+    // queried, then a filter path into a key of the table that the index
+    // queried does not have, after the key condition value types and before
+    // the key value sizes (measured 2026-12-12). DynamoDB refuses a filter on
+    // a key of the table or index queried with another message.
+    refuse_read_path_into_key(&projection_roots, &query_key_info, false)?;
+    if let Some(ref filter) = filter {
+        let roots = deep_path_roots(expression_paths(filter), &maps)?;
+        refuse_read_path_into_key(&roots, &query_key_info, true)?;
+    }
+
     // Refuse key values over the key size limits (hash 2048 bytes, all range
     // values together 1024 bytes) before any storage read. Order measured
     // 2026-10-23 with a 2049-byte hash value plus one other fault: a missing
@@ -422,12 +429,14 @@ pub async fn handle_query(
         index_proj,
         base_key_schema: &key_info.key_schema,
     };
+    let strongly_consistent = input.consistent_read == Some(true);
+    let read_opts = ReadOptions::new(strongly_consistent);
     let page = read_page(
         input.limit,
         input.exclusive_start_key.as_ref(),
         &post,
         |cursor, count| {
-            ctx.storage.query(
+            let read = ctx.storage.query_rows(
                 &query_key_info,
                 &key_condition,
                 &combined_maps,
@@ -435,7 +444,10 @@ pub async fn handle_query(
                 Some(count),
                 cursor,
                 input.index_name.as_deref(),
-            )
+                read_opts,
+            );
+            let key_info = &key_info;
+            Box::pin(async move { index_read_result(ctx, key_info, read.await).await })
         },
     )
     .await?;
@@ -459,7 +471,6 @@ pub async fn handle_query(
 
     // Capacity metering: RCU based on the pre-projection size of the evaluated items.
     let pre_projection_bytes = page.evaluated_bytes;
-    let strongly_consistent = input.consistent_read == Some(true);
     let rcu = capacity_helpers::read_capacity_units(pre_projection_bytes, strongly_consistent);
 
     let output = QueryOutput {

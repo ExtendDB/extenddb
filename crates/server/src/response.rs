@@ -55,10 +55,11 @@ pub(crate) fn error_response_with_status(
     request_id: &str,
     status: StatusCode,
 ) -> Response {
-    // The body (`__type`, then `CancellationReasons` or `Item`, then the
-    // message) is written by the shared `error_document` helper so the wire
-    // body and the in-process body come from the same code; this transport adds
-    // the HTTP status and headers.
+    // The body (`__type`, then `CancellationReasons`, `Item` or
+    // `ThrottlingReasons`, then the message, then the `throttlingReasons` of a
+    // `ThrottlingException`) is written by the shared `error_document` helper
+    // so the wire body and the in-process body come from the same code; this
+    // transport adds the HTTP status and headers.
     let body_bytes = error_document(error);
     let crc = crc32fast::hash(&body_bytes);
 
@@ -96,6 +97,10 @@ pub(crate) fn record_error_metrics(
 ) {
     match error {
         DynamoDbError::InternalServerError(_) | DynamoDbError::ServiceUnavailable(_) => {
+            metrics.record_system_error(account_id, table_name, operation);
+        }
+        // HTTP 500 like InternalServerError (M-2 counts a 5xx as a system error).
+        DynamoDbError::InternalFailure => {
             metrics.record_system_error(account_id, table_name, operation);
         }
         DynamoDbError::ConditionalCheckFailedException(..) => {
@@ -176,6 +181,7 @@ mod tests {
         let cases = [
             (DynamoDbError::ServiceUnavailable(String::new()), 1, 0),
             (DynamoDbError::InternalServerError(String::new()), 1, 0),
+            (DynamoDbError::InternalFailure, 1, 0),
             (DynamoDbError::ValidationException(String::new()), 0, 1),
             (DynamoDbError::AccessDeniedException(String::new()), 0, 1),
         ];
