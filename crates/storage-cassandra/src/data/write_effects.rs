@@ -148,9 +148,10 @@ impl CassandraEngine {
 
     /// Run a claimed write: `base` and `effects` at `timestamp`. The batches
     /// leave the claim columns alone, and the caller releases the claim
-    /// through Paxos after the last of them (`HeldTtlClaim`): a null written
-    /// at the microsecond application clock could sit above the next writer's
-    /// claim, which Paxos stamps at millisecond precision, and hide it.
+    /// through Paxos after the last of them (`release_taken_ttl_claim`): a
+    /// null written at the microsecond application clock could sit above the
+    /// next writer's claim, which Paxos stamps at millisecond precision, and
+    /// hide it.
     ///
     /// Within [`BATCH_BUDGET_BYTES`] this is one batch, the base row first, so
     /// the write applies whole or not at all. Past the budget the base row
