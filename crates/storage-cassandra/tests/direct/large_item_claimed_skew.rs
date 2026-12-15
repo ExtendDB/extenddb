@@ -77,22 +77,26 @@ async fn table(
     }
 }
 
-/// Put an item of `size` bytes, delete it, then write the key again with
-/// `then`, each from a host whose clock leads the nodes' by its lead.
-/// Answers each round in which the delete did not return the item, or the
-/// last write did not answer 200, or GetItem did not return it.
-async fn after_a_delete(size: usize, hash_only: bool, leads: Leads, then: Then) -> Vec<String> {
+/// Put an item of `size` bytes on `key_info`'s table, delete it, then write
+/// the key again with `then`, each from a host whose clock leads the nodes'
+/// by its lead. Answers each round in which the delete did not return the
+/// item, or the last write did not answer 200, or GetItem did not return it.
+async fn after_a_delete(
+    engine: &CassandraEngine,
+    key_info: &TableKeyInfo,
+    size: usize,
+    hash_only: bool,
+    leads: Leads,
+    then: Then,
+) -> Vec<String> {
     let shape = ttl_stream();
-    let engine = setup_engine().await;
-    let name = format!("ClaimedSkew{size}{}", if hash_only { "H" } else { "S" });
-    let (key_info, _guard) = table(&engine, &name, shape, hash_only).await;
     let maps = ExpressionMaps::default();
     let capture = stream_capture(shape);
     let expiry = future_expiry();
     let account = key_info.account_id.clone();
     let mut failures = Vec::new();
     for round in 0..ROUNDS {
-        let mut item = sized_item("p1", size, None, None, Some(&expiry));
+        let mut item = sized_item(&format!("p{size}"), size, None, None, Some(&expiry));
         if hash_only {
             item.remove("sk");
         }
@@ -105,19 +109,12 @@ async fn after_a_delete(size: usize, hash_only: bool, leads: Leads, then: Then) 
 
         lead_update_item_timestamps(&account, leads.write);
         engine
-            .put_item(
-                &key_info,
-                item.clone(),
-                false,
-                None,
-                &maps,
-                capture.as_ref(),
-            )
+            .put_item(key_info, item.clone(), false, None, &maps, capture.as_ref())
             .await
             .unwrap();
         lead_update_item_timestamps(&account, leads.delete);
         let deleted = engine
-            .delete_item(&key_info, &key, true, None, &maps, capture.as_ref())
+            .delete_item(key_info, &key, true, None, &maps, capture.as_ref())
             .await;
         if !matches!(&deleted, Ok(Some(_))) {
             failures.push(format!("round {round}: the delete answered {deleted:?}"));
@@ -126,19 +123,12 @@ async fn after_a_delete(size: usize, hash_only: bool, leads: Leads, then: Then) 
         lead_update_item_timestamps(&account, leads.then);
         let written = match then {
             Then::PutItem => engine
-                .put_item(
-                    &key_info,
-                    next.clone(),
-                    false,
-                    None,
-                    &maps,
-                    capture.as_ref(),
-                )
+                .put_item(key_info, next.clone(), false, None, &maps, capture.as_ref())
                 .await
                 .map(drop),
             Then::TransactWriteItems => {
                 let ops = [TransactWriteOp::Put {
-                    key_info: &key_info,
+                    key_info,
                     item: &next,
                     condition: None,
                     maps: &maps,
@@ -148,7 +138,7 @@ async fn after_a_delete(size: usize, hash_only: bool, leads: Leads, then: Then) 
                 engine.transact_write_items(&ops, None).await.map(drop)
             }
         };
-        let stored = engine.get_item(&key_info, &key).await.unwrap();
+        let stored = engine.get_item(key_info, &key).await.unwrap();
         if written.is_err() || stored.as_ref() != Some(&next) {
             failures.push(format!(
                 "round {round}: {then:?} answered {written:?}, GetItem found {:?}",
@@ -156,7 +146,7 @@ async fn after_a_delete(size: usize, hash_only: bool, leads: Leads, then: Then) 
             ));
         }
         let _ = engine
-            .delete_item(&key_info, &key, false, None, &maps, capture.as_ref())
+            .delete_item(key_info, &key, false, None, &maps, capture.as_ref())
             .await;
     }
     clear_update_item_losses(&account);
@@ -168,8 +158,11 @@ async fn after_a_delete(size: usize, hash_only: bool, leads: Leads, then: Then) 
 async fn the_last_write_is_kept(leads: Leads, then: Then) {
     let mut failures = Vec::new();
     for hash_only in [false, true] {
+        let engine = setup_engine().await;
+        let name = format!("ClaimedSkew{}", if hash_only { "H" } else { "S" });
+        let (key_info, _guard) = table(&engine, &name, ttl_stream(), hash_only).await;
         for size in SIZES {
-            for failure in after_a_delete(size, hash_only, leads, then).await {
+            for failure in after_a_delete(&engine, &key_info, size, hash_only, leads, then).await {
                 failures.push(format!(
                     "{size} bytes, hash key only {hash_only}: {failure}"
                 ));
@@ -252,8 +245,8 @@ async fn test_a_transaction_right_after_a_claimed_delete_stamped_50_ms_ahead_app
     .await;
 }
 
-/// The rows a CQL read of the base table finds for `p1`.
-async fn rows_on_the_key(engine: &CassandraEngine, key_info: &TableKeyInfo) -> usize {
+/// The rows a CQL read of the base table finds for `pk`.
+async fn rows_on_the_key(engine: &CassandraEngine, key_info: &TableKeyInfo, pk: &str) -> usize {
     let table = format!(
         "{}.items_{}",
         keyspace(key_info),
@@ -261,7 +254,7 @@ async fn rows_on_the_key(engine: &CassandraEngine, key_info: &TableKeyInfo) -> u
     );
     engine
         .session_arc()
-        .query(format!("SELECT pk FROM {table} WHERE pk = 'p1'"))
+        .query(format!("SELECT pk FROM {table} WHERE pk = '{pk}'"))
         .await
         .unwrap()
         .response_body()
@@ -288,15 +281,15 @@ async fn test_a_claimed_delete_on_a_hash_key_table_leaves_no_row() {
                 ..ttl_stream()
             };
             let mut left = Vec::new();
+            let engine = setup_engine().await;
+            let (key_info, _guard) = create_hash_only(&engine, "ClaimedHashRow", shape).await;
+            let maps = ExpressionMaps::default();
+            let capture = stream_capture(shape);
+            let expiry = future_expiry();
             for size in SIZES {
                 for lead in [0, 50_000, -50_000] {
-                    let engine = setup_engine().await;
-                    let name = format!("ClaimedHashRow{size}x{}", lead / 1_000 + 100);
-                    let (key_info, _guard) = create_hash_only(&engine, &name, shape).await;
-                    let maps = ExpressionMaps::default();
-                    let capture = stream_capture(shape);
-                    let expiry = future_expiry();
-                    let mut item = sized_item("p1", size, Some("g1"), None, Some(&expiry));
+                    let pk = format!("p{size}x{}", lead / 1_000 + 100);
+                    let mut item = sized_item(&pk, size, Some("g1"), None, Some(&expiry));
                     item.remove("sk");
                     engine
                         .put_item(
@@ -326,7 +319,7 @@ async fn test_a_claimed_delete_on_a_hash_key_table_leaves_no_row() {
                         deleted.is_some(),
                         "{size} bytes, lead {lead} us: the delete"
                     );
-                    let rows = rows_on_the_key(&engine, &key_info).await;
+                    let rows = rows_on_the_key(&engine, &key_info, &pk).await;
                     if rows != 0 {
                         left.push(format!("{size} bytes, lead {lead} us: {rows} rows"));
                     }
