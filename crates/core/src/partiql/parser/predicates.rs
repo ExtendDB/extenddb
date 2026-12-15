@@ -5,9 +5,40 @@
 //! `LIKE` and their `NOT` forms, and `IS`; and what may follow a predicate.
 
 use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser};
-use crate::partiql::ast::{CompareOp, Operand, TypeName, WhereExpr};
-use crate::partiql::lexer::{TokenKind, WordClass, is_function_keyword, word_class};
+use crate::partiql::ast::{CompareOp, Operand, Path, PathStep, TypeName, WhereExpr};
+use crate::partiql::lexer::{Token, TokenKind, WordClass, is_function_keyword, word_class};
+use crate::partiql::operand_types::ordering_fault;
 use crate::types::AttributeValue;
+
+/// For each token, whether it opens a bracket, a brace, a parenthesis or a
+/// bag that holds a comma of its own, outside any of them inside it. One pass
+/// over the statement decides it for every group, so the parse of nested
+/// groups stays linear in their depth.
+pub(super) fn lists(tokens: &[Token]) -> Vec<bool> {
+    let mut lists = vec![false; tokens.len()];
+    let mut open = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::LBrace
+            | TokenKind::LDoubleAngle => open.push(i),
+            TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::RDoubleAngle => {
+                open.pop();
+            }
+            TokenKind::Comma => {
+                if let Some(&at) = open.last() {
+                    lists[at] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    lists
+}
 
 impl Parser {
     /// `<operand> NOT IN ...` and `NOT BETWEEN ...`, with the current token on
@@ -48,7 +79,71 @@ impl Parser {
             "BETWEEN" => self.between(left)?,
             _ => self.like(left)?,
         };
+        self.refuse_repeated_first_operand(&predicate);
         self.after_predicate(WhereExpr::Not(Box::new(predicate)))
+    }
+
+    /// Keep the refusal of a comparison, `IN`, `BETWEEN` (with or without
+    /// `NOT`) or `contains`, `begins_with` and `attribute_type` whose first
+    /// operand is a path that is repeated among the other operands. Measured
+    /// on DynamoDB 2026-12-01 for `=`, `IN` and `BETWEEN` on a name (`a =
+    /// @a`, `@pk = @pk`, `a IN <<a>>`, `pk IN [@pk]`, `a IN (@a, 2)`, `a
+    /// BETWEEN @a AND 2`; `@` reads as the name) and 2026-12-07 for `<>`,
+    /// `<`, `>=`, `NOT IN`, `NOT BETWEEN` and the nested paths `a.b` and
+    /// `a[0]`, in every statement kind, and 2026-12-08 for every operator
+    /// name below and for the three functions. The text is the one the
+    /// service gives for search filters, without a prefix. The path is
+    /// printed as `[a]`, `[a, b]` or `[a, [0]]`. The operator is named `<>`
+    /// for `<>` and `!=`, `<=`, `>`, `IN` for `NOT IN`, `BETWEEN` for `NOT
+    /// BETWEEN`, and the function's own name.
+    ///
+    /// The first fault in the statement is the one reported: a refusal of an
+    /// ordering operand (see [`ordering_fault`]) in this predicate or an
+    /// earlier one replaces the repeat, and a repeat written first replaces
+    /// the operand refusals after it (measured 2026-12-08).
+    pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
+        if !self.in_where || self.found.distinct_operand.is_some() {
+            return;
+        }
+        let types = |index: usize| self.parameter_types.get(index).copied().flatten();
+        if ordering_fault(expr, &types) {
+            self.found.ordering_fault_first = true;
+        }
+        if self.found.ordering_fault_first {
+            return;
+        }
+        let (operator, first, repeated): (&str, &Operand, bool) = match expr {
+            WhereExpr::Compare(first, op, other) => {
+                let symbol = match op {
+                    CompareOp::Eq => "=",
+                    CompareOp::Ne => "<>",
+                    CompareOp::Lt => "<",
+                    CompareOp::Le => "<=",
+                    CompareOp::Gt => ">",
+                    CompareOp::Ge => ">=",
+                };
+                (symbol, first, other == first)
+            }
+            WhereExpr::In(first, items) => ("IN", first, items.iter().any(|o| o == first)),
+            WhereExpr::Between(first, low, high) => (
+                "BETWEEN",
+                first,
+                [low, high].into_iter().any(|o| o == first),
+            ),
+            WhereExpr::BeginsWith(first, other) => ("begins_with", first, other == first),
+            WhereExpr::Contains(first, other) => ("contains", first, other == first),
+            WhereExpr::AttributeType(first, other) => ("attribute_type", first, other == first),
+            _ => return,
+        };
+        // Only a name repeats: a literal or a call is not compared.
+        if let Operand::Path(path) = first
+            && repeated
+        {
+            self.found.distinct_operand = Some(crate::expression::distinct_first_operand_text(
+                operator,
+                &printed_path(path),
+            ));
+        }
     }
 
     /// The rest of `<operand> BETWEEN <low> AND <high>` after BETWEEN
@@ -250,28 +345,7 @@ impl Parser {
     /// Whether the parentheses opening at the current token hold a comma of
     /// their own, outside any bracket, brace or parenthesis inside them.
     pub(super) fn list_in_parentheses_ahead(&self) -> bool {
-        let mut depth = 0usize;
-        for token in &self.tokens[self.pos..] {
-            match token.kind {
-                TokenKind::LParen
-                | TokenKind::LBracket
-                | TokenKind::LBrace
-                | TokenKind::LDoubleAngle => depth += 1,
-                TokenKind::RParen
-                | TokenKind::RBracket
-                | TokenKind::RBrace
-                | TokenKind::RDoubleAngle => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return false;
-                    }
-                }
-                TokenKind::Comma if depth == 1 => return true,
-                TokenKind::Eof => return false,
-                _ => {}
-            }
-        }
-        false
+        self.lists[self.pos]
     }
 
     /// A list literal written in parentheses, at `path` inside the value
@@ -421,3 +495,16 @@ impl Parser {
 
 #[cfg(test)]
 mod tests;
+
+/// A path as the service prints it in the refusal of a repeated first
+/// operand: `[a]`, `[a, b]`, `[a, [0]]`.
+fn printed_path(path: &Path) -> String {
+    let mut parts = vec![path.root.clone()];
+    for step in &path.steps {
+        parts.push(match step {
+            PathStep::Attribute(name) => name.clone(),
+            PathStep::Index(i) => format!("[{i}]"),
+        });
+    }
+    format!("[{}]", parts.join(", "))
+}

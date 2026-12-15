@@ -7,47 +7,102 @@
 //! inputs, dispatches operations by name, and translates storage errors into
 //! `DynamoDB`-format error responses.
 
+mod attribute_updates;
+// The store-backed backup subsystem depends on an S3/filesystem store,
+// networking and background threads that have no wasm32 target, so it is
+// compiled only off wasm, and there only with the `backup` feature (on by
+// default). On wasm32 `dispatch` refuses its four operations with a
+// ValidationException. A native build without the feature does not know
+// them (`is_known_operation`) and answers them with an
+// UnknownOperationException whose message names the feature. It compiles
+// `backup_off` instead, whose `BackupRuntime` holds no store, so
+// `OperationContext::backup` has the same type name and constructor with
+// the feature on or off.
+// `backup_requests` holds the backup and point-in-time recovery requests
+// that read no store, and compiles on both targets with or without the
+// feature.
+#[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
 mod backup;
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+mod backup_off;
+#[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
 pub use backup::{
     BackupRuntime, ConfiguredStore, HeldClaim, JobSettings, KillPoint, LOCAL_CHECK_TIMEOUT,
     OTHER_STORE, RESTORE_REGISTRATION_TIMEOUT, S3_CHECK_TIMEOUT, STORE_IDENTITY_KEY, Spool,
     StoreFence, StoreHealth, StoreHealthReport, StoreIdentityFile, StoreProblem, TARGET_NOT_EMPTY,
-    check_configured_store, check_configured_store_read_only, maintenance, migrate_legacy,
-    read_identity_bounded, reconciler, refuse_point_in_time_recovery, store_identity,
+    check_configured_store, check_configured_store_read_only, check_restore_override_kinds,
+    maintenance, migrate_legacy, read_identity_bounded, reconciler, store_identity,
     store_maintenance, sync,
 };
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+pub use backup_off::BackupRuntime;
+mod backup_requests;
+pub use backup_requests::{check_restore_table_name, refuse_point_in_time_recovery};
 mod batch_get_item;
 mod batch_write_item;
 pub mod capacity_helpers;
 mod create_table;
+mod decimal_digits;
 mod delete_item;
 mod delete_table;
 mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+// The export file writer of `import_export`'s file I/O, which the WebAssembly
+// build does not compile.
+#[cfg(not(target_arch = "wasm32"))]
+mod export_file;
 mod expression_helpers;
 mod get_item;
+mod gsi_create_keys;
 mod gsi_updates;
 mod import_export;
+// The filesystem helpers of import/export; the WebAssembly build has no
+// filesystem, and `import_export` keeps its file I/O off that target.
+#[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
 mod index_helpers;
+#[cfg(test)]
+mod index_read_stale_key_info_tests;
 mod int32_member;
 mod item_authorizer;
 mod legacy_filter;
 mod list_tables;
+mod nested_enums;
 #[cfg(feature = "partiql")]
 mod partiql;
+mod per_table_capacity;
+mod pre_dispatch;
+#[cfg(test)]
+mod test_context;
+pub use pre_dispatch::{KnownOperation, ParsedRequest, check_operation, parse_request};
+// `private_fs` creates the private directories the filesystem-backed
+// import/export use; it has no wasm32 consumer and uses unix/windows file
+// APIs, so it is compiled only off wasm.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod private_fs;
 mod put_item;
 mod query;
+#[cfg(test)]
+mod query_key_size_tests;
+pub mod query_key_values;
 mod read_helpers;
+// The tests use the backup module's storage double, which compiles only
+// with the `backup` feature.
+#[cfg(all(test, feature = "backup", not(target_arch = "wasm32")))]
+mod read_options_tests;
 mod request_limits;
 mod scan;
 mod search_vectors;
+mod search_vectors_extended;
+mod search_vectors_params;
 mod start_key;
 pub mod stream_capture;
 mod streams;
+mod streams_iterator_params;
+mod table_lifecycle;
+mod table_limits;
 mod tagging;
 mod transact_get_items;
 mod transact_write_helpers;
@@ -70,14 +125,19 @@ pub use describe_endpoints::handle_describe_endpoints;
 pub use describe_limits::handle_describe_limits;
 pub use describe_table::handle_describe_table;
 pub use get_item::handle_get_item;
-pub use import_export::{handle_export_table, handle_import_table};
+pub use import_export::{check_import_table_name, handle_export_table, handle_import_table};
 pub use item_authorizer::{ItemAccess, ItemAuthorization, ItemAuthorizer};
 pub use list_tables::handle_list_tables;
 pub use put_item::handle_put_item;
-pub use query::handle_query;
+pub use query::{handle_query, refuse_duplicate_key_condition};
 pub use request_limits::check_request_item_counts;
 pub use scan::handle_scan;
-pub use search_vectors::handle_search_vectors;
+pub use search_vectors::{
+    CheckedSearchVectors, check_search_vectors_request, handle_checked_search_vectors,
+    handle_search_vectors, search_vectors_lacks_required_member,
+};
+#[cfg(all(feature = "search-inequality-filters", not(target_arch = "wasm32")))]
+pub use search_vectors_extended::{install_search_filter_settings, search_filter_settings_changed};
 pub use streams::{SHARD_ITERATOR_EXPIRED_MESSAGE, ShardIteratorClass, classify_shard_iterator};
 pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
@@ -101,7 +161,16 @@ use extenddb_core::types::TableKeyInfo;
 ///
 /// Real `DynamoDB` validates the operation name before checking authentication.
 /// An unknown operation with no auth headers returns `UnknownOperationException`,
-/// not `MissingAuthenticationToken`. The server layer calls this before auth.
+/// not `MissingAuthenticationToken`. `check_operation` applies this check:
+/// the server calls it before auth, and `parse_request` calls it first.
+/// The PartiQL operations are known only with the `partiql` feature.
+/// `CreateBackup`, `DescribeBackup`, `DeleteBackup` and
+/// `RestoreTableFromBackup` are known with the `backup` feature, and on
+/// wasm32 whatever the feature. On wasm32 [`dispatch`] refuses them with a
+/// `ValidationException`. A native build without `backup` does not know them,
+/// and [`dispatch`] answers them with an `UnknownOperationException` whose
+/// message names the feature. Every other unknown operation's
+/// `UnknownOperationException` has no message.
 #[must_use]
 pub fn is_known_operation(operation: &str) -> bool {
     matches!(
@@ -135,15 +204,60 @@ pub fn is_known_operation(operation: &str) -> bool {
             | "GetRecords"
             | "ImportTable"
             | "ExportTableToPointInTime"
-            | "CreateBackup"
-            | "DescribeBackup"
             | "ListBackups"
-            | "DeleteBackup"
-            | "RestoreTableFromBackup"
             | "DescribeContinuousBackups"
             | "UpdateContinuousBackups"
             | "RestoreTableToPointInTime"
-    ) || is_known_partiql_operation(operation)
+    ) || is_known_store_backed_backup_operation(operation)
+        || is_known_partiql_operation(operation)
+}
+
+/// The four store-backed backup operations, which the `backup` module serves.
+fn is_store_backed_backup_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "CreateBackup" | "DescribeBackup" | "DeleteBackup" | "RestoreTableFromBackup"
+    )
+}
+
+/// The store-backed backup operations, known with the `backup` feature, and
+/// on wasm32 whatever the feature: the wasm32 build refuses them in
+/// `dispatch` with a `ValidationException` that names wasm32.
+#[cfg(any(feature = "backup", target_arch = "wasm32"))]
+fn is_known_store_backed_backup_operation(operation: &str) -> bool {
+    is_store_backed_backup_operation(operation)
+}
+
+/// A native build without the `backup` feature does not know the
+/// store-backed backup operations, as a build without `partiql` does not know
+/// the PartiQL operations: `check_operation` and `dispatch` answer them with
+/// [`unknown_operation_error`].
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+fn is_known_store_backed_backup_operation(_operation: &str) -> bool {
+    false
+}
+
+/// The `UnknownOperationException` that `check_operation` and `dispatch`
+/// answer an operation with when [`is_known_operation`] does not know it.
+/// A store-backed backup operation gets the message of
+/// [`backup_feature_off_message`], which names the `backup` feature; every
+/// other operation gets no message.
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+pub(crate) fn unknown_operation_error(operation: &str) -> DynamoDbError {
+    let message = if is_store_backed_backup_operation(operation) {
+        backup_feature_off_message(operation)
+    } else {
+        String::new()
+    };
+    DynamoDbError::UnknownOperationException(message)
+}
+
+/// The `UnknownOperationException` that `check_operation` and `dispatch`
+/// answer an operation with when [`is_known_operation`] does not know it. It
+/// has no message.
+#[cfg(any(feature = "backup", target_arch = "wasm32"))]
+pub(crate) fn unknown_operation_error(_operation: &str) -> DynamoDbError {
+    DynamoDbError::UnknownOperationException(String::new())
 }
 
 /// PartiQL operations, known only when the `partiql` feature is on. With the
@@ -210,7 +324,8 @@ pub(crate) fn require_stream_enabled_member(body: &serde_json::Value) -> Result<
 ///
 /// Enum validation errors (produced by custom Deserialize impls) contain
 /// "validation error detected" and should be returned as `ValidationException`.
-/// All other deserialization failures are `SerializationException`.
+/// All other deserialization failures are `SerializationException` (see
+/// [`serialization_exception`]).
 pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     let msg = e.to_string();
     if msg.contains("validation error detected")
@@ -226,8 +341,20 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     {
         DynamoDbError::ValidationException(msg)
     } else {
+        serialization_exception(msg)
+    }
+}
+
+/// The `SerializationException` for a deserializer's text. The text of a `B`
+/// value that does not decode is the service's own and goes out as it is, an
+/// empty one as no message (see `extenddb_core::types::decode_base64`). Any
+/// other text follows the service's prefix.
+pub(crate) fn serialization_exception(msg: String) -> DynamoDbError {
+    if extenddb_core::types::is_base64_refusal(&msg) {
+        DynamoDbError::SerializationException(msg)
+    } else {
         DynamoDbError::SerializationException(format!(
-            "Start of structure or map found where not expected: {e}"
+            "Start of structure or map found where not expected: {msg}"
         ))
     }
 }
@@ -276,8 +403,20 @@ pub(crate) fn validate_enum_fields(
     body: &serde_json::Value,
     fields: &[EnumField<'_>],
 ) -> Result<(), DynamoDbError> {
-    let Some(obj) = body.as_object() else {
+    let errors = enum_clauses(body, fields);
+    if errors.is_empty() {
         return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(
+        extenddb_core::error::validation_errors_detected(&errors),
+    ))
+}
+
+/// The violation clauses of [`validate_enum_fields`], in the order of
+/// `fields`, for a caller that joins them with the clauses of other members.
+pub(crate) fn enum_clauses(body: &serde_json::Value, fields: &[EnumField<'_>]) -> Vec<String> {
+    let Some(obj) = body.as_object() else {
+        return Vec::new();
     };
     let mut errors: Vec<String> = Vec::new();
     for field in fields {
@@ -287,24 +426,20 @@ pub(crate) fn validate_enum_fields(
         {
             errors.push(match field.clause {
                 EnumClause::Named(api_name) => format!(
-                    "Value '{s}' at '{api_name}' failed to satisfy constraint: \
-                         Member must satisfy enum value set: [{}]",
-                    field.valid.join(", ")
+                    "Value '{s}' at '{api_name}' failed to satisfy constraint: {}",
+                    enum_constraint(field.valid)
                 ),
                 EnumClause::Bare(clause) => clause.to_owned(),
             });
         }
     }
-    if errors.is_empty() {
-        return Ok(());
-    }
-    let count = errors.len();
-    let msg = format!(
-        "{count} validation error{} detected: {}",
-        if count == 1 { "" } else { "s" },
-        errors.join("; ")
-    );
-    Err(DynamoDbError::ValidationException(msg))
+    errors
+}
+
+/// The constraint a value outside the enum `valid` fails, as the service
+/// words it.
+pub(crate) fn enum_constraint(valid: &[&str]) -> String {
+    format!("Member must satisfy enum value set: [{}]", valid.join(", "))
 }
 
 /// Validate the `ReturnValues` field for `PutItem` / `DeleteItem`, which accept
@@ -396,8 +531,16 @@ pub type AuthorizedKeyInfo = std::collections::HashMap<String, Option<TableKeyIn
 /// the discussion file and principal reviewer approval.
 pub struct OperationContext {
     pub storage: Arc<dyn extenddb_storage::StorageEngine>,
-    /// The process's job slots and configured backup store, which the backup
-    /// operations read.
+    /// The process's job slots and configured backup store, which the
+    /// store-backed backup operations read. That subsystem is compiled only
+    /// off wasm, so this field is absent in the wasm build, where
+    /// [`dispatch`] refuses those operations. In a native build without the
+    /// `backup` feature the field is present and holds a [`BackupRuntime`]
+    /// with no store, which no operation reads: such a build does not know
+    /// the store-backed backup operations and answers them with
+    /// `UnknownOperationException`, and a struct literal of this type
+    /// compiles with the feature on or off.
+    #[cfg(not(target_arch = "wasm32"))]
     pub backup: Arc<BackupRuntime>,
     pub limits: Arc<LimitsConfig>,
     pub region: Arc<str>,
@@ -562,36 +705,86 @@ pub async fn dispatch(
         "ExportTableToPointInTime" => handle_export_table(body, ctx)
             .await
             .map(DispatchResult::body_only),
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         "CreateBackup" => backup::handle_create_backup(body, ctx)
             .await
             .map(DispatchResult::body_only),
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         "DescribeBackup" => backup::handle_describe_backup(body, ctx)
             .await
             .map(DispatchResult::body_only),
-        "ListBackups" => backup::handle_list_backups(body, ctx)
+        "ListBackups" => backup_requests::handle_list_backups(body, ctx)
             .await
             .map(DispatchResult::body_only),
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         "DeleteBackup" => backup::handle_delete_backup(body, ctx)
             .await
             .map(DispatchResult::body_only),
+        #[cfg(all(feature = "backup", not(target_arch = "wasm32")))]
         "RestoreTableFromBackup" => backup::handle_restore_table_from_backup(body, ctx)
             .await
             .map(DispatchResult::body_only),
-        "DescribeContinuousBackups" => backup::handle_describe_continuous_backups(body, ctx)
+        "DescribeContinuousBackups" => {
+            backup_requests::handle_describe_continuous_backups(body, ctx)
+                .await
+                .map(DispatchResult::body_only)
+        }
+        "UpdateContinuousBackups" => backup_requests::handle_update_continuous_backups(body, ctx)
             .await
             .map(DispatchResult::body_only),
-        "UpdateContinuousBackups" => backup::handle_update_continuous_backups(body, ctx)
-            .await
-            .map(DispatchResult::body_only),
-        "RestoreTableToPointInTime" => backup::handle_restore_table_to_point_in_time(body, ctx)
-            .await
-            .map(DispatchResult::body_only),
+        "RestoreTableToPointInTime" => {
+            backup_requests::handle_restore_table_to_point_in_time(body, ctx)
+                .await
+                .map(DispatchResult::body_only)
+        }
         #[cfg(feature = "partiql")]
         "ExecuteStatement" => ctx.execute_statement(body).await,
         #[cfg(feature = "partiql")]
         "BatchExecuteStatement" => ctx.batch_execute_statement(body).await,
         #[cfg(feature = "partiql")]
         "ExecuteTransaction" => ctx.execute_transaction(body).await,
-        _ => Err(DynamoDbError::UnknownOperationException(String::new())),
+        // An arm above that is compiled only off wasm32 leaves its operation
+        // known on wasm32 but unserved there. Today these are the four
+        // store-backed backup operations, which `is_known_operation` knows on
+        // wasm32 whatever the `backup` feature: the `backup` module does not
+        // build for wasm32, because it uses the backup store's S3 client,
+        // whose network stack needs mio, and tokio's file I/O. Such an
+        // operation is refused with a ValidationException that names the
+        // build, not answered as unknown, and an arm gated the same way later
+        // is refused here too. This arm is compiled for wasm32 only because
+        // its message names wasm32: off wasm32, a known operation without an
+        // arm (an arm with a cfg of its own can leave one) answers
+        // UnknownOperationException from the last arm.
+        #[cfg(target_arch = "wasm32")]
+        _ if is_known_operation(operation) => Err(DynamoDbError::ValidationException(
+            extenddb_core::error::webassembly_unsupported_message(
+                operation,
+                "the code that serves it is not compiled for wasm32",
+            ),
+        )),
+        // An operation that `is_known_operation` does not know, which
+        // `check_operation` refuses with the same error, and off wasm32 a
+        // known operation that no arm above serves. Off wasm32, a build
+        // without the `backup` feature does not know the four store-backed
+        // backup operations, and their error's message names the feature.
+        _ => Err(unknown_operation_error(operation)),
     }
 }
+
+/// The message of the `UnknownOperationException` that a native build
+/// without the `backup` feature answers a store-backed backup operation with.
+/// It names the feature, in the form of the wasm32 build's refusal
+/// (`extenddb_core::error::webassembly_unsupported_message`).
+#[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
+fn backup_feature_off_message(operation: &str) -> String {
+    format!(
+        "{operation} is not supported by this ExtendDB build: the code that serves it is \
+         compiled only with the `backup` feature of extenddb-engine."
+    )
+}
+
+#[cfg(all(test, not(feature = "backup"), not(target_arch = "wasm32")))]
+mod backup_feature_off_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod backup_runtime_traits_tests;

@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use extenddb_storage::migrations::{
     CodeBody, Done, HasManagementStore, Kind, LedgerRow, MigrationBackend, MigrationError,
-    MigrationId, Outcome, RunKind, Runner, Step, StoreKind, StoreRef, Target, before_lock, exit,
+    MigrationId, Outcome, RunKind, Runner, Startup, Step, StoreKind, StoreRef, Target, before_lock,
+    exit, prepare_to_serve,
 };
 use extenddb_storage_postgres::migrations::{
     MigrationLock, PostgresCatalogMigrations, PostgresMigrations, PostgresStores, PostgresTarget,
@@ -362,9 +363,9 @@ async fn an_index_build_behind_a_held_lock_stops_naming_the_holder() {
             .await
             .unwrap();
     let mut blocker = data.begin().await.unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE \"_ddb_{index_id}\" IN ROW EXCLUSIVE MODE"
-    ))
+    )))
     .execute(&mut *blocker)
     .await
     .unwrap();
@@ -414,16 +415,16 @@ async fn a_role_that_does_not_own_the_tables_is_told_what_to_run() {
     s.load("0.1.14").await;
     let role = format!("{}_app", s.catalog_name);
     let admin = pool(&format!("{base}/postgres"), 1).await;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE \"{role}\" LOGIN PASSWORD 'owner-test'"
-    ))
+    )))
     .execute(&admin)
     .await
     .unwrap();
     for database in [&s.catalog_name, &s.data_name] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "GRANT ALL ON DATABASE \"{database}\" TO \"{role}\""
-        ))
+        )))
         .execute(&admin)
         .await
         .unwrap();
@@ -433,7 +434,7 @@ async fn a_role_that_does_not_own_the_tables_is_told_what_to_run() {
             "GRANT ALL ON ALL TABLES IN SCHEMA public TO \"{role}\"",
             "GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO \"{role}\"",
         ] {
-            sqlx::query(&grant.replace("{role}", &role))
+            sqlx::query(sqlx::AssertSqlSafe(grant.replace("{role}", &role)))
                 .execute(&p)
                 .await
                 .unwrap();
@@ -500,6 +501,7 @@ async fn a_role_that_does_not_own_the_tables_is_told_what_to_run() {
         &PostgresCatalogMigrations,
         &Target::at(location.as_str()),
         RunKind::Migrate,
+        "migrate --yes",
     )
     .await
     .expect_err("migrate --yes refuses before the lock");
@@ -507,6 +509,33 @@ async fn a_role_that_does_not_own_the_tables_is_told_what_to_run() {
     assert!(
         refused.to_string().contains("no lock was taken"),
         "{refused}"
+    );
+    // A server under `catalog_upgrade = "apply"` checks the same notes
+    // before it takes the lock, and refuses with them and the same code,
+    // naming itself.
+    let startup = Startup {
+        apply: true,
+        creates_uninitialized: false,
+        release: "1.0.0-test",
+        lock_timeout: Duration::from_secs(5),
+        heartbeat: Startup::HEARTBEAT,
+    };
+    let refused = prepare_to_serve(
+        &PostgresCatalogMigrations,
+        &Target::at(location.as_str()),
+        &startup,
+        &|_| {},
+    )
+    .await
+    .expect_err("a server under apply refuses before the lock");
+    assert_eq!(refused.exit_code(), exit::ERROR);
+    let shown = refused.to_string();
+    assert!(
+        shown.starts_with(
+            "serve with --migrate or catalog_upgrade = \"apply\" refuses to apply migrations"
+        ) && shown.contains(&format!("the application role {role} does not own"))
+            && shown.contains("no lock was taken"),
+        "{shown}"
     );
     let err = migrate(&target, "test", Duration::from_secs(5))
         .await
@@ -540,7 +569,7 @@ async fn a_role_that_does_not_own_the_tables_is_told_what_to_run() {
         let p = pool(&format!("{base}/{database}"), 1).await;
         for (who, statement) in steps {
             assert_eq!(who, "a superuser", "{}", note.text);
-            sqlx::raw_sql(&statement)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement.as_str()))
                 .execute(&p)
                 .await
                 .unwrap_or_else(|e| panic!("{statement}: {e}"));
@@ -553,14 +582,16 @@ async fn a_role_that_does_not_own_the_tables_is_told_what_to_run() {
         .expect("the role owns every object now");
     for database in [&s.catalog_name, &s.data_name] {
         let p = pool(&format!("{base}/{database}"), 1).await;
-        let _ = sqlx::query(&format!("DROP OWNED BY \"{role}\""))
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP OWNED BY \"{role}\"")))
             .execute(&p)
             .await;
         p.close().await;
     }
     drop(s);
-    let _ = sqlx::query(&format!("DROP ROLE IF EXISTS \"{role}\""))
-        .execute(&admin)
-        .await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP ROLE IF EXISTS \"{role}\""
+    )))
+    .execute(&admin)
+    .await;
     admin.close().await;
 }

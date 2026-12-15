@@ -1,0 +1,51 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Composite action: the commit that a publishing workflow builds, and the
+# version its tag names. The gates of release-image, release-dev-image and
+# npm-publish call it, and release-rehearsal's target job calls it for a
+# dispatched commit, so the rule lives in one place:
+# devtools/release-commit's `resolve`, whose docstring gives the rule and
+# whose tests (devtools/release_commit_test.py) cover each case.
+#
+# The caller checks out the repository with full history first, from main
+# or the release PR's head. The inputs are untrusted; they reach the shell
+# only through the environment, and the script only as arguments in fixed
+# positions.
+
+name: resolve-release-commit
+description: Resolve the commit to build from a release tag, or check a rehearsal commit
+inputs:
+  tag:
+    description: 'The release tag, vX.Y.Z'
+    required: true
+  commit:
+    description: 'With dry-run only: the commit to rehearse (full SHA)'
+    default: ''
+  dry-run:
+    description: "'true' for a dry run"
+    default: 'false'
+outputs:
+  sha:
+    description: 'The full SHA of the commit to build'
+    value: ${{ steps.resolve.outputs.sha }}
+  version:
+    description: 'The version the tag names, X.Y.Z'
+    value: ${{ steps.resolve.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve the commit
+      id: resolve
+      shell: bash
+      env:
+        RAW_TAG: ${{ inputs.tag }}
+        RAW_COMMIT: ${{ inputs.commit }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        set -euo pipefail
+        # Fixed positions: no input can pass for another argument. The
+        # script writes its own ::error:: line, and set -e ends the step on
+        # its exit code.
+        python3 -I devtools/release-commit resolve "$RAW_TAG" "$RAW_COMMIT" "$DRY_RUN" >> "$GITHUB_OUTPUT"

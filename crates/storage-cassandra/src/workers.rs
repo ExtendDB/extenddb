@@ -185,11 +185,14 @@ pub(crate) async fn poll_transaction_recovery(
     }
 }
 
-/// List all account keyspaces for this engine (keyspaces matching `{prefix}_account_*`).
+/// List the account keyspaces of this engine's deployment:
+/// `<keyspace_prefix>_account_` and a 12-digit account id. A keyspace of
+/// another deployment whose prefix starts with this one's, such as
+/// `acme_account_catalog` beside the deployment `acme`, is not listed. The
+/// workers would otherwise run their statements in it.
 pub(crate) async fn list_account_keyspaces(
     engine: &CassandraEngine,
 ) -> Result<Vec<String>, extenddb_storage::error::StorageError> {
-    let prefix = format!("{}_account_", engine.keyspace_prefix);
     let rows: Vec<cdrs_tokio::types::rows::Row> = crate::cassandra_util::system_read(
         &engine.session,
         "SELECT keyspace_name FROM system_schema.keyspaces",
@@ -199,16 +202,36 @@ pub(crate) async fn list_account_keyspaces(
     .await?;
 
     use cdrs_tokio::types::IntoRustByName as _;
-    let mut keyspaces = Vec::new();
-    for row in rows {
+    let names = rows.iter().filter_map(|row| {
         let name: Result<String, _> = row.get_r_by_name("keyspace_name");
-        if let Ok(name) = name
-            && name.starts_with(&prefix)
-        {
-            keyspaces.push(name);
-        }
-    }
-    Ok(keyspaces)
+        name.ok()
+    });
+    Ok(account_keyspaces_among(names, &engine.keyspace_prefix))
+}
+
+/// [`list_account_keyspaces`], for the integration tests that check which
+/// keyspaces the workers run in.
+///
+/// # Errors
+/// Returns an error if the listing query fails.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub async fn list_account_keyspaces_for_tests(
+    engine: &CassandraEngine,
+) -> Result<Vec<String>, extenddb_storage::error::StorageError> {
+    list_account_keyspaces(engine).await
+}
+
+/// The names in `keyspaces` that are account keyspaces of the deployment of
+/// `keyspace_prefix`, in the order given.
+fn account_keyspaces_among(
+    keyspaces: impl IntoIterator<Item = String>,
+    keyspace_prefix: &str,
+) -> Vec<String> {
+    keyspaces
+        .into_iter()
+        .filter(|name| crate::migrations::is_account_keyspace(name, keyspace_prefix))
+        .collect()
 }
 
 async fn read_control_plane_delay<S: SettingsStore + ?Sized>(store: &S) -> f64 {
@@ -867,6 +890,37 @@ async fn recover_stale_backfills(
                 }
             };
 
+        // Drop the table only while the live nodes agree on the schema. A
+        // pass that drops it while they disagree leaves the index without a
+        // table for the whole wait below, and each later pass does it again
+        // (#1610). This pass skips the index and writes nothing, so the
+        // table that UpdateTable created stays.
+        if !schema_agreed(engine, &index_name, shutdown).await {
+            continue;
+        }
+
+        // Take the index only while its row is as the scan read it: since
+        // the scan, another pass (of this server or another) may have taken
+        // it, or its backfill may have ended. The heartbeat tells a later
+        // scan that the index is taken.
+        let claim = format!(
+            "UPDATE {catalog_ks}.indexes SET backfill_heartbeat = toTimestamp(now()) \
+             WHERE table_id = ? AND index_name = ? \
+             IF index_status = 'CREATING' AND backfill_heartbeat = ?"
+        );
+        if !matches!(
+            crate::cassandra_util::apply_lwt::<extenddb_storage::error::StorageError>(
+                &engine.session,
+                &claim,
+                cdrs_tokio::query_values!(table_id.as_str(), index_name.as_str(), heartbeat_ms),
+                "gsi_recovery_claim",
+            )
+            .await,
+            Ok(true)
+        ) {
+            continue;
+        }
+
         tracing::info!(
             "gsi_recovery: recovering stale backfill for index '{index_name}' \
              (table_id={table_id}, index_id={index_id})"
@@ -875,8 +929,26 @@ async fn recover_stale_backfills(
         // Drop and recreate the data table so we start from a clean slate.
         if let Err(e) = engine.drop_index_data_table(account_ks, &index_id).await {
             tracing::warn!("gsi_recovery: drop data table for {index_name}: {e}");
+            release_index(engine, &table_id, &index_name).await;
             continue;
         }
+        // The CREATE TABLE fails on a node that still has the table. It goes
+        // out after a failed wait too, so that the pass does not leave the
+        // index without a table until a later pass. After this wait the
+        // pass writes the heartbeat again: another server's scan takes the
+        // index once its heartbeat is older than the stale threshold, and
+        // the backfill writes its first heartbeat after its first page.
+        // The pass writes no heartbeat after the wait before the backfill:
+        // there, a plain write would create the row again of a GSI that
+        // UpdateTable deleted after the CREATE TABLE.
+        schema_agreed(engine, &index_name, shutdown).await;
+        crate::data::ddl::write_backfill_heartbeat(
+            &engine.session,
+            &catalog_ks,
+            &table_id,
+            &index_name,
+        )
+        .await;
         if let Err(e) = engine
             .create_index_data_table(
                 account_ks,
@@ -889,6 +961,7 @@ async fn recover_stale_backfills(
             .await
         {
             tracing::warn!("gsi_recovery: recreate data table for {index_name}: {e}");
+            release_index(engine, &table_id, &index_name).await;
             continue;
         }
 
@@ -903,6 +976,13 @@ async fn recover_stale_backfills(
         .await
         {
             tracing::warn!("gsi_recovery: take hold for {index_name}: {e}");
+            release_index(engine, &table_id, &index_name).await;
+            continue;
+        }
+
+        // The backfill writes into the table at once.
+        if !schema_agreed(engine, &index_name, shutdown).await {
+            release_index(engine, &table_id, &index_name).await;
             continue;
         }
 
@@ -982,6 +1062,53 @@ async fn recover_stale_backfills(
     }
 
     Ok(())
+}
+
+/// Whether every live node agrees on the schema within the agreement
+/// timeout, so the next statement on the index table of `index_name` finds
+/// the last schema change on whichever node it reaches (#1610). False once
+/// `shutdown` fires, and false with a warning when the nodes do not agree:
+/// the index then stays CREATING, and a later pass drops and creates its
+/// table again.
+async fn schema_agreed(
+    engine: &CassandraEngine,
+    index_name: &str,
+    shutdown: &CancellationToken,
+) -> bool {
+    match shutdown
+        .run_until_cancelled(crate::test_hooks::control_plane_agreement(
+            &engine.keyspace_prefix,
+            crate::migrations::wait_for_agreement(
+                &engine.session,
+                crate::migrations::AGREEMENT_TIMEOUT,
+            ),
+        ))
+        .await
+    {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            tracing::warn!("gsi_recovery: index {index_name}: {e}");
+            false
+        }
+        None => false,
+    }
+}
+
+/// Clear the heartbeat a pass wrote to take the index `index_name`, once a
+/// step before its backfill has failed, so that the next pass takes it
+/// again at once instead of after the stale threshold.
+async fn release_index(engine: &CassandraEngine, table_id: &str, index_name: &str) {
+    let _ = crate::cassandra_util::execute::<extenddb_storage::error::StorageError>(
+        &engine.session,
+        &format!(
+            "UPDATE {}.indexes SET backfill_heartbeat = null \
+             WHERE table_id = ? AND index_name = ?",
+            engine.catalog_keyspace()
+        ),
+        cdrs_tokio::query_values!(table_id, index_name),
+        "gsi_recovery_release",
+    )
+    .await;
 }
 
 /// Returns true if the error indicates the index table no longer exists.
