@@ -998,9 +998,19 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
          (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET a.b = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
+        # Measured 2026-11-20.
+        ([UPDATE_A, "UPDATE {t} SET a = z + gs WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
+        # Measured 2026-12-14 on an item whose list l has two elements.
+        ([UPDATE_A, "UPDATE {t} SET a = l[5] WHERE pk = '{list}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET pk = 'z' WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET g = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (2.0, None, None)),
+        # Measured 2026-12-14: the sum is a number, refused for the string key g
+        # before the item is read.
+        ([UPDATE_A, "UPDATE {t} SET g = z + gs WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
         (["DELETE FROM {t} WHERE pk = '{ok}' AND sk = 'b'",
           "DELETE FROM {t} WHERE pk = '{missing}' AND sk = 'b'"], "INDEXES", (3.0, 2.0, 1.0)),
@@ -1019,8 +1029,11 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         "failed-delete-condition",
         "operand-type",
         "document-path",
+        "absent-attribute",
+        "list-index-past-the-end",
         "key-update-is-not-charged",
         "index-key-type-is-not-charged",
+        "index-key-sum-is-not-charged",
         "deletes",
         "inserts",
     ],
@@ -1029,10 +1042,12 @@ def test_a_failed_write_is_charged_on_its_table(dynamodb_client, gtable, stateme
     put(dynamodb_client, gtable, "cap-ok")
     put(dynamodb_client, gtable, "cap-ok2")
     put(dynamodb_client, gtable, "cap-big", **BIG)
+    put(dynamodb_client, gtable, "cap-list", l={"L": [{"N": "4"}, {"N": "5"}]})
     names = {
         "ok": "cap-ok",
         "ok2": "cap-ok2",
         "big": "cap-big",
+        "list": "cap-list",
         "missing": f"cap-missing-{uuid.uuid4().hex[:6]}",
         "missing2": f"cap-missing-{uuid.uuid4().hex[:6]}",
     }

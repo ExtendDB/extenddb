@@ -29,13 +29,20 @@ const DESCRIBE_STREAM_LIMIT_MAX: i64 = 100;
 ///
 /// Returns [`DynamoDbError::ResourceNotFoundException`] if the stream does not exist.
 /// Returns [`DynamoDbError::ValidationException`] on invalid input, including
-/// a `Limit` below 1 or above 100.
+/// a `Limit` below 1 or above 100 (above 100 only without a `ShardFilter`).
+/// Returns HTTP 500 for a `ShardFilter` without `Type` or `ShardId`, as the
+/// service does (`streams/describe_filter.rs`).
 pub async fn handle_describe_stream(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    let filter = describe_filter::read(&body);
     let input: DescribeStreamInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
+    let filter = filter?;
+    // An empty StreamArn is refused before any member constraint (measured
+    // 2026-12-12); the server refuses a malformed one before the handler.
+    extenddb_storage::util::parse_stream_arn(&input.stream_arn).map_err(storage_to_dynamo)?;
     // The service names every failed member constraint in one message before
     // it looks the stream up, and refuses a Limit above 100 only once it has
     // found the stream (measured in us-east-1; the answers are quoted in
@@ -49,6 +56,7 @@ pub async fn handle_describe_stream(
             "have length greater than or equal to 28",
         ));
     }
+    clauses.extend(describe_filter::clauses(filter.as_ref()));
     if input.limit.is_some_and(|limit| limit < 1) {
         clauses.push(clause("limit", "have value greater than or equal to 1"));
     }
@@ -56,6 +64,11 @@ pub async fn handle_describe_stream(
         return Err(DynamoDbError::ValidationException(
             extenddb_core::error::validation_errors_detected(&clauses),
         ));
+    }
+    if let Some(filter) = &filter {
+        let stream_description =
+            with_creation_request_date_time(describe_filter::describe(ctx, &input, filter).await?);
+        return serialize_output(&DescribeStreamOutput { stream_description });
     }
 
     let desc = ctx
@@ -625,6 +638,8 @@ fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
         }
     }
 }
+
+mod describe_filter;
 
 #[cfg(test)]
 #[path = "streams_tests.rs"]

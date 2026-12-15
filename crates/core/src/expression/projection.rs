@@ -230,28 +230,24 @@ fn resolve_path(
     Ok(elems)
 }
 
-/// Reject `path` when it and an earlier path overlap, one a prefix of the
-/// other (DynamoDB's overlap rule), naming the first such earlier path.
-/// Siblings are fine. Measured 2026-12-13: `a, b, b, a.x` reports `[b]` and
-/// `[b]`.
+/// Reject `path` when it and an earlier path meet (see [`paths_meeting`]).
+/// The earlier paths are compared latest first, and the first that meets
+/// `path` is reported as path one. Siblings are fine. Measured 2026-12-13 in
+/// us-east-1: `a, b, b, a.x` reports `[b]` and `[b]`, and `a.b, a.c, a[1]`
+/// reports `[a, c]` and `[a, [1]]`.
 fn check_overlap(
     earlier: &[Vec<ResolvedElement>],
     path: &[ResolvedElement],
 ) -> Result<(), DynamoDbError> {
-    for one in earlier {
-        if is_prefix(one, path) || is_prefix(path, one) {
+    for one in earlier.iter().rev() {
+        if let Some(meeting) = paths_meeting(one, path) {
             return Err(DynamoDbError::ValidationException(format!(
                 "Invalid ProjectionExpression: {}",
-                paths_meet_message("overlap", one, path)
+                paths_meet_message(meeting, one, path)
             )));
         }
     }
     Ok(())
-}
-
-/// Return true when `a` is a prefix of `b` (equal paths included).
-fn is_prefix(a: &[ResolvedElement], b: &[ResolvedElement]) -> bool {
-    a.len() <= b.len() && a == &b[..a.len()]
 }
 
 /// How two resolved paths meet, as the service's refusal words it:

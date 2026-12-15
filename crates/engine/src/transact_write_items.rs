@@ -561,8 +561,12 @@ fn parse_write_expressions(
     // expression, and the service does not check the nesting of its values
     // (served at every depth sent, up to 1000 maps). An empty
     // ConditionExpression gets the check (measured 2026-12-12).
+    // The size of the values follows, with the same exception (measured
+    // 2026-12-13: a Put with no ConditionExpression and values past 2 MiB is
+    // served).
     if condition_expression.is_some() || update_expression.is_some() {
         validate_value_map_nesting(values)?;
+        extenddb_core::expression::check_expression_values_size(values, limits)?;
     }
 
     // The service answers a fault of an Update item's ConditionExpression (a
@@ -586,6 +590,18 @@ fn parse_write_expressions(
         )?),
         None => None,
     };
+    // Then the size of the condition with its names and values. A member's
+    // operator count is missing (#1045). The service counts the operators
+    // first, so until the count lands this check answers a member that the
+    // service refuses for its operator count (measured 2026-12-15).
+    if let Some(expr) = condition_expression {
+        extenddb_core::expression::check_resolved_expression_size(
+            expr,
+            &maps,
+            ExpressionKind::Condition,
+            limits,
+        )?;
+    }
     let actions = match update_expression {
         Some(expr) => Some(crate::expression_helpers::parse_update_expr_checked(
             expr, &maps, limits,
