@@ -210,8 +210,10 @@ pub fn validate_create_table(
 }
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
-/// It applies the rules of [`validate_create_table`] except the one that
-/// refuses a key schema naming an attribute twice: 1.0.0's CreateTable
+/// It applies the rules of [`validate_create_table`] except two. The
+/// projection limit of a vector index is skipped: 1.1.0's `CreateTable` and
+/// `UpdateTable` accepted a vector index over it. The other refuses a key
+/// schema naming an attribute twice: 1.0.0's `CreateTable`
 /// accepted three such global secondary index rows and an UpdateTable index
 /// `Create` accepted them too, so the backup of such a table must restore.
 /// The table's own repeated-name rule is skipped as well.
@@ -288,7 +290,7 @@ pub fn validate_create_table_definition(
 
 /// [`validate_create_table_definition`], with the rule that refuses a key
 /// schema naming an attribute twice switched on or off. A restore switches it
-/// off for a recorded table.
+/// off for a recorded table, and the projection limit of a vector index with it.
 fn validate_create_table_definition_with(
     input: &CreateTableInput,
     limits: &LimitsConfig,
@@ -344,7 +346,8 @@ fn validate_create_table_definition_with(
                     .map(|i| &i.projection),
             ),
     ))?;
-    validate_vector_indexes(input)?;
+    // A recorded table skips the projection limit of a vector index too.
+    validate_vector_indexes(input, refuse_repeated_key_attribute)?;
     validate_stream_specification(input)?;
     validate_create_table_warm_throughput(input)?;
     Ok(())
@@ -777,7 +780,48 @@ fn validate_one_vector_index(
     validate_vector_attribute_named(vi)
 }
 
-fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+/// Most attributes one vector index may project.
+const MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES: usize = 20;
+
+/// Refuse a vector index that projects more than
+/// [`MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES`] attributes. The service counts the
+/// names of the `NonKeyAttributes`, the vector attribute and the
+/// `INLINE_FILTER` elements, each name once, and no `HASH` element (measured in
+/// us-east-1 on 2026-12-15).
+fn validate_vector_index_projected_attributes(
+    vi: &crate::types::VectorIndexSpecification,
+) -> Result<(), DynamoDbError> {
+    let mut names: std::collections::HashSet<&str> = vi
+        .projection
+        .iter()
+        .flat_map(|p| p.non_key_attributes.iter().flatten())
+        .map(String::as_str)
+        .collect();
+    names.insert(vi.vector_attribute.attribute_name.as_str());
+    names.extend(
+        vi.search_schema
+            .iter()
+            .flatten()
+            .filter(|e| e.element_type == crate::types::SearchSchemaElementType::InlineFilter)
+            .map(|e| e.attribute_name.as_str()),
+    );
+    let projected = names.len();
+    if projected > MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES {
+        return Err(DynamoDbError::ValidationException(format!(
+            "One or more parameter values were invalid: Number of projected attributes for a \
+             vector index exceeds limit of {MAX_VECTOR_INDEX_PROJECTED_ATTRIBUTES}, number of \
+             projected attributes:{projected}"
+        )));
+    }
+    Ok(())
+}
+
+/// `check_projected_attributes` is `false` for a recorded table, which
+/// [`validate_recorded_table`] restores.
+fn validate_vector_indexes(
+    input: &CreateTableInput,
+    check_projected_attributes: bool,
+) -> Result<(), DynamoDbError> {
     let Some(vis) = input.vector_indexes.as_ref() else {
         return Ok(());
     };
@@ -786,8 +830,13 @@ fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError
     // reports first is unobservable from outside, because botocore rejects a
     // malformed index client-side before the request is sent, so the order that
     // preserves the already-measured per-index messages is the right one to keep.
+    // The service checks the projection count of each index after its shape and
+    // before the shape of the next index (measured 2026-12-15).
     for (position, vi) in vis.iter().enumerate() {
         validate_one_vector_index(vi, &format!("vectorIndexes.{}.member", position + 1))?;
+        if check_projected_attributes {
+            validate_vector_index_projected_attributes(vi)?;
+        }
     }
 
     // Vector indexes are supported only on on-demand tables. Documented under
@@ -880,6 +929,8 @@ pub fn validate_vector_index_updates(
                 &format!("vectorIndexUpdates.{}.member.create", position + 1),
             )?;
             validate_vector_index_attribute_definitions(create, attribute_definitions)?;
+            // After the attribute definitions here (measured 2026-12-15).
+            validate_vector_index_projected_attributes(create)?;
         }
         if let Some(delete) = update.delete.as_ref() {
             validate_index_name(
@@ -3102,7 +3153,7 @@ mod tests {
             vector_indexes: Some(vec![spec(None)]),
             ..Default::default()
         };
-        let err = validate_vector_indexes(&input).expect_err("must be rejected");
+        let err = validate_vector_indexes(&input, true).expect_err("must be rejected");
         assert!(
             format!("{err:?}").contains("vectorIndexes.1.member.projection"),
             "expected element 1 in the path: {err:?}"
@@ -3114,7 +3165,7 @@ mod tests {
             vector_indexes: Some(vec![spec(all()), spec(None)]),
             ..Default::default()
         };
-        let err = validate_vector_indexes(&input).expect_err("must be rejected");
+        let err = validate_vector_indexes(&input, true).expect_err("must be rejected");
         match err {
             DynamoDbError::ValidationException(m) => assert_eq!(
                 m,
@@ -3134,7 +3185,7 @@ mod tests {
             vector_indexes: Some(vec![spec(all()), spec(all())]),
             ..Default::default()
         };
-        assert!(validate_vector_indexes(&input).is_ok());
+        assert!(validate_vector_indexes(&input, true).is_ok());
     }
 
     use super::*;
@@ -3314,7 +3365,7 @@ mod tests {
             );
             input.billing_mode = billing;
             input.vector_indexes = Some(vec![vi_spec("vidx")]);
-            let err = validate_vector_indexes(&input)
+            let err = validate_vector_indexes(&input, true)
                 .expect_err("a vector index requires PAY_PER_REQUEST");
             assert_eq!(
                 format!("{err}"),
@@ -3332,13 +3383,13 @@ mod tests {
             .map(|i| vi_spec(&format!("idx{i}")))
             .collect();
         input.vector_indexes = Some(at_cap);
-        validate_vector_indexes(&input).expect("the cap itself is allowed");
+        validate_vector_indexes(&input, true).expect("the cap itself is allowed");
 
         let over_cap: Vec<_> = (0..=MAX_VECTOR_INDEXES_PER_TABLE)
             .map(|i| vi_spec(&format!("idx{i}")))
             .collect();
         input.vector_indexes = Some(over_cap);
-        let err = validate_vector_indexes(&input).expect_err("one over the cap is refused");
+        let err = validate_vector_indexes(&input, true).expect_err("one over the cap is refused");
         assert_eq!(
             format!("{err}"),
             format!(
@@ -3358,6 +3409,30 @@ mod tests {
                  per-table limit of {MAX_VECTOR_INDEXES_PER_TABLE}"
             )
         );
+    }
+
+    /// `CreateTable` refuses a vector index over the projection limit, and a
+    /// restore of a recorded table with such an index is not refused.
+    #[test]
+    fn a_restore_skips_the_vector_index_projection_limit() {
+        let mut input = base_input(
+            vec![make_ks("pk", KeyType::Hash)],
+            vec![make_ad("pk", ScalarAttributeType::S)],
+        );
+        let mut spec = vi_spec("vidx");
+        spec.projection = Some(Projection {
+            projection_type: ProjectionType::Include,
+            non_key_attributes: Some((0..20).map(|i| format!("a{i}")).collect()),
+        });
+        input.vector_indexes = Some(vec![spec]);
+        let limits = LimitsConfig::default();
+        let err = validate_create_table(&input, &limits).expect_err("21 projected attributes");
+        assert_eq!(
+            format!("{err}"),
+            "One or more parameter values were invalid: Number of projected attributes for a \
+             vector index exceeds limit of 20, number of projected attributes:21"
+        );
+        validate_recorded_table(&input, &limits).expect("a recorded table restores");
     }
 
     #[test]
