@@ -207,8 +207,8 @@ const TRANSLATED_EXPRESSION_LIMIT: usize = 16 * MAX_STATEMENT_LENGTH;
 /// A statement's parameters are not `ExpressionAttributeValues`, and the size
 /// limits of those values and of a condition with its values do not apply
 /// (measured 2026-12-13: a `SELECT` that compares a parameter of 2,097,153
-/// bytes is served, an `UPDATE` and a `DELETE` that compare one of 1,048,600
-/// bytes fail their condition).
+/// bytes is served, an `UPDATE` that compares one of 1,048,600 bytes fails
+/// its condition).
 fn translation_limits(limits: &LimitsConfig) -> LimitsConfig {
     LimitsConfig {
         max_expression_length_bytes: TRANSLATED_EXPRESSION_LIMIT,

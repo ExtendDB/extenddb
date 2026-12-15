@@ -590,8 +590,10 @@ fn parse_write_expressions(
         )?),
         None => None,
     };
-    // Then the size of the condition with its names and values. A transaction
-    // member has no operator count to come first.
+    // Then the size of the condition with its names and values. A member's
+    // operator count is missing (#1045). The service counts the operators
+    // first, so until the count lands this check answers a member that the
+    // service refuses for its operator count (measured 2026-12-15).
     if let Some(expr) = condition_expression {
         extenddb_core::expression::check_resolved_expression_size(
             expr,
