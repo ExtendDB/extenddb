@@ -158,8 +158,8 @@ def test_an_object_or_array_member_value_is_refused(dynamodb_client, case):
             "SerializationException",
         ), answer
         assert answer.get("Message") == message, answer
-        tables = client.list_tables()["TableNames"]
-        assert refused not in tables
+        with pytest.raises(client.exceptions.ResourceNotFoundException):
+            client.describe_table(TableName=refused)
         _create_table(client, name, "{}")
         wait_for_active(client, name)
         backup = _create_backup(client, name)

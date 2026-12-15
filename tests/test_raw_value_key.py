@@ -32,12 +32,14 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 
 import boto3
 import pytest
 
-from conftest import scoped_table
+from conftest import scoped_table, wait_for_active
 from raw_signed_request import signed_post
+from test_backup_restore_fidelity import RESTORE_TIMEOUT_S, _cleanup, _create_backup
 from test_request_nesting_depth import _unauthenticated_post
 
 RAW = "$serde_json::private::RawValue"
@@ -199,6 +201,7 @@ def test_an_item_with_the_key_is_stored_and_returned(dynamodb_client, table):
         TableName=table,
         KeyConditionExpression="pk = :p",
         ExpressionAttributeValues={":p": {"S": "p1"}},
+        ConsistentRead=True,
     )
     assert query["Items"] == [item]
     scan = dynamodb_client.scan(TableName=table, ConsistentRead=True)
@@ -223,6 +226,36 @@ def test_an_item_with_the_key_is_stored_and_returned(dynamodb_client, table):
             break
         time.sleep(0.5)
     assert index["Items"] == [item]
+
+
+def test_a_backup_restores_an_item_with_the_key(dynamodb_client):
+    # The item is copied into the backup and out of it into the restored
+    # table, then read back by GetItem and by a PartiQL SELECT.
+    client = dynamodb_client
+    source = f"extenddb-test-{uuid.uuid4().hex[:12]}"
+    restored = f"{source}-r"
+    backup = None
+    item = _item("p4")
+    try:
+        client.create_table(
+            TableName=source,
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        wait_for_active(client, source)
+        client.put_item(TableName=source, Item=item)
+        backup = _create_backup(client, source)
+        client.restore_table_from_backup(TargetTableName=restored, BackupArn=backup)
+        wait_for_active(client, restored, RESTORE_TIMEOUT_S)
+        got = client.get_item(TableName=restored, Key={"pk": {"S": "p4"}}, ConsistentRead=True)
+        assert got.get("Item") == item, got
+        selected = client.execute_statement(
+            Statement=f'SELECT * FROM "{restored}" WHERE pk = \'p4\'', ConsistentRead=True
+        )
+        assert selected["Items"] == [item], selected
+    finally:
+        _cleanup(client, backup, restored, source)
 
 
 def test_update_and_delete_return_the_key(dynamodb_client, table):
