@@ -261,10 +261,12 @@ pub(crate) async fn handle_update_item_with(
     validate_no_key_updates(&actions, &key_info, &maps)?;
 
     // A literal operand assigned to a secondary-index key must carry the key's
-    // declared type. DynamoDB checks this on the statement itself, ahead of
-    // the condition and ahead of applying any action, so it is reported even
-    // when the condition would fail or another action could not be applied.
-    // A value computed from the existing item is checked by the storage layer
+    // declared type, and so must a list_append or arithmetic value, whose type
+    // the statement fixes whatever its operands read. DynamoDB checks this on
+    // the statement itself, ahead of the condition and ahead of applying any
+    // action, so it is reported even when the condition would fail or another
+    // action could not be applied. A value written from an attribute reference
+    // or from if_not_exists is checked by the storage layer
     // on the written item instead.
     extenddb_core::validation::validate_index_key_literal_operands(
         &actions,
