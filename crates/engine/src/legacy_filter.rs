@@ -517,6 +517,12 @@ pub fn desugar_filter(
 
 const INVALID_PARAMS: &str = "One or more parameter values were invalid: ";
 
+fn refuse(text: &str) -> Result<(), DynamoDbError> {
+    Err(DynamoDbError::ValidationException(format!(
+        "{INVALID_PARAMS}{text}"
+    )))
+}
+
 /// Validate one legacy condition (`ScanFilter`, `QueryFilter` or
 /// `KeyConditions` entry) the way the service does at request time, before
 /// the table is looked up and before any row is read, with its messages
@@ -560,11 +566,6 @@ pub fn validate_legacy_condition(
         values,
         crate::decimal_digits::fold_decimal_digits,
     )?;
-    let refuse = |text: String| {
-        Err(DynamoDbError::ValidationException(format!(
-            "{INVALID_PARAMS}{text}"
-        )))
-    };
     let count_ok = match operator {
         "NULL" | "NOT_NULL" => values.is_empty(),
         "BETWEEN" => values.len() == 2,
@@ -572,13 +573,29 @@ pub fn validate_legacy_condition(
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" | "CONTAINS" | "NOT_CONTAINS" | "BEGINS_WITH" => {
             values.len() == 1
         }
-        _ => return refuse("Invalid comparison operator".to_owned()),
+        _ => return refuse("Invalid comparison operator"),
     };
     if !count_ok {
-        return refuse(format!(
+        return refuse(&format!(
             "Invalid number of argument(s) for the {operator} ComparisonOperator"
         ));
     }
+    validate_legacy_values(operator, values)
+}
+
+/// Steps 4 to 6 of [`validate_legacy_condition`], for a condition whose value
+/// count fits its operator. A legacy `Expected` entry runs only these steps:
+/// the handlers read its numbers, and `desugar_one` checks its operator and
+/// its value count first.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the service's text,
+/// prefixed `One or more parameter values were invalid: `.
+pub fn validate_legacy_values(
+    operator: &str,
+    values: &[AttributeValue],
+) -> Result<(), DynamoDbError> {
     let Some(first) = values.first() else {
         return Ok(());
     };
@@ -595,7 +612,7 @@ pub fn validate_legacy_condition(
         _ => scalar,
     };
     if !type_ok {
-        return refuse(format!(
+        return refuse(&format!(
             "ComparisonOperator {operator} is not valid for {} AttributeValue type",
             attribute_type_code(first)
         ));
@@ -604,13 +621,14 @@ pub fn validate_legacy_condition(
         .iter()
         .any(|v| attribute_type_code(v) != attribute_type_code(first))
     {
-        return refuse("AttributeValues inside AttributeValueList must be of same type".to_owned());
+        return refuse("AttributeValues inside AttributeValueList must be of same type");
     }
-    if operator == "BETWEEN" && compare_orderable(&values[0], &values[1]) == Some(Ordering::Greater)
+    if operator == "BETWEEN"
+        && let [low, high] = values
+        && compare_orderable(low, high) == Some(Ordering::Greater)
     {
         return refuse(
-            "The BETWEEN condition was provided a range where the lower bound is greater than the upper bound"
-                .to_owned(),
+            "The BETWEEN condition was provided a range where the lower bound is greater than the upper bound",
         );
     }
     Ok(())
