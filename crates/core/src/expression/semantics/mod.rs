@@ -42,11 +42,23 @@
 //!   condition functions as written (`ATTRIBUTE_EXISTS(pk)` is refused),
 //!   `if_not_exists` and `list_append` are refused by name, the operand count
 //!   is fixed per function, `attribute_exists` and `attribute_not_exists`
-//!   take a document path (`attribute_type(:v, :t)` is accepted), the second operand of
-//!   `begins_with` is a string or binary, and the second operand of
-//!   `attribute_type` is a string naming a type;
+//!   take a document path (`attribute_type(:v, :t)` is accepted), a `:value`
+//!   operand of `begins_with` is a string or binary and a `size` call operand
+//!   is refused as a number, the first operand checked first, and the second
+//!   operand of `attribute_type` is a `:value` string naming a type (a `size`
+//!   call is refused as a number, a document path with the list of every type);
 //! - a comparison or `BETWEEN` with an ordering operator: a placeholder
-//!   operand is a string, number, or binary.
+//!   operand is a string, number, or binary;
+//! - a `BETWEEN` with two value bounds, after the operand types: the bounds
+//!   are of one type and the lower bound is not above the upper bound
+//!   (measured 2026-12-14: `score BETWEEN :hi AND :lo AND a = a` reports the
+//!   bounds).
+//!
+//! A comparison, `BETWEEN` or `IN` after the operand types, and
+//! `begins_with`, `contains` or `attribute_type` after the operand count,
+//! refuse a first operand that is a document path repeated among the other
+//! operands once each `#name` is resolved (`a = a`, `#one = #two`, measured
+//! 2026-12-12).
 
 use super::kind::ExpressionKind;
 use crate::error::DynamoDbError;

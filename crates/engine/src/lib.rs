@@ -90,6 +90,10 @@ mod query;
 mod query_key_size_tests;
 pub mod query_key_values;
 mod read_helpers;
+// The tests use the backup module's storage double, which compiles only
+// with the `backup` feature.
+#[cfg(all(test, feature = "backup", not(target_arch = "wasm32")))]
+mod read_options_tests;
 mod request_limits;
 #[cfg(test)]
 mod request_scope_log_tests;

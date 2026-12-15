@@ -13,6 +13,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
+use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare};
 use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -393,7 +394,13 @@ async fn serve_request(
     // the checks' time as the dispatch segment.
     let mut checked_search = None;
     if operation == "SearchVectors"
-        && (crate::table_name_gate::check_table_name_chars(operation, &input, &account_id).is_ok()
+        && (crate::table_name_gate::check_table_name_chars(
+            operation,
+            &input,
+            &account_id,
+            &state.region,
+        )
+        .is_ok()
             || extenddb_engine::search_vectors_lacks_required_member(&input))
     {
         let check_start = std::time::Instant::now();
@@ -589,6 +596,8 @@ async fn serve_request(
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
+    let bare_nesting = expected_nesting_is_bare(operation, depth, &input);
+
     // --- Dispatch segment ---
     // The throttle events of a batch whose every entry a backend throttled:
     // the engine answers that one with the error alone and keeps its events
@@ -631,6 +640,9 @@ async fn serve_request(
             }
             Err(e) => Err(e),
         };
+    }
+    if bare_nesting {
+        dispatch_result = dispatch_result.map_err(bare_nesting_text);
     }
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;
@@ -706,6 +718,8 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
         .filter(|s| s.len() <= MAX_SDK_HEADER_LEN)
         .map(str::to_owned)
 }
+
+mod expected_nesting;
 
 #[cfg(test)]
 mod request_scope_tests;

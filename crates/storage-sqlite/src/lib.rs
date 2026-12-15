@@ -182,6 +182,8 @@ mod file_mode;
 // `ServerRuntimeHooks`: the server's background workers, not run on wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;
+#[cfg(test)]
+mod login_attempts_tests;
 mod management_store;
 mod metadata;
 pub mod migrations;
@@ -220,6 +222,8 @@ mod stream_at_timestamp;
 #[cfg(test)]
 mod stream_cleanup_tests;
 mod stream_lifecycle;
+#[cfg(any(test, feature = "test-hooks"))]
+mod stream_shard_rows;
 #[cfg(test)]
 mod stream_tests;
 mod table_engine;
