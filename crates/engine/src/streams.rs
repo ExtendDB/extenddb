@@ -157,7 +157,8 @@ pub async fn handle_list_streams(
 /// presence, then the model's constraints in one message (`SequenceNumber`
 /// length, `ShardIteratorType` null or enum, `ShardId` null or length), then
 /// the parameter rules per type, then stream and shard existence, then the
-/// `SequenceNumber` refusal of `TRIM_HORIZON` and `LATEST`.
+/// `SequenceNumber` refusal of `TRIM_HORIZON` and `LATEST`, then the form check
+/// of the `SequenceNumber` of `AT_SEQUENCE_NUMBER` and `AFTER_SEQUENCE_NUMBER`.
 ///
 /// # Errors
 ///

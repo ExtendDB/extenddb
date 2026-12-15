@@ -6,8 +6,8 @@
 Every expected value here was measured on the service (us-east-1,
 2026-12-14, each request sent twice, SDK parameter validation off) on an open
 shard, for AT_SEQUENCE_NUMBER and AFTER_SEQUENCE_NUMBER alike: a value of
-21 to 40 characters that is not decimal digits with an optional leading "+",
-or is 2^128 or more, answers 400 ValidationException "Invalid SequenceNumber
+21 to 40 characters that is not decimal digits with an optional leading "+"
+answers 400 ValidationException "Invalid SequenceNumber
 for the shard". A value over 40 characters answers the length constraint.
 Leading zeros, one leading "+" and a decimal digit of any script below
 U+10000 (Arabic-Indic, Devanagari, fullwidth, mixed) are accepted; a digit
@@ -15,22 +15,22 @@ outside the Basic Multilingual Plane, a superscript and a circled digit are
 not. The refusal comes after the
 shard lookup, so an unknown shard is still "Shard does not exist".
 
-The service also refuses numbers below 10^20 and above about 10^22 in its own
-number space; the numbers ExtendDB issues are below that floor, so those
-are not tested.
+The service also refuses a number below the start of the stream's first shard
+and one above a ceiling, both in its own number space; ExtendDB does not apply
+those bounds (see the comment in streams_sequence_number.rs), so they are not
+tested. The 2^128 limit is ExtendDB's u128: the service also refused 2^128 - 1.
 """
 
 from __future__ import annotations
 
 import os
 import time
-import uuid
 
 import boto3
 import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError
-from conftest import _poll_interval, wait_for_active, wait_for_deleted
+from conftest import _poll_interval, scoped_table
 
 REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
 KINDS = ["AT_SEQUENCE_NUMBER", "AFTER_SEQUENCE_NUMBER"]
@@ -53,26 +53,6 @@ def streams_client(endpoint_url: str):
         if endpoint_url.startswith("https://"):
             kwargs["verify"] = False
     return boto3.client(**kwargs)
-
-
-@pytest.fixture(scope="module")
-def shard(dynamodb_client, streams_client):
-    name = f"extenddb-seqform-{uuid.uuid4().hex[:8]}"
-    dynamodb_client.create_table(
-        TableName=name,
-        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
-        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
-        BillingMode="PAY_PER_REQUEST",
-        StreamSpecification={"StreamEnabled": True, "StreamViewType": "KEYS_ONLY"},
-    )
-    try:
-        wait_for_active(dynamodb_client, name)
-        arn = dynamodb_client.describe_table(TableName=name)["Table"]["LatestStreamArn"]
-        shards = streams_client.describe_stream(StreamArn=arn)["StreamDescription"]["Shards"]
-        yield arn, shards[0]["ShardId"]
-    finally:
-        dynamodb_client.delete_table(TableName=name)
-        wait_for_deleted(dynamodb_client, name)
 
 
 def _get(streams_client, shard, kind, number, shard_id=None):
@@ -211,16 +191,10 @@ def test_other_iterator_types_and_timestamp_answer_their_own_refusals(
 @pytest.fixture(scope="module")
 def records(dynamodb_client, streams_client):
     """Three records on one shard: (stream ARN, shard ID, their sequence numbers)."""
-    name = f"extenddb-seqrec-{uuid.uuid4().hex[:8]}"
-    dynamodb_client.create_table(
-        TableName=name,
-        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
-        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
-        BillingMode="PAY_PER_REQUEST",
+    with scoped_table(
+        dynamodb_client,
         StreamSpecification={"StreamEnabled": True, "StreamViewType": "KEYS_ONLY"},
-    )
-    try:
-        wait_for_active(dynamodb_client, name)
+    ) as name:
         arn = dynamodb_client.describe_table(TableName=name)["Table"]["LatestStreamArn"]
         for i in range(3):
             dynamodb_client.put_item(TableName=name, Item={"pk": {"S": "p"}, "v": {"S": str(i)}})
@@ -233,9 +207,11 @@ def records(dynamodb_client, streams_client):
                     return
             assert time.monotonic() < deadline, "three records on one shard not seen"
             time.sleep(_poll_interval())
-    finally:
-        dynamodb_client.delete_table(TableName=name)
-        wait_for_deleted(dynamodb_client, name)
+
+
+@pytest.fixture(scope="module")
+def shard(records):
+    return records[:2]
 
 
 def _read(streams_client, arn, shard_id, kind, number):
