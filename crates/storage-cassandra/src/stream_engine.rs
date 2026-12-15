@@ -246,7 +246,7 @@ impl StreamEngine for CassandraEngine {
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
                 let mut record: StreamRecord = serde_json::from_str(&data)
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
-                crate::stream_util::conform_to_stream(&mut record, &table.table_id, &shard_id);
+                crate::stream_util::conform_to_stream(&mut record, &shard_id);
                 records.push(record);
             }
 

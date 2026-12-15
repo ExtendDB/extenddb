@@ -292,14 +292,21 @@ pub fn parse_shard_id(table_id: &str, shard_id: &str) -> Option<(ShardStream, u3
 
 /// The view type a record written into shard `shard_id` carries: the view
 /// type its stream was created with, which a labelled shard id names, and
-/// `fallback` (the capture's) for a legacy id, which names none.
+/// `fallback` (the capture's) for a legacy id, which names none. The table id
+/// comes from the shard id itself, so a shard of another table than the one
+/// the capture belongs to (a table deleted and created again under cached key
+/// info) still names its own stream's view type.
 ///
 /// A write takes its capture from the table's cached key info, which a server
 /// that did not run the `UpdateTable` keeps until its soft TTL expires, so the
 /// capture can belong to an earlier stream than the shard the write records
 /// into.
 #[must_use]
-pub fn shard_view_type(table_id: &str, shard_id: &str, fallback: StreamViewType) -> StreamViewType {
+pub fn shard_view_type(shard_id: &str, fallback: StreamViewType) -> StreamViewType {
+    let table_id = shard_id
+        .strip_prefix("shardId-")
+        .and_then(|rest| rest.rsplit_once('-'))
+        .map_or("", |(table_id, _)| table_id);
     match parse_shard_id(table_id, shard_id) {
         Some((ShardStream::Labelled { view_type, .. }, _)) => view_type,
         _ => fallback,

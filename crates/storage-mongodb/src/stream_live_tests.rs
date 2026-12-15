@@ -372,3 +372,48 @@ async fn live_stream_a_stale_capture_records_with_the_view_type_of_the_stream_it
     }
     finish(engine).await;
 }
+
+/// A write whose key info was cached before the table was deleted and created
+/// again lands in the new table's stream, and records with that stream's view
+/// type and images, not the cached capture's.
+#[tokio::test]
+#[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
+async fn live_stream_a_write_through_key_info_of_a_deleted_table_takes_the_new_stream() {
+    let engine = engine().await;
+    stream_table(&engine, "again").await;
+    let key_info = engine
+        .table_key_info(ACCOUNT, "again")
+        .await
+        .expect("key info");
+    engine
+        .delete_table(
+            ACCOUNT,
+            extenddb_core::types::DeleteTableInput {
+                table_name: "again".to_owned(),
+            },
+        )
+        .await
+        .expect("delete");
+    stream_table(&engine, "again").await;
+    let capture = StreamCapture {
+        view_type: StreamViewType::NewAndOldImages,
+        user_identity: None,
+        region: Arc::from("us-east-1"),
+    };
+    let item: Item = [
+        ("pk".to_owned(), AttributeValue::S("k".to_owned())),
+        ("v".to_owned(), AttributeValue::S("1".to_owned())),
+    ]
+    .into_iter()
+    .collect();
+    let maps = extenddb_core::expression::ExpressionMaps::default();
+    engine
+        .put_item(&key_info, item, false, None, &maps, Some(&capture))
+        .await
+        .expect("put");
+    assert_eq!(
+        record_views(&engine, "k").await,
+        [("KEYS_ONLY".to_owned(), None, None)]
+    );
+    finish(engine).await;
+}

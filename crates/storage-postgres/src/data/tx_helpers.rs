@@ -394,11 +394,7 @@ pub(super) async fn write_stream_record_to_shard_in_tx(
 
     // The shard's stream decides the view type, not the capture, which can
     // come from key info cached before the stream was replaced.
-    let view_type = extenddb_storage::stream_lineage::shard_view_type(
-        &key_info.table_id,
-        shard_id,
-        capture.view_type,
-    );
+    let view_type = extenddb_storage::stream_lineage::shard_view_type(shard_id, capture.view_type);
     let (old_image, new_image) =
         extenddb_storage::stream_lineage::images_for(view_type, old_item, new_item);
 

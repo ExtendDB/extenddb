@@ -305,14 +305,21 @@ pub fn assign_shard_id(partition_key: &str, table_id: &str) -> String {
 
 /// Make a stored record carry what its stream's view type allows: the view
 /// type a labelled shard id names, or the record's own for a legacy id.
-/// A record keeps only the images of the capture it was written with, so this
-/// drops images and never adds them.
-pub fn conform_to_stream(record: &mut StreamRecord, table_id: &str, shard_id: &str) {
-    let view_type = extenddb_storage::stream_lineage::shard_view_type(
-        table_id,
-        shard_id,
-        record.dynamodb.stream_view_type,
-    );
+///
+/// A record keeps only the images of the capture it was written with and a
+/// write cannot get the others back. When the capture holds every image the
+/// stream names, the record drops the extra ones and takes the stream's view
+/// type. Otherwise it keeps the capture's view type, so it never names an
+/// image it lacks.
+pub fn conform_to_stream(record: &mut StreamRecord, shard_id: &str) {
+    let own = record.dynamodb.stream_view_type;
+    let view_type = extenddb_storage::stream_lineage::shard_view_type(shard_id, own);
+    let holds = own == StreamViewType::NewAndOldImages
+        || own == view_type
+        || view_type == StreamViewType::KeysOnly;
+    if !holds {
+        return;
+    }
     let data = &mut record.dynamodb;
     if !matches!(
         view_type,
@@ -442,8 +449,8 @@ pub fn stream_record_statement_with_identity(
     // write of that view type has always cost inside the LOGGED BATCH. When the
     // capture is older than the stream (key info cached before a disable and an
     // enable), `conform_to_stream` drops the images the stream excludes on read.
-    // shortcut: a capture narrower than its stream cannot get the missing images
-    // back, because a write does not read the shard rows; upgrade by reading the
+    // shortcut: a capture narrower than its stream keeps its own view type on
+    // read, because a write does not read the shard rows; upgrade by reading the
     // table's current stream view type in the write path.
     let (old_image, new_image) =
         extenddb_storage::stream_lineage::images_for(capture.view_type, old_item, new_item);
@@ -571,32 +578,51 @@ mod tests {
             dynamodb: StreamRecordData {
                 approximate_creation_date_time: 0,
                 keys: item.clone(),
-                new_image: Some(item.clone()),
-                old_image: Some(item.clone()),
+                new_image: matches!(
+                    own,
+                    StreamViewType::NewImage | StreamViewType::NewAndOldImages
+                )
+                .then(|| item.clone()),
+                old_image: matches!(
+                    own,
+                    StreamViewType::OldImage | StreamViewType::NewAndOldImages
+                )
+                .then(|| item.clone()),
                 sequence_number: String::new(),
                 size_bytes: 0,
                 stream_view_type: own,
             },
             user_identity: None,
         };
-        let labelled =
-            shard_id(TID, "2026-10-24T08:54:14.037", StreamViewType::KeysOnly, 0).unwrap();
-        let mut r = record(StreamViewType::NewAndOldImages);
-        conform_to_stream(&mut r, TID, &labelled);
-        assert_eq!(r.dynamodb.stream_view_type, StreamViewType::KeysOnly);
-        assert!(r.dynamodb.new_image.is_none() && r.dynamodb.old_image.is_none());
-
-        let labelled =
-            shard_id(TID, "2026-10-24T08:54:14.037", StreamViewType::NewImage, 0).unwrap();
-        let mut r = record(StreamViewType::NewAndOldImages);
-        conform_to_stream(&mut r, TID, &labelled);
-        assert!(r.dynamodb.new_image.is_some() && r.dynamodb.old_image.is_none());
-
+        let id = |view| shard_id(TID, "2026-10-24T08:54:14.037", view, 0).unwrap();
+        let conformed = |own, stream_id: &str| {
+            let mut r = record(own);
+            conform_to_stream(&mut r, stream_id);
+            (
+                r.dynamodb.stream_view_type,
+                r.dynamodb.new_image.is_some(),
+                r.dynamodb.old_image.is_some(),
+            )
+        };
+        use StreamViewType::{KeysOnly, NewAndOldImages, NewImage, OldImage};
+        assert_eq!(
+            conformed(NewAndOldImages, &id(KeysOnly)),
+            (KeysOnly, false, false)
+        );
+        assert_eq!(
+            conformed(NewAndOldImages, &id(NewImage)),
+            (NewImage, true, false)
+        );
+        assert_eq!(conformed(NewImage, &id(KeysOnly)), (KeysOnly, false, false));
+        // The capture lacks an image the stream names: the record stays as captured.
+        assert_eq!(conformed(NewImage, &id(OldImage)), (NewImage, true, false));
+        assert_eq!(conformed(OldImage, &id(NewImage)), (OldImage, false, true));
+        assert_eq!(
+            conformed(KeysOnly, &id(NewAndOldImages)),
+            (KeysOnly, false, false)
+        );
         let legacy = format!("shardId-{TID}-{:012}", 0);
-        let mut r = record(StreamViewType::OldImage);
-        conform_to_stream(&mut r, TID, &legacy);
-        assert_eq!(r.dynamodb.stream_view_type, StreamViewType::OldImage);
-        assert!(r.dynamodb.new_image.is_none() && r.dynamodb.old_image.is_some());
+        assert_eq!(conformed(OldImage, &legacy), (OldImage, false, true));
     }
 
     #[test]

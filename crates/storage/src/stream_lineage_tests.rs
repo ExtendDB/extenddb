@@ -633,13 +633,15 @@ fn an_enable_closes_the_open_shards_of_every_earlier_stream() {
 fn a_labelled_shard_names_the_view_type_and_a_legacy_one_takes_the_fallback() {
     let labelled = shard_id(TID, OLD, StreamViewType::KeysOnly, 1).unwrap();
     let legacy = format!("shardId-{TID}-{:016}", 1);
-    let wide = StreamViewType::NewAndOldImages;
+    let other = shard_id("other-table-id", OLD, StreamViewType::NewImage, 1).unwrap();
+    let fallback = StreamViewType::OldImage;
     assert_eq!(
-        shard_view_type(TID, &labelled, wide),
+        shard_view_type(&labelled, fallback),
         StreamViewType::KeysOnly
     );
-    assert_eq!(shard_view_type(TID, &legacy, wide), wide);
-    assert_eq!(shard_view_type("other", &labelled, wide), wide);
+    assert_eq!(shard_view_type(&legacy, fallback), fallback);
+    assert_eq!(shard_view_type(&other, fallback), StreamViewType::NewImage);
+    assert_eq!(shard_view_type("not-a-shard-id", fallback), fallback);
 }
 
 #[test]
