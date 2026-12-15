@@ -72,6 +72,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Update expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Key condition expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Operators and functions in an expression | 300 | Enforced | `validate_operator_count`, `LimitsConfig::max_expression_operators`; condition, filter and key condition expressions, not on TransactWriteItems |
+| Operands of an `IN` list | 100 | Enforced | `MAX_IN_OPERANDS`. The semantic pass (`walk_condition`) checks it after the operands of the list in condition, filter and key condition expressions, TransactWriteItems included. The PartiQL parser and the SearchVectors filter walk check the same limit. The legacy `ScanFilter`, `QueryFilter` and `Expected` are not counted, as on DynamoDB (measured 2026-12-15) |
 | Expression attribute names | 2 MB total | Not enforced | Per-entry key/value validated (`serde_helpers`); no aggregate size validation |
 | Expression attribute values | 2 MB total | Not enforced | Per-entry key/value validated (`serde_helpers`); no aggregate size validation |
 

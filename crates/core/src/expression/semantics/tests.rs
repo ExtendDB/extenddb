@@ -550,6 +550,46 @@ fn condition_operand_counts_and_types() {
     assert_eq!(condition_err("begins_with(:b, pk)", &m), "OK");
 }
 
+// Measured on Amazon DynamoDB on 2026-12-15 with Scan filters (#1943): an IN
+// list holds at most 100 operands, counted as written, and the walk refuses a
+// longer one after its operands and the nodes before it.
+#[test]
+fn in_list_operand_count() {
+    let refs: Vec<String> = (0..150).map(|i| format!(":v{i}")).collect();
+    let values: Vec<(&str, AttributeValue)> = refs
+        .iter()
+        .map(|r| (r.as_str(), s()))
+        .chain([(":w", s())])
+        .collect();
+    let m = maps(&[("#s", "status")], &values);
+    let list = |n: usize| refs[..n].join(", ");
+    let count = |n: usize| {
+        format!("{C}The IN operator is provided with too many operands; number of operands: {n}")
+    };
+    for (expr, want) in [
+        (format!("#s IN ({})", list(100)), "OK".to_owned()),
+        (format!("#s IN ({})", list(101)), count(101)),
+        (format!("#s IN ({})", list(150)), count(150)),
+        (format!("#s IN ({})", [":v0"; 101].join(", ")), count(101)),
+        (format!("a IN (a, {})", list(100)), count(101)),
+        (format!("#s IN ({}) AND #q = :w", list(101)), count(101)),
+        (
+            format!("#q = :w AND #s IN ({})", list(101)),
+            format!(
+                "{C}An expression attribute name used in the document path is not defined; attribute name: #q"
+            ),
+        ),
+        (
+            format!("#s IN ({}, :zz)", list(100)),
+            format!(
+                "{C}An expression attribute value used in expression is not defined; attribute value: :zz"
+            ),
+        ),
+    ] {
+        assert_eq!(condition_err(&expr, &m), want, "{expr}");
+    }
+}
+
 fn key_condition_err(expr: &str) -> String {
     let tokens = tokenize(expr).unwrap();
     match crate::expression::parse_key_condition(&tokens) {

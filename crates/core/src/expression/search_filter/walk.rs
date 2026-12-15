@@ -12,12 +12,10 @@
 use std::collections::HashMap;
 
 use super::grammar::{Call, Element, Node, Operand};
-use crate::expression::CompareOp;
 use crate::expression::resolver::{ANY_TYPE, attribute_type_code};
+use crate::expression::{CompareOp, MAX_IN_OPERANDS, too_many_in_operands};
 use crate::types::AttributeValue;
 
-/// The most values an IN list takes.
-pub(super) const MAX_IN_OPERANDS: usize = 100;
 /// The most operators an expression takes.
 pub(super) const MAX_OPERATORS: usize = 300;
 /// The combined size limit: the expression plus every substitution it makes.
@@ -94,10 +92,7 @@ fn check_leaf(node: &Node, maps: &Maps<'_>) -> Result<(), String> {
                 operand(o, maps)?;
             }
             if list.len() > MAX_IN_OPERANDS {
-                return Err(format!(
-                    "The IN operator is provided with too many operands; number of operands: {}",
-                    list.len()
-                ));
+                return Err(too_many_in_operands(list.len()));
             }
             distinct_first_operand("IN", subject, list.iter(), maps)
         }

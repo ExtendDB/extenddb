@@ -9,6 +9,7 @@ use super::super::kind::ExpressionKind;
 use super::super::resolver::{
     ANY_TYPE, ExpressionMaps, attribute_type_code, validate_ordering_operand_types,
 };
+use super::super::{MAX_IN_OPERANDS, too_many_in_operands};
 use super::check_condition_call_name;
 use super::errors::{
     operand_count_err, operand_type_err, requires_document_path, validation, with_kind,
@@ -65,6 +66,9 @@ fn walk_condition(
             walk_condition_operand(operand, list_index, maps, kind)?;
             for item in list {
                 walk_condition_operand(item, list_index, maps, kind)?;
+            }
+            if list.len() > MAX_IN_OPERANDS {
+                return Err(validation(kind, &too_many_in_operands(list.len())));
             }
             Ok(())
         }
