@@ -384,9 +384,9 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            // Taken once the batches answered, as in `update_item_impl`.
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
-            held.release().await;
+            // Released once the batches answered, as in `update_item_impl`.
+            self.release_taken_ttl_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {
@@ -495,9 +495,9 @@ impl CassandraEngine {
                     mutation_timestamp,
                 )
                 .await;
-            // Taken once the batches answered, as in `update_item_impl`.
-            let held = self.hold_ttl_claim(key_info, &item, ttl_claim);
-            held.release().await;
+            // Released once the batches answered, as in `update_item_impl`.
+            self.release_taken_ttl_claim(key_info, &item, ttl_claim)
+                .await;
             let applied = write_result?;
 
             if !applied {

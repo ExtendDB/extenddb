@@ -24,7 +24,7 @@ use crate::response::{
 };
 use crate::throttle_helpers::{
     classify_data_operation, extract_partition_value, table_description_to_throughput,
-    update_throttle_buckets,
+    throttle_error, update_throttle_buckets,
 };
 
 /// Main Virtual `DynamoDB` request handler.
@@ -107,23 +107,26 @@ pub(crate) async fn handle_request(
     // MissingAuthenticationTokenException, and a body of one space is
     // SerializationException). So an empty body is parsed, and refused, only
     // after authentication. Any other body within serde_json's default depth
-    // is parsed here, as it always was. A deeper one only has its syntax
-    // checked, by a walk that does not recurse, until the caller is
-    // authenticated, so no unauthenticated request makes this thread recurse
-    // past that depth (see request_parse).
+    // is read here with the parser's own rules, as it always was, but builds no
+    // tree. A deeper one only has its syntax checked, by a walk that does not
+    // recurse. Neither builds a tree; the first holds at most about six
+    // copies of the body besides the caller's (the retry's copy and the
+    // scratch buffer each grow by doubling, and the texts of raw values wait
+    // in a list), the second only a
+    // stack of the open containers (see request_parse), and the body is parsed once the caller is
+    // authenticated (#1416). No check before authentication reads a member of
+    // the body: the operation comes from the X-Amz-Target header, and the
+    // table name, ARN and limit checks run in `authorize_request`.
+    // Do not parse the body into a tree above this line: the handler test in
+    // `request_parse_memory_tests` fails when this thread builds a tree before
+    // `authenticate` (#1416). The test counts the heap of the calling thread
+    // only, so a tree built on another thread (`std::thread::scope` in the
+    // check, `spawn_blocking` above it) is not seen by it.
     let depth = crate::request_parse::nesting_depth(&body);
-    let pre_auth_input = if body.is_empty() {
-        None
-    } else if depth <= crate::request_parse::UNAUTHENTICATED_PARSE_DEPTH {
-        match crate::request_parse::parse_request_value(&body, depth) {
-            Ok(v) => Some(v),
-            Err(e) => return error_response(&e, &request_id),
-        }
-    } else if let Err(e) = crate::request_parse::check_request_syntax(&body) {
+    let pre_auth_check = crate::request_parse::check_before_authentication(&body, depth);
+    if let Err(e) = pre_auth_check {
         return error_response(&e, &request_id);
-    } else {
-        None
-    };
+    }
 
     // --- Auth segment ---
     let auth_start = std::time::Instant::now();
@@ -134,14 +137,11 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let auth_us = auth_start.elapsed().as_micros() as f64;
 
-    // An empty body, or one deeper than the pre-auth depth, is parsed now, on
-    // a thread whose stack `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = match pre_auth_input {
-        Some(v) => v,
-        None => match crate::request_parse::parse_request_value(&body, depth) {
-            Ok(v) => v,
-            Err(e) => return error_response(&e, &request_id),
-        },
+    // The body is parsed now, on a thread whose stack
+    // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
+    let input: Value = match crate::request_parse::parse_request_value(&body, depth) {
+        Ok(v) => v,
+        Err(e) => return error_response(&e, &request_id),
     };
 
     let account_id: Arc<str> = match &identity {
@@ -323,8 +323,17 @@ pub(crate) async fn handle_request(
             .and_then(|tn| ctx.authorized_key_info.get(tn))
             .and_then(Option::as_ref),
     );
+    // A name the table name rules refuse (length or pattern), and the ARN of
+    // a table in another Region, are not throttled: the engine answers them
+    // as it does with capacity left. The service refuses such a name before
+    // any throttle (measured 2026-11-25 with GetItem and PutItem on `ab`, an
+    // empty name, 256 characters and the ARN of a table in another Region).
+    // The ARN of a table in this account and Region is checked by the name it
+    // carries, and a throttle refusal names that table.
     if let Some(ref tn) = table_name
         && (is_read_op || is_write_op)
+        && let name = crate::authz_resource::key_lookup_name(tn, &state.region, &ctx.account_id)
+        && extenddb_core::validation::validate_table_name(&name, &state.limits).is_ok()
     {
         if !state.throttle.is_registered(&ctx.account_id, tn)
             && let Ok(desc) = ctx
@@ -350,8 +359,12 @@ pub(crate) async fn handle_request(
             is_write_op,
             partition_value.as_deref(),
         );
-        if result != extenddb_core::throttle::ThrottleResult::Allowed {
-            let metric = if result == extenddb_core::throttle::ThrottleResult::ThrottledRead {
+        if let Some(cause) = result.cause() {
+            let throttled_read = matches!(
+                result,
+                extenddb_core::throttle::ThrottleResult::ThrottledRead(_)
+            );
+            let metric = if throttled_read {
                 extenddb_core::metrics::MetricName::ReadThrottleEvents
             } else {
                 extenddb_core::metrics::MetricName::WriteThrottleEvents
@@ -372,13 +385,15 @@ pub(crate) async fn handle_request(
                 None,
                 Some(&operation),
             );
+            // The service names the throttled resource and the limit on a
+            // throttle: one reason with the table ARN, the same string
+            // DescribeTable returns as TableArn. The error class, the message
+            // and the limit follow the bucket that refused and the table's
+            // billing mode.
+            let table_arn =
+                extenddb_storage::util::table_arn(&state.region, &ctx.account_id, &name);
             return error_response(
-                &DynamoDbError::ProvisionedThroughputExceededException(
-                    "The level of configured provisioned throughput for the table \
-                         was exceeded. Consider increasing your provisioning level \
-                         with the UpdateTable API."
-                        .to_owned(),
-                ),
+                &throttle_error(cause, throttled_read, &table_arn),
                 &request_id,
             );
         }
@@ -569,3 +584,10 @@ pub(crate) async fn handle_request(
 
     response
 }
+
+#[cfg(test)]
+mod throttle_wire_tests;
+
+#[cfg(test)]
+#[path = "handler_member_order_tests.rs"]
+mod member_order_tests;

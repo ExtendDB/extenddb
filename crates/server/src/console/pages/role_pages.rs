@@ -62,7 +62,7 @@ pub async fn new_role_form(
     "Action": "sts:AssumeRole"
   }}]
 }}</textarea>
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts/{eid}" class="btn">Cancel</a>
 </div>
@@ -261,7 +261,7 @@ pub async fn role_detail(
     let _ = write!(
         content,
         r#"<h2>Trust Policy</h2>
-<div class="card"><pre style="white-space:pre-wrap;word-break:break-word">{}</pre></div>"#,
+<div class="card"><pre class="con-pre-wrap">{}</pre></div>"#,
         html::escape(&tp_pretty)
     );
 
@@ -270,7 +270,7 @@ pub async fn role_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/roles/{ern}/policies/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">Add Policy</a>"#
+            r#"<a href="/console/accounts/{eid}/roles/{ern}/policies/new" class="btn btn-primary btn-sm con-btn-add">Add Policy</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Policy Name</th><th></th></tr></thead><tbody>");

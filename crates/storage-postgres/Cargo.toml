@@ -66,5 +66,7 @@ bcrypt = { workspace = true }
 async-trait = { workspace = true }
 zeroize = { workspace = true }
 urlencoding = { workspace = true }
+# The parser sqlx reads a connection string with, at the same version.
+url = { workspace = true }
 libc = { workspace = true }
 

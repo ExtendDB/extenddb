@@ -18,6 +18,32 @@ use crate::{
     migrations, operations, serve_lock,
 };
 
+/// Why `SqliteEngine::bootstrap_dev_rows` stopped.
+#[derive(Debug)]
+pub(crate) enum DevBootstrapError {
+    /// `EXTENDDB_ADMIN_USER` or `EXTENDDB_ADMIN_PASSWORD` failed the checks
+    /// the management API applies to an admin; nothing was written for the
+    /// admin. The text names the variable and the rule.
+    Refused(String),
+    /// A catalog read or write failed.
+    Store(extenddb_storage::error::StorageError),
+}
+
+impl From<extenddb_storage::error::StorageError> for DevBootstrapError {
+    fn from(e: extenddb_storage::error::StorageError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl std::fmt::Display for DevBootstrapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(message) => f.write_str(message),
+            Self::Store(e) => e.fmt(f),
+        }
+    }
+}
+
 /// The SQLite backend, for installation via
 /// [`extenddb_storage::set_backend`] in a thin bin.
 ///
@@ -48,21 +74,29 @@ use extenddb_storage::settings_store::SettingsStoreError;
 use crate::sqlite_util::sqlite_url;
 
 /// Open a small catalog-only pool for the settings/diagnostics factories,
-/// with the pragmas of every SQLite pool. With `write` false the pool opens
-/// the file read-only, as a status read does: nothing in the file changes
-/// (no journal mode switch) and a missing file is not created.
+/// with the pragmas of every SQLite pool. With `write` the pool opens the
+/// file for writing whatever `mode` the location gives, and it sets the file
+/// modes the engine sets. With `write` false the pool opens the file
+/// read-only, as a status read does: nothing in the file changes (no journal
+/// mode switch, no mode change) and a missing file is not created.
 pub(crate) async fn catalog_pool(
     connection_string: &str,
     write: bool,
-) -> Result<sqlx::SqlitePool, sqlx::Error> {
-    let options: sqlx::sqlite::SqliteConnectOptions = sqlite_url(connection_string).parse()?;
-    sqlx::sqlite::SqlitePoolOptions::new()
+) -> Result<sqlx::SqlitePool, String> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(4)
         .after_connect(move |conn, _| {
             Box::pin(async move { crate::sqlite_util::set_connection_pragmas(conn, write).await })
-        })
-        .connect_with(options.read_only(!write))
+        });
+    if write {
+        return crate::file_mode::connect(connection_string, pool, true).await;
+    }
+    let options: sqlx::sqlite::SqliteConnectOptions = sqlite_url(connection_string)
+        .parse()
+        .map_err(|e: sqlx::Error| e.to_string())?;
+    pool.connect_with(options.read_only(true))
         .await
+        .map_err(|e| e.to_string())
 }
 
 // ── Bootstrapper ───────────────────────────────────────────────────────
@@ -241,14 +275,20 @@ pub(crate) fn sqlite_server_components_factory(
         // deployment: written here for an in-memory database and in a dev
         // build, which need no `init`. Each row is written only when absent.
         if in_memory || dev {
-            let admin_user = std::env::var("EXTENDDB_ADMIN_USER").ok();
-            let admin_password = std::env::var("EXTENDDB_ADMIN_PASSWORD").ok();
+            let admin_user = std::env::var_os("EXTENDDB_ADMIN_USER");
+            let admin_password = std::env::var_os("EXTENDDB_ADMIN_PASSWORD");
+            let printed_user = admin_user
+                .as_deref()
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("admin")
+                .to_owned();
             if let Some(password) = engine
-                .bootstrap_dev_rows(admin_user.as_deref(), admin_password.as_deref())
+                .bootstrap_dev_rows(admin_user, admin_password)
                 .await
                 .map_err(|e| BackendError::InitializationFailed(e.to_string()))?
             {
-                let user = admin_user.as_deref().unwrap_or("admin");
+                let user = printed_user.as_str();
                 let durability = if in_memory {
                     "In-memory backend: ephemeral admin credentials (lost on restart)"
                 } else {

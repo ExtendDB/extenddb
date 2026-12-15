@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::Projection;
+use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
 use extenddb_core::types::{
     CancellationReason, ItemResponse, TransactGetItemsInput, TransactGetItemsOutput,
     item_size_bytes,
@@ -54,12 +54,13 @@ pub async fn handle_transact_get_items(
     // (top-level ValidationException).
     // Measured against DynamoDB for #108.
     let mut projections: Vec<Option<Projection>> = Vec::with_capacity(input.transact_items.len());
+    let mut key_path_roots: Vec<Vec<String>> = Vec::with_capacity(input.transact_items.len());
     for tgi in &input.transact_items {
         if let Some(ref proj_str) = tgi.get.projection_expression {
             let maps = build_expression_maps(tgi.get.expression_attribute_names.as_ref(), None);
-            let projection =
+            let (projection, list_index) =
                 crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
-            let compiled = Projection::compile(&projection, &maps, true)?;
+            let compiled = Projection::compile(&projection, list_index.as_deref(), &maps, true)?;
             let mut extra_names = HashSet::new();
             for path in &projection {
                 for el in path {
@@ -79,9 +80,14 @@ pub async fn handle_transact_get_items(
                 &HashSet::new(),
             )?;
             projections.push(Some(compiled));
+            key_path_roots.push(deep_path_roots(
+                projection.iter().map(Vec::as_slice),
+                &maps,
+            )?);
         } else {
             // No projection: transactions accept names with no expression.
             projections.push(None);
+            key_path_roots.push(Vec::new());
         }
         // A number the service cannot read in the key comes after this item's
         // projection checks and before the next item's (measured 2026-10-27).
@@ -116,6 +122,9 @@ pub async fn handle_transact_get_items(
             .and_then(|()| {
                 validation::validate_key_size_limits(&tgi.get.key, &ki.key_schema, &ctx.limits)
             })
+            // A projection path into a key attribute comes after the key
+            // checks of its item (measured 2026-12-12).
+            .and_then(|()| refuse_read_path_into_key(&key_path_roots[i], ki, false))
             .err()
             .map(|e| (i, e))
         });

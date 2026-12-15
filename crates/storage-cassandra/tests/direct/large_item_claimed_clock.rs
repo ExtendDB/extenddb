@@ -29,6 +29,11 @@ use crate::large_item_support::{
 
 /// A TTL table with a synchronous GSI on `g`, an LSI that projects every
 /// attribute and a stream.
+/// `lead` in microseconds, as the lead hook takes it.
+fn micros(lead: Duration) -> i64 {
+    i64::try_from(lead.as_micros()).unwrap()
+}
+
 fn ttl_table() -> Shape {
     Shape {
         gsi: true,
@@ -63,7 +68,7 @@ async fn a_delete_of_an_item_written_ahead(name: &str, lead: Duration, same_host
     let (key_info, _guard) = create(&engine, name, shape).await;
     let expiry = future_expiry();
     let item = sized_item("p1", 100_000, Some("g1"), Some("l1"), Some(&expiry));
-    lead_update_item_timestamps(&key_info.account_id, lead);
+    lead_update_item_timestamps(&key_info.account_id, micros(lead));
     put(&engine, &key_info, shape, &item).await;
     clear_update_item_losses(&key_info.account_id);
     let behind = if same_host {
@@ -299,7 +304,7 @@ async fn the_next_claims_after_a_delete_of_an_item_written_ahead(name: &str) {
     let (key_info, _guard) = create(&engine, name, shape).await;
     let expiry = future_expiry();
     let item = sized_item("p1", 100_000, Some("g1"), Some("l1"), Some(&expiry));
-    lead_update_item_timestamps(&key_info.account_id, Duration::from_secs(5));
+    lead_update_item_timestamps(&key_info.account_id, micros(Duration::from_secs(5)));
     put(&engine, &key_info, shape, &item).await;
     clear_update_item_losses(&key_info.account_id);
     engine

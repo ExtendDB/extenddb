@@ -266,48 +266,84 @@ impl CassandraEngine {
         crate::cassandra_util::lwt_applied(&result)
     }
 
-    /// The base row's delete and the effects of a claimed delete of `row`.
-    /// Returns the number of GSI queue rows written.
+    /// The base row's delete and the effects of a claimed delete of `row`,
+    /// which `held` holds. Returns the number of GSI queue rows written.
     ///
     /// Within [`BATCH_BUDGET_BYTES`] this is one batch at `timestamp`, the
-    /// mutation timestamp pinned after the claim, the base row's delete first,
-    /// as before. Past it the claim is the delete's hold, and the delete runs
-    /// [`Self::run_held_delete`] at the claim's write time (`held_at`).
+    /// mutation timestamp pinned after the claim at `pinned_at`, the base
+    /// row's cell deletes first, each at its own time (`ClaimedRowTimes`),
+    /// then the claim's release once Cassandra's clock passes them. Past it
+    /// the claim is the delete's hold, and the delete runs
+    /// [`Self::run_held_delete`] at the claim's write time (`held_at`). Either way the
+    /// writes run in a task of their own, which the request awaits, and a
+    /// failure releases the claim.
     pub(super) async fn run_claimed_delete(
         &self,
         row: &ClaimedRow<'_>,
         effects: &DeleteEffects<'_>,
         record: Option<(String, crate::stream_util::UnstoredSequence)>,
         timestamp: i64,
-        claim: Option<uuid::Uuid>,
+        mut held: super::delete_item::HeldClaim,
+        pinned_at: tokio::time::Instant,
     ) -> Result<usize, StorageError> {
-        let mut base = Units::default();
-        let (cql, values) = row.delete_row();
-        base.push(cql, values);
         let mut after = Units::default();
         if let Some((cql, unstored)) = record {
             after.push_record(cql, Some(unstored), &effects.key_info.account_id);
         }
-        let (sized, _) = self.effects_of(effects, false, QueueRead::Size).await?;
-        if base.bytes() + sized.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {
-            let (units, enqueued) = self
-                .effects_of(effects, false, QueueRead::AfterHold)
-                .await?;
-            base.append(units);
-            base.append(after);
-            self.run_units(row.keyspace, base, Some(timestamp), "Batch execution")
-                .await?;
-            return Ok(enqueued);
+        let planned = async {
+            let (sized, _) = self.effects_of(effects, false, QueueRead::Size).await?;
+            // The base row's cell deletes, sized at the widest stamp.
+            let mut base = Units::default();
+            super::delete_item::ClaimedRowTimes {
+                item: Some(i64::MAX),
+                marker: Some(i64::MAX),
+                partition_delete: row.sk.is_none().then_some(i64::MAX),
+                claim: None,
+            }
+            .delete_base_row(row, &mut base);
+            if base.bytes() + sized.bytes() + after.bytes() <= BATCH_BUDGET_BYTES {
+                let times = self
+                    .claimed_row_times(row, held.claim(), timestamp)
+                    .await?;
+                let (units, enqueued) = self
+                    .effects_of(effects, false, QueueRead::AfterHold)
+                    .await?;
+                let mut base = Units::default();
+                times.delete_base_row(row, &mut base);
+                base.append(units);
+                return Ok((ClaimedPlan::OneBatch(base, times), enqueued));
+            }
+            let stamps = match held.claim() {
+                Some(claim) => self.held_at(row, claim).await?,
+                None => HeldStamps {
+                    image: timestamp,
+                    row: timestamp,
+                },
+            };
+            let (units, enqueued) = self.effects_of(effects, true, QueueRead::AfterHold).await?;
+            Ok::<_, StorageError>((ClaimedPlan::Held(units, stamps), enqueued))
         }
-        let stamps = match claim {
-            Some(claim) => self.held_at(row, claim).await?,
-            None => HeldStamps {
-                image: timestamp,
-                row: timestamp,
-            },
+        .await;
+        let (plan, enqueued) = match planned {
+            Ok(planned) => planned,
+            Err(error) => {
+                held.release().await;
+                return Err(error);
+            }
         };
-        let (units, enqueued) = self.effects_of(effects, true, QueueRead::AfterHold).await?;
-        self.run_held_delete(row, units, after, stamps).await?;
+        match plan {
+            ClaimedPlan::OneBatch(mut units, times) => {
+                units.append(after);
+                held.commit(row.keyspace.to_owned(), units, timestamp, times, pinned_at)
+                    .await?;
+            }
+            ClaimedPlan::Held(units, stamps) => {
+                let steps = self.held_delete_steps(row, units, after, stamps);
+                let (engine, keyspace) = (self.clone(), row.keyspace.to_owned());
+                held.commit_held(async move { engine.run_sequence(&keyspace, steps, "delete").await })
+                    .await?;
+            }
+        }
         Ok(enqueued)
     }
 
@@ -320,30 +356,65 @@ impl CassandraEngine {
         row: &ClaimedRow<'_>,
         owner: uuid::Uuid,
     ) -> Result<HeldStamps, StorageError> {
+        let times = self
+            .row_write_times(row, owner, crate::cassandra_util::Stmt::SerialRead)
+            .await?;
+        let at = times.owner;
+        Ok(HeldStamps {
+            image: at
+                .max(times.item.unwrap_or(at))
+                .max(times.version.unwrap_or(at)),
+            row: at,
+        })
+    }
+
+    /// The write times of `row`'s cells, read as `kind` says while `owner`
+    /// holds the row: its owner's, its image's and version's, the
+    /// `created_to_prepare` mark's, and on a table without a sort key the
+    /// `partition_max_delete_timestamp` column's. Answers TransactionConflict
+    /// when another owner holds the row, or none does.
+    pub(super) async fn row_write_times(
+        &self,
+        row: &ClaimedRow<'_>,
+        owner: uuid::Uuid,
+        kind: crate::cassandra_util::Stmt,
+    ) -> Result<RowWriteTimes, StorageError> {
         use cdrs_tokio::types::IntoRustByName as _;
+        let columns = if row.sk.is_some() {
+            "prepared_txn_id, WRITETIME(prepared_txn_id) AS owner_at, \
+             WRITETIME(item_data) AS item_at, WRITETIME(version) AS version_at, \
+             WRITETIME(created_to_prepare) AS marker_at"
+        } else {
+            "prepared_txn_id, WRITETIME(prepared_txn_id) AS owner_at, \
+             WRITETIME(item_data) AS item_at, WRITETIME(version) AS version_at, \
+             WRITETIME(created_to_prepare) AS marker_at, \
+             WRITETIME(partition_max_delete_timestamp) AS partition_delete_at"
+        };
         let found = super::select_by_pk_at(
             &self.session,
             row.keyspace,
             row.table,
-            "prepared_txn_id, WRITETIME(prepared_txn_id) AS held_at, \
-             WRITETIME(item_data) AS item_at, WRITETIME(version) AS version_at",
+            columns,
             row.pk_text,
             row.sk.map(|(sk, _)| sk),
             row.sk.map(|(_, sk_col)| sk_col),
-            crate::cassandra_util::Stmt::SerialRead,
+            kind,
         )
         .await?;
-        let held = found.and_then(|found| {
+        let times = found.and_then(|found| {
             let current: Option<uuid::Uuid> = found.get_by_name("prepared_txn_id").ok().flatten();
-            let at: Option<i64> = found.get_by_name("held_at").ok().flatten();
-            let item_at: Option<i64> = found.get_by_name("item_at").ok().flatten();
-            let version_at: Option<i64> = found.get_by_name("version_at").ok().flatten();
-            at.filter(|_| current == Some(owner)).map(|at| HeldStamps {
-                image: at.max(item_at.unwrap_or(at)).max(version_at.unwrap_or(at)),
-                row: at,
-            })
+            let at = |name: &str| -> Option<i64> { found.get_by_name(name).ok().flatten() };
+            at("owner_at")
+                .filter(|_| current == Some(owner))
+                .map(|owner_at| RowWriteTimes {
+                    owner: owner_at,
+                    item: at("item_at"),
+                    version: at("version_at"),
+                    marker: at("marker_at"),
+                    partition_delete: at("partition_delete_at"),
+                })
         });
-        held.ok_or_else(|| {
+        times.ok_or_else(|| {
             StorageError::TransactionConflict(
                 "Item is being modified by a concurrent operation".to_owned(),
             )
@@ -380,10 +451,22 @@ impl CassandraEngine {
     async fn run_held_delete(
         &self,
         row: &ClaimedRow<'_>,
-        mut effects: Units,
+        effects: Units,
         record: Units,
         stamps: HeldStamps,
     ) -> Result<(), StorageError> {
+        let steps = self.held_delete_steps(row, effects, record, stamps);
+        self.run_sequence(row.keyspace, steps, "delete").await
+    }
+
+    /// The steps of [`Self::run_held_delete`].
+    fn held_delete_steps(
+        &self,
+        row: &ClaimedRow<'_>,
+        mut effects: Units,
+        record: Units,
+        stamps: HeldStamps,
+    ) -> Vec<(Units, Option<i64>)> {
         let (cql, values) = row.delete_image();
         effects.push(cql, values);
         let (cql, values) = row.delete_row_at(stamps.row - 1);
@@ -391,17 +474,32 @@ impl CassandraEngine {
         let mut last = Units::default();
         let (cql, values) = row.delete_row();
         last.push(cql, values);
-        self.run_sequence(
-            row.keyspace,
-            vec![
-                (effects, Some(stamps.image)),
-                (record, Some(stamps.image)),
-                (last, Some(stamps.row)),
-            ],
-            "delete",
-        )
-        .await
+        vec![
+            (effects, Some(stamps.image)),
+            (record, Some(stamps.image)),
+            (last, Some(stamps.row)),
+        ]
     }
+}
+
+/// What a claimed delete runs: one batch, with the times its base row's
+/// cells are deleted at, or a held delete's effects with its stamps.
+enum ClaimedPlan {
+    OneBatch(Units, super::delete_item::ClaimedRowTimes),
+    Held(Units, HeldStamps),
+}
+
+/// The write times of a held row's cells
+/// ([`CassandraEngine::row_write_times`]), in microseconds.
+pub(super) struct RowWriteTimes {
+    /// The owner's: the Paxos ballot of the hold or claim.
+    pub(super) owner: i64,
+    pub(super) item: Option<i64>,
+    pub(super) version: Option<i64>,
+    /// `created_to_prepare`'s, which only transactions write.
+    pub(super) marker: Option<i64>,
+    /// `partition_max_delete_timestamp`'s, on a table without a sort key.
+    pub(super) partition_delete: Option<i64>,
 }
 
 /// The write timestamps of a held delete's steps ([`CassandraEngine::held_at`]).
@@ -503,10 +601,17 @@ impl ClaimedRow<'_> {
 
     /// The row's delete at `stamp`, which keeps the cells written after it.
     fn delete_row_at(&self, stamp: i64) -> (String, QueryValues) {
+        self.delete_at("", stamp)
+    }
+
+    /// `DELETE <columns> FROM` the row `USING TIMESTAMP stamp`, every column
+    /// when `columns` is empty.
+    pub(super) fn delete_at(&self, columns: &str, stamp: i64) -> (String, QueryValues) {
         let (keyspace, table) = (self.keyspace, self.table);
         let mut values = Vec::new();
         let key = self.key(&mut values);
-        let cql = format!("DELETE FROM {keyspace}.{table} USING TIMESTAMP {stamp} WHERE {key}");
+        let cql =
+            format!("DELETE {columns}FROM {keyspace}.{table} USING TIMESTAMP {stamp} WHERE {key}");
         (cql, QueryValues::SimpleValues(values))
     }
 

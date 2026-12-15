@@ -238,6 +238,12 @@ def _requests(t: str, table: dict) -> list[tuple[str, str, str, str, Any]]:
         ("RestoreTableFromBackup", "owner", "", "",
          lambda c: c["dynamodb"].restore_table_from_backup(
              BackupArn=backup, TargetTableName=f"r{uuid.uuid4().hex[:8]}")),
+        # A TargetTableName outside the pattern gets the same answers: the
+        # account comes before the name (measured on DynamoDB on 3 Dec 2026,
+        # with an account that exists and one that does not).
+        ("RestoreTableFromBackup refused name", "owner", "", "",
+         lambda c: c["dynamodb"].restore_table_from_backup(
+             BackupArn=backup, TargetTableName="a b")),
         ("CreateBackup", "owner", "", "",
          lambda c: c["dynamodb"].create_backup(TableName=t, BackupName="xbk")),
         ("ListBackups", "owner", "", "",

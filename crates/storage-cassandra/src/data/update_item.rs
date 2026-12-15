@@ -268,8 +268,7 @@ impl CassandraEngine {
             // claim until it expires, since a release that reached Cassandra
             // before that batch would let the next writer start from the
             // image the batch replaces.
-            let held = self.hold_ttl_claim(key_info, key, ttl_claim);
-            held.release().await;
+            self.release_taken_ttl_claim(key_info, key, ttl_claim).await;
             let applied = write_result?;
 
             if applied {
@@ -484,6 +483,9 @@ impl CassandraEngine {
         // item's effects run as several batches (`data::write_batches`); a
         // failure between two leaves the later effects unwritten, as a failure
         // after the LWT leaves all of them.
+        if mutation_timestamp.is_some() {
+            crate::test_hooks::after_ttl_claim(&key_info.account_id).await;
+        }
         let index_stamp = mutation_timestamp.is_none().then_some(next_version);
         let ttl = ttl_attribute.map(|attribute| super::write_effects::TtlWrite {
             attribute,

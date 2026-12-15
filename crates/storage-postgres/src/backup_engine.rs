@@ -39,10 +39,11 @@ use futures::future::BoxFuture;
 use crate::PostgresEngine;
 use crate::catalog_json::{escape_json, from_catalog_json, to_catalog_json, unescape_json};
 use crate::create_table::{RestoreRegistration, RestoreSource};
-use crate::data::key_text::{composite_pk_to_text, holds_nul_key, parse_sk};
+use crate::data::gsi_build::indexable;
+use crate::data::key_text::{composite_pk_to_text, parse_sk};
 use crate::data::{
-    all_sort_key_info, data_table_name, index_table_name, insert_index_rows_multi,
-    item_has_index_keys, json_to_item, project_item_for_index, table_storage_relations,
+    all_sort_key_info, data_table_name, index_table_name, insert_index_rows_multi, json_to_item,
+    project_item_for_index, table_storage_relations,
 };
 
 /// Convert a `PostgreSQL` `TIMESTAMPTZ` to epoch seconds as `f64`, keeping the
@@ -242,13 +243,12 @@ pub(crate) async fn insert_restore_rows(
 
     for idx in indexes {
         let idx_sks = all_sort_key_info(&idx.key_schema, attribute_definitions);
-        // An item whose key for the index holds U+0000 is left out of it, as
-        // the backfill leaves it out (`gsi_build::indexable`).
+        // An item whose key for the index is missing, empty, of another type
+        // than declared or holds U+0000 is left out of it, as the backfill
+        // leaves it out.
         let projected: Vec<(&Item, Item)> = batch
             .iter()
-            .filter(|(item, _)| {
-                item_has_index_keys(item, &idx.key_schema) && !holds_nul_key(item, &idx.key_schema)
-            })
+            .filter(|(item, _)| indexable(item, &idx.key_schema, attribute_definitions))
             .map(|(item, _)| {
                 (
                     item,
@@ -846,8 +846,9 @@ impl PostgresEngine {
     /// The end of a restore in one catalog transaction: the job record
     /// RUNNING to DONE under `generation`, the table CREATING to ACTIVE with
     /// its counts, and every secondary and vector index of the table ACTIVE
-    /// (the indexes are created ACTIVE with a restore target, so this is the
-    /// rule stated once rather than a change). `Ok(false)`, with nothing
+    /// (a restore target's secondary indexes are created ACTIVE, and its
+    /// vector indexes CREATING with the target; this moves all of them to
+    /// ACTIVE with the table). `Ok(false)`, with nothing
     /// written, when the record is not RUNNING under `generation` or the
     /// table is not CREATING.
     ///
@@ -1596,7 +1597,7 @@ impl LegacyBackupReader for PostgresEngine {
                  COALESCE(t.table_arn, \
                    'arn:aws:dynamodb:' || $2 || ':' || b.account_id || ':table/' || b.table_name), \
                  b.created_at, \
-                 COALESCE(t.creation_date_time, b.created_at) \
+                 COALESCE(date_trunc('milliseconds', t.creation_date_time), b.created_at) \
                  FROM backups b \
                  LEFT JOIN tables t ON t.table_id = b.table_id \
                  WHERE b.backup_arn = $1 AND b.account_id = $3 AND b.backup_status != 'DELETED'",
@@ -1846,7 +1847,8 @@ impl LegacyBackupReader for PostgresEngine {
                    'arn:aws:dynamodb:' || $3 || ':' || b.account_id || ':table/' || b.table_name), \
                  b.key_schema, b.attribute_definitions, b.billing_mode, \
                  b.provisioned_throughput, b.item_count, b.backup_size_bytes, b.created_at, \
-                 COALESCE(t.creation_date_time, b.created_at), b.vector_indexes, d.definition \
+                 COALESCE(date_trunc('milliseconds', t.creation_date_time), b.created_at), \
+                 b.vector_indexes, d.definition \
                  FROM backups b \
                  LEFT JOIN tables t ON t.table_id = b.table_id \
                  LEFT JOIN backup_definitions d ON d.backup_arn = b.backup_arn \
