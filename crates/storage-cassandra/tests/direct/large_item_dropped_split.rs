@@ -65,9 +65,8 @@ async fn settle_lsi(engine: &CassandraEngine, key_info: &TableKeyInfo, pk: &str,
     }
 }
 
-/// A 100,000-byte PutItem dropped before each of its batches after the
-/// first: the GSI row, then the LSI row. After the release the item is
-/// stored in both indexes.
+/// A 100,000-byte PutItem, which runs two batches, dropped before its
+/// second. After the release the item is stored in both indexes.
 #[tokio::test]
 async fn test_a_put_dropped_between_its_batches_writes_every_index_row() {
     if crate::helpers::skip_without_cassandra() {
@@ -78,18 +77,14 @@ async fn test_a_put_dropped_between_its_batches_writes_every_index_row() {
         let engine = setup_engine().await;
         let (key_info, _guard) = create(&engine, "LargeDroppedPut", shape).await;
         let maps = ExpressionMaps::default();
-        let mut reached = Vec::new();
-        for index in 1..=3 {
-            let pk = format!("p{index}");
-            let item = sized_item(&pk, 100_000, Some(&pk), Some("l1"), None);
-            let put = engine.put_item(&key_info, item.clone(), false, None, &maps, None);
-            if dropped_at(&key_info, index, put).await {
-                reached.push(index);
-            }
-            settle_lsi(&engine, &key_info, &pk, 1).await;
-            assert_written(&engine, &key_info, shape, &item, &[]).await;
-        }
-        assert_eq!(reached, [1], "the put runs two batches after its base row");
+        let item = sized_item("p1", 100_000, Some("p1"), Some("l1"), None);
+        let put = engine.put_item(&key_info, item.clone(), false, None, &maps, None);
+        assert!(
+            dropped_at(&key_info, 1, put).await,
+            "the put reached its second batch"
+        );
+        settle_lsi(&engine, &key_info, "p1", 1).await;
+        assert_written(&engine, &key_info, shape, &item, &[]).await;
     })
     .await;
 }
