@@ -184,6 +184,10 @@ pub(super) async fn run(
     let keys = KeyNames {
         partition: partition.unwrap_or_default(),
         sort,
+        table: index_info
+            .as_ref()
+            .and(common::table_keys(&key_info.key_schema)),
+        global: is_gsi,
     };
 
     // Read the WHERE against the target's keys, and refuse what the service

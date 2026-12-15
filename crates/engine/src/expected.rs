@@ -111,7 +111,30 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
     }
 }
 
+/// The nesting check of an `Expected` value, with the prefix `PutItem`,
+/// `UpdateItem` and `DeleteItem` give its text (measured 2026-12-12).
+fn check_value_depth(value: &AttributeValue) -> Result<(), DynamoDbError> {
+    extenddb_core::validation::validate_expression_value_nesting_depth(value).map_err(|err| {
+        match err {
+            DynamoDbError::ValidationException(text) => single_write(text),
+            other => other,
+        }
+    })
+}
+
 /// Desugar a single `ExpectedAttributeValue` into a condition expression.
+///
+/// The `Value` of an entry, and every value of an entry with a
+/// `ComparisonOperator` whatever the operator, may hold 32 nested maps or
+/// lists, one more than an item attribute. A deeper value is refused with the
+/// nesting text after the field checks of every entry ([`check_shape`]) and
+/// ahead of the operator and value count checks of its own entry. The refusal
+/// comes before the table lookup, so a table that does not exist gets it too
+/// (measured 2026-12-12 on `PutItem`, `UpdateItem` and `DeleteItem`). The text
+/// carries the `1 validation error detected: ` prefix ([`check_value_depth`]).
+/// The service sends the text alone when the members of the request that the
+/// operation reads are 128 JSON levels deep or more (measured 2026-12-14), and
+/// the server's handler removes the prefix there.
 #[allow(clippy::too_many_lines)]
 fn desugar_one(
     path: &Expr,
@@ -123,6 +146,7 @@ fn desugar_one(
     if let Some(exists) = expected.exists {
         // Exists: true + Value → EQ comparison (legacy shorthand)
         if exists && let Some(val) = &expected.value {
+            check_value_depth(val)?;
             let placeholder = next_placeholder(counter);
             values.insert(placeholder.clone(), val.clone());
             return Ok(Expr::Compare {
@@ -146,6 +170,7 @@ fn desugar_one(
     if expected.comparison_operator.is_none()
         && let Some(val) = &expected.value
     {
+        check_value_depth(val)?;
         let placeholder = next_placeholder(counter);
         values.insert(placeholder.clone(), val.clone());
         return Ok(Expr::Compare {
@@ -175,6 +200,7 @@ fn desugar_one(
         }
         (None, None) => &[],
     };
+    vals.iter().try_for_each(check_value_depth)?;
     let count_ok = match op_str {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" | "BEGINS_WITH" | "CONTAINS" | "NOT_CONTAINS" => {
             vals.len() == 1
@@ -587,5 +613,49 @@ mod tests {
         );
         let result = desugar_expected(&expected, ConditionalOperator::And);
         assert!(result.is_ok());
+    }
+
+    /// A field fault in entry `z` gets the answer it gets alone when entry `a`
+    /// holds a value nested 33 levels (measured 2026-12-14 on `PutItem`,
+    /// `UpdateItem` and `DeleteItem`, each request twice). The service also
+    /// answers `{"Exists": true}` with no `Value` first, which the engine
+    /// does not refuse (#1077).
+    #[test]
+    fn a_field_fault_comes_ahead_of_a_deep_value_in_another_entry() {
+        let mut deep = s("leaf");
+        for _ in 0..33 {
+            deep = AttributeValue::M(std::collections::BTreeMap::from([("a".to_owned(), deep)]));
+        }
+        let deep_entry = make_expected(None, None, Some(deep));
+        assert_eq!(
+            message(desugar_tested(deep_entry.clone())),
+            "1 validation error detected: Nesting Levels have exceeded supported limits: \
+             Attributes in the item have nested levels beyond supported limit"
+        );
+        let exists = |exists, tested| ExpectedAttributeValue {
+            exists: Some(exists),
+            ..tested
+        };
+        let faults = [
+            exists(false, make_expected(None, None, Some(s("1")))),
+            exists(true, make_expected(Some("EQ"), Some(vec![s("1")]), None)),
+            make_expected(None, None, None),
+            make_expected(None, Some(vec![s("1")]), None),
+            make_expected(Some("EQ"), Some(vec![s("1")]), Some(s("1"))),
+            make_expected(Some("EQ"), None, None),
+        ];
+        for fault in faults {
+            let label = format!("{fault:?}");
+            let alone = HashMap::from([("z".to_owned(), fault.clone())]);
+            let beside = HashMap::from([
+                ("a".to_owned(), deep_entry.clone()),
+                ("z".to_owned(), fault),
+            ]);
+            assert_eq!(
+                message(desugar_expected(&beside, ConditionalOperator::And)),
+                message(desugar_expected(&alone, ConditionalOperator::And)),
+                "{label}"
+            );
+        }
     }
 }

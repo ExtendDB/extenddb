@@ -1135,10 +1135,11 @@ impl MongoEngine {
                 )
                 .map_err(|e| TxErr::Fatal(StorageError::Validation(e.to_string())))?;
 
-                // Secondary-index keys on the written item. Literal operands
-                // were checked by the engine ahead of the condition; a value
-                // computed from the existing item is only known now and
-                // carries the service's computed-value wording, and a key the
+                // Secondary-index keys on the written item. Operands whose
+                // type the statement fixes were checked by the engine ahead of
+                // the condition; a value written from an attribute reference or
+                // from if_not_exists is only known now and carries the
+                // service's computed-value wording, and a key the
                 // statement leaves empty carries the update-expression wording.
                 self.validate_index_keys_after_update(key_info, &new_item)
                     .await
@@ -2941,9 +2942,10 @@ impl MongoEngine {
                     TransactOpError::Cancel(CancellationReason::key_type_mismatch(e.to_string()))
                 })?;
 
-                // A literal operand of the wrong type on a secondary-index key
-                // is reported on the statement, ahead of the condition and
-                // ahead of applying any action.
+                // An operand whose type the statement fixes (a placeholder,
+                // list_append, arithmetic) is checked against the type of a
+                // secondary-index key on the statement, ahead of the condition
+                // and ahead of applying any action.
                 let idx_pairs = self
                     .fetch_index_key_schemas(&key_info.table_id)
                     .await

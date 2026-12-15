@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection};
+use extenddb_core::expression::{
+    ExpressionKind, ExpressionMaps, Projection, deep_path_roots, expression_paths,
+    refuse_read_path_into_key,
+};
 use extenddb_core::types::{
     IndexType, ProjectionType, ScanInput, ScanOutput, Select, TableKeyInfo,
     VECTOR_INDEX_BACKFILLING_SCAN_PREFIX, VECTOR_INDEX_SCAN_NOT_SUPPORTED,
@@ -92,6 +95,7 @@ pub async fn handle_scan(
     // together, and Segment is below TotalSegments, is checked after the
     // expressions (see below).
     validate_scan_ranges(&input)?;
+    extenddb_core::validation::table_name_length::validate_table_arn_length(&input.table_name)?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
@@ -394,6 +398,15 @@ pub async fn handle_scan(
     } else {
         key_info.clone()
     };
+
+    // A projection path, then a filter path, into a key attribute of the
+    // table or of the index scanned (measured 2026-12-12).
+    let key_paths = projection
+        .iter()
+        .flat_map(|(paths, _)| paths)
+        .map(Vec::as_slice)
+        .chain(filter.iter().flat_map(expression_paths));
+    refuse_read_path_into_key(&deep_path_roots(key_paths, &maps)?, &scan_key_info, false)?;
 
     // Validate Select vs ProjectionExpression and index requirements
     if let Some(Select::AllProjectedAttributes) = input.select

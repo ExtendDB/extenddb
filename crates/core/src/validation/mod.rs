@@ -42,8 +42,8 @@ use crate::limits::LimitsConfig;
 use crate::types::{
     AttributeDefinition, AttributeValue, BillingMode, CreateTableInput, DeleteItemInput,
     GetItemInput, Item, KeySchemaElement, KeyType, MAX_VECTOR_INDEXES_PER_TABLE, PutItemInput,
-    ReturnValues, ScalarAttributeType, Select, UpdateItemInput, VECTOR_INDEX_COUNT_LIMIT_CREATE,
-    VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST, item_size_bytes,
+    ReturnValues, ScalarAttributeType, Select, TableKeyInfo, UpdateItemInput,
+    VECTOR_INDEX_COUNT_LIMIT_CREATE, VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST, item_size_bytes,
 };
 
 /// Validate a table name per Virtual `DynamoDB` rules.
@@ -239,7 +239,9 @@ fn validate_create_table_with(
 /// The `CreateTable` checks the service makes before a tag key that reads
 /// `aws:` once U+017F is read as `s`: each index name, the table's throughput
 /// against its billing mode, and the throughput minimum of a provisioned
-/// table's GSIs (measured 2026-11-24).
+/// table's GSIs (measured 2026-11-24). Then the table's capacity bound,
+/// which the service checks after the minimum (measured 2026-11-18). Its order
+/// against that tag key is not measured.
 ///
 /// # Errors
 ///
@@ -257,7 +259,11 @@ pub fn validate_create_table_constraints(input: &CreateTableInput) -> Result<(),
             &format!("localSecondaryIndexes.{}.member.indexName", position + 1),
         )?;
     }
-    validate_provisioned_throughput(input)
+    validate_provisioned_throughput(input)?;
+    if let Some(pt) = &input.provisioned_throughput {
+        provisioned_limits::check_table_capacity_bounds(pt)?;
+    }
+    Ok(())
 }
 
 /// The rest of the `CreateTable` checks, which the service makes after that
@@ -309,6 +315,7 @@ fn validate_create_table_definition_with(
         limits.allow_multipart_table_keys,
         refuse_repeated_key_attribute,
     )?;
+    validate_index_lists_not_empty(input, limits, refuse_repeated_key_attribute)?;
     gsi_throughput::validate_gsi_throughput_specified(
         input,
         limits,
@@ -341,6 +348,80 @@ fn validate_create_table_definition_with(
     validate_stream_specification(input)?;
     validate_create_table_warm_throughput(input)?;
     Ok(())
+}
+
+/// Refuse an empty `LocalSecondaryIndexes` list, then an empty
+/// `GlobalSecondaryIndexes` list: with both empty, DynamoDB names
+/// `LocalSecondaryIndexes` (measured 2026-11-14). An absent member passes.
+/// DynamoDB checks the table, then an empty `LocalSecondaryIndexes` list,
+/// then the faults of the local secondary indexes, then an empty
+/// `GlobalSecondaryIndexes` list, then the faults of each GSI (measured
+/// 2026-11-18 and 2026-12-14). Each branch checks the member constraints of
+/// each vector index before the table and local index checks here, at the
+/// point where `gsi_throughput` checks them. The service answers them before
+/// that function's rule (measured 2026-12-09), and a table capacity of 0,
+/// also a member constraint, before an empty `GlobalSecondaryIndexes` list
+/// (measured 2026-12-14). Their order beside an empty list is not measured.
+fn validate_index_lists_not_empty(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    let gsis = input.global_secondary_indexes.as_deref();
+    let member = if matches!(input.local_secondary_indexes.as_deref(), Some([])) {
+        // An empty GSI key schema keeps its answer from
+        // `validate_gsi_key_schemas`, as in `gsi_throughput`: the service
+        // reports it as a member constraint.
+        if gsis
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.key_schema.is_empty())
+        {
+            return Ok(());
+        }
+        vector_members::validate_vector_index_member_constraints(input)?;
+        validate_table_key_definitions(input)?;
+        "LocalSecondaryIndexes"
+    } else if matches!(gsis, Some([])) {
+        vector_members::validate_vector_index_member_constraints(input)?;
+        validate_local_index_faults(input, limits, refuse_repeated_key_attribute)?;
+        validate_unique_index_names(input)?;
+        "GlobalSecondaryIndexes"
+    } else {
+        return Ok(());
+    };
+    Err(DynamoDbError::ValidationException(error_message(
+        ErrorMessageKey::IndexListEmpty,
+        &[member],
+    )))
+}
+
+#[cfg(test)]
+mod empty_index_list_tests;
+
+/// The table's key definitions, then the faults of the local secondary
+/// indexes in the order the service reports them before a provisioned GSI
+/// with no throughput (`gsi_throughput`): their key schema, their count, a
+/// table without a range key, an undefined key, and their projection. The
+/// service also reports the count, the range key, an undefined key and the
+/// projection before an empty `GlobalSecondaryIndexes` list.
+fn validate_local_index_faults(
+    input: &CreateTableInput,
+    limits: &LimitsConfig,
+    refuse_repeated_key_attribute: bool,
+) -> Result<(), DynamoDbError> {
+    validate_table_key_definitions(input)?;
+    validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
+    validate_lsi_count(input, limits)?;
+    validate_lsi_requires_range_key(input)?;
+    let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
+    validate_keys_defined(
+        lsis.iter()
+            .flat_map(|l| l.key_schema.iter().map(|k| k.attribute_name.as_str())),
+        &input.attribute_definitions,
+    )?;
+    lsis.iter()
+        .try_for_each(|lsi| check_projection(&lsi.projection))
 }
 
 /// Most `NonKeyAttributes` a table may project across all of its global and
@@ -1966,6 +2047,20 @@ pub struct IndexKeyRef<'a> {
     pub key_schema: &'a [KeySchemaElement],
 }
 
+/// The secondary indexes `key_info` carries, global ones first.
+#[must_use]
+pub fn index_key_refs(key_info: &TableKeyInfo) -> Vec<IndexKeyRef<'_>> {
+    key_info
+        .global_secondary_indexes
+        .iter()
+        .chain(&key_info.local_secondary_indexes)
+        .map(|idx| IndexKeyRef {
+            index_name: &idx.index_name,
+            key_schema: &idx.key_schema,
+        })
+        .collect()
+}
+
 /// The `DynamoDB` type tag for an `AttributeValue`, used in `Actual: <tag>`
 /// error text (e.g. `N`, `L`, `BOOL`).
 fn attribute_value_type_tag(v: &AttributeValue) -> &'static str {
@@ -2051,9 +2146,11 @@ pub fn validate_index_key_types(
 
 /// Validate that secondary-index key attributes present in the item an
 /// UpdateExpression produced match their declared scalar type, reporting with
-/// the wording `DynamoDB` uses for a value computed from the existing item.
+/// the wording `DynamoDB` uses for a value written from an attribute reference
+/// or from `if_not_exists`.
 ///
-/// The service checks literal operands before the condition with the
+/// The service checks an operand whose type the statement fixes (a
+/// placeholder, `list_append`, arithmetic) before the condition with the
 /// per-index `Type mismatch for Index Key` wording (see
 /// [`validate_index_key_literal_operands`]). A value that comes from an
 /// attribute reference or the fallback of `if_not_exists` is only known once
@@ -2147,12 +2244,15 @@ fn ordered_indexes<'b, 'a>(indexes: &'b [IndexKeyRef<'a>]) -> Vec<&'b IndexKeyRe
     ordered
 }
 
-/// The type an update operand produces when it is built from literals alone,
-/// `None` when any part of it reads the item (an attribute path, or a
-/// function whose result depends on one such as `if_not_exists`).
+/// The type an update operand produces that is known from the statement
+/// alone, `None` when only the item can tell (an attribute path, or
+/// `if_not_exists`, whose result is the stored value when the path exists).
 ///
-/// `list_append` of two literals is a list; arithmetic on two literals is a
-/// number. Anything else that is literal-only is a placeholder.
+/// A placeholder has its value's type. `list_append` always yields a list
+/// and arithmetic always a number, whatever their operands read, and the
+/// service checks both on the statement like a placeholder (measured
+/// 2026-10-31: `SET sidx = list_append(l, :l)` and `SET sidx = n + :one` on a
+/// string key are type faults ahead of the condition).
 fn literal_operand_type(
     expr: &crate::expression::Expr,
     maps: &crate::expression::ExpressionMaps,
@@ -2160,30 +2260,23 @@ fn literal_operand_type(
     use crate::expression::Expr;
     match expr {
         Expr::Placeholder(name) => maps.values.get(name).map(attribute_value_type_tag),
-        Expr::Function { name, args } if name.eq_ignore_ascii_case("list_append") => {
-            let all_literal = args.iter().all(|a| literal_operand_type(a, maps).is_some());
-            all_literal.then_some("L")
-        }
-        Expr::Arithmetic { left, right, .. } => {
-            let both = literal_operand_type(left, maps).is_some()
-                && literal_operand_type(right, maps).is_some();
-            both.then_some("N")
-        }
+        Expr::Function { name, .. } if name.eq_ignore_ascii_case("list_append") => Some("L"),
+        Expr::Arithmetic { .. } => Some("N"),
         _ => None,
     }
 }
 
 /// Validate, before a condition is evaluated or a statement applied, that every
 /// `SET`, `ADD` or `DELETE` action whose target is a secondary-index key
-/// attribute and whose operand is built from literals alone carries a value of
-/// the key's declared type.
+/// attribute and whose operand's type the statement fixes (a placeholder,
+/// `list_append`, arithmetic) carries a value of the key's declared type.
 ///
 /// `DynamoDB` runs this check on the statement text ahead of the condition and
 /// ahead of applying the statement, so it is reported even when the condition
 /// would fail or another action in the statement could not be applied. A value
-/// that depends on the existing item (an attribute reference, the fallback of
-/// `if_not_exists`) is not checked here; the storage layer checks the written
-/// item afterwards and reports it with the computed-value wording.
+/// written from an attribute reference or from `if_not_exists` is not checked
+/// here; the storage layer checks the written item afterwards and reports it
+/// with the computed-value wording.
 ///
 /// `ADD` of a number onto a number key keeps the key's type and passes. `ADD`
 /// or `DELETE` of a set onto any index key, and `ADD` of a number onto a
