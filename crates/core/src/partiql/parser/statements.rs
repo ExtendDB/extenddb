@@ -30,19 +30,36 @@ impl Parser {
         } else if self.is_keyword("FROM") {
             self.bump();
             Ok(Statement::Update(self.update_led_by_from()?))
-        } else if matches!(self.peek().kind, TokenKind::LParen)
-            && matches!(self.nth_kind(1), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("SELECT"))
-        {
-            // The service runs `(SELECT ...)` as the statement (measured
-            // 2026-11-16, ExecuteStatement). shortcut: one pair only; two
-            // pairs, a clause after `)` and a write in parentheses are not
-            // measured and keep their answers. BatchExecuteStatement and
-            // ExecuteTransaction share this parser; their answer is unmeasured.
-            self.bump();
-            self.bump();
+        } else if let Some(depth) = self.parenthesised_select_depth() {
+            // The service runs `(SELECT ...)` as the statement, in any number
+            // of pairs (measured 2026-11-16, ExecuteStatement; 2026-12 for
+            // BatchExecuteStatement and ExecuteTransaction). Each `(` wants
+            // its `)`; a missing one is "Expected RIGHT_PAREN". A write in
+            // parentheses is not measured and keeps its answer.
+            for _ in 0..depth + 2 {
+                self.bump();
+            }
             let select = self.select(true)?;
-            if !self.eat(&TokenKind::RParen) {
-                return Err(self.term_error());
+            // A LIMIT inside the parentheses is refused by name, as after a
+            // bare SELECT; one after them is a token left over.
+            if self.is_keyword("LIMIT") {
+                self.bump();
+                if matches!(self.peek().kind, TokenKind::Eof) {
+                    return Err(self.term_error());
+                }
+                let t = self.bump();
+                self.refuse_clause(format!(
+                    "Unsupported clause: LIMIT at {}:{}:1",
+                    t.line, t.column
+                ));
+            }
+            for _ in 0..=depth {
+                if !self.eat(&TokenKind::RParen) {
+                    return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
+                }
+            }
+            if self.is_keyword("LIMIT") {
+                return Err(self.trailing_error());
             }
             Ok(Statement::Select(select))
         } else if self.at_exists_statement() {
@@ -52,6 +69,17 @@ impl Parser {
             // read as a bare expression and refused by what it is.
             self.bare_statement()
         }
+    }
+
+    /// The number of parentheses opened before a SELECT, less one, when the
+    /// statement starts with nothing but `(` and then SELECT.
+    fn parenthesised_select_depth(&self) -> Option<usize> {
+        let mut n = 0;
+        while matches!(self.nth_kind(n), Some(TokenKind::LParen)) {
+            n += 1;
+        }
+        (n > 0 && matches!(self.nth_kind(n), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("SELECT")))
+            .then(|| n - 1)
     }
 
     /// A SELECT after its keyword. `statement` is true for a SELECT statement,
