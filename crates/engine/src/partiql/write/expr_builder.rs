@@ -40,16 +40,16 @@ fn operand_type_refusal_here(
 }
 
 /// The first operand-type refusal of an arithmetic operator anywhere in
-/// `operand`, in the order the translation meets them. The service gives it
-/// before it reads the table (measured 2026-12-13, on a table that does not
-/// exist), so the statement checks run this ahead of the table lookup.
+/// `operand`. The service gives it before it reads the table (measured
+/// 2026-12-13, on a table that does not exist), so the statement checks run
+/// this ahead of the table lookup. The innermost operator comes first: the
+/// left subtree, then the right, then the operator's own operands (measured
+/// 2026-12-15).
 pub(crate) fn operand_type_refusal(operand: &Operand, params: &[AttributeValue]) -> Option<String> {
     match operand {
-        Operand::Arith(left, op, right) => {
-            operand_type_refusal_here(left, arith_symbol(*op), right, params)
-                .or_else(|| operand_type_refusal(left, params))
-                .or_else(|| operand_type_refusal(right, params))
-        }
+        Operand::Arith(left, op, right) => operand_type_refusal(left, params)
+            .or_else(|| operand_type_refusal(right, params))
+            .or_else(|| operand_type_refusal_here(left, arith_symbol(*op), right, params)),
         Operand::Function(_, args) => args
             .iter()
             .find_map(|arg| operand_type_refusal(arg, params)),
