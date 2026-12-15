@@ -15,6 +15,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
+use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare};
 use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -401,6 +402,8 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
+    let bare_nesting = expected_nesting_is_bare(&operation, depth, &input);
+
     // --- Dispatch segment ---
     let dispatch_start = std::time::Instant::now();
     // An index read with key info older than the table runs once more (see
@@ -430,6 +433,9 @@ pub(crate) async fn handle_request(
             }
             Err(e) => Err(e),
         };
+    }
+    if bare_nesting {
+        dispatch_result = dispatch_result.map_err(bare_nesting_text);
     }
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;
@@ -584,6 +590,8 @@ pub(crate) async fn handle_request(
 
     response
 }
+
+mod expected_nesting;
 
 #[cfg(test)]
 mod throttle_wire_tests;
