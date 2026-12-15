@@ -157,6 +157,8 @@ mod tests {
 
     #[test]
     fn a_number_member_of_a_scan_is_read_as_a_number() {
+        // The service lists the valued length and pattern clauses; this pins
+        // ExtendDB's valueless clause (#2046).
         for member in ["Segment", "TotalSegments"] {
             let body = json!({ "TableName": "t", "IndexName": "a*", member: 1.0 });
             let Err(DynamoDbError::ValidationException(m)) = check_read_index_name(&body, true)

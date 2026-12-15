@@ -161,6 +161,9 @@ def test_search_vectors_bounds_the_index_name(table, index, extra, expected):
     assert got == (400, "ValidationException", expected)
 
 
+# SearchVectors on the service sends the pattern clause without the
+# "1 validation error detected: " prefix; ExtendDB sends it with the prefix
+# (#1690), so the two pattern rows pin ExtendDB's text.
 @pytest.mark.parametrize(("index", "expected"), [
     ("\u00e9\u00e9", SHORT), ("\u00e9" * 3, None), (SMILE * 128, None), ("ggg", False), ("g" * 255, False),
 ], ids=["two-two-byte-characters", "three-two-byte-characters", "128-astral-characters", "three", "255"])
