@@ -2115,7 +2115,7 @@ async fn live_start_backup_delete_checks_the_status_and_the_in_use_rule_under_th
 }
 
 /// The listings: by account with an optional table and the time bounds
-/// (lower inclusive, upper exclusive) in (created_at, ARN) order, and by
+/// (both inclusive) in (created_at, ARN) order, and by
 /// store and status.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
@@ -2178,7 +2178,7 @@ async fn live_the_listings_are_scoped_and_ordered() {
         .try_collect()
         .await
         .unwrap();
-    assert_eq!(names(bounded), ["b"], "lower inclusive, upper exclusive");
+    assert_eq!(names(bounded), ["b", "c"], "both bounds inclusive");
     let other: Vec<BackupRow> = fx
         .engine
         .list_account_backup_rows(OTHER_ACCOUNT, None, &TimeBounds::default())

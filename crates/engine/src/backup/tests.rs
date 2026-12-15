@@ -7628,18 +7628,18 @@ async fn list_backups_filters_on_the_time_range_before_paging() {
     let arn_of = |n: usize| all[n - 1].backup_arn.clone();
     let fake = fake_with_summaries(all.clone());
     for (body, expected) in [
-        // Lower bound inclusive, upper bound exclusive, at the millisecond.
+        // Both bounds inclusive, at the millisecond.
         (json!({ "TimeRangeLowerBound": 2.0 }), vec![2, 3, 4, 5]),
         (json!({ "TimeRangeLowerBound": 2.001 }), vec![3, 4, 5]),
-        (json!({ "TimeRangeUpperBound": 4.0 }), vec![1, 2, 3]),
-        (json!({ "TimeRangeUpperBound": 4.001 }), vec![1, 2, 3, 4]),
+        (json!({ "TimeRangeUpperBound": 4.0 }), vec![1, 2, 3, 4]),
+        (json!({ "TimeRangeUpperBound": 3.999 }), vec![1, 2, 3]),
         (
             json!({ "TimeRangeLowerBound": 2, "TimeRangeUpperBound": 4 }),
-            vec![2, 3],
+            vec![2, 3, 4],
         ),
         (
             json!({ "TimeRangeLowerBound": 3, "TimeRangeUpperBound": 3 }),
-            vec![],
+            vec![3],
         ),
         (
             json!({ "TimeRangeLowerBound": null, "TimeRangeUpperBound": null }),
@@ -7655,10 +7655,9 @@ async fn list_backups_filters_on_the_time_range_before_paging() {
             vec![],
         ),
         // A bound with a fraction of a millisecond filters at its rounded
-        // millisecond. This follows from the measured rounding; it was not
-        // measured with a backup.
+        // millisecond (measured on DynamoDB with a backup on 15 Dec 2026).
         (json!({ "TimeRangeLowerBound": 2.0004 }), vec![2, 3, 4, 5]),
-        (json!({ "TimeRangeUpperBound": 4.0004 }), vec![1, 2, 3]),
+        (json!({ "TimeRangeUpperBound": 4.0004 }), vec![1, 2, 3, 4]),
     ] {
         let page = list(&fake, body.clone()).await.unwrap();
         let want: Vec<String> = expected.into_iter().map(arn_of).collect();
@@ -7995,7 +7994,7 @@ async fn list_backups_applies_the_time_range_to_both_sources() {
     )
     .await
     .unwrap();
-    assert_eq!(arns(&page), [a2, summary(3, 3_000).backup_arn]);
+    assert_eq!(arns(&page), [a2, summary(3, 3_000).backup_arn, a4]);
     assert_eq!(
         fake.bounds_seen.lock().unwrap().as_slice(),
         [TimeBounds {

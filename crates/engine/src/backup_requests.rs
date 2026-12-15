@@ -409,12 +409,13 @@ fn backup_type_field() -> crate::EnumField<'static> {
 /// absent (the service model's default), every type for `ALL`. Every ExtendDB
 /// backup is `USER`, so `SYSTEM` and `AWS_BACKUP` list nothing.
 /// `TimeRangeLowerBound` keeps
-/// backups created at or after it, `TimeRangeUpperBound` those created
-/// before it (the service model documents the lower bound as inclusive and
-/// the upper as exclusive). Bounds are epoch seconds, as the JSON protocol
-/// sends a timestamp, rounded to the millisecond; `with_bounds` refuses
-/// the bounds the service refuses, with its texts. Equal bounds list
-/// nothing.
+/// backups created at or after it, `TimeRangeUpperBound` those created at or
+/// before it. Bounds are epoch seconds, as the JSON protocol sends a
+/// timestamp, rounded to the millisecond; `with_bounds` refuses the bounds
+/// the service refuses, with its texts. Measured in us-east-1 on 15 Dec 2026
+/// with a backup created at C ms: the listing has the backup for an upper
+/// bound of C - 0.5 ms, a lower bound of C + 0.4 ms and two bounds of C, and
+/// not for an upper bound of C - 0.6 ms or a lower bound of C + 0.5 ms.
 #[derive(Debug, Default)]
 struct ListBackupsFilter {
     backup_type: Option<String>,
@@ -507,7 +508,7 @@ impl ListBackupsFilter {
             .as_deref()
             .is_none_or(|t| summary.backup_type == t)
             && self.lower.is_none_or(|lower| created >= lower)
-            && self.upper.is_none_or(|upper| created < upper)
+            && self.upper.is_none_or(|upper| created <= upper)
     }
 }
 

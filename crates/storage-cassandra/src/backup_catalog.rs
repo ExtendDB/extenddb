@@ -1796,7 +1796,7 @@ impl BackupCatalog for CassandraEngine {
                 values.push(Value::from(table_name));
             }
             // The clustering range narrows the read; `contains` is the exact
-            // rule (lower inclusive, upper exclusive) on the row's seconds.
+            // rule (both bounds inclusive) on the row's seconds.
             #[allow(clippy::cast_possible_truncation)]
             if let Some(lower) = bounds.lower {
                 query.push_str(" AND created_at >= ?");
@@ -1804,7 +1804,7 @@ impl BackupCatalog for CassandraEngine {
             }
             #[allow(clippy::cast_possible_truncation)]
             if let Some(upper) = bounds.upper {
-                query.push_str(" AND created_at < ?");
+                query.push_str(" AND created_at <= ?");
                 values.push(Value::from((upper * 1_000.0).ceil() as i64));
             }
             let listed = self

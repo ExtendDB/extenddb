@@ -2767,7 +2767,7 @@ async fn test_start_backup_delete_checks_the_status_and_the_in_use_rule_under_th
 }
 
 /// The listings: by account with an optional table and the time bounds
-/// (lower inclusive, upper exclusive) in (created_at, ARN) order, and by
+/// (both inclusive) in (created_at, ARN) order, and by
 /// store and status.
 #[tokio::test]
 async fn test_the_catalog_listings_are_scoped_and_ordered() {
@@ -2834,7 +2834,7 @@ async fn test_the_catalog_listings_are_scoped_and_ordered() {
         .try_collect()
         .await
         .unwrap();
-    assert_eq!(names(bounded), ["b"], "lower inclusive, upper exclusive");
+    assert_eq!(names(bounded), ["b", "c"], "both bounds inclusive");
     let others: Vec<BackupRow> = engine
         .list_account_backup_rows(&other_id, None, &TimeBounds::default())
         .try_collect()
