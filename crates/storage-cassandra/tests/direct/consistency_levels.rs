@@ -618,7 +618,6 @@ mod tests {
         }
 
         drop(isolated);
-        crate::helpers::flush_pending_drops(&session).await;
     }
 
     /// The input of a test table `name` with the hash key `id` (S), and the
@@ -837,7 +836,6 @@ mod tests {
         }
 
         drop(isolated);
-        crate::helpers::flush_pending_drops(&session).await;
     }
 
     /// A request that has written keeps `Internal` when a read after its
@@ -951,7 +949,6 @@ mod tests {
         assert!(read("deleted").await.is_none(), "DeleteItem did not apply");
 
         drop(isolated);
-        crate::helpers::flush_pending_drops(&session).await;
     }
 
     /// The TTL audit skips an item whose repair answers `Transient`, the error
@@ -1007,6 +1004,5 @@ mod tests {
         );
 
         drop(isolated);
-        crate::helpers::flush_pending_drops(&session).await;
     }
 }

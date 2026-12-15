@@ -291,7 +291,7 @@ async fn test_transact_write_records_streamed_table_only() {
         return;
     }
     let engine = setup_engine().await;
-    let account_id = crate::helpers::unique_test_account();
+    let (account_id, _dropped) = crate::helpers::unique_dropped_test_account();
     let streamed = TestTable::with_account(&engine, &account_id, "TxnStreamOn", false).await;
     let plain = TestTable::with_account(&engine, &account_id, "TxnStreamOff", false).await;
     let maps = ExpressionMaps::default();

@@ -11,7 +11,7 @@ use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::migrations::wait_for_schema_agreement;
 
 use crate::helpers::{
-    ensure_test_account, setup_engine, test_config, unique_test_account, unique_test_id,
+    ensure_test_account, setup_engine, test_config, unique_dropped_test_account, unique_test_id,
 };
 
 #[tokio::test]
@@ -21,7 +21,7 @@ async fn test_create_and_drop_index_table() {
     }
     let config = test_config();
     let engine = CassandraEngine::new(&config, "us-east-1").await.unwrap();
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     let index_id = unique_test_id();
 
     ensure_test_account(&engine, &account_id).await.unwrap();
@@ -139,7 +139,7 @@ async fn test_fetch_indexes_for_table() {
     }
     let config = test_config();
     let engine = CassandraEngine::new(&config, "us-east-1").await.unwrap();
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     let table_id = unique_test_id();
 
     ensure_test_account(&engine, &account_id).await.unwrap();
@@ -222,7 +222,7 @@ async fn test_index_table_primary_key_structure() {
     }
     let config = test_config();
     let engine = CassandraEngine::new(&config, "us-east-1").await.unwrap();
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     let index_id = unique_test_id();
 
     ensure_test_account(&engine, &account_id).await.unwrap();
@@ -356,7 +356,7 @@ async fn test_sync_indexes_insert_and_delete() {
     }
     let config = test_config();
     let engine = CassandraEngine::new(&config, "us-east-1").await.unwrap();
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     let _table_id = unique_test_id();
     let index_id = unique_test_id();
 
@@ -529,7 +529,7 @@ async fn test_sync_indexes_skips_async_gsi() {
     }
     let config = test_config();
     let engine = CassandraEngine::new(&config, "us-east-1").await.unwrap();
-    let account_id = unique_test_account();
+    let (account_id, _dropped) = unique_dropped_test_account();
     let _table_id = unique_test_id();
 
     ensure_test_account(&engine, &account_id).await.unwrap();
@@ -935,13 +935,15 @@ struct SyncIndexFixture {
     base_key_schema: Vec<KeySchemaElement>,
     base_attr_defs: Vec<AttributeDefinition>,
     indexes: Vec<extenddb_storage_cassandra::data::index::IndexMeta>,
+    /// Drops the account's keyspace with the fixture.
+    _dropped: crate::helpers::DropKeyspacesOnDrop,
 }
 
 impl SyncIndexFixture {
     async fn new() -> Self {
         let config = test_config();
         let engine = CassandraEngine::new(&config, "us-east-1").await.unwrap();
-        let account_id = unique_test_account();
+        let (account_id, dropped) = unique_dropped_test_account();
         let index_id = unique_test_id();
         ensure_test_account(&engine, &account_id).await.unwrap();
         let account_keyspace = engine.account_keyspace(&account_id);
@@ -1009,6 +1011,7 @@ impl SyncIndexFixture {
             base_key_schema,
             base_attr_defs,
             indexes,
+            _dropped: dropped,
         }
     }
 

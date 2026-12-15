@@ -14,9 +14,6 @@ use extenddb_storage_cassandra::{
 };
 use std::sync::Arc;
 
-/// Keyspaces queued for async drop between tests.
-static PENDING_DROPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
 /// The result of the migration run `run` for a test's setup, run again
 /// while it stops on a request that got no answer within its bound, up to
 /// three runs (#1600). The runner bounds each request it sends: a schema
@@ -122,33 +119,76 @@ where
     }
 }
 
-pub fn queue_keyspace_drop(keyspace: String) {
-    if let Ok(mut q) = PENDING_DROPS.lock() {
-        q.push(keyspace);
+/// The bound on one keyspace drop of [`drop_keyspaces`]. A drop that takes
+/// longer, or fails, leaves its keyspace on the node.
+const DROP_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A request to the thread that drops keyspaces: the keyspaces, and the
+/// channel it answers on once it has sent their drops.
+type DropRequest = (Vec<String>, std::sync::mpsc::Sender<()>);
+
+/// Drop `keyspaces`, and return once each drop has finished, failed or run
+/// past [`DROP_BOUND`]. The guards below call it when a test ends. A `Drop`
+/// cannot await and the test's runtime may be shutting down, so the drops
+/// run on one thread of the process with its own runtime and session.
+///
+/// Every keyspace a test leaves behind stays on the node for the rest of
+/// the CI job: each one holds heap on the node, and a node whose heap fills
+/// stops for tens of seconds in garbage collection, so that the setup of
+/// later tests gets no answer (#1872, #1599, #2268).
+pub fn drop_keyspaces(keyspaces: Vec<String>) {
+    static DROPPER: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<DropRequest>> =
+        std::sync::OnceLock::new();
+    if keyspaces.is_empty() {
+        return;
+    }
+    let dropper = DROPPER.get_or_init(|| {
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel::<DropRequest>();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for the keyspace drops");
+            runtime.block_on(async move {
+                let mut session = None;
+                while let Some((keyspaces, sent)) = received.recv().await {
+                    // `create_session` gives up after 10 s; the next request
+                    // tries again.
+                    if session.is_none() {
+                        session = CassandraEngine::create_session(&test_config()).await.ok();
+                    }
+                    for keyspace in keyspaces {
+                        let dropped = match &session {
+                            Some(session) => {
+                                let cql = format!("DROP KEYSPACE IF EXISTS {keyspace}");
+                                let sent = tokio::time::timeout(DROP_BOUND, session.query(cql));
+                                matches!(sent.await, Ok(Ok(_)))
+                            }
+                            None => false,
+                        };
+                        if !dropped {
+                            eprintln!("keyspace {keyspace} not dropped");
+                        }
+                    }
+                    let _ = sent.send(());
+                }
+            });
+        });
+        requests
+    });
+    let (sent, answer) = std::sync::mpsc::channel();
+    if dropper.send((keyspaces, sent)).is_ok() {
+        // An error means the thread has gone, and with it the request.
+        let _ = answer.recv();
     }
 }
 
-/// Queues its keyspaces for drop when the test holding it ends. Queuing at
-/// the start of a test instead lets a concurrently starting test's
-/// `setup_engine` drop them while the first test still uses them.
+/// Drops its keyspaces when the test holding it ends.
 pub struct DropKeyspacesOnDrop(pub Vec<String>);
 
 impl Drop for DropKeyspacesOnDrop {
     fn drop(&mut self) {
-        for keyspace in self.0.drain(..) {
-            queue_keyspace_drop(keyspace);
-        }
-    }
-}
-
-/// Drain all pending keyspace drops. Called at the start of each test via setup_engine().
-pub async fn flush_pending_drops(session: &Arc<CassandraSession>) {
-    let keyspaces: Vec<String> = PENDING_DROPS
-        .lock()
-        .map(|mut q| q.drain(..).collect())
-        .unwrap_or_default();
-    for ks in keyspaces {
-        let _ = session.query(format!("DROP KEYSPACE IF EXISTS {ks}")).await;
+        drop_keyspaces(std::mem::take(&mut self.0));
     }
 }
 /// The node the tests use: `EXTENDDB_TEST_CASSANDRA_CONTACT_POINT`, else
@@ -193,6 +233,15 @@ pub fn unique_test_id() -> String {
 /// Generates a unique test account ID (12-digit format).
 pub fn unique_test_account() -> String {
     format!("{:012}", rand::random::<u64>() % 1_000_000_000_000)
+}
+
+/// [`unique_test_account`] for a test that creates the account itself, with
+/// `create_account` or [`ensure_test_account`], and a guard that drops the
+/// account's keyspace on the shared test prefix when the test ends.
+pub fn unique_dropped_test_account() -> (String, DropKeyspacesOnDrop) {
+    let account_id = unique_test_account();
+    let keyspace = format!("{}_account_{account_id}", test_config().keyspace_prefix);
+    (account_id, DropKeyspacesOnDrop(vec![keyspace]))
 }
 
 /// Ensures account exists in catalog and creates keyspace.
@@ -265,7 +314,7 @@ impl TestAccount {
 impl Drop for TestAccount {
     fn drop(&mut self) {
         let keyspace = format!("{}_account_{}", self.keyspace_prefix, self.account_id);
-        queue_keyspace_drop(keyspace);
+        drop_keyspaces(vec![keyspace]);
     }
 }
 
@@ -695,10 +744,10 @@ impl Drop for TestTable {
         if self.owns_keyspace {
             let account_keyspace =
                 format!("extenddb_ttl_test_account_{}", self.key_info.account_id);
-            queue_keyspace_drop(account_keyspace);
+            drop_keyspaces(vec![account_keyspace]);
         }
-        // owns_keyspace=false: individual table drops are skipped; the keyspace
-        // persists but is isolated by unique account_id and cleaned up next run.
+        // owns_keyspace=false: the account's keyspace belongs to the caller,
+        // whose `TestAccount` drops it.
     }
 }
 
@@ -738,9 +787,6 @@ pub async fn setup_engine() -> CassandraEngine {
     let config = test_config();
     let engine = CassandraEngine::new(&config, "us-east-1").await.unwrap();
 
-    // Drop keyspaces queued by the previous test's Drop impls.
-    flush_pending_drops(&engine.session_arc()).await;
-
     let catalog_keyspace = format!("{}_catalog", config.keyspace_prefix);
     if !engine.keyspace_exists(&catalog_keyspace).await.unwrap() {
         engine.create_keyspace(&catalog_keyspace).await.unwrap();
@@ -765,8 +811,8 @@ pub async fn setup_engine() -> CassandraEngine {
 /// Background work that walks every account keyspace under a prefix (the GSI
 /// workers) sees only this engine's accounts, so other tests running at the
 /// same time cannot change what a test observes. The catalog and every
-/// account made with [`isolated_gsi_account`] are queued for dropping when
-/// this is dropped.
+/// account made with [`isolated_gsi_account`] are dropped when this is
+/// dropped.
 pub struct IsolatedEngine {
     pub engine: Arc<CassandraEngine>,
     pub config: CassandraStorageConfig,
@@ -783,9 +829,7 @@ impl IsolatedEngine {
 impl Drop for IsolatedEngine {
     fn drop(&mut self) {
         if let Ok(mut keyspaces) = self.keyspaces.lock() {
-            for keyspace in keyspaces.drain(..) {
-                queue_keyspace_drop(keyspace);
-            }
+            drop_keyspaces(std::mem::take(&mut *keyspaces));
         }
     }
 }
@@ -797,8 +841,6 @@ pub async fn isolated_engine(tag: &str) -> IsolatedEngine {
     config.cached_connection_string = None;
     config.ensure_cached_connection_string();
     let engine = Arc::new(CassandraEngine::new(&config, "us-east-1").await.unwrap());
-    // Keyspaces earlier tests in this process left queued for dropping.
-    flush_pending_drops(&engine.session_arc()).await;
     let catalog_ks = engine.catalog_keyspace();
     engine.create_keyspace(&catalog_ks).await.unwrap();
     ensure_keyspace_rf(&engine, &catalog_ks).await.unwrap();
