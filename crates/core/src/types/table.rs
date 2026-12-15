@@ -835,6 +835,11 @@ impl TableDescription {
     /// rather than in each response path or backend:
     ///
     /// - `TableThroughputModeSummary` mirrors `BillingModeSummary`.
+    /// - `AttributeDefinitions` are listed by `AttributeName`, whatever order
+    ///   the request gave them and the backend stored them in. The service
+    ///   compares the names' UTF-16 code units: U+1F600 sorts before U+FF21,
+    ///   and `B` before `b` (measured in us-east-1 on 2026-12-15, in the
+    ///   CreateTable and UpdateTable answers and in DescribeTable).
     /// - `RestoreSummary` is reported only while the table is CREATING, and
     ///   then with `RestoreInProgress: true`. The service drops it once the
     ///   table is ACTIVE (measured on DynamoDB, and still absent 30 s later).
@@ -859,6 +864,11 @@ impl TableDescription {
     ///   reproduced.
     pub fn prepare_for_response(&mut self) {
         self.populate_table_throughput_mode_summary();
+        self.attribute_definitions.sort_by(|a, b| {
+            a.attribute_name
+                .encode_utf16()
+                .cmp(b.attribute_name.encode_utf16())
+        });
         if self
             .stream_specification
             .as_ref()

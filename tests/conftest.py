@@ -119,16 +119,20 @@ def _poll_interval() -> float:
     return 0.2 if _is_real_dynamodb() else 0.02
 
 
-def wait_for_active(client, table_name: str, timeout: float = 120.0) -> None:
-    """Poll DescribeTable until status is ACTIVE.
+def wait_for_active(client, table_name: str, timeout: float = 120.0, *, indexes: bool = False) -> None:
+    """Poll DescribeTable until status is ACTIVE, and with `indexes` until
+    each global secondary index is ACTIVE too.
 
     Shared helper — import from conftest instead of duplicating per-module.
     """
     interval = _poll_interval()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        resp = client.describe_table(TableName=table_name)
-        if resp["Table"]["TableStatus"] == "ACTIVE":
+        table = client.describe_table(TableName=table_name)["Table"]
+        if table["TableStatus"] == "ACTIVE" and (
+            not indexes
+            or all(i["IndexStatus"] == "ACTIVE" for i in table.get("GlobalSecondaryIndexes", []))
+        ):
             return
         time.sleep(interval)
     raise TimeoutError(f"Table {table_name} did not become ACTIVE within {timeout}s")
@@ -209,11 +213,14 @@ def create_and_cleanup_table(dynamodb_client, unique_table_name):
         except dynamodb_client.exceptions.ResourceNotFoundException:
             continue
         except dynamodb_client.exceptions.ResourceInUseException as e:
-            # Table may be UPDATING (e.g., billing mode switch). Wait for
-            # ACTIVE then retry the delete. A table the test already deleted
-            # is refused too while DELETING; then only wait for it to go.
+            # Table may be UPDATING (e.g., billing mode switch), or have a
+            # global secondary index that is still being created, which
+            # DeleteTable refuses.
+            # Wait for both to be ACTIVE then retry the delete. A table the
+            # test already deleted is refused too while DELETING; then only
+            # wait for it to go.
             if "Table is being deleted" not in str(e):
-                wait_for_active(dynamodb_client, name)
+                wait_for_active(dynamodb_client, name, indexes=True)
                 try:
                     dynamodb_client.delete_table(TableName=name)
                 except dynamodb_client.exceptions.ResourceNotFoundException:
