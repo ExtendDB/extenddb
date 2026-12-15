@@ -713,8 +713,9 @@ impl CassandraEngine {
                 // took the fence above). Within the budget the batch carries the
                 // pinned mutation timestamp, as the claimed write path's does, and
                 // the base row's deletes carry their own (`ClaimedRowTimes`); past
-                // it the batches carry the claim's write time (`held_at`). The
-                // queue entries carry the version-domain stamp for the worker.
+                // it the batches carry the time the image is deleted at
+                // (`ClaimedRowTimes::item`). The queue entries carry the
+                // version-domain stamp for the worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
@@ -959,8 +960,9 @@ impl CassandraEngine {
                 // took the fence above). Within the budget the batch carries the
                 // pinned mutation timestamp, as the claimed write path's does, and
                 // the base row's deletes carry their own (`ClaimedRowTimes`); past
-                // it the batches carry the claim's write time (`held_at`). The
-                // queue entries carry the version-domain stamp for the worker.
+                // it the batches carry the time the image is deleted at
+                // (`ClaimedRowTimes::item`). The queue entries carry the
+                // version-domain stamp for the worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
