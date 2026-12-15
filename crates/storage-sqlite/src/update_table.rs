@@ -136,9 +136,10 @@ impl SqliteEngine {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         )> = sqlx::query_as(
             "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
-             provisioned_throughput, table_class, status_transition_at \
+             provisioned_throughput, table_class, status_transition_at, on_demand_throughput \
              FROM tables WHERE account_id = ? AND table_name = ?",
         )
         .bind(account_id)
@@ -159,6 +160,7 @@ impl SqliteEngine {
             stored_throughput,
             stored_table_class,
             stored_transition_at,
+            stored_on_demand,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         // A DELETING table has its own sentence on the service (measured
         // 2026-10-24); every other non-ACTIVE status keeps the existing one.
@@ -369,9 +371,15 @@ impl SqliteEngine {
         if let Some(tc) = &input.table_class {
             update_col(&mut tx, account_id, &input.table_name, "table_class", tc).await?;
         }
-        if let Some(odt) = &input.on_demand_throughput {
+        // Merged over the ceilings read under the write lock, as the
+        // description parses them.
+        let stored_on_demand = stored_on_demand
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        if let Some(odt) = input.on_demand_after(stored.pay_per_request, stored_on_demand.as_ref())
+        {
             let j =
-                serde_json::to_string(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
+                serde_json::to_string(&odt).map_err(|e| StorageError::Internal(e.to_string()))?;
             update_col(
                 &mut tx,
                 account_id,

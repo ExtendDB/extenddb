@@ -286,14 +286,11 @@ pub async fn handle_update_table(
         }
     }
 
-    // It runs after every check above, so the table read cannot change which
-    // refusal comes first.
-    keep_on_demand_ceilings(&mut input, ctx).await?;
-
     let table_name = input.table_name.clone();
     // Kept for the post-condition check below, since `input` is moved into the
     // backend call.
     let vector_index_updates = input.vector_index_updates.clone();
+    let sent_on_demand = input.on_demand_throughput.clone();
     let mut desc = ctx
         .storage
         .update_table(&ctx.account_id, input)
@@ -317,80 +314,40 @@ pub async fn handle_update_table(
         .await;
 
     desc.prepare_for_response();
+    answer_sent_minus_one(&mut desc.on_demand_throughput, sent_on_demand.as_ref());
     let output = extenddb_core::types::UpdateTableOutput {
         table_description: desc,
     };
     serialize_output(&output)
 }
 
-/// Set `input.on_demand_throughput` to the ceilings the table has after
-/// `input`. A table keeps its on-demand ceilings only while it is
-/// `PAY_PER_REQUEST`: they go when it goes `PROVISIONED`, and a switch back
-/// does not bring them back. A member the request leaves out keeps the
-/// table's ceiling, unless that ceiling is -1 (measured in us-east-1 on
-/// 2026-11-13, 2026-11-14 and 2026-12-15). Every backend stores the object
-/// it is given, so [`OnDemandThroughput::UNSET`] clears the stored ceilings.
-///
-/// shortcut: the table is read before the backend writes, and an
-/// `OnDemandThroughput` change opens no UPDATING window, so nothing refuses
-/// the second of two one-member updates sent at the same moment, and it can
-/// drop the other's ceiling; merge inside the backend's write if that ever
-/// matters.
-async fn keep_on_demand_ceilings(
-    input: &mut UpdateTableInput,
-    ctx: &OperationContext,
-) -> Result<(), DynamoDbError> {
-    if input.billing_mode == Some(BillingMode::Provisioned) {
-        input
-            .on_demand_throughput
-            .get_or_insert(OnDemandThroughput::UNSET);
-        return Ok(());
-    }
-    let leaves_one_out = input.on_demand_throughput.as_ref().is_some_and(|sent| {
-        sent.max_read_request_units.is_none() || sent.max_write_request_units.is_none()
-    });
-    if input.billing_mode.is_none() && !leaves_one_out {
-        return Ok(());
-    }
-    let table = ctx
-        .storage
-        .describe_table(
-            &ctx.account_id,
-            extenddb_core::types::DescribeTableInput {
-                table_name: input.table_name.clone(),
-            },
-        )
-        .await
-        .map_err(|e| update_table_err_to_dynamo(e, &input.table_name))?;
-    if !extenddb_core::validation::provisioned_limits::is_on_demand(&table) {
-        input
-            .on_demand_throughput
-            .get_or_insert(OnDemandThroughput::UNSET);
-    } else if let Some(sent) = &input.on_demand_throughput {
-        input.on_demand_throughput =
-            Some(on_demand_after(sent, table.on_demand_throughput.as_ref()));
-    }
-    Ok(())
-}
-
-/// The ceilings an `UpdateTable` that sends `sent` leaves on a table that
-/// holds `stored`: each member `sent` names, and each other member as stored
-/// unless it is -1, which the service then leaves out of the description.
-fn on_demand_after(
-    sent: &OnDemandThroughput,
-    stored: Option<&OnDemandThroughput>,
-) -> OnDemandThroughput {
-    let kept =
-        |sent: Option<i64>, stored: Option<i64>| sent.or(stored.filter(|&units| units != -1));
-    OnDemandThroughput {
-        max_read_request_units: kept(
+/// Put each -1 that the request sets into the `UpdateTable` answer. The
+/// backend stores such a member as absent
+/// ([`UpdateTableInput::on_demand_after`]), and DynamoDB reports the -1 in
+/// its answer only (measured in us-east-1 on 2026-12-15).
+fn answer_sent_minus_one(
+    answer: &mut Option<OnDemandThroughput>,
+    sent: Option<&OnDemandThroughput>,
+) {
+    let Some(sent) = sent
+        .filter(|s| s.max_read_request_units == Some(-1) || s.max_write_request_units == Some(-1))
+    else {
+        return;
+    };
+    let answer = answer.get_or_insert(OnDemandThroughput::UNSET);
+    for (sent, answer) in [
+        (
             sent.max_read_request_units,
-            stored.and_then(|s| s.max_read_request_units),
+            &mut answer.max_read_request_units,
         ),
-        max_write_request_units: kept(
+        (
             sent.max_write_request_units,
-            stored.and_then(|s| s.max_write_request_units),
+            &mut answer.max_write_request_units,
         ),
+    ] {
+        if sent == Some(-1) {
+            *answer = sent;
+        }
     }
 }
 

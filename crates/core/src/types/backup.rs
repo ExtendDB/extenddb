@@ -61,8 +61,8 @@ pub struct SourceTableDetails {
     pub provisioned_throughput: Option<ProvisionedThroughput>,
     /// Not in the botocore 1.33.13 model; newer models carry it. Emitted only
     /// when the backup recorded ceilings: [`OnDemandThroughput::UNSET`], which
-    /// a table stores once a switch to PROVISIONED clears its ceilings, is
-    /// left out, as a table description leaves it out.
+    /// a table stores once its ceilings are cleared, is left out, as a table
+    /// description leaves it out.
     #[serde(default, skip_serializing_if = "records_no_ceilings")]
     pub on_demand_throughput: Option<OnDemandThroughput>,
 }

@@ -869,7 +869,7 @@ impl TableDescription {
     ///   reproduced.
     /// - [`OnDemandThroughput::UNSET`] is omitted: the service reports no
     ///   `OnDemandThroughput` for a table whose ceilings went when it went
-    ///   PROVISIONED (measured 2026-12-15).
+    ///   PROVISIONED, or once a request set both to -1 (measured 2026-12-15).
     pub fn prepare_for_response(&mut self) {
         self.populate_table_throughput_mode_summary();
         if self.on_demand_throughput == Some(OnDemandThroughput::UNSET) {
@@ -1302,6 +1302,42 @@ impl UpdateTableInput {
     pub fn resolve_table_throughput_mode(&mut self) {
         self.billing_mode = self.billing_mode.or(self.table_throughput_mode.take());
     }
+
+    /// The on-demand ceilings a table stores once `self` applies to it, read
+    /// inside the backend's write: `on_demand` when the table is
+    /// `PAY_PER_REQUEST` and `stored` its ceilings. `None` leaves them as
+    /// stored. A table keeps its ceilings only while it is `PAY_PER_REQUEST`:
+    /// they go when it goes `PROVISIONED`, and a switch back does not bring
+    /// them back. A member the request leaves out keeps the stored ceiling. A
+    /// -1 is stored as absent, so both members at -1 store
+    /// [`OnDemandThroughput::UNSET`]: DynamoDB reports a -1 that the request
+    /// sets in the `UpdateTable` answer, and leaves it out of the
+    /// description within 6 s (measured in us-east-1 on 2026-11-13,
+    /// 2026-11-14 and 2026-12-15).
+    #[must_use]
+    pub fn on_demand_after(
+        &self,
+        on_demand: bool,
+        stored: Option<&OnDemandThroughput>,
+    ) -> Option<OnDemandThroughput> {
+        let stays_on_demand = on_demand && self.billing_mode != Some(BillingMode::Provisioned);
+        let Some(sent) = &self.on_demand_throughput else {
+            return (self.billing_mode.is_some() && !stays_on_demand)
+                .then_some(OnDemandThroughput::UNSET);
+        };
+        let stored = stored.filter(|_| stays_on_demand);
+        let kept = |sent: Option<i64>, stored: Option<i64>| sent.or(stored).filter(|&u| u != -1);
+        Some(OnDemandThroughput {
+            max_read_request_units: kept(
+                sent.max_read_request_units,
+                stored.and_then(|s| s.max_read_request_units),
+            ),
+            max_write_request_units: kept(
+                sent.max_write_request_units,
+                stored.and_then(|s| s.max_write_request_units),
+            ),
+        })
+    }
 }
 
 // --- TTL ---
@@ -1527,6 +1563,94 @@ mod tests {
             input.table_throughput_mode, None,
             "the losing member is still consumed"
         );
+    }
+
+    /// The ceilings a table stores after an `UpdateTable`, from its billing
+    /// mode and its stored ceilings; `None` leaves them as stored.
+    #[test]
+    fn on_demand_after_merges_on_an_on_demand_table_and_clears_on_a_switch() {
+        let odt = |r, w| {
+            Some(OnDemandThroughput {
+                max_read_request_units: r,
+                max_write_request_units: w,
+            })
+        };
+        let ten = odt(Some(10), Some(10));
+        // The request's members, whether the table is PAY_PER_REQUEST, what
+        // it stores, and what it stores after. A stored -1 comes from a
+        // version that stored the request's object as sent.
+        for (members, on_demand, stored, expected) in [
+            (
+                serde_json::json!({"OnDemandThroughput": {"MaxReadRequestUnits": -1}}),
+                true,
+                odt(Some(5), Some(9)),
+                odt(None, Some(9)),
+            ),
+            (
+                serde_json::json!({"OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}}),
+                true,
+                odt(None, Some(9)),
+                odt(None, None),
+            ),
+            (
+                serde_json::json!({"OnDemandThroughput": {"MaxWriteRequestUnits": 7}}),
+                true,
+                odt(Some(100), None),
+                odt(Some(100), Some(7)),
+            ),
+            (
+                serde_json::json!({"OnDemandThroughput": {"MaxWriteRequestUnits": 40}}),
+                true,
+                odt(Some(-1), Some(-1)),
+                odt(None, Some(40)),
+            ),
+            (
+                serde_json::json!({"OnDemandThroughput": {"MaxReadRequestUnits": 6}}),
+                false,
+                ten.clone(),
+                odt(Some(6), None),
+            ),
+            (
+                serde_json::json!({"BillingMode": "PAY_PER_REQUEST"}),
+                false,
+                ten.clone(),
+                odt(None, None),
+            ),
+            (
+                serde_json::json!({"BillingMode": "PAY_PER_REQUEST"}),
+                true,
+                ten.clone(),
+                None,
+            ),
+            (
+                serde_json::json!({"BillingMode": "PROVISIONED"}),
+                true,
+                ten.clone(),
+                odt(None, None),
+            ),
+            (
+                serde_json::json!({"BillingMode": "PAY_PER_REQUEST",
+                "OnDemandThroughput": {"MaxWriteRequestUnits": 3}}),
+                false,
+                ten.clone(),
+                odt(None, Some(3)),
+            ),
+            (
+                serde_json::json!({"DeletionProtectionEnabled": true}),
+                true,
+                ten.clone(),
+                None,
+            ),
+        ] {
+            let mut body = members.clone();
+            body["TableName"] = "t".into();
+            let input: UpdateTableInput = serde_json::from_value(body).unwrap();
+            assert_eq!(
+                input.on_demand_after(on_demand, stored.as_ref()),
+                expected,
+                "{members} {on_demand}"
+            );
+        }
     }
 
     /// The mirror is a pure function of the billing-mode summary: same mode,

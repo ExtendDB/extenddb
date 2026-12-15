@@ -11,10 +11,10 @@ import pytest
 from conftest import _is_real_dynamodb, wait_for_active
 
 # One UpdateTable per row, in order, on a new on-demand table: a member the
-# request leaves out keeps its ceiling, unless that ceiling is -1. The
-# expected value is the OnDemandThroughput of the response, whose
-# TableStatus is ACTIVE, and of the DescribeTable after it. Measured in
-# us-east-1 on 13 and 14 Nov and 15 Dec 2026.
+# request leaves out keeps its ceiling. The expected value is the
+# OnDemandThroughput of the response, whose TableStatus is ACTIVE.
+# DescribeTable reports it without the members at -1 once it settles.
+# Measured in us-east-1 on 13 and 14 Nov and 15 Dec 2026.
 ON_DEMAND_UPDATES = [
     ({"MaxReadRequestUnits": 100}, {"MaxReadRequestUnits": 100}),
     ({"MaxWriteRequestUnits": 7}, {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 7}),
@@ -79,6 +79,19 @@ def _settled_table(client, name: str, mode: str) -> dict:
             return table
         time.sleep(interval)
     raise TimeoutError(f"{name} did not settle as ACTIVE {mode}")
+
+
+def _settled_ceilings(client, name: str) -> tuple:
+    """TableStatus and OnDemandThroughput of DescribeTable once it reports no
+    -1. The service reports a -1 that the request sets for up to 6 s after
+    the UpdateTable (measured 2026-12-15). A local server never reports it."""
+    deadline = time.monotonic() + (20 if _is_real_dynamodb() else 0)
+    while True:
+        table = client.describe_table(TableName=name)["Table"]
+        ceilings = table.get("OnDemandThroughput")
+        if -1 not in (ceilings or {}).values() or time.monotonic() >= deadline:
+            return table["TableStatus"], ceilings
+        time.sleep(1)
 
 
 class TestTableClass:
@@ -177,10 +190,11 @@ class TestOnDemandThroughput:
             # ThrottlingException (measured 2026-12-15).
             time.sleep(5 if _is_real_dynamodb() else 0)
             update = dynamodb_client.update_table(TableName=name, OnDemandThroughput=sent)
-            describe = dynamodb_client.describe_table(TableName=name)
-            for desc in (update["TableDescription"], describe["Table"]):
-                got = (desc["TableStatus"], desc.get("OnDemandThroughput"))
-                assert got == ("ACTIVE", expected), sent
+            desc = update["TableDescription"]
+            got = (desc["TableStatus"], desc.get("OnDemandThroughput"))
+            assert got == ("ACTIVE", expected), sent
+            settled = {k: v for k, v in expected.items() if v != -1} or None
+            assert _settled_ceilings(dynamodb_client, name) == ("ACTIVE", settled), sent
 
     @pytest.mark.parametrize("steps", BILLING_SWITCHES.values(), ids=BILLING_SWITCHES.keys())
     def test_a_table_that_goes_provisioned_loses_its_ceilings(

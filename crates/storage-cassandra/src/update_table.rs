@@ -35,7 +35,7 @@ impl CassandraEngine {
             &format!(
                 "SELECT table_id, table_status, key_schema, attribute_definitions, \
                  billing_mode, provisioned_throughput, stream_specification, stream_label, \
-                 table_class, status_transition_at \
+                 table_class, status_transition_at, on_demand_throughput \
                  FROM {catalog_ks}.tables WHERE account_id = ? AND table_name = ?"
             ),
             cdrs_tokio::query_values!(account_id, input.table_name.as_str()),
@@ -194,12 +194,6 @@ impl CassandraEngine {
 
         if let Some(tc) = &input.table_class {
             add_update!("table_class", tc.as_str());
-        }
-
-        if let Some(odt) = &input.on_demand_throughput {
-            let odt_json =
-                serde_json::to_string(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
-            add_update!("on_demand_throughput", odt_json.as_str());
         }
 
         if let Some(at) = updating_until {
@@ -501,10 +495,92 @@ impl CassandraEngine {
                  until it expires: {error}"
             );
         }
-        outcome.map(|mut desc| {
-            answer_status(&mut desc, opens_window);
-            desc
-        })
+        let mut desc = outcome?;
+        if let Some(ceilings) = self
+            .store_on_demand_throughput(
+                account_id,
+                &input,
+                &table_id,
+                stored.pay_per_request,
+                row.get_by_name("on_demand_throughput").ok().flatten(),
+            )
+            .await?
+        {
+            desc.on_demand_throughput = Some(ceilings);
+        }
+        answer_status(&mut desc, opens_window);
+        Ok(desc)
+    }
+
+    /// Store the on-demand ceilings `input` leaves on table `table_id`, once
+    /// its other changes are written: a lightweight transaction conditional
+    /// on `read`, the value read before. When another `UpdateTable` wrote
+    /// first, the value is read again and merged again, so of two one-member
+    /// updates sent at the same moment each keeps its member.
+    /// `pay_per_request` is the billing mode the table had before `input`.
+    /// The ceilings stored, or `None` when `input` leaves them as stored.
+    async fn store_on_demand_throughput(
+        &self,
+        account_id: &str,
+        input: &UpdateTableInput,
+        table_id: &str,
+        pay_per_request: bool,
+        mut read: Option<String>,
+    ) -> Result<Option<extenddb_core::types::OnDemandThroughput>, StorageError> {
+        let after = |read: Option<&str>| {
+            let stored = read.and_then(|s| serde_json::from_str(s).ok());
+            input.on_demand_after(pay_per_request, stored.as_ref())
+        };
+        if after(None).is_none() {
+            return Ok(None);
+        }
+        let catalog_ks = self.catalog_keyspace();
+        for _ in 0..crate::warm_throughput::MERGE_ATTEMPTS {
+            let ceilings = after(read.as_deref());
+            let json = serde_json::to_string(&ceilings)
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            let result = crate::cassandra_util::query_lwt(
+                &self.session,
+                &format!(
+                    "UPDATE {catalog_ks}.tables SET on_demand_throughput = ? \
+                     WHERE account_id = ? AND table_name = ? \
+                     IF table_id = ? AND on_demand_throughput = ?"
+                ),
+                QueryValues::SimpleValues(vec![
+                    Value::from(json.as_str()),
+                    Value::from(account_id),
+                    Value::from(input.table_name.as_str()),
+                    Value::from(table_id),
+                    crate::warm_throughput::condition_value(read.as_deref()),
+                ]),
+            )
+            .await?;
+            if crate::cassandra_util::lwt_applied(&result)? {
+                return Ok(ceilings);
+            }
+            let row = crate::cassandra_util::query_rows_serial::<StorageError>(
+                &self.session_arc(),
+                &format!(
+                    "SELECT table_id, on_demand_throughput FROM {catalog_ks}.tables \
+                     WHERE account_id = ? AND table_name = ?"
+                ),
+                cdrs_tokio::query_values!(account_id, input.table_name.as_str()),
+                "update_table on-demand throughput re-read",
+            )
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
+            let id: Option<String> = row.get_by_name("table_id").ok().flatten();
+            if id.as_deref() != Some(table_id) {
+                return Err(StorageError::TableNotFound(input.table_name.clone()));
+            }
+            read = row.get_by_name("on_demand_throughput").ok().flatten();
+        }
+        Err(StorageError::Internal(
+            "on-demand throughput: the ceilings changed on every attempt to merge the request"
+                .to_owned(),
+        ))
     }
 
     /// Apply the catalog batch and the post-batch DDL for `update_table`.

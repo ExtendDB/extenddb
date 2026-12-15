@@ -139,9 +139,7 @@ pub fn table_capacity(desc: &TableDescription) -> CapacityUnits {
         .fold(table, CapacityUnits::saturating_add)
 }
 
-/// Whether the table is `PAY_PER_REQUEST`, as its `BillingModeSummary` says.
-#[must_use]
-pub fn is_on_demand(desc: &TableDescription) -> bool {
+fn is_on_demand(desc: &TableDescription) -> bool {
     desc.billing_mode_summary
         .as_ref()
         .is_some_and(|b| b.billing_mode == BillingMode::PayPerRequest)

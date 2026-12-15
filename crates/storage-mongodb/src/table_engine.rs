@@ -980,10 +980,10 @@ impl MongoEngine {
         // accepted billing-mode, GSI, stream and deletion-protection changes
         // mid-copy and the finished table was not what the backup described.
         // This backend has no transaction around UpdateTable, so the check is
-        // repeated as an ACTIVE filter on the two catalog writes to the table
-        // document below (the metadata `$set` and the attribute-definitions
-        // `$set`): a table that leaves ACTIVE between this read and either
-        // write is refused there. The index inserts, the index collection
+        // repeated as an ACTIVE filter on the catalog writes to the table
+        // document below (the metadata `$set`, the on-demand ceilings and the
+        // attribute-definitions `$set`): a table that leaves ACTIVE between
+        // this read and any of these writes is refused there. The index inserts, the index collection
         // creation and the stream shard creation are not conditioned on the
         // table's status; only this first check guards them.
         let table_doc = self
@@ -1126,11 +1126,6 @@ impl MongoEngine {
             update_doc.insert("table_class", tc);
         }
 
-        if let Some(odt) = &input.on_demand_throughput {
-            let odt_bson = bson::to_bson(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
-            update_doc.insert("on_demand_throughput", odt_bson);
-        }
-
         // A stream change is decided on the specification and label the table
         // document carries, and written only if they are still those values:
         // this backend has no transaction around UpdateTable, so of two
@@ -1214,6 +1209,34 @@ impl MongoEngine {
         }
         if let Some(pending) = pending_stream {
             pending.apply(self, account_id, &input.table_name).await?;
+        }
+
+        // The on-demand ceilings, merged over the stored ones by a write
+        // conditional on the value read (`merge_field`), so of two one-member
+        // updates sent at the same moment each keeps its member.
+        let ceilings = |read: &bson::Bson| {
+            input.on_demand_after(
+                stored.pay_per_request,
+                bson::from_bson(read.clone()).ok().as_ref(),
+            )
+        };
+        let on_demand_read = table_doc
+            .get("on_demand_throughput")
+            .cloned()
+            .unwrap_or(bson::Bson::Null);
+        if ceilings(&on_demand_read).is_some() {
+            crate::warm_throughput::merge_field(
+                &tables_coll,
+                &active_table_filter(&table_filter),
+                "on_demand_throughput",
+                on_demand_read,
+                |read| {
+                    bson::to_bson(&ceilings(read))
+                        .map_err(|e| StorageError::Internal(e.to_string()))
+                },
+                || StorageError::TableNotActive(input.table_name.clone()),
+            )
+            .await?;
         }
 
         // WarmThroughput on the table and on updated indexes: stored as sent,
