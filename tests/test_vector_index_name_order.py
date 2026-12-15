@@ -11,7 +11,12 @@ in that order in CreateTable), against an item that stores a vector under
 each. A string assigned to two or three of the attributes is refused for the
 index whose name sorts first by its bytes, whatever the order of the
 actions, in UpdateItem, a TransactWriteItems Update, ExecuteStatement,
-BatchExecuteStatement and ExecuteTransaction.
+BatchExecuteStatement and ExecuteTransaction. An item with a string under two
+or three of the attributes is refused for the same index in PutItem,
+BatchWriteItem, a TransactWriteItems Put and a PartiQL INSERT in
+ExecuteStatement, BatchExecuteStatement and ExecuteTransaction, and nothing
+is written. DynamoDB answers the INSERT with the statement text, so the
+INSERT rows accept that text or the PutItem text for the same index.
 
 The module skips when the target backend does not support vector indexes.
 """
@@ -124,3 +129,43 @@ def test_a_partiql_update_names_the_first_index_by_the_bytes_of_its_name(name, a
     error = {"Code": "ValidationError", "Message": statement_text(named)}
     assert resp.json() == {"Responses": [{"Error": error, "TableName": name}]}, resp.text
     cancelled(signed_post("ExecuteTransaction", {"TransactStatements": [body]}), statement_text(named))
+
+
+def inserted_refusal(text: str, named: str) -> None:
+    """An INSERT refusal names ``named``, in either text."""
+    assert text in (statement_text(named), classic(named)), text
+
+
+@pytest.mark.parametrize(("attributes", "named"), SETS)
+def test_a_put_names_the_first_index_by_the_bytes_of_its_name(name, attributes, named):
+    pk = "put-" + "-".join(attributes)
+    item = {"pk": {"S": pk}, **{a: NOT_A_VECTOR for a in attributes}}
+    refused(signed_post("PutItem", {"TableName": name, "Item": item}), classic(named))
+    batch = {"RequestItems": {name: [{"PutRequest": {"Item": item}}]}}
+    refused(signed_post("BatchWriteItem", batch), classic(named))
+    put = {"TableName": name, "Item": item}
+    cancelled(signed_post("TransactWriteItems", {"TransactItems": [{"Put": put}]}), classic(named))
+    fields = ", ".join(f"'{a}': ?" for a in attributes)
+    body = {
+        "Statement": f"INSERT INTO \"{name}\" VALUE {{'pk': '{pk}', {fields}}}",
+        "Parameters": [NOT_A_VECTOR] * len(attributes),
+    }
+    resp = signed_post("ExecuteStatement", body)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["__type"].endswith("#ValidationException"), resp.text
+    inserted_refusal(message(resp), named)
+    resp = signed_post("BatchExecuteStatement", {"Statements": [body]})
+    assert resp.status_code == 200, resp.text
+    [response] = resp.json()["Responses"]
+    assert response["Error"]["Code"] == "ValidationError", resp.text
+    inserted_refusal(response["Error"]["Message"], named)
+    resp = signed_post("ExecuteTransaction", {"TransactStatements": [body]})
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["__type"].endswith("#TransactionCanceledException"), resp.text
+    assert message(resp) == CANCELLED, resp.text
+    [reason] = resp.json()["CancellationReasons"]
+    assert reason["Code"] == "ValidationError", resp.text
+    inserted_refusal(reason["Message"], named)
+    got = signed_post("GetItem", {"TableName": name, "Key": {"pk": {"S": pk}}, "ConsistentRead": True})
+    assert got.status_code == 200, got.text
+    assert "Item" not in got.json(), got.text
