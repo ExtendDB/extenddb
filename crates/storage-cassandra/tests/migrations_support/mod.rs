@@ -123,6 +123,7 @@ pub async fn keyspace(session: &CassandraSession, name: &str) {
 pub struct SilencingProxy {
     pub address: String,
     silent: Arc<std::sync::atomic::AtomicBool>,
+    drop_next: Arc<std::sync::Mutex<Option<&'static str>>>,
     accepting: tokio::task::JoinHandle<()>,
 }
 
@@ -138,6 +139,8 @@ impl SilencingProxy {
         let address = listener.local_addr().expect("proxy address").to_string();
         let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&silent);
+        let drop_next = Arc::new(std::sync::Mutex::new(None));
+        let dropping = Arc::clone(&drop_next);
         let accepting = tokio::spawn(async move {
             loop {
                 let Ok((client, _)) = listener.accept().await else {
@@ -145,6 +148,7 @@ impl SilencingProxy {
                 };
                 let upstream = upstream.clone();
                 let flag = Arc::clone(&flag);
+                let dropping = Arc::clone(&dropping);
                 tokio::spawn(async move {
                     let Ok(server) = TcpStream::connect(&upstream).await else {
                         return;
@@ -156,6 +160,7 @@ impl SilencingProxy {
                     // connection close.
                     let silent = Arc::clone(&flag);
                     let up = tokio::spawn(async move {
+                        let dropping = dropping;
                         let mut buf = [0u8; 16384];
                         loop {
                             let n = match from_client.read(&mut buf).await {
@@ -164,6 +169,21 @@ impl SilencingProxy {
                             };
                             if silent.load(std::sync::atomic::Ordering::SeqCst) {
                                 continue;
+                            }
+                            // The armed request is not sent and its
+                            // connection closes, once.
+                            let hit = {
+                                let mut armed = dropping.lock().unwrap();
+                                let hit = armed.is_some_and(|text: &str| {
+                                    buf[..n].windows(text.len()).any(|w| w == text.as_bytes())
+                                });
+                                if hit {
+                                    *armed = None;
+                                }
+                                hit
+                            };
+                            if hit {
+                                return;
                             }
                             if to_server.write_all(&buf[..n]).await.is_err() {
                                 return;
@@ -193,6 +213,7 @@ impl SilencingProxy {
         Self {
             address,
             silent,
+            drop_next,
             accepting,
         }
     }
@@ -200,6 +221,12 @@ impl SilencingProxy {
     /// From now on no byte passes in either direction.
     pub fn go_silent(&self) {
         self.silent.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Drop the next request whose bytes hold `text` and close the
+    /// connection that carried it. Later connections pass as before.
+    pub fn drop_next_request(&self, text: &'static str) {
+        *self.drop_next.lock().unwrap() = Some(text);
     }
 
     /// A session to the test node whose query plans hold only the proxy. On
