@@ -161,8 +161,6 @@ def test_search_vectors_bounds_the_index_name(table, index, extra, expected):
     assert got == (400, "ValidationException", expected)
 
 
-@pytest.mark.parametrize(("index", "missing"), [("g" * 256, "TopK"), ("gg", "TableName")],
-                         ids=["topk", "table-name"])
 @pytest.mark.parametrize(("index", "expected"), [
     ("\u00e9\u00e9", SHORT), ("\u00e9" * 3, None), (SMILE * 128, None), ("ggg", False), ("g" * 255, False),
 ], ids=["two-two-byte-characters", "three-two-byte-characters", "128-astral-characters", "three", "255"])
@@ -178,6 +176,8 @@ def test_search_vectors_counts_the_index_name_in_characters(table, index, expect
         assert got[2] not in (SHORT, LONG), got
 
 
+@pytest.mark.parametrize(("index", "missing"), [("g" * 256, "TopK"), ("gg", "TableName")],
+                         ids=["topk", "table-name"])
 def test_search_vectors_reports_a_missing_member_ahead_of_the_length(table, index, missing):
     got = answer("SearchVectors", search(table, index, **{missing: None}))
     assert got[:2] == (400, "ValidationException")
