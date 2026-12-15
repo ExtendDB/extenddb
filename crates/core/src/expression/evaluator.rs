@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
-use super::ast::{CompareOp, Expr, PathElement};
+use super::ast::{CompareOp, Expr};
 use super::resolver::{
     ExpressionMaps, ParsedNumber, attribute_type_code, number_value, resolve_path,
 };
@@ -81,7 +81,9 @@ pub(crate) fn evaluate_condition_at(
             let val = resolve_to_value(operand, item, maps)?;
             let lo = resolve_to_value(low, item, maps)?;
             let hi = resolve_to_value(high, item, maps)?;
-            // DynamoDB validates bounds when both are literal placeholders
+            // DynamoDB validates bounds when both are literal placeholders.
+            // The semantic pass checks them first; this serves the conditions
+            // built without it, from a legacy `Expected`.
             if matches!(low.as_ref(), Expr::Placeholder(_))
                 && matches!(high.as_ref(), Expr::Placeholder(_))
                 && let (Some(l), Some(h)) = (lo.as_deref(), hi.as_deref())
@@ -337,34 +339,6 @@ fn evaluate_function(
                     "Invalid ConditionExpression: contains requires exactly two arguments"
                         .to_owned(),
                 ));
-            }
-            if args[0] == args[1] {
-                let operand_str = match &args[0] {
-                    Expr::Path(p) => {
-                        let parts: Vec<String> = p
-                            .iter()
-                            .map(|e| match e {
-                                PathElement::Attribute(a) => {
-                                    if let Some(ref_name) = a.strip_prefix('#') {
-                                        maps.names
-                                            .get(ref_name)
-                                            .cloned()
-                                            .unwrap_or_else(|| a.clone())
-                                    } else {
-                                        a.clone()
-                                    }
-                                }
-                                PathElement::Index(i) => format!("[{i}]"),
-                            })
-                            .collect();
-                        format!("[{}]", parts.join("."))
-                    }
-                    _ => String::new(),
-                };
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid ConditionExpression: {}",
-                    crate::expression::distinct_first_operand_text("contains", &operand_str)
-                )));
             }
             let val = resolve_to_value(&args[0], item, maps)?;
             let operand = resolve_to_value(&args[1], item, maps)?;
