@@ -151,13 +151,8 @@ impl Fixture {
 async fn engine_on(catalog: &str, data: &str, liveness: BackupLiveness) -> MongoEngine {
     let client = mongodb::Client::with_uri_str(uri()).await.expect("client");
     MongoEngine {
-        client: client.clone(),
-        catalog_db: client.database(catalog),
-        data_db: client.database(data),
-        region: REGION.to_owned(),
-        gsi_cache: Arc::default(),
-        tx_read_concern: mongodb::options::ReadConcern::snapshot(),
         backup_liveness: liveness,
+        ..MongoEngine::for_test(&client, client.database(catalog), client.database(data))
     }
 }
 
@@ -398,7 +393,13 @@ async fn assert_fully_restored(engine: &MongoEngine, name: &str) {
 async fn assert_fully_restored_with(engine: &MongoEngine, name: &str, items: usize) {
     let doc = wait_for_status(engine, name, "ACTIVE").await;
     let table_id = doc.get_str("table_id").expect("table_id");
-    assert_eq!(doc.get_i64("item_count"), Ok(items as i64));
+    // 0 and 0 at ACTIVE, as the service reports a restored table.
+    let counts = (doc.get_i64("item_count"), doc.get_i64("table_size_bytes"));
+    assert_eq!(
+        counts,
+        (Ok(0), Ok(0)),
+        "the restored table's counts at ACTIVE"
+    );
     assert_eq!(
         count(engine, &data_collection_name(table_id)).await,
         items as u64
@@ -4035,6 +4036,7 @@ async fn live_update_table_on_a_creating_restore_target_is_refused() {
         vector_index_updates: None,
         warm_throughput: None,
         sse_specification: None,
+        replica_updates: None,
     };
     let changes = vec![
         UpdateTableInput {

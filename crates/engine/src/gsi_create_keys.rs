@@ -121,7 +121,18 @@ pub(crate) fn validate_create_key_schema(
             extenddb_core::validation::format_key_schema_value(&create.key_schema)
         )));
     }
-    if definitions.len() < create.key_schema.len() {
+    // A repeated name answers before the definitions are read. An absent
+    // member answers first (measured by a reviewer on 2026-12-08). A key schema
+    // over the length limit (above) also answers first; #1801 measured that
+    // limit with distinct names only, so its order against a repeat is not
+    // measured. The core function picks between the count sentence and the
+    // repeated-name one.
+    if extenddb_core::validation::repeats_a_key_attribute(&create.key_schema) {
+        extenddb_core::validation::validate_distinct_key_attributes_defined(
+            &create.key_schema,
+            definitions.len(),
+        )?;
+    } else if definitions.len() < create.key_schema.len() {
         return Err(DynamoDbError::ValidationException(
             "Invalid KeySchema: Some index key attribute have no definition".to_owned(),
         ));

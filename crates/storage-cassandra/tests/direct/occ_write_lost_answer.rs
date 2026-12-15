@@ -155,7 +155,11 @@ async fn write(
 async fn stored(isolated: &IsolatedEngine, account: &IsolatedAccount) -> Option<(String, usize)> {
     let item = isolated
         .engine
-        .get_item(&account.key_info, &key())
+        .get_item(
+            &account.key_info,
+            &key(),
+            extenddb_storage::ReadOptions::default(),
+        )
         .await
         .expect("get_item")?;
     let n = match item.get("n") {

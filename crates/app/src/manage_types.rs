@@ -14,7 +14,7 @@ pub struct ManageArgs {
     #[arg(long)]
     pub user: String,
     /// Password (visible in process listings and shell history; when omitted,
-    /// read from the EXTENDDB_PASSWORD env var)
+    /// read from the EXTENDDB_PASSWORD env var, where an empty value counts as unset)
     #[arg(long)]
     pub password: Option<String>,
     /// Server endpoint (default: from config file)

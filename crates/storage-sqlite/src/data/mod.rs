@@ -106,6 +106,30 @@ pub(crate) fn all_sort_key_info<'a>(
         .collect()
 }
 
+/// Whether a backfill or a restore copies `item` into an index: the item holds
+/// every key attribute of the index, each with a definition, of its declared
+/// type and not empty. The service leaves any other item out of a GSI it
+/// builds over existing items.
+pub(crate) fn item_fits_index(
+    item: &Item,
+    index_ks: &[KeySchemaElement],
+    attr_defs: &[AttributeDefinition],
+) -> bool {
+    use extenddb_core::validation::{IndexKeyRef, validate_index_keys};
+    let index = IndexKeyRef {
+        index_name: "",
+        key_schema: index_ks,
+    };
+    let defined = index_ks.iter().all(|ks| {
+        attr_defs
+            .iter()
+            .any(|ad| ad.attribute_name == ks.attribute_name)
+    });
+    defined
+        && item_has_index_keys(item, index_ks)
+        && validate_index_keys(item, &[index], attr_defs).is_ok()
+}
+
 /// Deserialize an `item_data` JSON value into an `Item`.
 pub(crate) fn json_to_item(v: serde_json::Value) -> Result<Item, StorageError> {
     serde_json::from_value(v).map_err(|e| StorageError::Internal(e.to_string()))
@@ -185,3 +209,49 @@ macro_rules! bind_sk_only_execute {
 }
 
 pub(crate) use {bind_bound, bind_sk_execute, bind_sk_fetch_optional, bind_sk_only_execute};
+
+#[cfg(test)]
+mod tests {
+    use extenddb_core::types::AttributeValue;
+
+    use super::*;
+
+    #[test]
+    fn item_fits_index_requires_every_key_of_the_declared_type_and_not_empty() {
+        let key = |name: &str, key_type| KeySchemaElement {
+            attribute_name: name.into(),
+            key_type,
+        };
+        let def = |name: &str, attribute_type| AttributeDefinition {
+            attribute_name: name.into(),
+            attribute_type,
+        };
+        let index_ks = vec![key("g", KeyType::Hash), key("b", KeyType::Range)];
+        let defs = vec![
+            def("g", ScalarAttributeType::S),
+            def("b", ScalarAttributeType::B),
+        ];
+        let mut item = Item::new();
+        item.insert("g".into(), AttributeValue::S("a".into()));
+        assert!(
+            !item_fits_index(&item, &index_ks, &defs),
+            "missing range key"
+        );
+        item.insert("b".into(), AttributeValue::N("1".into()));
+        assert!(!item_fits_index(&item, &index_ks, &defs), "wrong type");
+        item.insert("b".into(), AttributeValue::B(Vec::new()));
+        assert!(!item_fits_index(&item, &index_ks, &defs), "empty binary");
+        item.insert("b".into(), AttributeValue::B(vec![1]));
+        assert!(item_fits_index(&item, &index_ks, &defs));
+        item.insert("g".into(), AttributeValue::S(String::new()));
+        assert!(!item_fits_index(&item, &index_ks, &defs), "empty string");
+        item.insert("g".into(), AttributeValue::N("5".into()));
+        assert!(!item_fits_index(&item, &index_ks, &defs), "number for S");
+        item.insert("g".into(), AttributeValue::S("a".into()));
+        assert!(item_fits_index(&item, &index_ks, &defs));
+        assert!(
+            !item_fits_index(&item, &index_ks, &defs[..1]),
+            "no definition for b"
+        );
+    }
+}

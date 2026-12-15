@@ -4,8 +4,9 @@
 //! The catalog migrations against a live node: migration 1's definitions,
 //! the status of keyspaces that are not catalogs, the ledger, the migration
 //! lock's lease, the serving registration, CreateAccount's account
-//! migrations and the startup policy `serve` runs before it opens the
-//! catalog. Each test uses keyspaces of its own prefix and drops them.
+//! migrations, the startup policy `serve` runs before it opens the catalog,
+//! and CreateTable's schema changes on more than one node. Each test uses
+//! keyspaces of its own prefix and drops them.
 //! Skipped without a node unless `EXTENDDB_TEST_CASSANDRA=required`.
 //!
 //! With `EXTENDDB_BLESS_EXPECTED=1`,
@@ -23,6 +24,9 @@ mod migrations_support;
 #[path = "migrations/startup.rs"]
 mod startup;
 
+#[path = "migrations/create_table.rs"]
+mod create_table;
+
 use std::sync::Arc;
 
 use extenddb_storage::management_store::{ManagementStore, SettingsStore};
@@ -33,8 +37,8 @@ use extenddb_storage::migrations::{
 use extenddb_storage_cassandra::CassandraCatalogStore;
 use extenddb_storage_cassandra::cassandra_util::CassandraSession;
 use extenddb_storage_cassandra::migrations::{
-    CassandraCatalogMigrations, catalog_status, foreign_contents, migrate_account,
-    migrate_catalog_keyspace, postcheck, run_baseline_unrecorded,
+    CassandraCatalogMigrations, catalog_status, foreign_contents, migrate_catalog_keyspace,
+    postcheck, run_baseline_unrecorded,
 };
 use migrations_support::{TIMEOUT, cql, keyspace, new_prefix, pinned_session, session};
 
@@ -50,7 +54,7 @@ static ACCOUNT_RUNS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(()
 /// A catalog keyspace at the latest migration and one account keyspace.
 async fn deployment(session: &Arc<CassandraSession>, prefix: &str) -> String {
     keyspace(session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let account = format!("{prefix}_account_111111111111");
@@ -64,7 +68,7 @@ async fn deployment(session: &Arc<CassandraSession>, prefix: &str) -> String {
     )
     .await;
     let runs = ACCOUNT_RUNS.read().await;
-    migrate_account(session.clone(), prefix, &account, "test")
+    helpers::migrate_account(session.clone(), prefix, &account)
         .await
         .expect("migrate the account");
     drop(runs);
@@ -828,7 +832,7 @@ async fn create_account_runs_the_account_migrations_through_the_runner() {
     let session = session().await;
     let (prefix, _drops) = new_prefix("account");
     keyspace(&session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let store =
@@ -931,7 +935,7 @@ async fn a_create_account_stopped_before_its_row_leaves_a_current_catalog_a_retr
     let session = session().await;
     let (prefix, _drops) = new_prefix("stopacct");
     keyspace(&session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let account = format!("{prefix}_account_111111111111");
@@ -1111,7 +1115,7 @@ async fn the_default_account_step_run_again_keeps_one_account_and_completes_its_
     let session = session().await;
     let (prefix, mut drops) = new_prefix("defacct");
     keyspace(&session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let bootstrapper = bootstrapper(&prefix).await;
@@ -1277,7 +1281,7 @@ async fn init_refuses_a_catalog_keyspace_with_another_replication_factor_or_data
     let (prefix, _drops) = new_prefix("rfdata");
     let catalog = format!("{prefix}_catalog");
     keyspace(&session, &catalog).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     cql(
@@ -1785,7 +1789,7 @@ async fn the_stores_under_the_migration_lock_check_its_lease() {
     let session = session().await;
     let (prefix, _drops) = new_prefix("locked");
     keyspace(&session, &format!("{prefix}_catalog")).await;
-    migrate_catalog_keyspace(session.clone(), &prefix, "test", TIMEOUT)
+    helpers::migrate_catalog(session.clone(), &prefix, TIMEOUT)
         .await
         .expect("migrate the catalog");
     let migrations = CassandraCatalogMigrations;

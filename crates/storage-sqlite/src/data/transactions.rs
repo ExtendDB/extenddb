@@ -293,9 +293,10 @@ pub(crate) fn index_key_refs(indexes: &[IndexMeta]) -> Vec<validation::IndexKeyR
 /// The key checks a transaction member can fail before any row is read or
 /// locked: the table key's shape and types, and the secondary-index keys the
 /// member supplies in the request itself (a Put item's attributes, an Update
-/// statement's literal operands). Faults carry the internal reasons that
-/// `CancellationReason::resolve_key_faults` ranks. Values computed from the
-/// existing item are checked later, once the row is read.
+/// statement's operands whose type the statement fixes). Faults carry the
+/// internal reasons that `CancellationReason::resolve_key_faults` ranks.
+/// Values written from an attribute reference or from `if_not_exists` are
+/// checked later, once the row is read.
 fn transact_op_key_checks(
     op: &TransactWriteOp<'_>,
     indexes: &[IndexMeta],

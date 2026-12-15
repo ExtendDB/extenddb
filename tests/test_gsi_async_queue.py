@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import time
 import uuid
@@ -49,6 +50,8 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 ADMIN_PASSWORD = "TestPass1!"
 _TLS_CERT = os.path.expanduser("~/.extenddb/tls/cert.pem")
 _DEVTOOLS = os.path.join(os.path.dirname(__file__), "..", "devtools")
+# Poll table status every second (botocore's default is every 20 seconds).
+_WAITER = {"Delay": 1, "MaxAttempts": 60}
 
 
 # --------------------------------------------------------------------------- #
@@ -63,17 +66,24 @@ def _set_gsi_delay(config_path, ms):
     _run_extenddb("settings", "--config", config_path, "set", "index_propagation_delay_ms", str(ms))
 
 
-def _server_pid_on_port(port):
-    """PID of the process *listening* on the port (filtered to LISTEN so a
-    client connection — including this test — is never returned)."""
-    out = subprocess.run(
-        ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    pids = [int(p) for p in out.stdout.split()]
-    return pids[0] if pids else None
+def _server_pid(run_dir, port):
+    """PID of the daemonized server, from the PID file `serve` writes in the
+    test's run_dir (extenddb-<port>.pid)."""
+    path = os.path.join(run_dir, f"extenddb-{port}.pid")
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def _port_accepts(port):
+    """True while something accepts TCP connections on 127.0.0.1:port."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
 
 
 def _provision_creds(port):
@@ -215,7 +225,7 @@ def _create_gsi_table(ddb):
         ],
         BillingMode="PAY_PER_REQUEST",
     )
-    ddb.get_waiter("table_exists").wait(TableName=table)
+    ddb.get_waiter("table_exists").wait(TableName=table, WaiterConfig=_WAITER)
     return table
 
 
@@ -231,7 +241,10 @@ class TestGsiAsyncQueue:
         port = cli_env["port"]
         n_items = 5
 
-        ddb = _init_serve(cli_env, 5000)
+        # 10000 ms, the setting's maximum: each write's delay is drawn from
+        # [5001, 10000] ms, about 3 s past the check below. The recovery
+        # wait after the restart grows with it.
+        ddb = _init_serve(cli_env, 10000)
         table = _create_gsi_table(ddb)
 
         for i in range(n_items):
@@ -247,13 +260,13 @@ class TestGsiAsyncQueue:
         assert _gsi_count(ddb, table, "g0") == 0, "delay did not take effect"
 
         # HARD crash (SIGKILL, not `extenddb stop`).
-        pid = _server_pid_on_port(port)
+        pid = _server_pid(cli_env["run_dir"], port)
         assert pid is not None, "could not locate the running server"
         os.kill(pid, signal.SIGKILL)
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and _server_pid_on_port(port) is not None:
+        while time.monotonic() < deadline and _port_accepts(port):
             time.sleep(0.2)
-        assert _server_pid_on_port(port) is None, "server did not die after SIGKILL"
+        assert not _port_accepts(port), "server did not die after SIGKILL"
         for name in os.listdir(cli_env["run_dir"]):
             if name.endswith(".pid"):
                 os.remove(os.path.join(cli_env["run_dir"], name))
@@ -354,7 +367,7 @@ class TestGsiAsyncQueue:
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE indexes SET propagation_delay_ms = 5000 "
+                    "UPDATE indexes SET propagation_delay_ms = 10000 "
                     "FROM tables "
                     "WHERE indexes.table_id = tables.table_id "
                     "AND tables.table_name = %s AND indexes.index_name = 'gsi1'",
@@ -368,7 +381,7 @@ class TestGsiAsyncQueue:
 
         # The per-index delay must defer propagation even though the system
         # default is synchronous. With jitter the effective delay is in
-        # [delay/2, delay] = [2500ms, 5000ms], so at 1.5s the update is still
+        # [delay/2, delay] = [5001ms, 10000ms], so at 1.5s the update is still
         # queued, not yet applied. (With the bug — enqueue using the system
         # default of 0 — it would have applied immediately.)
         time.sleep(1.5)
@@ -393,7 +406,7 @@ class TestGsiAsyncQueue:
         assert _gsi_pending_count(cli_env) == 4, "writes were not queued"
 
         ddb.delete_table(TableName=table)
-        ddb.get_waiter("table_not_exists").wait(TableName=table)
+        ddb.get_waiter("table_not_exists").wait(TableName=table, WaiterConfig=_WAITER)
 
         assert _gsi_pending_count(cli_env) == 0, (
             "pending GSI rows were left behind after the table was deleted"
