@@ -323,3 +323,54 @@ async fn test_a_stopped_claimed_delete_on_a_hash_key_table_deletes_the_image() {
         .await
         .expect("a later write of the key");
 }
+
+/// A claimed delete of a 100,000-byte item on a TTL table with indexes and a
+/// stream, stopped before its first batch, answers with an error and has
+/// released its claim when it answers: the base row keeps the item and no
+/// owner, and GetItem returns the item.
+#[tokio::test]
+async fn test_a_claimed_delete_stopped_before_its_first_batch_releases_its_claim() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let shape = Shape {
+        gsi: true,
+        lsi: Some(ProjectionType::All),
+        stream: true,
+        ttl: true,
+        ..NO_INDEX
+    };
+    let engine = setup_engine().await;
+    let (key_info, _guard) = create(&engine, "LargeStoppedClaimedDelete", shape).await;
+    let expiry = future_expiry();
+    let item = sized_item("p1", 100_000, Some("g1"), Some("l1"), Some(&expiry));
+    let stream = stream_capture(shape);
+    let maps = ExpressionMaps::default();
+    engine
+        .put_item(&key_info, item.clone(), false, None, &maps, stream.as_ref())
+        .await
+        .unwrap();
+
+    stop_split_write_before(&keyspace(&key_info), 0);
+    let stopped = engine
+        .delete_item(
+            &key_info,
+            &key_of(&item),
+            false,
+            None,
+            &maps,
+            stream.as_ref(),
+        )
+        .await;
+    let cells = crate::large_item_fence_race::base_row_cells(&engine, &key_info).await;
+    assert!(stopped.is_err(), "the stopped delete answers with an error");
+    assert!(
+        !cells.iter().any(|cell| cell.starts_with("prepared_txn_id")),
+        "the stopped claimed delete left its claim: {cells:?}"
+    );
+    assert_eq!(
+        engine.get_item(&key_info, &key_of(&item)).await.unwrap(),
+        Some(item),
+        "the item is stored"
+    );
+}
