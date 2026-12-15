@@ -347,8 +347,8 @@ pub(crate) fn check_request_parameter_types<'a>(
 
 /// The JSON types of an `ExecuteStatement`'s `Parameters`, `Limit` and
 /// `NextToken`, checked in the order the request writes them: the service
-/// reports the first member of the wrong type (measured 2026-11-20). The
-/// request body keeps its members in the client's order (see
+/// reports the first member of the wrong type (measured 2026-11-20 and
+/// 2026-12-14). The request body keeps its members in the client's order (see
 /// `extenddb-server`'s `serde_json` features).
 ///
 /// # Errors
@@ -359,19 +359,52 @@ fn check_member_types(body: &Value) -> Result<(), DynamoDbError> {
         return Ok(());
     };
     for (name, value) in members {
-        match name.as_str() {
-            "Parameters" => check_request_parameter_types([Some(value)])?,
-            "Limit" => drop(crate::int32_member::read(Some(value))?),
-            // Only a number is measured; the other JSON types are not.
-            "NextToken" if value.is_number() => {
-                return Err(DynamoDbError::SerializationException(
-                    "NUMBER_VALUE cannot be converted to String".to_owned(),
-                ));
+        let message = match (name.as_str(), value) {
+            ("Parameters", Value::Array(_)) => {
+                check_request_parameter_types([Some(value)])?;
+                continue;
             }
-            _ => {}
-        }
+            ("Parameters", Value::Object(_)) => STRUCTURE_TEXT,
+            ("Parameters", Value::String(_) | Value::Number(_) | Value::Bool(_)) => {
+                "Unexpected field type"
+            }
+            ("Limit", _) => {
+                let _ = crate::int32_member::read(Some(value))?;
+                continue;
+            }
+            ("NextToken", Value::Number(n)) if is_decimal_literal(n) => {
+                "DECIMAL_VALUE cannot be converted to String"
+            }
+            ("NextToken", Value::Number(_)) => "NUMBER_VALUE cannot be converted to String",
+            ("NextToken", Value::Bool(true)) => "TRUE_VALUE cannot be converted to String",
+            ("NextToken", Value::Bool(false)) => "FALSE_VALUE cannot be converted to String",
+            ("NextToken", Value::Object(_)) => STRUCTURE_TEXT,
+            // The service answers an array with no Message, as for a `Limit`.
+            ("NextToken", Value::Array(_)) => "",
+            _ => continue,
+        };
+        return Err(DynamoDbError::SerializationException(message.to_owned()));
     }
     Ok(())
+}
+
+const STRUCTURE_TEXT: &str = "Start of structure or map found where not expected";
+
+/// Whether the service reads a number's literal as `DECIMAL_VALUE`: one with a
+/// fraction or an exponent. `Value` keeps no literal and this build has no
+/// `arbitrary_precision`, so an integer literal beyond `u64` or `i64` is also
+/// an f64. Such an integer is at least 2^64, or at most -2^63 and so is not
+/// a decimal here; so is `-0`, which the service reads as a `NUMBER_VALUE`.
+// shortcut: an exponent literal of 2^64 or more (`1e20`) reads as a
+// NUMBER_VALUE, as the service reads the integer `100000000000000000000`; the
+// two differ only in the raw text. Upgrade with the raw literal.
+fn is_decimal_literal(n: &serde_json::Number) -> bool {
+    let Some(f) = n.as_f64().filter(|_| n.is_f64()) else {
+        return false;
+    };
+    let zero_sign_negative = f == 0.0 && f.is_sign_negative();
+    !zero_sign_negative && f > -9_223_372_036_854_775_808.0 && f < 18_446_744_073_709_551_616.0
+        || f.fract() != 0.0
 }
 
 /// The `Parameters` of each member of a request's statement list (the
@@ -682,6 +715,52 @@ mod tests {
             first(r#"{"NextToken": 5}"#),
             "NUMBER_VALUE cannot be converted to String"
         );
+        for (body, message) in [
+            (
+                r#"{"NextToken": true, "Limit": "2"}"#,
+                "TRUE_VALUE cannot be converted to String",
+            ),
+            (
+                r#"{"NextToken": false}"#,
+                "FALSE_VALUE cannot be converted to String",
+            ),
+            (r#"{"NextToken": {"a": 1}}"#, STRUCTURE_TEXT),
+            (r#"{"NextToken": []}"#, ""),
+            (r#"{"NextToken": ["a"]}"#, ""),
+            (
+                r#"{"Parameters": "x", "Limit": "2"}"#,
+                "Unexpected field type",
+            ),
+            (
+                r#"{"Parameters": 5, "NextToken": 5}"#,
+                "Unexpected field type",
+            ),
+            (r#"{"Parameters": true}"#, "Unexpected field type"),
+            (r#"{"Parameters": {}, "Limit": "2"}"#, STRUCTURE_TEXT),
+        ] {
+            assert_eq!(first(body), message, "{body}");
+        }
+        for literal in ["5.0", "5.5", "-5.5", "5e0", "1e5", "1E2", "1e-5"] {
+            assert_eq!(
+                first(&format!(r#"{{"NextToken": {literal}}}"#)),
+                "DECIMAL_VALUE cannot be converted to String",
+                "{literal}"
+            );
+        }
+        for literal in ["5", "-0", "18446744073709551616", "100000000000000000000"] {
+            assert_eq!(
+                first(&format!(r#"{{"NextToken": {literal}}}"#)),
+                "NUMBER_VALUE cannot be converted to String",
+                "{literal}"
+            );
+        }
+        for body in [
+            r#"{"NextToken": null}"#,
+            r#"{"NextToken": ""}"#,
+            r#"{"Parameters": null}"#,
+        ] {
+            assert!(check_member_types(&serde_json::from_str(body).unwrap()).is_ok());
+        }
         assert!(check_member_types(&serde_json::json!({"NextToken": "t"})).is_ok());
     }
 

@@ -4,10 +4,11 @@
 """The JSON type of an ExecuteStatement's Limit and NextToken, checked with the
 Parameters in the order the request writes them (#1202).
 
-Measured in us-east-1 on 2026-11-20: the service answers the first member of
-the wrong type in the written order, and refuses a number NextToken. The
-Parameters texts of the rows where Parameters is the later member belong to
-#884 and are not asserted here.
+Measured in us-east-1 on 2026-11-20 and 2026-12-14: the service answers the first member of
+the wrong type in the written order, and refuses a NextToken of every JSON
+type but a string and null, and a Parameters that is not an array. The
+Parameters element texts of the rows where Parameters is a list and the later
+member belong to #884 and are not asserted here.
 """
 
 from __future__ import annotations
@@ -55,6 +56,30 @@ def _refusal(client, members: str):
         ),
         ('"Limit": "2", "NextToken": 5', "STRING_VALUE cannot be converted to Integer"),
         ('"NextToken": 5', "NUMBER_VALUE cannot be converted to String"),
+        ('"NextToken": true', "TRUE_VALUE cannot be converted to String"),
+        ('"NextToken": false', "FALSE_VALUE cannot be converted to String"),
+        ('"NextToken": true, "Limit": "2"', "TRUE_VALUE cannot be converted to String"),
+        ('"NextToken": {}', "Start of structure or map found where not expected"),
+        ('"NextToken": {"a": 1}', "Start of structure or map found where not expected"),
+        ('"NextToken": []', ""),
+        ('"NextToken": ["a"]', ""),
+        ('"NextToken": 5.0', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": 5.5', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": -5.5', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": 5e0', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": 1e5', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": 1E2', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": 1e-5', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": -0', "NUMBER_VALUE cannot be converted to String"),
+        ('"NextToken": 18446744073709551616', "NUMBER_VALUE cannot be converted to String"),
+        ('"NextToken": 100000000000000000000', "NUMBER_VALUE cannot be converted to String"),
+        ('"Parameters": "x"', "Unexpected field type"),
+        ('"Parameters": 5', "Unexpected field type"),
+        ('"Parameters": true', "Unexpected field type"),
+        ('"Parameters": {}', "Start of structure or map found where not expected"),
+        ('"Parameters": "x", "Limit": "2"', "Unexpected field type"),
+        ('"Parameters": {}, "Limit": "2"', "Start of structure or map found where not expected"),
+        ('"Parameters": "x", "NextToken": 5', "Unexpected field type"),
     ],
 )
 def test_the_first_member_of_the_wrong_type_is_answered(
