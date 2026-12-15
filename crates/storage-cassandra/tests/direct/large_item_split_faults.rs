@@ -324,26 +324,28 @@ async fn test_a_stopped_claimed_delete_on_a_hash_key_table_deletes_the_image() {
         .expect("a later write of the key");
 }
 
-/// A claimed delete of a 100,000-byte item on a TTL table with indexes and a
-/// stream, stopped before its first batch, answers with an error and has
-/// released its claim when it answers: the base row keeps the item and no
-/// owner, and GetItem returns the item.
-#[tokio::test]
-async fn test_a_claimed_delete_stopped_before_its_first_batch_releases_its_claim() {
-    if crate::helpers::skip_without_cassandra() {
-        return;
-    }
+/// A delete of a 100,000-byte item on a table with indexes and a stream,
+/// stopped before its first batch, answers with an error and has ended its
+/// claim (with TTL) or its hold (without TTL) when it answers: the base row
+/// keeps the item and no owner, and GetItem returns the item.
+async fn stopped_delete_releases_its_owner(name: &str, ttl: bool) {
     let shape = Shape {
         gsi: true,
         lsi: Some(ProjectionType::All),
         stream: true,
-        ttl: true,
+        ttl,
         ..NO_INDEX
     };
     let engine = setup_engine().await;
-    let (key_info, _guard) = create(&engine, "LargeStoppedClaimedDelete", shape).await;
+    let (key_info, _guard) = create(&engine, name, shape).await;
     let expiry = future_expiry();
-    let item = sized_item("p1", 100_000, Some("g1"), Some("l1"), Some(&expiry));
+    let item = sized_item(
+        "p1",
+        100_000,
+        Some("g1"),
+        Some("l1"),
+        ttl.then_some(expiry.as_str()),
+    );
     let stream = stream_capture(shape);
     let maps = ExpressionMaps::default();
     engine
@@ -366,11 +368,27 @@ async fn test_a_claimed_delete_stopped_before_its_first_batch_releases_its_claim
     assert!(stopped.is_err(), "the stopped delete answers with an error");
     assert!(
         !cells.iter().any(|cell| cell.starts_with("prepared_txn_id")),
-        "the stopped claimed delete left its claim: {cells:?}"
+        "the stopped delete (TTL {ttl}) left its owner: {cells:?}"
     );
     assert_eq!(
         engine.get_item(&key_info, &key_of(&item)).await.unwrap(),
         Some(item),
         "the item is stored"
     );
+}
+
+#[tokio::test]
+async fn test_a_claimed_delete_stopped_before_its_first_batch_releases_its_claim() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    stopped_delete_releases_its_owner("LargeStoppedClaimedDelete", true).await;
+}
+
+#[tokio::test]
+async fn test_a_held_delete_stopped_before_its_first_batch_releases_its_hold() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    stopped_delete_releases_its_owner("LargeStoppedHeldDelete", false).await;
 }
