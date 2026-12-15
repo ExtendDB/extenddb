@@ -100,10 +100,10 @@ pub async fn handle_create_table(
     // A key attribute name of a bad length comes after the table name and
     // before that tag key, the billing checks, a key with no definition and
     // a third key schema element (measured 2026-12-15). The service lists
-    // its clauses in one message with those of a bad index name, a capacity
-    // below 1 and a `BillingMode` outside its set. Here the first check that
-    // fails answers alone: the `BillingMode` check above, then this one,
-    // then the index names and the capacity.
+    // its clauses in one message with those of the other member constraint
+    // faults, by member position (#1109). Here the first check that fails
+    // answers alone: the `BillingMode` check above, then this one, then the
+    // index names and the capacity.
     validate_key_attribute_name_lengths(&input)?;
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;

@@ -20,7 +20,8 @@ Dual-target against Amazon DynamoDB and ExtendDB.
 from __future__ import annotations
 
 import pytest
-from botocore.exceptions import ClientError
+
+from test_key_schema_repeated_attribute import refused_create
 
 LONG = "Member must have length less than or equal to 255"
 SHORT = "Member must have length greater than or equal to 1"
@@ -195,15 +196,9 @@ ROWS = [
 def test_a_key_attribute_name_of_a_bad_length_is_refused(
     dynamodb_client_no_validation, unique_table_name, members, message
 ):
-    request = {"TableName": unique_table_name, "BillingMode": "PAY_PER_REQUEST", **members}
-    with pytest.raises(ClientError) as ei:
-        dynamodb_client_no_validation.create_table(**request)
-    answer = ei.value.response
-    assert (
-        answer["ResponseMetadata"]["HTTPStatusCode"],
-        answer["Error"]["Code"],
-        answer["Error"]["Message"],
-    ) == (400, "ValidationException", message)
+    request = {"BillingMode": "PAY_PER_REQUEST", **members}
+    name = request.pop("TableName", unique_table_name)
+    assert refused_create(dynamodb_client_no_validation, name, **request) == message
 
 
 def test_a_key_attribute_name_of_255_characters_is_served(create_and_cleanup_table):

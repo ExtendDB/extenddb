@@ -37,7 +37,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Table size | No practical limit | Enforced | ExtendDB has no table size limit |
 | Table name length | 3 to 255 characters | Enforced | `validate_table_name`, `LimitsConfig` |
 | Table name character set | `[a-zA-Z0-9_.-]` | Enforced | `validate_table_name_chars` |
-| Key attribute name length | 1 to 255 characters | Partial | `validate_key_attribute_name_lengths` checks the key schemas and attribute definitions of a CreateTable. UpdateTable's GSI `Create`, ImportTable and RestoreTableFromBackup do not check the length. DynamoDB also refuses a table key attribute name of more than 255 UTF-8 bytes, which ExtendDB accepts |
+| Key attribute name length | 1 to 255 characters | Partial | `validate_key_attribute_name_lengths` checks the key schemas and attribute definitions of a CreateTable. UpdateTable's GSI `Create`, ImportTable and RestoreTableFromBackup do not check the length. DynamoDB also refuses a key attribute name of more than 255 UTF-8 bytes, which ExtendDB accepts |
 
 ## Items
 
