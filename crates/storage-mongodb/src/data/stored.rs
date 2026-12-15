@@ -27,7 +27,7 @@
 //! its cursor is retyped to [`StoredDoc`].
 
 use std::borrow::Borrow;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 
 use bson::{Document, RawDocumentBuf};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -36,7 +36,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 ///
 /// It writes as the [`Document`] it wraps and reads without the extended
 /// JSON reading of field names (see the module documentation).
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(transparent)]
 pub(crate) struct StoredDoc(pub(crate) Document);
 
@@ -60,21 +60,9 @@ impl Deref for StoredDoc {
     }
 }
 
-impl DerefMut for StoredDoc {
-    fn deref_mut(&mut self) -> &mut Document {
-        &mut self.0
-    }
-}
-
 impl Borrow<Document> for StoredDoc {
     fn borrow(&self) -> &Document {
         &self.0
-    }
-}
-
-impl From<Document> for StoredDoc {
-    fn from(doc: Document) -> Self {
-        Self(doc)
     }
 }
 
@@ -84,34 +72,36 @@ impl From<StoredDoc> for Document {
     }
 }
 
+/// The field names the extended JSON reading of `bson::Document` takes as
+/// the start of a typed value. The unit tests below and the live tests of
+/// the data, TTL, snapshot and backup paths use this list.
+#[cfg(test)]
+pub(crate) const EXTENDED_JSON_KEYS: [&str; 18] = [
+    "$oid",
+    "$numberLong",
+    "$numberInt",
+    "$numberDouble",
+    "$numberDecimal",
+    "$date",
+    "$binary",
+    "$regularExpression",
+    "$minKey",
+    "$maxKey",
+    "$timestamp",
+    "$code",
+    "$symbol",
+    "$undefined",
+    "$uuid",
+    "$dbPointer",
+    "$scope",
+    "$numberDecimalBytes",
+];
+
 #[cfg(test)]
 mod tests {
     use bson::{Bson, doc};
 
     use super::*;
-
-    /// Every field name the extended JSON reading of `bson::Document` takes
-    /// as a typed value, and names next to them it takes as names.
-    const EXTENDED_JSON_KEYS: [&str; 18] = [
-        "$oid",
-        "$numberLong",
-        "$numberInt",
-        "$numberDouble",
-        "$numberDecimal",
-        "$date",
-        "$binary",
-        "$regularExpression",
-        "$minKey",
-        "$maxKey",
-        "$timestamp",
-        "$code",
-        "$symbol",
-        "$undefined",
-        "$uuid",
-        "$dbPointer",
-        "$scope",
-        "$numberDecimalBytes",
-    ];
 
     fn stored(name: &str) -> Document {
         doc! {

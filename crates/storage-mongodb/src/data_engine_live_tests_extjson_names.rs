@@ -26,30 +26,8 @@ use extenddb_core::types::{AttributeValue, Item, TableKeyInfo};
 
 use super::{KeyRepairSummary, finish, item_key, s, scratch_engine, table, with};
 use crate::MongoEngine;
+use crate::data::stored::EXTENDED_JSON_KEYS as NAMES;
 use crate::data::{data_collection_name, item_to_document, pk_filter};
-
-/// The field names the extended JSON reading of `bson::Document` takes as
-/// the start of a typed value.
-const NAMES: [&str; 18] = [
-    "$oid",
-    "$numberLong",
-    "$numberInt",
-    "$numberDouble",
-    "$numberDecimal",
-    "$date",
-    "$binary",
-    "$regularExpression",
-    "$minKey",
-    "$maxKey",
-    "$timestamp",
-    "$code",
-    "$symbol",
-    "$undefined",
-    "$uuid",
-    "$dbPointer",
-    "$scope",
-    "$numberDecimalBytes",
-];
 
 /// An engine on fresh databases, or `None` when there is no replica set and
 /// none is required.

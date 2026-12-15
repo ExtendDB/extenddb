@@ -16,26 +16,7 @@ use extenddb_storage::snapshot_conformance;
 use super::tests::{ACCOUNT, fixture, hooks, uri};
 use super::*;
 
-const NAMES: [&str; 18] = [
-    "$oid",
-    "$numberLong",
-    "$numberInt",
-    "$numberDouble",
-    "$numberDecimal",
-    "$date",
-    "$binary",
-    "$regularExpression",
-    "$minKey",
-    "$maxKey",
-    "$timestamp",
-    "$code",
-    "$symbol",
-    "$undefined",
-    "$uuid",
-    "$dbPointer",
-    "$scope",
-    "$numberDecimalBytes",
-];
+use crate::data::stored::EXTENDED_JSON_KEYS as NAMES;
 
 fn s(v: &str) -> AttributeValue {
     AttributeValue::S(v.to_owned())
