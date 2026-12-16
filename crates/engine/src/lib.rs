@@ -49,6 +49,7 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+pub use expected::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
 // The export file writer of `import_export`'s file I/O, which the WebAssembly
 // build does not compile.
 #[cfg(not(target_arch = "wasm32"))]

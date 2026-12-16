@@ -78,6 +78,7 @@ pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;
 pub use update_parser::{
     ParsedUpdate, UpdateSection, parse_update, parse_update_from, parse_update_sections,
+    parse_update_sections_reserved,
 };
 
 /// The refusal of a first operand that is repeated among the other operands

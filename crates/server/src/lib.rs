@@ -25,6 +25,7 @@ pub mod key_file;
 pub mod key_info_cache;
 mod leading_keys;
 mod listener;
+pub mod log_filter;
 pub mod management;
 mod metrics_endpoint;
 mod parameter_keys;
