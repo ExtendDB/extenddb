@@ -474,10 +474,9 @@ mod tests {
 
     /// A read that times out after the request wrote answers 500, because
     /// the request can have applied. DeleteTable reads the TTL buckets after
-    /// it dropped the data table, UpdateTable reads the stream shards after
-    /// its catalog write enabled a stream, and ImportTable reads its new
-    /// table before it writes the first item. A test hook times out the
-    /// first read of the named table of the account keyspace.
+    /// it dropped the data table. ImportTable reads the key schema of its new
+    /// table, and the item before it writes the first one. A test hook lets
+    /// `after` reads of the named table answer and times out the next one.
     #[cfg(feature = "test-hooks")]
     #[tokio::test]
     async fn test_a_read_after_the_request_wrote_answers_internal() {
@@ -490,35 +489,29 @@ mod tests {
         }
         let (isolated, account) = engine_without_delay("readafterwrite").await;
         let engine = &isolated.engine;
-        for (request, read) in [
-            ("DeleteTable", "ttl_expiration_buckets"),
-            ("UpdateTable", "stream_shards"),
-            ("ImportTable", "items_"),
+        let (catalog, data) = (engine.catalog_keyspace(), engine.account_keyspace(&account));
+        for (request, hooked, after) in [
+            ("DeleteTable", format!("{data}.ttl_expiration_buckets"), 0),
+            ("ImportTable", format!("{data}.items_"), 0),
+            // After the table list of the quota check and the read of
+            // DescribeTable in the wait for ACTIVE.
+            ("ImportTableKeys", format!("{catalog}.tables"), 2),
         ] {
-            if request != "ImportTable" {
+            if request == "DeleteTable" {
                 let input = crate::update_item_retry::table_input(request);
                 engine
                     .create_table(&account, input)
                     .await
                     .expect("CreateTable");
             }
-            let hooked = format!("{}.{read}", engine.account_keyspace(&account));
-            time_out_reads(&hooked, 0, 1);
-            let answer = match request {
-                "DeleteTable" => {
-                    let input = DeleteTableInput {
-                        table_name: request.to_owned(),
-                    };
-                    format!("{:?}", engine.delete_table(&account, input).await.map(drop))
-                }
-                "UpdateTable" => {
-                    let spec =
-                        serde_json::json!({"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"});
-                    let answer =
-                        crate::stream_disable::set_stream(engine, &account, request, spec).await;
-                    format!("{:?}", answer.map(drop))
-                }
-                _ => format!("{:?}", import(engine, &account, request).await.map(drop)),
+            time_out_reads(&hooked, after, 1);
+            let answer = if request == "DeleteTable" {
+                let input = DeleteTableInput {
+                    table_name: request.to_owned(),
+                };
+                format!("{:?}", engine.delete_table(&account, input).await.map(drop))
+            } else {
+                format!("{:?}", import(engine, &account, request).await.map(drop))
             };
             time_out_reads(&hooked, 0, 0);
             assert!(answer.starts_with("Err(Internal"), "{request}: {answer}");

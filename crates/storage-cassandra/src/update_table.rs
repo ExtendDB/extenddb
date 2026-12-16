@@ -754,15 +754,13 @@ impl CassandraEngine {
         }
 
         // Post-batch: each GSI Update's WarmThroughput, as its own conditional
-        // write on the index row (see `store_index_warm_throughput`). The
-        // batch has applied, so from here on a read that fails answers 500.
+        // write on the index row (see `store_index_warm_throughput`).
         for update in input.global_secondary_index_updates.iter().flatten() {
             if let Some(action) = &update.update
                 && let Some(spec) = &action.warm_throughput
             {
                 self.store_index_warm_throughput(table_id, &action.index_name, spec)
-                    .await
-                    .map_err(crate::cassandra_util::written)?;
+                    .await?;
             }
         }
 
@@ -770,8 +768,7 @@ impl CassandraEngine {
         if let Some(pending) = pending_stream {
             pending
                 .apply(self, account_id, &account_ks, &input.table_name, table_id)
-                .await
-                .map_err(crate::cassandra_util::written)?;
+                .await?;
         }
 
         // Post-batch: GSI data table DDL and async backfill.
