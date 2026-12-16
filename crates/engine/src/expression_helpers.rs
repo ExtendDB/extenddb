@@ -384,9 +384,11 @@ pub fn parse_projection_expr(
 ///
 /// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
 /// reserved-word errors, for the faults above, and for a fault of the
-/// semantic pass in a key condition over the operator cap. A fault in the key
-/// condition's shape is the `Err` inside `Ok`, as
-/// [`parse_key_condition_with_maps`] returns it.
+/// semantic pass in a key condition over the operator cap or with an IN list
+/// of more than [`MAX_IN_OPERANDS`](extenddb_core::expression::MAX_IN_OPERANDS)
+/// operands. A fault in the key condition's
+/// shape is the `Err` inside `Ok`, as [`parse_key_condition_with_maps`]
+/// returns it.
 pub fn parse_key_condition_expr(
     expr: &str,
     maps: &ExpressionMaps,
@@ -415,16 +417,20 @@ pub fn parse_key_condition_expr(
         // `#x = :p AND` 150 terms answers the undefined `#x`). The semantic
         // pass of a condition makes that check, so its function name and
         // operand count faults, and a list index above 2147483647, come first
-        // too (not measured on a key condition). When the condition grammar
-        // refuses the text in another way, the key condition parser reports
-        // the error in its own words.
+        // too (not measured on a key condition). An IN list of more than 100
+        // operands gets the same pass, which refuses it with its count ahead
+        // of the key condition rules (measured 2026-12-15: `pk IN` with 101
+        // operands answers the count, with 100 the operator refusal). When
+        // the condition grammar refuses the text in another way, the key
+        // condition parser reports the error in its own words.
         match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
             Ok(condition) => {
-                if let Err(count) = validate_operator_count(
+                let count = validate_operator_count(
                     &condition,
                     ExpressionKind::KeyCondition,
                     limits.max_expression_operators,
-                ) {
+                );
+                if count.is_err() || holds_long_in_list(&condition) {
                     validate_condition_semantics(
                         &condition,
                         list_index_out_of_range(&tokens),
@@ -432,7 +438,7 @@ pub fn parse_key_condition_expr(
                         ExpressionKind::KeyCondition,
                         limits.condition_function_operands,
                     )?;
-                    return Err(count);
+                    count?;
                 }
             }
             Err(ConditionFault::Syntax(err)) => return Err(err),
@@ -441,6 +447,19 @@ pub fn parse_key_condition_expr(
         parse_key_condition_with_maps(&tokens, expr, maps)
     })
     .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))
+}
+
+/// Whether `condition` holds an IN list of more than
+/// [`MAX_IN_OPERANDS`](extenddb_core::expression::MAX_IN_OPERANDS) operands.
+fn holds_long_in_list(condition: &Expr) -> bool {
+    match condition {
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            holds_long_in_list(left) || holds_long_in_list(right)
+        }
+        Expr::Not(inner) => holds_long_in_list(inner),
+        Expr::In { list, .. } => list.len() > extenddb_core::expression::MAX_IN_OPERANDS,
+        _ => false,
+    }
 }
 
 /// Prefix an expression error with the expression type, matching `DynamoDB`'s format.
