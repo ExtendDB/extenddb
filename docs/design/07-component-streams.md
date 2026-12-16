@@ -22,7 +22,7 @@ Four operations, served on the same HTTP endpoint as DynamoDB operations:
 | `DescribeStream` | Return stream ARN, status, shard list with parent/child relationships |
 | `ListStreams` | List streams, optionally filtered by table name |
 | `GetShardIterator` | Get an iterator for a shard (TRIM_HORIZON, LATEST, AT_SEQUENCE_NUMBER, AFTER_SEQUENCE_NUMBER, AT_TIMESTAMP) |
-| `GetRecords` | Read up to 1000 records (or 1 MB) from a shard using an iterator |
+| `GetRecords` | Read up to 1000 records, or until the records reach about 512 KiB, from a shard using an iterator |
 
 **Note:** In real DynamoDB, Streams is a separate service with its own endpoint (`streams.dynamodb.<region>.amazonaws.com`) and its own SDK client (`boto3.client('dynamodbstreams')` in Python, `DynamoDbStreamsClient` in Java). ExtendDB serves both services on a single port. This works because SDK clients accept `endpoint_url` overrides: the user sets both `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_DYNAMODB_STREAMS` to the same ExtendDB address. The `X-Amz-Target` prefix distinguishes the two services: DynamoDB operations use `DynamoDB_20120810.<Op>`, Streams operations use `DynamoDBStreams_20120810.<Op>`. Both use `dynamodb` as the SigV4 signing name, so authentication is identical. See `01-requirements.md` §11 and `08-component-config.md` §10 for SDK configuration details.
 
@@ -160,8 +160,10 @@ pub struct StreamCapture {
 ```
 GetRecords handler:
   1. Validate shard iterator
-  2. Call storage.get_stream_records(shard_id, after_sequence, limit)
-  3. Format response with records + next shard iterator
+  2. Call storage.get_stream_records(shard_id, after_sequence, n) in batches
+     of 16, 32, 64 and more records, until limit records or about 512 KiB
+  3. End the page at the record that brings it to about 512 KiB (records_in_page)
+  4. Format response with records + next shard iterator
 ```
 
 ## 6. Deferred Decisions

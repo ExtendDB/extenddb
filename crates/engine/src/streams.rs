@@ -7,7 +7,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
-    ShardIteratorType, StreamDescription,
+    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::stream_label_creation_date_time;
@@ -542,17 +542,47 @@ pub async fn handle_get_records(
         Some(it.sequence.clone())
     };
 
-    let (records, last_seq) = ctx
-        .storage
-        .get_stream_records(
-            &ctx.account_id,
-            stream_arn,
-            &it.shard_id,
-            after_sequence.as_deref(),
-            limit,
-        )
-        .await
-        .map_err(storage_to_dynamo)?;
+    // A page ends at `limit` records or at the record that brings it to the
+    // page total (`records_in_page`). Storage is read in batches that double
+    // from 16 records, each after the last record read, so a page of large
+    // records reads 16 records, not `limit`. The loop ends at the page total,
+    // at `limit` records, or at a batch shorter than asked (the shard holds no
+    // more records now): at most six reads for `limit` 1000 (16, 32, 64, 128,
+    // 256 and 504). One more read follows a first batch that returns no record
+    // but a position: Cassandra skipped an earlier stream's rows up to it. The
+    // next iterator starts after the last record in the page, as it does
+    // after a page that `limit` ends.
+    let mut records: Vec<StreamRecord> = Vec::new();
+    let mut last_seq: Option<String> = None;
+    let mut batch = 16_i64;
+    loop {
+        let read = i64::try_from(records.len()).unwrap_or(limit);
+        let want = batch.min(limit - read);
+        let (more, more_last) = ctx
+            .storage
+            .get_stream_records(
+                &ctx.account_id,
+                stream_arn,
+                &it.shard_id,
+                last_seq.as_deref().or(after_sequence.as_deref()),
+                want,
+            )
+            .await
+            .map_err(storage_to_dynamo)?;
+        let got = i64::try_from(more.len()).unwrap_or(want);
+        let skipped = got == 0 && more_last.is_some() && last_seq.is_none();
+        records.extend(more);
+        last_seq = more_last.or(last_seq);
+        if let Some(kept) = records_in_page(&records) {
+            records.truncate(kept);
+            last_seq = records.last().map(|r| r.dynamodb.sequence_number.clone());
+            break;
+        }
+        if read + got >= limit || (got < want && !skipped) {
+            break;
+        }
+        batch = batch.saturating_mul(2);
+    }
 
     // Build next iterator, carrying the same stream ARN and a fresh timestamp
     // so the 15-minute window resets.
@@ -596,6 +626,54 @@ pub const GET_RECORDS_LIMIT_TOO_LARGE: &str =
 
 /// The largest `Limit` `GetRecords` accepts.
 const GET_RECORDS_MAX_LIMIT: i64 = 1000;
+
+/// The page total at which a `GetRecords` page ends (`records_in_page`).
+const GET_RECORDS_PAGE_BYTES: i64 = 524_288;
+
+/// What each record adds to the page total besides its stored `SizeBytes`.
+const GET_RECORDS_RECORD_BYTES: i64 = 436;
+
+/// How many of `records` one `GetRecords` page holds once they reach the page
+/// total: the records up to and including the one that brings the total to
+/// [`GET_RECORDS_PAGE_BYTES`]. A record counts [`GET_RECORDS_RECORD_BYTES`]
+/// plus its stored `SizeBytes` (the size of the item its write left), and a
+/// REMOVE record counts [`GET_RECORDS_RECORD_BYTES`] alone. `None` while the
+/// records stay under the total. A page always holds its first record.
+///
+/// Measured on `DynamoDB` Streams in us-east-1 on 2026-12-16, with INSERT
+/// records of one shard: five 389,131-byte items come in pages of 2, 2 and 1,
+/// three of 260,000 bytes in one page and three of 262,000 bytes in pages of 2
+/// and 1, 100 of 10,000 bytes in pages of 51 and 49, and 450 of 1,000 to 1,002
+/// bytes in pages of 365 and 85. These pages fit a total of 524,288 bytes with
+/// 435 to 438 bytes a record, and totals from 521,389 to 524,317 bytes with
+/// other counts a record. A `KEYS_ONLY` or `NEW_AND_OLD_IMAGES` record counts
+/// like a `NEW_IMAGE` one (the 389,131-byte row in each). A binary attribute
+/// counts its bytes: three 200,013-byte items with a binary value share a
+/// page, which their base64 text would not. In 5 of 63 reads (three
+/// positions, two of them read again) the service ended a first page earlier,
+/// at a point that the request does not show. A second read from the same
+/// position ended at the same record. Here a page is always the largest the
+/// total allows. Six REMOVE records of 200,013-byte items come in one page on
+/// the service, as here. The service ends pages of larger REMOVE records
+/// sooner, and gives a MODIFY record of two 389,131-byte items a page of its
+/// own, where here a MODIFY record counts its new item.
+fn records_in_page(records: &[StreamRecord]) -> Option<usize> {
+    let mut total = 0_i64;
+    records
+        .iter()
+        .position(|r| {
+            let size = if r.event_name == StreamEventName::Remove {
+                0
+            } else {
+                r.dynamodb.size_bytes
+            };
+            total = total
+                .saturating_add(size)
+                .saturating_add(GET_RECORDS_RECORD_BYTES);
+            total >= GET_RECORDS_PAGE_BYTES
+        })
+        .map(|last| last + 1)
+}
 
 /// The page size a `GetRecords` call asked for, or the service's refusal.
 ///
