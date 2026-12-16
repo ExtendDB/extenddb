@@ -6,7 +6,7 @@
 Every page split here was measured on the service (us-east-1, 2026-12-16,
 each row in two runs or more). A page ends with the record that brings it to
 about 512 KiB. An INSERT record counts the size of its item plus about 436
-bytes (a KEYS_ONLY record like a NEW_IMAGE one). Six REMOVE records of
+bytes (a KEYS_ONLY or OLD_IMAGE record like a NEW_IMAGE one). Six REMOVE records of
 200,013-byte items share one page. The service sometimes ends a page sooner,
 so the rows that read with a small `Limit` assert only what holds wherever
 a page ends: no page holds more than `Limit` records, and every record
@@ -40,6 +40,7 @@ REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
 ROWS = [
     ("five-389k", "NEW_IMAGE", False, 5, 389_120, 1000, [2, 2, 1]),
     ("five-389k-keys", "KEYS_ONLY", False, 5, 389_120, 1000, [2, 2, 1]),
+    ("five-389k-old", "OLD_IMAGE", False, 5, 389_120, 1000, [2, 2, 1]),
     ("three-300k", "NEW_IMAGE", False, 3, 300_000, 1000, [2, 1]),
     ("three-260k", "NEW_IMAGE", False, 3, 259_987, 1000, [3]),
     ("hundred-10k", "NEW_IMAGE", False, 100, 9_987, 1000, [51, 49]),
@@ -99,7 +100,7 @@ def stream_tables(dynamodb_client, streams_client):
                     StreamSpecification={"StreamEnabled": True, "StreamViewType": view},
                 )
             )
-            for view in ("NEW_IMAGE", "KEYS_ONLY")
+            for view in ("NEW_IMAGE", "KEYS_ONLY", "OLD_IMAGE")
         }
         yield {
             view: (
