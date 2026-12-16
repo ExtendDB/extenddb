@@ -735,6 +735,23 @@ class TestNestingDepth:
         "ValidationException",
         EXPECTED_NESTED[1].removeprefix("1 validation error detected: "),
     )
+    # The texts of an `AttributeValueList` with no `ComparisonOperator` and of
+    # one beside a `Value`, which also lose the prefix from 128 levels.
+    LIST_ONLY = (
+        "ValidationException",
+        "1 validation error detected: One or more parameter values were invalid: "
+        "AttributeValueList can only be used with a ComparisonOperator for Attribute: a",
+    )
+    LIST_AND_VALUE = (
+        "ValidationException",
+        "1 validation error detected: One or more parameter values were invalid: "
+        "Value and AttributeValueList cannot be used together for Attribute: a",
+    )
+    LIST_ONLY_BARE = ("ValidationException", LIST_ONLY[1].removeprefix("1 validation error detected: "))
+    LIST_AND_VALUE_BARE = (
+        "ValidationException",
+        LIST_AND_VALUE[1].removeprefix("1 validation error detected: "),
+    )
     # ExtendDB answers an `Exists` fault with its own text (#1077).
     EXISTS_TEXT = pytest.mark.xfail(
         not _is_real_dynamodb(),
@@ -886,7 +903,33 @@ class TestNestingDepth:
             EXPECTED_NESTED_BARE,
             id="list-maps-61-around-string-set",
         ),
+        pytest.param(
+            {"a": {"AttributeValueList": [_deep_map(62)]}}, LIST_ONLY_BARE, id="no-operator-list-maps-62"
+        ),
+        pytest.param(
+            {"a": {"Exists": True, "AttributeValueList": [_deep_map(62)]}},
+            LIST_ONLY_BARE,
+            id="exists-and-list-maps-62",
+        ),
+        pytest.param(
+            {"a": {"Value": {"S": "x"}, "AttributeValueList": [_deep_map(62)]}},
+            LIST_AND_VALUE_BARE,
+            id="value-and-list-maps-62",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "Value": {"S": "x"}, "AttributeValueList": [_deep_map(62)]}},
+            LIST_AND_VALUE_BARE,
+            id="eq-value-and-list-maps-62",
+        ),
         # The request body holds 127 JSON levels.
+        pytest.param(
+            {"a": {"AttributeValueList": [_deep_map(61)]}}, LIST_ONLY, id="no-operator-list-maps-61"
+        ),
+        pytest.param(
+            {"a": {"Value": {"S": "x"}, "AttributeValueList": [_deep_map(61)]}},
+            LIST_AND_VALUE,
+            id="value-and-list-maps-61",
+        ),
         pytest.param(
             {"a": {"Value": _deep_map(61, {"SS": ["x"]})}},
             EXPECTED_NESTED,
