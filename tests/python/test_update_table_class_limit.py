@@ -280,22 +280,26 @@ def test_every_table_class_is_refused_after_two_changes(run, row, is_extenddb):
 
 @pytest.fixture(scope="module")
 def bursts(dynamodb_client, endpoint_url, is_extenddb):
-    """Per burst: a new table, BURST UpdateTable calls at one barrier (even
-    threads STANDARD_INFREQUENT_ACCESS, odd STANDARD), then the class not in
-    force, one at a time after each change applied, until a refusal. The
-    answers of the burst and of the single requests, and the class at the
-    end."""
+    """Per burst: a new table, created with no TableClass (even bursts) or
+    with STANDARD_INFREQUENT_ACCESS (odd ones), BURST UpdateTable calls at
+    one barrier (even threads STANDARD_INFREQUENT_ACCESS, odd STANDARD), then
+    the class not in force, one at a time after each change applied, until a
+    refusal. The class the table was created with, the answers of the burst,
+    the class after it, the answers of the single requests, and the class at
+    the end."""
     ddb = dynamodb_client
     names: list[str] = []
     trials = []
     try:
-        for _ in range(EXTENDDB_BURSTS if is_extenddb else 1):
+        for i in range(EXTENDDB_BURSTS if is_extenddb else 1):
             name = unique_name("t2013")
             names.append(name)
-            ddb.create_table(TableName=name, **KEY)
+            created = IA if i % 2 else STANDARD
+            ddb.create_table(TableName=name, **KEY, **({"TableClass": IA} if i % 2 else {}))
             wait_for_active(ddb, name, timeout=120)
             answers = _burst(endpoint_url, name)
             wait_for_active(ddb, name, timeout=300)
+            after = _class(ddb.describe_table(TableName=name)["Table"])
             singles = []
             for _ in range(3):
                 other = STANDARD if _class(ddb.describe_table(TableName=name)["Table"]) == IA else IA
@@ -305,7 +309,16 @@ def bursts(dynamodb_client, endpoint_url, is_extenddb):
                     break
                 _wait_for_class(ddb, name, other)
             table = ddb.describe_table(TableName=name)["Table"]
-            trials.append({"name": name, "burst": answers, "singles": singles, "class": _class(table)})
+            trials.append(
+                {
+                    "name": name,
+                    "created": created,
+                    "burst": answers,
+                    "after": after,
+                    "singles": singles,
+                    "class": _class(table),
+                }
+            )
         yield trials
     finally:
         _clean_up(ddb, names, set())
@@ -313,11 +326,17 @@ def bursts(dynamodb_client, endpoint_url, is_extenddb):
 
 def test_a_burst_of_class_changes_counts_every_change_it_applies(bursts, is_extenddb):
     """Every change the burst applies is counted, so the single requests stop
-    at the limit with the table back at STANDARD after two changes."""
+    at the limit with the table back at the class it was created with after
+    two changes. A request refused while a class change applies names the
+    class being applied: the other class when the burst applied one change,
+    and either class when it applied two."""
     for trial in bursts:
-        allowed = {SERVED, LIMIT, in_progress(trial["name"], IA), in_progress(trial["name"], STANDARD)}
+        created = trial["created"]
+        other = STANDARD if created == IA else IA
+        applied = {other} if trial["after"] == other else {other, created}
+        allowed = {SERVED, LIMIT} | {in_progress(trial["name"], c) for c in applied}
         if not is_extenddb:
             allowed.add(THROTTLED)
         assert set(trial["burst"]) <= allowed, trial
         assert trial["singles"][-1] == LIMIT, trial
-        assert trial["class"] == STANDARD, trial
+        assert trial["class"] == created, trial

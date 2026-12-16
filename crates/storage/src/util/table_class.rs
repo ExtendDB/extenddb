@@ -49,36 +49,49 @@ pub fn class_change_in_window(table_name: &str, class: Option<&str>) -> StorageE
 /// count, and neither does the class a CreateTable names. It refuses a
 /// `TableClass` beside another member, a class outside its set, and a
 /// `TableClass` while another change applies, and none of these counts
-/// (measured in us-east-1 on 2026-12-16). Here such a request is not counted:
-/// a `TableClass` beside another member or outside the set is served as
-/// before, and so is one inside a window that a class change did not open.
-/// Inside the window of a class change, the last change no older than the
-/// window, it gets the service's refusal, ahead of the limit. A change dated
-/// after `now` counts from `now`.
+/// (measured in us-east-1 on 2026-12-16). Here a `TableClass` beside another
+/// member or outside the set is served as before and is not counted. Inside
+/// the window of a class change, the last change no older than the window, a
+/// `TableClass` gets the service's refusal, ahead of the limit. Inside a
+/// window that another change opened, it is counted and limited as outside
+/// one (the service refuses it while the table's capacity changes, #1091). A
+/// change dated after `now` counts from `now`, and a refusal at the limit
+/// stores it so.
 ///
 /// # Errors
 ///
-/// `IndexesInUse` with the service's text inside the window of a class
-/// change, `LimitExceeded` with the service's text past the limit, and
-/// `Internal` when `stored_updates` is not such an array.
+/// The refusal, and the value to store before it is answered (`None`: store
+/// nothing). `IndexesInUse` with the service's text inside the window of a
+/// class change; `LimitExceeded` with the service's text past the limit, with
+/// the changes to store when one of them was dated after `now`; `Internal`
+/// when `stored_updates` is not such an array.
 pub fn table_class_updates(
     input: &UpdateTableInput,
     stored_class: Option<&str>,
     stored_updates: Option<&str>,
     now: i64,
     updating: Option<f64>,
-) -> Result<Option<String>, StorageError> {
+) -> Result<Option<String>, (StorageError, Option<String>)> {
     let Some(class) = input.table_class.as_deref() else {
         return Ok(None);
     };
     if !CLASSES.contains(&class) || !alone(input) {
         return Ok(None);
     }
+    let to_json = |updates: &[i64]| {
+        serde_json::to_string(updates).map_err(|e| (StorageError::Internal(e.to_string()), None))
+    };
     let mut updates: Vec<i64> = stored_updates
         .map(serde_json::from_str)
         .transpose()
-        .map_err(|e| StorageError::Internal(format!("table_class_updates: {e}")))?
+        .map_err(|e| {
+            (
+                StorageError::Internal(format!("table_class_updates: {e}")),
+                None,
+            )
+        })?
         .unwrap_or_default();
+    let ahead = updates.iter().any(|at| *at > now);
     for at in &mut updates {
         *at = (*at).min(now);
     }
@@ -86,23 +99,29 @@ pub fn table_class_updates(
         #[allow(clippy::cast_possible_truncation)]
         let window = delay.ceil() as i64;
         if updates.last().is_some_and(|at| now - at <= window) {
-            return Err(class_change_in_window(&input.table_name, stored_class));
+            return Err((
+                class_change_in_window(&input.table_name, stored_class),
+                None,
+            ));
         }
-        return Ok(None);
     }
     updates.retain(|at| now - at < WINDOW_SECS);
     if updates.len() >= UPDATES {
-        return Err(StorageError::LimitExceeded(
-            TABLE_CLASS_UPDATE_LIMIT.to_owned(),
+        let store = if ahead {
+            Some(to_json(&updates)?)
+        } else {
+            None
+        };
+        return Err((
+            StorageError::LimitExceeded(TABLE_CLASS_UPDATE_LIMIT.to_owned()),
+            store,
         ));
     }
     if class == stored_class.unwrap_or("STANDARD") {
         return Ok(None);
     }
     updates.push(now);
-    serde_json::to_string(&updates)
-        .map(Some)
-        .map_err(|e| StorageError::Internal(e.to_string()))
+    to_json(&updates).map(Some)
 }
 
 /// Whether `input` names no member beside `TableName` and `TableClass`.
@@ -142,13 +161,13 @@ mod tests {
 
     /// The request's members beside `TableName`, the stored class, the
     /// stored changes, the `updating` argument, and the value to store or
-    /// the refusal's text.
+    /// the refusal's text with the value stored before it.
     type Row<'a> = (
         serde_json::Value,
         Option<&'a str>,
         Option<String>,
         Option<f64>,
-        Result<Option<String>, String>,
+        Result<Option<String>, (String, Option<String>)>,
     );
 
     #[test]
@@ -156,8 +175,8 @@ mod tests {
         let day = 24 * 60 * 60;
         let old = NOW - WINDOW_SECS;
         let recent = NOW - day;
-        let limit = Err(TABLE_CLASS_UPDATE_LIMIT.to_owned());
-        let in_progress = |class: &str| Err(format!("{IN_PROGRESS}{class}"));
+        let limit = Err((TABLE_CLASS_UPDATE_LIMIT.to_owned(), None));
+        let in_progress = |class: &str| Err((format!("{IN_PROGRESS}{class}"), None));
         let rows: Vec<Row> = vec![
             (json!({}), None, Some("[1,2]".to_owned()), None, Ok(None)),
             (
@@ -232,9 +251,30 @@ mod tests {
                 None,
                 Ok(Some(format!("[{NOW},{NOW}]"))),
             ),
-            // Not counted: a class outside the set, another member beside
-            // the class, and a class inside a window that a class change did
-            // not open, past the limit as under it.
+            // A refusal at the limit stores the changes dated after `now` as
+            // `now`, and only then.
+            (
+                json!({"TableClass": SIA}),
+                None,
+                Some(format!("[{},{}]", NOW + 40 * day, NOW + 40 * day)),
+                None,
+                Err((
+                    TABLE_CLASS_UPDATE_LIMIT.to_owned(),
+                    Some(format!("[{NOW},{NOW}]")),
+                )),
+            ),
+            (
+                json!({"TableClass": "STANDARD"}),
+                None,
+                Some(format!("[{old},{recent},{}]", NOW + 40 * day)),
+                None,
+                Err((
+                    TABLE_CLASS_UPDATE_LIMIT.to_owned(),
+                    Some(format!("[{recent},{NOW}]")),
+                )),
+            ),
+            // Not counted: a class outside the set and another member beside
+            // the class, past the limit as under it.
             (
                 json!({"TableClass": "BOGUS"}),
                 None,
@@ -256,14 +296,44 @@ mod tests {
                 None,
                 Ok(None),
             ),
+            // Inside a window that a class change did not open (its last
+            // change older than the window, also after the delay was lowered
+            // inside it): counted and limited as outside one.
             (
                 json!({"TableClass": SIA}),
                 None,
                 Some(format!("[{recent}]")),
                 Some(0.05),
-                Ok(None),
+                Ok(Some(format!("[{recent},{NOW}]"))),
             ),
-            (json!({"TableClass": SIA}), None, None, Some(0.05), Ok(None)),
+            (
+                json!({"TableClass": SIA}),
+                None,
+                None,
+                Some(0.05),
+                Ok(Some(format!("[{NOW}]"))),
+            ),
+            (
+                json!({"TableClass": SIA}),
+                None,
+                Some(format!("[{recent},{recent}]")),
+                Some(0.05),
+                limit.clone(),
+            ),
+            (
+                json!({"TableClass": "STANDARD"}),
+                Some(SIA),
+                Some(format!("[{}]", NOW - 2)),
+                Some(0.0),
+                Ok(Some(format!("[{},{NOW}]", NOW - 2))),
+            ),
+            (
+                json!({"TableClass": SIA}),
+                None,
+                Some(format!("[{recent},{}]", NOW - 2)),
+                Some(0.0),
+                limit.clone(),
+            ),
             // Inside the window of a class change: refused ahead of the
             // limit, the class in force named, re-statements included.
             (
@@ -292,20 +362,21 @@ mod tests {
                 None,
                 Some(format!("[{recent},{}]", NOW - 4)),
                 Some(2.5),
-                Ok(None),
+                limit,
             ),
         ];
         for (members, class, stored, updating, expected) in rows {
             let mut body = members.clone();
             body["TableName"] = json!("t");
             let input = serde_json::from_value(body).expect("input");
-            let got =
-                table_class_updates(&input, class, stored.as_deref(), NOW, updating).map_err(|e| {
-                    match e {
-                        StorageError::LimitExceeded(msg) | StorageError::IndexesInUse(msg) => msg,
-                        other => panic!("{members} {stored:?}: {other:?}"),
+            let got = table_class_updates(&input, class, stored.as_deref(), NOW, updating).map_err(
+                |(e, store)| match e {
+                    StorageError::LimitExceeded(msg) | StorageError::IndexesInUse(msg) => {
+                        (msg, store)
                     }
-                });
+                    other => panic!("{members} {stored:?}: {other:?}"),
+                },
+            );
             assert_eq!(got, expected, "{members} {class:?} {stored:?} {updating:?}");
         }
     }
@@ -318,6 +389,9 @@ mod tests {
         }))
         .expect("input");
         let got = table_class_updates(&input, None, Some("{}"), NOW, None);
-        assert!(matches!(got, Err(StorageError::Internal(_))), "{got:?}");
+        assert!(
+            matches!(got, Err((StorageError::Internal(_), None))),
+            "{got:?}"
+        );
     }
 }

@@ -27,7 +27,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Per-account WCU (provisioned) | 80,000 | Partial | `LimitsConfig::per_account_max_wcu`, configurable. CreateTable, ImportTable and UpdateTable check it. RestoreTableFromBackup does not check it. |
 | Minimum throughput per table/GSI | 1 RCU / 1 WCU | Enforced | `validate_provisioned_throughput` rejects < 1 |
 | Provisioned capacity decrease limit | 27 per day (4 + 1/hour) | Not enforced | No decrease tracking implemented |
-| Table class changes | 2 per table in 30 days | Enforced | UpdateTable counts the changes of a table's class. After two in 30 days, it refuses every `TableClass`, the class in force included, with `LimitExceededException`. A `TableClass` equal to the class in force and the class that CreateTable sets are not counted. A class outside its set, a `TableClass` beside another member and a `TableClass` sent while another change applies are not counted either |
+| Table class changes | 2 per table in 30 days | Enforced | UpdateTable counts the changes of a table's class. After two in 30 days, it refuses a `TableClass` that names `STANDARD` or `STANDARD_INFREQUENT_ACCESS` with no other member, the class in force included, with `LimitExceededException`. A `TableClass` equal to the class in force and the class that CreateTable sets are not counted. A `TableClass` beside another member or outside that set is served and not counted |
 | Reserved capacity per account | 1,000,000 units | N/A | ExtendDB has no reserved capacity concept |
 
 ## Tables

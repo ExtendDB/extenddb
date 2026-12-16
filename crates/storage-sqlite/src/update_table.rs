@@ -308,13 +308,31 @@ impl SqliteEngine {
             } else {
                 None
             };
-            table_class_updates(
+            match table_class_updates(
                 &input,
                 stored.table_class,
                 stored_updates.as_deref(),
                 time::OffsetDateTime::now_utc().unix_timestamp(),
                 updating,
-            )?
+            ) {
+                Ok(updates) => updates,
+                Err((refusal, store)) => {
+                    if let Some(updates) = store {
+                        update_col(
+                            &mut tx,
+                            account_id,
+                            &input.table_name,
+                            "table_class_updates",
+                            &updates,
+                        )
+                        .await?;
+                        tx.commit()
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))?;
+                    }
+                    return Err(refusal);
+                }
+            }
         } else {
             None
         };
@@ -2632,5 +2650,76 @@ mod reconciler_tests {
             "VectorIndexUpdates": [{"Delete": {"IndexName": "vidx"}}]
         }))
         .expect("delete input")
+    }
+}
+
+#[cfg(test)]
+mod table_class_limit_tests {
+    use crate::SqliteEngine;
+    use extenddb_storage::error::StorageError;
+    use serde_json::json;
+
+    /// A `TableClass` refused at the limit stores the class changes dated
+    /// after `now` as `now`, in the transaction that decides the refusal, and
+    /// the class stays. Without that write, two changes dated 40 days ahead
+    /// would keep refusing a `TableClass` for 70 days (#2013).
+    #[tokio::test]
+    async fn a_refusal_at_the_limit_stores_changes_dated_ahead_as_now() {
+        let engine = SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
+            .await
+            .expect("engine");
+        crate::migrations::apply_for_tests(&engine.pool).await;
+        let account = "000000000000";
+        sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES (?, 'default')")
+            .bind(account)
+            .execute(&engine.pool)
+            .await
+            .expect("account");
+        let input: extenddb_core::types::CreateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .expect("input");
+        engine
+            .create_table_impl(account, input, false)
+            .await
+            .expect("create table");
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let ahead = now + 40 * 24 * 60 * 60;
+        sqlx::query(
+            "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL, \
+             table_class_updates = ? WHERE table_name = 't'",
+        )
+        .bind(format!("[{ahead},{ahead}]"))
+        .execute(&engine.pool)
+        .await
+        .expect("two changes dated 40 days ahead");
+
+        let update: extenddb_core::types::UpdateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "TableClass": "STANDARD_INFREQUENT_ACCESS"
+        }))
+        .expect("update input");
+        let refused = engine.update_table_impl(account, update).await;
+        assert!(
+            matches!(refused, Err(StorageError::LimitExceeded(_))),
+            "{refused:?}"
+        );
+        let (stored, class): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT table_class_updates, table_class FROM tables WHERE table_name = 't'",
+        )
+        .fetch_one(&engine.pool)
+        .await
+        .expect("read the row");
+        let stored: Vec<i64> =
+            serde_json::from_str(&stored.expect("stored changes")).expect("an array");
+        assert_eq!(stored.len(), 2, "{stored:?}");
+        assert!(
+            stored.iter().all(|at| (now..now + 60).contains(at)),
+            "{stored:?} not dated at {now}"
+        );
+        assert_eq!(class, None, "the class stays");
     }
 }

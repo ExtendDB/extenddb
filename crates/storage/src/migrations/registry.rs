@@ -124,8 +124,9 @@ migration_ids! {
          their aws:userid";
     /// Adds a nullable `table_class_updates` column to the `tables` catalog
     /// table, where the times of a table's `TableClass` changes of the last
-    /// 30 days are stored, so that UpdateTable refuses every `TableClass`
-    /// after two changes in 30 days (#2013).
+    /// 30 days are stored, so that after two changes in 30 days UpdateTable
+    /// refuses a `TableClass` that names `STANDARD` or
+    /// `STANDARD_INFREQUENT_ACCESS` with no other member (#2013).
     TableClassUpdates = 15, "table_class_updates",
         "add a nullable table_class_updates column to the tables catalog";
 }

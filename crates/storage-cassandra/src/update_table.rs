@@ -144,13 +144,33 @@ impl CassandraEngine {
         } else {
             None
         };
-        let class_updates = table_class_updates(
+        let class_updates = match table_class_updates(
             &input,
             stored.table_class,
             class_read.as_deref(),
             time::OffsetDateTime::now_utc().unix_timestamp(),
             updating,
-        )?;
+        ) {
+            Ok(updates) => updates,
+            Err((refusal, store)) => {
+                // Conditional on the value read, as the write of a counted
+                // change: a value that another request wrote since is kept.
+                if let Some(updates) = store {
+                    self.write_tables_row(
+                        account_id,
+                        &input.table_name,
+                        &[("table_class_updates", Value::from(updates.as_str()))],
+                        &table_id,
+                        None,
+                        None,
+                        None,
+                        Some(class_read.as_deref()),
+                    )
+                    .await?;
+                }
+                return Err(refusal);
+            }
+        };
 
         // Collect column updates for `tables`. These will be executed as a single
         // LWT UPDATE ... IF EXISTS to avoid mixing plain/LWT writes on a row

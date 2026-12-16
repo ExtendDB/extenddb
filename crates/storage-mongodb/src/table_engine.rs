@@ -1024,13 +1024,31 @@ impl MongoEngine {
         } else {
             None
         };
-        let class_updates = table_class_updates(
+        let class_updates = match table_class_updates(
             &input,
             stored.table_class,
             class_read,
             time::OffsetDateTime::now_utc().unix_timestamp(),
             updating,
-        )?;
+        ) {
+            Ok(updates) => updates,
+            Err((refusal, store)) => {
+                // Matched on the value read, as the write of a counted change
+                // below: a value that another request wrote since is kept.
+                if let Some(updates) = store {
+                    let mut filter = active_table_filter(&table_filter);
+                    filter.insert(
+                        "table_class_updates",
+                        class_read.map_or(bson::Bson::Null, bson::Bson::from),
+                    );
+                    tables_coll
+                        .update_one(filter, doc! { "$set": { "table_class_updates": updates } })
+                        .await
+                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                }
+                return Err(refusal);
+            }
+        };
 
         // Reject ProvisionedThroughput when the effective billing mode is
         // PAY_PER_REQUEST. The effective mode is the requested billing_mode

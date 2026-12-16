@@ -383,13 +383,36 @@ impl PostgresEngine {
             None
         };
         #[allow(clippy::cast_possible_truncation)]
-        let class_updates = table_class_updates(
+        let (class_updates, class_refusal) = match table_class_updates(
             &input,
             stored.table_class,
             stored_class_updates.as_deref(),
             now.floor() as i64,
             updating,
-        )?;
+        ) {
+            Ok(updates) => (updates, None),
+            Err((refusal, store)) => (store, Some(refusal)),
+        };
+        // Written ahead of the other columns, so that a refusal commits this
+        // value alone.
+        if let Some(updates) = &class_updates {
+            sqlx::query(
+                "UPDATE tables SET table_class_updates = $1 \
+                 WHERE account_id = $2 AND table_name = $3",
+            )
+            .bind(updates)
+            .bind(account_id)
+            .bind(&input.table_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        }
+        if let Some(refusal) = class_refusal {
+            tx.commit()
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            return Err(refusal);
+        }
         let opens_window = enters_updating(&input, &stored);
 
         // The end of the UPDATING window this request opens, written to
@@ -471,18 +494,6 @@ impl PostgresEngine {
                 "UPDATE tables SET table_class = $1 WHERE account_id = $2 AND table_name = $3",
             )
             .bind(tc)
-            .bind(account_id)
-            .bind(&input.table_name)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-        }
-        if let Some(updates) = &class_updates {
-            sqlx::query(
-                "UPDATE tables SET table_class_updates = $1 \
-                 WHERE account_id = $2 AND table_name = $3",
-            )
-            .bind(updates)
             .bind(account_id)
             .bind(&input.table_name)
             .execute(&mut *tx)
