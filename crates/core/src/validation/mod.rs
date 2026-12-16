@@ -1,6 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 mod gsi_throughput;
+pub mod key_attribute_name_bytes;
 mod key_attribute_names;
 mod key_size;
 pub mod number;
@@ -215,7 +216,7 @@ const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
 /// counted in characters, as for an index name: `DynamoDB` refuses 256 U+00E9
 /// with these clauses, and not 128 U+1F600 (256 UTF-16 code units). It
 /// refuses a name of more than 255 UTF-8 bytes with another sentence, which
-/// this check does not give (measured in us-east-1 on 2026-12-15).
+/// `key_attribute_name_bytes` gives (measured 2026-12-15).
 ///
 /// Only `CreateTable` calls this. A restore does not, so that the backup of
 /// a table that an earlier release created with a longer name still
@@ -259,9 +260,10 @@ mod key_attribute_name_length_tests;
 
 /// Validate a `CreateTable` request: the table name, then
 /// [`validate_create_table_constraints`], then
-/// [`validate_create_table_definition`]. `handle_create_table` calls the two
-/// groups itself, with its tag check between them; `RestoreTableFromBackup`
-/// calls this.
+/// [`validate_create_table_definition`]'s checks without the UTF-8 byte
+/// bound of a key attribute name. `handle_create_table` calls the two groups
+/// itself, with its tag check between them; `ImportTable` calls this, and a
+/// restore calls [`validate_recorded_table`].
 ///
 /// # Errors
 ///
@@ -297,7 +299,12 @@ fn validate_create_table_with(
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
     validate_create_table_constraints(input)?;
-    validate_create_table_definition_with(input, limits, refuse_repeated_key_attribute)
+    validate_create_table_definition_with(
+        input,
+        limits,
+        refuse_repeated_key_attribute,
+        NameBytes::Off,
+    )
 }
 
 /// The `CreateTable` checks the service makes before a tag key that reads
@@ -340,6 +347,10 @@ pub fn validate_create_table_constraints(input: &CreateTableInput) -> Result<(),
 /// and 4 RANGE key schema elements (preview extension). GSIs always allow multi-part
 /// keys regardless of this flag.
 ///
+/// This entry, which only `CreateTable` calls, also applies the UTF-8 byte
+/// bound of a key attribute name (`key_attribute_name_bytes`);
+/// [`validate_create_table`] and [`validate_recorded_table`] do not.
+///
 /// # Errors
 ///
 /// `ValidationException` for the first failed check.
@@ -347,17 +358,35 @@ pub fn validate_create_table_definition(
     input: &CreateTableInput,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    validate_create_table_definition_with(input, limits, true)
+    validate_create_table_definition_with(input, limits, true, NameBytes::On)
+}
+
+/// Whether and how `validate_create_table_definition_with` applies the UTF-8
+/// byte bound of a key attribute name (`key_attribute_name_bytes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameBytes {
+    /// Not applied: `ImportTable` and a restore.
+    Off,
+    /// Applied: `CreateTable`.
+    On,
+    /// The checks of a request cut at the turn of an index that names an
+    /// attribute over the bound (`request_at_index_turn`).
+    Turn(key_attribute_name_bytes::IndexTurn, usize),
 }
 
 /// [`validate_create_table_definition`], with the rule that refuses a key
 /// schema naming an attribute twice switched on or off. A restore switches it
-/// off for a recorded table.
+/// off for a recorded table. `name_bytes` says whether the UTF-8 byte bound
+/// of a key attribute name applies ([`NameBytes`]).
 fn validate_create_table_definition_with(
     input: &CreateTableInput,
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
+    name_bytes: NameBytes,
 ) -> Result<(), DynamoDbError> {
+    if name_bytes == NameBytes::On {
+        key_attribute_name_bytes::validate_before_definitions(input)?;
+    }
     // Order of the new rule, from rows measured against the service
     // (us-east-1, 2026-12-05 and 2026-12-08): the table's billing check is
     // in `validate_create_table_constraints`, which runs first. Then comes the
@@ -379,6 +408,29 @@ fn validate_create_table_definition_with(
         limits.allow_multipart_table_keys,
         refuse_repeated_key_attribute,
     )?;
+    if name_bytes == NameBytes::On {
+        key_attribute_name_bytes::validate_table_key_names(input)?;
+        if let Some(at) = key_attribute_name_bytes::request_at_index_turn(input) {
+            validate_create_table_definition_with(
+                &at.input,
+                limits,
+                refuse_repeated_key_attribute,
+                NameBytes::Turn(at.turn, at.index),
+            )?;
+            return key_attribute_name_bytes::refuse_at_turn(&at, input);
+        }
+    }
+    // At an index's turn, the service checks the definitions that no key
+    // uses, a vector attribute that is also defined, the count of GSIs, a
+    // repeated index name that the index or a later one repeats, the count of
+    // projected attributes, the stream and the warm throughput after the
+    // bound. A repeated name among the indexes before the turn answers first,
+    // in the turn of the index that repeats it, before that index's
+    // projection.
+    let (turn, turn_index) = match name_bytes {
+        NameBytes::Turn(turn, index) => (Some(turn), index),
+        NameBytes::Off | NameBytes::On => (None, 0),
+    };
     validate_index_lists_not_empty(input, limits, refuse_repeated_key_attribute)?;
     gsi_throughput::validate_gsi_throughput_specified(
         input,
@@ -388,27 +440,42 @@ fn validate_create_table_definition_with(
     validate_gsi_key_schemas(input, refuse_repeated_key_attribute)?;
     validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
     validate_gsi_provisioned_throughput(input)?;
-    validate_attribute_definitions(input)?;
-    validate_gsi_count(input, limits)?;
+    validate_attribute_definitions_with(input, turn.is_some())?;
+    if turn.is_none() {
+        validate_gsi_count(input, limits)?;
+    }
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
-    validate_unique_index_names(input)?;
+    match turn {
+        None => validate_unique_index_names(input)?,
+        Some(turn) => {
+            key_attribute_name_bytes::validate_indexes_before_turn(input, turn, turn_index)?;
+        }
+    }
     validate_index_projections(input)?;
-    validate_projected_attribute_total(projected_non_key_attribute_count(
-        input
-            .global_secondary_indexes
-            .iter()
-            .flatten()
-            .map(|i| &i.projection)
-            .chain(
-                input
-                    .local_secondary_indexes
-                    .iter()
-                    .flatten()
-                    .map(|i| &i.projection),
-            ),
-    ))?;
-    validate_vector_indexes(input)?;
+    if turn.is_none() {
+        validate_projected_attribute_total(projected_non_key_attribute_count(
+            input
+                .global_secondary_indexes
+                .iter()
+                .flatten()
+                .map(|i| &i.projection)
+                .chain(
+                    input
+                        .local_secondary_indexes
+                        .iter()
+                        .flatten()
+                        .map(|i| &i.projection),
+                ),
+        ))?;
+    }
+    validate_vector_indexes_with(input, name_bytes != NameBytes::Off)?;
+    if turn.is_some() {
+        return Ok(());
+    }
+    if name_bytes == NameBytes::On {
+        key_attribute_name_bytes::validate_no_name_over_bound(input)?;
+    }
     validate_stream_specification(input)?;
     validate_create_table_warm_throughput(input)?;
     Ok(())
@@ -841,7 +908,19 @@ fn validate_one_vector_index(
     validate_vector_attribute_named(vi)
 }
 
+/// The unit tests' entry, with the byte bound off.
+#[cfg(test)]
 fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    validate_vector_indexes_with(input, false)
+}
+
+/// The vector index checks, with the UTF-8 byte bound of a search schema
+/// attribute name checked after each index's own shape when
+/// `check_name_bytes` is set.
+fn validate_vector_indexes_with(
+    input: &CreateTableInput,
+    check_name_bytes: bool,
+) -> Result<(), DynamoDbError> {
     let Some(vis) = input.vector_indexes.as_ref() else {
         return Ok(());
     };
@@ -852,6 +931,9 @@ fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError
     // preserves the already-measured per-index messages is the right one to keep.
     for (position, vi) in vis.iter().enumerate() {
         validate_one_vector_index(vi, &format!("vectorIndexes.{}.member", position + 1))?;
+        if check_name_bytes {
+            key_attribute_name_bytes::validate_search_schema_names(vi)?;
+        }
     }
 
     // Vector indexes are supported only on on-demand tables. Documented under
@@ -1294,7 +1376,7 @@ fn validate_lsi_key_schemas(
 
 /// Every key attribute of the table has a definition. The service answers
 /// this before the repeated-name rule of a global or local secondary index
-/// (measured 2026-12-08); [`validate_attribute_definitions`] repeats it with
+/// (measured 2026-12-08); [`validate_attribute_definitions_with`] repeats it with
 /// the other indexes' keys.
 fn validate_table_key_definitions(input: &CreateTableInput) -> Result<(), DynamoDbError> {
     validate_keys_defined(
@@ -1303,7 +1385,21 @@ fn validate_table_key_definitions(input: &CreateTableInput) -> Result<(), Dynamo
     )
 }
 
+/// The unit tests' entry, with the byte bound off.
+#[cfg(test)]
 fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    validate_attribute_definitions_with(input, false)
+}
+
+/// The attribute definition checks. When `leave_vector_checks_to_bound`
+/// is set, the vector attribute conflict and the unused definition checks
+/// are skipped: the checks run at the turn of an index that names a key
+/// attribute over the UTF-8 byte bound, and the service answers the bound
+/// before them (`key_attribute_name_bytes`, measured 2026-12-16).
+fn validate_attribute_definitions_with(
+    input: &CreateTableInput,
+    leave_vector_checks_to_bound: bool,
+) -> Result<(), DynamoDbError> {
     // A vector attribute must NOT be declared in AttributeDefinitions, and this is
     // checked before anything else here because the attribute may simultaneously be
     // a legitimate key attribute: without this, naming the table's own partition key
@@ -1313,7 +1409,11 @@ fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), Dynamo
     // The rule follows from the shape: `VectorAttributeDefinition` carries only
     // `AttributeName` and no type, because a vector is not a scalar type that
     // AttributeDefinitions can express. Measured against the service on 2026-08-11.
-    if let Some(vis) = &input.vector_indexes {
+    if let Some(vis) = input
+        .vector_indexes
+        .as_ref()
+        .filter(|_| !leave_vector_checks_to_bound)
+    {
         for vi in vis {
             let vec_attr = vi.vector_attribute.attribute_name.as_str();
             if input
@@ -1392,6 +1492,9 @@ fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), Dynamo
     validate_keys_defined(key_attrs.iter().copied(), &input.attribute_definitions)?;
 
     // Every definition must be used by a key
+    if leave_vector_checks_to_bound {
+        return Ok(());
+    }
     for def in &def_names {
         if !key_attrs.contains(def) {
             return Err(DynamoDbError::ValidationException(error_message(
@@ -2932,39 +3035,36 @@ fn nesting_depth_error() -> DynamoDbError {
     )
 }
 
+/// Refuse a repeated index name among the GSIs, then the LSIs, then the
+/// vector indexes.
 fn validate_unique_index_names(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    let mut names = std::collections::HashSet::new();
-    if let Some(gsis) = &input.global_secondary_indexes {
-        for gsi in gsis {
-            if !names.insert(&gsi.index_name) {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "One or more parameter values were invalid: Duplicate index name: {}",
-                    gsi.index_name
-                )));
-            }
-        }
-    }
-    if let Some(lsis) = &input.local_secondary_indexes {
-        for lsi in lsis {
-            if !names.insert(&lsi.index_name) {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "One or more parameter values were invalid: Duplicate index name: {}",
-                    lsi.index_name
-                )));
-            }
-        }
-    }
-    if let Some(vis) = &input.vector_indexes {
-        for vi in vis {
-            if !names.insert(&vi.index_name) {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "One or more parameter values were invalid: Duplicate index name: {}",
-                    vi.index_name
-                )));
-            }
+    let gsis = input.global_secondary_indexes.iter().flatten();
+    let lsis = input.local_secondary_indexes.iter().flatten();
+    let vis = input.vector_indexes.iter().flatten();
+    refuse_repeated_index_name(
+        gsis.map(|i| i.index_name.as_str())
+            .chain(lsis.map(|i| i.index_name.as_str()))
+            .chain(vis.map(|i| i.index_name.as_str())),
+    )
+}
+
+/// Refuse the first of `names` that an earlier one repeats.
+fn refuse_repeated_index_name<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), DynamoDbError> {
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(duplicate_index_name(name));
         }
     }
     Ok(())
+}
+
+fn duplicate_index_name(name: &str) -> DynamoDbError {
+    DynamoDbError::ValidationException(format!(
+        "One or more parameter values were invalid: Duplicate index name: {name}"
+    ))
 }
 
 #[cfg(test)]
