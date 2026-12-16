@@ -26,7 +26,17 @@
 //! 8. the IN list limit and the operator count of the condition, whichever
 //!    the condition meets first;
 //! 9. the refusals in an UPDATE's SET and REMOVE clauses and in an INSERT's
-//!    value, wherever they are written, then those after the condition;
+//!    value, wherever they are written, then those after the condition. A
+//!    `set_add` or `set_delete` whose first argument is not its target is
+//!    reported by the engine instead, after a repeated first operand and
+//!    the engine's checks of the condition, and ahead of its checks of the
+//!    SET values. A later `set_add` or `set_delete` is not checked
+//!    (measured 2026-12-16: a syntax error, `a IN 1`, a number refused in
+//!    the condition, `a = a`, `x > true`, `<<1, 1>>` and refused BETWEEN
+//!    bounds in the condition come first, and in a transaction member an
+//!    `attribute_exists(1)`; a negative zero and `1e126` in a later SET
+//!    value, and the argument count, an empty bag or a second argument that
+//!    is not a set in a later call, after it);
 //! 10. the operator count of the SET values, which the parser leaves to the
 //!     engine: it comes after a repeated first operand and after the
 //!     engine's checks of a statement that parses, then a `?` with no
@@ -138,6 +148,9 @@ pub(super) struct Findings {
     /// Whether [`Findings::values`] is the refusal of a sign before a SET
     /// value.
     values_is_sign: bool,
+    /// Whether [`Findings::values`] is the refusal of a SET call's first
+    /// argument (see [`Parser::defer_set_call`]).
+    pub(super) values_is_set_call: bool,
     /// The first number literal in a SET value that breaks an item number
     /// rule, or the first negative zero decimal in the clause when it comes
     /// ahead of those numbers (see [`Parser::note_number`]).
@@ -238,6 +251,17 @@ impl Parser {
             self.found.values_is_sign = true;
         } else {
             self.defer(message);
+        }
+    }
+
+    /// Keep the refusal of a `set_add` or `set_delete` whose first argument
+    /// is not the assignment target, and read on: the engine reports it
+    /// after the checks of the condition (see the module comment), unless a
+    /// refusal of the SET and REMOVE clauses written before it comes first.
+    pub(super) fn defer_set_call(&mut self, message: String) {
+        if self.found.values.is_none() {
+            self.found.values = Some(message);
+            self.found.values_is_set_call = true;
         }
     }
 
@@ -446,9 +470,14 @@ impl Parser {
                 .or(found.in_operands)
                 .or_else(|| (!self.within_operator_limit()).then(too_many_operators));
         }
+        let mut set_call = None;
         if reached >= Part::Values {
             let values = match found.values {
                 Some(sign) if found.values_is_sign => Some(found.set_number.unwrap_or(sign)),
+                Some(call) if found.values_is_set_call => {
+                    set_call = Some(call);
+                    None
+                }
                 values => values,
             };
             refusal = refusal.or(values);
@@ -471,6 +500,7 @@ impl Parser {
         if let Ok(Statement::Update(update)) = &mut result {
             update.operator_count_refused =
                 self.value_operators > MAX_OPERATORS && !found.arithmetic_type_first;
+            update.set_call_refusal = set_call;
         }
         // A statement that parses leaves its call to the engine.
         if stopped_at_in {

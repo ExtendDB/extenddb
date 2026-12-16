@@ -18,6 +18,12 @@ fn update(sql: &str) -> crate::partiql::ast::UpdateStatement {
     }
 }
 
+/// The refusal of a SET call's first argument, which the parse keeps for the
+/// engine's checks (see the parser's `walk`).
+fn set_call_refusal(sql: &str) -> String {
+    update(sql).set_call_refusal.unwrap()
+}
+
 // `UPDATE "t" SET ` is 15 characters, so a value expression starts at 16.
 const SET_AT: &str = "UPDATE \"t\" SET ";
 
@@ -89,7 +95,7 @@ fn a_remove_takes_one_path_and_a_set_a_list() {
 fn set_add_assigned_to_another_attribute_names_the_function() {
     let sql = format!("{SET_AT}t = set_add(ss, <<'x'>>) WHERE pk = 'p'");
     assert_eq!(
-        err(&sql),
+        set_call_refusal(&sql),
         "The first argument to SET_ADD must equal the assignment value at 1:20:7"
     );
 }
@@ -98,7 +104,7 @@ fn set_add_assigned_to_another_attribute_names_the_function() {
 fn set_add_whose_first_argument_is_not_a_path_names_the_function() {
     let sql = format!("{SET_AT}ss = set_add(<<'a'>>, <<'b'>>) WHERE pk = 'p'");
     assert_eq!(
-        err(&sql),
+        set_call_refusal(&sql),
         "The first argument to SET_ADD must equal the assignment value at 1:21:7"
     );
 }
@@ -133,10 +139,28 @@ fn set_add_needs_exactly_two_arguments() {
 }
 
 #[test]
+fn a_call_after_one_whose_first_argument_is_not_its_target_is_not_checked() {
+    for later in [
+        "w = set_add(v, <<'b'>>)",
+        "w = set_add(w, 1)",
+        "w = set_delete(w, 'b')",
+        "w = set_add(w, <<>>)",
+        "w = set_add(w)",
+    ] {
+        let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
+        assert_eq!(
+            set_call_refusal(&sql),
+            "The first argument to SET_ADD must equal the assignment value at 1:20:7",
+            "{later}"
+        );
+    }
+}
+
+#[test]
 fn set_delete_assigned_to_another_attribute_names_the_function() {
     let sql = format!("{SET_AT}t = set_delete(ss, <<'a'>>) WHERE pk = 'p'");
     assert_eq!(
-        err(&sql),
+        set_call_refusal(&sql),
         "The first argument to SET_DELETE must equal the assignment value at 1:20:10"
     );
 }
