@@ -28,14 +28,24 @@
 //! - After the faults of the local secondary indexes, in this order: their
 //!   key schema, their count, a table without a range key, an undefined key,
 //!   and their projection. A key attribute named twice in an LSI answers
-//!   before its key schema checks (measured on 2026-12-08, and on 2026-12-10
-//!   beside a GSI without throughput); its place against the other faults in
-//!   this list is not measured.
+//!   before its key schema checks (measured on 2026-12-08, recorded in
+//!   `tests/test_key_schema_repeated_attribute.py`, and on 2026-12-10 beside
+//!   a GSI without throughput, recorded in
+//!   `tests/test_provisioned_gsi_throughput.py`); its place against the other
+//!   faults in this list is not measured.
 //! - After the faults of each GSI listed before it, index by index: its key
 //!   schema shape, an undefined key, and its projection. A key attribute named
-//!   twice in such a GSI answers before its own shape checks (measured on
-//!   2026-12-08, and on 2026-12-10 beside a GSI without throughput); its place
-//!   against the other faults in this list is not measured.
+//!   twice in such a GSI answers before this sentence (measured on 2026-12-10,
+//!   with a GSI whose key schema is two HASH elements of one name, a valid GSI
+//!   key shape, recorded in `tests/test_provisioned_gsi_throughput.py`) and
+//!   before its own shape checks (measured on 2026-12-08, recorded in
+//!   `tests/test_key_schema_repeated_attribute.py`, and on 2026-12-13 beside a
+//!   GSI without throughput, for `[g RANGE, g RANGE]` and
+//!   `[a HASH, b RANGE, a HASH]`, 2 of 2 each); its place against the other
+//!   faults in this list is not measured. With a first GSI `[g HASH, h HASH]`
+//!   that has throughput, listed before the GSI without throughput, the
+//!   request gets the throughput sentence for the GSI without throughput
+//!   (measured on 2026-12-13, 2 of 2).
 //! - Before the faults of the index it names: its key schema shape, a key
 //!   attribute with no definition, a key attribute named twice, and its
 //!   projection.
@@ -227,13 +237,16 @@ mod tests {
         }
     }
 
-    // Measured on DynamoDB in us-east-1 on 2026-12-10, twice each. An index
-    // that names an attribute twice answers its own sentence when it comes
-    // before the GSI without throughput, and so does an LSI that does. When
-    // the GSI without throughput comes first and the repeat is in `gsi2`, the
-    // throughput sentence answers (`the_index_s_own_faults_come_after` covers
-    // the repeat in the GSI without throughput itself). The last row has no
-    // GSI without throughput, so the repeated-name rule answers on its own.
+    // The first three rows were measured on DynamoDB in us-east-1 on
+    // 2026-12-10, twice each, and are recorded in
+    // `tests/test_provisioned_gsi_throughput.py`. An index that names an
+    // attribute twice answers its own sentence when it comes before the GSI
+    // without throughput, and so does an LSI that does. When the GSI without
+    // throughput comes first and the repeat is in `gsi2`, the throughput
+    // sentence answers (`the_index_s_own_faults_come_after` covers the repeat
+    // in the GSI without throughput itself). The last row has no GSI without
+    // throughput, and `h` is defined but not used: the repeated-name sentence
+    // answers (measured on 2026-12-13, twice).
     #[test]
     fn a_repeated_name_is_answered_by_its_place_in_the_order() {
         let mut lsi = table(json!([gsi("gsi1", hash("g"), false)]));

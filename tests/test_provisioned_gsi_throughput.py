@@ -21,7 +21,13 @@ throughput.
 The ``REPEAT_ORDER`` rows pair a key schema that names an attribute twice
 with a GSI without throughput: the repeat in a GSI listed before it, in a GSI
 listed after it, and in a local secondary index. They were measured twice each
-in us-east-1 on 2026-12-10.
+in us-east-1 on 2026-12-10. The GSI of those rows names one attribute in two
+HASH elements, a valid GSI key shape, so they place the repeat against the
+throughput sentence only. A GSI that repeats a name in a key schema that is
+also malformed (``[g RANGE, g RANGE]``, ``[a HASH, b RANGE, a HASH]``) was
+measured on 2026-12-13, twice each: the repeated-name sentence answers before
+the shape checks and before the throughput sentence of a later GSI. Those
+requests are recorded in ``crates/core/src/validation/gsi_throughput.rs``.
 """
 
 from __future__ import annotations
