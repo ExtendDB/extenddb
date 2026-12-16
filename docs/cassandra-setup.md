@@ -349,7 +349,7 @@ the deployment's keyspaces after an `init` at replication factor 1:
 Use a replication factor no larger than the number of nodes in the datacenter.
 `init` does not check this. With fewer nodes, `init` stops after it creates
 the catalog keyspace, because its reads and writes need a quorum of replicas:
-it prints `No nodes available in query plan!`. A second `init` with the same
+it prints `Cannot achieve consistency level QUORUM`. A second `init` with the same
 `--replication-factor` stops the same way. A second `init` with another
 `--replication-factor` is refused, because the catalog keyspace already has
 the first one. To recover, lower the catalog keyspace's replication factor with
@@ -404,10 +404,9 @@ with `ServiceUnavailable`, stops its background workers, and tries to register
 again every second for up to 30 s.
 
 It registers again, starts its workers again and serves on only when the
-Cassandra driver has reconnected to the node within that time, which after a
-restart of 30 s or more it often has not; otherwise it stops with exit 1. Run
-the server under a supervisor that starts it again, such as systemd or
-Kubernetes.
+Cassandra driver has reconnected to the node within that time. Otherwise it
+stops with exit 1. Run the server under a supervisor that starts it again,
+such as systemd or Kubernetes.
 
 ```toml
 [storage.cassandra]
