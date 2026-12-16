@@ -306,6 +306,8 @@ SPLIT_ROWS = [
      length(2)),
     (request("L [Y=Q=, AA]", "PutItem", Item={**KEY, "l": {"L": [YQ, AA]}}), length(2)),
     (request("L [AA, Y=Q=]", "PutItem", Item={**KEY, "l": {"L": [AA, YQ]}}), length(2)),
+    (request("L [YQ=, AA, Y=Q=]", "PutItem", Item={**KEY, "l": {"L": [{"B": "YQ="}, AA, YQ]}}),
+     length(3)),
     (request("Item b Y=Q=, :c AA", "PutItem", Item={**KEY, "b": YQ},
              ConditionExpression="c = :c", ExpressionAttributeValues={":c": AA}), length(2)),
     (request(":c AA, Item b Y=Q=", "PutItem", ExpressionAttributeValues={":c": AA},

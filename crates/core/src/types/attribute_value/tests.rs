@@ -667,6 +667,7 @@ fn a_request_reads_each_binary_with_one_reader() {
         (json!({"M": {"x": b("Y=Q="), "y": b("AA")}}), length(2)),
         (json!({"L": [b("Y=Q="), b("AA")]}), length(2)),
         (json!({"L": [b("AA"), b("Y=Q=")]}), length(2)),
+        (json!({"L": [b("YQ="), b("AA"), b("Y=Q=")]}), length(3)),
         (json!({"BS": ["Y=Q=", "AA"]}), length(2)),
         (json!({"BS": ["AA", "Y=R="]}), length(2)),
         (json!({"BS": ["AA", "Y=Q=", "//Q="]}), length(2)),
