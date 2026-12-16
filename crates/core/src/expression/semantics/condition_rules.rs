@@ -24,7 +24,13 @@ use crate::types::AttributeValue;
 ///
 /// `kind` names the parameter in the messages (`Invalid ConditionExpression:`,
 /// `Invalid FilterExpression:`). `list_index` is the first list index of the
-/// expression above 2147483647 (see `check_path_refs`).
+/// expression above 2147483647 (see `check_path_refs`). With
+/// `function_operands`, a condition function other than `size` may be an
+/// operand of a comparison, BETWEEN or IN, as the BOOL its condition gives,
+/// and its call is checked as a condition: the service runs a `PartiQL`
+/// statement with one (measured 2026-12-12: `b = attribute_exists(a)` selects
+/// the items whose `b` is that BOOL), and refuses one in an expression a
+/// caller writes.
 ///
 /// # Errors
 ///
@@ -35,8 +41,9 @@ pub fn validate_condition_semantics(
     list_index: Option<&str>,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
+    function_operands: bool,
 ) -> Result<(), DynamoDbError> {
-    walk_condition(expr, list_index, maps, kind)
+    walk_condition(expr, list_index, maps, kind, function_operands)
 }
 
 /// A node in boolean position: the root, or an operand of AND, OR, NOT.
@@ -45,28 +52,29 @@ fn walk_condition(
     list_index: Option<&str>,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
+    function_operands: bool,
 ) -> Result<(), DynamoDbError> {
     match expr {
         Expr::And(l, r) | Expr::Or(l, r) => {
-            walk_condition(l, list_index, maps, kind)?;
-            walk_condition(r, list_index, maps, kind)
+            walk_condition(l, list_index, maps, kind, function_operands)?;
+            walk_condition(r, list_index, maps, kind, function_operands)
         }
-        Expr::Not(inner) => walk_condition(inner, list_index, maps, kind),
+        Expr::Not(inner) => walk_condition(inner, list_index, maps, kind, function_operands),
         Expr::Compare { left, right, .. } => {
-            walk_condition_operand(left, list_index, maps, kind)?;
-            walk_condition_operand(right, list_index, maps, kind)?;
+            walk_condition_operand(left, list_index, maps, kind, function_operands)?;
+            walk_condition_operand(right, list_index, maps, kind, function_operands)?;
             validate_ordering_operand_types(expr, maps).map_err(|e| with_kind(e, kind))
         }
         Expr::Between { operand, low, high } => {
-            walk_condition_operand(operand, list_index, maps, kind)?;
-            walk_condition_operand(low, list_index, maps, kind)?;
-            walk_condition_operand(high, list_index, maps, kind)?;
+            walk_condition_operand(operand, list_index, maps, kind, function_operands)?;
+            walk_condition_operand(low, list_index, maps, kind, function_operands)?;
+            walk_condition_operand(high, list_index, maps, kind, function_operands)?;
             validate_ordering_operand_types(expr, maps).map_err(|e| with_kind(e, kind))
         }
         Expr::In { operand, list } => {
-            walk_condition_operand(operand, list_index, maps, kind)?;
+            walk_condition_operand(operand, list_index, maps, kind, function_operands)?;
             for item in list {
-                walk_condition_operand(item, list_index, maps, kind)?;
+                walk_condition_operand(item, list_index, maps, kind, function_operands)?;
             }
             Ok(())
         }
@@ -105,18 +113,21 @@ fn walk_condition(
 }
 
 /// A node in operand position: a side of a comparison, a BETWEEN bound, an
-/// IN member, or a function operand.
+/// IN member, or a function operand. With `function_operands`, a call other
+/// than `size` is checked as a condition (see [`validate_condition_semantics`]).
 fn walk_condition_operand(
     expr: &Expr,
     list_index: Option<&str>,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
+    function_operands: bool,
 ) -> Result<(), DynamoDbError> {
     match expr {
         Expr::Path(path) => check_path_refs(path, list_index, maps, kind),
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Function { name, args } => {
-            walk_condition_function(name, args, list_index, maps, kind, true)
+            let operand_position = !function_operands || name == "size";
+            walk_condition_function(name, args, list_index, maps, kind, operand_position)
         }
         _ => Ok(()),
     }
@@ -169,9 +180,59 @@ fn walk_condition_function(
     operand_position: bool,
 ) -> Result<(), DynamoDbError> {
     for arg in args {
-        walk_condition_operand(arg, list_index, maps, kind)?;
+        walk_condition_operand(arg, list_index, maps, kind, false)?;
     }
     check_condition_call_name(name, operand_position, kind)?;
+    check_call_operands(
+        name,
+        args,
+        kind,
+        |arg| matches!(arg, Expr::Path(_)),
+        |arg| match arg {
+            Expr::Placeholder(p) => maps.values.get(p),
+            _ => None,
+        },
+        Some(&|arg| operand_code(arg, maps)),
+        Some(&|first, second| distinct_first_operand(name, first, [second], maps, kind)),
+    )
+}
+
+/// The checks on the operands of a condition function call: the operand
+/// count, the document path of `attribute_exists` and `attribute_not_exists`,
+/// a repeated first operand, the operand types of `begins_with` and
+/// `attribute_type`, and the type name `attribute_type` takes. `is_path`
+/// tells whether an operand is a document path, and `value` gives the value
+/// of an operand that has one.
+///
+/// `known_type` gives the type of an operand whose type is known before the
+/// item is read (see `operand_code`). With it, `begins_with` refuses the
+/// first such operand that is not S or B, the first operand first, and
+/// `attribute_type` refuses a second operand that has no value (measured
+/// 2026-12-12 in a `ConditionExpression` and a `FilterExpression`). Without
+/// it, only the value of the second operand is checked for its type. The
+/// `PartiQL` parser makes the checks without it on a call taken as an operand
+/// or a `begins_with` or `attribute_type` predicate (see
+/// `Parser::refuse_repeated_first_operand`). So the parse keeps a repeat
+/// written after `begins_with(1, c)`, where the service refuses the number
+/// first (#2164). The semantic pass of the condition a statement is
+/// translated into makes the checks with it.
+///
+/// `distinct_first` refuses the first operand of a function of two operands
+/// when the second operand repeats it (see `distinct_first_operand`). The
+/// semantic pass gives it. The `PartiQL` parser gives `None`, because a fault
+/// found here is a fault of the call there, which `ExecuteStatement` leaves to
+/// the semantic pass after the table lookup (see `Parser::call_fault`). The
+/// parser keeps a repeat with its own check, which refuses it before the
+/// table lookup (see `Parser::refuse_repeated_first_operand`).
+pub(crate) fn check_call_operands<'a, T>(
+    name: &str,
+    args: &'a [T],
+    kind: ExpressionKind,
+    is_path: impl Fn(&T) -> bool,
+    value: impl Fn(&'a T) -> Option<&'a AttributeValue>,
+    known_type: Option<&dyn Fn(&'a T) -> Option<&'static str>>,
+    distinct_first: Option<&dyn Fn(&'a T, &'a T) -> Result<(), DynamoDbError>>,
+) -> Result<(), DynamoDbError> {
     let expected = match name {
         "attribute_exists" | "attribute_not_exists" | "size" => 1,
         _ => 2,
@@ -179,47 +240,48 @@ fn walk_condition_function(
     if args.len() != expected {
         return Err(operand_count_err(kind, name, args.len()));
     }
-    if matches!(name, "attribute_exists" | "attribute_not_exists")
-        && !matches!(args[0], Expr::Path(_))
-    {
+    if matches!(name, "attribute_exists" | "attribute_not_exists") && !is_path(&args[0]) {
         return Err(requires_document_path(kind, name));
     }
-    if expected == 2 {
-        distinct_first_operand(name, &args[0], &args[1..], maps, kind)?;
-    }
-    if name == "begins_with"
-        && let Some(code) = args
-            .iter()
-            .filter_map(|arg| operand_code(arg, maps))
-            .find(|code| !matches!(*code, "S" | "B"))
+    if expected == 2
+        && let Some(distinct_first) = distinct_first
     {
-        return Err(operand_type_err(kind, name, code));
+        distinct_first(&args[0], &args[1])?;
     }
-    if name == "attribute_type" && !matches!(args[1], Expr::Placeholder(_)) {
-        let code = operand_code(&args[1], maps).unwrap_or(ANY_TYPE);
-        return Err(operand_type_err(kind, name, code));
-    }
-    if name == "attribute_type"
-        && let Expr::Placeholder(p) = &args[1]
-        && let Some(val) = maps.values.get(p)
-    {
-        match val {
-            AttributeValue::S(type_name) => {
-                const VALID: [&str; 10] =
-                    ["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"];
-                if !VALID.contains(&type_name.as_str()) {
-                    return Err(validation(
-                        kind,
-                        &format!(
-                            "Invalid attribute type name found; type: {type_name}, valid types: {{S,SS,N,NS,B,BS,BOOL,NULL,L,M}}"
-                        ),
-                    ));
-                }
-            }
-            other => return Err(operand_type_err(kind, name, attribute_type_code(other))),
+    if let Some(known_type) = known_type {
+        if name == "begins_with"
+            && let Some(code) = args
+                .iter()
+                .filter_map(known_type)
+                .find(|code| !matches!(*code, "S" | "B"))
+        {
+            return Err(operand_type_err(kind, name, code));
+        }
+        if name == "attribute_type" && value(&args[1]).is_none() {
+            let code = known_type(&args[1]).unwrap_or(ANY_TYPE);
+            return Err(operand_type_err(kind, name, code));
         }
     }
-    Ok(())
+    match (name, args.get(1).and_then(value)) {
+        ("begins_with", Some(AttributeValue::S(_) | AttributeValue::B(_))) => Ok(()),
+        ("attribute_type", Some(AttributeValue::S(type_name))) => {
+            const VALID: [&str; 10] = ["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"];
+            if VALID.contains(&type_name.as_str()) {
+                Ok(())
+            } else {
+                Err(validation(
+                    kind,
+                    &format!(
+                        "Invalid attribute type name found; type: {type_name}, valid types: {{S,SS,N,NS,B,BS,BOOL,NULL,L,M}}"
+                    ),
+                ))
+            }
+        }
+        ("begins_with" | "attribute_type", Some(other)) => {
+            Err(operand_type_err(kind, name, attribute_type_code(other)))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The type code of an operand whose type is known before the item is read:

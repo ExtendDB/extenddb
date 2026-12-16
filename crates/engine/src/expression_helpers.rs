@@ -233,7 +233,13 @@ pub fn parse_condition_checked(
     empty::refuse_empty_expression(Some(expr), kind)?;
     let (parsed, list_index) = parse_condition_expr_with(expr, limits, include_length)
         .map_err(|e| prefix_expression_error(e, kind))?;
-    validate_condition_semantics(&parsed, list_index.as_deref(), maps, kind)?;
+    validate_condition_semantics(
+        &parsed,
+        list_index.as_deref(),
+        maps,
+        kind,
+        limits.condition_function_operands,
+    )?;
     Ok(parsed)
 }
 
@@ -424,6 +430,7 @@ pub fn parse_key_condition_expr(
                         list_index_out_of_range(&tokens),
                         maps,
                         ExpressionKind::KeyCondition,
+                        limits.condition_function_operands,
                     )?;
                     return Err(count);
                 }

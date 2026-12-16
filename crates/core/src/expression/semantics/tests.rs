@@ -53,10 +53,22 @@ fn update_err(expr: &str, m: &ExpressionMaps) -> String {
 }
 
 fn condition_err(expr: &str, m: &ExpressionMaps) -> String {
+    statement_condition_err(expr, m, false)
+}
+
+/// [`condition_err`], with the condition functions taken as operands when
+/// `function_operands` is set, as for a `PartiQL` statement.
+fn statement_condition_err(expr: &str, m: &ExpressionMaps, function_operands: bool) -> String {
     let tokens = tokenize(expr).unwrap();
     let parsed = parse_condition(&tokens).unwrap();
     let list_index = list_index_out_of_range(&tokens);
-    match validate_condition_semantics(&parsed, list_index, m, ExpressionKind::Condition) {
+    match validate_condition_semantics(
+        &parsed,
+        list_index,
+        m,
+        ExpressionKind::Condition,
+        function_operands,
+    ) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,
         Err(other) => panic!("unexpected {other:?}"),
@@ -465,6 +477,53 @@ fn condition_function_names_and_positions() {
         condition_err("size(pk) > :n AND attribute_exists(pk)", &m),
         "OK"
     );
+}
+
+/// `ExecuteStatement` on 2026-12-12: a condition function other than `size` is
+/// a BOOL operand of a comparison, BETWEEN or IN, and its call gets the
+/// checks of a condition first.
+#[test]
+fn condition_functions_as_statement_operands() {
+    let m = maps(&[], &[(":v", s()), (":n", n())]);
+    let bool_operand = |op: &str| {
+        format!(
+            "{C}Incorrect operand type for operator or function; operator or function: {op}, operand type: BOOL"
+        )
+    };
+    for (expr, expected) in [
+        ("pk = attribute_exists(a)", "OK".to_owned()),
+        (
+            "pk <> begins_with(a, :v) OR b IN (contains(a, :v), :v)",
+            "OK".to_owned(),
+        ),
+        ("pk = size(a)", "OK".to_owned()),
+        ("pk < attribute_exists(a)", bool_operand("<")),
+        ("pk >= begins_with(a, :v)", bool_operand(">=")),
+        (
+            "n BETWEEN attribute_not_exists(a) AND :n",
+            bool_operand("BETWEEN"),
+        ),
+        (
+            "pk < attribute_exists(a, b)",
+            format!(
+                "{C}Incorrect number of operands for operator or function; operator or function: attribute_exists, number of operands: 2"
+            ),
+        ),
+        (
+            "pk = attribute_exists(:v)",
+            format!(
+                "{C}Operator or function requires a document path; operator or function: attribute_exists"
+            ),
+        ),
+        (
+            "pk = begins_with(a, :n)",
+            format!(
+                "{C}Incorrect operand type for operator or function; operator or function: begins_with, operand type: N"
+            ),
+        ),
+    ] {
+        assert_eq!(statement_condition_err(expr, &m, true), expected, "{expr}");
+    }
 }
 
 #[test]
