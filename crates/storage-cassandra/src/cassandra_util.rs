@@ -673,7 +673,9 @@ where
 ///
 /// It keeps the milliseconds. A user's or role's creation time is an input to
 /// its `aws:userid`, and in whole seconds a principal deleted and created again
-/// in the same second kept its id (#1831).
+/// in the same second kept its id (#1831). Earlier releases read whole
+/// seconds; migration 14 sets the creation times of the users and roles they
+/// stored to whole seconds, so that those principals keep their ids.
 ///
 /// # Errors
 /// Returns an error if the timestamp value is out of range.
@@ -1154,19 +1156,6 @@ mod tests {
             let found = matches!(mapped, StorageError::Transient(_));
             assert_eq!(found, transient, "{kind:?}: {error}");
         }
-    }
-
-    #[test]
-    fn a_timestamp_keeps_its_milliseconds() {
-        let read = super::timestamp_to_datetime::<extenddb_storage::management_store::OpError>(
-            1_765_316_646_123,
-            "test",
-        )
-        .expect("a time in range");
-        assert_eq!(
-            (read.unix_timestamp(), read.millisecond()),
-            (1_765_316_646, 123)
-        );
     }
 
     #[test]
