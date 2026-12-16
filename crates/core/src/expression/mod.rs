@@ -45,7 +45,10 @@ pub use key_paths::{
     refuse_read_path_into_key, refuse_statement_path_into_key, refuse_write_path_into_key,
     update_operand_paths, update_paths,
 };
-pub use kind::{ExpressionKind, check_expression_size, check_expression_size_with};
+pub use kind::{
+    ExpressionKind, check_expression_size, check_expression_size_with,
+    check_expression_values_size, check_resolved_expression_size,
+};
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
 pub use parser::{
     ConditionFault, parse_condition, parse_condition_classified, parse_condition_from,
@@ -69,6 +72,7 @@ pub use search_condition::{
     SearchCondition, search_condition_name_refs, validate_conditions_against_search_schema,
     validate_search_condition_expression,
 };
+pub(crate) use semantics::check_call_operands;
 pub use semantics::{validate_condition_semantics, validate_update_semantics};
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;
@@ -78,8 +82,8 @@ pub use update_parser::{
 
 /// The refusal of a first operand that is repeated among the other operands
 /// of an operator or function, naming the operator (or function) and the
-/// printed first operand. The one text for the search filters, the
-/// `contains` condition function and the PartiQL parser.
+/// printed first operand. The one text for the search filters, the condition
+/// and filter expressions and the `PartiQL` parser.
 pub(crate) fn distinct_first_operand_text(operator: &str, first_operand: &str) -> String {
     format!(
         "The first operand must be distinct from the remaining operands for this \

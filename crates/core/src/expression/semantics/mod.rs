@@ -48,7 +48,17 @@
 //!   operand of `attribute_type` is a `:value` string naming a type (a `size`
 //!   call is refused as a number, a document path with the list of every type);
 //! - a comparison or `BETWEEN` with an ordering operator: a placeholder
-//!   operand is a string, number, or binary.
+//!   operand is a string, number, or binary;
+//! - a `BETWEEN` with two value bounds, after the operand types: the bounds
+//!   are of one type and the lower bound is not above the upper bound
+//!   (measured 2026-12-14: `score BETWEEN :hi AND :lo AND a = a` reports the
+//!   bounds).
+//!
+//! A comparison, `BETWEEN` or `IN` after the operand types, and
+//! `begins_with`, `contains` or `attribute_type` after the operand count,
+//! refuse a first operand that is a document path repeated among the other
+//! operands once each `#name` is resolved (`a = a`, `#one = #two`, measured
+//! 2026-12-12).
 
 use super::kind::ExpressionKind;
 use crate::error::DynamoDbError;
@@ -127,6 +137,7 @@ mod refs;
 mod tests;
 mod update_rules;
 
+pub(crate) use condition_rules::check_call_operands;
 pub use condition_rules::validate_condition_semantics;
 pub(crate) use refs::check_path_refs;
 pub use update_rules::validate_update_semantics;

@@ -429,6 +429,17 @@ fn first_key<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
     })
 }
 
+/// Whether a call other than `size` that a condition tests as an operand
+/// holds a key attribute as an argument (see `plan::call_operand_names_key`).
+pub(super) fn call_operand_names_key(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
+    leaves(expr).into_iter().any(|leaf| match leaf {
+        Leaf::Operand(op @ Operand::Function(name, _)) => {
+            name != "size" && operand_key(op, keys).is_some()
+        }
+        _ => false,
+    })
+}
+
 /// The first key attribute an operand is or holds as a function's argument.
 fn operand_key<'a>(op: &'a Operand, keys: KeyNames<'_>) -> Option<&'a str> {
     match op {
