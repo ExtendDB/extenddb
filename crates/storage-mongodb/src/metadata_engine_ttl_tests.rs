@@ -404,3 +404,6 @@ fn pk_of(document: &Document) -> String {
 
 #[path = "metadata_engine_ttl_window_tests.rs"]
 mod window_tests;
+
+#[path = "metadata_engine_ttl_window_load_tests.rs"]
+mod window_load_tests;
