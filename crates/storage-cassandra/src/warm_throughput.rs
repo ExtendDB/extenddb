@@ -10,7 +10,7 @@
 //! storage. See `extenddb_core::types::WarmThroughputRecord`.
 
 use cdrs_tokio::types::IntoRustByName;
-use extenddb_core::types::WarmThroughput;
+use extenddb_core::types::{ProvisionedThroughput, WarmThroughput};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{warm_throughput_record_for_update, warm_throughput_record_json};
 
@@ -62,35 +62,41 @@ impl CassandraEngine {
     }
 
     /// The JSON an `UpdateTable` stores in `tables.warm_throughput`: the
-    /// request merged over the current record, with the record as read. With
-    /// `capacity_change` (the request sets `ProvisionedThroughput`), `spec` is
-    /// the engine's pair for it, which reads ACTIVE at once.
+    /// request merged over the current record of table `table_id`, with the
+    /// record as read. `units` is the request's `ProvisionedThroughput`
+    /// (`warm_throughput_record_for_update`). `TableNotFound` when the row is
+    /// gone or holds a table created again under the same name.
     pub(crate) async fn merged_table_warm_throughput(
         &self,
         account_id: &str,
         table_name: &str,
+        table_id: &str,
         spec: &WarmThroughput,
-        capacity_change: bool,
+        units: Option<&ProvisionedThroughput>,
     ) -> Result<WarmMerge, StorageError> {
         let catalog_ks = self.catalog_keyspace();
         let row = query_optional::<StorageError>(
             &self.session,
             &format!(
-                "SELECT warm_throughput FROM {catalog_ks}.tables \
+                "SELECT table_id, warm_throughput FROM {catalog_ks}.tables \
                  WHERE account_id = ? AND table_name = ?"
             ),
             cdrs_tokio::query_values!(account_id, table_name),
             "update_table warm throughput",
         )
         .await?
+        .filter(|row| {
+            let id: Option<String> = row.get_by_name("table_id").ok().flatten();
+            id.as_deref() == Some(table_id)
+        })
         .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
         let existing: Option<String> = row.get_by_name("warm_throughput").ok().flatten();
-        let delay = if capacity_change {
-            0.0
-        } else {
-            self.control_plane_delay_secs().await
-        };
-        let record = warm_throughput_record_for_update(existing.as_deref(), spec, delay);
+        let record = warm_throughput_record_for_update(
+            existing.as_deref(),
+            spec,
+            self.control_plane_delay_secs().await,
+            units,
+        );
         Ok(WarmMerge {
             merged: warm_throughput_record_json(&record)?,
             read: existing,
@@ -128,6 +134,7 @@ impl CassandraEngine {
             existing.as_deref(),
             spec,
             self.control_plane_delay_secs().await,
+            None,
         );
         Ok(WarmMerge {
             merged: warm_throughput_record_json(&record)?,

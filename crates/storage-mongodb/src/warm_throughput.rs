@@ -10,7 +10,8 @@
 
 use bson::{Bson, Document, doc};
 use extenddb_core::types::{
-    UpdateTableInput, WarmThroughput, WarmThroughputRecord, epoch_seconds_now,
+    ProvisionedThroughput, UpdateTableInput, WarmThroughput, WarmThroughputRecord,
+    epoch_seconds_now,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::warm_throughput_record_for_create;
@@ -70,11 +71,13 @@ const MERGE_ATTEMPTS: usize = 32;
 /// conditional on the field still holding what was read; when another
 /// `UpdateTable` wrote it first, the document is read again and the merge
 /// retried, so two requests that set different sides both keep their side.
+/// `units` is the request's `ProvisionedThroughput` (see
+/// `WarmThroughputRecord::apply_update`).
 async fn merge_warm_throughput(
     coll: &Collection<Document>,
     filter: &Document,
     mut current: Bson,
-    spec: &WarmThroughput,
+    (spec, units): (&WarmThroughput, Option<&ProvisionedThroughput>),
     (updating_until, now): (f64, f64),
     not_found: impl Fn() -> StorageError,
 ) -> Result<(), StorageError> {
@@ -82,6 +85,7 @@ async fn merge_warm_throughput(
         let record = WarmThroughputRecord::apply_update(
             warm_record_from_bson(Some(&current)),
             spec,
+            units,
             updating_until,
             now,
         );
@@ -143,12 +147,6 @@ impl MongoEngine {
             .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
 
         if let Some(spec) = &input.warm_throughput {
-            // The engine's pair for a capacity change reads ACTIVE at once.
-            let until = if input.provisioned_throughput.is_some() {
-                now
-            } else {
-                updating_until
-            };
             merge_warm_throughput(
                 &tables_coll,
                 &table_filter,
@@ -156,8 +154,8 @@ impl MongoEngine {
                     .get("warm_throughput")
                     .cloned()
                     .unwrap_or(Bson::Null),
-                spec,
-                (until, now),
+                (spec, input.provisioned_throughput.as_ref()),
+                (updating_until, now),
                 || StorageError::TableNotFound(input.table_name.clone()),
             )
             .await?;
@@ -187,7 +185,7 @@ impl MongoEngine {
                     .get("warm_throughput")
                     .cloned()
                     .unwrap_or(Bson::Null),
-                spec,
+                (spec, None),
                 (updating_until, now),
                 || StorageError::IndexNotFound(index_name.clone()),
             )
@@ -209,6 +207,7 @@ mod tests {
             previous_read_units_per_second: Some(12_000),
             previous_write_units_per_second: None,
             updating_until: 1.5,
+            capacity_change: false,
         };
         let doc = doc! { "warm_throughput": warm_record_bson(Some(&record)).expect("bson") };
         assert_eq!(warm_record_from_doc(&doc), Some(record));

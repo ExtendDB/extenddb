@@ -94,6 +94,7 @@ fn the_previous_pair_is_reported_and_compared_while_updating() {
             read_units_per_second: Some(24_000),
             write_units_per_second: Some(8_000),
         },
+        None,
         10.0,
         0.0,
     );
@@ -118,6 +119,7 @@ fn the_previous_pair_is_reported_and_compared_while_updating() {
             read_units_per_second: Some(12_000),
             write_units_per_second: Some(4_000),
         },
+        None,
         15.0,
         5.0,
     );
@@ -131,6 +133,7 @@ fn the_previous_pair_is_reported_and_compared_while_updating() {
             read_units_per_second: Some(12_000),
             write_units_per_second: Some(9_000),
         },
+        None,
         15.0,
         5.0,
     );
@@ -142,6 +145,7 @@ fn the_previous_pair_is_reported_and_compared_while_updating() {
             read_units_per_second: Some(24_000),
             write_units_per_second: Some(8_000),
         },
+        None,
         20.0,
         11.0,
     );
@@ -227,6 +231,7 @@ fn an_update_replaces_only_the_sides_it_names() {
         previous_read_units_per_second: None,
         previous_write_units_per_second: None,
         updating_until: 5.0,
+        capacity_change: false,
     };
     let updated = WarmThroughputRecord::apply_update(
         Some(existing),
@@ -234,6 +239,7 @@ fn an_update_replaces_only_the_sides_it_names() {
             read_units_per_second: Some(200),
             write_units_per_second: None,
         },
+        None,
         9.0,
         6.0,
     );
@@ -245,6 +251,7 @@ fn an_update_replaces_only_the_sides_it_names() {
             previous_read_units_per_second: Some(100),
             previous_write_units_per_second: Some(50),
             updating_until: 9.0,
+            capacity_change: false,
         }
     );
     // No stored record: the unnamed side stays unset and reports the default.
@@ -254,6 +261,7 @@ fn an_update_replaces_only_the_sides_it_names() {
             read_units_per_second: None,
             write_units_per_second: Some(8_000),
         },
+        None,
         9.0,
         6.0,
     );
@@ -270,6 +278,7 @@ fn the_record_round_trips_through_json() {
         previous_read_units_per_second: Some(3),
         previous_write_units_per_second: None,
         updating_until: 1.5,
+        capacity_change: false,
     };
     let text = serde_json::to_string(&record).expect("serialises");
     assert_eq!(
@@ -342,12 +351,151 @@ fn an_empty_update_keeps_the_values_and_restarts_the_window() {
             read_units_per_second: Some(24_000),
             write_units_per_second: Some(8_000),
         },
+        None,
         1.0,
         0.0,
     );
-    let empty =
-        WarmThroughputRecord::apply_update(Some(settled), &WarmThroughput::default(), 12.0, 2.0);
+    let empty = WarmThroughputRecord::apply_update(
+        Some(settled),
+        &WarmThroughput::default(),
+        None,
+        12.0,
+        2.0,
+    );
     assert_eq!(empty.effective(on_demand()), (24_000, 8_000));
     assert_eq!(empty.reported(on_demand(), 3.0), (24_000, 8_000));
     assert!(empty.is_updating_at(3.0));
+}
+
+/// Measured in us-east-1 on 2026-12-16 (5/7 tables). A capacity change
+/// reports the pair from before it with `ACTIVE` until the window ends, a
+/// `WarmThroughput` request inside that window is answered with that pair
+/// `UPDATING`, and a capacity change inside a `WarmThroughput` window leaves
+/// that window as it is. Each row: the stored record, the step at t=1 (window
+/// to 11), the description at t=2 and once settled.
+#[test]
+fn a_capacity_change_reports_the_previous_pair_active_until_its_window_ends() {
+    let provisioned = |read, write| WarmThroughputDefaults::for_billing(false, read, write);
+    let pair = |read, write| WarmThroughput {
+        read_units_per_second: Some(read),
+        write_units_per_second: Some(write),
+    };
+    let units = |read, write| crate::types::ProvisionedThroughput {
+        read_capacity_units: read,
+        write_capacity_units: write,
+    };
+    let seen = |r: &WarmThroughputRecord, defaults, now| {
+        let d = r.describe(defaults, now);
+        (
+            d.read_units_per_second.expect("read"),
+            d.write_units_per_second.expect("write"),
+            d.status,
+        )
+    };
+    let capacity = |existing, before, (read, write)| {
+        WarmThroughputRecord::apply_update(existing, &before, Some(&units(read, write)), 11.0, 1.0)
+    };
+    let warm_window = Some(WarmThroughputRecord::apply_update(
+        None,
+        &pair(5, 7),
+        None,
+        5.0,
+        0.0,
+    ));
+    let raised = capacity(None, pair(5, 7), (25, 30));
+    let warm = |read| {
+        WarmThroughputRecord::apply_update(
+            Some(raised),
+            &WarmThroughput {
+                read_units_per_second: Some(read),
+                write_units_per_second: None,
+            },
+            None,
+            12.0,
+            1.5,
+        )
+    };
+    use WarmThroughputStatus::{Active, Updating};
+    for (row, record, units_after, during, settled) in [
+        (
+            "raise, never set",
+            raised,
+            (25, 30),
+            (5, 7, Active),
+            (25, 30),
+        ),
+        (
+            "decrease, never set",
+            capacity(None, pair(5, 7), (4, 6)),
+            (4, 6),
+            (5, 7, Active),
+            (5, 7),
+        ),
+        (
+            "a record below the units of an earlier release",
+            capacity(
+                Some(WarmThroughputRecord::from_request(&pair(30, 35), 0.0)),
+                pair(40, 35),
+                (4, 6),
+            ),
+            (4, 6),
+            (40, 35, Active),
+            (40, 35),
+        ),
+        (
+            "WarmThroughput read 5 inside it",
+            warm(5),
+            (25, 30),
+            (5, 7, Updating),
+            (25, 30),
+        ),
+        (
+            "WarmThroughput read 26 inside it",
+            warm(26),
+            (25, 30),
+            (5, 7, Updating),
+            (26, 30),
+        ),
+        (
+            "a decrease inside a WarmThroughput window",
+            capacity(warm_window, pair(5, 7), (4, 6)),
+            (4, 6),
+            (5, 7, Updating),
+            (5, 7),
+        ),
+        (
+            "a raise inside a WarmThroughput window",
+            capacity(warm_window, pair(5, 7), (25, 30)),
+            (25, 30),
+            (5, 7, Updating),
+            (25, 30),
+        ),
+    ] {
+        let defaults = provisioned(units_after.0, units_after.1);
+        assert_eq!(seen(&record, defaults, 2.0), during, "{row}");
+        assert_eq!(
+            seen(&record, defaults, 20.0),
+            (settled.0, settled.1, Active),
+            "{row}"
+        );
+        assert_eq!(
+            record.reported(defaults, 2.0),
+            (during.0, during.1),
+            "{row}"
+        );
+    }
+    // The warm window keeps its own deadline.
+    assert_eq!(
+        capacity(warm_window, pair(5, 7), (25, 30)).updating_until,
+        5.0
+    );
+    // The field is written only when set, and a record without it reads false.
+    let text = serde_json::to_string(&raised).expect("serialises");
+    assert!(text.contains("\"CapacityChange\":true"), "{text}");
+    assert_eq!(
+        serde_json::from_str::<WarmThroughputRecord>(&text).expect("parses"),
+        raised
+    );
+    let warm_text = serde_json::to_string(&warm(5)).expect("serialises");
+    assert!(!warm_text.contains("CapacityChange"), "{warm_text}");
 }

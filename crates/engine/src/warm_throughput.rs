@@ -138,8 +138,9 @@ pub(crate) fn on_demand_switch_warm_throughput(
 }
 
 /// The `WarmThroughput` an `UpdateTable` that sets the table's
-/// `ProvisionedThroughput` stores with the new units, or `None` when the table
-/// is on-demand after the request.
+/// `ProvisionedThroughput` stores with the new units: each side of what the
+/// table reports now, at least its current units. `None` when the request
+/// sets no units or the table is on-demand after it.
 ///
 /// Measured against `DynamoDB` in us-east-1 on 2026-12-16: each side of a
 /// provisioned table's warm throughput rises with its units and stays when the
@@ -147,28 +148,31 @@ pub(crate) fn on_demand_switch_warm_throughput(
 /// after a decrease to 4/6; a change to 40/2 then reports 40/30. A 5/7 table
 /// lowered to 4/6 reports 5/7. A table created with 30/35 reports 40/35 after
 /// a change to 40/10, and a later `WarmThroughput` of 35 read units is refused
-/// as a decrease. Each side becomes the larger of what the table reports now
-/// and the new units, and every change stores both sides.
+/// as a decrease. Until the table is `ACTIVE` the service reports the pair
+/// from before the change with `Status: ACTIVE`, and checks a `WarmThroughput`
+/// request against it.
 ///
-/// Because every change stores, a raise and a decrease sent at one moment
-/// both reach the backend's merge, which keeps the larger of the stored and
-/// the requested side, so the raise stays in either order. The backends store
-/// this record with no `UPDATING` window, so the member reads the kept values
-/// `ACTIVE` at once. The service reports the previous values with `Status:
-/// ACTIVE` until the table is `ACTIVE`. The client cannot send
-/// `WarmThroughput` beside `ProvisionedThroughput` (the only-operation rule
-/// refuses it), so a request reaching a backend with both carries these
-/// values.
+/// The backends store this pair through `WarmThroughputRecord::apply_update`
+/// with the new units: each side becomes the largest of the stored side, this
+/// pair and the new units, and the record reports this pair `ACTIVE` until
+/// its window ends. The current units are in the pair because an earlier
+/// release did not raise a stored record with the units, so a table it
+/// changed can store less than its units. Every change stores, so a raise and
+/// a decrease sent at one moment both reach the backend's merge, and the
+/// raise stays in either order. The client cannot send `WarmThroughput`
+/// beside `ProvisionedThroughput` (the only-operation rule refuses it), so a
+/// request reaching a backend with both carries this pair.
 #[must_use]
 pub(crate) fn provisioned_change_warm_throughput(
     input: &UpdateTableInput,
     existing: &TableDescription,
 ) -> Option<WarmThroughput> {
-    let units = input.provisioned_throughput.as_ref()?;
+    input.provisioned_throughput.as_ref()?;
     if crate::gsi_updates::pay_per_request_after(input, existing.billing_mode_summary.as_ref()) {
         return None;
     }
     let (_, now) = current_table_values(existing);
+    let units = &existing.provisioned_throughput;
     Some(WarmThroughput {
         read_units_per_second: Some(now.0.max(units.read_capacity_units)),
         write_units_per_second: Some(now.1.max(units.write_capacity_units)),
@@ -303,6 +307,7 @@ mod tests {
             previous_read_units_per_second: None,
             previous_write_units_per_second: None,
             updating_until: 0.0,
+            capacity_change: false,
         }));
         validate_warm_throughput_updates(
             &input(json!({"WarmThroughput": {"ReadUnitsPerSecond": 20000, "WriteUnitsPerSecond": 4000}})),
@@ -402,6 +407,7 @@ mod tests {
             previous_read_units_per_second: None,
             previous_write_units_per_second: None,
             updating_until: 0.0,
+            capacity_change: false,
         })
     }
 
@@ -476,8 +482,10 @@ mod tests {
         );
     }
 
-    /// Measured 2026-12-16: a capacity change stores, per side, the larger of
-    /// the reported warm throughput and the new units.
+    /// Measured 2026-12-16: a capacity change stores the pair the table
+    /// reports, at least its current units, and the backend's merge keeps each
+    /// side at the largest of the stored side, that pair and the new units.
+    /// Each row: the pair, then the value once the window ends.
     #[test]
     fn a_capacity_change_keeps_the_highest_warm_throughput() {
         let provisioned = |(read, write): (i64, i64), record| {
@@ -499,55 +507,67 @@ mod tests {
                 "raise, never set",
                 provisioned((5, 7), None),
                 change((25, 30), None),
-                Some((25, 30)),
+                Some(((5, 7), (25, 30))),
             ),
             (
                 "lower, never set",
                 provisioned((5, 7), None),
                 change((4, 6), None),
-                Some((5, 7)),
+                Some(((5, 7), (5, 7))),
             ),
             (
                 "lower below the stored pair",
                 provisioned((25, 30), stored(Some(25), Some(30))),
                 change((4, 6), None),
-                Some((25, 30)),
+                Some(((25, 30), (25, 30))),
             ),
             (
                 "40/2 over a stored 25/30",
                 provisioned((4, 6), stored(Some(25), Some(30))),
                 change((40, 2), None),
-                Some((40, 30)),
+                Some(((25, 30), (40, 30))),
             ),
             (
                 "40/10 over a created 30/35",
                 provisioned((5, 7), stored(Some(30), Some(35))),
                 change((40, 10), None),
-                Some((40, 35)),
+                Some(((30, 35), (40, 35))),
             ),
             (
                 "raise beside a read-only record",
                 provisioned((5, 5), stored(Some(100), None)),
                 change((10, 10), None),
-                Some((100, 10)),
+                Some(((100, 5), (100, 10))),
             ),
             (
                 "lower beside a read-only record",
                 provisioned((10, 10), stored(Some(100), None)),
                 change((5, 5), None),
-                Some((100, 10)),
+                Some(((100, 10), (100, 10))),
+            ),
+            (
+                "an earlier release raised 30/35 to 40/10, then 4/6",
+                provisioned((40, 10), stored(Some(30), Some(35))),
+                change((4, 6), None),
+                Some(((40, 35), (40, 35))),
+            ),
+            (
+                "an earlier release raised read 100 to 200/10, then 50/5",
+                provisioned((200, 10), stored(Some(100), None)),
+                change((50, 5), None),
+                Some(((200, 10), (200, 10))),
             ),
             (
                 "on-demand never set, to provisioned",
                 on_demand_table(None),
                 change((5, 5), Some("PROVISIONED")),
-                Some((12_000, 4_000)),
+                Some(((12_000, 4_000), (12_000, 4_000))),
             ),
             (
                 "on-demand with the stored minimum, to provisioned",
                 on_demand_table(stored(Some(12_000), Some(4_000))),
                 change((5, 5), Some("PROVISIONED")),
-                Some((12_000, 4_000)),
+                Some(((12_000, 4_000), (12_000, 4_000))),
             ),
             (
                 "units on an on-demand table",
@@ -562,11 +582,23 @@ mod tests {
                 None,
             ),
         ] {
-            assert_eq!(
-                pair(provisioned_change_warm_throughput(&request, &existing)),
-                expected,
-                "{row}"
-            );
+            let warm = provisioned_change_warm_throughput(&request, &existing);
+            let settled = warm.map(|w| {
+                let units = request.provisioned_throughput.as_ref().expect("units");
+                WarmThroughputRecord::apply_update(
+                    existing.warm_throughput_record,
+                    &w,
+                    Some(units),
+                    0.0,
+                    0.0,
+                )
+                .effective(WarmThroughputDefaults::for_billing(
+                    false,
+                    units.read_capacity_units,
+                    units.write_capacity_units,
+                ))
+            });
+            assert_eq!(pair(warm).zip(settled), expected, "{row}");
         }
     }
 
