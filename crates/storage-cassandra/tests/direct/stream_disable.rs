@@ -128,7 +128,7 @@ async fn disable_closes_every_shard_and_re_enable_creates_a_new_stream() {
         return;
     }
     let engine = setup_engine().await;
-    let account = crate::helpers::unique_test_account();
+    let (account, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account)
         .await
         .unwrap();
@@ -333,7 +333,7 @@ async fn overlapping_stream_changes_apply_in_one_order() {
         return;
     }
     let engine = setup_engine().await;
-    let account = crate::helpers::unique_test_account();
+    let (account, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account)
         .await
         .unwrap();
@@ -506,7 +506,7 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
         return;
     }
     let engine = setup_engine().await;
-    let account = crate::helpers::unique_test_account();
+    let (account, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account)
         .await
         .unwrap();

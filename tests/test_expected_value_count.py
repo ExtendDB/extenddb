@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Legacy ``Expected`` entries whose ``ComparisonOperator`` gets the wrong
-number of values, or both or neither of ``Value`` and ``AttributeValueList``.
+number of values, or both or neither of ``Value`` and ``AttributeValueList``,
+and entries with an ``AttributeValueList`` and no ``ComparisonOperator``.
 
 Amazon DynamoDB refuses them with a ``ValidationException`` whose text starts
 with ``1 validation error detected: `` on PutItem, UpdateItem and DeleteItem,
@@ -10,8 +11,10 @@ and leaves the item as it was. Measured in us-east-1 on 13 and 14 November
 2026 (EQ, NE, IN, BETWEEN, the two-entry request, and the entry with neither
 field), on 17 November 2026 (LE, LT, GE, GT, BEGINS_WITH, CONTAINS,
 NOT_CONTAINS, BETWEEN with three values, NULL and NOT_NULL with a value, and
-the entry with both fields) and on 13 December 2026 (NOT_NULL with a
-one-value list), each request sent twice.
+the entry with both fields), on 13 December 2026 (NOT_NULL with a
+one-value list) and on 16 December 2026 (an ``AttributeValueList`` with no
+``ComparisonOperator``, alone and beside ``Exists`` and ``Value``), each
+request sent twice.
 
 Dual-target against Amazon DynamoDB and extenddb.
 """
@@ -25,6 +28,7 @@ from conftest import scoped_table
 
 PREFIX = "1 validation error detected: One or more parameter values were invalid: "
 BOTH_MSG = PREFIX + "Value and AttributeValueList cannot be used together for Attribute: tested"
+ONLY_MSG = PREFIX + "AttributeValueList can only be used with a ComparisonOperator for Attribute: tested"
 NEITHER_MSG = (
     PREFIX + "Value or AttributeValueList must be used with ComparisonOperator: EQ "
     "for Attribute: tested"
@@ -40,8 +44,12 @@ def _count_msg(op: str) -> str:
     return f"{PREFIX}Invalid number of argument(s) for the {op} ComparisonOperator"
 
 
-def _entry(op: str, values: list | None = None, value: dict | None = None) -> dict:
-    entry: dict = {"ComparisonOperator": op}
+def _entry(
+    op: str | None, values: list | None = None, value: dict | None = None, exists: bool | None = None
+) -> dict:
+    entry: dict = {} if op is None else {"ComparisonOperator": op}
+    if exists is not None:
+        entry["Exists"] = exists
     if values is not None:
         entry["AttributeValueList"] = values
     if value is not None:
@@ -70,6 +78,15 @@ REFUSED_ROWS = [
     (_entry("EQ", [], value=READY), BOTH_MSG),
     (_entry("NOT_NULL", [READY], value=READY), BOTH_MSG),
     (_entry("EQ"), NEITHER_MSG),
+    (_entry(None, [READY]), ONLY_MSG),
+    (_entry(None, []), ONLY_MSG),
+    (_entry(None, [READY, {"N": "1"}]), ONLY_MSG),
+    (_entry(None, [READY], exists=True), ONLY_MSG),
+    (_entry(None, [READY], exists=False), ONLY_MSG),
+    (_entry(None, [READY], value=READY), BOTH_MSG),
+    (_entry(None, [], value=READY), BOTH_MSG),
+    (_entry(None, [READY], value=READY, exists=True), BOTH_MSG),
+    (_entry(None, [READY], value=READY, exists=False), BOTH_MSG),
 ]
 
 # Entries the service accepts; each condition holds for BASE_ITEM.
@@ -83,7 +100,9 @@ ACCEPTED_ROWS = [
 
 
 def _row_id(entry: dict) -> str:
-    parts = [entry["ComparisonOperator"]]
+    parts = [entry.get("ComparisonOperator", "no-operator")]
+    if "Exists" in entry:
+        parts.append(f"exists-{entry['Exists']}".lower())
     if "AttributeValueList" in entry:
         parts.append(f"list{len(entry['AttributeValueList'])}")
     if "Value" in entry:

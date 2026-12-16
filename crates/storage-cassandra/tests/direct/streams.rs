@@ -22,16 +22,22 @@ pub(crate) fn capture(view_type: StreamViewType) -> StreamCapture {
 }
 
 /// Create a table with streams enabled in a new account and return its
-/// key_info + stream_label.
+/// key_info + stream_label, and the guard that drops the account's keyspace.
 pub(crate) async fn setup_stream_table(
     engine: &CassandraEngine,
     table_name: &str,
-) -> (extenddb_core::types::TableKeyInfo, String) {
-    let account_id = crate::helpers::unique_test_account();
+) -> (
+    extenddb_core::types::TableKeyInfo,
+    String,
+    crate::helpers::DropKeyspacesOnDrop,
+) {
+    let (account_id, dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(engine, &account_id)
         .await
         .unwrap();
-    setup_stream_table_in(engine, &account_id, table_name, false).await
+    let (key_info, stream_label) =
+        setup_stream_table_in(engine, &account_id, table_name, false).await;
+    (key_info, stream_label, dropped)
 }
 
 /// Create a table with streams enabled in `account_id`, keyed on `id` and, when
@@ -466,7 +472,7 @@ async fn test_validate_shard_ok() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "ValidateShardOk").await;
+    let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "ValidateShardOk").await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -499,7 +505,7 @@ async fn test_validate_shard_wrong_arn_fails() {
     use extenddb_storage::error::StorageError;
 
     let engine = setup_engine().await;
-    let (key_info, _) = setup_stream_table(&engine, "ValidateShardBadArn").await;
+    let (key_info, _, _dropped) = setup_stream_table(&engine, "ValidateShardBadArn").await;
     let bad_arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -523,7 +529,7 @@ async fn test_latest_sequence_number_empty_shard() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, _) = setup_stream_table(&engine, "LatestSeqEmpty").await;
+    let (key_info, _, _dropped) = setup_stream_table(&engine, "LatestSeqEmpty").await;
     let shard_id = shard_for("any-pk", &key_info.table_id);
 
     let seq = engine.latest_sequence_number(&shard_id).await.unwrap();
@@ -538,7 +544,7 @@ async fn test_latest_sequence_number_after_write() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, _) = setup_stream_table(&engine, "LatestSeqAfterWrite").await;
+    let (key_info, _, _dropped) = setup_stream_table(&engine, "LatestSeqAfterWrite").await;
 
     let mut item = BTreeMap::new();
     item.insert("id".to_string(), AttributeValue::S("pk-seq".to_string()));
@@ -568,7 +574,7 @@ async fn test_get_stream_records_returns_written_records() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "GetStreamRecords").await;
+    let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "GetStreamRecords").await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -620,7 +626,8 @@ async fn test_get_stream_records_after_sequence_paginates() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "GetStreamRecordsPaginate").await;
+    let (key_info, stream_label, _dropped) =
+        setup_stream_table(&engine, "GetStreamRecordsPaginate").await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -690,7 +697,7 @@ async fn test_describe_stream_returns_shards() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "DescribeStream").await;
+    let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "DescribeStream").await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -724,7 +731,7 @@ async fn test_list_streams_includes_stream_enabled_table() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "ListStreams").await;
+    let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "ListStreams").await;
     let expected_arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,

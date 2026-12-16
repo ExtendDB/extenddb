@@ -217,7 +217,7 @@ async fn a_reader_does_not_pass_a_number_whose_record_is_not_stored() {
         ),
     ];
     let engine = setup_engine().await;
-    let account_id = crate::helpers::unique_test_account();
+    let (account_id, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account_id)
         .await
         .unwrap();
