@@ -120,7 +120,7 @@ fn several_hosts_keep_every_host() {
 }
 
 /// The user information is read as before: the password is hidden whole,
-/// a user with no password and an `@` or `:` in the options are kept.
+/// and a user with no password and a `:` in the options are kept.
 #[test]
 fn the_user_information_is_read_as_before() {
     for (uri, shown) in [
@@ -129,8 +129,8 @@ fn the_user_information_is_read_as_before() {
             "mongodb://alice:***@host:27017/db?replicaSet=rs0",
         ),
         (
-            "mongodb://alice:secret@host/?appName=x:y@z",
-            "mongodb://alice:***@host/?appName=x:y@z",
+            "mongodb://alice:secret@host/?appName=x:y",
+            "mongodb://alice:***@host/?appName=x:y",
         ),
         ("mongodb://alice@host:27017/", "mongodb://alice@host:27017/"),
         ("mongodb://:secret@host/", "mongodb://:***@host/"),
@@ -146,87 +146,87 @@ fn the_user_information_is_read_as_before() {
 
 /// A password with an unencoded `?`: the driver ends the hosts there and
 /// reads the text before it as hosts and the text after it as options.
-/// With an `@` after the first `?` and none before it, the user information
-/// is read to the last `@`.
+/// With an `@` after the first `?`, the user information is read to the last
+/// `@`, and the text after it is hidden.
 #[test]
 fn a_password_with_an_unencoded_question_mark_is_hidden() {
     for (uri, shown) in [
         (
             "mongodb://u:Zq7?Wx9VbKp3@127.0.0.1:27099/",
-            "mongodb://u:***@127.0.0.1:27099/",
+            "mongodb://u:***@***",
         ),
         (
             "mongodb://u:Zq7?Wx9V=Kp3@127.0.0.1:27099/?replicaSet=rs0",
-            "mongodb://u:***@127.0.0.1:27099/?replicaSet=rs0",
+            "mongodb://u:***@***",
         ),
         // The text after the `?` reads as a shown option.
         (
             "mongodb://u:Zq7?appName=Wx9VbKp3@127.0.0.1:27099/",
-            "mongodb://u:***@127.0.0.1:27099/",
+            "mongodb://u:***@***",
         ),
-        ("mongodb://u:Zq7?w=Wx9VbKp3@host/", "mongodb://u:***@host/"),
+        ("mongodb://u:Zq7?w=Wx9VbKp3@host/", "mongodb://u:***@***"),
         (
             "mongodb://u:Zq7?tls=Wx9VbKp3@host/",
-            "mongodb://u:***@host/",
+            "mongodb://u:***@***",
         ),
         (
             "mongodb://u:Zq7/x?ssl=Wx9VbKp3@host/",
-            "mongodb://u:***@host/",
+            "mongodb://u:***@***",
         ),
         // A password of digits: the text before the `?` reads as a host
         // with a decimal port, with or without a `/` and a database.
         (
             "mongodb://u:27017?appName=Wx9VbKp3@127.0.0.1:27099/",
-            "mongodb://u:***@127.0.0.1:27099/",
+            "mongodb://u:***@***",
         ),
         (
             "mongodb://u:27017/db?appName=Wx9VbKp3@host/",
-            "mongodb://u:***@host/",
+            "mongodb://u:***@***",
         ),
         (
             "mongodb://u:2024/x?w=Wx9VbKp3@127.0.0.1:27099/",
-            "mongodb://u:***@127.0.0.1:27099/",
+            "mongodb://u:***@***",
         ),
-        ("mongodb://u:1/?tls=Wx9VbKp3@host/", "mongodb://u:***@host/"),
+        ("mongodb://u:1/?tls=Wx9VbKp3@host/", "mongodb://u:***@***"),
         (
             "mongodb://u:443/a?replicaSet=Wx9VbKp3@h1,h2/?replicaSet=rs0",
-            "mongodb://u:***@h1,h2/?replicaSet=rs0",
+            "mongodb://u:***@***",
         ),
         (
             "mongodb://u:27017,v:27018/db?ssl=Wx9VbKp3@host/",
-            "mongodb://u:***@host/",
+            "mongodb://u:***@***",
         ),
         // A user name that starts with `[`, which no IPv6 literal follows.
         (
             "mongodb://[u:Zq7Wx9]/?appName=Wx9VbKp3@host/",
-            "mongodb://[u:***@host/",
+            "mongodb://[u:***@***",
         ),
         // A user name with a `/` or `?` before the `:` is hidden too.
-        ("mongodb://h/db?w=majority&appName=x:y@z", "mongodb://***@z"),
-        ("mongodb://h/?appName=Wx9VbKp3@host/", "mongodb://***@host/"),
+        ("mongodb://h/db?w=majority&appName=x:y@z", "mongodb://***@***"),
+        ("mongodb://h/?appName=Wx9VbKp3@host/", "mongodb://***@***"),
     ] {
         assert_eq!(redact(uri), shown, "{uri}");
     }
 }
 
-/// A shown option value with an `@` and no `@` before the first `?` is read
-/// the same way, so it is hidden with the hosts before it.
+/// A shown option value with an `@` is read the same way, so it is hidden
+/// with the hosts before it.
 #[test]
 fn a_shown_value_with_an_at_sign_hides_the_hosts_before_it() {
     for (uri, shown) in [
         (
             "mongodb://127.0.0.1:27017/?appName=x:y@z",
-            "mongodb://127.0.0.1:***@z",
+            "mongodb://127.0.0.1:***@***",
         ),
         (
             "mongodb://h1:27017,h2:27018/db?appName=x:y@z",
-            "mongodb://h1:***@z",
+            "mongodb://h1:***@***",
         ),
-        ("mongodb://127.0.0.1/?appName=x:y@z", "mongodb://***@z"),
-        // An `@` before the `?` ends the user information as before.
+        ("mongodb://127.0.0.1/?appName=x:y@z", "mongodb://***@***"),
+        // With an `@` before the `?` as well.
         (
             "mongodb://alice:secret@host/?appName=x:y@z",
-            "mongodb://alice:***@host/?appName=x:y@z",
+            "mongodb://alice:***@***",
         ),
     ] {
         assert_eq!(redact(uri), shown, "{uri}");

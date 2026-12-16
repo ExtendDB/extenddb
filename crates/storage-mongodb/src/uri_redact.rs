@@ -20,6 +20,11 @@
 //!   (a key the driver does not know, which may be a token pasted without
 //!   its key, or a pair with no `=`) is hidden whole. Either hides the rest
 //!   of the string, since an unencoded value may hold `&`.
+//! - When the text after the first `?` holds an `@`, which may stand in a
+//!   password that holds an unencoded `?` or `@` or in an option value,
+//!   nothing tells where the hosts start, and everything after the user
+//!   name is hidden: `user:***@***`, or `***@***` when no user name stands
+//!   before a `:`.
 
 use extenddb_storage::error::StorageError;
 
@@ -280,12 +285,27 @@ pub(crate) fn redact(s: &str) -> String {
     };
     let mut out = String::with_capacity(s.len());
     out.push_str(parts.scheme);
-    match (parts.user, parts.password) {
-        // User information read to the last `@` with no user name before a
-        // `:` is hidden whole.
-        (Some(""), Some(password)) if parts.stray == Some(password) => {
-            out.push_str(HIDDEN);
+    let rest = &s[parts.scheme.len()..];
+    // An `@` after the first `?`: the user information is read to the last
+    // `@`, and the text after it is hidden whole.
+    if let Some(at) = rest
+        .split_once('?')
+        .filter(|(_, query)| query.contains('@'))
+        .and_then(|_| rest.rfind('@'))
+    {
+        match rest[..at].split_once(':') {
+            Some((user, _)) if !user.contains(['/', '?', '@']) => {
+                out.push_str(user);
+                out.push(':');
+                out.push_str(HIDDEN);
+            }
+            _ => out.push_str(HIDDEN),
         }
+        out.push('@');
+        out.push_str(HIDDEN);
+        return out;
+    }
+    match (parts.user, parts.password) {
         (Some(user), Some(_)) => {
             out.push_str(user);
             out.push(':');
@@ -531,3 +551,7 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 #[path = "uri_redact_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "uri_redact_query_tests.rs"]
+mod query_tests;
