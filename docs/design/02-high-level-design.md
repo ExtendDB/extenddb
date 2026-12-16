@@ -399,6 +399,7 @@ Read-modify-write operations (UpdateItem, PutItem with conditions, DeleteItem wi
 - **Serialization:** Concurrent updates to the same item are serialized by PostgreSQL's row lock, not by any in-memory mutex.
 - **No TOCTOU races:** Another request cannot modify the item between the condition check and the write.
 - **Missing items:** A missing item has no row to lock, so `INSERT ... ON CONFLICT DO NOTHING` decides which writer creates it. A PutItem or UpdateItem that loses re-reads the winner `FOR UPDATE`, checks its condition against it, and writes after it. If the winner was deleted in the meantime, it retries the insert, up to 5 inserts in total.
+- **Condition checks:** A `TransactWriteItems` `ConditionCheck` writes nothing, so it reads its item `FOR SHARE` instead. A write of the item still waits for the checking transaction to end; another check of it does not.
 
 There is no in-memory locking (no `Mutex`, `RwLock`, or similar) on the data path. All contention is managed by PostgreSQL.
 
