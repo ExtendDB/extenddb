@@ -448,6 +448,46 @@ pub async fn query_lwt(
 /// last node of a plan, cdrs-tokio 9.1.0 returns that error instead.
 const NO_NODES: &str = "No nodes available in query plan!";
 
+/// The driver's error texts for a request whose connection ended before
+/// the response arrived (cdrs-tokio 9.1.0 `transport.rs`). "Connection
+/// closed when writing data!" is the error of a request that the
+/// connection never took. "Write channel failure!" is the error of the
+/// requests still waiting when a write to the connection failed.
+/// "Connection closed while waiting for response!" is the error of a
+/// request whose connection stopped before it answered. The driver has no
+/// variant for these: each is an [`cdrs_tokio::error::Error::General`].
+const CONNECTION_ENDED: [&str; 3] = [
+    "Connection closed when writing data!",
+    "Write channel failure!",
+    "Connection closed while waiting for response!",
+];
+
+/// Whether `error` is the driver's error for a request whose connection
+/// ended before the response arrived: [`CONNECTION_ENDED`], or an I/O
+/// error of a kind that a closed or reset connection gives. When the node
+/// closes the connection, cdrs-tokio 9.1.0 answers every request still
+/// waiting on it with `Io(UnexpectedEof, "EOF")`. A failed write answers
+/// the request it was writing with the socket's error (`BrokenPipe`,
+/// `ConnectionReset`, `ConnectionAborted`). The driver also returns
+/// `UnexpectedEof` for an error body that it cannot decode; the read that
+/// gets it has written nothing either.
+fn connection_ended(error: &cdrs_tokio::error::Error) -> bool {
+    use cdrs_tokio::error::Error;
+    use std::io::ErrorKind;
+
+    match error {
+        Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+        ),
+        Error::General(text) => CONNECTION_ENDED.contains(&text.as_str()),
+        _ => false,
+    }
+}
+
 /// Trait for errors that can be constructed from database operation failures.
 /// Implemented by [`extenddb_storage::management_store::OpError`],
 /// [`extenddb_storage::error::StorageError`], and
@@ -460,17 +500,29 @@ pub trait FromDbError: Sized {
         Self::db_error(msg)
     }
 
+    /// The error of a statement in `context` that failed with `error`:
+    /// [`FromDbError::db_error`] with the text "Database error". A
+    /// `StorageError` carries `context` and the driver's error instead. The
+    /// engine logs that text and answers the client with its own.
+    fn statement_failed(context: &str, error: &dyn std::fmt::Display) -> Self {
+        let _ = (context, error);
+        Self::db_error("Database error".to_owned())
+    }
+
     /// The error, with the text `msg`, of a statement of `kind` that failed
     /// with `error`: [`FromDbError::unavailable`] for a read that the
-    /// coordinator refused (Unavailable, or IsBootstrapping) or that no node
-    /// took ([`NO_NODES`]), [`FromDbError::db_error`] otherwise. ExtendDB
-    /// marks no statement idempotent, so the driver's default retry policy
-    /// sends a statement to the next node only after these two refusals. It
+    /// coordinator refused (Unavailable, or IsBootstrapping), that no node
+    /// took ([`NO_NODES`]) or whose connection ended before the response
+    /// arrived ([`connection_ended`]), [`FromDbError::db_error`] otherwise.
+    /// ExtendDB marks no statement idempotent, so the driver's default retry
+    /// policy sends a statement to the next node only after the two refusals,
+    /// and does not send again a statement whose connection ended. It
     /// resends a read that timed out to the same node once, when enough
     /// replicas answered. A timeout does not prove that no replica ran the
     /// statement.
     ///
-    /// Writes keep [`FromDbError::db_error`]: Cassandra 4.1 checks the live
+    /// Writes keep [`FromDbError::db_error`]. A write whose connection ended
+    /// can have reached the node and run. Cassandra 4.1 checks the live
     /// replicas again for the commit of a lightweight transaction, after a
     /// quorum accepted the proposal, and the next Paxos round on the
     /// partition then commits that proposal. A read at `LOCAL_SERIAL` can
@@ -489,8 +541,8 @@ pub trait FromDbError: Sized {
                     ErrorType::Unavailable(_) | ErrorType::IsBootstrapping
                 )
             }
-            Error::General(text) => text == NO_NODES,
-            _ => false,
+            Error::General(text) if text == NO_NODES => true,
+            _ => connection_ended(error),
         };
         if kind.is_read() && not_run {
             Self::unavailable(msg)
@@ -513,6 +565,10 @@ impl FromDbError for extenddb_storage::error::StorageError {
 
     fn unavailable(msg: String) -> Self {
         extenddb_storage::error::StorageError::Transient(msg)
+    }
+
+    fn statement_failed(context: &str, error: &dyn std::fmt::Display) -> Self {
+        extenddb_storage::error::StorageError::Internal(format!("{context}: {error}"))
     }
 }
 
@@ -616,14 +672,16 @@ pub async fn execute<E: FromDbError>(
 ) -> Result<(), E> {
     session.run(Stmt::Write, query, values).await.map_err(|e| {
         tracing::error!("{context} execute failed: {e}");
-        E::db_error("Database error".to_owned())
+        E::statement_failed(context, &e)
     })?;
 
     Ok(())
 }
 
 /// Execute a non-query statement of `kind`, at the level [`params`] gives
-/// that kind. Unlike [`execute`], the error keeps the driver's message.
+/// that kind. The error keeps the driver's message for every error type.
+/// [`execute`] keeps it only in a `StorageError`
+/// ([`FromDbError::statement_failed`]).
 ///
 /// Name the kind for writes that are prerequisites for a later read at that
 /// level, or whose loss would make an absence decision unsafe.
@@ -807,7 +865,7 @@ pub(crate) async fn apply_lwt_at<E: FromDbError>(
 ) -> Result<bool, E> {
     let result = session.run(kind, query, values).await.map_err(|e| {
         tracing::error!("{context} lwt failed: {e}");
-        E::db_error("Database error".to_owned())
+        E::statement_failed(context, &e)
     })?;
     lwt_applied_flag(&result, context)
 }
@@ -821,7 +879,7 @@ fn lwt_applied_flag<E: FromDbError>(
 
     let body = result.response_body().map_err(|e| {
         tracing::error!("{context} lwt response_body failed: {e}");
-        E::db_error("Database error".to_owned())
+        E::statement_failed(context, &e)
     })?;
 
     Ok(body
@@ -830,6 +888,10 @@ fn lwt_applied_flag<E: FromDbError>(
         .and_then(|row| row.get_r_by_name("[applied]").ok())
         .unwrap_or(false))
 }
+
+#[cfg(test)]
+#[path = "cassandra_util_error_tests.rs"]
+mod error_tests;
 
 #[cfg(test)]
 mod tests {
