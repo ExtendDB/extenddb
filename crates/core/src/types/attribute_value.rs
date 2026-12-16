@@ -147,7 +147,7 @@ thread_local! {
 ///
 /// - After a `B` text without its padding, a value of the wrong JSON type or
 ///   with an unknown type descriptor: DynamoDB answers the length text of
-///   that `B` text (#<TYPE-FAULT>).
+///   that `B` text (#2330).
 /// - Beside a `B` text that only [`second_reading`] reads, such as `Y=Q=`:
 ///   DynamoDB answers the refusal of [`decode_padded_base64`] ahead of a
 ///   later empty set, a set with duplicates, an enum fault or the Query
