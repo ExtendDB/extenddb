@@ -23,7 +23,7 @@ use extenddb_core::types::{
     ReturnValuesOnConditionCheckFailure, ScalarAttributeType,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine as _, MetadataEngine as _, TransactWriteOp};
+use extenddb_storage::{DataEngine as _, MetadataEngine as _, ReadOptions, TransactWriteOp};
 use extenddb_storage_cassandra::test_hooks;
 
 /// The windows of the 40 sleeps of a call that loses all 41 attempts.
@@ -224,7 +224,7 @@ async fn a_held_ttl_claim_sleeps_in_the_shared_window() {
     let key_info = &account.key_info;
     let maps = ExpressionMaps::default();
     let held = engine
-        .get_item(key_info, &key())
+        .get_item(key_info, &key(), ReadOptions::default())
         .await
         .expect("get_item")
         .expect("the item");
@@ -366,7 +366,10 @@ async fn a_write_dropped_before_its_release_leaves_the_key_writable(
         }
     };
     if !update {
-        let stored = engine.get_item(key_info, &key).await.expect("get_item");
+        let stored = engine
+            .get_item(key_info, &key, ReadOptions::default())
+            .await
+            .expect("get_item");
         assert_eq!(stored, Some(item), "{label}: the row at the release");
     }
     pause.release();
@@ -379,7 +382,10 @@ async fn a_write_dropped_before_its_release_leaves_the_key_writable(
         return;
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let stored = engine.get_item(key_info, &key).await.expect("get_item");
+    let stored = engine
+        .get_item(key_info, &key, ReadOptions::default())
+        .await
+        .expect("get_item");
     let claim = engine
         .acquire_ttl_mutation_claim(
             key_info,
@@ -420,7 +426,10 @@ async fn claim_within(
 ) -> Option<Item> {
     let (engine, key_info) = (&isolated.engine, &account.key_info);
     for _ in 0..=within_ms / 100 {
-        let stored = engine.get_item(key_info, key).await.expect("get_item");
+        let stored = engine
+            .get_item(key_info, key, ReadOptions::default())
+            .await
+            .expect("get_item");
         match engine
             .acquire_ttl_mutation_claim(
                 key_info,
@@ -679,7 +688,7 @@ async fn delete_then_claims_or_transaction(
                 .await
                 .unwrap_or_else(|e| panic!("{label}: TransactWriteItems Put: {e:?}"));
             let stored = engine
-                .get_item(key_info, &key)
+                .get_item(key_info, &key, ReadOptions::default())
                 .await
                 .unwrap_or_else(|e| panic!("{label}: GetItem: {e:?}"));
             assert_eq!(
@@ -816,7 +825,7 @@ async fn a_write_that_stalls_past_its_claim_meets_a_delete(
         "{label}: the item the delete answered"
     );
     let stored = engine
-        .get_item(key_info, &key)
+        .get_item(key_info, &key, ReadOptions::default())
         .await
         .unwrap_or_else(|e| panic!("{label}: GetItem: {e:?}"));
     assert_eq!(stored, None, "{label}: the item after both requests");
