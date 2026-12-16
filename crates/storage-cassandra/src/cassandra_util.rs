@@ -825,7 +825,10 @@ pub(crate) async fn apply_lwt_at<E: FromDbError>(
 }
 
 /// The `[applied]` flag of an LWT response, `false` when the response has no row.
-fn lwt_applied_flag<E: FromDbError>(
+///
+/// # Errors
+/// Returns an error if the response body cannot be parsed.
+pub fn lwt_applied_flag<E: FromDbError>(
     result: &cdrs_tokio::frame::Envelope,
     context: &str,
 ) -> Result<bool, E> {
