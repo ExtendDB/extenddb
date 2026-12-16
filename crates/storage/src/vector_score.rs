@@ -54,11 +54,13 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 
 /// The cosine distance, in single precision while its norms fit in `f32`.
 ///
-/// The service answers the true distance where the `f32` norms overflow or
-/// underflow (measured 2026-12-16: `0` for `[3e19, 0, 0, 0]` against `[1, 0, 0, 0]`,
+/// Where the `f32` norms overflow, the service answered the true distance at 4
+/// dimensions (measured 2026-12-16: `0` for `[3e19, 0, 0, 0]` against `[1, 0, 0, 0]`,
 /// where single precision gives `1`, and `0.040634498` for `[3.4e38, 1e38, 0, 0]`
-/// against the same query), so those inputs are computed in double precision and
-/// rounded.
+/// against the same query) and `1` at 3 dimensions (`[3e19, 0, 0]` against
+/// `[1, 0, 0]`). Those inputs, and inputs whose norms underflow, are computed in
+/// double precision and rounded, which gives the true distance at every dimension
+/// count.
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
     let qq = sum_of_products(n, |i| (query[i], query[i]));
