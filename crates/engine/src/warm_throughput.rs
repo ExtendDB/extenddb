@@ -96,7 +96,7 @@ fn current_table_values(existing: &TableDescription) -> (BillingMode, (i64, i64)
 /// Global secondary indexes are not stored here: a provisioned index never
 /// set reports the on-demand minimum while the table is on-demand. The
 /// service keeps that minimum on the index after a switch back (measured on
-/// 2026-12-16: 12000/4000 with index units 3/3), but ExtendDB cannot switch a
+/// 2026-12-16: 12000/4000 with index units 3/3), but `ExtendDB` cannot switch a
 /// table with indexes back to `PROVISIONED` (#716).
 #[must_use]
 pub(crate) fn on_demand_switch_warm_throughput(
