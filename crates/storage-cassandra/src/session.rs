@@ -77,9 +77,9 @@ where
     // socket and gives no headroom if that socket drops, so we size the pool
     // from `max_connections` (default 10) and scatter requests across it.
     // This also eases the cdrs-tokio stream-id reuse hazard (issue #403):
-    // more connections divide the id space. A single-node
-    // deployment is "local", so local_size is the one that matters; we set
-    // remote_size the same for multi-node clusters.
+    // more connections divide the id space. The nodes of `datacenter` are
+    // local, the nodes of other datacenters are remote (`node_distance`), and
+    // both get this pool size.
     let pool_size = pool_size_for(config.max_connections);
     let pool_config = ConnectionPoolConfigBuilder::new()
         .with_local_size(pool_size)
