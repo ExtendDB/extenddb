@@ -270,6 +270,12 @@ fn update_err(expr: &str) -> String {
     }
 }
 
+/// 150 nested calls around `call`, so `call` is the 151st call, the one that
+/// crosses the limit.
+fn crossing_call(call: &str) -> String {
+    format!("{}{call}{}", "list_append(b, ".repeat(150), ")".repeat(150))
+}
+
 fn deep(levels: usize) -> String {
     let open = "list_append(b, ".repeat(levels);
     let close = ")".repeat(levels);
@@ -299,6 +305,8 @@ fn update_reserved_word_before_the_depth_crossing() {
         format!("SET a.out = {}", deep(151)),
         format!("SET out = :n, a = {}", deep(151).replace(":n)", "foo(:n))")),
         format!("SET b = list_append(out, {})", deep(150)),
+        format!("SET out = :n, a = {}", crossing_call("foo(:n)")),
+        format!("SET out = :n, a = {}", crossing_call("size(:n)")),
     ] {
         assert_eq!(update_err(&expr), reserved, "{expr}");
     }
@@ -306,4 +314,24 @@ fn update_reserved_word_before_the_depth_crossing() {
         update_err(&format!("SET b = {}", deep(151))),
         "Invalid UpdateExpression: expression nesting depth exceeded"
     );
+}
+
+/// With the reserved word check off, the crossing is refused with the depth
+/// text, not the call name or a reserved word.
+#[test]
+fn update_depth_crossing_with_reserved_check_off() {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    let limits = LimitsConfig {
+        enforce_reserved_keywords: false,
+        ..LimitsConfig::default()
+    };
+    let expr = format!("SET out = :n, b = {}", deep(151));
+    match parse_update_expr_checked(&expr, &maps, &limits) {
+        Err(DynamoDbError::ValidationException(msg)) => assert_eq!(
+            msg,
+            "Invalid UpdateExpression: expression nesting depth exceeded"
+        ),
+        other => panic!("got {other:?}"),
+    }
 }

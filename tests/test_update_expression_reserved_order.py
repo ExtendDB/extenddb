@@ -8,8 +8,9 @@ written order, and a reserved word is one more fault of that walk: a bad
 function name, an undefined `:value` or `#name`, or an earlier reserved word
 written before it is reported ahead of it, and a reserved word written first is
 reported ahead of them. Each row below was sent to Amazon DynamoDB twice on
-2026-12-15 (UpdateItem and TransactWriteItems, a table that does not exist) and
-got the same answer both times. Dual-target.
+2026-12-15 or 2026-12-16 (UpdateItem and TransactWriteItems, a table that does
+not exist) and got the same answer both times. The rows with a nested call
+depth were measured on 2026-12-16. Dual-target.
 """
 
 from __future__ import annotations
@@ -30,6 +31,10 @@ VALUES = {":n": {"N": "1"}, ":s": {"S": "x"}}
 
 def _deep(levels: int) -> str:
     return "list_append(b, " * levels + ":n" + ")" * levels
+
+
+def _crossing(call: str) -> str:
+    return "list_append(b, " * 150 + call + ")" * 150
 
 
 ROWS = [
@@ -59,6 +64,8 @@ ROWS = [
     ("REMOVE out SET b = " + _deep(151), RESERVED),
     ("SET a.out = " + _deep(151), RESERVED),
     ("SET b = list_append(out, " + _deep(150) + ")", RESERVED),
+    ("SET out = :n, a = " + _crossing("foo(:n)"), RESERVED),
+    ("SET out = :n, a = " + _crossing("size(:n)"), RESERVED),
 ]
 
 
