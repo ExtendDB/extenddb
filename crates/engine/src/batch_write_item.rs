@@ -11,9 +11,10 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
+use extenddb_core::partiql::params::check_parameter_types;
 use extenddb_core::types::{
     BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
-    TableKeyInfo, WriteRequest, extract_key, item_size_bytes,
+    TableKeyInfo, WriteRequest, extract_key, is_base64_refusal, item_size_bytes,
 };
 use extenddb_core::validation::{
     AttributeNameRequestForm, IndexKeyRef, validate_attribute_name_sizes, validate_batch_item_keys,
@@ -45,6 +46,15 @@ pub async fn handle_batch_write_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    let started = web_time::Instant::now();
+    // The service reads a B value or a BS member of this operation only with
+    // its padding, in a PutRequest item and in a DeleteRequest key. Every
+    // other operation reads the padding left out or cut short (measured
+    // 2026-11-22), and so does the deserializer, so the items and keys are
+    // checked with the decoder that requires the padding first.
+    if let Some(text) = padding_refusal(&body["RequestItems"]) {
+        return Err(crate::serialization_exception(text));
+    }
     let input: BatchWriteItemInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
@@ -57,6 +67,15 @@ pub async fn handle_batch_write_item(
         .map(|(table_name, reqs)| (table_name.as_str(), Some(reqs.len())))
         .collect();
     request_limits::check_batch_counts("BatchWriteItem", &counts)?;
+
+    // A key of a bad length comes ahead of a WriteRequest that holds no
+    // request, an attribute name over the size limit and a number the service
+    // cannot read (measured 2026-12-03).
+    extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchWriteItem",
+        input.request_items.keys(),
+        &ctx.limits,
+    )?;
 
     // Validate: each WriteRequest has exactly one of PutRequest or DeleteRequest
     for reqs in input.request_items.values() {
@@ -106,15 +125,60 @@ pub async fn handle_batch_write_item(
         lookups.push(ctx.table_key_info_uncached(table_name).await);
     }
 
-    write_batch(
-        &*ctx.storage,
-        &ctx.limits,
-        &ctx.region,
-        &input,
-        &tables,
-        lookups,
+    // One contention deadline for the batch's writes: see `request_clock`.
+    extenddb_storage::request_clock::scope(
+        started,
+        write_batch(
+            &*ctx.storage,
+            &ctx.limits,
+            &ctx.region,
+            &input,
+            &tables,
+            lookups,
+        ),
     )
     .await
+}
+
+/// The attribute values of the items and keys of `RequestItems`, in the
+/// order the deserializer reads them: the `Item` of each `PutRequest` and
+/// the `Key` of each `DeleteRequest`. A member that `WriteRequest`,
+/// `PutRequest` or `DeleteRequest` does not model is skipped, as the
+/// deserializer skips it.
+fn written_values(request_items: &Value) -> impl Iterator<Item = &Value> {
+    request_items
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_object)
+        .flatten()
+        .filter_map(|(member, request)| match member.as_str() {
+            "PutRequest" => request.get("Item"),
+            "DeleteRequest" => request.get("Key"),
+            _ => None,
+        })
+        .filter_map(Value::as_object)
+        .flat_map(serde_json::Map::values)
+}
+
+/// The refusal of the first `B` value or `BS` member of the
+/// [`written_values`] that does not decode with its padding, unless a fault
+/// of the wrong JSON type comes first, which the deserializer reports. The
+/// service reads the items and keys in request order, inside a value too,
+/// as it reads PartiQL parameters in its first pass, so
+/// [`check_parameter_types`] reads them. Measured 2026-12-02 and 2026-12-03,
+/// each body twice, on a table that does not exist: `{"S": 1}` ahead of
+/// `{"B": "YQ"}` answers `NUMBER_VALUE cannot be converted to String`, in an
+/// item, an `M` and an `L`, and so does `{"SS": [1]}`. A `BS` member that is
+/// an object or a number is a fault at its place. An unknown type
+/// descriptor, a second type descriptor, a null payload and a null member of
+/// a `BS` or an `L` are not: the length text of `YQ` comes first.
+fn padding_refusal(request_items: &Value) -> Option<String> {
+    written_values(request_items)
+        .find_map(|value| check_parameter_types(std::slice::from_ref(value)).err())
+        .filter(|text| is_base64_refusal(text))
 }
 
 /// Check the whole batch, then write it.
@@ -181,7 +245,10 @@ async fn write_batch(
     // retry with backoff, so a client's UnprocessedItems loop cannot spin on a
     // batch that makes no progress. Each failed request spends its own retry
     // budget first, so a batch of 25 contended requests can spend 25 budgets
-    // before it answers.
+    // before it answers. On MongoDB the requests also share one contention
+    // deadline, measured from the start of the batch (the request clock scope
+    // `handle_batch_write_item` opens), and no transaction retry starts once
+    // it has passed.
     //
     // The request faults the same page lists reject the whole batch before
     // anything is written. `check_batch` finds a missing table, a key that
@@ -581,6 +648,8 @@ fn collect_icm_if_needed(
     }
 }
 
+#[cfg(test)]
+mod padding_tests;
 #[cfg(test)]
 mod scripted;
 #[cfg(test)]

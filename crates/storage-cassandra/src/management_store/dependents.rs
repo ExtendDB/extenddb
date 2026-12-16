@@ -113,7 +113,10 @@ impl CassandraCatalogStore {
                 .await?;
                 // Failed logins are keyed by sign-in name, the partition key,
                 // and would count against the next user of this name.
-                let sign_in = format!("{account_id}/{principal_name}");
+                let sign_in = extenddb_storage::login_principal::stored_principal(
+                    extenddb_storage::CatalogStore::secret_keys(self),
+                    &format!("{account_id}/{principal_name}"),
+                );
                 execute::<OpError>(
                     session,
                     &format!("DELETE FROM {ks}.login_attempts WHERE principal = ?"),

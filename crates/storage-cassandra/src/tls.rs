@@ -4,24 +4,31 @@
 //! TLS to the Cassandra nodes: the rustls client configuration that
 //! `[storage.cassandra.tls]` describes (issue #472).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use cdrs_tokio::authenticators::SaslAuthenticatorProvider;
+use cdrs_tokio::cluster::session::RustlsSessionBuilder;
+use cdrs_tokio::cluster::{NodeAddress, NodeRustlsConfigBuilder};
 use extenddb_storage::error::StorageError;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 
-use crate::config::CassandraTlsConfig;
+use crate::cassandra_util::{CassandraSession, load_balancing};
+use crate::config::{CassandraStorageConfig, CassandraTlsConfig};
+use crate::session::{build_failed, build_session};
 
 /// The section the messages name a key by.
 const SECTION: &str = "[storage.cassandra.tls]";
 
 impl CassandraTlsConfig {
     /// The name every node certificate is checked against, when
-    /// `server_name` is set. `None` when it is not: each node's certificate
-    /// is then checked against the address the driver connects to
-    /// ([`node_name`]), the contact points and the nodes it discovers alike.
+    /// `server_name` is set. `None` when it is not: a node reached through a
+    /// contact point given as a host name is then checked against that name
+    /// ([`create_session`]), and every other node against the address the
+    /// driver connects to it at ([`node_name`]).
     ///
     /// # Errors
     ///
@@ -157,9 +164,90 @@ fn failed(verb: &str, key: &str, path: &str, error: &dyn std::fmt::Display) -> S
     StorageError::Connection(format!("{SECTION}: cannot {verb} {key} {path:?}: {error}"))
 }
 
+/// The session of `config` over TLS with the section `tls` and
+/// `authenticator`. When the build fails, the message gets the cause of one
+/// handshake ([`with_handshake_fault`]).
+pub(crate) async fn create_session(
+    config: &CassandraStorageConfig,
+    tls: &CassandraTlsConfig,
+    authenticator: Arc<dyn SaslAuthenticatorProvider + Send + Sync>,
+) -> Result<CassandraSession, StorageError> {
+    let client_config = tls.client_config()?;
+    let fixed = tls.server_name()?;
+    // Each contact point is resolved once, here, as the driver resolves it,
+    // and the driver gets these addresses and dials no other contact point.
+    // Without server_name, each address of a contact point given as a host
+    // name is checked against that name.
+    let (mut addresses, mut names) = (Vec::new(), HashMap::new());
+    for point in &config.contact_points {
+        let resolved = NodeAddress::from(point.as_str())
+            .resolve_address()
+            .await
+            .map_err(build_failed)?;
+        let (host, _) = point.rsplit_once(':').unwrap_or((point.as_str(), ""));
+        if fixed.is_none()
+            && let Ok(name @ ServerName::DnsName(_)) = ServerName::try_from(host.to_owned())
+        {
+            names.extend(resolved.iter().map(|&address| (address, name.clone())));
+        }
+        addresses.extend(resolved.into_iter().map(NodeAddress::Direct));
+    }
+    let name_of = move |address: SocketAddr| match (&fixed, names.get(&address)) {
+        (Some(name), _) | (None, Some(name)) => name.clone(),
+        (None, None) => node_name(address),
+    };
+    // The resolver names every node, so the driver never uses the
+    // name `new` takes.
+    let unused = node_name(([0, 0, 0, 0], 0).into());
+    let cluster_config = NodeRustlsConfigBuilder::new(unused, client_config.clone())
+        .with_server_name_resolver(name_of.clone())
+        .with_authenticator_provider(authenticator)
+        .with_contact_points(addresses)
+        .build()
+        .await
+        .map_err(build_failed)?;
+    let builder = RustlsSessionBuilder::new(load_balancing(), cluster_config);
+    match build_session(builder, config).await {
+        Ok(session) => Ok(CassandraSession::Tls(session)),
+        Err(StorageError::Connection(text)) => Err(StorageError::Connection(
+            with_handshake_fault(text, &config.contact_points, name_of, client_config).await,
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// The TLS part of the hint of a failed session build, for the section
+/// `tls` when TLS is on, and empty when it is off.
+pub(crate) fn hint(tls: Option<&CassandraTlsConfig>) -> String {
+    match tls {
+        Some(tls) => format!(
+            " TLS is on ([storage.cassandra.tls]): check that the nodes accept TLS, that {} \
+             signed their certificates, that the certificates are for {}, and {}.",
+            match &tls.ca_path {
+                Some(path) => format!("the CA of ca_path {path:?}"),
+                None => "a CA of the platform's roots (ca_path is not set)".to_owned(),
+            },
+            match &tls.server_name {
+                Some(name) => format!("server_name {name:?}"),
+                None => "the host name of a contact point given as one, else each node's IP \
+                         address (server_name is not set)"
+                    .to_owned(),
+            },
+            match &tls.client_cert_path {
+                Some(path) => format!("that the nodes accept the client certificate {path:?}"),
+                None => "whether the nodes require a client certificate \
+                         (client_cert_path is not set)"
+                    .to_owned(),
+            }
+        ),
+        None => String::new(),
+    }
+}
+
 /// The name a node's certificate is checked against when `server_name` is
-/// not set: the IP address the driver connects to it at.
-pub(crate) fn node_name(address: SocketAddr) -> ServerName<'static> {
+/// not set and no contact point given as a host name reached it: the IP
+/// address the driver connects to it at.
+fn node_name(address: SocketAddr) -> ServerName<'static> {
     ServerName::IpAddress(address.ip().into())
 }
 
@@ -167,7 +255,7 @@ pub(crate) fn node_name(address: SocketAddr) -> ServerName<'static> {
 /// handshake with an address of the first contact point gives
 /// ([`handshake_fault`]), when one gives a cause. The driver's error names no
 /// handshake failure.
-pub(crate) async fn with_handshake_fault(
+async fn with_handshake_fault(
     text: String,
     contact_points: &[String],
     name_of: impl Fn(SocketAddr) -> ServerName<'static> + Send + 'static,

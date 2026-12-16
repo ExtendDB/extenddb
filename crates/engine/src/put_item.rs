@@ -8,6 +8,7 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::{expression_paths, refuse_write_path_into_key};
 use extenddb_core::types::{PutItemInput, PutItemOutput, ReturnValues, item_size_bytes};
 
 use crate::OperationContext;
@@ -31,12 +32,10 @@ pub async fn handle_put_item(
 ) -> Result<DispatchResult, DynamoDbError> {
     // Validate table name from raw body first (takes priority over enum errors)
     if let Some(table_name) = body.get("TableName").and_then(|v| v.as_str()) {
-        extenddb_core::validation::validate_table_name(table_name, &ctx.limits)?;
-    } else if body
-        .get("TableName")
-        .is_some_and(serde_json::Value::is_string)
-    {
-        // empty string — caught by validate_table_name above
+        extenddb_core::validation::table_name_length::validate_item_table_name(
+            table_name,
+            &ctx.limits,
+        )?;
     } else if body.get("TableName").is_none()
         || body
             .get("TableName")
@@ -74,23 +73,11 @@ pub async fn handle_put_item(
     )?;
     crate::validate_put_delete_return_values(&body)?;
 
-    let input: PutItemInput = serde_json::from_value(body).map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("parameter values were invalid")
-            || msg.contains("may not be empty")
-            || msg.contains("contains duplicates")
-            || msg.contains("Null attribute value")
-            || msg.contains("validation error detected")
-            || msg.contains("must not be empty")
-            || msg.contains("Syntax error; key")
-            || msg.contains("AttributeValue is empty")
-            || msg.contains("AttributeValue has more than one datatypes set")
-        {
-            DynamoDbError::ValidationException(msg)
-        } else {
-            crate::serialization_exception(msg)
-        }
-    })?;
+    // The shared classifier also recognises the placeholder map errors
+    // (`contains invalid key`, `contains invalid value`): a too-long
+    // ExpressionAttributeNames or ExpressionAttributeValues key is a
+    // ValidationException, as on every other handler (measured 2026-10-25).
+    let input: PutItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // An attribute name over the size limit is input validation: the service
     // reports it ahead of the table lookup, so a request naming a missing
@@ -120,10 +107,7 @@ pub async fn handle_put_item(
 
     // Reject mixing legacy and expression parameters, then EAN/EAV supplied
     // without a referencing expression.
-    let has_expression = input
-        .condition_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
+    let has_expression = input.condition_expression.is_some();
     let has_expected = input.expected.as_ref().is_some_and(|m| !m.is_empty());
     let has_cond_op = input.conditional_operator.is_some();
     extenddb_core::validation::validate_no_expression_param_mixing(
@@ -133,15 +117,22 @@ pub async fn handle_put_item(
         ],
         &[("ConditionExpression", has_expression)],
     )?;
-    // The ExpressionAttributeValues follow the mixed-parameter check and
-    // precede the other expression checks and the table lookup (measured
-    // 2026-10-27). A value nested too deep comes ahead of a malformed number,
-    // as before this check; the service answered either on two sends.
-    // The later nesting check repeats this one and cannot fail after it.
+    // A value of 33 wrappers or more and the numbers of the
+    // ExpressionAttributeValues follow the mixed-parameter check and precede
+    // the other expression checks and the table lookup (measured 2026-10-27
+    // and 2026-12-14). A value of 32 wrappers is checked after a condition
+    // path into a key attribute, below.
     extenddb_core::validation::number::operations::put_item_values(&input)?;
     // A legacy Expected value's number is read ahead of the condition
     // (measured 2026-11-11).
     extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
+    // Values over the size limit come next, with or without a condition
+    // (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
     // The single-item write APIs name no expression in the values message and
     // wrap every expression-stage error in `1 validation error detected: `.
     extenddb_core::expression::validate_expression_param_usage(
@@ -210,6 +201,28 @@ pub async fn handle_put_item(
         &key_info.attribute_definitions,
     )?;
 
+    // A condition path into a key attribute comes after the vector and
+    // search schema checks and the item's index key checks, which the storage
+    // layer runs, and before a value of 32 wrappers in the
+    // ExpressionAttributeValues (measured 2026-12-12, 2026-12-13 and
+    // 2026-12-14).
+    if let Some(ref condition) = condition
+        && let Err(refusal) =
+            refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)
+    {
+        extenddb_core::validation::validate_vector_write(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+        extenddb_core::validation::validate_index_keys(
+            &input.item,
+            &extenddb_core::validation::index_key_refs(&key_info),
+            &key_info.attribute_definitions,
+        )?;
+        return Err(refusal);
+    }
+
     // The nesting-depth limit applies to every ExpressionAttributeValue on the
     // single-item write paths, condition-only placeholders included: measured
     // 2026-08-24 (us-east-1), a 32-level value referenced solely by a
@@ -217,9 +230,12 @@ pub async fn handle_put_item(
     // alike, while 31 levels is accepted. TransactWriteItems deliberately does
     // NOT get this check: the same 32-level condition-only value is accepted
     // inside a transaction on every sub-op shape (also measured).
-    if let Some(values) = &input.expression_attribute_values {
-        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
-    }
+    extenddb_core::validation::number::operations::single_write_values_nesting(
+        input
+            .expression_attribute_values
+            .iter()
+            .flat_map(std::collections::HashMap::values),
+    )?;
 
     extenddb_core::validation::validate_vector_write(
         &input.item,

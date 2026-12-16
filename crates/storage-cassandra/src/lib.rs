@@ -45,6 +45,7 @@ mod restore_engine;
 mod sample_toml_support;
 #[cfg(test)]
 mod sample_toml_tests;
+mod session;
 mod snapshot_engine;
 mod stream_at_timestamp;
 mod stream_engine;

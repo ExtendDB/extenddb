@@ -378,7 +378,11 @@ with `Cannot achieve consistency level QUORUM`.
 
 ExtendDB runs each read and write at `LOCAL_QUORUM` or `LOCAL_SERIAL`, so a
 request needs a quorum of its keyspace's replicas in the datacenter to be up.
-When fewer replicas are up, the request fails with HTTP 500 (`InternalServerError`).
+When fewer replicas are up, a request that fails on a read before it writes
+answers HTTP 503 (`ServiceUnavailable`). A request that fails on a write, or on
+a read after it wrote, answers HTTP 500 (`InternalServerError`), because the
+write can have applied. The authorization reads and ListTables also answer
+HTTP 500.
 A replication factor of 3 keeps serving while one replica is down; a replication
 factor of 2 or 1, requests will fail when any replica is down. Use a replication
 factor of 3 on at least three nodes for any production deployment. For how Cassandra
@@ -473,12 +477,14 @@ ca_path = "/etc/extenddb/cassandra-ca.pem"
   leading `~` expands. Every command then reads the same file, whatever its
   working directory is later, and `init` writes the absolute path.
 - `server_name` is the name every node certificate is checked against, a DNS
-  name or an IP address. Without it, each node's certificate is checked against
-  the IP address the server connects to that node at: the addresses of the
-  contact points, and the addresses of the other nodes, which the driver
+  name or an IP address. Without it, a node that the server reaches through a
+  contact point given as a host name is checked against that name. Every other
+  node is checked against the IP address the server connects to it at: a
+  contact point given as an IP address, and the other nodes, which the driver
   discovers from the cluster. Issue each node a certificate with its IP address
-  in its Subject Alternative Names, or give the certificates a name they share
-  and set `server_name` to it.
+  in its Subject Alternative Names, and the host name of its contact point if
+  it has one, or give the certificates a name they share and set `server_name`
+  to it.
 - `client_cert_path` and `client_key_path` are a PEM client certificate and its
   PEM private key (PKCS#8, PKCS#1 or SEC1), for nodes with
   `require_client_auth: true`. Set both or neither. The server applies the

@@ -174,9 +174,16 @@ mod data;
 mod delete_table;
 #[cfg(test)]
 mod deleting_window_data_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod dev_bootstrap_tests;
+// wasm32 calls only `prepare`, which sets no mode there; the module compiles
+// its other items off wasm32.
+mod file_mode;
 // `ServerRuntimeHooks`: the server's background workers, not run on wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;
+#[cfg(test)]
+mod login_attempts_tests;
 mod management_store;
 mod metadata;
 pub mod migrations;
@@ -186,6 +193,8 @@ mod number_key;
 mod operations;
 mod password_hash_store;
 mod restore_engine;
+#[cfg(test)]
+mod restore_index_fit_tests;
 #[cfg(test)]
 mod restore_job_tests;
 #[cfg(test)]
@@ -205,11 +214,16 @@ mod server_backend;
 // Uses `sqlx` API the shim does not provide; on wasm32 `SnapshotEngine` answers `Unsupported`.
 #[cfg(not(target_arch = "wasm32"))]
 mod snapshot_engine;
+mod sqlite_uri;
 mod sqlite_util;
 mod store;
 mod stream;
 mod stream_at_timestamp;
+#[cfg(test)]
+mod stream_cleanup_tests;
 mod stream_lifecycle;
+#[cfg(any(test, feature = "test-hooks"))]
+mod stream_shard_rows;
 #[cfg(test)]
 mod stream_tests;
 mod table_engine;

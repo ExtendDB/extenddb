@@ -7,16 +7,19 @@ use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token, UpdateAction,
-    check_expression_size, check_expression_size_with, parse_condition_with_depth_limit,
-    parse_key_condition, parse_projection, parse_update_from, parse_update_sections, tokenize_for,
-    tokenize_with_limit, validate_condition_semantics, validate_no_reserved_words,
-    validate_update_semantics,
+    ConditionFault, Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token,
+    UpdateAction, check_expression_size, check_expression_size_with,
+    check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
+    parse_condition_from, parse_key_condition_with_maps, parse_projection_from, parse_update_from,
+    parse_update_sections, tokenize_for, tokenize_with_limit, validate_condition_semantics,
+    validate_no_reserved_words, validate_operator_count, validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
 
 use crate::expected::desugar_expected;
+
+pub(crate) mod empty;
 
 /// Tokenize an expression and optionally validate reserved keywords.
 pub fn tokenize_expression(
@@ -60,8 +63,9 @@ pub fn build_expression_maps(
 /// Amazon DynamoDB wraps the expression-stage errors of the single-item write
 /// APIs (PutItem, UpdateItem, DeleteItem) in `1 validation error detected: `:
 /// every `Invalid ConditionExpression:` and `Invalid UpdateExpression:` message,
-/// the unused-name and unused-value messages, and the names-or-values-without-
-/// expression messages. The read APIs, the batch APIs, and the transactions
+/// the unused-name and unused-value messages, the names-or-values-without-
+/// expression messages, and the size refusal of the values (measured
+/// 2026-12-13). The read APIs, the batch APIs, and the transactions
 /// return the same messages bare. Apply this at the expression stage of those
 /// three handlers only; other validation messages there ("Cannot update
 /// attribute pk", key schema, item size) carry no prefix on the service.
@@ -80,12 +84,13 @@ pub fn single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
 }
 
 /// The starts of the messages [`single_item_write_prefix`] wraps.
-const SINGLE_ITEM_WRITE_WRAPPED: [&str; 5] = [
+const SINGLE_ITEM_WRITE_WRAPPED: [&str; 6] = [
     "Invalid ConditionExpression:",
     "Invalid UpdateExpression:",
     "Value provided in ExpressionAttribute",
     "ExpressionAttributeNames can only be specified",
     "ExpressionAttributeValues can only be specified",
+    "ExpressionAttributeValues exceeds max size",
 ];
 
 /// Undo [`single_item_write_prefix`] on a message it wrapped, and leave every
@@ -112,7 +117,8 @@ pub fn strip_single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
 
 /// Tokenize, reserved-word check, and parse a required `ConditionExpression`,
 /// with the size-error length suffix decided by the caller (see
-/// `check_expression_size_with`).
+/// `check_expression_size_with`). Also returns the first list index of the
+/// expression above 2147483647, which the semantic pass refuses.
 ///
 /// Errors carry the `ConditionExpression` prefix, matching Amazon DynamoDB.
 ///
@@ -124,10 +130,13 @@ pub fn parse_condition_expr_with(
     expr: &str,
     limits: &LimitsConfig,
     include_length: bool,
-) -> Result<Expr, DynamoDbError> {
+) -> Result<(Expr, Option<String>), DynamoDbError> {
     check_expression_size_with(expr, ExpressionKind::Condition, limits, include_length)?;
     tokenize_expression(expr, limits)
-        .and_then(|tokens| parse_condition_with_depth_limit(&tokens, limits.max_expression_depth))
+        .and_then(|tokens| {
+            let parsed = parse_condition_from(&tokens, expr, limits.max_expression_depth)?;
+            Ok((parsed, list_index_out_of_range(&tokens).map(str::to_owned)))
+        })
         .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))
 }
 
@@ -180,7 +189,7 @@ pub fn parse_update_expr_checked(
     limits: &LimitsConfig,
 ) -> Result<Vec<UpdateAction>, DynamoDbError> {
     check_expression_size(update_expr, ExpressionKind::Update, limits)?;
-    let parsed = tokenize_for(
+    let (parsed, list_index) = tokenize_for(
         update_expr,
         limits.max_expression_tokens,
         ExpressionKind::Update,
@@ -189,14 +198,15 @@ pub fn parse_update_expr_checked(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&update_tokens)?;
         }
-        parse_update_sections(
-            &update_tokens,
-            Some(update_expr),
-            limits.max_expression_depth,
-        )
+        let parsed =
+            parse_update_sections(&update_tokens, update_expr, limits.max_expression_depth)?;
+        Ok((
+            parsed,
+            list_index_out_of_range(&update_tokens).map(str::to_owned),
+        ))
     })
     .map_err(|e| prefix_expression_error(e, ExpressionKind::Update))?;
-    validate_update_semantics(&parsed, maps)?;
+    validate_update_semantics(&parsed, list_index.as_deref(), maps)?;
     Ok(parsed.actions)
 }
 
@@ -220,14 +230,16 @@ pub fn parse_condition_checked(
     include_length: bool,
     kind: ExpressionKind,
 ) -> Result<Expr, DynamoDbError> {
-    if expr.is_empty() {
-        return Err(DynamoDbError::ValidationException(format!(
-            "Invalid {kind}: The expression can not be empty;"
-        )));
-    }
-    let parsed = parse_condition_expr_with(expr, limits, include_length)
+    empty::refuse_empty_expression(Some(expr), kind)?;
+    let (parsed, list_index) = parse_condition_expr_with(expr, limits, include_length)
         .map_err(|e| prefix_expression_error(e, kind))?;
-    validate_condition_semantics(&parsed, maps, kind)?;
+    validate_condition_semantics(
+        &parsed,
+        list_index.as_deref(),
+        maps,
+        kind,
+        limits.condition_function_operands,
+    )?;
     Ok(parsed)
 }
 
@@ -241,10 +253,10 @@ pub fn parse_optional_filter(
     include_length: bool,
 ) -> Result<Option<Expr>, DynamoDbError> {
     match expr {
-        Some(s) if !s.is_empty() => parse_condition_expr_with(s, limits, include_length)
-            .map(Some)
+        Some(s) => parse_condition_expr_with(s, limits, include_length)
+            .map(|(parsed, _)| Some(parsed))
             .map_err(|e| prefix_expression_error(e, ExpressionKind::Filter)),
-        _ => Ok(None),
+        None => Ok(None),
     }
 }
 
@@ -265,7 +277,7 @@ pub fn resolve_condition(
     conditional_operator: Option<ConditionalOperator>,
     limits: &LimitsConfig,
 ) -> Result<(Option<Expr>, ExpressionMaps), DynamoDbError> {
-    let has_condition = condition_expression.is_some_and(|s| !s.is_empty());
+    let has_condition = condition_expression.is_some();
     let has_expected = expected.is_some_and(|m| !m.is_empty());
 
     extenddb_core::validation::validate_no_expression_param_mixing(
@@ -300,21 +312,31 @@ pub fn resolve_condition(
     // The single-item write APIs report an over-size condition without the
     // length suffix; transactions keep it (see `check_expression_size_with`).
     // The whole condition, syntax and semantics, is checked here before the
-    // caller looks at any other expression, as the service does.
+    // caller looks at any other expression, as the service does. The operator
+    // count follows the semantic pass, before the unused placeholder check and
+    // the table lookup. TransactWriteItems has no count: it does not call this
+    // function, and the service counts it the same way (measured 2026-11-19).
+    // The size of the condition with its names and values follows the count
+    // (measured 2026-12-15).
     let condition = match condition_expression {
-        Some(s) if !s.is_empty() => Some(parse_condition_checked(
-            s,
-            &maps,
-            limits,
-            false,
-            ExpressionKind::Condition,
-        )?),
+        Some(s) => {
+            let expr = parse_condition_checked(s, &maps, limits, false, ExpressionKind::Condition)?;
+            validate_operator_count(
+                &expr,
+                ExpressionKind::Condition,
+                limits.max_expression_operators,
+            )?;
+            check_resolved_expression_size(s, &maps, ExpressionKind::Condition, limits)?;
+            Some(expr)
+        }
         _ => None,
     };
     Ok((condition, maps))
 }
 
-/// Tokenize, reserved-word check, and parse a `ProjectionExpression`.
+/// Tokenize, reserved-word check, and parse a `ProjectionExpression`. Also
+/// returns the first list index of the expression above 2147483647, which
+/// `Projection::compile` refuses.
 ///
 /// Errors carry the `ProjectionExpression` prefix, matching Amazon `DynamoDB`.
 ///
@@ -324,7 +346,7 @@ pub fn resolve_condition(
 pub fn parse_projection_expr(
     proj_str: &str,
     limits: &LimitsConfig,
-) -> Result<Vec<Vec<PathElement>>, DynamoDbError> {
+) -> Result<(Vec<Vec<PathElement>>, Option<String>), DynamoDbError> {
     check_expression_size(proj_str, ExpressionKind::Projection, limits)?;
     let result = tokenize_for(
         proj_str,
@@ -335,7 +357,8 @@ pub fn parse_projection_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&tokens)?;
         }
-        parse_projection(&tokens)
+        let paths = parse_projection_from(&tokens, proj_str)?;
+        Ok((paths, list_index_out_of_range(&tokens).map(str::to_owned)))
     });
     result.map_err(|e| prefix_expression_error(e, ExpressionKind::Projection))
 }
@@ -343,6 +366,11 @@ pub fn parse_projection_expr(
 /// Size-check, tokenize, reserved-word check, and parse a
 /// `KeyConditionExpression`, then reject a `#name` or `:value` the request
 /// does not define.
+///
+/// `maps` holds the request's `ExpressionAttributeNames` and
+/// `ExpressionAttributeValues`. The parse reads them to refuse an undefined
+/// reference, a `begins_with` operand of the wrong type and a second
+/// condition on one key attribute.
 ///
 /// Errors carry the `KeyConditionExpression` prefix, matching Amazon
 /// `DynamoDB`. The references are checked once the whole expression parses,
@@ -354,15 +382,18 @@ pub fn parse_projection_expr(
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError::ValidationException` for over-size, syntax,
-/// reserved-word, or undefined-reference errors.
+/// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
+/// reserved-word errors, for the faults above, and for a fault of the
+/// semantic pass in a key condition over the operator cap. A fault in the key
+/// condition's shape is the `Err` inside `Ok`, as
+/// [`parse_key_condition_with_maps`] returns it.
 pub fn parse_key_condition_expr(
     expr: &str,
     maps: &ExpressionMaps,
     limits: &LimitsConfig,
-) -> Result<KeyCondition, DynamoDbError> {
+) -> Result<Result<KeyCondition, DynamoDbError>, DynamoDbError> {
     check_expression_size(expr, ExpressionKind::KeyCondition, limits)?;
-    let (tokens, parsed) = tokenize_for(
+    tokenize_for(
         expr,
         limits.max_expression_tokens,
         ExpressionKind::KeyCondition,
@@ -371,33 +402,45 @@ pub fn parse_key_condition_expr(
         if limits.enforce_reserved_keywords {
             validate_no_reserved_words(&tokens)?;
         }
-        let parsed = parse_key_condition(&tokens)?;
-        Ok((tokens, parsed))
-    })
-    .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))?;
-    check_key_condition_refs(&tokens, maps)?;
-    Ok(parsed)
-}
-
-/// The first `#name` or `:value` token, in text order, that `maps` does not
-/// define.
-fn check_key_condition_refs(tokens: &[Token], maps: &ExpressionMaps) -> Result<(), DynamoDbError> {
-    for token in tokens {
-        match token {
-            Token::NameRef(name) if !maps.names.contains_key(name) => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid KeyConditionExpression: An expression attribute name used in the document path is not defined; attribute name: #{name}"
-                )));
+        // The service reads a key condition with the condition grammar first.
+        // A syntax error in that grammar comes before the operator count and
+        // the key condition rules (measured 2026-11-19: `pk = :p OR` answers
+        // token "<EOF>", near "OR"; `pk = :p =` token "=", near ":p ="; `pk =
+        // :p sk = :s` token "sk", near ":p sk ="). The count comes next: `pk =
+        // :v OR` + 150 terms answers the count, not the operator refusal, and
+        // 151 AND-joined equalities answer the count ahead of the
+        // one-condition-per-key check (measured 2026-10-25). A key condition
+        // over the cap that also holds an undefined placeholder or an operand
+        // of the wrong type answers that fault instead (measured 2026-11-20:
+        // `#x = :p AND` 150 terms answers the undefined `#x`). The semantic
+        // pass of a condition makes that check, so its function name and
+        // operand count faults, and a list index above 2147483647, come first
+        // too (not measured on a key condition). When the condition grammar
+        // refuses the text in another way, the key condition parser reports
+        // the error in its own words.
+        match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
+            Ok(condition) => {
+                if let Err(count) = validate_operator_count(
+                    &condition,
+                    ExpressionKind::KeyCondition,
+                    limits.max_expression_operators,
+                ) {
+                    validate_condition_semantics(
+                        &condition,
+                        list_index_out_of_range(&tokens),
+                        maps,
+                        ExpressionKind::KeyCondition,
+                        limits.condition_function_operands,
+                    )?;
+                    return Err(count);
+                }
             }
-            Token::Placeholder(value) if !maps.values.contains_key(value) => {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "Invalid KeyConditionExpression: An expression attribute value used in expression is not defined; attribute value: :{value}"
-                )));
-            }
-            _ => {}
+            Err(ConditionFault::Syntax(err)) => return Err(err),
+            Err(ConditionFault::Other(_)) => {}
         }
-    }
-    Ok(())
+        parse_key_condition_with_maps(&tokens, expr, maps)
+    })
+    .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))
 }
 
 /// Prefix an expression error with the expression type, matching `DynamoDB`'s format.
@@ -575,6 +618,39 @@ mod tests {
         );
     }
 
+    /// `parse_key_condition_expr` reads the request's `ExpressionAttributeNames`
+    /// and `ExpressionAttributeValues`, keyed with `#` and `:` as a request
+    /// carries them: a duplicate written through `#p` and an undefined `#u`
+    /// each answer the service's message. The core tests cover the other
+    /// rows.
+    #[test]
+    fn key_condition_parse_reads_the_request_maps() {
+        let names: HashMap<String, String> = [("#p".to_owned(), "pk".to_owned())].into();
+        let values: HashMap<String, AttributeValue> = [":a", ":b", ":c"]
+            .into_iter()
+            .map(|k| (k.to_owned(), AttributeValue::S("v".to_owned())))
+            .collect();
+        let maps = build_expression_maps(Some(&names), Some(&values));
+        for (expr, want) in [
+            (
+                "#p = :a AND pk = :b",
+                "Invalid KeyConditionExpression: KeyConditionExpressions must only contain \
+                 one condition per key",
+            ),
+            (
+                "pk = :a AND pk = :b AND #u = :c",
+                "Invalid KeyConditionExpression: An expression attribute name used in the \
+                 document path is not defined; attribute name: #u",
+            ),
+        ] {
+            let got = parse_key_condition_expr(expr, &maps, &LimitsConfig::default());
+            assert!(
+                matches!(&got, Err(DynamoDbError::ValidationException(msg)) if msg == want),
+                "expr {expr}: got {got:?}"
+            );
+        }
+    }
+
     /// Size and token limits raised so only the depth limit refuses the
     /// expressions below.
     fn raised() -> LimitsConfig {
@@ -675,3 +751,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "expression_helpers_order_tests.rs"]
+mod order_tests;

@@ -77,7 +77,7 @@ See [Install from source](install-from-source.md#install-postgresql) for the Pos
 
 **Cause:** The catalog's status, read from its migration ledgers, is not one this binary serves: exit 3 means migrations are pending, 4 that the catalog has a breaking migration this binary does not know, 5 that a person must act, and 6 that the migration lock or a running server outlasted `--lock-timeout`. The [status table](manuals/07-upgrade-manual.md#the-catalog-status) of the upgrade manual lists each status with its exit codes.
 
-**Fix:** Run the command the message prints. For pending migrations that is `extenddb migrate --config extenddb.toml --yes`, after the backup the message names.
+**Fix:** Run the command the message prints. For pending migrations that is `extenddb migrate --config extenddb.toml --yes`, after the backup the message names, or start the server with `--migrate`. For `serve`, exit 6 means that the wait outlasted `[server] catalog_upgrade_lock_timeout`, or that a migration held the lock when the server registered; start the server again once the lock is free.
 
 ### `the catalog at <location> is not initialized; create it with 'extenddb init'`
 
@@ -103,11 +103,25 @@ extenddb serve --port 19443 --config extenddb.toml  # use a different port
 
 ### `another extenddb process is already using <database> (lock held on <database>.lock)`
 
-**Cause:** A SQLite database file has one owner at a time. `extenddb serve` takes an exclusive lock on `<database>.lock` (next to the file SQLite opens, after resolving any `sqlite:` or `file:` form, relative path, or symlink) before it opens the database and holds it until it exits. `init` (through to the admin user being written), `migrate --yes`, and `destroy` take the same lock for as long as they run, because they rewrite or remove the file; `migrate --yes` waits for it for up to `--lock-timeout` seconds (60 by default) and then exits 6. The backend serializes writers inside one process and recovers interrupted work at startup, so a second server, or a migration or destroy under a running server, would corrupt the first one's work. Read-only commands (`settings`, `manage`, `verify`, `status`, and `migrate` without `--yes`) take no lock and run alongside a server.
+**Cause:** A SQLite database file has one owner at a time. `extenddb serve` takes an exclusive lock on `<database>.lock` (next to the file SQLite opens, after resolving any `sqlite:` or `file:` form, relative path, or symlink) before it opens the database and holds it until it exits. `init` (through to the admin user being written), `migrate --yes`, and `destroy` take the same lock for as long as they run, because they rewrite or remove the file; `migrate --yes` waits for it for up to `--lock-timeout` seconds (60 by default) and then exits 6. The backend serializes writers inside one process and recovers interrupted work at startup, so a second server, or a migration or destroy under a running server, would corrupt the first one's work. Read-only commands (`settings`, `manage`, `verify`, `status`, and `migrate` without `--yes`) take no lock and run alongside a server. `settings`, `verify`, `encryption-key status`, `encryption-key rewrap`, `encryption-key set-data-connection`, `backup list` and `backup purge` without `--confirm` open the database without the lock. They set the database file and its `-wal`, `-shm` and `-journal` files to mode 0600 when those are wider. They fail if they cannot (see the next entry).
 
 **Fix:** Stop the other process (`extenddb stop --config <config>` for a server), or point this command at a different database (`--sqlite-path` at `init` time). The lock is released by the operating system when the holder exits, including after a crash, so a leftover `<database>.lock` file is harmless and needs no cleanup.
 
 **Scope:** The lock is `flock(2)`, taken on Linux and macOS. It is advisory, and on network filesystems (NFS, SMB) its behavior depends on the server and mount options; keep SQLite databases on local disk. On other platforms no lock is taken and the server logs a warning at startup. The directory holding the database must be writable so the lock file can be created; a database in a read-only directory now fails to start with `cannot open lock file`. The lock file is created mode 0600 like the database itself; a world-readable lock file would let any local user hold the lock and keep the server from starting.
+
+### `cannot set the mode of SQLite file <path>: <error>` or `cannot set the mode of SQLite database <path>: <error>`
+
+**Cause:** The SQLite database file is the catalog, so it must be readable by its owner only. Without `[auth.encryption] key_file` it holds the encryption key next to the secrets it protects. With a KEK file it holds the wrapped data encryption key and the secrets encrypted under it. `init`, `migrate --yes`, `serve`, `settings`, `verify`, `destroy`, the `encryption-key` commands (`status`, `switch`, `rewrap`, `rotate`, `reset` and `set-data-connection`) and the `backup` commands (`list`, `purge`, `sync` and `remove-target`) set the database file and its `-wal`, `-shm` and `-journal` files to 0600 when they are wider. A command that creates a missing database file creates it with mode 0600, also under a umask that removes the owner's bits. The commands change only regular files, and leave a file already at 0600 or narrower as it is. They follow a symlink at the database name to the file SQLite opens. The `SQLite file` message means that a file wider than 0600 could not be set to 0600. It can also mean that the command could not look up the database file or one of its `-wal`, `-shm` or `-journal` files. The `SQLite database` message means the filesystem refused to set the mode of the database file the command created. Causes of the `SQLite file` message:
+- The database is on a read-only mount (`Read-only file system (os error 30)`) and its files are wider than 0600, for example files left at 0644 by an earlier version.
+- The database files belong to another user (`Operation not permitted (os error 1)`), for example a database shared through group permissions, or a host directory mounted into a container that runs as a different user.
+- The user running the command cannot search the directory that holds the database (`Permission denied (os error 13)`).
+- On Linux, `/proc` is not mounted, so the command cannot change a mode through `/proc/self/fd` (`/proc/self/fd/<n> is not available`).
+
+**Fix:** For a read-only mount, run one command against the same files on a writable mount first, as the user who owns them, for example `extenddb verify --config <config>`. It sets the files to 0600, and later commands on the read-only mount find nothing to change. Or set the modes yourself as the owner:
+```bash
+chmod 600 extenddb.sqlite extenddb.sqlite-wal extenddb.sqlite-shm
+```
+For files that belong to another user, run extenddb as that user. The lock file next to the database has the same requirement for `serve`, `migrate --yes`, `init` and `destroy`. For a directory the user cannot search, run extenddb as a user who can, or give that user search permission on the directory.
 
 ### `Failed to load TLS certificates: <error>`
 
@@ -198,9 +212,18 @@ use. Do not use symlinks that point outside the allowed directories.
 
 **Cause:** Export refuses to overwrite. Something already exists at the
 requested `FilePath`, so the export stopped rather than truncating it. A symlink
-at that path produces the same error rather than being followed.
+at that path produces the same error rather than being followed. A failed export
+removes its file, so what is there is a completed export, an export to that
+`FilePath` that is still running, a file from somewhere else, a partial file
+from a server that stopped during an export, an empty file from a request
+cancelled while the file was being created, or the file of a failed export that
+the server could not remove (the server logs a warning when that happens).
 
-**Fix:** Export to a new filename, or remove the existing file first.
+**Fix:** Export to a new filename. If an export to that `FilePath` may still be
+running, for example from a client that retried or from a second client, wait
+for it to answer or use another `FilePath` before you remove anything: removing
+its file makes it answer `COMPLETED` with no file at its `FilePath`. Otherwise
+remove the existing file first.
 
 ### `Failed to daemonize: <error>`
 
@@ -336,7 +359,7 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Cause:** The server keeps the key that opens stored secrets and the cached signing keys in memory it locks out of swap and core dumps, sized by `[auth.cache] max_entries` (two 32-byte slots per entry, 640,000 bytes for the default, plus one buffer per runtime worker thread). The process's memlock limit is below that size: 64 KiB is the kernel default before Linux 5.16, and `mlock` of 1 MiB fails with `ENOMEM` under it. With `key_file` set the server refuses to start and names the memlock limit it needs; without `key_file` it logs a warning and starts with the keys in unlocked memory.
 
-**Fix:** Raise the limit: `LimitMEMLOCK=16M` in the systemd unit, `--ulimit memlock=` for a container, or a smaller `max_entries`. To start anyway with `key_file` set, `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. On kernels that count `memfd_secret` pages per user, locked pages can also mean that this user's stores together exceed the limit. See the admin guide's Memory locking section. `serve` sets the key store up before it reads the catalog, so a refusal from the catalog (one of the entries above) can follow at the next start once the limit is raised.
+**Fix:** Raise the limit: `LimitMEMLOCK=16M` in the systemd unit, `--ulimit memlock=` for a container, or a smaller `max_entries`. To start anyway with `key_file` set, `[auth.encryption] require_locked_memory = false` turns the refusal into a warning. A message that the key store cannot hold or cannot allocate the configured slots does not change with that setting: lower `max_entries`. The startup log line names the protection in force: `memfd_secret`, locked pages, or none. On kernels that count `memfd_secret` pages per user, locked pages can also mean that this user's stores together exceed the limit. See the admin guide's Memory locking section. `serve` checks the catalog, and under `catalog_upgrade = "apply"` migrates it, before it sets the key store up. A catalog refusal (one of the entries above) therefore comes first. This refusal can follow once the catalog is current.
 
 ### The server dies with a bus error at startup
 
@@ -358,6 +381,8 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Fix:** Check that ExtendDB is running with `extenddb status`. If using a non-default port or config, pass the same `--config` or `--port` to `extenddb stop`.
 
+For a server started with `--port 0`, pass the port that `serve` printed.
+
 ### `Failed to read PID file <path>: <error>`
 
 **Cause:** The PID file exists but cannot be read (permission denied, I/O error).
@@ -370,15 +395,27 @@ The last ring write of `rotate` is conditional too, on the two-DEK ring of its f
 
 **Fix:** Delete the PID file manually and use `extenddb status` or `ps` to find the ExtendDB process. Stop it with `kill <pid>`.
 
+### `PID file <path> names process <pid>, which is not an extenddb server`
+
+**Cause:** A running server holds a lock on its PID file, and nothing holds this one. The process it names is alive, but nothing accepts connections on the port at the bind address `stop` reads from the config file and the `EXTENDDB__` variables, or at 127.0.0.1. `stop` takes the process for one the system gave the PID to after the server exited without removing its file, for example after a crash. It does not signal it, removes the stale file, and exits 0.
+
+**Fix:** If no server should be running, none. A server that an earlier release started with `serve --foreground --write-pid-file`, bound to an address the config `stop` read does not name, also holds no lock: if `extenddb serve` then fails to bind the port, find that server with `ss -ltnp` and stop it with `kill <pid>`.
+
+### `PID file <path> names process <pid>, but no extenddb server holds the file`
+
+**Cause:** Nothing holds the PID file's lock, but the process it names is alive and something accepts connections on the server's address, so `stop` cannot tell whether that process is the server and does not signal it. A server that an earlier release started with `serve --foreground --write-pid-file` holds no lock on its PID file.
+
+**Fix:** Check the process with `ps -p <pid>`. If it is the server, stop it with `kill <pid>`; a server started by this release holds the lock, and `extenddb stop` works with it.
+
 ### `Failed to send SIGTERM to pid <pid>: <error>`
 
 **Cause:** `extenddb stop` found a valid PID but could not send SIGTERM. Common causes: permission denied (the ExtendDB process is owned by a different user) or the process exited between the liveness check and the signal send.
 
 **Fix:** If permission denied, run `extenddb stop` as the same user that started ExtendDB. If the process already exited, the stale PID file will be cleaned up on the next `extenddb stop` invocation.
 
-### `extenddb (pid <pid>) did not exit within 76s after SIGTERM`
+### `extenddb (pid <pid>) did not exit within 106s after SIGTERM`
 
-**Cause:** The server received SIGTERM but did not shut down within the 76-second timeout, the sum of its shutdown bounds (5 s to drain connections, 30 s for running backup jobs to end, 36 s to stop its background workers and give up its serving registration, 5 s for its runtime). It may be stuck draining long-running requests or waiting on a database operation.
+**Cause:** The server received SIGTERM but did not shut down within the 106-second timeout, the sum of its shutdown bounds (5 s to drain connections, 30 s for requests still running to end, 30 s for running backup jobs to end, 36 s to stop its background workers and give up its serving registration, 5 s for its runtime). It may be stuck on a request or a backup job that outlived its bound, or waiting on a database operation.
 
 **Fix:** Send SIGKILL to force termination: `kill -9 <pid>`. Check PostgreSQL for long-running queries that may be blocking shutdown.
 
@@ -1029,29 +1066,54 @@ Keys imported earlier keep working while import is disabled.
 
 ## Import/Export Errors
 
-### `Source path does not exist: <path>`
+An export that fails removes its file, so it can be retried with the same
+`FilePath`. A server that stops during an export can still leave a partial file
+there, a request cancelled while the file is being created can leave an empty
+one, and a file the server could not remove stays where it is; the server logs a
+warning with the path and the error when that happens.
 
-**Cause:** The `FileSource.Path` in an `ImportTable` request points to a file or directory that does not exist on the server's filesystem.
+An export syncs its file and the directory that holds it before it answers
+`COMPLETED`. When the server cannot open that directory (for example, it can
+write to the directory but not read it) or the filesystem cannot sync a
+directory, the export completes without the directory sync and the server logs
+a warning. Without that sync, a crash of the host soon after the answer can lose
+the file's directory entry.
+
+### `Path does not exist or is not accessible`
+
+**Cause:** The `FileSource.Path` in an `ImportTable` request points to a file or directory that does not exist on the server's filesystem, or that the ExtendDB process cannot reach.
 
 **Fix:** Verify the path is correct and accessible to the ExtendDB process. Paths are relative to the server's working directory.
 
-### `Cannot open source file: <error>`
+### `Cannot open source file`
 
 **Cause:** The import source file exists but cannot be opened (permission denied, is a directory, etc.).
 
 **Fix:** Check file permissions. The ExtendDB process must have read access to the file.
 
-### `Invalid JSON at line N: <error>`
+### An import ends `FAILED` with `ItemValidationError`
 
-**Cause:** A line in the DYNAMODB_JSON import file is not valid JSON.
+**Cause:** The import refused a line or an item of the file, as DynamoDB does. These end the import of their file:
 
-**Fix:** Each line must be a valid JSON object. The format is one item per line: `{"Item": {"pk": {"S": "val"}, ...}}` or bare `{"pk": {"S": "val"}, ...}`.
+- a DYNAMODB_JSON line that is not a JSON object, has no `Item` member, or holds a `B` value that is not padded base64
+- a line whose `Item` the reader cannot read, such as one with an unknown type descriptor
+- an item holding a value that is not a number
+
+The items ahead of the line or item that ends the file are imported, and the lines after it are not read. An item that fails a check is skipped, and the import reads the next line. The checks are a missing key, a key of another type, a number out of range, and a size or nesting limit. Each counts as one error in `ErrorCount`. `ProcessedItemCount` is the imported items plus the errors. The table keeps the imported items.
+
+**Fix:** The server log has one line per refused line or item, with the import ARN, the line or item number and the cause. Each line must be one JSON object of the form `{"Item": {"pk": {"S": "val"}, ...}}`. This holds for an `ION` import too, because ExtendDB reads an `ION` file with the `DYNAMODB_JSON` reader. A file in Amazon Ion text, whose lines start with an Ion version marker such as `$ion_1_0`, ends at line 1 with nothing imported. Fix the file and import it into a new table.
+
+### `Cannot create export file`
+
+**Cause:** The parent directory exists, but the server could not create the file in it: no write permission on the directory, a read-only filesystem, or a filesystem with no free inodes. A filesystem whose data space is full can still create the file, and the export then answers `Cannot write export file`.
+
+**Fix:** Give the ExtendDB process write access to the destination directory, or free inodes on the filesystem by removing files, then export again.
 
 ### `Cannot write export file`
 
-**Cause:** The export destination path is not writable (permission denied, disk full, etc.).
+**Cause:** The server created the export file but could not write, flush or sync it, or sync the directory that holds it: a full disk, the file size limit, an I/O error, or the server's limit on open files. On macOS the server syncs the file with `F_FULLFSYNC`, which some network volumes, such as SMB mounts, refuse with `ENOTSUP`, so an export to such a volume gets this error. The export removes the file before it answers. If the server cannot remove it, the file stays and the server logs a warning with the path and the error.
 
-**Fix:** Check that the ExtendDB process has write access to the destination directory. The server creates the account directory (`<export root>/<account id>`) at the account's first export; any other directory in `FilePath` must already exist, or the export fails with `Parent directory does not exist or is not accessible`.
+**Fix:** Check that the disk has room and that the ExtendDB process can write to the destination directory, then export again. On macOS, export to a local volume rather than a network volume that refuses `F_FULLFSYNC`. The same `FilePath` can be used, unless the server logged that it could not remove the file; remove that file first. Only the account directory, `<root>/<account id>/`, is created for you. An export whose parent directory does not exist is refused with `Parent directory does not exist or is not accessible`, so create any other directory in the path first.
 
 ### `Permission denied` opening an export file or directory after upgrading to v0.1.15
 
@@ -1059,11 +1121,17 @@ Keys imported earlier keep working while import is disabled.
 
 **Fix:** Read the file as the server's user or as root, copy it out of the container with `docker cp <container>:<path> .`, or run the container as the reader's uid (`--user`). The upgrade manual's [v0.1.15 entry](manuals/07-upgrade-manual.md#v0115-export-files-are-created-0600-and-the-import-and-export-directories-the-server-creates-0700) gives the details, and how to keep a group's access to import files.
 
-### `Invalid table ARN: <arn>`
+### `One or more parameter values were invalid: tableArn is not a valid ARN`
 
-**Cause:** The `TableArn` in an `ExportTableToPointInTime` request is not a valid DynamoDB table ARN.
+**Cause:** The `TableArn` in an `ExportTableToPointInTime` request is not a well-formed DynamoDB table ARN. The server refuses it before authorization.
 
 **Fix:** Use the full ARN format: `arn:aws:dynamodb:<region>:<account>:table/<name>`. You can get the ARN from `DescribeTable`.
+
+### `Invalid Request: Table ARN is invalid.`
+
+**Cause:** The `TableArn` in an `ExportTableToPointInTime` request is the ARN of an index, a stream or a backup of a table rather than the ARN of the table.
+
+**Fix:** Use the table's own ARN, `arn:aws:dynamodb:<region>:<account>:table/<name>`, which `DescribeTable` returns.
 
 ## GSI Async Update Behavior
 

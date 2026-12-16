@@ -224,8 +224,9 @@ pub async fn heartbeat_backup_row(
 
 /// The driver's error for a request whose connection closed before the
 /// answer came. cdrs-tokio 9.1.0 closes a connection that does not answer a
-/// heartbeat within 10 s and fails each request on it with this text, also a
-/// request the node has already received.
+/// heartbeat within the session's timeout (`HEARTBEAT_TIMEOUT` in session.rs,
+/// 120 s). It then fails each request on it with this text, also a request
+/// the node has already received.
 const CONNECTION_CLOSED: &str = "Connection closed while waiting for response!";
 
 /// Whether a write's outcome cannot be told from its error: the statement

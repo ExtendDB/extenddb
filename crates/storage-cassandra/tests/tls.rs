@@ -12,11 +12,15 @@
 //!   signed none of them), `client.pem` and `client-key.pem` (a client
 //!   certificate the CA signed, the key readable by its owner only).
 //! - `EXTENDDB_TEST_CASSANDRA_TLS_CONTACT_POINT`: a node that requires TLS
-//!   and presents a certificate for `localhost` and `127.0.0.1`.
+//!   and presents a certificate for `localhost` and `127.0.0.1`, given as an
+//!   IP address (`127.0.0.1:<port>`), so that its first row checks the node
+//!   against its IP address.
 //! - `EXTENDDB_TEST_CASSANDRA_MTLS_CONTACT_POINT`: such a node that also
 //!   requires a client certificate (`require_client_auth: true`).
+//! - `EXTENDDB_TEST_CASSANDRA_TLS_DNS_CONTACT_POINT`: `localhost:<port>`, a
+//!   node that requires TLS and presents a certificate for `localhost` only.
 //!
-//! Both nodes use `PasswordAuthenticator` with `cassandra`/`cassandra`, as
+//! The nodes use `PasswordAuthenticator` with `cassandra`/`cassandra`, as
 //! the plaintext test node does.
 
 use std::time::Duration;
@@ -74,7 +78,8 @@ struct Row {
 }
 
 /// The node certificate is checked against the configured CA and for the
-/// server name, which defaults to the node's IP address; a node that
+/// server name, which defaults to the contact point's host name when it is
+/// given as one, and else to the node's IP address; a node that
 /// requires a client certificate gets one from the section and refuses a
 /// session without it; and a plaintext session is refused by a node that
 /// requires TLS. A refused row names the handshake's cause, so a node that
@@ -169,9 +174,43 @@ async fn tls_sections_against_nodes_that_require_tls() {
             },
         ]);
     }
+    if let Some(point) = variable("EXTENDDB_TEST_CASSANDRA_TLS_DNS_CONTACT_POINT") {
+        let ip_point = point.replacen("localhost", "127.0.0.1", 1);
+        rows.extend([
+            Row {
+                name: "a certificate for localhost only, the contact point's host name",
+                contact_point: point.clone(),
+                tls: Some(CassandraTlsConfig {
+                    ca_path: file("ca.pem"),
+                    ..Default::default()
+                }),
+                expect: Expect::Connects,
+            },
+            Row {
+                name: "a certificate for localhost only, the contact point's host name, \
+                       and a server name the certificate is not for",
+                contact_point: point,
+                tls: Some(CassandraTlsConfig {
+                    ca_path: file("ca.pem"),
+                    server_name: Some("cassandra.example".to_owned()),
+                    ..Default::default()
+                }),
+                expect: Expect::Refused("certificate not valid for name \"cassandra.example\""),
+            },
+            Row {
+                name: "a certificate for localhost only, a contact point given as an IP address",
+                contact_point: ip_point,
+                tls: Some(CassandraTlsConfig {
+                    ca_path: file("ca.pem"),
+                    ..Default::default()
+                }),
+                expect: Expect::Refused("certificate not valid for name \"127.0.0.1\""),
+            },
+        ]);
+    }
     assert!(
         !rows.is_empty(),
-        "EXTENDDB_TEST_CASSANDRA_TLS_DIR is set but neither contact point variable is"
+        "EXTENDDB_TEST_CASSANDRA_TLS_DIR is set but no contact point variable is"
     );
 
     for row in rows {

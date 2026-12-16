@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+import uuid
 
 import boto3
 import pytest
@@ -43,7 +44,7 @@ import requests
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
-from raw_signed_request import signed_post
+from raw_signed_request import client_post, signed_post
 
 NEST = "Nesting Levels have exceeded supported limits"
 NEST_FULL = (
@@ -230,22 +231,36 @@ def test_a_body_far_past_the_ceiling_is_a_messageless_serialization_error(
     assert _is_messageless_serialization_error(resp.json()), resp.text
 
 
-def _unauthenticated_put(dynamodb_client, endpoint_url, body: bytes, signing: str):
-    """POST a raw PutItem body with no Authorization header ("unsigned"), or
+def _unauthenticated_post(
+    dynamodb_client, endpoint_url, body: bytes, signing: str, operation="PutItem"
+):
+    """POST a raw `operation` body with no Authorization header ("unsigned"),
     signed with the caller's access key and a wrong secret key
-    ("bad-signature")."""
+    ("bad-signature"), or signed for an access key that does not exist
+    ("unknown-key")."""
     endpoint = dynamodb_client.meta.endpoint_url
     if signing == "unsigned":
         return requests.post(
             endpoint,
             data=body,
             headers={
-                "X-Amz-Target": "DynamoDB_20120810.PutItem",
+                "X-Amz-Target": f"DynamoDB_20120810.{operation}",
                 "Content-Type": "application/x-amz-json-1.0",
             },
             # ExtendDB serves a self-signed certificate; the service does not.
             verify=endpoint_url is None,
             timeout=30,
+        )
+    if signing == "unknown-key":
+        # Not the documented example key: dev mode seeds that pair as a
+        # working credential.
+        return signed_post(
+            endpoint,
+            "AKIAEXAMPLEEXAMPLE01",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            dynamodb_client.meta.region_name,
+            operation,
+            body,
         )
     frozen = boto3.Session().get_credentials().get_frozen_credentials()
     secret = frozen.secret_key
@@ -255,7 +270,7 @@ def _unauthenticated_put(dynamodb_client, endpoint_url, body: bytes, signing: st
         frozen.access_key,
         wrong_secret,
         dynamodb_client.meta.region_name,
-        "PutItem",
+        operation,
         body,
         session_token=frozen.token,
     )
@@ -305,7 +320,7 @@ def test_a_malformed_deep_body_is_refused_before_authentication(
         body = _raw_put_body(table, "malformed", wrappers)[:-1]
     else:
         body = _raw_put_body(table, "malformed", wrappers, leaf)
-    resp = _unauthenticated_put(dynamodb_client, endpoint_url, body, signing)
+    resp = _unauthenticated_post(dynamodb_client, endpoint_url, body, signing)
     assert resp.status_code == 400, resp.text
     assert _is_messageless_serialization_error(resp.json()), resp.text
 
@@ -335,7 +350,7 @@ def test_a_complete_deep_body_reaches_authentication(
     # InvalidSignatureException (2 of 2 sends each, us-east-1, 2026-11-19 for
     # the first four rows, and for the rest the dates LOOSE_LEAVES gives).
     body = _raw_put_body(table, "unauthenticated", wrappers, leaf) + tail
-    resp = _unauthenticated_put(dynamodb_client, endpoint_url, body, signing)
+    resp = _unauthenticated_post(dynamodb_client, endpoint_url, body, signing)
     assert resp.status_code == 400, resp.text
     expected = (
         "MissingAuthenticationToken"
@@ -345,3 +360,81 @@ def test_a_complete_deep_body_reaches_authentication(
     assert resp.json()["__type"].startswith(
         f"com.amazon.coral.service#{expected}"
     ), resp.text
+
+
+def _lists(levels: int) -> list:
+    """`levels` nested JSON arrays, the innermost one empty."""
+    value: list = []
+    for _ in range(levels - 1):
+        value = [value]
+    return value
+
+
+EXPECTED_33 = {"a": {"Value": _deep(33)}}
+
+# Members beside an `Expected` value that make a PutItem, UpdateItem or
+# DeleteItem body 128 JSON levels deep or more, and the operations that read
+# the member. The service sends the nesting text without `1 validation error
+# detected: ` only when the members that the operation reads hold 128 levels
+# or more; an `Expected` value of 33 maps holds 70. The rows: a member that no
+# operation reads (`Zzz`), at the top level or in the entry; an
+# `AttributeValueList` member of 61 maps (127 levels) beside such a member; and
+# `Key`, `Item` and `AttributeUpdates` values of 63 maps, which only some of
+# the three operations read (us-east-1, 2026-12-14, 2 of 2 sends per row and
+# operation, on a table name that no table carries).
+READ_MEMBER_ROWS = [
+    pytest.param({"Zzz": _lists(127)}, EXPECTED_33, (), id="unknown-member-128-levels"),
+    pytest.param({"Zzz": _lists(130)}, EXPECTED_33, (), id="unknown-member-131-levels"),
+    pytest.param(
+        {}, {"a": {"Value": _deep(33), "Zzz": _lists(127)}}, (), id="unknown-member-in-the-entry"
+    ),
+    pytest.param(
+        {"Zzz": _lists(127)},
+        {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep(61)]}},
+        (),
+        id="list-member-127-levels-beside-an-unknown-member",
+    ),
+    pytest.param(
+        {"Key": {"pk": _deep(63), "sk": {"S": "1"}}},
+        EXPECTED_33,
+        ("UpdateItem", "DeleteItem"),
+        id="key-maps-63",
+    ),
+    pytest.param(
+        {"Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "d": _deep(63)}},
+        EXPECTED_33,
+        ("PutItem",),
+        id="item-maps-63",
+    ),
+    pytest.param(
+        {"AttributeUpdates": {"c": {"Action": "PUT", "Value": _deep(63)}}},
+        EXPECTED_33,
+        ("UpdateItem",),
+        id="attribute-updates-maps-63",
+    ),
+]
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "UpdateItem", "DeleteItem"])
+@pytest.mark.parametrize(("members", "expected", "bare_on"), READ_MEMBER_ROWS)
+def test_only_the_members_read_drop_the_prefix_of_the_nesting_text(
+    dynamodb_client, operation, members, expected, bare_on
+):
+    # Sent as a raw body: no client library sends a member that the operation
+    # does not have.
+    key = {"pk": {"S": "a"}, "sk": {"S": "1"}}
+    body = {
+        "TableName": "extenddb-test-missing-" + uuid.uuid4().hex[:12],
+        ("Item" if operation == "PutItem" else "Key"): key,
+        "Expected": expected,
+    }
+    if operation == "UpdateItem":
+        body["AttributeUpdates"] = {"c": {"Action": "PUT", "Value": {"S": "z"}}}
+    body.update(members)
+    status, answer = client_post(dynamodb_client, operation, body)
+    message = NEST_FULL if operation in bare_on else "1 validation error detected: " + NEST_FULL
+    assert status == 400, answer
+    assert (
+        answer.get("__type", "").split("#")[-1],
+        answer.get("message", answer.get("Message")),
+    ) == ("ValidationException", message), answer

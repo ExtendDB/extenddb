@@ -8,7 +8,7 @@ use extenddb_core::types::{
     AttributeDefinition, AttributeValue, Item, KeySchemaElement, KeyType, ScalarAttributeType,
 };
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Parsed sort key value ready for SQL binding.
 pub enum SortKeyValue {
@@ -210,18 +210,16 @@ pub fn refuse_conditions_beyond_first_range(
 ///   conflicting one rather than inventing an error the service does not return.
 ///
 /// Existing definitions keep their order and are never rewritten; new ones are
-/// appended in request order.
+/// appended in request order, each name looked up once in a set.
 #[must_use]
 pub fn merge_attribute_definitions(
     existing: &[AttributeDefinition],
     incoming: &[AttributeDefinition],
 ) -> Vec<AttributeDefinition> {
+    let mut names: HashSet<&str> = existing.iter().map(|d| d.attribute_name.as_str()).collect();
     let mut merged = existing.to_vec();
     for new_def in incoming {
-        let already_defined = merged
-            .iter()
-            .any(|ad| ad.attribute_name == new_def.attribute_name);
-        if !already_defined {
+        if names.insert(new_def.attribute_name.as_str()) {
             merged.push(new_def.clone());
         }
     }

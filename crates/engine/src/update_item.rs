@@ -11,7 +11,11 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionMaps, PathElement, UpdateAction};
+use extenddb_core::expression::{
+    ExpressionKind, ExpressionMaps, PathElement, UpdateAction, expression_paths,
+    refuse_operand_path_into_index_key, refuse_write_path_into_key, update_operand_paths,
+    update_paths,
+};
 use extenddb_core::types::{
     AttributeValue, Item, ReturnValues, TableKeyInfo, UpdateItemInput, UpdateItemOutput,
     item_size_bytes,
@@ -98,10 +102,7 @@ pub(crate) async fn handle_update_item_with(
         .update_expression
         .as_ref()
         .is_some_and(|s| !s.is_empty());
-    let has_condition = input
-        .condition_expression
-        .as_ref()
-        .is_some_and(|s| !s.is_empty());
+    let has_condition = input.condition_expression.is_some();
     let has_expected = input.expected.as_ref().is_some_and(|m| !m.is_empty());
     let has_cond_op = input.conditional_operator.is_some();
 
@@ -154,6 +155,29 @@ pub(crate) async fn handle_update_item_with(
         Some(merged)
     };
 
+    // A value of 33 wrappers or more, then the numbers of
+    // ExpressionAttributeValues, nested ones included, come ahead of an empty
+    // ConditionExpression (measured 2026-12-09), the parameter usage checks,
+    // the expressions, the undefined and unused names and values, and the
+    // table lookup (measured 2026-11-23 on a table that does not exist, and
+    // 2026-12-14 for the nesting).
+    extenddb_core::validation::number::operations::update_item_values(&input)?;
+
+    // Values over the size limit come next, ahead of an empty
+    // ConditionExpression (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
+
+    // An empty ConditionExpression comes next, with the single-item prefix.
+    // PutItem and DeleteItem leave it to `resolve_condition`.
+    crate::expression_helpers::empty::refuse_empty_expression(
+        input.condition_expression.as_deref(),
+        ExpressionKind::Condition,
+    )
+    .map_err(single_item_write_prefix)?;
     let has_expr = has_update_expr || has_condition;
     // The single-item write APIs name no expression in the values message and
     // wrap every expression-stage error in `1 validation error detected: `.
@@ -185,16 +209,13 @@ pub(crate) async fn handle_update_item_with(
         &ctx.limits,
     )
     .map_err(single_item_write_prefix)?;
-    // The storage layer sizes a desugared legacy update against the item limit
-    // the way the service sizes `AttributeUpdates`, not an expression.
-    maps.legacy_attribute_updates = input.attribute_updates.is_some();
     maps.finished_item_sizing = finished_item_sizing;
 
     // No UpdateExpression and no AttributeUpdates: no-op upsert.
     // Some("") still errors via parse_update_expr_checked. The checked parse
     // runs the service's ordered walk over the parsed actions (function
     // names, operand counts and types, undefined references, repeated
-    // sections) and then the overlapping-path rule, all ahead of the table
+    // sections) and then the overlap and conflict path rule, all ahead of the table
     // lookup.
     let actions = if let Some(update_expr) = effective_update_expr.as_deref() {
         crate::expression_helpers::parse_update_expr_checked(update_expr, &maps, &ctx.limits)
@@ -244,6 +265,46 @@ pub(crate) async fn handle_update_item_with(
     // `expression::apply_update_validated`, which every backend applies to the
     // evaluated image and which no expression form can bypass.
 
+    // Validate that no update action targets a key attribute (REQ-DATA-003)
+    validate_no_key_updates(&actions, &key_info, &maps)?;
+
+    // A literal operand assigned to a secondary-index key must carry the key's
+    // declared type, and so must a list_append or arithmetic value, whose type
+    // the statement fixes whatever its operands read. DynamoDB checks this on
+    // the statement itself, ahead of the condition and ahead of applying any
+    // action, so it is reported even when the condition would fail or another
+    // action could not be applied. A value written from an attribute reference
+    // or from if_not_exists is checked by the storage layer
+    // on the written item instead.
+    extenddb_core::validation::validate_index_key_literal_operands(
+        &actions,
+        &extenddb_core::validation::index_key_refs(&key_info),
+        &key_info.attribute_definitions,
+        &maps,
+    )?;
+
+    // A path into a key attribute in the condition, then in the update, then
+    // in a function or arithmetic operand of the update (measured 2026-12-12:
+    // `SET note = pk.leaf` with the condition `lsi1sk.leaf = :v` names
+    // lsi1sk; 2026-12-13: `SET note = if_not_exists(pk.leaf, :v), lsi1sk.x =
+    // :v` names lsi1sk). A vector or search schema fault of a value that the
+    // update assigns comes first (measured 2026-12-13).
+    let path_refusal = condition
+        .iter()
+        .try_for_each(|c| refuse_write_path_into_key(expression_paths(c), &maps, &key_info))
+        .and_then(|()| refuse_write_path_into_key(update_paths(&actions), &maps, &key_info))
+        .and_then(|()| {
+            refuse_operand_path_into_index_key(update_operand_paths(&actions), &maps, &key_info)
+        });
+    if let Err(refusal) = path_refusal {
+        extenddb_core::validation::validate_vector_write(
+            &crate::transact_write_items::assigned_vector_attributes(&actions, &maps),
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+        return Err(refusal);
+    }
+
     // Amazon DynamoDB enforces the nesting-depth limit on EVERY
     // ExpressionAttributeValue, condition-only placeholders included: a
     // 32-level value referenced solely by a ConditionExpression answers the
@@ -252,36 +313,12 @@ pub(crate) async fn handle_update_item_with(
     // regions did behave that way; re-measured 2026-08-24, both us-east-1 and
     // eu-west-2 apply the limit to the whole map, so the per-placeholder walk
     // this replaced is gone. A 31-level value still passes and the condition
-    // evaluates normally.
+    // evaluates normally. A value of 33 wrappers or more is refused ahead of
+    // the table lookup (`update_item_values`). Beside a path into a key
+    // attribute, a value of 32 wrappers answers the path (measured
+    // 2026-12-14).
     if let Some(values) = &input.expression_attribute_values {
         extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
-    }
-
-    // Validate that no update action targets a key attribute (REQ-DATA-003)
-    validate_no_key_updates(&actions, &key_info, &maps)?;
-
-    // A literal operand assigned to a secondary-index key must carry the key's
-    // declared type. DynamoDB checks this on the statement itself, ahead of
-    // the condition and ahead of applying any action, so it is reported even
-    // when the condition would fail or another action could not be applied.
-    // A value computed from the existing item is checked by the storage layer
-    // on the written item instead.
-    {
-        let idx_refs: Vec<extenddb_core::validation::IndexKeyRef<'_>> = key_info
-            .global_secondary_indexes
-            .iter()
-            .chain(key_info.local_secondary_indexes.iter())
-            .map(|idx| extenddb_core::validation::IndexKeyRef {
-                index_name: &idx.index_name,
-                key_schema: &idx.key_schema,
-            })
-            .collect();
-        extenddb_core::validation::validate_index_key_literal_operands(
-            &actions,
-            &idx_refs,
-            &key_info.attribute_definitions,
-            &maps,
-        )?;
     }
 
     let return_old = matches!(

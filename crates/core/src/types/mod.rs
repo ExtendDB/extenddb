@@ -13,8 +13,10 @@ mod table;
 mod transaction;
 mod warm_throughput;
 
+pub(crate) use attribute_value::from_descriptor;
 pub use attribute_value::{
-    AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, decode_base64, is_base64_refusal,
+    AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, check_binaries, decode_base64,
+    decode_padded_base64, is_base64_refusal,
 };
 pub use backup::{
     BackupDescription, BackupDetails, BackupSummary, ContinuousBackupsDescription,

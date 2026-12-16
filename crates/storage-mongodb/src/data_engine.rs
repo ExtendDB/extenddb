@@ -21,8 +21,8 @@ use extenddb_storage::util::{
     composite_pk_to_text, encode_netstring_composite, pk_to_text, scan_segment, sk_info,
 };
 use extenddb_storage::{
-    DataEngine, IdempotencyKey, ItemPairResult, QueryResult, StreamCapture, TransactGetOp,
-    TransactWriteOp,
+    DataEngine, IdempotencyKey, ItemPairResult, QueryResult, ReadOptions, StreamCapture,
+    TransactGetOp, TransactWriteOp,
 };
 
 use crate::MongoEngine;
@@ -185,10 +185,21 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    /// `_opts.consistent_read` is accepted and not acted on. On a replica-set
+    /// connection every read goes to the primary: `guarded_client_options`
+    /// (behind `connect_guarded` and `MongoEngine::new`) refuses a connection
+    /// string with a non-primary read preference. A `directConnection=true`
+    /// string pins one member instead, and the driver sends its reads with
+    /// `$readPreference: primaryPreferred`, as the server selection
+    /// specification asks for a direct connection, so a member that stepped
+    /// down keeps answering reads. A routing change would select
+    /// `secondaryPreferred` per operation on a `false` read against a replica
+    /// set; `true` stays on the primary.
     fn get_item(
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
+        _opts: ReadOptions,
     ) -> BoxFuture<'_, Result<Option<Item>, StorageError>> {
         let key_info = key_info.clone();
         let key = key.clone();
@@ -254,6 +265,7 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    /// `_opts`: see `get_item`.
     fn query(
         &self,
         key_info: &TableKeyInfo,
@@ -263,6 +275,7 @@ impl DataEngine for MongoEngine {
         limit: Option<i64>,
         exclusive_start_key: Option<&Item>,
         index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxFuture<'_, QueryResult> {
         let key_info = key_info.clone();
         let key_condition = key_condition.clone();
@@ -283,6 +296,7 @@ impl DataEngine for MongoEngine {
         })
     }
 
+    /// `_opts`: see `get_item`.
     fn scan(
         &self,
         key_info: &TableKeyInfo,
@@ -291,6 +305,7 @@ impl DataEngine for MongoEngine {
         segment: Option<i64>,
         total_segments: Option<i64>,
         index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxFuture<'_, QueryResult> {
         let key_info = key_info.clone();
         let exclusive_start_key = exclusive_start_key.cloned();
@@ -386,12 +401,7 @@ impl DataEngine for MongoEngine {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GsiBackfillMode {
     Live,
-    #[allow(dead_code)]
     Restore,
-}
-
-fn uses_live_backfill_transaction(mode: GsiBackfillMode) -> bool {
-    matches!(mode, GsiBackfillMode::Live)
 }
 
 /// Invariants shared by every item in one GSI backfill batch.
@@ -405,13 +415,6 @@ pub(crate) struct GsiBackfillContext<'a> {
 
 #[async_trait::async_trait]
 trait GsiIndexWriter: Send + Sync {
-    async fn replace(
-        &self,
-        filter: Document,
-        replacement: Document,
-        options: mongodb::options::ReplaceOptions,
-    ) -> Result<(), StorageError>;
-
     async fn replace_in_session(
         &self,
         filter: Document,
@@ -423,19 +426,6 @@ trait GsiIndexWriter: Send + Sync {
 
 #[async_trait::async_trait]
 impl GsiIndexWriter for mongodb::Collection<Document> {
-    async fn replace(
-        &self,
-        filter: Document,
-        replacement: Document,
-        options: mongodb::options::ReplaceOptions,
-    ) -> Result<(), StorageError> {
-        self.replace_one(filter, replacement)
-            .with_options(options)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-        Ok(())
-    }
-
     async fn replace_in_session(
         &self,
         filter: Document,
@@ -545,9 +535,17 @@ impl MongoEngine {
 
         let tx_options = self.write_transaction_options();
         let mut lost_create_races = 0;
+        let contention_started = contention_clock_start();
 
         let mut last_cause = String::new();
-        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+        for attempt in 0..CONTENTION_RETRY_ATTEMPTS {
+            if contention_deadline_passed(attempt, contention_started, self.contention_deadline) {
+                return Err(crate::write_conflict::contention_deadline_exhausted(
+                    "PutItem",
+                    self.contention_deadline,
+                    &last_cause,
+                ));
+            }
             let new_doc =
                 item_to_document(&item, &key_info.key_schema, &key_info.attribute_definitions)?;
             // Capture before the transaction's first database operation. If
@@ -641,10 +639,11 @@ impl MongoEngine {
                     // The arm is a defence: a duplicate-key error here means
                     // a document in this transaction's snapshot holds the
                     // item's `_id` without matching the key filter. It runs
-                    // the transaction again with the retry budget and
-                    // backoff of a write conflict, and the put gives up with
-                    // the create race error when every attempt meets that
-                    // document.
+                    // the transaction again with the backoff of a write
+                    // conflict and counts the attempt against
+                    // `TRANSIENT_RETRY_ATTEMPTS`, and the put gives up with
+                    // the create race error once that many attempts have met
+                    // such a document.
                     let old_doc = match coll
                         .find_one_and_replace(key_filter.clone(), new_doc)
                         .with_options(opts)
@@ -699,6 +698,15 @@ impl MongoEngine {
                     let _ = session.abort_transaction().await;
                     if lost_create_race {
                         lost_create_races += 1;
+                        // A duplicate key on `_id` counts against the create
+                        // race budget: a put that has met a document holding
+                        // the item's `_id` this many times is not waiting out
+                        // contention on an item, so it gives up here with the
+                        // create race error rather than spending the
+                        // contention budget.
+                        if lost_create_races >= TRANSIENT_RETRY_ATTEMPTS {
+                            return Err(create_race_exhausted(lost_create_races));
+                        }
                     }
                     backoff_sleep(attempt).await;
                     continue;
@@ -710,16 +718,10 @@ impl MongoEngine {
             }
         }
 
-        // Every attempt met a document that holds the item's `_id`: give up
-        // with the create race error the sessionless path returns.
-        if lost_create_races == TRANSIENT_RETRY_ATTEMPTS {
-            return Err(create_race_exhausted(lost_create_races));
-        }
-
         // Retry ceiling exhausted: see `write_conflict::retry_budget_exhausted`.
         Err(crate::write_conflict::retry_budget_exhausted(
             "PutItem",
-            TRANSIENT_RETRY_ATTEMPTS,
+            CONTENTION_RETRY_ATTEMPTS,
             &last_cause,
         ))
     }
@@ -792,9 +794,17 @@ impl MongoEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let tx_options = self.write_transaction_options();
+        let contention_started = contention_clock_start();
 
         let mut last_cause = String::new();
-        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+        for attempt in 0..CONTENTION_RETRY_ATTEMPTS {
+            if contention_deadline_passed(attempt, contention_started, self.contention_deadline) {
+                return Err(crate::write_conflict::contention_deadline_exhausted(
+                    "DeleteItem",
+                    self.contention_deadline,
+                    &last_cause,
+                ));
+            }
             // Capture before the transaction's first database operation so a
             // concurrent catalog mutation cannot be hidden by the snapshot.
             let cache_generation = self.gsi_cache_generation(&key_info.table_id);
@@ -896,7 +906,7 @@ impl MongoEngine {
 
         Err(crate::write_conflict::retry_budget_exhausted(
             "DeleteItem",
-            TRANSIENT_RETRY_ATTEMPTS,
+            CONTENTION_RETRY_ATTEMPTS,
             &last_cause,
         ))
     }
@@ -1050,9 +1060,17 @@ impl MongoEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let tx_options = self.write_transaction_options();
+        let contention_started = contention_clock_start();
 
         let mut last_cause = String::new();
-        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+        for attempt in 0..CONTENTION_RETRY_ATTEMPTS {
+            if contention_deadline_passed(attempt, contention_started, self.contention_deadline) {
+                return Err(crate::write_conflict::contention_deadline_exhausted(
+                    "UpdateItem",
+                    self.contention_deadline,
+                    &last_cause,
+                ));
+            }
             // Capture before the transaction's first database operation. A
             // later UpdateTable must invalidate this observation rather than
             // allowing a stale no-index result to be published.
@@ -1132,10 +1150,11 @@ impl MongoEngine {
                 )
                 .map_err(|e| TxErr::Fatal(StorageError::Validation(e.to_string())))?;
 
-                // Secondary-index keys on the written item. Literal operands
-                // were checked by the engine ahead of the condition; a value
-                // computed from the existing item is only known now and
-                // carries the service's computed-value wording, and a key the
+                // Secondary-index keys on the written item. Operands whose
+                // type the statement fixes were checked by the engine ahead of
+                // the condition; a value written from an attribute reference or
+                // from if_not_exists is only known now and carries the
+                // service's computed-value wording, and a key the
                 // statement leaves empty carries the update-expression wording.
                 self.validate_index_keys_after_update(key_info, &new_item)
                     .await
@@ -1266,7 +1285,7 @@ impl MongoEngine {
         // the same contention on the same item.
         Err(crate::write_conflict::retry_budget_exhausted(
             "UpdateItem",
-            TRANSIENT_RETRY_ATTEMPTS,
+            CONTENTION_RETRY_ATTEMPTS,
             &last_cause,
         ))
     }
@@ -2450,8 +2469,22 @@ impl MongoEngine {
             )
         });
 
+        let contention_started = contention_clock_start();
+
         let mut last_cause = String::new();
-        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+        // The attempts the loop ran: every one, unless the deadline ended it.
+        let mut attempts_run = CONTENTION_RETRY_ATTEMPTS;
+        for attempt in 0..CONTENTION_RETRY_ATTEMPTS {
+            // A transaction that reaches the deadline stops retrying and
+            // falls through to the give-up after the loop, which answers
+            // `TransactionCanceledException` with a `TransactionConflict`
+            // reason per item: the error the service answers for a
+            // transaction that loses to contention. Only the single-item
+            // writes answer the deadline with HTTP 503.
+            if contention_deadline_passed(attempt, contention_started, self.contention_deadline) {
+                attempts_run = attempt;
+                break;
+            }
             let idempotency = idem_owned.as_ref().map(|(a, t, f)| IdempotencyKey {
                 account_id: a.as_str(),
                 token: t.as_str(),
@@ -2653,7 +2686,7 @@ impl MongoEngine {
         // TransactionCanceled to TransactionCanceledException; the
         // reason codes are echoed back in the message.
         tracing::warn!(
-            attempts = TRANSIENT_RETRY_ATTEMPTS,
+            attempts = attempts_run,
             error = %last_cause,
             "TransactWriteItems: could not commit; answering TransactionCanceled"
         );
@@ -2924,9 +2957,10 @@ impl MongoEngine {
                     TransactOpError::Cancel(CancellationReason::key_type_mismatch(e.to_string()))
                 })?;
 
-                // A literal operand of the wrong type on a secondary-index key
-                // is reported on the statement, ahead of the condition and
-                // ahead of applying any action.
+                // An operand whose type the statement fixes (a placeholder,
+                // list_append, arithmetic) is checked against the type of a
+                // secondary-index key on the statement, ahead of the condition
+                // and ahead of applying any action.
                 let idx_pairs = self
                     .fetch_index_key_schemas(&key_info.table_id)
                     .await
@@ -3251,6 +3285,21 @@ impl MongoEngine {
             return match by_key {
                 Some(doc) => {
                     let existing_item = document_to_item(&doc)?;
+                    // The first read misses an item that another writer
+                    // created between the two reads. Answer
+                    // ConditionalCheckFailed only when the condition fails
+                    // on the item found here; otherwise the session-scoped
+                    // path applies the update to that item. When the
+                    // pushdown filter rejects an item that the condition
+                    // evaluator accepts, the session-scoped path decides.
+                    let passed = expression::evaluate_condition(condition, &existing_item, maps)
+                        .map_err(|e| StorageError::Validation(e.to_string()))?;
+                    if passed {
+                        return Err(StorageError::Internal(
+                            "pushdown update raced by concurrent writer; retry via session-scoped path"
+                                .to_owned(),
+                        ));
+                    }
                     Err(StorageError::ConditionFailed(Some(existing_item)))
                 }
                 None => {
@@ -3285,13 +3334,20 @@ impl MongoEngine {
                         &key_info.key_schema,
                         &key_info.attribute_definitions,
                     )?;
-                    let opts = mongodb::options::ReplaceOptions::builder()
-                        .upsert(true)
-                        .build();
-                    coll.replace_one(key_filter, new_doc)
-                        .with_options(opts)
-                        .await
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                    // Insert rather than upsert: another writer may have
+                    // created the item since the reads above, and an upsert
+                    // would replace that item. A duplicate key means it did,
+                    // so the session-scoped path reads the item and
+                    // evaluates the condition against it.
+                    if let Err(e) = coll.insert_one(new_doc).await {
+                        if is_duplicate_key(&e) {
+                            return Err(StorageError::Internal(
+                                "pushdown update raced by concurrent writer; retry via session-scoped path"
+                                    .to_owned(),
+                            ));
+                        }
+                        return Err(StorageError::Internal(e.to_string()));
+                    }
                     Ok((None, if return_new { Some(new_item) } else { None }))
                 }
             };
@@ -3371,8 +3427,7 @@ impl MongoEngine {
         cursor: Option<&bson::Bson>,
         batch_size: i64,
     ) -> Result<GsiBackfillProgress, StorageError> {
-        use futures::TryStreamExt;
-
+        let internal_error = |e: mongodb::error::Error| StorageError::Internal(e.to_string());
         let base_coll_name = data_collection_name(&context.key_info.table_id);
         let base_coll = self.data_db.collection::<Document>(&base_coll_name);
         let idx_coll_name = data_collection_name(context.index_id);
@@ -3396,23 +3451,36 @@ impl MongoEngine {
         // cursor batch is only a bounded work list; each live item gets its
         // own short transaction below, so a backfill cannot hold write locks
         // across hundreds of base documents.
-        let mut base_cursor = base_coll
+        let mut base_cursor = self
+            .data_db
+            .collection::<bson::RawDocumentBuf>(&base_coll_name)
             .find(filter)
             .with_options(opts)
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let mut docs = Vec::new();
-        while let Some(result) = base_cursor
-            .try_next()
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?
-        {
-            docs.push(result);
+        // The batch is held encoded, and each document is decoded only while
+        // it is converted, so what the batch holds is its encoded size. A
+        // restore batch also ends at `restore_backfill::BATCH_BYTES` of it.
+        let restore = context.mode == GsiBackfillMode::Restore;
+        let (mut docs, mut bytes, mut cut_short) = (Vec::new(), 0usize, false);
+        while base_cursor.advance().await.map_err(internal_error)? {
+            bytes += base_cursor.current().as_bytes().len();
+            docs.push(base_cursor.current().to_raw_document_buf());
+            restore_backfill::pace(restore, docs.len()).await;
+            if restore && bytes >= restore_backfill::BATCH_BYTES {
+                cut_short = true;
+                break;
+            }
         }
 
         let scanned = docs.len();
-        let last_id = docs.last().and_then(|d| d.get("_id").cloned());
+        let last_id = docs
+            .last()
+            .and_then(|d| d.get("_id").ok().flatten())
+            .and_then(|id| bson::Bson::try_from(id.to_raw_bson()).ok());
+
+        restore_backfill::test_hold(context.index_id, restore_backfill::HoldPoint::Read).await;
 
         // The test gate is outside any transaction. It lets an API test commit
         // a DeleteItem after this batch has been read but before the per-item
@@ -3423,8 +3491,16 @@ impl MongoEngine {
         }
 
         let mut skipped_items = 0usize;
-        for doc in &docs {
-            let item = match document_to_item(doc) {
+        let mut restore_rows = restore_backfill::RestoreRows::new(self, context.index_id);
+        for (n, raw) in docs.iter().enumerate() {
+            restore_backfill::pace(restore, n).await;
+            // A stored document that does not decode fails the batch, as a
+            // read of it fails; one that decodes but is not an item is
+            // skipped below.
+            let doc = raw
+                .to_document()
+                .map_err(|e| StorageError::Internal(format!("GSI backfill: base document: {e}")))?;
+            let item = match document_to_item(&doc) {
                 Ok(item) => item,
                 Err(error) => {
                     skipped_items += 1;
@@ -3458,10 +3534,18 @@ impl MongoEngine {
                 continue;
             }
 
-            match self
-                .backfill_gsi_item(&base_coll, &idx_coll, context, doc, &item)
-                .await
-            {
+            // A restore's rows are written in bulk (`restore_backfill`); a
+            // live backfill writes each in its own claim transaction.
+            let written = if context.mode == GsiBackfillMode::Restore {
+                match restore_backfill::restore_index_row(context, &item) {
+                    Ok(row) => restore_rows.push(row),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.backfill_gsi_item(&base_coll, &idx_coll, context, &doc, &item)
+                    .await
+            };
+            match written {
                 Ok(()) => {}
                 Err(StorageError::Validation(error)) => {
                     skipped_items += 1;
@@ -3475,6 +3559,8 @@ impl MongoEngine {
             }
         }
 
+        restore_rows.flush().await?;
+
         if skipped_items > 0 {
             tracing::warn!(
                 index_id = %context.index_id,
@@ -3486,19 +3572,18 @@ impl MongoEngine {
         let progress = GsiBackfillProgress {
             scanned,
             last_id,
-            done: (scanned as i64) < batch_size,
+            done: !cut_short && (scanned as i64) < batch_size,
         };
 
-        // A short-read (fewer docs than the batch size) means we've
-        // reached the end of the base collection. Upstream flips the
-        // index to ACTIVE when that happens.
+        // `done` means the base collection has been read to its end: the
+        // read returned fewer documents than the batch size and was not cut
+        // at the restore byte bound. Upstream flips the index to ACTIVE then.
         Ok(progress)
     }
 
-    /// Backfill one item. Live backfills claim the exact base snapshot and
-    /// write its index row in one short transaction. Restore backfills skip
-    /// the claim because the target table remains unavailable until the copy
-    /// and all index rows are complete.
+    /// Backfill one item of a live backfill: claim the exact base snapshot
+    /// and write its index row in one short transaction. A restore backfill
+    /// writes its batch in bulk instead (`restore_backfill`).
     async fn backfill_gsi_item<W: GsiIndexWriter>(
         &self,
         base_coll: &mongodb::Collection<Document>,
@@ -3538,13 +3623,6 @@ impl MongoEngine {
             .upsert(true)
             .build();
 
-        if !uses_live_backfill_transaction(context.mode) {
-            idx_coll
-                .replace(index_filter, idx_doc, replace_opts)
-                .await?;
-            return Ok(());
-        }
-
         let mut session = self
             .client
             .start_session()
@@ -3559,7 +3637,11 @@ impl MongoEngine {
             )
             .build();
 
-        for attempt in 0..TRANSIENT_RETRY_ATTEMPTS {
+        // No contention deadline here. This loop runs inside the background
+        // GSI backfill job in `ttl_worker.rs`, not inside a request: no
+        // caller is waiting for a reply, and giving up on the clock would
+        // leave the index CREATING with its cursor where it stopped.
+        for attempt in 0..CONTENTION_RETRY_ATTEMPTS {
             session
                 .start_transaction()
                 .with_options(tx_options.clone())
@@ -3832,12 +3914,90 @@ pub(crate) struct GsiBackfillProgress {
 
 // ── Contention / retry helpers ──────────────────────────────────────────
 
-/// Maximum number of times to retry a write that MongoDB aborted as a
-/// transient conflict. Small enough that we don't lock a partition on
-/// sustained hot-key contention; large enough to absorb ordinary
-/// snapshot-isolation aborts. Matches the OCC retry ceiling elsewhere
-/// in this file.
+/// Maximum number of attempts of the backup and restore transactions, the
+/// in-place retry of `commitTransaction`, and the create-race give-up of an
+/// unconditional `PutItem` and of `UpdateItem`'s native upsert. The create
+/// race was measured with this backoff: a put blocked by a document that
+/// another writer removes 100 ms later commits well inside 50 attempts. With a
+/// cap of 5 the storage tests fail.
 pub(crate) const TRANSIENT_RETRY_ATTEMPTS: u32 = 50;
+
+/// Maximum number of times a contention retry loop re-runs a transaction that
+/// `MongoDB` aborted as a transient conflict.
+///
+/// `MongoDB` aborts the loser of a same-document conflict at once instead of
+/// queueing it, so a hot key is settled by retries with backoff: of N
+/// writers on one key, one commits per round and the rest start over. The
+/// backoff is random, so a writer can lose many rounds in a row, and the
+/// chance of losing every attempt falls off exponentially with the budget.
+/// Measured with 32 clients putting one key of a table with a GSI (2,016
+/// puts per run, `MongoDB` 7.0 on one 16-core host): 50 attempts left 15 to
+/// 25 percent of the puts without a commit; 400 left none in four runs at a
+/// load average of 15 and one put in 2,016 at a load average of 30, and 20
+/// of 1,984 with 64 clients. `backoff_sleep` draws each sleep uniformly from
+/// 0 to 12.8 ms once the base is capped, so 1,000 attempts sleep about 6.4 s
+/// in total on average and 12.8 s at worst, plus the attempts' own round
+/// trips, before the write gives up. Against a transaction another session
+/// holds open, where an attempt waits out `MongoDB`'s lock timeout, a put that
+/// loses all 1,000 attempts returned in 9.5 to 12.7 s over six runs on a
+/// shared host, under the SDKs' request timeouts.
+///
+/// This budget sizes the contention retry loops only: the put, delete,
+/// update, transact and GSI backfill loops and the transaction of the key
+/// repair pass, which re-run their transaction body after a conflict. The
+/// other retry loops read [`TRANSIENT_RETRY_ATTEMPTS`], because the
+/// measurements that set this one say nothing about them.
+const CONTENTION_RETRY_ATTEMPTS: u32 = 1000;
+
+/// Wall-clock deadline for the contention retry loop of one request.
+///
+/// The attempt budget bounds the number of attempts, not the time a caller
+/// waits: under many writers on one key the attempts queue behind each other,
+/// and the budget alone let a request outlive every SDK's default read
+/// timeout. The deadline is read before an attempt starts, so a request
+/// answers within the deadline plus the attempt already running. That attempt
+/// has no bound of its own: it waits for a connection from the pool
+/// (`pool_size`, 50 by default) and for the commit's own retries, which can
+/// take a couple of seconds.
+///
+/// 10 s sits above the time a put spends losing all 1,000 attempts against a
+/// document another transaction holds and below botocore's 60 s default read
+/// timeout, so a caller gets an answer to retry rather than a socket timeout.
+/// Which bound a write reaches first depends on the host's load. The caller
+/// gets the same error class on either bound: HTTP 503 for the single-item
+/// writes (see `write_conflict::retry_budget_exhausted` and
+/// `write_conflict::contention_deadline_exhausted`) and
+/// `TransactionCanceledException` for `TransactWriteItems`.
+///
+/// It governs the put, delete, update and transact loops. A loop measures the
+/// deadline from the start of its request (see `contention_clock_start`): the
+/// write requests of one `BatchWriteItem` share one deadline, and the handler
+/// returns a request that reaches it in `UnprocessedItems` when another
+/// request of the batch applied, and answers 503 when none did. The
+/// statements of one `BatchExecuteStatement` share one deadline too. The TTL
+/// worker's conditional delete runs the delete loop outside any request, so an
+/// expired item that stays contended holds the sweep until the deadline or the
+/// attempt budget ends that loop, where 50 attempts ended it before the budget
+/// was raised; the worker then logs the failure and moves to the next item.
+/// The GSI backfill loop shares the attempt budget and takes no deadline: it
+/// runs in the background worker in `ttl_worker.rs`, where no caller is
+/// waiting for a reply and giving up leaves the index CREATING.
+///
+/// The longer retry costs CPU on the `MongoDB` server: the losers of a hot key
+/// retry with a backoff capped at 12.8 ms for up to the deadline, so the
+/// server stays busy committing and aborting transactions on that key for as
+/// long as the contention lasts. The measurements behind the value (how long
+/// the 1,000 attempts take, the 256-writer runs with and without the deadline,
+/// and the CPU cost) are in the write conflict handling section of
+/// `docs/rfcs/0000-mongodb-backend.md`.
+///
+/// The engine carries the deadline in
+/// [`MongoEngine::contention_deadline`](crate::MongoEngine) so that a test can
+/// set it: a deadline shorter than the attempt budget's run time reaches the
+/// deadline first, a longer one reaches the attempt budget first, and neither
+/// test has to race 1,000 attempts against a wall clock. Every production
+/// construction uses this value.
+pub(crate) const CONTENTION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Return type of `try_build_native_update`. Distinguishes an
 /// operator-document update (`{$set, $unset, $inc}`) from an
@@ -3980,19 +4140,46 @@ pub(crate) fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
         )
 }
 
-/// The error when every attempt of an unconditional PutItem lost the create
+/// The error when every attempt of an unconditional `PutItem` lost the create
 /// race: on the sessionless path, each attempt found no item, and its insert
 /// hit an item another writer created, which was deleted again before the
-/// next attempt read it; on the transaction path, every attempt met a
-/// document that holds the item's `_id` without matching the key filter.
+/// next attempt read it; on the transaction path, `TRANSIENT_RETRY_ATTEMPTS`
+/// attempts met a document that holds the item's `_id` without matching the
+/// key filter.
 /// `attempt` is the number of attempts made. The message is the internal
-/// error (HTTP 500) the PostgreSQL backend returns when its own retries of
+/// error (HTTP 500) the `PostgreSQL` backend returns when its own retries of
 /// this race run out.
 fn create_race_exhausted(attempt: u32) -> StorageError {
     StorageError::Internal(format!(
         "PutItem could not create the item after {attempt} attempts: each insert lost the \
          create race to a concurrent writer"
     ))
+}
+
+/// Whether the contention retry loop of a request that entered it at
+/// `started` must stop before running attempt number `attempt`, given the
+/// `deadline` the engine carries.
+///
+/// The first attempt of a request always runs, so a request never answers
+/// 503 without having tried the write once.
+fn contention_deadline_passed(
+    attempt: u32,
+    started: std::time::Instant,
+    deadline: std::time::Duration,
+) -> bool {
+    attempt > 0 && started.elapsed() >= deadline
+}
+
+/// The instant a contention retry loop measures the engine's deadline from.
+///
+/// A caller that makes several storage calls for one API request runs them
+/// inside [`extenddb_storage::request_clock::scope`], as `BatchWriteItem` and
+/// `BatchExecuteStatement` do, and then every loop of that request measures
+/// from the start the scope carries, so the request's writes share one
+/// deadline. Outside a scope, which is where a single-item request and the TTL
+/// worker call from, a loop measures from the start of its own call.
+fn contention_clock_start() -> std::time::Instant {
+    extenddb_storage::request_clock::started().unwrap_or_else(std::time::Instant::now)
 }
 
 /// Build a `mongodb::error::Error` carrying the given error labels.
@@ -4438,6 +4625,9 @@ fn project_item(
 #[path = "data_engine_key_repair.rs"]
 pub(crate) mod key_repair;
 
+#[path = "data_engine_restore_backfill.rs"]
+mod restore_backfill;
+
 #[path = "data_engine_update_create.rs"]
 mod update_create;
 
@@ -4448,7 +4638,6 @@ mod live_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Build a labelless server command error with the given code.
     fn command_error(code: i32) -> mongodb::error::Error {
@@ -4553,6 +4742,60 @@ mod tests {
         assert!(!is_transient_write_conflict(&e));
     }
 
+    /// The first attempt of a request runs whatever the clock reads, and no
+    /// attempt starts once the deadline has passed.
+    #[test]
+    fn the_contention_deadline_stops_the_loop_after_the_first_attempt() {
+        let spent = std::time::Instant::now()
+            .checked_sub(CONTENTION_DEADLINE + std::time::Duration::from_secs(1))
+            .expect("the process clock reaches one deadline back");
+        assert!(!contention_deadline_passed(0, spent, CONTENTION_DEADLINE));
+        assert!(contention_deadline_passed(1, spent, CONTENTION_DEADLINE));
+        assert!(contention_deadline_passed(
+            CONTENTION_RETRY_ATTEMPTS - 1,
+            spent,
+            CONTENTION_DEADLINE
+        ));
+        let fresh = std::time::Instant::now();
+        assert!(!contention_deadline_passed(1, fresh, CONTENTION_DEADLINE));
+        assert!(!contention_deadline_passed(
+            CONTENTION_RETRY_ATTEMPTS - 1,
+            fresh,
+            CONTENTION_DEADLINE
+        ));
+        // A deadline a test sets decides the answer, so the same elapsed
+        // time stops a short-deadline loop and lets a long-deadline loop
+        // keep its attempts.
+        assert!(contention_deadline_passed(
+            1,
+            spent,
+            std::time::Duration::from_secs(1)
+        ));
+        assert!(!contention_deadline_passed(
+            1,
+            spent,
+            CONTENTION_DEADLINE * 60
+        ));
+    }
+
+    /// A loop measures the deadline from the start its request clock scope
+    /// carries, so the writes of one batch share one deadline, and from its
+    /// own start outside a scope.
+    #[tokio::test]
+    async fn the_contention_clock_starts_with_the_request_scope() {
+        let before = std::time::Instant::now();
+        let outside = contention_clock_start();
+        assert!(outside >= before, "outside a scope the clock starts now");
+        let batch_started = before
+            .checked_sub(std::time::Duration::from_secs(30))
+            .expect("the process clock reaches 30 seconds back");
+        let inside = extenddb_storage::request_clock::scope(batch_started, async {
+            (contention_clock_start(), contention_clock_start())
+        })
+        .await;
+        assert_eq!(inside, (batch_started, batch_started));
+    }
+
     /// Build a write error with the given code, the form `insert_one`
     /// returns.
     fn write_error(code: i32) -> mongodb::error::Error {
@@ -4576,103 +4819,6 @@ mod tests {
         assert!(!is_duplicate_key(&command_error(112)));
         assert!(!is_duplicate_key(&write_error(112)));
         assert!(!is_transient_write_conflict(&command_error(11000)));
-    }
-
-    #[derive(Default)]
-    struct RecordingGsiIndexWriter {
-        direct_writes: AtomicUsize,
-        transactional_writes: AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl GsiIndexWriter for RecordingGsiIndexWriter {
-        async fn replace(
-            &self,
-            _filter: Document,
-            _replacement: Document,
-            _options: mongodb::options::ReplaceOptions,
-        ) -> Result<(), StorageError> {
-            self.direct_writes.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-
-        async fn replace_in_session(
-            &self,
-            _filter: Document,
-            _replacement: Document,
-            _options: mongodb::options::ReplaceOptions,
-            _session: &mut mongodb::ClientSession,
-        ) -> Result<(), StorageError> {
-            self.transactional_writes.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn restore_backfill_writes_index_without_live_claim_transaction() {
-        let client = mongodb::Client::with_uri_str("mongodb://localhost:27017")
-            .await
-            .expect("MongoDB URI must parse without connecting");
-        let engine = MongoEngine {
-            client: client.clone(),
-            catalog_db: client.database("extenddb_catalog"),
-            data_db: client.database("extenddb_data"),
-            region: "us-east-1".to_owned(),
-            gsi_cache: Default::default(),
-            tx_read_concern: mongodb::options::ReadConcern::snapshot(),
-            backup_liveness: Default::default(),
-        };
-        let base_coll = engine.data_db.collection::<Document>("base");
-        let key_schema = vec![KeySchemaElement {
-            attribute_name: "pk".to_owned(),
-            key_type: extenddb_core::types::KeyType::Hash,
-        }];
-        let idx_key_schema = vec![KeySchemaElement {
-            attribute_name: "gsi".to_owned(),
-            key_type: extenddb_core::types::KeyType::Hash,
-        }];
-        let key_info = TableKeyInfo {
-            table_id: "restore-test-table".to_owned(),
-            key_schema: key_schema.clone(),
-            base_key_schema: key_schema.clone(),
-            attribute_definitions: vec![
-                extenddb_core::types::AttributeDefinition {
-                    attribute_name: "pk".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                },
-                extenddb_core::types::AttributeDefinition {
-                    attribute_name: "gsi".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                },
-            ],
-            ..Default::default()
-        };
-        let mut item = Item::new();
-        item.insert("pk".to_owned(), AttributeValue::S("partition-1".to_owned()));
-        item.insert("gsi".to_owned(), AttributeValue::S("index-1".to_owned()));
-        let base_doc =
-            item_to_document(&item, &key_info.key_schema, &key_info.attribute_definitions)
-                .expect("test item must convert to a base document");
-        let projection = Projection {
-            projection_type: ProjectionType::All,
-            non_key_attributes: None,
-        };
-        let context = GsiBackfillContext {
-            key_info: &key_info,
-            index_id: "restore-test-index",
-            idx_key_schema: &idx_key_schema,
-            projection: &projection,
-            mode: GsiBackfillMode::Restore,
-        };
-        let writer = RecordingGsiIndexWriter::default();
-
-        engine
-            .backfill_gsi_item(&base_coll, &writer, &context, &base_doc, &item)
-            .await
-            .expect("Restore backfill must write through the direct path");
-
-        assert_eq!(writer.direct_writes.load(Ordering::Relaxed), 1);
-        assert_eq!(writer.transactional_writes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -4706,12 +4852,6 @@ transaction_read_concern = "majority""#,
                     .build()
             )
         );
-    }
-
-    #[test]
-    fn restore_backfill_skips_live_claim_transaction() {
-        assert!(!uses_live_backfill_transaction(GsiBackfillMode::Restore));
-        assert!(uses_live_backfill_transaction(GsiBackfillMode::Live));
     }
 
     #[test]

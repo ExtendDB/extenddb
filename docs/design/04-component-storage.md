@@ -132,6 +132,30 @@ validated the table exists and is ACTIVE. Condition expressions are evaluated
 inside the storage transaction to prevent TOCTOU races. Stream records are
 written atomically with data writes when `stream` is `Some`.
 
+`get_item`, `query` and `scan` take a `ReadOptions` value as their last
+parameter (ADR-0024), and so do `query_rows` and `scan_rows`, whose default
+bodies pass it to `query` and `scan`. It carries `consistent_read`, always `false` for a read
+through a global secondary index, which the engine refuses to read strongly
+consistent before storage is called. The `ReadOptions` documentation in
+`crates/storage/src/lib.rs` lists the value the engine passes on each read.
+`TransactGetItems` has no flag because
+the service serves transactional reads serializable. The struct is `#[non_exhaustive]` and follows
+the `VectorSearch` parameter-struct precedent so later per-read options do not
+widen the read signatures again. The contract is what the read returns:
+with `true` the read reflects every write acknowledged before it started; with
+`false` it may miss recently acknowledged writes. A backend that serves every
+read from the copy that took the write meets both by ignoring the value, which
+the SQLite and PostgreSQL backends do today, and the MongoDB backend on a
+replica-set connection (a direct connection keeps reading a member that
+stepped down); the Cassandra backend
+reads and writes at `LOCAL_QUORUM` (#945), levels that intersect, so it meets
+both the same way (ADR-0024, Consequences). A backend with followers can serve `false`
+from a follower (a streaming replica on PostgreSQL, where section 5.3 describes
+that routing as a proposal; a `secondaryPreferred` read selected per operation
+on MongoDB); a quorum backend needs read and write levels that intersect for
+`true`. Each backend's `get_item` doc comment states what that backend does with
+the value today.
+
 **MetadataEngine** (TTL, tags, table statistics):
 - `describe_ttl`, `update_ttl`
 - `tag_resource`, `untag_resource`, `list_tags`
@@ -224,7 +248,8 @@ Login rate limiting per user and source address:
 - `count_principal_failures`, `count_ip_failures`, `record_failed_login`,
   `cleanup_old_attempts`
 
-Records failed login attempts with the principal and the source address, and
+Records failed login attempts with a keyed hash of the principal
+(`extenddb_storage::login_principal`) and the source address, and
 counts them per (principal, source address) pair and per source address, so
 the server can refuse an address that has failed too often for one principal
 or overall without locking the principal out of other addresses.
@@ -520,8 +545,8 @@ PostgreSQL backend in this repository serves every item read and write from `dat
 **Single-node mode (what the backend does today):** Base table and local secondary index reads are strongly consistent
 regardless of the `consistent_read` flag. This is strictly stronger than the DynamoDB spec and compatible with all
 applications. Global secondary index rows go through the propagation queue (section 6), so a read on a GSI can lag the
-base table, as on the service. The `consistent_read` parameter is accepted and correctly reflected in capacity
-calculations (eventually consistent reads consume 0.5 RCU vs 1.0 RCU for strongly consistent).
+base table, as on the service. The flag reaches the backend as `ReadOptions::consistent_read` and is reflected in
+capacity calculations (eventually consistent reads consume 0.5 RCU vs 1.0 RCU for strongly consistent).
 
 **Read replica mode (proposed, `read_replica_url` configured):** Eventually consistent reads (`consistent_read=false`)
 would be routed to a PostgreSQL streaming replica that is a few milliseconds behind the primary. Strongly consistent
@@ -538,7 +563,7 @@ DynamoDB (a read after a write without `ConsistentRead=true` returning the earli
 - All write operations: always use the primary pool
 
 In the proposal, a `read_pool()` helper on `PostgresEngine` encapsulates this routing and every read implementation
-calls it instead of `&self.data_pool` directly.
+calls `self.read_pool(opts.consistent_read)` instead of `&self.data_pool` directly.
 
 ### 5.4 Query Translation
 
@@ -752,19 +777,28 @@ When `UpdateTable` adds a new GSI to a table with existing data, the PostgreSQL 
    separate databases, so no transaction can tell those writes the index exists.
 3. Scans the base table in keyset pages (256 rows, `FOR SHARE SKIP LOCKED`, skipped rows taken one at a time
    afterwards), writing each item's current state into the index, then deletes index rows whose item is gone.
-4. Sets the status to `ACTIVE`. A build that fails for a transient reason leaves the index `CREATING`, and a
-   background worker finishes it; one that would fail every time removes the index and fails the request.
+4. Sets the status to `ACTIVE`. A build that fails for a transient reason (a conflict, a timeout, a lost
+   connection, an exhausted connection pool) leaves the index `CREATING`, and a background worker finishes it.
+   One that would fail every time is logged at error level and its index removed, so `DescribeTable` no longer
+   lists the index and the `Create` can be sent again. `UpdateTable` has answered before either happens.
 
 Queued GSI updates apply the item's state at apply time rather than the image the row carried, so a queue row
 applied late, twice, or after the backfill wrote a newer state cannot leave the index behind the table. The
 worker reads the base row under `FOR SHARE` for that, so a queued update and a concurrent write to the same item
 now wait for each other where before they did not meet.
 
-`UpdateTable` returns after the build. While a GSI is `CREATING`, a Query or Scan naming it is answered as if the
-table had no such index (the service's response), and a GSI Create, or a Delete of another GSI, on the table is
-refused with LimitExceededException. A Delete of the building GSI and a throughput Update are not refused. DeleteTable stops the propagation queue for the table (a `vector_index_holds` row, which the
-claim query honours) and deletes its pending rows before it drops any data table, so a worker holding a claimed row
-and waiting on the base table cannot deadlock with the drop.
+`UpdateTable` returns once step 1 has committed, with the index `CREATING`; steps 2 to 4 run in a task of their
+own. The task first takes one of the server process's GSI build slots (`GSI_BUILD_SLOTS`, four, shared with the
+background worker), waiting for one with no database connection open when all are taken, so a client that adds
+indexes to many tables in a row does not start every build at once. While a GSI is `CREATING`, a Query or Scan
+naming it is refused with ValidationException "Cannot read from backfilling global secondary index: <name>", the
+service's answer in its backfilling phase; DeleteTable is refused with ResourceInUseException; and a GSI Create,
+or a Delete of another GSI, on the table is refused with LimitExceededException. A Delete of the building GSI is not
+refused. A PartiQL statement that reads the building GSI gets the answers for an index the table does not have. A
+reviewer measured other answers on the service on 2026-11-27. The project has not reproduced them (see
+`docs/differences-from-dynamodb.md`). A DeleteTable that goes ahead stops the propagation queue for the table (a
+`vector_index_holds` row, which the claim query honours) and deletes its pending rows before it drops any data table,
+so a worker holding a claimed row and waiting on the base table cannot deadlock with the drop.
 
 ## 7. Pagination Token Encoding
 

@@ -10,25 +10,16 @@ use std::sync::Arc;
 use cdrs_tokio::authenticators::{
     NoneAuthenticatorProvider, SaslAuthenticatorProvider, StaticPasswordAuthenticatorProvider,
 };
-use cdrs_tokio::cluster::ConnectionManager;
-use cdrs_tokio::cluster::connection_pool::ConnectionPoolConfigBuilder;
-use cdrs_tokio::cluster::session::{
-    RustlsSessionBuilder, Session, SessionBuilder, TcpSessionBuilder,
-};
-use cdrs_tokio::cluster::{NodeRustlsConfigBuilder, NodeTcpConfigBuilder};
-use cdrs_tokio::load_balancing::LoadBalancingStrategy;
-use cdrs_tokio::load_balancing::node_distance_evaluator::{
-    NodeDistanceEvaluator, TopologyAwareNodeDistanceEvaluator,
-};
+use cdrs_tokio::cluster::NodeTcpConfigBuilder;
+use cdrs_tokio::cluster::session::TcpSessionBuilder;
 use cdrs_tokio::query_values;
-use cdrs_tokio::retry::ExponentialReconnectionPolicy;
-use cdrs_tokio::transport::CdrsTransport;
 
 use extenddb_storage::error::StorageError;
 
 pub use crate::cassandra_util::CassandraSession;
 use crate::cassandra_util::load_balancing;
 use crate::config::CassandraStorageConfig;
+use crate::session::{build_failed, build_session};
 
 /// Cassandra storage engine.
 ///
@@ -100,11 +91,12 @@ pub struct CassandraEngine {
     /// Stream record TTL in seconds (default: 30 hours = 108000)
     pub(crate) stream_retention_seconds: u32,
 
-    /// Bounds in-flight detached TTL claim releases. Each successful write on
-    /// a TTL-enabled table fires one off the request path; without a bound,
-    /// degraded LWT latency would let them accumulate without limit. When
-    /// saturated, releases are dropped — the claim's own TTL bounds the
-    /// residue, so dropping is safe by construction.
+    /// Bounds in-flight detached TTL claim releases. A request dropped while
+    /// it holds a claim it took releases the claim in a task of its own
+    /// (`HeldClaim` in `data/delete_item.rs`). Without a bound, degraded LWT
+    /// latency would let those tasks accumulate without limit. When
+    /// saturated, releases are dropped, and the claim's own TTL bounds the
+    /// residue.
     pub(crate) ttl_release_permits: Arc<tokio::sync::Semaphore>,
 
     /// Per-(keyspace, partition) resume cursor for the inflight repair-marker
@@ -117,22 +109,6 @@ pub struct CassandraEngine {
 
 /// Cap on concurrently in-flight detached TTL claim releases.
 const TTL_RELEASE_MAX_IN_FLIGHT: usize = 1_024;
-
-// Reconnection backoff bounds for the driver (issue #403).
-//
-// cdrs-tokio's default policy doubles a 1s base up to 60s, and each outage
-// starts a new schedule, so it reaches 60s after about a minute of failed
-// attempts. We cap it at 5s: the waits are about 2s, about 4s, then 4.25 to
-// 5s for each later attempt, with no retry limit (cdrs-tokio 9.1.0 jitters
-// the capped delay too). The pool and the control connection both use this
-// policy. Declared as constants so they are easy to surface as config later
-// if needed.
-const RECONNECT_BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-const RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
-/// Attempts after which the exponential delay has saturated at
-/// `RECONNECT_MAX_DELAY`. With a 1s base and 5s cap, the backoff delay will hit
-/// the cap by the third attempt.
-const RECONNECT_MAX_ATTEMPTS: usize = 3;
 
 /// `(account_id, table_name)` → `(fetched_at, config)`; see the field docs.
 pub(crate) type TtlConfigCache = Arc<
@@ -200,8 +176,6 @@ impl CassandraEngine {
             } else {
                 Arc::new(NoneAuthenticatorProvider)
             };
-        let build_failed =
-            |e| StorageError::Connection(format!("Failed to build cluster config: {e}"));
 
         // The same load balancing on both transports; the rest of the
         // session settings are the same too (`build_session`).
@@ -218,39 +192,7 @@ impl CassandraEngine {
                     .await
                     .map(CassandraSession::Tcp)
             }
-            Some(tls) => {
-                let client_config = tls.client_config()?;
-                let fixed = tls.server_name()?;
-                let name_of = move |address: std::net::SocketAddr| {
-                    fixed
-                        .clone()
-                        .unwrap_or_else(|| crate::tls::node_name(address))
-                };
-                // The resolver names every node, so the driver never uses the
-                // name `new` takes.
-                let unused = crate::tls::node_name(([0, 0, 0, 0], 0).into());
-                let mut node_builder = NodeRustlsConfigBuilder::new(unused, client_config.clone())
-                    .with_server_name_resolver(name_of.clone())
-                    .with_authenticator_provider(authenticator);
-                for contact_point in &config.contact_points {
-                    node_builder = node_builder.with_contact_point(contact_point.clone().into());
-                }
-                let cluster_config = node_builder.build().await.map_err(build_failed)?;
-                let builder = RustlsSessionBuilder::new(load_balancing(), cluster_config);
-                match build_session(builder, config).await {
-                    Ok(session) => Ok(CassandraSession::Tls(session)),
-                    Err(StorageError::Connection(text)) => Err(StorageError::Connection(
-                        crate::tls::with_handshake_fault(
-                            text,
-                            &config.contact_points,
-                            name_of,
-                            client_config,
-                        )
-                        .await,
-                    )),
-                    Err(e) => Err(e),
-                }
-            }
+            Some(tls) => crate::tls::create_session(config, tls, authenticator).await,
         }
     }
 
@@ -447,127 +389,6 @@ impl CassandraEngine {
     }
 }
 
-/// The node distance evaluator of a session: the nodes of `datacenter` are
-/// local, and every other node is remote.
-fn node_distance(datacenter: &str) -> Box<dyn NodeDistanceEvaluator + Send + Sync> {
-    Box::new(TopologyAwareNodeDistanceEvaluator::new(
-        datacenter.to_owned(),
-    ))
-}
-
-/// The session `builder` gives with the engine's pool size, reconnection
-/// policy, 10 s connect bound and [`node_distance`], on either transport.
-/// It refuses a cluster that has no node in `datacenter`.
-async fn build_session<T, CM, LB, B>(
-    builder: B,
-    config: &CassandraStorageConfig,
-) -> Result<Session<T, CM, LB>, StorageError>
-where
-    T: CdrsTransport + 'static,
-    CM: ConnectionManager<T> + Send + Sync + 'static,
-    LB: LoadBalancingStrategy<T, CM> + Send + Sync + 'static,
-    B: SessionBuilder<T, CM, LB>,
-{
-    // Pool size: cdrs-tokio defaults to ONE connection per node
-    // (ConnectionPoolConfig::default is local_size=1, remote_size=1). One
-    // connection serializes the whole CQL stream-id space onto a single
-    // socket and gives no headroom if that socket drops, so we size the pool
-    // from `max_connections` (default 10) and scatter requests across it.
-    // This also eases the cdrs-tokio stream-id reuse hazard (issue #403):
-    // more connections divide the id space. A single-node
-    // deployment is "local", so local_size is the one that matters; we set
-    // remote_size the same for multi-node clusters.
-    let pool_size = pool_size_for(config.max_connections);
-    let pool_config = ConnectionPoolConfigBuilder::new()
-        .with_local_size(pool_size)
-        .with_remote_size(pool_size)
-        .build();
-    // Wrap in timeout to prevent indefinite hangs on connection/auth failures
-    const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-    let session_future = builder
-        .with_connection_pool_config(pool_config)
-        // Cap the reconnection delay at 5s instead of the driver's default
-        // 60s (issue #403). See the RECONNECT_* constants.
-        .with_reconnection_policy(std::sync::Arc::new(ExponentialReconnectionPolicy::new(
-            RECONNECT_BASE_DELAY,
-            RECONNECT_MAX_DELAY,
-            RECONNECT_MAX_ATTEMPTS,
-        )))
-        .with_node_distance_evaluator(node_distance(&config.datacenter))
-        .build();
-
-    // The driver's error names neither a refused password nor a failed TLS
-    // handshake (a certificate another CA signed, or one for another name),
-    // so the hint covers both.
-    let tls_hint = match config.tls.as_ref().filter(|tls| tls.enabled) {
-        Some(tls) => format!(
-            " TLS is on ([storage.cassandra.tls]): check that the nodes accept TLS, that {} \
-             signed their certificates, that the certificates are for {}, and {}.",
-            match &tls.ca_path {
-                Some(path) => format!("the CA of ca_path {path:?}"),
-                None => "a CA of the platform's roots (ca_path is not set)".to_owned(),
-            },
-            match &tls.server_name {
-                Some(name) => format!("server_name {name:?}"),
-                None => "each node's IP address (server_name is not set)".to_owned(),
-            },
-            match &tls.client_cert_path {
-                Some(path) => format!("that the nodes accept the client certificate {path:?}"),
-                None => "whether the nodes require a client certificate \
-                         (client_cert_path is not set)"
-                    .to_owned(),
-            }
-        ),
-        None => String::new(),
-    };
-    let check = format!(
-        "Check that Cassandra is running and accessible at {:?}. \
-         If authentication is enabled, verify username/password are correct.{tls_hint}",
-        config.contact_points
-    );
-    let fail = |text: String| StorageError::Connection(format!("{text}. {check}"));
-    let session = tokio::time::timeout(CONNECTION_TIMEOUT, session_future)
-        .await
-        .map_err(|_| fail(format!("Connection timeout after {CONNECTION_TIMEOUT:?}")))?
-        // The driver fails the build at once when no contact point
-        // accepts a connection, a refused password included, and its
-        // error names neither cause.
-        .map_err(|e| fail(format!("Failed to build session: {e}")))?;
-
-    // The keyspaces replicate in `datacenter` only, and a coordinator in
-    // another datacenter answers LOCAL_QUORUM and LOCAL_ONE with
-    // Unavailable (#594), so the session sends statements to the nodes of
-    // `datacenter` only. A cluster with no node there cannot hold the
-    // keyspaces: Cassandra refuses a keyspace in a datacenter no node is in.
-    let cluster = session.cluster_metadata();
-    if cluster.datacenter(&config.datacenter).is_none() {
-        let mut datacenters: Vec<&str> = cluster.datacenters().keys().map(String::as_str).collect();
-        datacenters.sort_unstable();
-        return Err(StorageError::Connection(format!(
-            "The config sets datacenter = \"{}\", but this cluster's datacenters are {}. \
-             Set datacenter in [storage.cassandra] (or init's --datacenter) to the \
-             datacenter of the keyspaces. Do not change the keyspaces to match the config \
-             (docs/cassandra-setup.md, Keyspace replication).",
-            config.datacenter,
-            datacenters.join(", ")
-        )));
-    }
-    Ok(session)
-}
-
-/// Map the configured `max_connections` to the per-node pool size we request
-/// from cdrs-tokio.
-///
-/// cdrs-tokio defaults to a single connection per node; we instead size the
-/// pool from `max_connections`. The driver takes a `usize`, and a pool of zero
-/// connections is unusable, so clamp to at least 1. This is the only decision
-/// ExtendDB owns here — the driver then opens and manages that many connections.
-/// It is a free function so it can be unit-tested without a session, a driver,
-/// or a node.
-fn pool_size_for(max_connections: u32) -> usize {
-    (max_connections.max(1)) as usize
-}
-
 /// The propagation delay a catalog's settings give, matching SQLite and
 /// PostgreSQL: the canonical `index_propagation_delay_ms` wins when its row
 /// exists, else the pre-rename `gsi_propagation_delay_ms`; a missing or
@@ -653,58 +474,6 @@ mod propagation_delay_tests {
 // - RateLimitStore
 // - AuthorizationStore
 // - CatalogStore (composite trait)
-
-#[cfg(test)]
-mod node_distance_tests {
-    use cdrs_tokio::cluster::NodeInfo;
-    use cdrs_tokio::cluster::topology::NodeDistance;
-
-    /// A session with `datacenter = "dc1"` treats the nodes of `dc1` as
-    /// local and every other node as remote (#594).
-    #[test]
-    fn a_session_treats_only_the_nodes_of_its_datacenter_as_local() {
-        let evaluator = super::node_distance("dc1");
-        for (datacenter, distance) in [
-            ("dc1", NodeDistance::Local),
-            ("dc2", NodeDistance::Remote),
-            ("datacenter1", NodeDistance::Remote),
-        ] {
-            let node = NodeInfo::new(
-                uuid::Uuid::nil(),
-                "127.0.0.1:9042".parse().expect("an address"),
-                None,
-                datacenter.to_owned(),
-                Vec::new(),
-                "rack1".to_owned(),
-            );
-            assert_eq!(
-                evaluator.compute_distance(&node),
-                Some(distance),
-                "{datacenter}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod pool_size_tests {
-    use super::pool_size_for;
-
-    #[test]
-    fn maps_max_connections_to_pool_size() {
-        // The configured value passes through unchanged for any usable size.
-        assert_eq!(pool_size_for(1), 1);
-        assert_eq!(pool_size_for(2), 2);
-        assert_eq!(pool_size_for(8), 8);
-        assert_eq!(pool_size_for(10), 10);
-    }
-
-    #[test]
-    fn clamps_zero_to_one() {
-        // A zero-size pool is unusable; we request at least one connection.
-        assert_eq!(pool_size_for(0), 1);
-    }
-}
 
 #[cfg(test)]
 mod session_tests {

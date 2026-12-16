@@ -11,6 +11,7 @@
 mod helpers;
 
 use extenddb_storage::MetadataEngine;
+use extenddb_storage::ReadOptions;
 
 use crate::helpers::setup_engine;
 
@@ -452,7 +453,7 @@ async fn test_ttl_queue_sweep_and_stale_candidate_protection() {
         let mut key = std::collections::BTreeMap::new();
         key.insert("id".to_owned(), AttributeValue::S(id.to_owned()));
         let current = engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .expect("get item after TTL sweep");
         if id == "expired" {
@@ -568,7 +569,7 @@ async fn test_ttl_sweep_emits_service_remove_stream_record() {
     );
     assert!(
         engine
-            .get_item(&key_info, &key)
+            .get_item(&key_info, &key, ReadOptions::default())
             .await
             .expect("read item after failed TTL effects")
             .is_some()
@@ -654,10 +655,15 @@ async fn test_ttl_sweep_emits_service_remove_stream_record() {
         extenddb_core::types::AttributeValue::S("ttl-stream-item".to_owned()),
     );
     assert!(
-        extenddb_storage::DataEngine::get_item(engine.as_ref(), &key_info, &key)
-            .await
-            .unwrap()
-            .is_none(),
+        extenddb_storage::DataEngine::get_item(
+            engine.as_ref(),
+            &key_info,
+            &key,
+            ReadOptions::default()
+        )
+        .await
+        .unwrap()
+        .is_none(),
         "the retried sweep must also complete the base-row delete"
     );
 }
@@ -734,7 +740,7 @@ async fn test_transactional_write_reconciles_ttl_queue() {
     key.insert("id".to_owned(), AttributeValue::S("txn-ttl".to_owned()));
     assert!(
         engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .expect("read transactional TTL item")
             .is_none()
@@ -871,7 +877,7 @@ async fn test_ttl_claim_serializes_delayed_writer() {
         .expect("delete succeeds after immediate put follow-up");
     assert!(
         engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .expect("read after claimed delete")
             .is_none(),
@@ -969,7 +975,7 @@ async fn test_concurrent_ordinary_writes_on_ttl_table_both_succeed() {
     let mut key = Item::new();
     key.insert("id".to_owned(), AttributeValue::S("contended".to_owned()));
     let stored = engine
-        .get_item(&table.key_info, &key)
+        .get_item(&table.key_info, &key, ReadOptions::default())
         .await
         .expect("read after contended writes")
         .expect("one of the writes is durable");
@@ -1271,7 +1277,7 @@ async fn test_disable_drains_claimed_work_and_releases_its_claim() {
     );
     assert!(
         engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .unwrap()
             .is_some(),
@@ -1316,7 +1322,7 @@ async fn test_disable_completes_effects_applying_work() {
     );
     assert!(
         engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .unwrap()
             .is_none()
@@ -1648,7 +1654,7 @@ async fn test_effects_applying_with_changed_image_completes_not_wedges() {
     let mut key = Item::new();
     key.insert("id".to_owned(), AttributeValue::S("drain".to_owned()));
     let survivor = engine
-        .get_item(&table.key_info, &key)
+        .get_item(&table.key_info, &key, ReadOptions::default())
         .await
         .unwrap()
         .expect("the changed item must survive — it postdates the recorded image");
@@ -1863,6 +1869,7 @@ async fn test_effects_applying_recovery_restores_shared_key_gsi_row() {
             None,
             None,
             Some("StatusIndex"),
+            ReadOptions::default(),
         )
         .await
         .unwrap();
@@ -1921,7 +1928,7 @@ async fn test_disable_completes_effects_applied_work() {
     );
     assert!(
         engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .unwrap()
             .is_none(),
@@ -1982,10 +1989,15 @@ async fn test_drained_past_bucket_registration_is_retired() {
         extenddb_core::types::AttributeValue::S("drain".to_owned()),
     );
     assert!(
-        extenddb_storage::DataEngine::get_item(&engine, &table.key_info, &key)
-            .await
-            .unwrap()
-            .is_none(),
+        extenddb_storage::DataEngine::get_item(
+            &engine,
+            &table.key_info,
+            &key,
+            ReadOptions::default()
+        )
+        .await
+        .unwrap()
+        .is_none(),
         "the expired item must have been deleted by the sweep"
     );
     assert_eq!(
@@ -2090,6 +2102,7 @@ async fn test_ttl_sweep_removes_synchronous_gsi_entry() {
                 None,
                 None,
                 Some("StatusIndex"),
+                ReadOptions::default()
             )
             .await
             .unwrap()
@@ -2109,6 +2122,7 @@ async fn test_ttl_sweep_removes_synchronous_gsi_entry() {
                 None,
                 None,
                 Some("StatusIndex"),
+                ReadOptions::default()
             )
             .await
             .unwrap()
@@ -2343,7 +2357,7 @@ async fn test_ttl_reconciles_same_expiry_after_queue_only_claim() {
     key.insert("id".to_owned(), AttributeValue::S("queue-race".to_owned()));
     assert!(
         engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .expect("read eventually expired same-TTL update")
             .is_none()
@@ -2421,7 +2435,7 @@ async fn test_ttl_reconciles_same_expiry_after_queue_only_claim() {
         .expect("worker releases orphaned exact work owner before retiring queue work");
     // Prove the recreation is durable and unclaimed, not merely accepted.
     let stored = engine
-        .get_item(&table.key_info, &key)
+        .get_item(&table.key_info, &key, ReadOptions::default())
         .await
         .unwrap()
         .expect("the recreated item must be durable");
@@ -2503,7 +2517,7 @@ async fn test_ttl_update_recreates_logically_absent_item() {
     // Without this the test would pass on a no-op first update followed by a
     // no-op delete, which is the failure it exists to catch.
     let created = engine
-        .get_item(&table.key_info, &key)
+        .get_item(&table.key_info, &key, ReadOptions::default())
         .await
         .unwrap()
         .expect("the first update must have created the item");
@@ -2524,7 +2538,7 @@ async fn test_ttl_update_recreates_logically_absent_item() {
         .unwrap();
     assert!(
         engine
-            .get_item(&table.key_info, &key)
+            .get_item(&table.key_info, &key, ReadOptions::default())
             .await
             .unwrap()
             .is_none(),
@@ -2552,7 +2566,7 @@ async fn test_ttl_update_recreates_logically_absent_item() {
         .await
         .expect("TTL UpdateItem recreates a row that retains partition metadata");
     let item = engine
-        .get_item(&table.key_info, &key)
+        .get_item(&table.key_info, &key, ReadOptions::default())
         .await
         .unwrap()
         .expect("recreated item exists");
@@ -2603,7 +2617,15 @@ async fn test_conditional_put_recreates_metadata_only_row() {
         .unwrap();
 
     let (scanned, _) = engine
-        .scan(&table.key_info, None, None, None, None, None)
+        .scan(
+            &table.key_info,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ReadOptions::default(),
+        )
         .await
         .expect("scan must ignore a metadata-only physical row");
     assert!(
@@ -2628,7 +2650,7 @@ async fn test_conditional_put_recreates_metadata_only_row() {
         .await
         .expect("conditional put treats metadata-only row as absent");
     let stored = engine
-        .get_item(&table.key_info, &key)
+        .get_item(&table.key_info, &key, ReadOptions::default())
         .await
         .unwrap()
         .expect("the conditional put must be durable");
@@ -3155,6 +3177,7 @@ async fn test_ttl_enabled_table_rejects_new_async_gsi() {
                 vector_index_updates: None,
                 warm_throughput: None,
                 sse_specification: None,
+                replica_updates: None,
             },
         )
         .await;
@@ -3684,7 +3707,15 @@ async fn test_backfill_cursor_is_honored() {
     // order, so ask the engine rather than assuming. Key only: the cursor is
     // an exclusive start key, so the planted item itself is also skipped.
     let (scanned, tail) = engine
-        .scan(&table.key_info, None, None, None, None, None)
+        .scan(
+            &table.key_info,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ReadOptions::default(),
+        )
         .await
         .expect("scan for token order");
     assert!(
@@ -3734,4 +3765,186 @@ async fn test_backfill_cursor_is_honored() {
         repaired, 10,
         "backfill did not resume from the planted cursor (repaired {repaired}, expected all 10 skipped)"
     );
+}
+
+/// `drop_ttl_index` on a table whose catalog row a DeleteTable removed, as
+/// when the delete lands between a TTL disable's metadata write and its
+/// `drop_ttl_index` call (#912). It must write no row: a lightweight
+/// transaction whose conditions all hold on a missing row applies and creates
+/// it, and the created row, with no `table_id`, is listed by ListTables and
+/// refuses a CreateTable of the name.
+#[tokio::test]
+async fn a_ttl_disable_after_a_delete_table_writes_no_catalog_row() {
+    use extenddb_core::types::{DeleteTableInput, ListTablesInput};
+    use extenddb_storage::TableEngine;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let table = crate::helpers::TestTable::new(&engine, "TtlDropAfterDelete", false).await;
+    let (account_id, table_name) = (&table.key_info.account_id, &table.key_info.table_name);
+    activate_tables(&engine).await;
+    engine
+        .update_ttl(account_id, table_name, "expires_at", true)
+        .await
+        .expect("enable TTL metadata");
+    engine
+        .create_ttl_index(account_id, table_name, "expires_at")
+        .await
+        .expect("create TTL queue");
+    engine
+        .update_ttl(account_id, table_name, "expires_at", false)
+        .await
+        .expect("disable TTL metadata");
+    engine
+        .delete_table(
+            account_id,
+            DeleteTableInput {
+                table_name: table_name.clone(),
+            },
+        )
+        .await
+        .expect("delete_table");
+
+    engine
+        .drop_ttl_index(account_id, table_name, "expires_at")
+        .await
+        .expect("clear TTL queue of a deleted table");
+
+    let table_ids = catalog_table_ids(&engine, account_id, table_name).await;
+    let listed = engine
+        .list_tables(
+            account_id,
+            ListTablesInput {
+                limit: None,
+                exclusive_start_table_name: None,
+            },
+        )
+        .await
+        .expect("list_tables");
+    remove_catalog_row(&engine, account_id, table_name).await;
+    assert_eq!(
+        table_ids,
+        Vec::<Option<String>>::new(),
+        "a catalog row for the deleted table"
+    );
+    assert!(
+        !listed.table_names.contains(table_name),
+        "ListTables lists the deleted table: {:?}",
+        listed.table_names
+    );
+}
+
+/// The `table_id` of each catalog row of `table_name`, `None` for a row with
+/// no `table_id`.
+async fn catalog_table_ids(
+    engine: &extenddb_storage_cassandra::CassandraEngine,
+    account_id: &str,
+    table_name: &str,
+) -> Vec<Option<String>> {
+    use cdrs_tokio::types::IntoRustByName;
+    engine
+        .session_arc()
+        .query_with_values(
+            format!(
+                "SELECT table_id FROM {}.tables WHERE account_id = ? AND table_name = ?",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id, table_name),
+        )
+        .await
+        .unwrap()
+        .response_body()
+        .unwrap()
+        .into_rows()
+        .unwrap_or_default()
+        .iter()
+        .map(|row| row.get_by_name("table_id").ok().flatten())
+        .collect()
+}
+
+/// Remove the catalog row of `table_name`. A test calls it before its asserts,
+/// so that a failure leaves no row for the tests after it to read.
+async fn remove_catalog_row(
+    engine: &extenddb_storage_cassandra::CassandraEngine,
+    account_id: &str,
+    table_name: &str,
+) {
+    engine
+        .session_arc()
+        .query_with_values(
+            format!(
+                "DELETE FROM {}.tables WHERE account_id = ? AND table_name = ? IF EXISTS",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id, table_name),
+        )
+        .await
+        .unwrap();
+}
+
+/// A catalog row with no `table_id`, which `drop_ttl_index` wrote for a deleted
+/// table before the fix for #912, stays after an upgrade. The TTL listing skips
+/// it, so the sweep still removes the expired items of the other tables.
+/// DeleteTable of the name removes it and answers that the table does not
+/// exist, and the name can then be created again.
+#[tokio::test]
+async fn a_catalog_row_with_no_table_id_stops_no_sweep_and_delete_table_removes_it() {
+    use extenddb_core::metrics::MetricsCollector;
+    use extenddb_core::types::{AttributeValue, DeleteTableInput, Item};
+    use extenddb_storage::error::StorageError;
+    use extenddb_storage::{DataEngine, TableEngine};
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let (table, _) = ttl_table_with_expired_item(&engine, "TtlBesideLeftoverRow", 10).await;
+    let account_id = table.key_info.account_id.as_str();
+    let leftover = "TtlLeftoverRow";
+    // The statement of `drop_ttl_index` before the fix. Its condition holds on
+    // a missing row, so it writes a row with no `table_id`.
+    engine
+        .session_arc()
+        .query_with_values(
+            format!(
+                "UPDATE {}.tables SET ttl_index_ready = false \
+                 WHERE account_id = ? AND table_name = ? IF ttl_attribute = null",
+                engine.catalog_keyspace()
+            ),
+            cdrs_tokio::query_values!(account_id, leftover),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog_table_ids(&engine, account_id, leftover).await,
+        vec![None]
+    );
+
+    extenddb_storage_cassandra::ttl_worker::sweep_once(&engine, &MetricsCollector::new()).await;
+    let key = Item::from([("id".to_owned(), AttributeValue::S("drain".to_owned()))]);
+    let swept = engine
+        .get_item(&table.key_info, &key, ReadOptions::default())
+        .await
+        .unwrap()
+        .is_none();
+    let deleted = engine
+        .delete_table(
+            account_id,
+            DeleteTableInput {
+                table_name: leftover.to_owned(),
+            },
+        )
+        .await
+        .map(|description| description.table_name);
+    let left = catalog_table_ids(&engine, account_id, leftover).await;
+    remove_catalog_row(&engine, account_id, leftover).await;
+    assert!(
+        swept && matches!(deleted, Err(StorageError::TableNotFound(_))) && left.is_empty(),
+        "expired item of the other table swept: {swept}, DeleteTable: {deleted:?}, \
+         catalog rows left: {left:?}"
+    );
+    // CreateTable of the name works.
+    crate::helpers::TestTable::with_account(&engine, account_id, leftover, false).await;
 }
