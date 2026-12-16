@@ -63,6 +63,8 @@ mod import_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
 mod index_helpers;
+mod index_name_length;
+pub use index_name_length::{check_index_name_length, check_read_index_name};
 #[cfg(test)]
 mod index_read_stale_key_info_tests;
 mod int32_member;
