@@ -51,7 +51,7 @@ kill <pid>
 ExtendDB handles SIGTERM and SIGINT gracefully: it drains active connections for up to 5 seconds (the TLS listener and the plain-HTTP listener of a dev-mode build alike), then waits up to 30 seconds for the requests still running (a request runs to its end even after its connection closed; while one may still run, the serving registration is kept, to expire by itself), then waits up to 30 seconds for its running backup jobs to end (a job the stop cancels runs its failure path, which marks its row FAILED and deletes what it wrote to the store; on a large S3 prefix that takes longer than the other bounds), then up to 10 seconds for its registration supervisor to return, up to 16 seconds to stop its background workers (5 seconds for them to return, 1 second for the ones then aborted, and 10 seconds more behind a stop the supervisor was still running), up to 10 seconds to give up its serving registration (kept, to expire by itself, while a background worker or a backup job may still run), and 5 seconds for its runtime's blocking threads, and exits. With no backup job running the job wait ends at once, and in an ordinary stop the supervisor, the workers and the release each take moments. A `CreateBackup` that is still waiting in its snapshot open or row insert when the stop begins runs on after the drain, for up to 30 seconds more, while its client sees the connection closed by the drain. If the open returns in that time, the request writes its row: an in-catalog backup is copied and becomes `AVAILABLE` (measured on PostgreSQL: an open released 10 s after SIGTERM left an `AVAILABLE` backup, 2 of 2 runs), and a store-backed backup's job is then stopped by the job drain, which marks it `FAILED` with reason `shutdown` and deletes its objects (measured on SQLite, 2 of 2 runs); if it is still waiting when the 30 seconds end, the server exits with no row written and keeps its serving registration, to expire by itself (measured: the server exited 35.0 s after SIGTERM, 6 runs). The jobs' token, which turns such a request into `ServiceUnavailable` "The server is shutting down. Retry the request.", is cancelled after these waits, so that answer reaches a client only after a registration loss, when the token is cancelled while the listener still serves. `extenddb stop` waits up to 106 seconds, the sum of these bounds, before it reports that the server did not exit.
 
 Note that `extenddb stop` reads the PID file, which a server started with
-`serve --foreground` does not write by default. Stop a foreground server through
+`serve --foreground` or `[server] foreground = true` does not write by default. Stop a foreground server through
 whatever supervises it (container runtime, systemd, your shell) or send it
 SIGTERM directly. Alternatively start it with
 `serve --foreground --write-pid-file`, which writes the PID file to the usual
@@ -63,15 +63,13 @@ directory they run in, so run them in the directory `serve` was started in.
 
 ```bash
 curl --cacert ~/.extenddb/tls/cert.pem https://127.0.0.1:18443/health
-# {"components":{},"status":"healthy"}
-# (the order of the keys depends on the build: the default PostgreSQL build
-# writes "status" first, the SQLite build "components" first; read the keys)
+# {"status":"healthy","components":{}}
 # with a backup store configured:
-# {"components":{"backup_store":{"kind":"filesystem","status":"healthy"}},"status":"healthy"}
+# {"status":"healthy","components":{"backup_store":{"status":"healthy","kind":"filesystem"}}}
 # while it cannot be reached:
-# {"components":{"backup_store":{"kind":"s3","reason":"unreachable","status":"unhealthy"}},"status":"degraded"}
+# {"status":"degraded","components":{"backup_store":{"status":"unhealthy","kind":"s3","reason":"unreachable"}}}
 # right after startup, before an S3 store's first check has returned:
-# {"components":{"backup_store":{"kind":"s3","status":"checking"}},"status":"healthy"}
+# {"status":"healthy","components":{"backup_store":{"status":"checking","kind":"s3"}}}
 ```
 
 `status` is `healthy`, or `degraded` when a component is unhealthy; the HTTP
@@ -1321,7 +1319,7 @@ Sessions end 8 hours after login. Click "Logout" to end a session immediately. D
 
 ### Syslog
 
-The server logs to syslog (facility: daemon, ident: extenddb) when it runs as a daemon, and to stderr with `--foreground`.
+The server logs to syslog (facility: daemon, ident: extenddb) when it runs as a daemon, and to stderr in foreground mode (`--foreground`, `[server] foreground = true` or `EXTENDDB__SERVER__FOREGROUND=1`).
 
 **Linux:**
 
@@ -1384,8 +1382,7 @@ JSON metrics endpoint with DynamoDB CloudWatch-style metric names and dimensions
 ```bash
 curl --cacert ~/.extenddb/tls/cert.pem https://127.0.0.1:18443/health
 # {"status":"healthy","components":{}}
-# (the key order depends on the build; the earlier Health Check section
-# shows the components a backup store adds)
+# (the earlier Health Check section shows the components a backup store adds)
 ```
 
 The `components` object carries the `backup_store` component when a backup

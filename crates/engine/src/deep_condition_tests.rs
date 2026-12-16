@@ -247,8 +247,8 @@ fn filter_map_of_200000_entries_keeps_the_stack_shallow() {
     });
 }
 
-/// A `ConditionExpression` of 100,000 terms, under size and token limits an
-/// operator raised to admit it; the default 4096 bytes admit about 500.
+/// A `ConditionExpression` of 100,000 terms, under size, token, operator and
+/// resolved size limits an operator raised to admit it; the default 4096 bytes admit about 500.
 #[test]
 fn condition_expression_of_100000_terms_keeps_the_stack_shallow() {
     const NAME: &str = "condition_expression_of_100000_terms_keeps_the_stack_shallow";
@@ -259,6 +259,8 @@ fn condition_expression_of_100000_terms_keeps_the_stack_shallow() {
         let limits = LimitsConfig {
             max_expression_length_bytes: 8 << 20,
             max_expression_tokens: 1 << 22,
+            max_expression_operators: 1 << 20,
+            max_resolved_expression_bytes: 8 << 20,
             ..LimitsConfig::default()
         };
         let values = HashMap::from([(":v".to_owned(), s("v")), (":x".to_owned(), s("x"))]);

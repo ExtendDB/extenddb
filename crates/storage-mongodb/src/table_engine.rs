@@ -3,6 +3,7 @@
 
 //! `TableEngine` trait implementation for `MongoEngine`.
 
+use crate::data::stored::StoredDoc;
 use bson::{Document, doc};
 use futures::future::BoxFuture;
 use mongodb::IndexModel;
@@ -379,7 +380,7 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let data_coll = self.data_db.collection::<Document>(&coll_name);
+        let data_coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         // Create index based on sort key type
         if let Some((_, sk_type)) = sk_info(&input.key_schema, &input.attribute_definitions) {
@@ -804,6 +805,11 @@ impl MongoEngine {
         // Drop the data collection
         self.drop_collection_if_exists(&data_collection_name(table_id))
             .await?;
+        crate::metadata_engine::forget_ttl_cycle(
+            &self
+                .data_db
+                .collection::<StoredDoc>(&data_collection_name(table_id)),
+        );
 
         // The table is already DELETING, so data-plane readers are rejected;
         // unlike individual index deletion, physical cleanup can safely occur
@@ -1037,6 +1043,36 @@ impl MongoEngine {
                 return Err(StorageError::Validation(
                     "One or more parameter values were invalid: Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST".to_owned(),
                 ));
+            }
+        }
+
+        // An index Delete naming no index of the table, or a Create naming
+        // one, is refused before the first write, in the order of the index
+        // loop below. This backend has no transaction around UpdateTable, so
+        // a refusal in that loop leaves the table changes written before it
+        // in place. The loop still refuses an index that another request
+        // creates or deletes between this read and the loop's write, and the
+        // table changes of this request then stay (#2150).
+        if let Some(updates) = &input.global_secondary_index_updates {
+            let table_id = table_doc
+                .get_str("table_id")
+                .map_err(|_| StorageError::Internal("missing table_id".to_owned()))?;
+            for update in updates {
+                let (name, deletes) = match (&update.create, &update.delete) {
+                    (Some(create), _) => (&create.index_name, false),
+                    (None, Some(delete)) => (&delete.index_name, true),
+                    (None, None) => continue,
+                };
+                let exists = match self.index_info_by_table_id_impl(table_id, name).await {
+                    Ok(_) => true,
+                    Err(StorageError::IndexNotFound(_)) => false,
+                    Err(e) => return Err(e),
+                };
+                match (deletes, exists) {
+                    (true, false) => return Err(StorageError::IndexNotFound(name.clone())),
+                    (false, true) => return Err(StorageError::IndexAlreadyExists(name.clone())),
+                    _ => {}
+                }
             }
         }
 
@@ -2018,7 +2054,7 @@ impl MongoEngine {
         if let Err(e) = self.data_db.create_collection(&coll_name).await {
             tracing::debug!("index collection {coll_name} pre-exists or race: {e}");
         }
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         // Sort/paginate key: (pk, sk?, base_pk, base_sk?). Same tuple
         // that scan_impl / query_impl sort by post-D-C1. Not unique —
