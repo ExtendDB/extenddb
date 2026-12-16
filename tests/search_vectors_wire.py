@@ -127,18 +127,20 @@ def delete_table(name: str) -> None:
         return
 
 
-def post_vector_table(name: str, create_body: dict) -> requests.Response:
-    """Send CreateTable for a table with vector indexes; return its 200 answer.
+def post_vector_table(
+    name: str, create_body: dict, operation: str = "CreateTable"
+) -> requests.Response:
+    """Send CreateTable (or ``operation``) with vector indexes; return its 200 answer.
 
     Skips when the backend refuses vector indexes, unless
     ``EXTENDDB_EXPECT_VECTORS=1``.
     """
-    resp = signed_post("CreateTable", {"TableName": name, **create_body})
+    resp = signed_post(operation, {"TableName": name, **create_body})
     if resp.status_code == 400 and message(resp) == INDEX_NOT_SUPPORTED:
         if expect_vectors() is True:
             pytest.fail("EXTENDDB_EXPECT_VECTORS=1 but the backend refuses vector indexes")
         pytest.skip("target backend does not support vector indexes")
-    assert resp.status_code == 200, f"CreateTable failed: {resp.text}"
+    assert resp.status_code == 200, f"{operation} failed: {resp.text}"
     return resp
 
 

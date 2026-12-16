@@ -994,8 +994,7 @@ impl SqliteEngine {
             std::time::Duration::from_millis(self.vector_index_min_creating_ms().await);
         let created_at = tokio::time::Instant::now();
 
-        let allocation_delay =
-            std::time::Duration::from_millis(self.vector_allocation_phase_delay().await);
+        let allocation_delay = self.vector_allocation_phase_delay().await;
         let owned_index_id = index_id.to_owned();
         let owned_index_name = create.index_name.clone();
 
@@ -1037,8 +1036,9 @@ impl SqliteEngine {
             }
             let _deregister = Deregister(registry, owned_index_id);
 
-            // Nothing waits and no branch is taken when the lever is unset, which is
-            // the same shape the shared driver uses for its own inter-batch pause.
+            // The resource-allocation phase, `Backfilling: false`. Nothing waits when
+            // the delay is zero, which is the same shape the shared driver uses for
+            // its own inter-batch pause.
             if !allocation_delay.is_zero() {
                 tokio::time::sleep(allocation_delay).await;
             }

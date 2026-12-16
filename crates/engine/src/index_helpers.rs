@@ -109,11 +109,12 @@ pub enum VectorIndexReadRefusal {
     NotSupported,
 }
 
-/// Classify a vector index (or its absence) for a Query/Scan refusal.
+/// Classify a vector index (or its absence) for a Query/Scan refusal, and for
+/// the `SearchVectors` refusal of a backfilling index.
 ///
 /// Mirrors the measured lifecycle: ACTIVE and CREATING-while-backfilling are
 /// recognized as vector indexes; every other state reads as index-not-found,
-/// matching how `SearchVectors` treats a non-ACTIVE index as absent. The
+/// as `SearchVectors` answers for it too. The
 /// backfilling arm requires CREATING so a stale `Backfilling` member on any
 /// other status cannot resurrect the backfilling wording.
 pub fn classify_vector_index_read(

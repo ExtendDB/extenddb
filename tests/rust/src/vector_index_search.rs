@@ -2026,9 +2026,9 @@ async fn a_hash_scoped_index_requires_a_search_condition() {
 /// SearchVectors, and must serve once it is ACTIVE.
 ///
 /// The backfill is detached and commits per batch, so a search can now arrive while
-/// the index holds only part of the data. The service refuses that, and reports it by
-/// saying the table does not have the index at all rather than naming the status:
-/// measured four times against DynamoDB on 2026-08-11 against an index in CREATING.
+/// the index holds only part of the data. The service refuses that. Once the index
+/// reports `Backfilling: true`, the refusal names the backfill: measured against
+/// DynamoDB on 2026-12-16, on four tables.
 ///
 /// Both halves matter. Asserting only the refusal would also pass if the index never
 /// became usable, and asserting only the success would also pass if it were searchable
@@ -2084,7 +2084,9 @@ async fn a_building_vector_index_is_visible_but_not_searchable() {
         "a building index must remain visible in DescribeTable: {text}"
     );
 
-    // But it must not serve.
+    // But it must not serve. Searched in the backfill, which the batch delay holds
+    // open for at least 3 s, so the search cannot race the allocation phase.
+    wait_past_allocation_phase(&name, "vidx").await;
     let (status, text) = call(
         "SearchVectors",
         &format!(
@@ -2098,8 +2100,10 @@ async fn a_building_vector_index_is_visible_but_not_searchable() {
         "a search against a building index must be refused, not answered from partial \
          data: {text}"
     );
-    assert!(
-        text.contains("The table does not have the specified index"),
+    let json: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(
+        json.pointer("/message").and_then(|v| v.as_str()),
+        Some("Cannot search backfilling vector index: vidx"),
         "expected the measured service message: {text}"
     );
 
