@@ -7,7 +7,8 @@ use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::types::{CreateTableInput, CreateTableOutput};
 use extenddb_core::validation::{
     validate_create_table_constraints, validate_create_table_definition,
-    validate_folded_tag_prefix, validate_table_name, validate_tags_member,
+    validate_folded_tag_prefix, validate_key_attribute_name_lengths, validate_table_name,
+    validate_tags_member,
 };
 
 use crate::OperationContext;
@@ -95,6 +96,15 @@ pub async fn handle_create_table(
     // before it. It reports the key schema, attribute definition and stream
     // errors and a GSI's throughput on an on-demand table after it (measured
     // 2026-11-20 and 2026-11-24).
+    //
+    // A key attribute name of a bad length comes after the table name and
+    // before that tag key, the billing checks, a key with no definition and
+    // a third key schema element (measured 2026-12-15). The service lists
+    // its clauses in one message with those of the other member constraint
+    // faults, by member position (#1109). Here the first check that fails
+    // answers alone: the `BillingMode` check above, then this one, then the
+    // index names and the capacity.
+    validate_key_attribute_name_lengths(&input)?;
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;
     validate_create_table_definition(&input, &ctx.limits)?;

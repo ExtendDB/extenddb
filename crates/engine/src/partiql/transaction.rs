@@ -10,7 +10,7 @@
 //! justified by a measurement against the live service, cited where it is
 //! implemented.
 //!
-//! The executor composes the engine's atomic multi-item handlers:
+//! The executor composes the engine's atomic multi-item handlers: the read of
 //! `handle_transact_get_items` for the read form and `handle_transact_write_items`
 //! for the write form (which already enforces atomicity, conflicting-key
 //! rejection, and `ClientRequestToken` idempotency). It translates each
@@ -35,15 +35,14 @@ use extenddb_core::expression::Projection as ItemProjection;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{Projection, Returning, SelectStatement};
 use extenddb_core::partiql::parser::parse_for_request;
-use extenddb_core::types::{CancellationReason, Item};
+use extenddb_core::types::CancellationReason;
 
 use super::common;
 use super::expr_bridge::ExprBridge;
 use super::{SingleRequest, authorize, item_depth, write};
 use crate::expression_helpers::{build_expression_maps, parse_projection_expr};
-use crate::{
-    DispatchResult, OperationContext, handle_transact_get_items, handle_transact_write_items,
-};
+use crate::transact_get_items::transact_get;
+use crate::{DispatchResult, OperationContext, handle_transact_write_items};
 
 use members::{build_write_member, check_exists_form, member_reason};
 
@@ -313,9 +312,11 @@ async fn run_read(
 
     // The handler's output is the transaction read shape: Responses as a
     // positional list of `{Item}` / `{}`, plus a ConsumedCapacity list. The
-    // items are read whole and projected here, since `TransactGetItems` drops
-    // an item that its projection leaves empty.
-    project_items(handle_transact_get_items(tbody, ctx).await?, &projections)
+    // items are read whole and the read applies `projections`, since a
+    // `ProjectionExpression` drops an item that it leaves empty. The response
+    // size counts the projected items, as it does for `TransactGetItems`
+    // (measured 2026-12-13: `SELECT pk` of sixteen 256 KiB items is served).
+    transact_get(tbody, ctx, &projections).await
 }
 
 /// The projection a read member's projection list makes, or `None` for
@@ -338,32 +339,6 @@ fn member_projection(
     let maps = build_expression_maps(Some(&bridge.names_map()), None);
     let (paths, list_index) = parse_projection_expr(&rendered.join(", "), &ctx.limits)?;
     ItemProjection::compile(&paths, list_index.as_deref(), &maps, true).map(Some)
-}
-
-/// Give each item of a `TransactGetItems` answer its member's projection.
-/// An item that has none of the projected paths is returned empty, and a
-/// member whose item is missing returns no item (measured 2026-11-05).
-fn project_items(
-    mut result: DispatchResult,
-    projections: &[Option<ItemProjection>],
-) -> Result<DispatchResult, DynamoDbError> {
-    let Some(Value::Array(responses)) = result.body.get_mut("Responses") else {
-        return Ok(result);
-    };
-    for (entry, projection) in responses.iter_mut().zip(projections) {
-        let (Some(projection), Some(item)) = (projection, entry.get("Item")) else {
-            continue;
-        };
-        let projected = serde_json::from_value::<Item>(item.clone())
-            .map(|item| projection.apply(&item))
-            .and_then(serde_json::to_value)
-            .map_err(|e| {
-                tracing::error!(internal_error = %e, "failed to project a transaction read");
-                DynamoDbError::InternalServerError("Internal server error".to_owned())
-            })?;
-        entry["Item"] = projected;
-    }
-    Ok(result)
 }
 
 /// Execute an all-write transaction via `TransactWriteItems`.
