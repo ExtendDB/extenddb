@@ -655,6 +655,53 @@ fn a_bare_count_star_is_an_unsupported_call_agg() {
         err("count(*); x"),
         wf("Unexpected token after semicolon. (Only one query is allowed.)")
     );
+    // After `count(*)`, AND/OR give the EXISTS text and any other word, `,`
+    // or `?` gives the trailing-token text (measured 2026-12-16).
+    for sql in [
+        "count(*) OR x",
+        "count(*) AND x",
+        "(count(*)) OR x",
+        "count(*)\tor x",
+    ] {
+        assert_eq!(
+            err(sql),
+            crate::partiql::parser::EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+    }
+    for sql in [
+        "count(*)x",
+        "(count(*))x",
+        "count(*), 1",
+        "count(*) FROM \"t\"",
+        "count(*) ?",
+    ] {
+        assert_eq!(err(sql), wf("Unexpected token after expression"), "{sql}");
+    }
+    // The parentheses must close one for one, and `count(*)` with an
+    // operator after it is not measured and keeps its answer.
+    for sql in [
+        "((count(*))",
+        "(count(*)))",
+        "count(*) = 1",
+        "count(*) IS MISSING",
+    ] {
+        assert_ne!(err(sql), "Unsupported operation: CallAgg", "{sql}");
+    }
+    // The call inside more than MAX_GROUP_DEPTH groups keeps the nesting
+    // refusal; the service answers CallAgg at 1999, 2000 and 2500 groups and
+    // a 500 from 2001, so only up to the cap is the call.
+    let deep = |n: usize| format!("{}count(*){}", "(".repeat(n), ")".repeat(n));
+    for n in [1999, 2000] {
+        assert_eq!(err(&deep(n)), "Unsupported operation: CallAgg", "{n}");
+    }
+    for n in [2001, 3000, 4000] {
+        assert_eq!(
+            err(&deep(n)),
+            wf("expression nesting depth exceeded"),
+            "{n}"
+        );
+    }
     // Only `count` over `*` with matching parentheses is the call.
     for sql in ["sum(*)", "count(1)", "(count(*)", "count(*))"] {
         assert_ne!(err(sql), "Unsupported operation: CallAgg", "{sql}");

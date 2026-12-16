@@ -16,6 +16,7 @@
 //! (`SELECT <w> FROM ...`). Where such a form reads to its end, the answer is
 //! not measured and the word keeps the term error of its class.
 
+use super::limits::MAX_GROUP_DEPTH;
 use super::{Brackets, PResult, ParseError, Parser};
 use crate::partiql::ast::{Operand, Path, Statement};
 use crate::partiql::lexer::{TokenKind, WordClass, word_class};
@@ -307,18 +308,18 @@ impl Parser {
         // and `x OR count(*)` reach it too. shortcut: only `count`; other
         // aggregates and `*` elsewhere are not measured and keep their
         // current answers.
-        let depth = (0..)
+        // The count stops one past MAX_GROUP_DEPTH, so a deeper statement
+        // keeps the nesting refusal (the service answers it with a 500).
+        let depth = (0..=MAX_GROUP_DEPTH)
             .take_while(|&n| matches!(self.nth_kind(n), Some(TokenKind::LParen)))
             .count();
-        if matches!(self.nth_kind(depth), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("count"))
+        if depth <= MAX_GROUP_DEPTH
+            && matches!(self.nth_kind(depth), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("count"))
             && matches!(self.nth_kind(depth + 1), Some(TokenKind::LParen))
             && matches!(self.nth_kind(depth + 2), Some(TokenKind::Star))
             && (depth + 3..2 * depth + 4)
                 .all(|n| matches!(self.nth_kind(n), Some(TokenKind::RParen)))
-            && matches!(
-                self.nth_kind(2 * depth + 4),
-                Some(TokenKind::Eof | TokenKind::Semicolon)
-            )
+            && self.count_star_ends(2 * depth + 4)
         {
             for _ in 0..2 * depth + 4 {
                 self.bump();
@@ -379,6 +380,23 @@ impl Parser {
             // expression (measured 2026-11-02 with `size(x)`).
             Operand::Function(..) | Operand::Arith(..) => BareForm::Operator,
         })
+    }
+
+    /// Whether the token at `n`, after a `count(*)`, leaves the call to be
+    /// refused as `CallAgg`: the end, a `;`, `,`, `?`, or a word other than an
+    /// operator keyword (measured 2026-12-16: `count(*)x`, `count(*), 1`,
+    /// `count(*) FROM "t"`, `count(*) AND x`). An operator after it
+    /// (`count(*) = 1`) is not measured and keeps its answer.
+    fn count_star_ends(&self, n: usize) -> bool {
+        match self.nth_kind(n) {
+            Some(TokenKind::Eof | TokenKind::Semicolon | TokenKind::Comma | TokenKind::Param) => {
+                true
+            }
+            Some(TokenKind::Ident(w)) => !["IS", "NOT", "IN", "BETWEEN", "LIKE"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k)),
+            _ => false,
+        }
     }
 
     /// Consume a semicolon that ends the statement: the service accepts one
