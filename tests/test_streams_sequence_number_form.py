@@ -265,6 +265,7 @@ def start(streams_client, records):
 # AT_SEQUENCE_NUMBER and AFTER_SEQUENCE_NUMBER alike.
 NEAR_START = {
     "start minus 1": lambda start: str(int(start) - 1).zfill(len(start)),
+    "start minus 1 with no padding": lambda start: str(int(start) - 1),
     "start minus 1 in 40 digits": lambda start: str(int(start) - 1).zfill(40),
     "10^20": lambda start: "1" + "0" * 20,
     "start": lambda start: start,
