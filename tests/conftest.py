@@ -13,7 +13,6 @@ REQ-TEST-002, REQ-TEST-003
 
 from __future__ import annotations
 
-import base64
 import functools
 import os
 import ssl
@@ -21,13 +20,16 @@ import sys
 import time
 import traceback
 import uuid
-import zlib
 
 import boto3
 import pytest
 import urllib3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, SSLError
+
+# tests/python imports its helpers from helpers.py and cannot import this
+# conftest, so this suite imports the one copy of the helper from there.
+from python.helpers import forge_shard_iterator  # noqa: F401
 
 # D4: Suppress InsecureRequestWarning for self-signed TLS certs from ``extenddb init``.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -235,19 +237,6 @@ def wait_for_deleted(client, table_name: str, timeout: float = 300.0) -> None:
     raise TimeoutError(f"Table {table_name} was not deleted within {timeout}s")
 
 
-def forge_shard_iterator(shard_id: str, stream_arn: str) -> str:
-    """A GetRecords iterator in the form ExtendDB issues, naming `shard_id`
-    and `stream_arn`: the stream ARN, "1" and base64 of the fields and their
-    CRC-32 (`encode_shard_iterator`, crates/engine/src/streams.rs). The
-    checksum refuses an edited token, not a built one, so a test can build a
-    token that names any stream and shard. The service refuses every token it
-    did not issue. tests/python/helpers.py holds a copy for that suite."""
-    fields = f"{shard_id}|AFTER_SEQUENCE_NUMBER||{int(time.time())}|{uuid.uuid4().hex}".encode()
-    head = f"{stream_arn}|1|"
-    checksum = zlib.crc32(head.encode() + fields).to_bytes(4, "big")
-    return head + base64.standard_b64encode(fields + checksum).decode()
-
-
 from contextlib import contextmanager
 from typing import Generator
 
@@ -268,8 +257,10 @@ def scoped_table(
         def my_table(dynamodb_client):
             with scoped_table(dynamodb_client) as name:
                 yield name
+
+    A `TableName` in `extra_kwargs` replaces the generated name.
     """
-    name = f"extenddb-test-{uuid.uuid4().hex[:12]}"
+    name = extra_kwargs.pop("TableName", f"extenddb-test-{uuid.uuid4().hex[:12]}")
     create_kwargs: dict = {
         "TableName": name,
         "AttributeDefinitions": attribute_definitions or [

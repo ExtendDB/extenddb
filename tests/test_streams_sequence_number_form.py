@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import re
 import time
+import uuid
 
 import boto3
 import pytest
@@ -195,9 +196,22 @@ def test_other_iterator_types_and_timestamp_answer_their_own_refusals(
 @pytest.fixture(scope="module")
 def records(dynamodb_client, streams_client):
     """Three records on one shard: (stream ARN, shard ID, their sequence numbers)."""
+    yield from _three_records(dynamodb_client, streams_client)
+
+
+@pytest.fixture(scope="module")
+def long_name_records(dynamodb_client, streams_client):
+    """The same on a second table, whose name has 255 characters, the most
+    that a table name can have."""
+    name = f"extenddb-test-{uuid.uuid4().hex}".ljust(255, "x")
+    yield from _three_records(dynamodb_client, streams_client, TableName=name)
+
+
+def _three_records(dynamodb_client, streams_client, **create):
     with scoped_table(
         dynamodb_client,
         StreamSpecification={"StreamEnabled": True, "StreamViewType": "KEYS_ONLY"},
+        **create,
     ) as name:
         arn = dynamodb_client.describe_table(TableName=name)["Table"]["LatestStreamArn"]
         for i in range(3):
@@ -237,12 +251,15 @@ def _read(streams_client, arn, shard_id, kind, number):
 # on 2026-12-16, each request sent twice: every iterator that GetShardIterator
 # answers and every NextShardIterator is the stream ARN, "1" and a third
 # segment in the base64 alphabet with "=" padding, joined by "|", and no two
-# of them are the same string.
+# of them are the same string. For a table name of 255 characters the service
+# gave the same form, each iterator within 2048 characters (measured on
+# 2026-11-20 and 2026-11-21, each request sent twice).
 THIRD_SEGMENT = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 
 
-def test_an_iterator_is_the_stream_arn_1_and_a_base64_segment(streams_client, records):
-    arn, sid, seqs = records
+@pytest.mark.parametrize("table", ["records", "long_name_records"])
+def test_an_iterator_is_the_stream_arn_1_and_a_base64_segment(streams_client, request, table):
+    arn, sid, seqs = request.getfixturevalue(table)
     tokens = []
     for kind, number in [
         ("TRIM_HORIZON", None),
@@ -280,36 +297,47 @@ def _no_table(arn):
 
 
 # Edits of a TRIM_HORIZON iterator `t` of the records' shard, whose stream ARN
-# is `arn` and third segment `s`. GetRecords answered each with 400
-# ValidationException "Invalid ShardIterator" on the service: the rows of
-# Limit 10 on 2026-12-16, except the last three, measured on 2026-11-20 and
-# 2026-11-21, and the row of Limit 1001 on 2026-12-10. Each request was sent
-# twice.
+# is `arn` and third segment `s`; `other` is the stream ARN of another table.
+# GetRecords answered each with 400 ValidationException "Invalid
+# ShardIterator" on the service: the rows of Limit 10 on 2026-12-16, except
+# the last three, measured on 2026-11-20 and 2026-11-21, and the row of
+# Limit 1001 on 2026-12-10. Each request was sent twice.
 EDITED = {
-    "last character replaced": (10, lambda t, arn, s: t[:-1] + ("B" if t.endswith("A") else "A")),
+    "last character replaced": (
+        10,
+        lambda t, arn, s, other: t[:-1] + ("B" if t.endswith("A") else "A"),
+    ),
     "last character replaced, Limit 1001": (
         1001,
-        lambda t, arn, s: t[:-1] + ("B" if t.endswith("A") else "A"),
+        lambda t, arn, s, other: t[:-1] + ("B" if t.endswith("A") else "A"),
     ),
-    "ARN of a table that does not exist": (10, lambda t, arn, s: f"{_no_table(arn)}|1|{s}"),
-    "ARN of a stream label the table never had": (10, lambda t, arn, s: f"{_other_label(arn)}|1|{s}"),
-    "ARN in another Region": (10, lambda t, arn, s: f"{_other_region(arn)}|1|{s}"),
-    "version 2": (10, lambda t, arn, s: f"{arn}|2|{s}"),
-    "third segment without its first 11 characters": (10, lambda t, arn, s: f"{arn}|1|{s[11:]}"),
-    "third segment of A to its length": (10, lambda t, arn, s: f"{arn}|1|{'A' * len(s)}"),
-    "third segment alone": (10, lambda t, arn, s: s),
+    "ARN of another table's stream": (10, lambda t, arn, s, other: f"{other}|1|{s}"),
+    "ARN of a table that does not exist": (10, lambda t, arn, s, other: f"{_no_table(arn)}|1|{s}"),
+    "ARN of a stream label the table never had": (
+        10,
+        lambda t, arn, s, other: f"{_other_label(arn)}|1|{s}",
+    ),
+    "ARN in another Region": (10, lambda t, arn, s, other: f"{_other_region(arn)}|1|{s}"),
+    "version 2": (10, lambda t, arn, s, other: f"{arn}|2|{s}"),
+    "third segment without its first 11 characters": (
+        10,
+        lambda t, arn, s, other: f"{arn}|1|{s[11:]}",
+    ),
+    "third segment of A to its length": (10, lambda t, arn, s, other: f"{arn}|1|{'A' * len(s)}"),
+    "third segment alone": (10, lambda t, arn, s, other: s),
 }
 
 
 @pytest.mark.parametrize("row", EDITED)
-def test_an_edited_iterator_is_invalid(streams_client, shard, row):
+def test_an_edited_iterator_is_invalid(streams_client, shard, long_name_records, row):
     arn, sid = shard
     t = streams_client.get_shard_iterator(
         StreamArn=arn, ShardId=sid, ShardIteratorType="TRIM_HORIZON"
     )["ShardIterator"]
     limit, edit = EDITED[row]
+    edited = edit(t, arn, t.rsplit("|", 1)[-1], long_name_records[0])
     with pytest.raises(ClientError) as e:
-        streams_client.get_records(ShardIterator=edit(t, arn, t.rsplit("|", 1)[-1]), Limit=limit)
+        streams_client.get_records(ShardIterator=edited, Limit=limit)
     assert e.value.response["Error"]["Code"] == "ValidationException"
     assert e.value.response["Error"]["Message"] == "Invalid ShardIterator"
     assert e.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
