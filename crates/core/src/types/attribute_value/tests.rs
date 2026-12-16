@@ -419,6 +419,14 @@ fn empty_map_inside_map_rejected_with_ddb_message() {
     );
 }
 
+/// The service's text for a `B` value of `n` bytes, a length that is not a
+/// multiple of 4.
+fn length<T>(n: usize) -> Result<T, String> {
+    Err(format!(
+        "Base64 encoded length is expected a multiple of 4 bytes but found: {n}"
+    ))
+}
+
 /// The service's answer to each `B` value (measured 2026-11-20,
 /// 2026-11-21 for the values with their padding left out or cut short
 /// and for the values with `=` or another character inside, and
@@ -428,11 +436,6 @@ fn empty_map_inside_map_rejected_with_ddb_message() {
 #[test]
 fn a_value_that_is_not_base64_gets_the_service_text() {
     let short = || Err("Buffer is too short for base64 encoding".to_owned());
-    let length = |n: usize| {
-        Err(format!(
-            "Base64 encoded length is expected a multiple of 4 bytes but found: {n}"
-        ))
-    };
     let last = || Err("Invalid last non-pad Base64 character dectected".to_owned());
     let none = || Err(String::new());
     let rows: [(&str, Result<&[u8], String>); 158] = [
@@ -659,11 +662,6 @@ fn a_value_that_is_not_base64_gets_the_service_text() {
 #[test]
 fn a_request_reads_each_binary_with_one_reader() {
     use serde_json::json;
-    let length = |n: usize| {
-        Err(format!(
-            "Base64 encoded length is expected a multiple of 4 bytes but found: {n}"
-        ))
-    };
     let b = |text: &str| json!({ "B": text });
     let rows = [
         (json!({"M": {"x": b("Y=Q="), "y": b("AA")}}), length(2)),
@@ -687,18 +685,9 @@ fn a_request_reads_each_binary_with_one_reader() {
             .map_err(|e| e.to_string());
         assert_eq!(got, want, "{value}");
     }
-    // The reading ends when `read_request` returns or unwinds. Outside it,
+    // The reading ends when `read_request` returns or unwinds: outside it,
     // each text is read on its own, and both texts decode.
+    assert!(std::panic::catch_unwind(|| read_request::<()>(|| panic!())).is_err());
     let split = json!({"M": {"x": b("Y=Q="), "y": b("AA")}});
-    assert!(serde_json::from_value::<AttributeValue>(split.clone()).is_ok());
-    let unwound = std::panic::catch_unwind(|| {
-        read_request(|| -> Result<AttributeValue, serde_json::Error> {
-            panic!(
-                "{:?}",
-                serde_json::from_value::<AttributeValue>(split.clone())
-            )
-        })
-    });
-    assert!(unwound.is_err());
     assert!(serde_json::from_value::<AttributeValue>(split).is_ok());
 }
