@@ -20,7 +20,7 @@ use extenddb_core::types::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
-    capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
+    capacity_change_in_window, changes_capacity, enters_updating,
     warm_throughput_record_for_create, warm_throughput_record_json,
 };
 
@@ -483,7 +483,8 @@ impl SqliteEngine {
             //
             // The effective set is the stored definitions merged with the
             // request's, then pruned to the attributes still referenced by the
-            // table key schema or by an index surviving this update. See
+            // table key schema, by an index surviving this update, or by the
+            // search schema of a vector index. See
             // effective_attribute_definitions for the measured behaviour and the
             // reason merging alone is not enough (issue #259).
             //
@@ -492,46 +493,16 @@ impl SqliteEngine {
             // The index rows were created and deleted above inside this BEGIN
             // IMMEDIATE transaction, so `indexes` already holds exactly the
             // surviving set and the read-modify-write is atomic.
-            let stored_attr_defs: Vec<AttributeDefinition> = serde_json::from_str(&ad_json)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let table_key_schema: Vec<KeySchemaElement> = serde_json::from_str(&ks_json)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-            let surviving_rows: Vec<(String,)> =
-                sqlx::query_as("SELECT key_schema FROM indexes WHERE table_id = ?")
-                    .bind(&table_id)
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let mut surviving_index_key_schemas: Vec<Vec<KeySchemaElement>> =
-                Vec::with_capacity(surviving_rows.len());
-            for (ks_text,) in &surviving_rows {
-                surviving_index_key_schemas.push(
-                    serde_json::from_str(ks_text)
-                        .map_err(|e| StorageError::Internal(e.to_string()))?,
-                );
-            }
-
-            let effective = effective_attribute_definitions(
-                &stored_attr_defs,
-                input.attribute_definitions.as_deref().unwrap_or(&[]),
-                &table_key_schema,
-                &surviving_index_key_schemas,
-            );
-
-            if effective != stored_attr_defs {
-                let j = serde_json::to_string(&effective)
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
-                update_col(
+            merged_attr_defs_for_ddl = Some(
+                crate::update_table_attr_defs::store_attribute_definitions(
                     &mut tx,
                     account_id,
                     &input.table_name,
-                    "attribute_definitions",
-                    &j,
+                    &table_id,
+                    input.attribute_definitions.as_deref().unwrap_or(&[]),
                 )
-                .await?;
-            }
-            merged_attr_defs_for_ddl = Some(effective);
+                .await?,
+            );
         }
 
         // Vector index create/delete. Structured exactly like the GSI block above
@@ -730,6 +701,21 @@ impl SqliteEngine {
                 }
             }
         }
+        // The service keeps a definition that a surviving vector index names in
+        // its SearchSchema, and prunes the rest as for a GSI change.
+        let vector_attr_defs = match &input.vector_index_updates {
+            Some(updates) if !updates.is_empty() => Some(
+                crate::update_table_attr_defs::store_attribute_definitions(
+                    &mut tx,
+                    account_id,
+                    &input.table_name,
+                    &table_id,
+                    input.attribute_definitions.as_deref().unwrap_or(&[]),
+                )
+                .await?,
+            ),
+            _ => None,
+        };
 
         // The WebAssembly build cannot run a vector index backfill: it is a
         // detached tokio task timed by tokio's clock, and that build runs no
@@ -865,7 +851,7 @@ impl SqliteEngine {
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             let base_ad: Vec<AttributeDefinition> = serde_json::from_str(&ad_json)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let effective_ad = input.attribute_definitions.as_deref().unwrap_or(&base_ad);
+            let effective_ad = vector_attr_defs.as_deref().unwrap_or(&base_ad);
 
             for (index_id, create) in &vec_created {
                 let result = self
@@ -889,6 +875,13 @@ impl SqliteEngine {
                     .await;
                     let _ =
                         Self::drop_vector_data_table_by_id(&self.pool, &table_id, index_id).await;
+                    crate::update_table_attr_defs::prune_after_failed_build(
+                        &self.pool,
+                        account_id,
+                        &input.table_name,
+                        &table_id,
+                    )
+                    .await;
                     return Err(e);
                 }
             }

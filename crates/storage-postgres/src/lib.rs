@@ -48,6 +48,7 @@ mod table_engine;
 mod table_helpers;
 mod ttl_worker;
 mod update_table;
+mod update_table_attr_defs;
 mod vector;
 mod vector_search;
 mod vector_search_filtered;

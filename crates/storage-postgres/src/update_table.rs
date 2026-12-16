@@ -9,7 +9,7 @@ use extenddb_core::types::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
-    capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
+    capacity_change_in_window, changes_capacity, enters_updating,
     warm_throughput_record_for_create,
 };
 
@@ -594,7 +594,8 @@ impl PostgresEngine {
             //
             // The effective set is the stored definitions merged with the
             // request's, then pruned to the attributes still referenced by the
-            // table key schema or by an index surviving this update. See
+            // table key schema, by an index surviving this update, or by the
+            // search schema of a vector index. See
             // effective_attribute_definitions for the measured behaviour and the
             // reason merging alone is not enough (issue #259).
             //
@@ -602,44 +603,18 @@ impl PostgresEngine {
             // because a GSI deletion prunes without the request naming anything.
             // The index rows were created and deleted above in this same
             // transaction, so `indexes` already holds exactly the surviving set;
-            // the stored definitions were read under the FOR UPDATE lock, so the
+            // the stored definitions are read under the FOR UPDATE lock, so the
             // read-modify-write is atomic against a concurrent UpdateTable.
-            let stored_attr_defs: Vec<AttributeDefinition> = from_catalog_json(ad_json.clone())?;
-            let table_key_schema: Vec<KeySchemaElement> = from_catalog_json(ks_json.clone())?;
-
-            let surviving_rows: Vec<(serde_json::Value,)> =
-                sqlx::query_as("SELECT key_schema FROM indexes WHERE table_id = $1")
-                    .bind(&table_id)
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let mut surviving_index_key_schemas: Vec<Vec<KeySchemaElement>> =
-                Vec::with_capacity(surviving_rows.len());
-            for (ks_value,) in surviving_rows {
-                surviving_index_key_schemas.push(from_catalog_json(ks_value)?);
-            }
-
-            let effective = effective_attribute_definitions(
-                &stored_attr_defs,
-                input.attribute_definitions.as_deref().unwrap_or(&[]),
-                &table_key_schema,
-                &surviving_index_key_schemas,
-            );
-
-            if effective != stored_attr_defs {
-                let effective_json = to_catalog_json(&effective)?;
-                sqlx::query(
-                    "UPDATE tables SET attribute_definitions = $1 \
-                     WHERE account_id = $2 AND table_name = $3",
+            merged_attr_defs_for_ddl = Some(
+                crate::update_table_attr_defs::store_attribute_definitions(
+                    &mut tx,
+                    account_id,
+                    &input.table_name,
+                    &table_id,
+                    input.attribute_definitions.as_deref().unwrap_or(&[]),
                 )
-                .bind(&effective_json)
-                .bind(account_id)
-                .bind(&input.table_name)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            }
-            merged_attr_defs_for_ddl = Some(effective);
+                .await?,
+            );
         }
 
         // Ids of the vector indexes this request deletes, so their data tables can
@@ -836,6 +811,19 @@ impl PostgresEngine {
                         .map_err(|e| StorageError::Internal(e.to_string()))?;
                         deleted_vector_index_ids.push(del_index_id);
                     }
+                }
+                // The service keeps a definition that a surviving vector index
+                // names in its SearchSchema, and prunes the rest as for a GSI
+                // change.
+                if !updates.is_empty() {
+                    crate::update_table_attr_defs::store_attribute_definitions(
+                        &mut tx,
+                        account_id,
+                        &input.table_name,
+                        &table_id,
+                        input.attribute_definitions.as_deref().unwrap_or(&[]),
+                    )
+                    .await?;
                 }
             }
             Ok(())
@@ -1050,6 +1038,13 @@ impl PostgresEngine {
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
                 let _ = Self::drop_vector_data_table(&mut data_tx, index_id).await;
                 let _ = data_tx.commit().await;
+                crate::update_table_attr_defs::prune_after_failed_build(
+                    &self.pool,
+                    account_id,
+                    &input.table_name,
+                    &table_id,
+                )
+                .await;
                 return Err(e);
             }
         }
