@@ -31,7 +31,7 @@ ResourceNotFoundException for a value the service reads. boto3 encodes a
 binary value itself, so the bodies go out as written.
 
 Dual-target: runs against the service and against extenddb with the same
-assertions, except the last test, which runs against extenddb only.
+assertions.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ import uuid
 
 import pytest
 
-from conftest import _is_real_dynamodb, scoped_table
+from conftest import scoped_table
 from raw_signed_request import client_post
 
 MISSING = f"extenddb-test-missing-{uuid.uuid4().hex[:12]}"
@@ -402,14 +402,14 @@ def test_a_refused_write_stores_nothing(dynamodb_client, table, row, expected):
     assert (status, payload.get("Item")) == (200, None), payload
 
 
-@pytest.mark.skipif(_is_real_dynamodb(), reason="extenddb_only: the stored bytes are not measured")
 def test_update_and_insert_store_y_q_as_ff_f4(dynamodb_client, create_and_cleanup_table,
                                               unique_table_name):
     """Y=Q= written with UpdateItem SET and with an ExecuteStatement INSERT
-    reads back as //Q=, the bytes FF F4. On the service, both writes read
-    Y=Q= (ResourceNotFoundException on a table that does not exist, measured
-    2026-12-02), but no table was created there to read the stored bytes
-    back, so this test runs against extenddb only."""
+    reads back as //Q=, the bytes FF F4. On a table that exists, UpdateItem
+    `SET b = :v` and `INSERT ... VALUE {'pk': 'i', 'b': ?}` with
+    {"B": "Y=Q="} answer 200, and GetItem with ConsistentRead returns
+    {"B": "//Q="} (measured 2026-12-15 by the review of #1355, and
+    2026-12-16 on a table keyed on pk and sk, each write twice)."""
     create_and_cleanup_table()
     table = unique_table_name
     writes = [
