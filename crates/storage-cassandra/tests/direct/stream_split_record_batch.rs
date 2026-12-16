@@ -45,7 +45,7 @@ async fn a_reader_does_not_pass_a_number_held_before_its_split_record_batch() {
         ("held claimed delete", false, true, true, false),
     ];
     let engine = setup_engine().await;
-    let account_id = crate::helpers::unique_test_account();
+    let (account_id, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account_id)
         .await
         .unwrap();
