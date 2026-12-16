@@ -318,6 +318,15 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
             "Cassandra stores U+0000 in strings as written, so its stored form of strings does \
              not change",
         ),
+        MigrationId::TableClassUpdates => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations/catalog",
+                "0014_table_class_updates.cql"
+            )],
+        },
     }
 }
 

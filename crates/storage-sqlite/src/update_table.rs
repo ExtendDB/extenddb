@@ -21,7 +21,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
     capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
-    warm_throughput_record_for_create, warm_throughput_record_json,
+    table_class_updates, warm_throughput_record_for_create, warm_throughput_record_json,
 };
 
 use crate::sqlite_util::{format_timestamp, timestamp_epoch_seconds};
@@ -294,6 +294,24 @@ impl SqliteEngine {
         if in_window && changes_capacity(&input, &stored) {
             return Err(capacity_change_in_window(&input.table_name));
         }
+        // Counted under the write lock, so of class changes sent at the same
+        // moment no more than the limit apply.
+        let class_updates = if input.table_class.is_some() {
+            let stored_updates: Option<String> =
+                sqlx::query_scalar("SELECT table_class_updates FROM tables WHERE table_id = ?")
+                    .bind(&table_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
+            table_class_updates(
+                &input,
+                stored.table_class,
+                stored_updates.as_deref(),
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+            )?
+        } else {
+            None
+        };
         let opens_window = enters_updating(&input, &stored);
 
         // The end of the UPDATING window this request opens, written to
@@ -368,6 +386,16 @@ impl SqliteEngine {
         }
         if let Some(tc) = &input.table_class {
             update_col(&mut tx, account_id, &input.table_name, "table_class", tc).await?;
+        }
+        if let Some(updates) = &class_updates {
+            update_col(
+                &mut tx,
+                account_id,
+                &input.table_name,
+                "table_class_updates",
+                updates,
+            )
+            .await?;
         }
         if let Some(odt) = &input.on_demand_throughput {
             let j =

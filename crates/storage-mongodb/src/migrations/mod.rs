@@ -331,6 +331,10 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
              when one holds U+0000, which no earlier release could store, so every document an \
              earlier release wrote reads back as written",
         ),
+        MigrationId::TableClassUpdates => Migration::NotApplicable(
+            "the catalog collections have no validator, so a table document carries a \
+             table_class_updates field without a schema change",
+        ),
     }
 }
 

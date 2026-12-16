@@ -116,6 +116,11 @@ migration_ids! {
     /// release into the escape that stores U+0000 (#364).
     EscapeControlChars = 13, "escape_control_chars",
         "re-encode the strings PostgreSQL stores so that they can hold U+0000";
+    /// Adds a nullable `table_class_updates` column to the `tables` catalog
+    /// table, where the times of a table's `TableClass` changes of the last
+    /// 30 days are stored, so that UpdateTable refuses a third one (#2013).
+    TableClassUpdates = 14, "table_class_updates",
+        "add a nullable table_class_updates column to the tables catalog";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:

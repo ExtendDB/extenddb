@@ -46,6 +46,9 @@ mod m0006_backup_catalog_index;
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
 mod m0009_warm_throughput;
+#[rustfmt::skip]
+#[allow(clippy::all, deprecated)]
+mod m0014_table_class_updates;
 mod postcheck;
 
 use extenddb_storage::file_body;
@@ -321,6 +324,15 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
             "SQLite stores U+0000 in strings as written, so its stored form of strings does not \
              change",
         ),
+        MigrationId::TableClassUpdates => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![StoreBody::code(
+                StoreKind::Catalog,
+                &m0014_table_class_updates::TableClassUpdates,
+                m0014_table_class_updates::SOURCE,
+            )],
+        },
     }
 }
 
