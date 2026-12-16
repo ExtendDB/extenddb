@@ -6,6 +6,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -106,6 +107,75 @@ pub fn decode_padded_base64(text: &str) -> Result<Vec<u8>, String> {
 /// [`second_reading`].
 fn decode_with(engine: &GeneralPurpose, text: &str) -> Result<Vec<u8>, String> {
     engine.decode(text).or_else(|_| second_reading(text))
+}
+
+/// How the deserializer reads a `B` text or a `BS` member; see
+/// [`read_request`].
+enum Reading {
+    /// Outside [`read_request`]: each value on its own, with
+    /// [`decode_base64`].
+    Value,
+    /// Inside [`read_request`], while [`UNPADDED`] reads each member: the
+    /// first refusal that [`decode_padded_base64`] gives one of them.
+    Unpadded(Option<String>),
+    /// Inside [`read_request`], from the first member that [`UNPADDED`]
+    /// refuses: [`decode_padded_base64`].
+    Padded,
+}
+
+thread_local! {
+    static READING: RefCell<Reading> = const { RefCell::new(Reading::Value) };
+}
+
+/// Run `read`, the deserialization of one request, with the service's
+/// reading of the request's `B` texts and `BS` members. When [`UNPADDED`]
+/// reads each of them, those are the bytes. Else the service reads each of
+/// them again with [`decode_padded_base64`], in request order, and the first
+/// refusal is the answer. Measured 2026-12-15 and 2026-12-16 in PutItem,
+/// UpdateItem, DeleteItem, Query, Scan, BatchGetItem and TransactWriteItems,
+/// in both orders: `Y=Q=` beside `AA`, in one item, `M`, `L` or `BS` or in
+/// two parts of the request, gets the length text of `AA`.
+///
+/// The deserializer reads each member once, in the order it visits them. A
+/// member that [`UNPADDED`] reads also notes the refusal that
+/// [`decode_padded_base64`] gives it, the first one only. At the first member
+/// that [`UNPADDED`] refuses, the noted refusal is the answer. With no noted
+/// refusal, that member and each later one are read with
+/// [`decode_padded_base64`]. Each earlier member keeps its bytes:
+/// [`decode_padded_base64`] read it to the same bytes. A guard puts the
+/// previous reading back when `read` returns or unwinds, so outside this call
+/// each value is read on its own with [`decode_base64`].
+pub fn read_request<T>(read: impl FnOnce() -> T) -> T {
+    let _scope = Scope(READING.replace(Reading::Unpadded(None)));
+    read()
+}
+
+/// The reading that [`read_request`] replaced, put back when it ends.
+struct Scope(Reading);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        READING.set(std::mem::replace(&mut self.0, Reading::Value));
+    }
+}
+
+/// Decode a `B` text or a `BS` member with the reading in effect.
+fn decode_member(text: &str) -> Result<Vec<u8>, String> {
+    READING.with_borrow_mut(|reading| match reading {
+        Reading::Value => decode_base64(text),
+        Reading::Padded => decode_padded_base64(text),
+        Reading::Unpadded(noted) => {
+            if let Ok(bytes) = UNPADDED.decode(text) {
+                if noted.is_none() {
+                    *noted = decode_padded_base64(text).err();
+                }
+                return Ok(bytes);
+            }
+            let noted = noted.take();
+            *reading = Reading::Padded;
+            noted.map_or_else(|| decode_padded_base64(text), Err)
+        }
+    })
 }
 
 /// The service's reading of a value the standard decoder refuses: the bytes,
@@ -290,7 +360,7 @@ pub(crate) fn from_descriptor(
             let b64 = value
                 .as_str()
                 .ok_or_else(|| "B value must be a base64 string".to_owned())?;
-            Ok(AttributeValue::B(decode_base64(b64)?))
+            Ok(AttributeValue::B(decode_member(b64)?))
         }
         "SS" => string_set(&value),
         "NS" => number_set(&value),
@@ -407,7 +477,7 @@ fn binary_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
         .iter()
         .map(|v| {
             let b64 = v.as_str().ok_or_else(|| EMPTY_ATTRIBUTE_VALUE.to_owned())?;
-            decode_base64(b64)
+            decode_member(b64)
         })
         .collect::<Result<_, _>>()?;
     if decoded.iter().collect::<BTreeSet<_>>().len() != decoded.len() {

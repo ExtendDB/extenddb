@@ -14,7 +14,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{ExpressionMaps, PathElement, UpdateAction};
 use extenddb_core::types::{
     AttributeValue, Item, ReturnValues, TableKeyInfo, UpdateItemInput, UpdateItemOutput,
-    item_size_bytes,
+    item_size_bytes, read_request,
 };
 
 use crate::OperationContext;
@@ -69,7 +69,8 @@ pub(crate) async fn handle_update_item_with(
             clause: crate::EnumClause::Named("returnConsumedCapacity"),
         }],
     )?;
-    let input: UpdateItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: UpdateItemInput =
+        read_request(|| serde_json::from_value(body)).map_err(crate::deserialize_error)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the

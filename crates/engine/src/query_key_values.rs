@@ -33,6 +33,7 @@ use extenddb_core::expression::{
 };
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
+    read_request,
 };
 use extenddb_core::validation::number::{NOT_A_NUMBER, NUMBER_SET_DUPLICATES, has_equal_numbers};
 use serde::de::DeserializeOwned;
@@ -180,7 +181,10 @@ fn shape_fault_ahead_of(
 /// member `T` must have), and each `ExpressionAttributeValues` entry on its
 /// own. The answer is the first shape fault in the map's iteration order (see
 /// [`first_fault`]). Inside one member or entry, the deserializer stops at the
-/// first fault.
+/// first fault. The members are read in one [`read_request`], so the `B`
+/// texts of the body take one reading, as in the handler's deserialization
+/// (measured 2026-12-16: `Limit` 0 beside `:a` `{"B": "Y=Q="}` and `:b`
+/// `{"B": "AA"}` answers the length text of `AA`).
 ///
 /// These are not shape faults here:
 ///
@@ -227,40 +231,42 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
         one.insert(name.to_owned(), value);
         shape_fault::<T>(Value::Object(one))
     };
-    body.as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(name, _)| present(body, name))
-        .find_map(|(name, value)| match (name.as_str(), value) {
-            ("ConsistentRead" | "ScanIndexForward", Value::String(text))
-                if BOOLEAN_TEXTS
-                    .iter()
-                    .any(|word| word.eq_ignore_ascii_case(text)) =>
-            {
-                None
-            }
-            ("Limit", Value::Number(_)) => None,
-            ("ExpressionAttributeNames", Value::Object(names)) => read(
-                name,
-                Value::Object(
-                    names
+    read_request(|| {
+        body.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| present(body, name))
+            .find_map(|(name, value)| match (name.as_str(), value) {
+                ("ConsistentRead" | "ScanIndexForward", Value::String(text))
+                    if BOOLEAN_TEXTS
                         .iter()
-                        .filter(|(_, alias)| !alias.is_null())
-                        .map(|(key, alias)| (key.clone(), alias.clone()))
-                        .collect(),
+                        .any(|word| word.eq_ignore_ascii_case(text)) =>
+                {
+                    None
+                }
+                ("Limit", Value::Number(_)) => None,
+                ("ExpressionAttributeNames", Value::Object(names)) => read(
+                    name,
+                    Value::Object(
+                        names
+                            .iter()
+                            .filter(|(_, alias)| !alias.is_null())
+                            .map(|(key, alias)| (key.clone(), alias.clone()))
+                            .collect(),
+                    ),
                 ),
-            ),
-            ("ExpressionAttributeValues", Value::Object(entries)) => {
-                entries.iter().find_map(|(key, entry)| {
-                    read(
-                        name,
-                        Value::Object(Map::from_iter([(key.clone(), entry.clone())])),
-                    )
-                })
-            }
-            _ => read(name, value.clone()),
-        })
-        .unwrap_or(check)
+                ("ExpressionAttributeValues", Value::Object(entries)) => {
+                    entries.iter().find_map(|(key, entry)| {
+                        read(
+                            name,
+                            Value::Object(Map::from_iter([(key.clone(), entry.clone())])),
+                        )
+                    })
+                }
+                _ => read(name, value.clone()),
+            })
+    })
+    .unwrap_or(check)
 }
 
 /// The strings the service reads as a boolean, in any ASCII case: the first

@@ -14,6 +14,7 @@ use extenddb_core::expression::Projection;
 use extenddb_core::types::GetItemInput;
 use extenddb_core::types::GetItemOutput;
 use extenddb_core::types::item_size_bytes;
+use extenddb_core::types::read_request;
 
 use crate::OperationContext;
 use crate::capacity_helpers;
@@ -34,7 +35,8 @@ pub async fn handle_get_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: GetItemInput =
+        read_request(|| serde_json::from_value(body)).map_err(crate::deserialize_error)?;
 
     // A number the service cannot read in the key is reported ahead of the
     // projection checks, the table lookup and the key schema checks

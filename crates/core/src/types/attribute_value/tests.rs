@@ -648,3 +648,54 @@ fn a_value_that_is_not_base64_gets_the_service_text() {
         assert_eq!(got, want, "{set}");
     }
 }
+
+/// The service's answer to a request with several `B` texts and `BS`
+/// members (measured 2026-12-15 and 2026-12-16, in PutItem): when the
+/// reader that takes a missing padding refuses one of them, each is read
+/// again with the reader that requires the padding, in request order, and
+/// the first refusal is the answer. Each value here is read in
+/// [`read_request`], as the engine reads a request. No `M` row depends on
+/// the order of its members.
+#[test]
+fn a_request_reads_each_binary_with_one_reader() {
+    use serde_json::json;
+    let length = |n: usize| {
+        Err(format!(
+            "Base64 encoded length is expected a multiple of 4 bytes but found: {n}"
+        ))
+    };
+    let b = |text: &str| json!({ "B": text });
+    let rows = [
+        (json!({"M": {"x": b("Y=Q="), "y": b("AA")}}), length(2)),
+        (json!({"L": [b("Y=Q="), b("AA")]}), length(2)),
+        (json!({"L": [b("AA"), b("Y=Q=")]}), length(2)),
+        (json!({"BS": ["Y=Q=", "AA"]}), length(2)),
+        (json!({"BS": ["AA", "Y=R="]}), length(2)),
+        (json!({"BS": ["AA", "Y=Q=", "//Q="]}), length(2)),
+        (
+            json!({"M": {"x": b("YQ"), "y": b("YQ=")}}),
+            Ok(json!({"M": {"x": b("YQ=="), "y": b("YQ==")}})),
+        ),
+        (
+            json!({"M": {"x": b("Y=Q="), "y": b("Y=Q=")}}),
+            Ok(json!({"M": {"x": b("//Q="), "y": b("//Q=")}})),
+        ),
+    ];
+    for (value, want) in rows {
+        let got = read_request(|| serde_json::from_value::<AttributeValue>(value.clone()))
+            .map(|value| serde_json::to_value(value).unwrap())
+            .map_err(|e| e.to_string());
+        assert_eq!(got, want, "{value}");
+    }
+    // The reading ends when `read_request` returns or unwinds. Outside it,
+    // each text is read on its own, and both texts decode.
+    let split = json!({"M": {"x": b("Y=Q="), "y": b("AA")}});
+    assert!(serde_json::from_value::<AttributeValue>(split.clone()).is_ok());
+    let unwound = std::panic::catch_unwind(|| {
+        read_request(|| -> Result<AttributeValue, serde_json::Error> {
+            panic!("{:?}", serde_json::from_value::<AttributeValue>(split.clone()))
+        })
+    });
+    assert!(unwound.is_err());
+    assert!(serde_json::from_value::<AttributeValue>(split).is_ok());
+}

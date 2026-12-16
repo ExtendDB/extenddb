@@ -8,7 +8,9 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{PutItemInput, PutItemOutput, ReturnValues, item_size_bytes};
+use extenddb_core::types::{
+    PutItemInput, PutItemOutput, ReturnValues, item_size_bytes, read_request,
+};
 
 use crate::OperationContext;
 use crate::capacity_helpers;
@@ -74,7 +76,7 @@ pub async fn handle_put_item(
     )?;
     crate::validate_put_delete_return_values(&body)?;
 
-    let input: PutItemInput = serde_json::from_value(body).map_err(|e| {
+    let input: PutItemInput = read_request(|| serde_json::from_value(body)).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("parameter values were invalid")
             || msg.contains("may not be empty")

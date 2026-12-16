@@ -11,7 +11,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection};
 use extenddb_core::types::{
     IndexType, ProjectionType, ScanInput, ScanOutput, Select, TableKeyInfo,
-    VECTOR_INDEX_BACKFILLING_SCAN_PREFIX, VECTOR_INDEX_SCAN_NOT_SUPPORTED,
+    VECTOR_INDEX_BACKFILLING_SCAN_PREFIX, VECTOR_INDEX_SCAN_NOT_SUPPORTED, read_request,
 };
 use extenddb_storage::error::StorageError;
 
@@ -68,7 +68,8 @@ pub async fn handle_scan(
             },
         ],
     )?;
-    let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: ScanInput =
+        read_request(|| serde_json::from_value(body)).map_err(crate::deserialize_error)?;
 
     // Limit and the Segment range checks come first, then the Filter and
     // Projection expressions and the Segment pairing checks, all before the
