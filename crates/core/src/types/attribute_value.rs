@@ -127,30 +127,38 @@ thread_local! {
     static READING: RefCell<Reading> = const { RefCell::new(Reading::Value) };
 }
 
-/// Run `read`, the deserialization of one request, with the service's
-/// reading of the request's `B` texts and `BS` members. When [`UNPADDED`]
-/// reads each of them, those are the bytes. Else the service reads each of
-/// them again with [`decode_padded_base64`], in request order, and the first
-/// refusal is the answer. Measured 2026-12-15 and 2026-12-16 in PutItem,
-/// UpdateItem, DeleteItem, Query, Scan, BatchGetItem and TransactWriteItems,
-/// in both orders: `Y=Q=` beside `AA`, in one item, `M`, `L` or `BS` or in
-/// two parts of the request, gets the length text of `AA`.
+/// Run `read`, the deserialization of one request, with one reading of the
+/// request's `B` texts and `BS` members. When [`UNPADDED`] reads each of
+/// them, those are the bytes. When it refuses one, each of them gets the
+/// answer of [`decode_padded_base64`], and the first refusal in the order the
+/// deserializer reads them is the answer. Measured 2026-12-15 and 2026-12-16
+/// in PutItem, UpdateItem, DeleteItem, Query, Scan, BatchGetItem and
+/// TransactWriteItems: `Y=Q=` beside `AA`, in one item, `M`, `L` or `BS` or
+/// in two parts of the request, gets the length text of `AA`. A member that
+/// [`UNPADDED`] reads keeps those bytes: [`decode_padded_base64`] reads the
+/// same bytes from it. A member read again gives the answer of its first
+/// reading.
 ///
-/// The deserializer reads each member once, in the order it visits them. A
-/// member that [`UNPADDED`] reads also notes the refusal that
-/// [`decode_padded_base64`] gives it, the first one only. At the first member
-/// that [`UNPADDED`] refuses, the noted refusal is the answer. With no noted
-/// refusal, that member and each later one are read with
-/// [`decode_padded_base64`]. Each earlier member keeps its bytes:
-/// [`decode_padded_base64`] read it to the same bytes. A guard puts the
-/// previous reading back when `read` returns or unwinds, so outside this call
-/// each value is read on its own with [`decode_base64`].
+/// The deserializer stops at the first fault it meets. For a member that
+/// [`UNPADDED`] reads, the refusal of [`decode_padded_base64`] is the answer
+/// only when the deserializer then reaches a member that [`UNPADDED`]
+/// refuses. A fault of another kind that it meets first is the answer.
+/// DynamoDB answers these requests otherwise (measured 2026-12-16):
+///
+/// - After a `B` text without its padding, a value of the wrong JSON type or
+///   with an unknown type descriptor: DynamoDB answers the length text of
+///   that `B` text (#<TYPE-FAULT>).
+/// - Beside a `B` text that only [`second_reading`] reads, such as `Y=Q=`:
+///   DynamoDB answers the refusal of [`decode_padded_base64`] ahead of a
+///   later empty set, a set with duplicates, an enum fault or the Query
+///   `Limit` check (#2313).
 pub fn read_request<T>(read: impl FnOnce() -> T) -> T {
     let _scope = Scope(READING.replace(Reading::Unpadded(None)));
     read()
 }
 
-/// The reading that [`read_request`] replaced, put back when it ends.
+/// The reading that [`read_request`] replaced, put back when `read` returns
+/// or unwinds.
 struct Scope(Reading);
 
 impl Drop for Scope {
