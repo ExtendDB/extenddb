@@ -411,10 +411,10 @@ pub const SHARD_ITERATOR_EXPIRED_MESSAGE: &str = extenddb_core::error::EXPIRED_I
 /// base64 of `shard_id|type|seq|created_at|<random value>` followed by a
 /// CRC-32 of the token up to that point. The random value makes each token
 /// differ from every other one, and the checksum refuses an edited token
-/// ([`decode_shard_iterator`]). The checksum is not a signature: the third
-/// segment is readable, and a client that computes the checksum can build a
-/// token. The stream ARN of such a token is still authorized, and its shard is
-/// read only as one of that stream's shards (`handle_get_records`).
+/// ([`decode_shard_iterator`]). The checksum has no key: the third segment
+/// is readable, and a client that computes the checksum can build a token.
+/// The stream ARN of such a token is still authorized, and its shard is read
+/// only as one of that stream's shards (`handle_get_records`).
 ///
 /// An earlier release issued base64 of `shard_id|type|seq|created_at`, with
 /// `|stream_arn` after it once the stream ARN was carried. Such a token
@@ -465,16 +465,19 @@ fn iterator_checksum(stream_arn: &str, fields: &[u8]) -> u32 {
 #[must_use]
 pub fn decode_shard_iterator(token: &str) -> Option<ShardIterator> {
     let segments: Vec<&str> = token.split('|').collect();
-    let [stream_arn, ITERATOR_VERSION, third] = segments[..] else {
+    let [stream_arn, version, third] = segments[..] else {
         return if segments.len() == 1 {
             decode_earlier_release(token)
         } else {
             None
         };
     };
+    if stream_arn.is_empty() || version != ITERATOR_VERSION {
+        return None;
+    }
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, third).ok()?;
     let (fields, checksum) = bytes.split_at(bytes.len().checked_sub(4)?);
-    if stream_arn.is_empty() || checksum != iterator_checksum(stream_arn, fields).to_be_bytes() {
+    if checksum != iterator_checksum(stream_arn, fields).to_be_bytes() {
         return None;
     }
     let fields: Vec<&str> = std::str::from_utf8(fields).ok()?.split('|').collect();
