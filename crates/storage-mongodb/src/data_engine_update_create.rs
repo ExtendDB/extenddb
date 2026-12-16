@@ -46,6 +46,7 @@ use mongodb::options::{FindOneAndUpdateOptions, ReturnDocument};
 use super::{TRANSIENT_RETRY_ATTEMPTS, backoff_sleep};
 use crate::MongoEngine;
 use crate::data::key_fields::insert_only_key_fields;
+use crate::data::stored::StoredDoc;
 
 /// Whether `name` is usable as one field name in a MongoDB update path. A dot
 /// would split it into nested fields and a leading `$` would read as an
@@ -83,12 +84,12 @@ impl MongoEngine {
     /// `TransactionConflict` the transaction path returns.
     pub(crate) async fn upsert_native_update(
         &self,
-        coll: &mongodb::Collection<Document>,
+        coll: &mongodb::Collection<StoredDoc>,
         key_filter: &Document,
         mut update: Document,
         key: &Item,
         key_info: &TableKeyInfo,
-    ) -> Result<Option<Document>, StorageError> {
+    ) -> Result<Option<StoredDoc>, StorageError> {
         update.insert(
             "$setOnInsert",
             insert_only_key_fields(key, &key_info.key_schema, &key_info.attribute_definitions)?,

@@ -47,8 +47,8 @@ use crate::limits::LimitsConfig;
 use crate::types::{
     AttributeDefinition, AttributeValue, BillingMode, CreateTableInput, DeleteItemInput,
     GetItemInput, Item, KeySchemaElement, KeyType, MAX_VECTOR_INDEXES_PER_TABLE, PutItemInput,
-    ReturnValues, ScalarAttributeType, Select, UpdateItemInput, VECTOR_INDEX_COUNT_LIMIT_CREATE,
-    VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST, item_size_bytes,
+    ReturnValues, ScalarAttributeType, Select, TableKeyInfo, UpdateItemInput,
+    VECTOR_INDEX_COUNT_LIMIT_CREATE, VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST, item_size_bytes,
 };
 
 /// Validate a table name per Virtual `DynamoDB` rules.
@@ -142,7 +142,17 @@ const CLAUSE_LIMIT: usize = 10;
 /// `ValidationException` with one clause per failed constraint.
 pub fn validate_name_members<P: AsRef<str>>(
     members: &[(&str, P)],
+    bounds: (usize, usize),
+) -> Result<(), DynamoDbError> {
+    validate_members(members, bounds, true)
+}
+
+/// [`validate_name_members`], with the pattern clause only when `pattern`
+/// is `true`.
+fn validate_members<P: AsRef<str>>(
+    members: &[(&str, P)],
     (min, max): (usize, usize),
+    pattern: bool,
 ) -> Result<(), DynamoDbError> {
     let too_short = format!("Member must have length greater than or equal to {min}");
     let too_long = format!("Member must have length less than or equal to {max}");
@@ -158,7 +168,7 @@ pub fn validate_name_members<P: AsRef<str>>(
         } else if length > max {
             failed.push((value, path, too_long.as_str()));
         }
-        if value.is_empty() || validate_table_name_chars(value).is_err() {
+        if pattern && (value.is_empty() || validate_table_name_chars(value).is_err()) {
             failed.push((
                 value,
                 path,
@@ -197,6 +207,60 @@ pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 
 #[cfg(test)]
 mod index_name_tests;
+
+/// The length bounds of an attribute name in a `KeySchema` or
+/// `AttributeDefinitions` member, in characters.
+const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
+
+/// Refuse a `CreateTable` key attribute name outside 1 to 255 characters
+/// (`KEY_ATTRIBUTE_NAME_BOUNDS`), with one clause per name, in the order
+/// `DynamoDB` lists them: the key schema of each global secondary index, the
+/// table's key schema, the attribute definitions, then the key schema of
+/// each local secondary index. These members have no pattern. The length is
+/// counted in characters, as for an index name: `DynamoDB` refuses 256 U+00E9
+/// with these clauses, and not 128 U+1F600 (256 UTF-16 code units). It
+/// refuses a name of more than 255 UTF-8 bytes with another sentence, which
+/// this check does not give (measured in us-east-1 on 2026-12-15).
+///
+/// Only `CreateTable` calls this. A restore does not, so that the backup of
+/// a table that an earlier release created with a longer name still
+/// restores. `ImportTable` and the GSI `Create` of `UpdateTable` do not call
+/// it either, although `DynamoDB` refuses such a name in both (#2271).
+///
+/// # Errors
+///
+/// `ValidationException` with one clause per name outside the bounds, up to
+/// 10 (`CLAUSE_LIMIT`).
+pub fn validate_key_attribute_name_lengths(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    fn push_keys<'a>(
+        members: &mut Vec<(&'a str, String)>,
+        prefix: &str,
+        schema: &'a [KeySchemaElement],
+    ) {
+        members.extend(schema.iter().enumerate().map(|(n, key)| {
+            let path = format!("{prefix}keySchema.{}.member.attributeName", n + 1);
+            (key.attribute_name.as_str(), path)
+        }));
+    }
+    let mut members = Vec::new();
+    for (n, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
+        let prefix = format!("globalSecondaryIndexes.{}.member.", n + 1);
+        push_keys(&mut members, &prefix, &gsi.key_schema);
+    }
+    push_keys(&mut members, "", &input.key_schema);
+    for (n, definition) in input.attribute_definitions.iter().enumerate() {
+        let path = format!("attributeDefinitions.{}.member.attributeName", n + 1);
+        members.push((definition.attribute_name.as_str(), path));
+    }
+    for (n, lsi) in input.local_secondary_indexes.iter().flatten().enumerate() {
+        let prefix = format!("localSecondaryIndexes.{}.member.", n + 1);
+        push_keys(&mut members, &prefix, &lsi.key_schema);
+    }
+    validate_members(&members, KEY_ATTRIBUTE_NAME_BOUNDS, false)
+}
+
+#[cfg(test)]
+mod key_attribute_name_length_tests;
 
 /// Validate a `CreateTable` request: the table name, then
 /// [`validate_create_table_constraints`], then
@@ -2086,6 +2150,20 @@ pub struct IndexKeyRef<'a> {
     pub key_schema: &'a [KeySchemaElement],
 }
 
+/// The secondary indexes `key_info` carries, global ones first.
+#[must_use]
+pub fn index_key_refs(key_info: &TableKeyInfo) -> Vec<IndexKeyRef<'_>> {
+    key_info
+        .global_secondary_indexes
+        .iter()
+        .chain(&key_info.local_secondary_indexes)
+        .map(|idx| IndexKeyRef {
+            index_name: &idx.index_name,
+            key_schema: &idx.key_schema,
+        })
+        .collect()
+}
+
 /// The `DynamoDB` type tag for an `AttributeValue`, used in `Actual: <tag>`
 /// error text (e.g. `N`, `L`, `BOOL`).
 fn attribute_value_type_tag(v: &AttributeValue) -> &'static str {
@@ -2171,9 +2249,11 @@ pub fn validate_index_key_types(
 
 /// Validate that secondary-index key attributes present in the item an
 /// UpdateExpression produced match their declared scalar type, reporting with
-/// the wording `DynamoDB` uses for a value computed from the existing item.
+/// the wording `DynamoDB` uses for a value written from an attribute reference
+/// or from `if_not_exists`.
 ///
-/// The service checks literal operands before the condition with the
+/// The service checks an operand whose type the statement fixes (a
+/// placeholder, `list_append`, arithmetic) before the condition with the
 /// per-index `Type mismatch for Index Key` wording (see
 /// [`validate_index_key_literal_operands`]). A value that comes from an
 /// attribute reference or the fallback of `if_not_exists` is only known once
@@ -2267,12 +2347,15 @@ fn ordered_indexes<'b, 'a>(indexes: &'b [IndexKeyRef<'a>]) -> Vec<&'b IndexKeyRe
     ordered
 }
 
-/// The type an update operand produces when it is built from literals alone,
-/// `None` when any part of it reads the item (an attribute path, or a
-/// function whose result depends on one such as `if_not_exists`).
+/// The type an update operand produces that is known from the statement
+/// alone, `None` when only the item can tell (an attribute path, or
+/// `if_not_exists`, whose result is the stored value when the path exists).
 ///
-/// `list_append` of two literals is a list; arithmetic on two literals is a
-/// number. Anything else that is literal-only is a placeholder.
+/// A placeholder has its value's type. `list_append` always yields a list
+/// and arithmetic always a number, whatever their operands read, and the
+/// service checks both on the statement like a placeholder (measured
+/// 2026-10-31: `SET sidx = list_append(l, :l)` and `SET sidx = n + :one` on a
+/// string key are type faults ahead of the condition).
 fn literal_operand_type(
     expr: &crate::expression::Expr,
     maps: &crate::expression::ExpressionMaps,
@@ -2280,30 +2363,23 @@ fn literal_operand_type(
     use crate::expression::Expr;
     match expr {
         Expr::Placeholder(name) => maps.values.get(name).map(attribute_value_type_tag),
-        Expr::Function { name, args } if name.eq_ignore_ascii_case("list_append") => {
-            let all_literal = args.iter().all(|a| literal_operand_type(a, maps).is_some());
-            all_literal.then_some("L")
-        }
-        Expr::Arithmetic { left, right, .. } => {
-            let both = literal_operand_type(left, maps).is_some()
-                && literal_operand_type(right, maps).is_some();
-            both.then_some("N")
-        }
+        Expr::Function { name, .. } if name.eq_ignore_ascii_case("list_append") => Some("L"),
+        Expr::Arithmetic { .. } => Some("N"),
         _ => None,
     }
 }
 
 /// Validate, before a condition is evaluated or a statement applied, that every
 /// `SET`, `ADD` or `DELETE` action whose target is a secondary-index key
-/// attribute and whose operand is built from literals alone carries a value of
-/// the key's declared type.
+/// attribute and whose operand's type the statement fixes (a placeholder,
+/// `list_append`, arithmetic) carries a value of the key's declared type.
 ///
 /// `DynamoDB` runs this check on the statement text ahead of the condition and
 /// ahead of applying the statement, so it is reported even when the condition
 /// would fail or another action in the statement could not be applied. A value
-/// that depends on the existing item (an attribute reference, the fallback of
-/// `if_not_exists`) is not checked here; the storage layer checks the written
-/// item afterwards and reports it with the computed-value wording.
+/// written from an attribute reference or from `if_not_exists` is not checked
+/// here; the storage layer checks the written item afterwards and reports it
+/// with the computed-value wording.
 ///
 /// `ADD` of a number onto a number key keeps the key's type and passes. `ADD`
 /// or `DELETE` of a set onto any index key, and `ADD` of a number onto a

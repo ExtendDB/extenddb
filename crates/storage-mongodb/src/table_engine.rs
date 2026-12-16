@@ -3,6 +3,7 @@
 
 //! `TableEngine` trait implementation for `MongoEngine`.
 
+use crate::data::stored::StoredDoc;
 use bson::{Document, doc};
 use futures::future::BoxFuture;
 use mongodb::IndexModel;
@@ -379,7 +380,7 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let data_coll = self.data_db.collection::<Document>(&coll_name);
+        let data_coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         // Create index based on sort key type
         if let Some((_, sk_type)) = sk_info(&input.key_schema, &input.attribute_definitions) {
@@ -804,6 +805,11 @@ impl MongoEngine {
         // Drop the data collection
         self.drop_collection_if_exists(&data_collection_name(table_id))
             .await?;
+        crate::metadata_engine::forget_ttl_cycle(
+            &self
+                .data_db
+                .collection::<StoredDoc>(&data_collection_name(table_id)),
+        );
 
         // The table is already DELETING, so data-plane readers are rejected;
         // unlike individual index deletion, physical cleanup can safely occur
@@ -2048,7 +2054,7 @@ impl MongoEngine {
         if let Err(e) = self.data_db.create_collection(&coll_name).await {
             tracing::debug!("index collection {coll_name} pre-exists or race: {e}");
         }
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         // Sort/paginate key: (pk, sk?, base_pk, base_sk?). Same tuple
         // that scan_impl / query_impl sort by post-D-C1. Not unique —
