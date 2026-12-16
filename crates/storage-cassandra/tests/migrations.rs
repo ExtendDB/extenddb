@@ -1490,7 +1490,7 @@ async fn init_takes_the_replication_from_the_flags_and_the_config_file() {
                 assert!(
                     section.contains(&format!("replication_factor = {replication_factor} "))
                         && section.contains(&format!("datacenter = \"{datacenter}\"")),
-                    "{what}: {section}"
+                    "{what}: replication_factor {replication_factor}, datacenter {datacenter}"
                 );
             }
             Ok(_) => {
