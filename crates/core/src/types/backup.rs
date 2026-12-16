@@ -63,7 +63,11 @@ pub struct SourceTableDetails {
     /// when the backup recorded ceilings: [`OnDemandThroughput::UNSET`], which
     /// a table stores once its ceilings are cleared, is left out, as a table
     /// description leaves it out.
-    #[serde(default, skip_serializing_if = "records_no_ceilings")]
+    #[serde(
+        default,
+        skip_serializing_if = "records_no_ceilings",
+        serialize_with = "OnDemandThroughput::serialize_set_members"
+    )]
     pub on_demand_throughput: Option<OnDemandThroughput>,
 }
 

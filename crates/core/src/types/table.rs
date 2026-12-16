@@ -251,6 +251,32 @@ impl OnDemandThroughput {
         max_read_request_units: None,
         max_write_request_units: None,
     };
+
+    /// Serialize `ceilings` as `DynamoDB` writes `OnDemandThroughput` in an
+    /// answer, with only the members that are set: it leaves a member the
+    /// table does not have out of the JSON (the raw `DescribeTable` body,
+    /// measured in us-east-1 on 2026-12-15). The derived serialization writes
+    /// such a member as `null`, which is what the backends store and what
+    /// backup format version 1 pins, so the answer types use this one.
+    // serde passes the field to `serialize_with` by reference.
+    #[allow(clippy::ref_option)]
+    pub(super) fn serialize_set_members<S: serde::Serializer>(
+        ceilings: &Option<Self>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let Some(ceilings) = ceilings else {
+            return serializer.serialize_none();
+        };
+        let members = [
+            ("MaxReadRequestUnits", ceilings.max_read_request_units),
+            ("MaxWriteRequestUnits", ceilings.max_write_request_units),
+        ];
+        serializer.collect_map(
+            members
+                .into_iter()
+                .filter_map(|(name, units)| Some((name, units?))),
+        )
+    }
 }
 
 /// Summary of the table's billing mode and last update timestamp.
@@ -1028,7 +1054,11 @@ pub struct TableDescription {
     pub sse_description: Option<SseDescription>,
     #[serde(rename = "TableClassSummary", skip_serializing_if = "Option::is_none")]
     pub table_class_summary: Option<serde_json::Value>,
-    #[serde(rename = "OnDemandThroughput", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "OnDemandThroughput",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "OnDemandThroughput::serialize_set_members"
+    )]
     pub on_demand_throughput: Option<OnDemandThroughput>,
     #[serde(rename = "RestoreSummary", skip_serializing_if = "Option::is_none")]
     pub restore_summary: Option<RestoreSummary>,
@@ -1851,6 +1881,49 @@ mod tests {
         assert_eq!(json["MaxWriteRequestUnits"], 50);
         let parsed: OnDemandThroughput = serde_json::from_value(json).unwrap();
         assert_eq!(parsed, odt);
+    }
+
+    /// An answer leaves a ceiling that the table does not have out of
+    /// `OnDemandThroughput`, as `DynamoDB` does (the raw `DescribeTable` body,
+    /// measured in us-east-1 on 2026-12-15). SDKs drop a `null` member, so the
+    /// wire tests cannot see it.
+    #[test]
+    fn an_answer_leaves_an_absent_ceiling_out() {
+        for (read, write, answer) in [
+            (Some(5), None, serde_json::json!({"MaxReadRequestUnits": 5})),
+            (
+                None,
+                Some(9),
+                serde_json::json!({"MaxWriteRequestUnits": 9}),
+            ),
+            (
+                Some(5),
+                Some(9),
+                serde_json::json!({"MaxReadRequestUnits": 5, "MaxWriteRequestUnits": 9}),
+            ),
+        ] {
+            let ceilings = Some(OnDemandThroughput {
+                max_read_request_units: read,
+                max_write_request_units: write,
+            });
+            let table = TableDescription {
+                on_demand_throughput: ceilings.clone(),
+                ..Default::default()
+            };
+            let source = crate::types::SourceTableDetails {
+                on_demand_throughput: ceilings,
+                ..Default::default()
+            };
+            for (shape, json) in [
+                ("TableDescription", serde_json::to_value(&table).unwrap()),
+                ("SourceTableDetails", serde_json::to_value(&source).unwrap()),
+            ] {
+                assert_eq!(
+                    json["OnDemandThroughput"], answer,
+                    "{shape} {read:?} {write:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -46,8 +46,8 @@
 //! does not change the format. Most of their optional members are omitted when absent; `OnDemandThroughput`
 //! is not, and writes `null` for an absent `MaxReadRequestUnits` or
 //! `MaxWriteRequestUnits` (`{"MaxReadRequestUnits":100,
-//! "MaxWriteRequestUnits":null}`), which is its wire serialization and part
-//! of format version 1. The checked-in golden manifests under
+//! "MaxWriteRequestUnits":null}`), which is its derived serialization and part
+//! of format version 1 (an answer leaves the member out). The checked-in golden manifests under
 //! `testdata/extenddb-manifest/` pin the exact bytes, and two tests pin each
 //! type's members and each enum's values, so a change to one of those
 //! shared types fails a test here (the testdata README says which test
