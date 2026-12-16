@@ -1,4 +1,4 @@
-### A request runs to its end when its client closes the connection
+### a request runs to its end when its client closes the connection
 
 **What changed** (#1685, #1632). The server runs each request on a task of its own, so a client that closes the connection, or whose read times out, before the answer no longer stops the request part way through. A BatchWriteItem whose client left stored only the items written before that point (measured on SQLite: 1 to 6 of 25; every backend writes a batch's items one at a time), and of 1000 PutItem calls whose clients left at once 474 were written on SQLite and 995 on PostgreSQL. On Cassandra a PutItem or UpdateItem stored its base row and, if the client had gone, never wrote the item's GSI rows and stream record, a DeleteItem could be lost whole, and a request holding a TTL claim left the key unwritable for up to 120 s. These requests now finish, as DynamoDB finishes a request it has received, and the answer is discarded when nobody reads it.
 

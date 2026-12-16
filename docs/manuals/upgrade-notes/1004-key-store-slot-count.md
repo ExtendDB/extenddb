@@ -1,4 +1,4 @@
-### The key store refuses a slot count that does not fit
+### the key store refuses a slot count that does not fit
 
 **What changed.** Issue #1004. `serve` sizes its key store from `[auth.cache] max_entries`. On earlier releases a value too large for the store stopped `serve` at startup with a panic (`capacity overflow` or a layout error, exit status 101) or an allocator abort, in release and debug builds. Which of these happened depended on the value. `serve` now refuses to start, with a message that names `[auth.cache] max_entries`: from about 2^57, because the store does not fit in the address space, and below that when the machine cannot allocate the store in locked or in ordinary memory. `require_locked_memory` does not change these two refusals. `extenddb encryption-key reset` that stops after deleting access keys or sessions now lists, in its refusal, the IDs it deleted and the IDs whose delete it sent in the table where it stopped, which may still exist.
 

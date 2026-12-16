@@ -1,4 +1,4 @@
-### A developer-mode server refuses browser and admin requests for a host it does not know
+### a developer-mode server refuses browser and admin requests for a host it does not know
 
 **What changed** (#635). In developer mode, a browser request gets 403 when its host is not an IP address, `localhost` or a `.localhost` name, and `server.dev_allowed_hosts` does not list it. A browser request is one with an `Origin` or `Sec-Fetch-Site` header. A request to `/management` or `/metrics` gets 403 under the same condition, with or without those headers. 1.1.0 served these requests on any host. SDK and CLI clients send neither header, so the DynamoDB API serves them on any host as before.
 

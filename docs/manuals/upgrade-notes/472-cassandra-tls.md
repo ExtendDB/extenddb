@@ -1,0 +1,5 @@
+### Cassandra connections use TLS when `[storage.cassandra.tls]` is set
+
+**What changed** (#1613, fixes #472). The `[storage.cassandra.tls]` section connects the server and the other commands to the Cassandra nodes over TLS, unless it sets `enabled = false`. `init` and `destroy` read the section from the configuration file only, and refuse to start while `EXTENDDB__STORAGE__CASSANDRA__TLS` or a variable that starts with `EXTENDDB__STORAGE__CASSANDRA__TLS__` is set. [Connection encryption](../cassandra-setup.md#connection-encryption) in the Cassandra setup guide gives the section's keys and the node configuration. Without the section, the server connects without TLS, as before.
+
+**Who is affected.** A Cassandra deployment that adds the section. 1.1.0, 1.0.0 and 0.1.15 ignore it. After a rollback to one of them, the server connects without TLS. It sends the password of `[storage.cassandra]` and the item data in clear text. When the nodes accept only TLS connections, it fails to connect. No catalog migration is required.

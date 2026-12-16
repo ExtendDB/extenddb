@@ -1,4 +1,4 @@
-### The PostgreSQL connection string is shown with its password hidden in every form
+### the PostgreSQL connection string is shown with its password hidden in every form
 
 **What changed** (#1691). `extenddb serve` prints the PostgreSQL connection string in its `storage:` line, its startup log line and its refusals, and `migrate` prints it in its `Catalog:` line and its errors, with the password hidden. Before, only a user information password was hidden, from the last `:` before the first `@`: a password holding `@` or `:` was printed in part (`postgresql://u:pa:***@h/d` for the password `pa:SECRET`), the value of a `password` query parameter was printed (`postgres:///d?host=/tmp&password=X` as written), and a string that is not a URL was printed as written.
 

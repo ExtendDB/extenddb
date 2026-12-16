@@ -1,4 +1,4 @@
-### A vector index created with its table is CREATING until the table is ACTIVE
+### a vector index created with its table is CREATING until the table is ACTIVE
 
 **What changed** (fixes #1857). On PostgreSQL and SQLite, a vector index that CreateTable creates with its table now has the status of the table. DynamoDB reports it so (measured 2026-12-12). The CreateTable answer reports each vector index `CREATING` while the table is `CREATING`. On PostgreSQL, DescribeTable does too, until the table and the index turn `ACTIVE` together. Earlier versions reported the index `ACTIVE` in the CreateTable answer, and on PostgreSQL in DescribeTable. With a `control_plane_delay_seconds` of 0 the table is `ACTIVE` at once, and the answers report `ACTIVE` as before.
 

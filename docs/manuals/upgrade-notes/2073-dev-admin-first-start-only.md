@@ -1,4 +1,4 @@
-### A development build on a SQLite file writes its admin at the first start only
+### a development build on a SQLite file writes its admin at the first start only
 
 **What changed** (#2073). A development build serving a SQLite database file
 wrote the admin that `EXTENDDB_ADMIN_USER` named, `admin` when it was unset or

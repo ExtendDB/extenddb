@@ -1,4 +1,4 @@
-### The login refusal warning no longer names the principal
+### the login refusal warning no longer names the principal
 
 **What changed** (#918). When the login rate limiter refuses a principal from one source, it logs a warning. The warning used to hold the name the caller sent. It now holds the source and the counts only. The source is the one the limiter counts under, as in 1.1.0: the IPv4 address for an IPv4 caller, also when it connects as an IPv4-mapped IPv6 peer such as `::ffff:127.0.0.1`, and the /64 prefix for other IPv6 callers, as in the security model's Login Rate Limiting section. A client that sends a password in the name field no longer puts it in the log. On Cassandra, the error logged when the cleanup of old login attempts fails to delete them no longer names the principal either: `cleanup_old_attempts delete for <name>: <error>` is now `cleanup_old_attempts delete: <error>`.
 

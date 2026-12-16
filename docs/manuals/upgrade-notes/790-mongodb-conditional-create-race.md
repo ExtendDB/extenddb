@@ -1,4 +1,4 @@
-### MongoDB: concurrent conditional UpdateItem calls that create one item answer as the service does
+### on MongoDB, concurrent conditional UpdateItem calls that create one item answer as the service does
 
 **What changed** (#790). On the MongoDB backend, a conditional `UpdateItem`
 that creates an item no longer replaces an item that another writer created
