@@ -143,6 +143,12 @@ impl MongoEngine {
             .ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
 
         if let Some(spec) = &input.warm_throughput {
+            // The engine's pair for a capacity change reads ACTIVE at once.
+            let until = if input.provisioned_throughput.is_some() {
+                now
+            } else {
+                updating_until
+            };
             merge_warm_throughput(
                 &tables_coll,
                 &table_filter,
@@ -151,7 +157,7 @@ impl MongoEngine {
                     .cloned()
                     .unwrap_or(Bson::Null),
                 spec,
-                (updating_until, now),
+                (until, now),
                 || StorageError::TableNotFound(input.table_name.clone()),
             )
             .await?;

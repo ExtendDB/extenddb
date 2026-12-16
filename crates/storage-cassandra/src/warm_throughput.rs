@@ -62,12 +62,15 @@ impl CassandraEngine {
     }
 
     /// The JSON an `UpdateTable` stores in `tables.warm_throughput`: the
-    /// request merged over the current record, with the record as read.
+    /// request merged over the current record, with the record as read. With
+    /// `capacity_change` (the request sets `ProvisionedThroughput`), `spec` is
+    /// the engine's pair for it, which reads ACTIVE at once.
     pub(crate) async fn merged_table_warm_throughput(
         &self,
         account_id: &str,
         table_name: &str,
         spec: &WarmThroughput,
+        capacity_change: bool,
     ) -> Result<WarmMerge, StorageError> {
         let catalog_ks = self.catalog_keyspace();
         let row = query_optional::<StorageError>(
@@ -82,11 +85,12 @@ impl CassandraEngine {
         .await?
         .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
         let existing: Option<String> = row.get_by_name("warm_throughput").ok().flatten();
-        let record = warm_throughput_record_for_update(
-            existing.as_deref(),
-            spec,
-            self.control_plane_delay_secs().await,
-        );
+        let delay = if capacity_change {
+            0.0
+        } else {
+            self.control_plane_delay_secs().await
+        };
+        let record = warm_throughput_record_for_update(existing.as_deref(), spec, delay);
         Ok(WarmMerge {
             merged: warm_throughput_record_json(&record)?,
             read: existing,

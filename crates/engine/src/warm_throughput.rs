@@ -94,9 +94,10 @@ fn current_table_values(existing: &TableDescription) -> (BillingMode, (i64, i64)
 /// carries this reset.
 ///
 /// Global secondary indexes are not stored here: a provisioned index never
-/// set reports the on-demand minimum while the table is on-demand, and its
-/// own units again after a switch back; the service's behaviour for an index
-/// was not measured.
+/// set reports the on-demand minimum while the table is on-demand. The
+/// service keeps that minimum on the index after a switch back (measured on
+/// 2026-12-16: 12000/4000 with index units 3/3), but ExtendDB cannot switch a
+/// table with indexes back to `PROVISIONED` (#716).
 #[must_use]
 pub(crate) fn on_demand_switch_warm_throughput(
     existing: &TableDescription,
@@ -138,7 +139,7 @@ pub(crate) fn on_demand_switch_warm_throughput(
 
 /// The `WarmThroughput` an `UpdateTable` that sets the table's
 /// `ProvisionedThroughput` stores with the new units, or `None` when the table
-/// reports the right values without a write.
+/// is on-demand after the request.
 ///
 /// Measured against `DynamoDB` in us-east-1 on 2026-12-16: each side of a
 /// provisioned table's warm throughput rises with its units and stays when the
@@ -147,15 +148,14 @@ pub(crate) fn on_demand_switch_warm_throughput(
 /// lowered to 4/6 reports 5/7. A table created with 30/35 reports 40/35 after
 /// a change to 40/10, and a later `WarmThroughput` of 35 read units is refused
 /// as a decrease. Each side becomes the larger of what the table reports now
-/// and the new units. Both sides are stored when that differs from what the
-/// table reports after the change without a write (its stored sides, else
-/// its new units).
+/// and the new units, and every change stores both sides.
 ///
-/// The service reports the previous values with `Status: ACTIVE` until the
-/// table is `ACTIVE`. `ExtendDB` stores the values through the ordinary update
-/// path, as for the switch to `PAY_PER_REQUEST` above, so the member reads
-/// `UPDATING` for `control_plane_delay_seconds` with the values the record
-/// held (a never-set table reports its new units). The client cannot send
+/// Because every change stores, a raise and a decrease sent at one moment
+/// both reach the backend's merge, which keeps the larger of the stored and
+/// the requested side, so the raise stays in either order. The backends store
+/// this record with no `UPDATING` window, so the member reads the kept values
+/// `ACTIVE` at once. The service reports the previous values with `Status:
+/// ACTIVE` until the table is `ACTIVE`. The client cannot send
 /// `WarmThroughput` beside `ProvisionedThroughput` (the only-operation rule
 /// refuses it), so a request reaching a backend with both carries these
 /// values.
@@ -169,22 +169,9 @@ pub(crate) fn provisioned_change_warm_throughput(
         return None;
     }
     let (_, now) = current_table_values(existing);
-    let kept = (
-        now.0.max(units.read_capacity_units),
-        now.1.max(units.write_capacity_units),
-    );
-    let after = WarmThroughputDefaults::for_billing(
-        false,
-        units.read_capacity_units,
-        units.write_capacity_units,
-    );
-    let unwritten = existing.warm_throughput_record.as_ref().map_or(
-        (after.read_units_per_second, after.write_units_per_second),
-        |r| r.effective(after),
-    );
-    (kept != unwritten).then_some(WarmThroughput {
-        read_units_per_second: Some(kept.0),
-        write_units_per_second: Some(kept.1),
+    Some(WarmThroughput {
+        read_units_per_second: Some(now.0.max(units.read_capacity_units)),
+        write_units_per_second: Some(now.1.max(units.write_capacity_units)),
     })
 }
 
@@ -490,8 +477,7 @@ mod tests {
     }
 
     /// Measured 2026-12-16: a capacity change stores, per side, the larger of
-    /// the reported warm throughput and the new units, unless the table
-    /// reports that pair without a write.
+    /// the reported warm throughput and the new units.
     #[test]
     fn a_capacity_change_keeps_the_highest_warm_throughput() {
         let provisioned = |(read, write): (i64, i64), record| {
@@ -513,7 +499,7 @@ mod tests {
                 "raise, never set",
                 provisioned((5, 7), None),
                 change((25, 30), None),
-                None,
+                Some((25, 30)),
             ),
             (
                 "lower, never set",
@@ -525,7 +511,7 @@ mod tests {
                 "lower below the stored pair",
                 provisioned((25, 30), stored(Some(25), Some(30))),
                 change((4, 6), None),
-                None,
+                Some((25, 30)),
             ),
             (
                 "40/2 over a stored 25/30",
@@ -543,7 +529,7 @@ mod tests {
                 "raise beside a read-only record",
                 provisioned((5, 5), stored(Some(100), None)),
                 change((10, 10), None),
-                None,
+                Some((100, 10)),
             ),
             (
                 "lower beside a read-only record",
@@ -561,12 +547,18 @@ mod tests {
                 "on-demand with the stored minimum, to provisioned",
                 on_demand_table(stored(Some(12_000), Some(4_000))),
                 change((5, 5), Some("PROVISIONED")),
-                None,
+                Some((12_000, 4_000)),
             ),
             (
                 "units on an on-demand table",
                 on_demand_table(None),
                 change((5, 5), None),
+                None,
+            ),
+            (
+                "no units in the request",
+                provisioned_table(5, None),
+                input(json!({"DeletionProtectionEnabled": true})),
                 None,
             ),
         ] {
@@ -576,14 +568,6 @@ mod tests {
                 "{row}"
             );
         }
-        assert_eq!(
-            provisioned_change_warm_throughput(
-                &input(json!({"DeletionProtectionEnabled": true})),
-                &provisioned_table(5, None)
-            ),
-            None,
-            "no units in the request"
-        );
     }
 
     #[test]

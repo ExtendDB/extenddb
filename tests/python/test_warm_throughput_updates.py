@@ -334,7 +334,8 @@ def _active(read: int, write: int) -> dict:
     return {"ReadUnitsPerSecond": read, "WriteUnitsPerSecond": write, "Status": "ACTIVE"}
 
 
-TO_ON_DEMAND = ({"BillingMode": "PAY_PER_REQUEST"}, [_active(12000, 4000)])
+ON_DEMAND_ACTIVE = {**ON_DEMAND_DEFAULTS, "Status": "ACTIVE"}
+TO_ON_DEMAND = ({"BillingMode": "PAY_PER_REQUEST"}, [ON_DEMAND_ACTIVE])
 
 # Measured in us-east-1 on 2026-12-16. Each side of a provisioned table's warm
 # throughput rises with its units and stays when the units go down, and a
@@ -355,7 +356,7 @@ KEPT_WARM_THROUGHPUT = [
             (_units(25, 30), [_active(25, 30), _active(3, 4)]),
             (_units(4, 6), [_active(25, 30), _active(3, 4)]),
             (_units(40, 2), [_active(40, 30), _active(3, 4)]),
-            ({"BillingMode": "PAY_PER_REQUEST"}, [_active(12000, 4000), _active(12000, 4000)]),
+            ({"BillingMode": "PAY_PER_REQUEST"}, [ON_DEMAND_ACTIVE, ON_DEMAND_ACTIVE]),
         ],
         id="raised-then-lowered",
     ),
@@ -385,8 +386,8 @@ KEPT_WARM_THROUGHPUT = [
     ),
     pytest.param(
         {"BillingMode": "PAY_PER_REQUEST"},
-        [_active(12000, 4000)],
-        [({"BillingMode": "PROVISIONED", **_units(5, 5)}, [_active(12000, 4000)]), TO_ON_DEMAND],
+        [ON_DEMAND_ACTIVE],
+        [({"BillingMode": "PROVISIONED", **_units(5, 5)}, [ON_DEMAND_ACTIVE]), TO_ON_DEMAND],
         id="on-demand-to-provisioned",
     ),
 ]

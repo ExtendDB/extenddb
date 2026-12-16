@@ -72,7 +72,13 @@ impl PostgresEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
             let existing = existing.map(|v| v.to_string());
-            let record = warm_throughput_record_for_update(existing.as_deref(), spec, delay_secs);
+            // The engine's pair for a capacity change reads ACTIVE at once.
+            let delay = if input.provisioned_throughput.is_some() {
+                0.0
+            } else {
+                delay_secs
+            };
+            let record = warm_throughput_record_for_update(existing.as_deref(), spec, delay);
             sqlx::query(
                 "UPDATE tables SET warm_throughput = $1 WHERE account_id = $2 AND table_name = $3",
             )

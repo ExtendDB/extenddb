@@ -215,7 +215,12 @@ impl CassandraEngine {
         let mut warm_read: Option<String> = None;
         if let Some(spec) = &input.warm_throughput {
             let merge = self
-                .merged_table_warm_throughput(account_id, &input.table_name, spec)
+                .merged_table_warm_throughput(
+                    account_id,
+                    &input.table_name,
+                    spec,
+                    input.provisioned_throughput.is_some(),
+                )
                 .await?;
             add_update!("warm_throughput", merge.merged.as_str());
             warm_read = merge.read;
@@ -657,7 +662,12 @@ impl CassandraEngine {
                     ));
                 }
                 match self
-                    .merged_table_warm_throughput(account_id, &input.table_name, spec)
+                    .merged_table_warm_throughput(
+                        account_id,
+                        &input.table_name,
+                        spec,
+                        input.provisioned_throughput.is_some(),
+                    )
                     .await
                 {
                     Ok(merge) => {
