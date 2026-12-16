@@ -660,8 +660,19 @@ fn the_size_of_a_key_before_in_or_between_is_a_filter_on_the_key() {
     assert_eq!(refusal("size(sk) BETWEEN 1 AND 1"), named("sk"));
     assert_eq!(refusal("size(m) IN [size(sk)]"), named("sk"));
     assert_eq!(refusal("size(pk) IN [11]"), named("pk"));
+    for condition in [
+        "size(sk) NOT IN [1]",
+        "NOT size(sk) BETWEEN 2 AND 3",
+        "NOT NOT size(sk) IN [1]",
+        "size(sk) NOT IN [1] = false",
+        "(size(sk) IN [1] OR a = 1)",
+        "(a = 1 OR size(sk) BETWEEN 1 AND 1)",
+    ] {
+        assert_eq!(refusal(condition), named("sk"), "{condition}");
+    }
     assert_eq!(refusal("size(sk) = 1"), None);
     assert_eq!(refusal("size(m) IN [1]"), None);
+    assert_eq!(refusal("size(m) NOT IN [1]"), None);
 }
 
 #[test]
