@@ -48,7 +48,7 @@ mod m0006_backup_catalog_index;
 mod m0009_warm_throughput;
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
-mod m0014_table_class_updates;
+mod m0015_table_class_updates;
 mod postcheck;
 
 use extenddb_storage::file_body;
@@ -333,8 +333,8 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
             convergent: true,
             bodies: vec![StoreBody::code(
                 StoreKind::Catalog,
-                &m0014_table_class_updates::TableClassUpdates,
-                m0014_table_class_updates::SOURCE,
+                &m0015_table_class_updates::TableClassUpdates,
+                m0015_table_class_updates::SOURCE,
             )],
         },
     }

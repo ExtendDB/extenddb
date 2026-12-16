@@ -30,7 +30,7 @@ pub const CATALOG_MIGRATION_10: &str =
 /// migration 5 drops, and in the catalog with what migration 6 adds, the
 /// `warm_throughput` column migration 9 adds to `tables` and `indexes`,
 /// `account_metrics` in place of `metrics` (migration 10), and the
-/// `table_class_updates` column migration 14 adds to `tables`.
+/// `table_class_updates` column migration 15 adds to `tables`.
 ///
 /// # Panics
 ///

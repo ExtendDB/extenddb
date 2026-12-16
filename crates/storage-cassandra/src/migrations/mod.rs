@@ -341,7 +341,7 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
             bodies: vec![file_body!(
                 StoreKind::Catalog,
                 "migrations/catalog",
-                "0014_table_class_updates.cql"
+                "0015_table_class_updates.cql"
             )],
         },
     }

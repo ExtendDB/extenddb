@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Migration 14, `table_class_updates`, SQLite: a nullable
+//! Migration 15, `table_class_updates`, SQLite: a nullable
 //! `table_class_updates` column on `tables`.
 //!
 //! The column holds the times of the table's `TableClass` changes of the last
@@ -18,10 +18,10 @@ use extenddb_storage::migrations::{CodeBody, Done, MigrationError};
 use super::SqliteStores;
 
 /// This file, whose SHA-256 the checksum test pins.
-pub(crate) const SOURCE: &str = include_str!("m0014_table_class_updates.rs");
+pub(crate) const SOURCE: &str = include_str!("m0015_table_class_updates.rs");
 
 /// Recorded as this migration's checksum. Changes only with a new migration.
-const FINGERPRINT: &str = "0014_table_class_updates/sqlite/1";
+const FINGERPRINT: &str = "0015_table_class_updates/sqlite/1";
 
 pub(crate) struct TableClassUpdates;
 

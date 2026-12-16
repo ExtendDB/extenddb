@@ -387,7 +387,7 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
             bodies: vec![file_body!(
                 StoreKind::Catalog,
                 "migrations",
-                "0014_table_class_updates.sql"
+                "0015_table_class_updates.sql"
             )],
         },
     }
