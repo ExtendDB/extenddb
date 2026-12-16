@@ -618,7 +618,7 @@ pub async fn handle_get_records(
         ))
     };
 
-    // The iterator above keeps the stored number; the records leave in the
+    // The iterator above keeps the stored number. The records leave in the
     // form a client sees.
     let width = ctx.storage.sequence_number_width();
     for r in &mut records {

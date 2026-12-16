@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The `SequenceNumber` of `GetShardIterator` for `AT_SEQUENCE_NUMBER` and
-//! `AFTER_SEQUENCE_NUMBER`: which values are numbers. The numbers a client
-//! sees and sends, against the numbers the backends store.
+//! `AFTER_SEQUENCE_NUMBER`: which values are numbers. It also maps the
+//! numbers a client sees and sends to the numbers the backends store.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::Shard;
@@ -11,13 +11,13 @@ use extenddb_core::types::Shard;
 use crate::decimal_digits::fold_decimal_digits;
 
 /// The start reported for a shard stored with a start of zero. The service
-/// starts the shards of a new table's stream at 21 digits, from 10^20 up, and
+/// starts the shards of a new table's stream at 21 digits, from 10^20 up. It
 /// reads from a shard's first record for its start minus 1 (measured
 /// 2026-12-16, us-east-1).
 const START: u128 = 10u128.pow(20);
 
-/// A stored counter number `n` is reported as `OFFSET + n`, so every number
-/// from [`START`] to `OFFSET` is below every record of the shard.
+/// The engine reports a stored counter number `n` as `OFFSET + n`, so every
+/// number from [`START`] to `OFFSET` is below every record of the shard.
 const OFFSET: u128 = 2 * START;
 
 /// Above every number an earlier release reported on `PostgreSQL`, `SQLite`
@@ -29,9 +29,9 @@ const OLD_LIMIT: u128 = 10u128.pow(19);
 const COUNTER_WIDTH: usize = 21;
 
 /// The number a client sees for the stored number `stored`, on a backend
-/// whose numbers have `width` digits: [`START`] for zero (the start of a
-/// shard, or the ending of a shard with no record), `OFFSET + n` for a
-/// counter number `n`, and a Cassandra clock value as stored.
+/// whose numbers have `width` digits. Zero (the start of a shard, or the
+/// ending of a shard with no record) is [`START`]. A counter number `n` is
+/// `OFFSET + n`, and a Cassandra clock value stays as stored.
 pub(crate) fn reported_number(stored: &str, width: usize) -> String {
     if !stored.is_empty() && stored.bytes().all(|b| b == b'0') {
         return format!("{START:0>width$}");
@@ -56,9 +56,9 @@ pub(crate) fn report_shards(shards: &mut [Shard], width: usize) {
 /// The stored number that the `SequenceNumber` `raw` of `AT_SEQUENCE_NUMBER`
 /// or `AFTER_SEQUENCE_NUMBER` stands for, or `None` before the shard's first
 /// record. On `PostgreSQL`, `SQLite` and `MongoDB` a number from `OFFSET` up
-/// is `OFFSET + n` for the stored `n`, a number from `OLD_LIMIT` to `OFFSET`
-/// is before the first record, and a lower number is one an earlier release
-/// reported, which reads as it did. Cassandra's numbers are stored as sent.
+/// is `OFFSET + n` for the stored `n`. A number from `OLD_LIMIT` to `OFFSET`
+/// is before the first record. A lower number is one that an earlier release
+/// reported, and it stays as sent. Cassandra keeps every number as sent.
 pub(crate) fn stored_number(raw: &str, width: usize) -> Result<Option<u128>, DynamoDbError> {
     let n = parse_sequence_number(raw)?;
     Ok(match n {
@@ -89,8 +89,8 @@ pub(crate) fn stored_number(raw: &str, width: usize) -> Result<Option<u128>, Dyn
 /// and refused its own start minus 10^20, and the open shard refused the
 /// start of the oldest shard. It also accepts numbers that no record holds.
 /// A client can hold a number that an earlier release reported, below 10^19
-/// on MongoDB, PostgreSQL and SQLite, and Cassandra issues numbers of 23
-/// digits, so a range here would refuse numbers that clients hold.
+/// on MongoDB, PostgreSQL and SQLite. Cassandra issues numbers of 23 digits.
+/// A range here would refuse numbers that clients hold.
 /// Revisit if sequence numbers move to the service's number space.
 pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
     fold_decimal_digits(raw).parse::<u128>().map_err(|_| {
@@ -195,7 +195,7 @@ mod tests {
     /// AFTER position of a number a client sends, empty before the shard's
     /// first record. 21 digits is `PostgreSQL`, `SQLite` and `MongoDB`, 23 is
     /// Cassandra. 10^21 and 10^22 sort above every stored 21-digit number,
-    /// which begins with `00`.
+    /// whose first two digits are `00`.
     #[test]
     fn numbers_map_between_the_stored_and_the_reported_form() {
         type Map = fn(&str, usize) -> String;
