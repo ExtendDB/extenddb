@@ -11,8 +11,9 @@ use extenddb_core::expression::{
     UpdateAction, check_expression_size, check_expression_size_with,
     check_resolved_expression_size, list_index_out_of_range, parse_condition_classified,
     parse_condition_from, parse_key_condition_with_maps, parse_projection_from, parse_update_from,
-    parse_update_sections, tokenize_for, tokenize_with_limit, validate_condition_semantics,
-    validate_no_reserved_words, validate_operator_count, validate_update_semantics,
+    parse_update_sections_reserved, tokenize_for, tokenize_with_limit,
+    validate_condition_semantics, validate_no_reserved_words, validate_operator_count,
+    validate_update_semantics,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -195,18 +196,24 @@ pub fn parse_update_expr_checked(
         ExpressionKind::Update,
     )
     .and_then(|update_tokens| {
-        if limits.enforce_reserved_keywords {
-            validate_no_reserved_words(&update_tokens)?;
-        }
-        let parsed =
-            parse_update_sections(&update_tokens, update_expr, limits.max_expression_depth)?;
+        let parsed = parse_update_sections_reserved(
+            &update_tokens,
+            update_expr,
+            limits.max_expression_depth,
+            limits.enforce_reserved_keywords,
+        )?;
         Ok((
             parsed,
             list_index_out_of_range(&update_tokens).map(str::to_owned),
         ))
     })
     .map_err(|e| prefix_expression_error(e, ExpressionKind::Update))?;
-    validate_update_semantics(&parsed, list_index.as_deref(), maps)?;
+    validate_update_semantics(
+        &parsed,
+        list_index.as_deref(),
+        maps,
+        limits.enforce_reserved_keywords,
+    )?;
     Ok(parsed.actions)
 }
 
