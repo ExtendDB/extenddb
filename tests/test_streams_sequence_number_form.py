@@ -19,11 +19,15 @@ The service also refuses a number far from the numbers of the shard, in its
 own number space, and each shard has its own range; ExtendDB does not apply
 that bound (see the comment in streams_sequence_number.rs), so it is not
 tested. The 2^128 limit is ExtendDB's u128: the service also refused 2^128 - 1.
+
+The form of an iterator and the answers to edited iterators were measured on
+the dates their comments give.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import time
 
 import boto3
@@ -227,6 +231,88 @@ def _read(streams_client, arn, shard_id, kind, number):
         if not it:
             break
     return seqs
+
+
+# The form of a shard iterator (#1936), measured on the service in us-east-1
+# on 2026-12-16, each request sent twice: every iterator that GetShardIterator
+# answers and every NextShardIterator is the stream ARN, "1" and a third
+# segment in the base64 alphabet with "=" padding, joined by "|", and no two
+# of them are the same string.
+THIRD_SEGMENT = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+
+
+def test_an_iterator_is_the_stream_arn_1_and_a_base64_segment(streams_client, records):
+    arn, sid, seqs = records
+    tokens = []
+    for kind, number in [
+        ("TRIM_HORIZON", None),
+        ("LATEST", None),
+        ("AT_SEQUENCE_NUMBER", seqs[0]),
+        ("AFTER_SEQUENCE_NUMBER", seqs[0]),
+    ]:
+        kw = {"SequenceNumber": number} if number is not None else {}
+        for _ in range(2):
+            tokens.append(
+                streams_client.get_shard_iterator(
+                    StreamArn=arn, ShardId=sid, ShardIteratorType=kind, **kw
+                )["ShardIterator"]
+            )
+    tokens.append(streams_client.get_records(ShardIterator=tokens[0])["NextShardIterator"])
+    for token in tokens:
+        segments = token.split("|")
+        assert segments[:2] == [arn, "1"] and len(segments) == 3, token
+        assert THIRD_SEGMENT.fullmatch(segments[2]), token
+        assert len(token) <= 2048, token
+    assert len(set(tokens)) == len(tokens)
+
+
+def _other_region(arn):
+    return arn.replace(f":{REGION}:", ":us-west-2:" if REGION != "us-west-2" else ":us-east-1:")
+
+
+def _other_label(arn):
+    return arn[:-1] + ("1" if arn[-1] != "1" else "2")
+
+
+def _no_table(arn):
+    head, label = arn.rsplit("/stream/", 1)
+    return f"{head}-none/stream/{label}"
+
+
+# Edits of a TRIM_HORIZON iterator `t` of the records' shard, whose stream ARN
+# is `arn` and third segment `s`. GetRecords answered each with 400
+# ValidationException "Invalid ShardIterator" on the service: the rows of
+# Limit 10 on 2026-12-16, except the last three, measured on 2026-11-20 and
+# 2026-11-21, and the row of Limit 1001 on 2026-12-10. Each request was sent
+# twice.
+EDITED = {
+    "last character replaced": (10, lambda t, arn, s: t[:-1] + ("B" if t.endswith("A") else "A")),
+    "last character replaced, Limit 1001": (
+        1001,
+        lambda t, arn, s: t[:-1] + ("B" if t.endswith("A") else "A"),
+    ),
+    "ARN of a table that does not exist": (10, lambda t, arn, s: f"{_no_table(arn)}|1|{s}"),
+    "ARN of a stream label the table never had": (10, lambda t, arn, s: f"{_other_label(arn)}|1|{s}"),
+    "ARN in another Region": (10, lambda t, arn, s: f"{_other_region(arn)}|1|{s}"),
+    "version 2": (10, lambda t, arn, s: f"{arn}|2|{s}"),
+    "third segment without its first 11 characters": (10, lambda t, arn, s: f"{arn}|1|{s[11:]}"),
+    "third segment of A to its length": (10, lambda t, arn, s: f"{arn}|1|{'A' * len(s)}"),
+    "third segment alone": (10, lambda t, arn, s: s),
+}
+
+
+@pytest.mark.parametrize("row", EDITED)
+def test_an_edited_iterator_is_invalid(streams_client, shard, row):
+    arn, sid = shard
+    t = streams_client.get_shard_iterator(
+        StreamArn=arn, ShardId=sid, ShardIteratorType="TRIM_HORIZON"
+    )["ShardIterator"]
+    limit, edit = EDITED[row]
+    with pytest.raises(ClientError) as e:
+        streams_client.get_records(ShardIterator=edit(t, arn, t.rsplit("|", 1)[-1]), Limit=limit)
+    assert e.value.response["Error"]["Code"] == "ValidationException"
+    assert e.value.response["Error"]["Message"] == "Invalid ShardIterator"
+    assert e.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
 
 
 def _forms(number):

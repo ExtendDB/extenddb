@@ -17,7 +17,6 @@ a token naming another stream's shard cannot be built against it.
 
 from __future__ import annotations
 
-import base64
 import os
 import time
 
@@ -26,7 +25,13 @@ import botocore.config
 import pytest
 from botocore.exceptions import ClientError
 
-from helpers import STREAM_DOES_NOT_EXIST, unique_name, wait_for_active, wait_for_deleted
+from helpers import (
+    STREAM_DOES_NOT_EXIST,
+    forge_shard_iterator,
+    unique_name,
+    wait_for_active,
+    wait_for_deleted,
+)
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("DYNAMODB_ENDPOINT", "").strip(),
@@ -106,9 +111,7 @@ class TestShardBelongsToIteratorStream:
             for i in range(8):
                 dynamodb_client.put_item(TableName=name_b, Item={"pk": {"S": f"k{i}"}})
             shard_b = _first_shard(streams_client, arn_b)
-            now = int(time.time())
-            raw = f"{shard_b}|AFTER_SEQUENCE_NUMBER||{now}|{arn_a}"
-            forged = base64.standard_b64encode(raw.encode()).decode()
+            forged = forge_shard_iterator(shard_b, arn_a)
 
             with pytest.raises(ClientError) as exc:
                 streams_client.get_records(ShardIterator=forged)
@@ -116,8 +119,7 @@ class TestShardBelongsToIteratorStream:
             assert err["Code"] == "ResourceNotFoundException", err
             assert err["Message"] == STREAM_DOES_NOT_EXIST, err
 
-            raw = f"shardId-forged-0000000000000000|AFTER_SEQUENCE_NUMBER||{now}|{arn_a}"
-            forged = base64.standard_b64encode(raw.encode()).decode()
+            forged = forge_shard_iterator("shardId-forged-0000000000000000", arn_a)
             with pytest.raises(ClientError) as exc:
                 streams_client.get_records(ShardIterator=forged)
             err = exc.value.response["Error"]

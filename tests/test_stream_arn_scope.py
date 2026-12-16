@@ -131,9 +131,7 @@ Prerequisites:
 
 from __future__ import annotations
 
-import base64
 import os
-import time
 import uuid
 from typing import Any, Callable
 
@@ -142,7 +140,7 @@ import pytest
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import wait_for_active
+from conftest import forge_shard_iterator, wait_for_active
 from management_helpers import ManagementClient
 
 INVALID_STREAM_ARN = "Invalid StreamArn"
@@ -541,18 +539,15 @@ class TestStreamArnScope:
     # -- GetRecords: a token the server did not issue -------------------------
 
     def test_getrecords_iterator_with_respelled_stream_arn_is_invalid(self):
-        """A shard iterator is base64 of `shard|type|seq|ts|stream_arn`. A token
-        carrying a stream ARN the server did not issue (another account, aws-cn,
-        us-west-2, DYNAMODB) was canonicalized and served before; it is now
-        ValidationException "Invalid ShardIterator", the service's answer to a
-        token it did not issue, for an admin and for a no-permissions principal
-        alike."""
-        now = int(time.time())
+        """A shard iterator carries the stream ARN it reads
+        (`forge_shard_iterator`). A token carrying a stream ARN the server did
+        not issue (another account, aws-cn, us-west-2, DYNAMODB) was
+        canonicalized and served before; it is now ValidationException
+        "Invalid ShardIterator", the service's answer to a token it did not
+        issue, for an admin and for a no-permissions principal alike."""
 
         def token(arn: str) -> str:
-            return base64.standard_b64encode(
-                f"{self.shard_id}|AFTER_SEQUENCE_NUMBER||{now}|{arn}".encode()
-            ).decode()
+            return forge_shard_iterator(self.shard_id, arn)
 
         admin = self._principal(ALLOW_ALL)
         noperm = self._principal(NO_PERMISSIONS)
@@ -561,7 +556,7 @@ class TestStreamArnScope:
         # respelled ARN and not from the token shape. This is not parity: the
         # service answers "Invalid ShardIterator" to every token it did not
         # issue, including this one (measured 2026-10-23), while ExtendDB serves
-        # it because its iterators carry no signature. That gap exists on main.
+        # it because its iterators carry a checksum, not a signature.
         admin.streams.get_records(ShardIterator=token(self.table["stream_arn"]), Limit=10)
         for label in ("account_other", "partition_aws_cn", "region_other", "service_DYNAMODB"):
             for who, p in (("admin", admin), ("noperm", noperm)):

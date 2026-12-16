@@ -150,7 +150,8 @@ pub async fn handle_list_streams(
 
 /// Handle `GetShardIterator`.
 ///
-/// Encodes the shard ID and starting position into a base64 iterator token.
+/// Encodes the shard ID and starting position into an iterator token
+/// ([`encode_shard_iterator`]).
 ///
 /// Validation runs in the service's order, measured 2026-10-23, 2026-11-20 and
 /// 2026-11-23 (us-east-1): the members' JSON types, then the `StreamArn`
@@ -405,10 +406,21 @@ pub const SHARD_ITERATOR_EXPIRED_MESSAGE: &str = extenddb_core::error::EXPIRED_I
 
 /// A decoded shard iterator token.
 ///
-/// The token is base64 of `shard_id|type|seq|created_at|stream_arn`, joined by
-/// `|` (no field contains `|`). `stream_arn` is `None` for a token issued by a
-/// build before the stream ARN was carried in the token, and `created_at` is
-/// `None` for a token issued before the expiry timestamp was added.
+/// A token is three segments joined by `|`, the form the service answers
+/// (measured 2026-12-16, us-east-1): the stream ARN, the version `1`, and
+/// base64 of `shard_id|type|seq|created_at|<random value>` followed by a
+/// CRC-32 of the token up to that point. The random value makes each token
+/// differ from every other one, and the checksum refuses an edited token
+/// ([`decode_shard_iterator`]). The checksum is not a signature: the third
+/// segment is readable, and a client that computes the checksum can build a
+/// token. The stream ARN of such a token is still authorized, and its shard is
+/// read only as one of that stream's shards (`handle_get_records`).
+///
+/// An earlier release issued base64 of `shard_id|type|seq|created_at`, with
+/// `|stream_arn` after it once the stream ARN was carried. Such a token
+/// decodes with `stream_arn` `None`, so it is never read, and with
+/// `created_at` when it has that shape, so it is answered as expired
+/// ([`classify_shard_iterator`]).
 pub struct ShardIterator {
     pub shard_id: String,
     pub iter_type: String,
@@ -416,6 +428,9 @@ pub struct ShardIterator {
     pub created_at: Option<u64>,
     pub stream_arn: Option<String>,
 }
+
+/// The middle segment of a shard iterator, as the service answers it.
+const ITERATOR_VERSION: &str = "1";
 
 /// Encode a shard iterator token that carries the stream ARN it reads.
 #[must_use]
@@ -426,30 +441,79 @@ pub fn encode_shard_iterator(
     created_at: u64,
     stream_arn: &str,
 ) -> String {
-    let token = format!("{shard_id}|{iter_type}|{sequence}|{created_at}|{stream_arn}");
-    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, token)
+    let nonce = uuid::Uuid::new_v4().simple();
+    let mut third = format!("{shard_id}|{iter_type}|{sequence}|{created_at}|{nonce}").into_bytes();
+    let checksum = iterator_checksum(stream_arn, &third);
+    third.extend_from_slice(&checksum.to_be_bytes());
+    let third = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, third);
+    format!("{stream_arn}|{ITERATOR_VERSION}|{third}")
 }
 
-/// Decode a shard iterator token. Returns `None` when the token is not valid
-/// base64 UTF-8 or carries fewer than the two required fields, so callers fail
-/// closed on a token that does not decode.
+/// The CRC-32 of a token's stream ARN, version and third-segment fields.
+fn iterator_checksum(stream_arn: &str, fields: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(format!("{stream_arn}|{ITERATOR_VERSION}|").as_bytes());
+    hasher.update(fields);
+    hasher.finalize()
+}
+
+/// Decode a shard iterator token. Returns `None` for a token this build did
+/// not issue: another number of segments, another version, a third segment
+/// that is not base64 or fails the checksum, or fields of another shape. A
+/// token an earlier release issued decodes without its stream ARN
+/// ([`ShardIterator`]). Callers fail closed on `None`.
 #[must_use]
-pub fn decode_shard_iterator(encoded: &str) -> Option<ShardIterator> {
+pub fn decode_shard_iterator(token: &str) -> Option<ShardIterator> {
+    let segments: Vec<&str> = token.split('|').collect();
+    let [stream_arn, ITERATOR_VERSION, third] = segments[..] else {
+        return if segments.len() == 1 {
+            decode_earlier_release(token)
+        } else {
+            None
+        };
+    };
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, third).ok()?;
+    let (fields, checksum) = bytes.split_at(bytes.len().checked_sub(4)?);
+    if stream_arn.is_empty() || checksum != iterator_checksum(stream_arn, fields).to_be_bytes() {
+        return None;
+    }
+    let fields: Vec<&str> = std::str::from_utf8(fields).ok()?.split('|').collect();
+    let [shard_id, iter_type, sequence, created_at, _nonce] = fields[..] else {
+        return None;
+    };
+    Some(ShardIterator {
+        shard_id: shard_id.to_owned(),
+        iter_type: iter_type.to_owned(),
+        sequence: sequence.to_owned(),
+        created_at: Some(created_at.parse().ok()?),
+        stream_arn: Some(stream_arn.to_owned()),
+    })
+}
+
+/// A token an earlier release issued ([`ShardIterator`]), or `None` when
+/// `encoded` is not base64 UTF-8 of at least two fields. `created_at` is set
+/// only for that release's shape: a parseable timestamp, then a stream ARN or
+/// nothing. So the third segment of a current token, sent alone, decodes
+/// with no timestamp.
+fn decode_earlier_release(encoded: &str) -> Option<ShardIterator> {
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()?;
     let token = String::from_utf8(bytes).ok()?;
     let parts: Vec<&str> = token.splitn(5, '|').collect();
     if parts.len() < 2 {
         return None;
     }
+    let issued = parts
+        .get(4)
+        .is_none_or(|arn| arn.is_empty() || arn.starts_with("arn:"));
     Some(ShardIterator {
         shard_id: parts[0].to_owned(),
         iter_type: parts[1].to_owned(),
         sequence: parts.get(2).copied().unwrap_or("").to_owned(),
-        created_at: parts.get(3).and_then(|s| s.parse::<u64>().ok()),
-        stream_arn: parts
-            .get(4)
-            .map(|s| (*s).to_owned())
-            .filter(|s| !s.is_empty()),
+        created_at: parts
+            .get(3)
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|_| issued),
+        stream_arn: None,
     })
 }
 
@@ -458,12 +522,12 @@ pub fn decode_shard_iterator(encoded: &str) -> Option<ShardIterator> {
 pub enum ShardIteratorClass {
     /// A current-format token carrying the stream ARN it reads.
     Stream(String),
-    /// A token issued by a build before the stream ARN was carried in the
-    /// token: it decodes to exactly the four pre-upgrade fields with a
-    /// parseable timestamp and no stream ARN. Answered with
-    /// `ExpiredIteratorException` so a stream client renews it, rather than the
-    /// non-retryable "Invalid ShardIterator" that would break every consumer
-    /// reading across the upgrade.
+    /// A token an earlier release issued: base64 with no `|`, of the fields
+    /// before the stream ARN with a parseable timestamp, and the stream ARN
+    /// or nothing after them. Answered with `ExpiredIteratorException` so a
+    /// stream client renews it, rather than the non-retryable "Invalid
+    /// ShardIterator" that would break every consumer reading across the
+    /// upgrade.
     Expired,
     /// A token that does not decode, or decodes to neither of the above.
     Invalid,
@@ -472,9 +536,9 @@ pub enum ShardIteratorClass {
 /// Classify a `GetRecords` shard iterator for the authorization layer, before
 /// the resource is authorized.
 ///
-/// A current token carries its stream ARN. A token with no stream ARN but the
-/// four pre-upgrade fields and a parseable timestamp is an old-format iterator
-/// ([`ShardIteratorClass::Expired`]). Anything that does not decode, or decodes
+/// A current token carries its stream ARN. A token an earlier release issued
+/// carries no stream ARN that is read, and with a parseable timestamp it is
+/// [`ShardIteratorClass::Expired`]. Anything that does not decode, or decodes
 /// to fewer fields or an unparseable timestamp, is
 /// [`ShardIteratorClass::Invalid`].
 #[must_use]
@@ -483,9 +547,9 @@ pub fn classify_shard_iterator(token: &str) -> ShardIteratorClass {
         None => ShardIteratorClass::Invalid,
         Some(it) => match it.stream_arn {
             Some(arn) => ShardIteratorClass::Stream(arn),
-            // No stream ARN: an old-format token carries the four pre-upgrade
-            // fields with a parseable timestamp (created_at present); a shorter
-            // or unparseable token stays Invalid.
+            // No stream ARN: a token an earlier release issued, with a
+            // parseable timestamp (created_at present); a shorter or
+            // unparseable token stays Invalid.
             None if it.created_at.is_some() => ShardIteratorClass::Expired,
             None => ShardIteratorClass::Invalid,
         },

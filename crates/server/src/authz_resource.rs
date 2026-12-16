@@ -1520,14 +1520,11 @@ mod tests {
             GetRecordsResource::Stream(arn) => assert_eq!(arn, stream),
             _ => panic!("expected Stream"),
         }
-        // A token that carries no stream ARN but a parseable timestamp is the
-        // pre-upgrade shape; it is Expired.
-        let old = extenddb_engine::encode_shard_iterator(
-            "shardId-2",
-            "AFTER_SEQUENCE_NUMBER",
-            "7",
-            1000,
-            "",
+        // A token an earlier release issued, with a parseable timestamp, is
+        // the pre-upgrade shape; it is Expired.
+        let old = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "shardId-2|AFTER_SEQUENCE_NUMBER|7|1000",
         );
         assert!(matches!(
             getrecords_resource(&json!({ "ShardIterator": old }), R, A),

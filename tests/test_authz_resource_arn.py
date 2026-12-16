@@ -36,7 +36,7 @@ import pytest
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import ENABLE_REFUSED, RESTORE_REFUSED, wait_for_active
+from conftest import ENABLE_REFUSED, RESTORE_REFUSED, forge_shard_iterator, wait_for_active
 from management_helpers import ManagementClient
 from test_backup_restore_fidelity import _delete_backup_when_available
 
@@ -313,9 +313,7 @@ class TestExplicitDenyOnResourceArn:
             StreamArn=table["stream_arn"], ShardId=shard_id,
             ShardIteratorType="TRIM_HORIZON")["ShardIterator"]
         s.get_records(ShardIterator=real_it)  # control: real shard reads
-        now = int(time.time())
-        forged_raw = f"shardId-forged-0000000000000000|AFTER_SEQUENCE_NUMBER||{now}|{table['stream_arn']}"
-        forged = base64.standard_b64encode(forged_raw.encode()).decode()
+        forged = forge_shard_iterator("shardId-forged-0000000000000000", table["stream_arn"])
         with pytest.raises(ClientError):
             s.get_records(ShardIterator=forged)
 

@@ -32,7 +32,7 @@ import requests
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import wait_for_active, wait_for_deleted
+from conftest import forge_shard_iterator, wait_for_active, wait_for_deleted
 from management_helpers import ManagementClient
 def _require_auth_env() -> tuple[str, str, str]:
     endpoint = os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()
@@ -527,9 +527,7 @@ class TestStreamAccountScoping:
         # made-up shard, and the stream ARN it carries is never rewritten to
         # account B.
         def current_format(shard_id: str) -> str:
-            return base64.b64encode(
-                f"{shard_id}|AFTER_SEQUENCE_NUMBER||{int(time.time())}|{arn}".encode()
-            ).decode()
+            return forge_shard_iterator(shard_id, arn)
 
         err = get_records_error(current_format(target_shard))
         assert err == {"Code": "ValidationException", "Message": "Invalid ShardIterator"}, err

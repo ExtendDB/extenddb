@@ -57,6 +57,15 @@ fn shard_iterator_round_trip_backward_compat_and_fail_closed() {
     assert_eq!(d.sequence, "42");
     assert_eq!(d.created_at, Some(1000));
     assert_eq!(d.stream_arn.as_deref(), Some(stream));
+    // The stream ARN, the version and a base64 third segment, as the service
+    // answers them; the same fields give another token each time.
+    let segments: Vec<&str> = enc.split('|').collect();
+    assert_eq!(segments[..2], [stream, "1"]);
+    assert_eq!(segments.len(), 3);
+    assert_ne!(
+        enc,
+        super::encode_shard_iterator("shardId-1", "AFTER_SEQUENCE_NUMBER", "42", 1000, stream)
+    );
 
     // A token from an older build (four fields, no stream ARN) still
     // decodes, with stream_arn None, so the authorization layer can fail
@@ -379,6 +388,64 @@ fn classify_undecodable_or_short_or_unparseable_is_invalid() {
         super::classify_shard_iterator(&bad_ts),
         super::ShardIteratorClass::Invalid
     ));
+}
+
+/// An edited token is Invalid, as the service answers an edited token
+/// (measured 2026-12-16, us-east-1), and a token an earlier release issued is
+/// Expired. `third` is the token's third segment.
+#[test]
+fn an_edited_token_is_invalid_and_an_earlier_releases_token_is_expired() {
+    let stream = "arn:aws:dynamodb:us-east-1:1:table/T/stream/2026-10-20T16:17:40.188";
+    let token =
+        super::encode_shard_iterator("shardId-1", "AFTER_SEQUENCE_NUMBER", "42", 1000, stream);
+    let third = token.rsplit('|').next().expect("a third segment");
+    let last = if token.ends_with('A') { "B" } else { "A" };
+    let rows = [
+        ("as issued", token.clone(), "Stream"),
+        (
+            "last character replaced",
+            format!("{}{last}", &token[..token.len() - 1]),
+            "Invalid",
+        ),
+        (
+            "another table",
+            format!("{}|1|{third}", stream.replace("/T/", "/U/")),
+            "Invalid",
+        ),
+        ("an empty stream ARN", format!("|1|{third}"), "Invalid"),
+        ("version 2", format!("{stream}|2|{third}"), "Invalid"),
+        (
+            "first 11 characters cut",
+            format!("{stream}|1|{}", &third[11..]),
+            "Invalid",
+        ),
+        (
+            "A repeated",
+            format!("{stream}|1|{}", "A".repeat(third.len())),
+            "Invalid",
+        ),
+        ("empty", format!("{stream}|1|"), "Invalid"),
+        ("alone", third.to_owned(), "Invalid"),
+        ("four segments", format!("{token}|x"), "Invalid"),
+        (
+            "earlier, with the stream ARN",
+            b64(&format!("shardId-1|T|42|1000|{stream}")),
+            "Expired",
+        ),
+        (
+            "earlier, before the stream ARN",
+            b64("shardId-1|T|42|1000"),
+            "Expired",
+        ),
+    ];
+    let wrong: Vec<_> = rows
+        .iter()
+        .filter_map(|(row, token, want)| {
+            let got = format!("{:?}", super::classify_shard_iterator(token));
+            (!got.starts_with(want)).then(|| (*row, got))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "rows that classify wrong: {wrong:?}");
 }
 
 #[test]
