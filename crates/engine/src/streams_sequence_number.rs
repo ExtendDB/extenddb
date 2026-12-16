@@ -13,15 +13,19 @@ use crate::decimal_digits::fold_decimal_digits;
 
 /// The start reported for a shard stored with a start of zero, 10^20 + 10^16.
 /// The service starts the shards of a new table's stream at 21 digits, from
-/// 10^20 up. It reads from a shard's first record for its start minus 1 and
-/// its start minus 10^15 (measured 2026-12-16, us-east-1). From this start,
-/// both numbers have 21 digits, the shortest `SequenceNumber` that
-/// `GetShardIterator` accepts.
+/// 10^20 up. It reads from a shard's first record for its start minus 1, and
+/// for its start minus 10^15 when that number is at least 10^20. It refuses
+/// a 21-digit number below 10^20 (measured 2026-12-16, us-east-1). From this
+/// start, both numbers are at least 10^20 and have 21 digits, the shortest
+/// `SequenceNumber` that `GetShardIterator` accepts.
 const START: u128 = 10u128.pow(20) + 10u128.pow(16);
 
-/// The engine reports a stored counter number `n` as `OFFSET + n`, so every
-/// number from [`START`] to `OFFSET` is below every record of the shard.
-const OFFSET: u128 = 2 * 10u128.pow(20);
+/// The engine reports a stored counter number `n` as `OFFSET + n`, in 22
+/// digits, as the service reports the records of a new table's stream. The
+/// service reads from a shard's first record for `500000000000000000000` and
+/// `1000000000000000000000` (measured 2026-12-16, us-east-1). Every number
+/// from [`START`] to `OFFSET` is below every record of the shard.
+const OFFSET: u128 = 10u128.pow(21);
 
 /// Above every number an earlier release reported on `PostgreSQL`, `SQLite`
 /// and `MongoDB`, whose counters are `i64`.
@@ -29,11 +33,11 @@ const OLD_LIMIT: u128 = 10u128.pow(19);
 
 /// The number a client sees for the stored number `stored`, on a backend
 /// whose numbers have `width` digits. Zero (the start of a shard, or the
-/// ending of a shard with no record) is [`START`]. A counter number `n` is
-/// `OFFSET + n`, and a Cassandra clock value stays as stored.
+/// ending of a shard with no record) is [`START`] on every backend. A counter
+/// number `n` is `OFFSET + n`, and a Cassandra clock value stays as stored.
 pub(crate) fn reported_number(stored: &str, width: usize) -> String {
     match stored.parse::<u128>() {
-        Ok(0) => format!("{START:0>width$}"),
+        Ok(0) => START.to_string(),
         Ok(n) if width == DEFAULT_SEQ_NUMBER_WIDTH => (OFFSET + n).to_string(),
         _ => stored.to_owned(),
     }
@@ -191,8 +195,8 @@ mod tests {
     /// `o` (out): the number a client sees for a stored one. `i` (in): the
     /// AFTER position of a number a client sends, empty before the shard's
     /// first record. 21 digits is `PostgreSQL`, `SQLite` and `MongoDB`, 23 is
-    /// Cassandra. 10^21 and 10^22 sort above every stored 21-digit number,
-    /// whose first two digits are `00`.
+    /// Cassandra. 10^22 maps to 9 * 10^21, which sorts above every stored
+    /// 21-digit number, whose first two digits are `00`.
     #[test]
     fn numbers_map_between_the_stored_and_the_reported_form() {
         type Map = fn(&str, usize) -> String;
@@ -200,19 +204,19 @@ mod tests {
         let i: Map = |n, w| after_sequence_position(n, w).unwrap();
         let rows: &[(Map, &str, usize, &str)] = &[
             (o, "000000000000000000000", 21, "100010000000000000000"),
-            (o, "00000000000000000000000", 23, "00100010000000000000000"),
-            (o, "000001797432632000001", 21, "200001797432632000001"),
+            (o, "00000000000000000000000", 23, "100010000000000000000"),
+            (o, "000001797432632000001", 21, "1000001797432632000001"),
             (o, "17974365036100000006274", 23, "17974365036100000006274"),
             (i, "9999999999999999999", 21, "009999999999999999999"),
             (i, "10000000000000000000", 21, ""),
             (i, "100009999999999999999", 21, ""),
             (i, "100010000000000000000", 21, ""),
             (i, "100010000000000000001", 21, ""),
-            (i, "199999999999999999999", 21, ""),
-            (i, "200000000000000000000", 21, "000000000000000000000"),
-            (i, "200000000000000000001", 21, "000000000000000000001"),
-            (i, "1000000000000000000000", 21, "800000000000000000000"),
-            (i, "10000000000000000000000", 21, "9800000000000000000000"),
+            (i, "500000000000000000000", 21, ""),
+            (i, "999999999999999999999", 21, ""),
+            (i, "1000000000000000000000", 21, "000000000000000000000"),
+            (i, "1000000000000000000001", 21, "000000000000000000001"),
+            (i, "10000000000000000000000", 21, "9000000000000000000000"),
             (i, "100010000000000000000", 23, "00100010000000000000000"),
             (i, "17974365036100000006274", 23, "17974365036100000006274"),
         ];

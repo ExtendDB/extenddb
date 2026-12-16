@@ -462,6 +462,15 @@ async fn describe_stream_serves_the_children_of_the_named_shard() {
         .await
         .expect("the stream is described");
     assert_eq!(shard_ids(&all), (0..8).map(id).collect::<Vec<_>>());
+    let shards = all["StreamDescription"]["Shards"]
+        .as_array()
+        .expect("a Shards list");
+    assert!(
+        shards
+            .iter()
+            .all(|s| s["SequenceNumberRange"]["StartingSequenceNumber"] == "100010000000000000000"),
+        "{all}"
+    );
     let rows: [(usize, Vec<usize>); 8] = [
         (1, vec![4, 5]),
         (4, vec![6]),
