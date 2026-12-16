@@ -103,6 +103,7 @@ mod start_key;
 pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
+mod streams_sequence_number;
 mod table_lifecycle;
 mod table_limits;
 mod tagging;
