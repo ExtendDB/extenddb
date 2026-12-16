@@ -116,6 +116,12 @@ migration_ids! {
     /// release into the escape that stores U+0000 (#364).
     EscapeControlChars = 13, "escape_control_chars",
         "re-encode the strings PostgreSQL stores so that they can hold U+0000";
+    /// Sets the creation time of every Cassandra user and role to the whole
+    /// second that earlier releases read, so that each keeps its
+    /// `aws:userid` once creation times are read to the millisecond (#1831).
+    PrincipalCreationSeconds = 14, "principal_creation_seconds",
+        "set the creation times of Cassandra users and roles to whole seconds, which keeps \
+         their aws:userid";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:

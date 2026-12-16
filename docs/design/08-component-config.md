@@ -125,6 +125,8 @@ max_partition_key_size_bytes = 2048
 max_sort_key_size_bytes = 1024
 max_attribute_name_bytes = 65535
 max_expression_length_bytes = 4096
+max_expression_values_bytes = 2097152
+max_resolved_expression_bytes = 1048576
 
 # Table & index limits
 max_tables_per_account = 2500

@@ -353,14 +353,14 @@ async fn raw(target: &str, body: &str) -> (u16, Option<String>) {
     (status, error)
 }
 
-/// The number of `ProvisionedThroughputExceededException` answers among
-/// `requests`. Any other error fails the test.
+/// The number of `ThrottlingException` answers among `requests`, the class
+/// a hot key on an on-demand table gets. Any other error fails the test.
 async fn count_throttled(target: &str, requests: impl Iterator<Item = String>) -> u32 {
     let mut throttled = 0;
     for (i, body) in requests.enumerate() {
         match raw(target, &body).await {
             (200, None) => {}
-            (400, Some(t)) if t == "ProvisionedThroughputExceededException" => throttled += 1,
+            (400, Some(t)) if t == "ThrottlingException" => throttled += 1,
             other => panic!("{target} {i}: {other:?}"),
         }
     }

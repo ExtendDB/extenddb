@@ -25,11 +25,14 @@ pub mod key_file;
 pub mod key_info_cache;
 mod leading_keys;
 mod listener;
+pub mod log_filter;
 pub mod management;
 mod metrics_endpoint;
 mod parameter_keys;
 #[cfg(unix)]
 pub mod pid_file;
+#[cfg(test)]
+mod presigned_query_tests;
 pub mod rate_limit;
 mod registration;
 mod repeated_headers;
@@ -48,6 +51,19 @@ mod serve;
 mod table_name_gate;
 mod throttle_helpers;
 mod workers;
+
+/// Held by a test that starts a child process, from the start until the
+/// child exits, and by a test that releases a `flock` and then checks that
+/// the lock is free, across the release and the check. A child gets a copy
+/// of every descriptor this process has open when it starts, and the copy
+/// keeps the file's lock until the child execs, so a check made meanwhile
+/// sees the released lock still held.
+#[cfg(all(test, unix))]
+pub(crate) fn child_process_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub use dev_host_guard::{
     dropped_entry_note as dev_host_dropped_entry_note, parse_dev_allowed_hosts,
@@ -197,6 +213,7 @@ pub async fn start_server(
     let authz_cache_for_mgmt = state.authz_cache.clone();
     let table_key_info_cache_for_mgmt = state.table_key_info_cache.clone();
     let mgmt_region = state.region.clone();
+    let max_policy_document_bytes = state.limits.max_policy_document_bytes;
     let version_info = state.version_info.clone();
     let docs_store = state.docs_store.clone();
     let listen_url = {
@@ -232,6 +249,7 @@ pub async fn start_server(
             table_key_info_cache: table_key_info_cache_for_mgmt,
             region: mgmt_region,
             secure_transport: tls_enabled,
+            max_policy_document_bytes,
         });
         let mgmt_router = management::router().with_state(mgmt_state);
         app = app.nest("/management", mgmt_router);
@@ -245,6 +263,7 @@ pub async fn start_server(
             docs_store: docs_store.clone(),
             auth_cache: auth_cache_for_console,
             metrics: metrics_for_console,
+            max_policy_document_bytes,
             secure_cookies: tls_enabled,
         });
         let console_router = console::router().with_state(console_state);

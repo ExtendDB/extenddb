@@ -61,12 +61,23 @@ pub(super) fn unorderable_types(params: &[AttributeValue]) -> Vec<Option<&'stati
 /// parser asks it of each predicate as it is read, to keep the order of
 /// the statement: a refused operand written at or before a repeated first
 /// operand is the refusal the service gives (measured 2026-12-08). `types`
-/// gives the unorderable type of a parameter by index.
+/// gives the unorderable type of a parameter by index. A call other than
+/// `size` is a BOOL there, which the condition's checks refuse once the
+/// table is read (measured 2026-12-13: `c < attribute_exists(x) AND b =
+/// contains(a, a)` names `<` and BOOL).
 pub(super) fn ordering_fault(
     expr: &WhereExpr,
     types: &dyn Fn(usize) -> Option<&'static str>,
 ) -> bool {
+    let operands: &[&Operand] = match expr {
+        WhereExpr::Compare(left, op, right) if ordering_symbol(*op).is_some() => &[left, right],
+        WhereExpr::Between(value, low, high) => &[value, low, high],
+        _ => &[],
+    };
     check_where(expr, types).is_err()
+        || operands
+            .iter()
+            .any(|operand| matches!(operand, Operand::Function(name, _) if name != "size"))
 }
 
 fn check_where(
