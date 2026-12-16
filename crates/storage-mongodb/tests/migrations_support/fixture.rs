@@ -173,7 +173,16 @@ pub fn read(name: &str) -> Fixture {
 /// Load `fixture` into `deployment`'s databases, which must be empty:
 /// `extenddb_catalog` into its catalog database, `extenddb_data` into its
 /// data database.
+///
+/// Every date a TTL index covers is moved to one day after now before it
+/// is inserted. The fixtures' `stream_records` expired one day after they
+/// were dumped, and MongoDB's TTL monitor, which runs every 60 s by
+/// default, would delete them during a test with nothing written. One day
+/// ahead keeps every re-dated document live through the test under each
+/// TTL index the catalogs carry, including those with an expiry of 0 s,
+/// whose field is the expiry time itself.
 pub async fn load(deployment: &Deployment, fixture: &Fixture) {
+    let live = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() + 86_400_000);
     for (name, collections) in &fixture.databases {
         let db = match name.as_str() {
             "extenddb_catalog" => deployment.catalog(),
@@ -196,8 +205,22 @@ pub async fn load(deployment: &Deployment, fixture: &Fixture) {
                     .expect("createIndexes");
             }
             if !c.documents.is_empty() {
+                let fields: Vec<&String> = c
+                    .indexes
+                    .iter()
+                    .filter(|index| index.contains_key("expireAfterSeconds"))
+                    .filter_map(|index| index.get_document("key").ok()?.keys().next())
+                    .collect();
+                let mut documents = c.documents.clone();
+                for document in &mut documents {
+                    for &field in &fields {
+                        if matches!(document.get(field), Some(Bson::DateTime(_))) {
+                            document.insert(field.clone(), live);
+                        }
+                    }
+                }
                 db.collection::<Document>(&c.name)
-                    .insert_many(c.documents.clone())
+                    .insert_many(documents)
                     .await
                     .expect("insert");
             }

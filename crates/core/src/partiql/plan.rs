@@ -454,6 +454,19 @@ pub fn path_tested_against_values<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -
     roles::value_test_of_path_into_key(expr, keys)
 }
 
+/// Whether a condition function other than `size` is an operand of the
+/// WHERE with a key attribute of the target as an argument. The service
+/// reads `begins_with` of the sort key there as the sort key condition, and
+/// returns other items than the BOOL of the call selects (measured
+/// 2026-12-13: with `pk = 'p'`, `b = begins_with(sk, 's2')` returns no item
+/// where an item with a false `b` does not begin with s2, and `b IN
+/// [begins_with(sk, 's2')]` refuses sk in the filter), so a SELECT with such
+/// a call keeps the refusal of a call as an operand.
+#[must_use]
+pub fn call_operand_names_key(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
+    roles::call_operand_names_key(expr, keys)
+}
+
 /// The key attribute the refusal of a path into a key attribute among a
 /// write's other conditions names: the sort key when any of `conditions`
 /// reads a path into it, else the partition key when one reads a path into

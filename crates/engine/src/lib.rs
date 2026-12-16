@@ -49,6 +49,7 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+pub use expected::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
 // The export file writer of `import_export`'s file I/O, which the WebAssembly
 // build does not compile.
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,6 +64,8 @@ mod import_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
 mod index_helpers;
+mod index_name_length;
+pub use index_name_length::{check_index_name_length, check_read_index_name};
 #[cfg(test)]
 mod index_read_stale_key_info_tests;
 mod int32_member;
@@ -101,6 +104,7 @@ mod start_key;
 pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
+mod streams_sequence_number;
 mod table_lifecycle;
 mod table_limits;
 mod tagging;
