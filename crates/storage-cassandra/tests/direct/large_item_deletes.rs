@@ -15,6 +15,7 @@ use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction}
 use extenddb_core::metrics::MetricsCollector;
 use extenddb_core::types::{AttributeValue, Item, ProjectionType};
 use extenddb_storage::DataEngine;
+use extenddb_storage::ReadOptions;
 
 use crate::helpers::setup_engine;
 use crate::large_item_support::{
@@ -203,7 +204,7 @@ async fn expire_each_size(name: &str, shape: Shape) {
         for item in &items {
             left += usize::from(
                 engine
-                    .get_item(&key_info, &key_of(item))
+                    .get_item(&key_info, &key_of(item), ReadOptions::default())
                     .await
                     .unwrap()
                     .is_some(),

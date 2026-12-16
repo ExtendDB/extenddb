@@ -15,6 +15,7 @@ use extenddb_core::types::{
     KeySchemaElement, KeyType, LsiInput, Projection, ProjectionType, ScalarAttributeType,
     StreamSpecification, StreamViewType, TableKeyInfo,
 };
+use extenddb_storage::ReadOptions;
 use extenddb_storage::{DataEngine, MetadataEngine, TableEngine};
 use extenddb_storage_cassandra::CassandraEngine;
 
@@ -275,6 +276,7 @@ pub(crate) async fn query_index(
             None,
             None,
             Some(index),
+            ReadOptions::default(),
         )
         .await
         .unwrap()
@@ -441,7 +443,10 @@ pub(crate) async fn assert_written(
 ) {
     let pk = text(item, "pk");
     let size = data_len(item);
-    let stored = engine.get_item(key_info, &key_of(item)).await.unwrap();
+    let stored = engine
+        .get_item(key_info, &key_of(item), ReadOptions::default())
+        .await
+        .unwrap();
     assert!(
         stored.as_ref() == Some(item),
         "GetItem of {pk} ({size} bytes of data)"
@@ -495,7 +500,10 @@ pub(crate) async fn assert_deleted(
     history: &[Record<'_>],
 ) {
     let pk = text(item, "pk");
-    let stored = engine.get_item(key_info, &key_of(item)).await.unwrap();
+    let stored = engine
+        .get_item(key_info, &key_of(item), ReadOptions::default())
+        .await
+        .unwrap();
     assert!(stored.is_none(), "GetItem of deleted {pk}");
     if shape.gsi {
         let found = settled_gsi(engine, key_info, shape, text(item, "g"), |rows| {

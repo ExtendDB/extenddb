@@ -9,6 +9,7 @@
 
 use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction};
 use extenddb_core::types::{Item, ProjectionType, TableKeyInfo};
+use extenddb_storage::ReadOptions;
 use extenddb_storage::{DataEngine, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::data::write_batches::fault::{
@@ -95,7 +96,10 @@ async fn state(engine: &CassandraEngine, key_info: &TableKeyInfo) -> (Option<Ite
     .into_iter()
     .collect();
     (
-        engine.get_item(key_info, &key).await.unwrap(),
+        engine
+            .get_item(key_info, &key, ReadOptions::default())
+            .await
+            .unwrap(),
         query_index(engine, key_info, "gsi1", "g", "g1").await.len(),
         query_index(engine, key_info, "lsi1", "pk", "p1")
             .await
@@ -614,7 +618,7 @@ async fn a_queue_read_that_fails_after_the_hold(name: &str, ttl: bool) {
     );
     assert!(
         engine
-            .get_item(&key_info, &key_of(&item))
+            .get_item(&key_info, &key_of(&item), ReadOptions::default())
             .await
             .unwrap()
             .as_ref()

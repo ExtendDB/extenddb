@@ -12,6 +12,7 @@
 use extenddb_core::expression::{Expr, ExpressionMaps, PathElement};
 use extenddb_core::types::{Item, ProjectionType};
 use extenddb_storage::DataEngine;
+use extenddb_storage::ReadOptions;
 use extenddb_storage_cassandra::data::write_batches::fault::pause_delete_after_hold;
 
 use crate::helpers::setup_engine;
@@ -96,7 +97,10 @@ async fn a_conditional_put_waits_for_a_large_delete(name: &str) {
         "the conditional put answered while the delete held the row: {put_answer:?}"
     );
     put_answer.expect("the conditional put after the delete");
-    let stored = engine.get_item(&key_info, &key_of(&small)).await.unwrap();
+    let stored = engine
+        .get_item(&key_info, &key_of(&small), ReadOptions::default())
+        .await
+        .unwrap();
     assert_eq!(stored, Some(small), "the conditional put's item");
     assert_eq!(
         query_index(&engine, &key_info, "gsi1", "g", "g2")

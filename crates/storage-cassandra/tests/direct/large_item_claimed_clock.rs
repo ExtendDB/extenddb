@@ -12,6 +12,7 @@ use std::time::Duration;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{AttributeValue, Item, ProjectionType, TableKeyInfo};
 use extenddb_storage::DataEngine;
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::data::write_batches::fault::{
@@ -238,7 +239,11 @@ async fn a_write_dropped_in_flight(name: &str, update: bool, hash_only: bool) {
     );
     tokio::time::sleep(Duration::from_secs(3)).await;
     let stored = engine
-        .get_item(&key_info, &key_of_any(&small("a", "0", hash_only)))
+        .get_item(
+            &key_info,
+            &key_of_any(&small("a", "0", hash_only)),
+            ReadOptions::default(),
+        )
         .await
         .unwrap();
     let g = stored.as_ref().and_then(|item| match item.get("g") {

@@ -14,6 +14,7 @@
 use cdrs_tokio::types::IntoRustByName;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{Item, ProjectionType, TableKeyInfo};
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{DataEngine, MetadataEngine};
 use extenddb_storage_cassandra::CassandraEngine;
@@ -509,7 +510,11 @@ async fn hash_state(
     key_info: &TableKeyInfo,
 ) -> (bool, usize, Vec<String>) {
     let key: Item = [("pk".to_owned(), s("p1"))].into_iter().collect();
-    let stored = engine.get_item(key_info, &key).await.unwrap().is_some();
+    let stored = engine
+        .get_item(key_info, &key, ReadOptions::default())
+        .await
+        .unwrap()
+        .is_some();
     let gsi = query_index(engine, key_info, "gsi1", "g", "g1").await.len();
     let events = records_for_keys(engine, &key_info.account_id, &key_info.table_id, &["p1"])
         .await

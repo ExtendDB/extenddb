@@ -13,6 +13,7 @@
 use std::time::Duration;
 
 use extenddb_core::types::{AttributeValue, Item, ProjectionType, TableKeyInfo, TableStatus};
+use extenddb_storage::ReadOptions;
 use extenddb_storage::backup_catalog::{
     BackupRow, RestoreRegistrationRow, RestoreTargetKey, UNOWNED_GENERATION,
 };
@@ -73,7 +74,10 @@ async fn assert_restored(
         let mut key = Item::new();
         key.insert("pk".to_owned(), item["pk"].clone());
         key.insert("sk".to_owned(), item["sk"].clone());
-        let stored = engine.get_item(key_info, &key).await.unwrap();
+        let stored = engine
+            .get_item(key_info, &key, ReadOptions::default())
+            .await
+            .unwrap();
         assert!(
             stored.as_ref() == Some(item),
             "the restored base row of {pk}"

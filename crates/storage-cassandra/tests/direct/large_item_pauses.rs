@@ -11,6 +11,7 @@ use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction}
 use extenddb_core::metrics::MetricsCollector;
 use extenddb_core::types::{AttributeValue, Item, ProjectionType, TableKeyInfo};
 use extenddb_storage::DataEngine;
+use extenddb_storage::ReadOptions;
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::data::write_batches::fault::{
     disarm, pause_split_write_before, stop_split_write_before,
@@ -129,7 +130,10 @@ async fn test_a_stopped_unclaimed_delete_is_finished_by_its_retry() {
         )
         .await;
     assert!(stopped.is_err(), "the stopped delete answers with an error");
-    let stored = engine.get_item(&key_info, &key_of(&item)).await.unwrap();
+    let stored = engine
+        .get_item(&key_info, &key_of(&item), ReadOptions::default())
+        .await
+        .unwrap();
     assert!(stored.as_ref() == Some(&item), "the item is still stored");
 
     let retried = engine
@@ -411,7 +415,10 @@ async fn test_a_paused_claimed_write_holds_its_key() {
     let others = async {
         crate::large_item_fence_race::reached_by(&pause, "the write").await;
         extenddb_storage_cassandra::ttl_worker::sweep_once(&engine, &MetricsCollector::new()).await;
-        let stored = engine.get_item(&key_info, &key_of(&second)).await.unwrap();
+        let stored = engine
+            .get_item(&key_info, &key_of(&second), ReadOptions::default())
+            .await
+            .unwrap();
         let markers = engine
             .session_arc()
             .query(format!(
@@ -440,7 +447,10 @@ async fn test_a_paused_claimed_write_holds_its_key() {
         ));
         let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut later).await;
         // Read before the release: the item the key holds while paused.
-        let during = engine.get_item(&key_info, &key_of(&second)).await.unwrap();
+        let during = engine
+            .get_item(&key_info, &key_of(&second), ReadOptions::default())
+            .await
+            .unwrap();
         pause.release();
         let later = match early {
             Ok(result) => result,

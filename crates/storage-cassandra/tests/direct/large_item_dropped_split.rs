@@ -11,6 +11,7 @@ use std::time::Duration;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{ProjectionType, TableKeyInfo};
 use extenddb_storage::DataEngine;
+use extenddb_storage::ReadOptions;
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::data::write_batches::fault::{
     disarm, pause_delete_after_hold, pause_split_write_before,
@@ -286,7 +287,10 @@ async fn test_a_held_delete_dropped_after_its_hold_releases_it() {
                     "{name}: a PutItem after the dropped delete: {put:?}"
                 );
                 assert_eq!(
-                    engine.get_item(&key_info, &key_of(&small)).await.unwrap(),
+                    engine
+                        .get_item(&key_info, &key_of(&small), ReadOptions::default())
+                        .await
+                        .unwrap(),
                     Some(small),
                     "{name}: the PutItem's item"
                 );

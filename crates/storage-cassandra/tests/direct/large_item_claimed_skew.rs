@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{Item, ReturnValuesOnConditionCheckFailure, TableKeyInfo};
+use extenddb_storage::ReadOptions;
 use extenddb_storage::{DataEngine, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::test_hooks::{
@@ -138,7 +139,10 @@ async fn after_a_delete(
                 engine.transact_write_items(&ops, None).await.map(drop)
             }
         };
-        let stored = engine.get_item(key_info, &key).await.unwrap();
+        let stored = engine
+            .get_item(key_info, &key, ReadOptions::default())
+            .await
+            .unwrap();
         if written.is_err() || stored.as_ref() != Some(&next) {
             failures.push(format!(
                 "round {round}: {then:?} answered {written:?}, GetItem found {:?}",

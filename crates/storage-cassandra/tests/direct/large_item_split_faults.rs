@@ -8,6 +8,7 @@
 
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{AttributeValue, Item, ProjectionType, TableKeyInfo};
+use extenddb_storage::ReadOptions;
 use extenddb_storage::backup_catalog::RestoreTargetKey;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{BackupCatalog, BulkLoadFile, DataEngine, RestoreEngine};
@@ -69,7 +70,10 @@ async fn test_a_claimed_write_stopped_after_its_base_row_is_repaired_for_ttl() {
         .await;
     assert!(result.is_err(), "the stopped write answers with an error");
 
-    let stored = engine.get_item(&key_info, &key_of(&item)).await.unwrap();
+    let stored = engine
+        .get_item(&key_info, &key_of(&item), ReadOptions::default())
+        .await
+        .unwrap();
     assert!(stored.as_ref() == Some(&item), "the base row landed");
     assert!(
         query_index(&engine, &key_info, "gsi1", "g", "g1")
@@ -165,7 +169,10 @@ async fn test_an_unclaimed_write_stopped_before_its_record_has_its_index_rows() 
         .await;
     assert!(result.is_err(), "the stopped write answers with an error");
 
-    let stored = engine.get_item(&key_info, &key_of(&item)).await.unwrap();
+    let stored = engine
+        .get_item(&key_info, &key_of(&item), ReadOptions::default())
+        .await
+        .unwrap();
     assert!(stored.as_ref() == Some(&item), "the base row landed");
     assert_eq!(
         query_index(&engine, &key_info, "gsi1", "g", "g1").await,
@@ -302,7 +309,11 @@ async fn test_a_stopped_claimed_delete_on_a_hash_key_table_deletes_the_image() {
         .await;
     assert!(stopped.is_err(), "the stopped delete answers with an error");
     assert!(
-        engine.get_item(&key_info, &key).await.unwrap().is_none(),
+        engine
+            .get_item(&key_info, &key, ReadOptions::default())
+            .await
+            .unwrap()
+            .is_none(),
         "the image is deleted"
     );
     assert!(
@@ -371,7 +382,10 @@ async fn stopped_delete_releases_its_owner(name: &str, ttl: bool) {
         "the stopped delete (TTL {ttl}) left its owner: {cells:?}"
     );
     assert_eq!(
-        engine.get_item(&key_info, &key_of(&item)).await.unwrap(),
+        engine
+            .get_item(&key_info, &key_of(&item), ReadOptions::default())
+            .await
+            .unwrap(),
         Some(item),
         "the item is stored"
     );
