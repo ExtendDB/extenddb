@@ -155,11 +155,7 @@ async fn claimed_item_fixture() -> (IsolatedEngine, IsolatedAccount) {
     let held = item("held");
     put(&isolated, &account, held.clone()).await;
     engine
-        .acquire_ttl_mutation_claim(
-            &account.key_info,
-            &key("held"),
-            Some(serde_json::to_string(&held).unwrap().as_str()),
-        )
+        .acquire_ttl_mutation_claim(&account.key_info, &key("held"), Some(&held))
         .await
         .expect("claim the item");
     (isolated, account)

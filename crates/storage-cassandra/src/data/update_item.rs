@@ -115,7 +115,7 @@ impl CassandraEngine {
                     ttl_config.is_some(),
                 )
                 .await;
-            let (old_data, version) = match read {
+            let (old_json, version) = match read {
                 Ok(read) => read, // Another owner holds the row. On a TTL-enabled table that is
                 // transient, so treat it like a lost OCC race and re-read.
                 Err(StorageError::TransactionConflict(message)) => {
@@ -127,7 +127,6 @@ impl CassandraEngine {
                 }
                 Err(error) => return Err(error),
             };
-            let old_json = old_data.as_deref().map(json_to_item).transpose()?;
 
             let item_existed = old_json.is_some();
             let mut item = old_json.clone().unwrap_or_else(|| key.clone());
@@ -212,7 +211,7 @@ impl CassandraEngine {
                             "Item is being modified by a concurrent operation".to_owned(),
                         ))
                     } else {
-                        self.acquire_ttl_mutation_claim(key_info, key, old_data.as_deref())
+                        self.acquire_ttl_mutation_claim(key_info, key, pre_mutation_item.as_ref())
                             .await
                     };
                 match claim_result {
@@ -285,7 +284,7 @@ impl CassandraEngine {
 
     /// Read `item_data`, `version`, and `prepared_txn_id` for OCC.
     ///
-    /// Returns `(item_data, version)`. A null `version` column (rows written
+    /// Returns `(existing_item, version)`. A null `version` column (rows written
     /// before the OCC protocol was enforced) is treated as `0`.
     ///
     /// Returns `TransactionConflict` if `prepared_txn_id` is set.
@@ -297,7 +296,7 @@ impl CassandraEngine {
         sk: Option<&extenddb_storage::util::SortKeyValue>,
         sk_col: Option<&'static str>,
         ttl_enabled: bool,
-    ) -> Result<(Option<String>, Option<i64>), StorageError> {
+    ) -> Result<(Option<Item>, Option<i64>), StorageError> {
         use cdrs_tokio::types::IntoRustByName as _;
 
         let row_opt = if let (Some(sk), Some(sk_col)) = (sk, sk_col) {
@@ -338,7 +337,7 @@ impl CassandraEngine {
         let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
         let version: Option<i64> = row.get_by_name("version").ok().flatten();
 
-        Ok((item_data, version))
+        Ok((item_data.map(json_to_item).transpose()?, version))
     }
 
     /// Attempt the OCC write. Returns `true` if `[applied]`, `false` on lost race.

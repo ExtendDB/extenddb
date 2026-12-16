@@ -474,7 +474,7 @@ pub(crate) async fn handle_request(
     let response_start = std::time::Instant::now();
     let mut succeeded = false;
     let response = match dispatch_result {
-        Ok(result) => {
+        Ok(mut result) => {
             update_throttle_buckets(
                 &state.throttle,
                 &operation,
@@ -535,6 +535,7 @@ pub(crate) async fn handle_request(
             }
 
             succeeded = true;
+            extenddb_core::types::order_answer(&operation, &mut result.body);
             success_response(&result.body, &request_id)
         }
         Err(e) => {
@@ -545,7 +546,7 @@ pub(crate) async fn handle_request(
                 metric_table.as_deref(),
                 &operation,
             );
-            error_response(&e, &request_id)
+            extenddb_core::types::in_answer_order(&operation, || error_response(&e, &request_id))
         }
     };
     #[allow(clippy::cast_precision_loss)]

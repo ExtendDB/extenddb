@@ -47,7 +47,8 @@ impl Serialize for AttributeValue {
             Self::N(v) => map.serialize_entry("N", v)?,
             Self::B(v) => map.serialize_entry("B", &BASE64.encode(v))?,
             Self::SS(v) => map.serialize_entry("SS", &v.iter().collect::<Vec<_>>())?,
-            Self::NS(v) => map.serialize_entry("NS", &numeric_order(v))?,
+            Self::NS(v) if ITEM_API_ORDER.get() => map.serialize_entry("NS", &numeric_order(v))?,
+            Self::NS(v) => map.serialize_entry("NS", &v.iter().collect::<Vec<_>>())?,
             Self::BS(v) => {
                 let encoded: Vec<String> = v.iter().map(|b| BASE64.encode(b)).collect();
                 map.serialize_entry("BS", &encoded)?;
@@ -61,11 +62,88 @@ impl Serialize for AttributeValue {
     }
 }
 
-/// The members of an `NS` in the order the service lists them in an item it
-/// returns: by value, as the expression evaluator compares numbers (measured
-/// 2026-12-15). A member that is not a number the service can store comes
-/// first, in text order: only a request that the number check refuses, or an
-/// item that an older release stored, can hold one.
+thread_local! {
+    /// Set while [`in_answer_order`] writes the error answer of an operation
+    /// that lists number sets by value.
+    static ITEM_API_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the answers of `operation` list the members of each `NS` in
+/// numeric order. `DynamoDB` lists them so in the items that `GetItem`,
+/// `Query`, `Scan`, `BatchGetItem`, `TransactGetItems` and `SearchVectors`
+/// return, in the `Attributes` of `PutItem`, `UpdateItem` and `DeleteItem`,
+/// and in the item of a failed condition of those writes and of
+/// `TransactWriteItems` (measured 2026-12-15 and 2026-12-16). Every other
+/// answer and the text that the backends store list them in the text order
+/// of the members, as 1.1.0 did. The answers of the `PartiQL` operations and
+/// stream records are among them, where `DynamoDB` uses another order
+/// (#2292). The `PartiQL` operations read and write through the handlers of
+/// these operations, so each transport applies the order to the answer of
+/// the operation that the request names.
+fn lists_number_sets_by_value(operation: &str) -> bool {
+    matches!(
+        operation,
+        "GetItem"
+            | "Query"
+            | "Scan"
+            | "BatchGetItem"
+            | "TransactGetItems"
+            | "SearchVectors"
+            | "PutItem"
+            | "UpdateItem"
+            | "DeleteItem"
+            | "TransactWriteItems"
+    )
+}
+
+/// Put the members of each `NS` in `answer`, the answer of `operation`, in
+/// numeric order when [`lists_number_sets_by_value`] says so. In these
+/// answers an object whose one member is `NS` holding strings is an `NS`
+/// value: an item maps attribute names to objects, and the `Responses` of
+/// `BatchGetItem` maps table names to lists of items.
+pub fn order_answer(operation: &str, answer: &mut serde_json::Value) {
+    fn order(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.len() == 1
+                    && let Some(serde_json::Value::Array(members)) = map.get_mut("NS")
+                    && members.iter().all(serde_json::Value::is_string)
+                {
+                    members.sort_by_cached_key(|n| {
+                        crate::expression::number_value(n.as_str().unwrap_or_default())
+                    });
+                } else {
+                    map.values_mut().for_each(order);
+                }
+            }
+            serde_json::Value::Array(values) => values.iter_mut().for_each(order),
+            _ => {}
+        }
+    }
+    if lists_number_sets_by_value(operation) {
+        order(answer);
+    }
+}
+
+/// Run `write`, which writes the error answer of `operation`, with the
+/// members of each `NS` it serializes in numeric order when
+/// [`lists_number_sets_by_value`] says so: the item of a failed condition.
+pub fn in_answer_order<R>(operation: &str, write: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ITEM_API_ORDER.set(self.0);
+        }
+    }
+    let _restore = Restore(ITEM_API_ORDER.replace(lists_number_sets_by_value(operation)));
+    write()
+}
+
+/// The members of an `NS` in the order the service lists them in an item
+/// that an item API returns: by value, as the expression evaluator compares
+/// numbers (measured 2026-12-15). A member that is not a number the service
+/// can store comes first, in text order: only a request that the number check
+/// refuses, or an item that an older release stored, can hold one.
 fn numeric_order(set: &BTreeSet<String>) -> Vec<&String> {
     let mut members: Vec<&String> = set.iter().collect();
     members.sort_by_cached_key(|n| crate::expression::number_value(n));
@@ -488,10 +566,12 @@ mod tests {
         assert_eq!(parsed, val);
     }
 
-    /// An `NS` is written in numeric order, whatever order it was read in, as
-    /// the service lists the members of a set it returns (measured
-    /// 2026-12-15). Members whose nearest binary64 values are equal keep
-    /// their exact order. A member that is not a number goes first.
+    /// In the error answer and the answer of an item API, an `NS` is listed in
+    /// numeric order, whatever order it was read in, as the service lists the
+    /// members of a set that an item API returns (measured 2026-12-15).
+    /// Members whose nearest binary64 values are equal keep their exact
+    /// order. A member that is not a number goes first. Elsewhere, and after
+    /// such an answer, the members keep their text order.
     #[test]
     fn a_number_set_is_written_in_numeric_order() {
         let low = "-12345678901234567890123456789012345679";
@@ -517,8 +597,35 @@ mod tests {
         ] {
             let value: AttributeValue =
                 serde_json::from_value(serde_json::json!({ "NS": read })).unwrap();
-            let json = serde_json::to_value(&value).unwrap();
+            let json = in_answer_order("PutItem", || serde_json::to_value(&value)).unwrap();
             assert_eq!(json, serde_json::json!({ "NS": written }), "{read}");
+            let AttributeValue::NS(set) = &value else {
+                unreachable!()
+            };
+            let text_order = serde_json::json!({ "NS": set.iter().collect::<Vec<_>>() });
+            let json = serde_json::to_value(&value).unwrap();
+            assert_eq!(json, text_order, "{read}");
+            let json = in_answer_order("ExecuteStatement", || serde_json::to_value(&value));
+            assert_eq!(json.unwrap(), text_order, "{read}");
+            // An attribute named `NS` holding an `NS`, and a map whose member
+            // `NS` holds an `SS`.
+            let strings = serde_json::json!({ "M": { "NS": { "SS": ["10", "9"] } } });
+            let mut answer =
+                serde_json::json!({ "Responses": { "tbl": [{ "NS": text_order, "m": strings }] } });
+            order_answer("BatchGetItem", &mut answer);
+            let item = &answer["Responses"]["tbl"][0];
+            assert_eq!(item["NS"], serde_json::json!({ "NS": written }), "{read}");
+            assert_eq!(item["m"], strings, "{read}");
+            let mut answer = serde_json::json!({ "Items": [{ "a": { "L": [text_order] } }] });
+            order_answer("ExecuteStatement", &mut answer);
+            assert_eq!(answer["Items"][0]["a"]["L"][0], text_order, "{read}");
+            let mut answer =
+                serde_json::json!({ "SearchResults": [{ "Item": { "a": text_order } }] });
+            order_answer("SearchVectors", &mut answer);
+            assert_eq!(
+                answer["SearchResults"][0]["Item"]["a"]["NS"], written,
+                "{read}"
+            );
         }
     }
 

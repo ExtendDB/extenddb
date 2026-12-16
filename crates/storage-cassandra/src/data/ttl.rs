@@ -1471,17 +1471,21 @@ mod tests {
             .collect()
     }
 
-    /// Serialisation is canonical: a value that has been serialised once is
-    /// unchanged by every later round trip. The first serialisation does
-    /// normalise (`N: "1.500"` is stored as `1.5`). The TTL queue relies on
-    /// this: `entry_for_item` of an item parsed out of `item_data` gives the
-    /// `key_data` of the queue row that the write stored.
+    /// Every TTL claim and the exact base-row delete condition on
+    /// `item_data = ?`, where the expected value is produced by re-serialising
+    /// an item that was parsed out of the stored string. That only works while
+    /// re-serialising a stored form reproduces it byte for byte, so an
+    /// accidental change to `AttributeValue`'s serde representation would
+    /// silently stop TTL deleting anything and start failing writes with
+    /// `TransactionConflict`. This asserts the invariant directly rather than
+    /// leaving it to a live Cassandra test to notice.
     ///
-    /// The TTL claims and the exact base-row delete do not rely on it. They
-    /// condition on `item_data = ?` with the text that their read returned,
-    /// because a stored item can re-serialise to other text: an `NS` that
-    /// 1.1.0 stored lists its members in text order, and a re-serialisation
-    /// lists them in numeric order.
+    /// The stored form is whatever the write path produced, so the property
+    /// under test is that serialisation is canonical: a value that has been
+    /// serialised once is unchanged by every later round trip. Note that this
+    /// means the first serialisation *does* normalise — `N: "1.500"` is stored
+    /// as `1.5` — which is why the claim compares against the stored form and
+    /// never against a client-supplied string.
     #[test]
     fn stored_item_json_round_trips_byte_for_byte() {
         let submitted = [

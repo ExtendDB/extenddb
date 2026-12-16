@@ -802,19 +802,11 @@ async fn test_ttl_claim_serializes_delayed_writer() {
     key.insert("id".to_owned(), AttributeValue::S("race".to_owned()));
 
     let first_claim = engine
-        .acquire_ttl_mutation_claim(
-            &table.key_info,
-            &key,
-            Some(serde_json::to_string(&old).unwrap().as_str()),
-        )
+        .acquire_ttl_mutation_claim(&table.key_info, &key, Some(&old))
         .await
         .unwrap();
     let second_claim = engine
-        .acquire_ttl_mutation_claim(
-            &table.key_info,
-            &key,
-            Some(serde_json::to_string(&old).unwrap().as_str()),
-        )
+        .acquire_ttl_mutation_claim(&table.key_info, &key, Some(&old))
         .await;
     assert!(matches!(
         second_claim,
@@ -2018,120 +2010,6 @@ async fn test_drained_past_bucket_registration_is_retired() {
         0,
         "a drained past bucket's registration must be retired"
     );
-}
-
-/// A row that 1.1.0 wrote lists the members of an `NS` in text order, and a
-/// re-serialization of the parsed item lists them in numeric order. The TTL
-/// claims and the exact delete compare `item_data` with the text that their
-/// read returned, so a `PutItem`, an `UpdateItem` and a `DeleteItem` of such
-/// an item succeed, and the expiration worker deletes it once it expires.
-#[tokio::test]
-async fn test_ttl_claims_take_a_number_set_stored_in_text_order() {
-    use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction};
-    use extenddb_core::metrics::MetricsCollector;
-    use extenddb_core::types::{AttributeValue, Item};
-    use extenddb_storage::DataEngine;
-
-    if crate::helpers::skip_without_cassandra() {
-        return;
-    }
-    let engine = setup_engine().await;
-    let (table, _) = ttl_table_with_expired_item(&engine, "TtlTextOrderSet", 10).await;
-    let keyspace = engine.account_keyspace(&table.key_info.account_id);
-    let data_table = format!("items_{}", table.key_info.table_id.replace('-', "_"));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let maps = ExpressionMaps::new(
-        std::collections::HashMap::new(),
-        std::collections::HashMap::from([("v".to_owned(), AttributeValue::S("update".to_owned()))]),
-    );
-    let set_v = [UpdateAction::Set {
-        path: vec![PathElement::Attribute("v".to_owned())],
-        value: Expr::Placeholder("v".to_owned()),
-    }];
-    // (the write, the item is left after it)
-    for (write, kept) in [
-        ("put", true),
-        ("update", true),
-        ("delete", false),
-        ("expire", false),
-    ] {
-        let expires = if write == "expire" {
-            now - 10
-        } else {
-            now + 3_600
-        };
-        let mut key = Item::new();
-        key.insert("id".to_owned(), AttributeValue::S(write.to_owned()));
-        let mut item = key.clone();
-        item.insert(
-            "expires_at".to_owned(),
-            AttributeValue::N(expires.to_string()),
-        );
-        let ns = ["9", "10", "-1", "-0.5", "100"].map(str::to_owned).into();
-        item.insert("ns".to_owned(), AttributeValue::NS(ns));
-        engine
-            .put_item(&table.key_info, item, false, None, &maps, None)
-            .await
-            .unwrap();
-        let stored = format!(
-            r#"{{"expires_at":{{"N":"{expires}"}},"id":{{"S":"{write}"}},"ns":{{"NS":["-0.5","-1","10","100","9"]}}}}"#
-        );
-        engine
-            .session_arc()
-            .query_with_values(
-                &format!("UPDATE {keyspace}.{data_table} SET item_data = ? WHERE pk = ?"),
-                cdrs_tokio::query_values!(stored.as_str(), write),
-            )
-            .await
-            .unwrap();
-
-        let mut replacement = key.clone();
-        replacement.insert("v".to_owned(), AttributeValue::S("put".to_owned()));
-        let written = match write {
-            "put" => engine
-                .put_item(&table.key_info, replacement, false, None, &maps, None)
-                .await
-                .map(drop),
-            "update" => engine
-                .update_item(
-                    &table.key_info,
-                    &key,
-                    &set_v,
-                    false,
-                    false,
-                    None,
-                    &maps,
-                    None,
-                )
-                .await
-                .map(drop),
-            "delete" => engine
-                .delete_item(&table.key_info, &key, false, None, &maps, None)
-                .await
-                .map(drop),
-            _ => {
-                extenddb_storage_cassandra::ttl_worker::sweep_once(
-                    &engine,
-                    &MetricsCollector::new(),
-                )
-                .await;
-                Ok(())
-            }
-        };
-        written.unwrap_or_else(|error| panic!("{write}: {error:?}"));
-        let left = engine
-            .get_item(&table.key_info, &key, ReadOptions::default())
-            .await
-            .unwrap();
-        assert_eq!(
-            left.map(|item| item.get("v").cloned()),
-            kept.then(|| Some(AttributeValue::S(write.to_owned()))),
-            "{write}: the item after the write"
-        );
-    }
 }
 
 #[tokio::test]

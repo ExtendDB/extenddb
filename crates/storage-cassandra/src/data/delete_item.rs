@@ -310,8 +310,7 @@ impl CassandraEngine {
     }
 
     /// Take the exact base-row claim that serializes an ordinary write against
-    /// TTL expiration of the same item. `expected` is the `item_data` text
-    /// that the caller's read returned, none for a row with no item.
+    /// TTL expiration of the same item.
     ///
     /// Returns [`StorageError::TransactionConflict`] when the claim is already
     /// held or the image moved under us. That maps to DynamoDB's
@@ -324,15 +323,15 @@ impl CassandraEngine {
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
-        expected: Option<&str>,
+        expected_item: Option<&Item>,
     ) -> Result<Option<uuid::Uuid>, StorageError> {
         let claim = uuid::Uuid::new_v4();
-        let applied = match expected {
-            Some(expected) => {
+        let applied = match expected_item {
+            Some(expected_item) => {
                 self.claim_ttl_item(
                     key_info,
                     key,
-                    expected,
+                    expected_item,
                     claim,
                     Some(TTL_REQUEST_CLAIM_SECONDS),
                 )
@@ -458,21 +457,24 @@ impl CassandraEngine {
                 .response_body()
                 .map_err(|e| StorageError::Internal(format!("Parse response: {e}")))?;
 
-            let (old_item_data, version, prepared_txn_id_opt) = if let Some(rows) = body.into_rows()
+            let (old_item_opt, version, prepared_txn_id_opt) = if let Some(rows) = body.into_rows()
             {
                 if let Some(row) = rows.into_iter().next() {
                     let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
                     let version: Option<i64> = row.get_by_name("version").ok().flatten();
                     let prepared_txn_id: Option<uuid::Uuid> =
                         row.get_by_name("prepared_txn_id").ok().flatten();
-                    (item_data, version, prepared_txn_id)
+                    (
+                        item_data.map(json_to_item).transpose()?,
+                        version,
+                        prepared_txn_id,
+                    )
                 } else {
                     (None, None, None)
                 }
             } else {
                 (None, None, None)
             };
-            let old_item_opt = old_item_data.as_deref().map(json_to_item).transpose()?;
 
             if let Some(expected_item) = expected_claimed_item {
                 if prepared_txn_id_opt != allowed_prepared_txn_id
@@ -508,7 +510,7 @@ impl CassandraEngine {
             let ttl_claim = if allowed_prepared_txn_id.is_some() {
                 allowed_prepared_txn_id
             } else if ttl_config.is_some() {
-                self.acquire_ttl_mutation_claim(key_info, key, old_item_data.as_deref())
+                self.acquire_ttl_mutation_claim(key_info, key, old_item_opt.as_ref())
                     .await?
             } else {
                 // Ordinary delete without TTL: the OCC LWT deletes the row only
@@ -780,16 +782,19 @@ impl CassandraEngine {
             )
             .await?;
 
-            let (old_item_data, version, prepared_txn_id_opt) = if let Some(row) = row {
+            let (old_item_opt, version, prepared_txn_id_opt) = if let Some(row) = row {
                 let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
                 let version: Option<i64> = row.get_by_name("version").ok().flatten();
                 let prepared_txn_id: Option<uuid::Uuid> =
                     row.get_by_name("prepared_txn_id").ok().flatten();
-                (item_data, version, prepared_txn_id)
+                (
+                    item_data.map(json_to_item).transpose()?,
+                    version,
+                    prepared_txn_id,
+                )
             } else {
                 (None, None, None)
             };
-            let old_item_opt = old_item_data.as_deref().map(json_to_item).transpose()?;
 
             if let Some(expected_item) = expected_claimed_item {
                 if prepared_txn_id_opt != allowed_prepared_txn_id
@@ -825,7 +830,7 @@ impl CassandraEngine {
             let ttl_claim = if allowed_prepared_txn_id.is_some() {
                 allowed_prepared_txn_id
             } else if ttl_config.is_some() {
-                self.acquire_ttl_mutation_claim(key_info, key, old_item_data.as_deref())
+                self.acquire_ttl_mutation_claim(key_info, key, old_item_opt.as_ref())
                     .await?
             } else {
                 // Ordinary delete without TTL: see the sort-key variant above.
@@ -1073,20 +1078,18 @@ impl CassandraEngine {
         }
     }
 
-    /// Take the expiration worker's claim on the base row, or find it taken.
-    /// `expected` is the `item_data` text that the worker's read returned.
     pub(crate) async fn ensure_ttl_work_claim(
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
-        expected: &str,
+        expected_item: &Item,
         work_id: uuid::Uuid,
     ) -> Result<bool, StorageError> {
         if self
             .claim_ttl_item(
                 key_info,
                 key,
-                expected,
+                expected_item,
                 work_id,
                 Some(TTL_WORK_CLAIM_SECONDS),
             )
@@ -1132,7 +1135,9 @@ impl CassandraEngine {
         };
         let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
         let owner: Option<uuid::Uuid> = row.get_by_name("prepared_txn_id").ok().flatten();
-        Ok(owner == Some(work_id) && item_data.as_deref() == Some(expected))
+        let expected = serde_json::to_string(expected_item)
+            .map_err(|error| StorageError::Internal(error.to_string()))?;
+        Ok(owner == Some(work_id) && item_data.as_deref() == Some(expected.as_str()))
     }
 
     /// Promote the exact expiration worker owner and item image to a
@@ -1143,12 +1148,14 @@ impl CassandraEngine {
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
-        expected: &str,
+        expected_item: &Item,
         work_id: uuid::Uuid,
     ) -> Result<bool, StorageError> {
         let keyspace = self.account_keyspace(&key_info.account_id);
         let table = data_table_name(&key_info.table_id);
         let pk = composite_pk_to_text(key, &key_info.key_schema)?;
+        let expected = serde_json::to_string(expected_item)
+            .map_err(|error| StorageError::Internal(error.to_string()))?;
         let owner = cdrs_tokio::types::value::Bytes::new(work_id.as_bytes().to_vec());
         let claimed_at = chrono::Utc::now().timestamp_millis();
         let result = if let Some((sk_name, sk_type)) =
@@ -1174,7 +1181,7 @@ impl CassandraEngine {
                     cdrs_tokio::types::value::Value::from(pk.as_str()),
                     super::index::sk_to_value(&sk),
                     cdrs_tokio::types::value::Value::from(owner),
-                    cdrs_tokio::types::value::Value::from(expected),
+                    cdrs_tokio::types::value::Value::from(expected.as_str()),
                 ]),
             )
             .await?
@@ -1186,7 +1193,13 @@ impl CassandraEngine {
                      SET prepared_txn_id = ?, prepared_txn_timestamp = ? \
                      WHERE pk = ? IF prepared_txn_id = ? AND item_data = ?"
                 ),
-                cdrs_tokio::query_values!(owner.clone(), claimed_at, pk.as_str(), owner, expected),
+                cdrs_tokio::query_values!(
+                    owner.clone(),
+                    claimed_at,
+                    pk.as_str(),
+                    owner,
+                    expected.as_str()
+                ),
             )
             .await?
         };
@@ -1429,12 +1442,14 @@ impl CassandraEngine {
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
-        expected: &str,
+        expected_item: &Item,
         work_id: uuid::Uuid,
     ) -> Result<bool, StorageError> {
         let keyspace = self.account_keyspace(&key_info.account_id);
         let table = data_table_name(&key_info.table_id);
         let pk = composite_pk_to_text(key, &key_info.key_schema)?;
+        let expected = serde_json::to_string(expected_item)
+            .map_err(|error| StorageError::Internal(error.to_string()))?;
         let owner = cdrs_tokio::types::value::Bytes::new(work_id.as_bytes().to_vec());
         let result = if let Some((sk_name, sk_type)) =
             sk_info(&key_info.key_schema, &key_info.attribute_definitions)
@@ -1456,7 +1471,7 @@ impl CassandraEngine {
                     cdrs_tokio::types::value::Value::from(pk.as_str()),
                     super::index::sk_to_value(&sk),
                     cdrs_tokio::types::value::Value::from(owner),
-                    cdrs_tokio::types::value::Value::from(expected),
+                    cdrs_tokio::types::value::Value::from(expected.as_str()),
                 ]),
             )
             .await?
@@ -1468,7 +1483,7 @@ impl CassandraEngine {
             crate::cassandra_util::query_lwt(
                 &self.session,
                 &query,
-                cdrs_tokio::query_values!(pk.as_str(), owner, expected),
+                cdrs_tokio::query_values!(pk.as_str(), owner, expected.as_str()),
             )
             .await?
         };
@@ -1534,20 +1549,19 @@ impl CassandraEngine {
         crate::cassandra_util::lwt_applied(&result)
     }
 
-    /// Claim the base row while it holds `expected`, the `item_data` text that
-    /// a read returned. A re-serialization of the parsed item can differ from
-    /// that text: 1.1.0 stored the members of an `NS` in text order.
     async fn claim_ttl_item(
         &self,
         key_info: &TableKeyInfo,
         key: &Item,
-        expected: &str,
+        expected_item: &Item,
         claim: uuid::Uuid,
         ttl_seconds: Option<u32>,
     ) -> Result<bool, StorageError> {
         let keyspace = self.account_keyspace(&key_info.account_id);
         let table = data_table_name(&key_info.table_id);
         let pk = composite_pk_to_text(key, &key_info.key_schema)?;
+        let expected = serde_json::to_string(expected_item)
+            .map_err(|error| StorageError::Internal(error.to_string()))?;
         let claim_bytes = cdrs_tokio::types::value::Bytes::new(claim.as_bytes().to_vec());
         let claimed_at = chrono::Utc::now().timestamp_millis();
         let using_ttl = ttl_seconds
@@ -1577,7 +1591,7 @@ impl CassandraEngine {
                     cdrs_tokio::types::value::Value::from(claimed_at),
                     cdrs_tokio::types::value::Value::from(pk.as_str()),
                     super::index::sk_to_value(&sk),
-                    cdrs_tokio::types::value::Value::from(expected),
+                    cdrs_tokio::types::value::Value::from(expected.as_str()),
                 ]),
             )
             .await
@@ -1590,7 +1604,7 @@ impl CassandraEngine {
             crate::cassandra_util::query_lwt(
                 &self.session,
                 &query,
-                cdrs_tokio::query_values!(claim_bytes, claimed_at, pk.as_str(), expected),
+                cdrs_tokio::query_values!(claim_bytes, claimed_at, pk.as_str(), expected.as_str()),
             )
             .await
         }

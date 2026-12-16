@@ -285,20 +285,23 @@ impl CassandraEngine {
                 .response_body()
                 .map_err(|e| StorageError::Internal(format!("Parse response: {e}")))?;
 
-            let (old_item_data, version, has_prepared_txn) = if let Some(rows) = body.into_rows() {
+            let (old_item_opt, version, has_prepared_txn) = if let Some(rows) = body.into_rows() {
                 if let Some(row) = rows.into_iter().next() {
                     let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
                     let version: Option<i64> = row.get_by_name("version").ok().flatten();
                     let prepared_txn_id: Option<uuid::Uuid> =
                         row.get_by_name("prepared_txn_id").ok().flatten();
-                    (item_data, version, prepared_txn_id.is_some())
+                    (
+                        item_data.map(json_to_item).transpose()?,
+                        version,
+                        prepared_txn_id.is_some(),
+                    )
                 } else {
                     (None, None, false)
                 }
             } else {
                 (None, None, false)
             };
-            let old_item_opt = old_item_data.as_deref().map(json_to_item).transpose()?;
 
             // Reject if item is part of an in-flight transaction
             if has_prepared_txn {
@@ -325,7 +328,7 @@ impl CassandraEngine {
 
             let ttl_claim = if ttl_config.is_some() {
                 match self
-                    .acquire_ttl_mutation_claim(key_info, &item, old_item_data.as_deref())
+                    .acquire_ttl_mutation_claim(key_info, &item, old_item_opt.as_ref())
                     .await
                 {
                     Ok(claim) => claim,
@@ -395,16 +398,19 @@ impl CassandraEngine {
             )
             .await?;
 
-            let (old_item_data, version, has_prepared_txn) = if let Some(row) = row {
+            let (old_item_opt, version, has_prepared_txn) = if let Some(row) = row {
                 let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
                 let version: Option<i64> = row.get_by_name("version").ok().flatten();
                 let prepared_txn_id: Option<uuid::Uuid> =
                     row.get_by_name("prepared_txn_id").ok().flatten();
-                (item_data, version, prepared_txn_id.is_some())
+                (
+                    item_data.map(json_to_item).transpose()?,
+                    version,
+                    prepared_txn_id.is_some(),
+                )
             } else {
                 (None, None, false)
             };
-            let old_item_opt = old_item_data.as_deref().map(json_to_item).transpose()?;
 
             // Reject if item is part of an in-flight transaction
             if has_prepared_txn {
@@ -431,7 +437,7 @@ impl CassandraEngine {
 
             let ttl_claim = if ttl_config.is_some() {
                 match self
-                    .acquire_ttl_mutation_claim(key_info, &item, old_item_data.as_deref())
+                    .acquire_ttl_mutation_claim(key_info, &item, old_item_opt.as_ref())
                     .await
                 {
                     Ok(claim) => claim,
@@ -685,19 +691,6 @@ impl CassandraEngine {
         key_info: &TableKeyInfo,
         key: &Item,
     ) -> Result<Option<Item>, StorageError> {
-        Ok(self
-            .get_stored_item_quorum(key_info, key)
-            .await?
-            .map(|(item, _)| item))
-    }
-
-    /// [`Self::get_item_quorum`] with the `item_data` text that the row holds,
-    /// which the expiration worker's claims compare.
-    pub(crate) async fn get_stored_item_quorum(
-        &self,
-        key_info: &TableKeyInfo,
-        key: &Item,
-    ) -> Result<Option<(Item, String)>, StorageError> {
         let data_keyspace = self.account_keyspace(&key_info.account_id);
         let ddb_table = data_table_name(&key_info.table_id);
         let pk_text = composite_pk_to_text(key, &key_info.key_schema)?;
@@ -736,10 +729,7 @@ impl CassandraEngine {
             return Ok(None);
         };
         let item_data: Option<String> = row.get_by_name("item_data").ok().flatten();
-        let Some(text) = item_data else {
-            return Ok(None);
-        };
-        Ok(Some((json_to_item(&text)?, text)))
+        item_data.map(json_to_item).transpose()
     }
 
     /// Implementation of `DataEngine::get_item`, at `LOCAL_QUORUM`. A row under
