@@ -3,19 +3,102 @@
 
 //! Cassandra-specific utility functions.
 
-use cdrs_tokio::cluster::TcpConnectionManager;
 use cdrs_tokio::cluster::session::Session;
+use cdrs_tokio::cluster::{RustlsConnectionManager, TcpConnectionManager};
 use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use cdrs_tokio::query::QueryValues;
-use cdrs_tokio::transport::TransportTcp;
+use cdrs_tokio::transport::{TransportRustls, TransportTcp};
 use cdrs_tokio::types::rows::Row;
 use std::sync::Arc;
 
-pub type CassandraSession = Session<
+/// A driver session over plain TCP.
+pub type TcpSession = Session<
     TransportTcp,
     TcpConnectionManager,
     RoundRobinLoadBalancingStrategy<TransportTcp, TcpConnectionManager>,
 >;
+
+/// A driver session over TLS (`[storage.cassandra.tls]`).
+pub type TlsSession = Session<
+    TransportRustls,
+    RustlsConnectionManager,
+    RoundRobinLoadBalancingStrategy<TransportRustls, RustlsConnectionManager>,
+>;
+
+/// The session to the cluster. The driver's TCP and TLS sessions are two
+/// types; this is the one the rest of the crate holds, and [`on_session`]
+/// dispatches to the one inside.
+pub enum CassandraSession {
+    Tcp(TcpSession),
+    Tls(TlsSession),
+}
+
+/// `$body` with `$name` bound to the driver session inside a
+/// [`CassandraSession`], whichever transport it is on.
+macro_rules! on_session {
+    ($session:expr, $name:ident => $body:expr) => {
+        match $session {
+            $crate::cassandra_util::CassandraSession::Tcp($name) => $body,
+            $crate::cassandra_util::CassandraSession::Tls($name) => $body,
+        }
+    };
+}
+pub(crate) use on_session;
+
+impl CassandraSession {
+    /// The driver's `query`: `query` with its default parameters.
+    ///
+    /// # Errors
+    /// Returns the driver's error if the statement fails.
+    pub async fn query<Q: ToString>(
+        &self,
+        query: Q,
+    ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+        on_session!(self, session => session.query(query).await)
+    }
+
+    /// The driver's `query_with_values`: `query` with `values` and the
+    /// default parameters.
+    ///
+    /// # Errors
+    /// Returns the driver's error if the statement fails.
+    pub async fn query_with_values<Q: ToString, V: Into<QueryValues>>(
+        &self,
+        query: Q,
+        values: V,
+    ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+        on_session!(self, session => session.query_with_values(query, values).await)
+    }
+
+    /// The driver's `query_with_params`.
+    ///
+    /// # Errors
+    /// Returns the driver's error if the statement fails.
+    pub async fn query_with_params<Q: ToString>(
+        &self,
+        query: Q,
+        parameters: cdrs_tokio::statement::StatementParams,
+    ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+        on_session!(self, session => session.query_with_params(query, parameters).await)
+    }
+
+    /// The driver's `current_keyspace`: the keyspace the session has `USE`d.
+    #[must_use]
+    pub fn current_keyspace(&self) -> Option<Arc<String>> {
+        on_session!(self, session => session.current_keyspace())
+    }
+
+    /// The driver's `batch`.
+    ///
+    /// # Errors
+    /// Returns the driver's error if the batch fails.
+    pub async fn batch(
+        &self,
+        batch: cdrs_tokio::query::QueryBatch,
+    ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+        on_session!(self, session => session.batch(batch).await)
+    }
+}
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Consistency policy (#770)
@@ -443,8 +526,9 @@ pub async fn query_lwt(
         })
 }
 
-/// The driver's error text for an empty query plan. cdrs-tokio 9.0.2 also
-/// returns it after it retried an Unavailable error past the last node.
+/// The driver's error text for a query plan that runs out with no error
+/// from a node, as an empty plan does. After an Unavailable error from the
+/// last node of a plan, cdrs-tokio 9.1.0 returns that error instead.
 const NO_NODES: &str = "No nodes available in query plan!";
 
 /// Trait for errors that can be constructed from database operation failures.
@@ -1110,8 +1194,9 @@ mod tests {
     }
 
     /// A node that is bootstrapping refuses a read before it contacts a
-    /// replica. A one-node cluster cannot produce that error, and on one node
-    /// cdrs-tokio 9.0.2 turns Unavailable into [`super::NO_NODES`].
+    /// replica. A one-node cluster cannot produce that error. On one node,
+    /// cdrs-tokio 9.1.0 returns the Unavailable error itself, where 9.0.2
+    /// returned [`super::NO_NODES`].
     #[test]
     fn only_a_read_that_no_replica_ran_is_transient() {
         use super::FromDbError as _;

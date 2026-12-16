@@ -313,6 +313,9 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
             LIMIT_BELOW_ONE.to_owned(),
         ));
     }
+    if let Some(name) = body.get("TableName").and_then(Value::as_str) {
+        extenddb_core::validation::table_name_length::validate_table_arn_length(name)?;
+    }
 
     // Query stops at the first invalid enum: ReturnConsumedCapacity ahead of
     // the parameter mix, Select after the numbers and the expression checks

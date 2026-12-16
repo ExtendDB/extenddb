@@ -22,7 +22,9 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::ast::{Operand, Projection, SelectStatement, WhereExpr};
-use extenddb_core::partiql::plan::{KeyNames, WhereAnalysis, keyed_condition};
+use extenddb_core::partiql::plan::{
+    KeyNames, WhereAnalysis, call_operand_names_key, keyed_condition,
+};
 use extenddb_core::types::{IndexType, KeySchemaElement};
 use extenddb_storage::error::StorageError;
 
@@ -184,6 +186,24 @@ pub(super) async fn run(
     let keys = KeyNames {
         partition: partition.unwrap_or_default(),
         sort,
+        table: index_info
+            .as_ref()
+            .and(common::table_keys(&key_info.key_schema)),
+        global: is_gsi,
+    };
+    // A condition function with a key attribute as an argument is refused as
+    // an operand, as before calls were taken as operands (see
+    // `call_operand_names_key`).
+    let classic;
+    let ctx = if stmt
+        .where_clause
+        .as_ref()
+        .is_some_and(|w| call_operand_names_key(w, keys))
+    {
+        classic = super::classic_operands_context(ctx);
+        &classic
+    } else {
+        ctx
     };
 
     // Read the WHERE against the target's keys, and refuse what the service

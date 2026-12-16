@@ -5,7 +5,8 @@
 After the grammar pass, the service walks the parsed expression once, in
 expression order, checking each node after its operands, and only then
 checks overlapping paths and unused names and values. Every expectation
-below was captured from the service on 2026-10-14 (issue #108).
+below was captured from the service on or after 2026-10-14 (issue #108).
+The DELETE typeSet was captured on 2026-11-16.
 
 UpdateExpression:
   - `+` and `-` take numbers; `list_append` takes lists; `ADD` takes a number
@@ -30,8 +31,10 @@ ConditionExpression and FilterExpression:
     `list_append` are `not allowed in a condition expression`; a boolean
     function in operand position and `size` in condition position are `not
     allowed to be used this way`; operand counts are fixed; `attribute_exists`
-    and `attribute_not_exists` take a document path; `begins_with` takes a
-    string or binary and `attribute_type` a string naming a type.
+    and `attribute_not_exists` take a document path; a `:value` operand of
+    `begins_with` is a string or binary and a `size` call operand is refused
+    as a number, the first operand checked first; the second operand of
+    `attribute_type` is a `:value` string naming a type (measured 2026-12-12).
 
 Query and Scan:
   - the FilterExpression, then the KeyConditionExpression, then the
@@ -67,13 +70,14 @@ PR = "Invalid ProjectionExpression: "
 UNDEF_VALUE = "An expression attribute value used in expression is not defined; attribute value: {}"
 UNDEF_NAME = "An expression attribute name used in the document path is not defined; attribute name: {}"
 OPERAND_TYPE = "Incorrect operand type for operator or function; operator or function: {}, operand type: {}"
-ADD_DELETE_TYPE = "Incorrect operand type for operator or function; operator: {}, operand type: {}, typeSet: ALLOWED_FOR_ADD_OPERAND"
+ADD_DELETE_TYPE = "Incorrect operand type for operator or function; operator: {0}, operand type: {1}, typeSet: ALLOWED_FOR_{0}_OPERAND"
 INVALID_FN = "Invalid function name; function: {}"
 NOT_THIS_WAY = "The function is not allowed to be used this way in an expression; function: {}"
 NOT_IN_UPDATE = "The function is not allowed in an update expression; function: {}"
 NOT_IN_CONDITION = "The function is not allowed in a condition expression; function: {}"
 OPERAND_COUNT = "Incorrect number of operands for operator or function; operator or function: {}, number of operands: {}"
 NEEDS_PATH = "Operator or function requires a document path; operator or function: {}"
+ANY_TYPE = "{S,SS,N,NS,B,BS,BOOL,NULL,L,M,HD,DOUBLE,FLOAT,HDS,FS,DOUBLESET,DICT,DECIMAL,INT,DECIMALSET,INTSET}"
 SECTION_ONCE = 'The "{}" section can only be used once in an update expression;'
 EVAL_TYPE = "An operand in the update expression has an incorrect data type"
 KEY_SCHEMA = "The provided key element does not match the schema"
@@ -491,6 +495,55 @@ class TestConditionFunctions:
     def test_put_item_refuses_with_the_prefix(self, dynamodb_client, table, condition, values, message):
         _expect(_put_cond(dynamodb_client, table, condition, values), P + C + message)
 
+    # Measured in us-east-1 on 2026-12-12 (#1861): each operation refuses these
+    # before it reads an item.
+    @pytest.mark.parametrize(
+        ("condition", "values", "message"),
+        [
+            *[("begins_with(:v, s)", {":v": value}, OPERAND_TYPE.format("begins_with", code)) for code, value in (
+                ("N", N), ("BOOL", {"BOOL": True}), ("NULL", {"NULL": True}), ("L", {"L": [{"S": "a"}]}),
+                ("M", {"M": {"a": {"S": "b"}}}), ("SS", SS), ("NS", {"NS": ["1"]}), ("BS", {"BS": [b"a"]}))],
+            ("begins_with(size(s), :v)", {":v": {"S": "4"}}, OPERAND_TYPE.format("begins_with", "N")),
+            ("begins_with(size(bin), :v)", {":v": {"S": "2"}}, OPERAND_TYPE.format("begins_with", "N")),
+            ("begins_with(s, size(s))", None, OPERAND_TYPE.format("begins_with", "N")),
+            ("begins_with(:n, :b)", {":n": N, ":b": {"BOOL": True}}, OPERAND_TYPE.format("begins_with", "N")),
+            ("begins_with(:b, :n)", {":n": N, ":b": {"BOOL": True}}, OPERAND_TYPE.format("begins_with", "BOOL")),
+            ("attribute_type(info, info.label)", None, OPERAND_TYPE.format("attribute_type", ANY_TYPE)),
+            ("attribute_type(info.label, s)", None, OPERAND_TYPE.format("attribute_type", ANY_TYPE)),
+            ("attribute_type(:t, s)", {":t": {"S": "S"}}, OPERAND_TYPE.format("attribute_type", ANY_TYPE)),
+            ("attribute_type(s, size(s))", None, OPERAND_TYPE.format("attribute_type", "N")),
+        ],
+    )
+    def test_operand_types_on_every_operation(self, dynamodb_client, table, condition, values, message):
+        c, eav = dynamodb_client, {"ExpressionAttributeValues": values} if values else {}
+        check = {"TableName": table, "Key": KEY, "ConditionExpression": condition, **eav}
+        for operation, func, prefix in (
+            ("PutItem", _put_cond(c, table, condition, values), P + C),
+            ("UpdateItem", _update(c, table, "SET a = :w", {**(values or {}), ":w": S}, condition=condition), P + C),
+            ("DeleteItem", lambda: c.delete_item(TableName=table, Key=WRITE_KEY, ConditionExpression=condition, **eav),
+             P + C),
+            ("TransactWriteItems", lambda: c.transact_write_items(TransactItems=[{"ConditionCheck": check}]), C),
+            ("Query", lambda: c.query(TableName=table, KeyConditionExpression="pk = :p", FilterExpression=condition,
+                                      ExpressionAttributeValues={**(values or {}), ":p": KEY["pk"]}), F),
+            ("Scan", lambda: c.scan(TableName=table, FilterExpression=condition, **eav), F),
+        ):
+            err = {}
+            try:
+                func()
+            except ClientError as exc:
+                err = exc.response["Error"]
+            assert (err.get("Code"), err.get("Message")) == ("ValidationException", prefix + message), operation
+
+    # Measured in us-east-1 on 2026-12-15 (#1861): a PartiQL WHERE clause gets
+    # the same refusal, with no label in ExecuteStatement and as the statement's
+    # error in BatchExecuteStatement.
+    def test_partiql_where_clause_gets_the_same_refusal(self, dynamodb_client, table):
+        statement = f"UPDATE \"{table}\" SET s = 'x' WHERE pk = 'w' AND begins_with(1, s)"
+        message = OPERAND_TYPE.format("begins_with", "N")
+        _expect(lambda: dynamodb_client.execute_statement(Statement=statement), message)
+        response = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+        assert response["Responses"][0]["Error"] == {"Code": "ValidationError", "Message": message}
+
     def test_function_name_beats_unused(self, dynamodb_client, table):
         _expect(_put_cond(dynamodb_client, table, "foo(pk)", {":u": N}), P + C + INVALID_FN.format("foo"))
 
@@ -522,6 +575,7 @@ class TestConditionFunctions:
         [
             ("size(pk) = size(pk)", None),
             ("begins_with(:v, pk)", {":v": S}),
+            ("begins_with(:b, pk)", {":b": {"B": b"\x01"}}),
             ("contains(:v, :w)", {":v": S, ":w": S}),
             ("attribute_type(:v, :t)", {":v": S, ":t": {"S": "S"}}),
             ("attribute_type(pk, :t)", {":t": {"S": "S"}}),

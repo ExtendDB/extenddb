@@ -24,7 +24,7 @@ use extenddb_core::types::{
     ScalarAttributeType, TableKeyInfo,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine, TableEngine, TransactGetOp, TransactWriteOp};
+use extenddb_storage::{DataEngine, ReadOptions, TableEngine, TransactGetOp, TransactWriteOp};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::test_hooks::transact_prepared::pause_after_prepare;
 
@@ -155,7 +155,15 @@ async fn scan_all(engine: &CassandraEngine, table: &TableKeyInfo) -> Vec<Item> {
     let (mut all, mut start) = (Vec::new(), None);
     for _ in 0..100 {
         let (items, last) = engine
-            .scan(table, Some(2), start.as_ref(), None, None, None)
+            .scan(
+                table,
+                Some(2),
+                start.as_ref(),
+                None,
+                None,
+                None,
+                ReadOptions::default(),
+            )
             .await
             .unwrap();
         all.extend(items);
@@ -212,7 +220,10 @@ pub(crate) async fn reads_of(
             .map(|i| val(&i))
             .collect()
     };
-    let get = engine.get_item(table, &wanted).await.unwrap();
+    let get = engine
+        .get_item(table, &wanted, ReadOptions::default())
+        .await
+        .unwrap();
     let query = engine
         .query(
             table,
@@ -222,6 +233,7 @@ pub(crate) async fn reads_of(
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .unwrap()
@@ -235,6 +247,7 @@ pub(crate) async fn reads_of(
             None,
             None,
             None,
+            ReadOptions::default(),
         )
         .await
         .unwrap()
