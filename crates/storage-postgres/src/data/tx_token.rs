@@ -121,6 +121,14 @@ pub(super) mod test_pause {
         pause
     }
 
+    /// Remove the pause armed for `token`, if no check took it.
+    pub(in super::super) fn disarm(token: &str) {
+        PAUSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(token);
+    }
+
     pub(super) async fn after_committed_read(token: &str) {
         let pause = PAUSES
             .lock()
