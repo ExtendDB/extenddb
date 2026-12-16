@@ -359,8 +359,8 @@ edited after the merge, so such a block can change the changelog and carry
 a `Release-As:` footer. Each push to `main` rebuilds the PR, and the jobs
 push to its branch again. The `main` ruleset's `require_last_push_approval`
 requires an approval of the most recent push, by someone other than the one
-who pushed it, and with that setting GitHub also dismisses an approval when
-the PR's merge base changes. So approve the PR after the last push to its
+who pushed it, and GitHub also dismisses an approval when the PR's merge
+base changes. So approve the PR after the last push to its
 branch, and merge it with no merge to `main` in between. Merging it creates
 the tag `vX.Y.Z` on the merge commit and a draft GitHub release whose body
 is the changelog section. If the tag already existed on another commit,
@@ -386,37 +386,67 @@ tags as before.
   `squash_merge_commit_title=PR_TITLE`, `squash_merge_commit_message=PR_BODY`),
   so the subjects release-please reads are the titles the PR title check
   validated and the footers it reads are in the PR descriptions. The `main`
-  ruleset's allowed merge methods and the merge queue's merge method become
-  `squash` only.
+  ruleset's allowed merge methods become `squash` only; the merge queue
+  already merges by squash.
 - Required checks on `main`: the PR title check's `conventional` and
-  `release-pr.yml`'s `release-pr`, both from the GitHub Actions app. A PR
-  that was open before `release-pr.yml` merged has no `release-pr` result
-  until its next push, or a close and reopen. Make the check required
-  after the open PRs have been updated, or update them afterwards.
+  `release-pr.yml`'s `release-pr`, both from the GitHub Actions app. Add
+  them to the branch protection rule of `main` (Settings > Branches), not to
+  the `main` ruleset: the branch protection holds the other required checks
+  and the merge queue. A PR that was open before `release-pr.yml` merged has
+  no `release-pr` result until its next push, or a close and reopen. Make
+  the check required after the open PRs have been updated, or update them
+  afterwards.
 - A GitHub App owned by the organization, installed on this repository only,
-  with read and write access to contents, pull requests and issues and no
-  other permission. A PR that the default `GITHUB_TOKEN` opens starts no
-  workflow, so the release PR would get no CI. With these permissions the
-  App can open, update and review PRs, push to any branch that no ruleset
-  protects, and create and edit tags and releases. It cannot push to `main`
-  or approve an environment.
+  with read and write access to contents, pull requests, issues and
+  workflows, and no other permission (Metadata read is mandatory). A PR that
+  the default `GITHUB_TOKEN` opens starts no workflow, so the release PR
+  would get no CI. release-please creates the draft release on the release
+  PR's merge commit, and GitHub refuses that for an App token without the
+  workflows permission when the commit adds or modifies a file under
+  `.github/workflows` relative to `main`, which it does once `main` has
+  moved past it with a workflow change. The release-please job's token asks
+  for that permission, so creating the token fails until the App has it: an
+  App created before this needs the permission added and the new permission
+  accepted on its installation before `RELEASE_APP_CLIENT_ID` is set. With
+  these permissions the App can open, update and review PRs, push to any
+  branch that no ruleset protects, and create and edit tags and releases. It
+  cannot push to `main` or approve an environment.
+
+  The workflows permission adds this: a workflow file that the App pushes to
+  a branch no ruleset protects runs on that push, and its jobs can raise
+  their `GITHUB_TOKEN` to `statuses: write` and `checks: write`. Those
+  results post as the GitHub Actions app, to which all of `main`'s required
+  checks are pinned, so such a workflow can post a passing result for them
+  on any commit. It reaches no stored secret: every environment admits only
+  `main`, and there are no repository-level or organization secrets.
+  Both jobs of `release.yml` that hold the App's private key can mint a
+  token with every permission of the installation, so the key gives this
+  power wherever it is used.
 - A GitHub environment `release-please` with deployment branch rule
-  `branch: main`, no required reviewers, and the App's private key as the
-  secret `RELEASE_APP_PRIVATE_KEY`. Only the two jobs that mint the App's
-  token name this environment.
+  `branch: main`, no required reviewers and administrator bypass off
+  ("Allow administrators to bypass configured protection rules"), and no
+  secrets. Only the two jobs that mint the App's token name this
+  environment.
+- The App's private key in AWS Secrets Manager, as the JSON key
+  `private_key` of the secret that `release.yml` names. An AWS role, also
+  named in `release.yml`, trusts only the `release-please` environment
+  through the OIDC `sub` claim and may read only that secret. Build the JSON
+  and rotate the key as the header of `project-status-sweep.yml` says.
 - A new tag ruleset, `release-tag-creation`, on `refs/tags/v*` with the one
-  rule "Restrict creations" and the App as its only bypass actor. Today
-  anyone with write access can create a `v*` tag. A bypass actor bypasses
-  every rule of its ruleset, so the creation rule cannot go into
-  `protect-release-tags`, which keeps no bypass actors and still forbids
-  every update and deletion of a `v*` tag.
+  rule "Restrict creations" and the App as its only bypass actor
+  ("Always allow"). Clear the rules that GitHub selects by default for a new
+  ruleset. Today anyone with write access can create a `v*` tag. A bypass
+  actor bypasses every rule of its ruleset, so the creation rule cannot go
+  into `protect-release-tags`, which keeps no bypass actors and still
+  forbids every update and deletion of a `v*` tag.
 - A branch ruleset on `release-please--branches--main--components--extenddb`
-  with the rules "Restrict creations", "Restrict updates" and "Restrict
-  deletions", no rule that blocks force pushes (release-please force-pushes
-  the branch), and the release App as its only bypass actor, so that only
-  release-please and push-release-pr push to the release PR's branch.
-  `release-pr` checks the commits' authors and files, which a push by hand
-  could imitate.
+  with the rules "Restrict creations", "Restrict updates" and
+  "Restrict deletions", and the release App as its only bypass actor
+  ("Always allow"), so that only release-please and push-release-pr push to
+  the release PR's branch. Clear any other rule that GitHub selects by
+  default, such as "Block force pushes"; the App bypasses it anyway, and
+  "Restrict updates" stops everyone else. `release-pr` checks the commits'
+  authors and files, which a push by hand could imitate.
 - The merge queue keeps "Only merge non-failing pull requests" on. With
   it off, a failing release PR entry merges with the entries behind it.
 - Last, the repository variable `RELEASE_APP_CLIENT_ID` with the App's client
@@ -636,10 +666,11 @@ Setup, in this order (this section and "The release PR" above):
    ```
 
    `release-auto` needs no setup; the first run that names it creates it.
-4. Switch the release PR on ("The release PR", one-time setup): the App,
-   the `release-please` environment, the `release-tag-creation` ruleset,
-   the release branch ruleset, and last `RELEASE_APP_CLIENT_ID`. Until the
-   variable is set, releases are made by hand ("Releasing by hand").
+4. Switch the release PR on ("The release PR", one-time setup): the App
+   and its key in AWS Secrets Manager, the `release-please` environment,
+   the `release-tag-creation` ruleset, the release branch ruleset, and last
+   `RELEASE_APP_CLIENT_ID`. Until the variable is set, releases are made by
+   hand ("Releasing by hand").
 5. Within two days before the first run of `release-publish.yml`, add the
    trusted publishers: before you approve the first release PR, or before a
    whole release by hand ("Releasing by hand"), whichever comes first. npm
