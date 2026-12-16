@@ -155,8 +155,8 @@ async fn create_keyspaces(session: &Arc<CassandraSession>, keyspaces: &[String])
 }
 
 /// Drops `keyspaces` now. Each migrated keyspace holds 13 to 26 tables, so
-/// leaving them for the harness's queued drops would grow the node's schema
-/// by hundreds of tables per run.
+/// keeping every round's keyspaces until the test ends would grow the node's
+/// schema by hundreds of tables.
 async fn drop_keyspaces(session: &Arc<CassandraSession>, keyspaces: &[String]) {
     for keyspace in keyspaces {
         session

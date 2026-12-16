@@ -338,7 +338,6 @@ async fn stop_and_rerun(
         }
         assert_finished(session, &prefix, released, &at).await;
         drop(drops);
-        helpers::flush_pending_drops(session).await;
     }
     stopped
 }
@@ -376,7 +375,6 @@ async fn an_upgrade_stopped_inside_migrations_1_and_2_finishes_on_the_next_run()
     }
     assert_finished(&session, &prefix, true, "not stopped").await;
     drop(drops);
-    helpers::flush_pending_drops(&session).await;
     let catalog_1 = sent[0];
     let migration_1 = catalog_1 + sent[1];
     let all = migration_1 + sent[2];
