@@ -26,6 +26,7 @@ the dates their comments give.
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import time
@@ -296,50 +297,170 @@ def _no_table(arn):
     return f"{head}-none/stream/{label}"
 
 
+# A stream ARN of an account that does not exist on the service (as in
+# tests/test_stream_arn_scope.py) or here.
+OTHER_ACCOUNT = "111111111111"
+
+
+def _other_account(arn):
+    account = arn.split(":")[4]
+    return arn.replace(f":{account}:", f":{OTHER_ACCOUNT}:", 1)
+
+
+def _earlier(arn):
+    """An iterator in the form an earlier release of ExtendDB issued: base64
+    of the shard, the type, the position, the creation time and `arn`."""
+    fields = f"shardId-00000000000000000000-00000001|TRIM_HORIZON||{int(time.time())}|{arn}"
+    return base64.standard_b64encode(fields.encode()).decode()
+
+
+def _flip_last_random_byte(s):
+    """`s` with the lowest bit of its fifth byte from the end flipped, which
+    keeps it base64 of the same length. In an ExtendDB third segment that byte
+    is the last hex digit of the random value, so only the checksum refuses
+    the edit."""
+    raw = bytearray(base64.standard_b64decode(s))
+    raw[-5] ^= 1
+    return base64.standard_b64encode(bytes(raw)).decode()
+
+
+# The shape of an ExtendDB third segment whose last four bytes, the place of
+# the checksum, are ASCII, so it decodes as UTF-8.
+ASCII_THIRD = base64.standard_b64encode(
+    b"shardId-00000000000000000000-00000001|AFTER_SEQUENCE_NUMBER|42|1000|"
+    + b"0" * 32
+    + b"abcd"
+).decode()
+
+INVALID = ("ValidationException", "Invalid ShardIterator")
+DENIED = ("AccessDeniedException", "Access is denied")
+ITERATOR_TOO_LONG = (
+    "ValidationException",
+    "1 validation error detected: Value at 'shardIterator' failed to satisfy "
+    "constraint: Member must have length less than or equal to 2048",
+)
+READ = None
+
 # Edits of a TRIM_HORIZON iterator `t` of the records' shard, whose stream ARN
 # is `arn` and third segment `s`; `other` is the stream ARN of another table.
-# GetRecords answered each with 400 ValidationException "Invalid
-# ShardIterator" on the service: the rows of Limit 10 on 2026-12-16, except
-# the last three, measured on 2026-11-20 and 2026-11-21, and the row of
-# Limit 1001 on 2026-12-10. Each request was sent twice.
+# Each row gives the Limit, the edit and the service's answer to GetRecords:
+# READ for 200, else the error code and message, with HTTP 400. Measured in
+# us-east-1, each request sent twice: the rows up to "version 2" on
+# 2026-12-16, except the row of Limit 1001, on 2026-12-10; the three rows of
+# the third segment cut, replaced by A or sent alone on 2026-11-20 and
+# 2026-11-21; the rows after them on 2026-12-16 and 2026-12-17.
 EDITED = {
     "last character replaced": (
         10,
         lambda t, arn, s, other: t[:-1] + ("B" if t.endswith("A") else "A"),
+        INVALID,
     ),
     "last character replaced, Limit 1001": (
         1001,
         lambda t, arn, s, other: t[:-1] + ("B" if t.endswith("A") else "A"),
+        INVALID,
     ),
-    "ARN of another table's stream": (10, lambda t, arn, s, other: f"{other}|1|{s}"),
-    "ARN of a table that does not exist": (10, lambda t, arn, s, other: f"{_no_table(arn)}|1|{s}"),
+    "ARN of another table's stream": (10, lambda t, arn, s, other: f"{other}|1|{s}", INVALID),
+    "ARN of a table that does not exist": (
+        10,
+        lambda t, arn, s, other: f"{_no_table(arn)}|1|{s}",
+        INVALID,
+    ),
     "ARN of a stream label the table never had": (
         10,
         lambda t, arn, s, other: f"{_other_label(arn)}|1|{s}",
+        INVALID,
     ),
-    "ARN in another Region": (10, lambda t, arn, s, other: f"{_other_region(arn)}|1|{s}"),
-    "version 2": (10, lambda t, arn, s, other: f"{arn}|2|{s}"),
+    "ARN in another Region": (10, lambda t, arn, s, other: f"{_other_region(arn)}|1|{s}", INVALID),
+    "version 2": (10, lambda t, arn, s, other: f"{arn}|2|{s}", INVALID),
     "third segment without its first 11 characters": (
         10,
         lambda t, arn, s, other: f"{arn}|1|{s[11:]}",
+        INVALID,
     ),
-    "third segment of A to its length": (10, lambda t, arn, s, other: f"{arn}|1|{'A' * len(s)}"),
-    "third segment alone": (10, lambda t, arn, s, other: s),
+    "third segment of A to its length": (
+        10,
+        lambda t, arn, s, other: f"{arn}|1|{'A' * len(s)}",
+        INVALID,
+    ),
+    "third segment alone": (10, lambda t, arn, s, other: s, INVALID),
+    "a third segment ending in four ASCII bytes, alone": (
+        10,
+        lambda t, arn, s, other: ASCII_THIRD,
+        INVALID,
+    ),
+    "a byte inside the third segment changed": (
+        10,
+        lambda t, arn, s, other: f"{arn}|1|{_flip_last_random_byte(s)}",
+        INVALID,
+    ),
+    "earlier form, a stream ARN of another account": (
+        10,
+        lambda t, arn, s, other: _earlier(_other_account(arn)),
+        INVALID,
+    ),
+    "earlier form, a stream ARN in another Region": (
+        10,
+        lambda t, arn, s, other: _earlier(_other_region(arn)),
+        INVALID,
+    ),
+    "earlier form, a table ARN": (
+        10,
+        lambda t, arn, s, other: _earlier(arn.rsplit("/stream/", 1)[0]),
+        INVALID,
+    ),
+    "earlier form, a stream ARN with DYNAMODB": (
+        10,
+        lambda t, arn, s, other: _earlier(arn.replace(":dynamodb:", ":DYNAMODB:", 1)),
+        INVALID,
+    ),
+    "a stream ARN of another account and 1": (
+        10,
+        lambda t, arn, s, other: f"{_other_account(arn)}|1",
+        DENIED,
+    ),
+    "a stream ARN of another account, a garbage third segment": (
+        10,
+        lambda t, arn, s, other: f"{_other_account(arn)}|1|garbage",
+        DENIED,
+    ),
+    "a stream ARN of another account, four segments": (
+        10,
+        lambda t, arn, s, other: f"{_other_account(arn)}|1|{s}|x",
+        DENIED,
+    ),
+    "padded with | to 2048 characters": (10, lambda t, arn, s, other: t.ljust(2048, "|"), READ),
+    "padded with | to 2049 characters": (
+        10,
+        lambda t, arn, s, other: t.ljust(2049, "|"),
+        ITERATOR_TOO_LONG,
+    ),
+    "one trailing |": (10, lambda t, arn, s, other: f"{t}|", READ),
+    "two trailing |": (10, lambda t, arn, s, other: f"{t}||", READ),
+    "three trailing |": (10, lambda t, arn, s, other: f"{t}|||", READ),
+    "version 01": (10, lambda t, arn, s, other: f"{arn}|01|{s}", READ),
+    "version 001": (10, lambda t, arn, s, other: f"{arn}|001|{s}", READ),
+    "version +1": (10, lambda t, arn, s, other: f"{arn}|+1|{s}", READ),
 }
 
 
 @pytest.mark.parametrize("row", EDITED)
-def test_an_edited_iterator_is_invalid(streams_client, shard, long_name_records, row):
+def test_an_edited_iterator_gets_the_measured_answer(streams_client, shard, long_name_records, row):
     arn, sid = shard
     t = streams_client.get_shard_iterator(
         StreamArn=arn, ShardId=sid, ShardIteratorType="TRIM_HORIZON"
     )["ShardIterator"]
-    limit, edit = EDITED[row]
+    limit, edit, answer = EDITED[row]
     edited = edit(t, arn, t.rsplit("|", 1)[-1], long_name_records[0])
+    if answer is READ:
+        assert isinstance(
+            streams_client.get_records(ShardIterator=edited, Limit=limit)["Records"], list
+        )
+        return
     with pytest.raises(ClientError) as e:
         streams_client.get_records(ShardIterator=edited, Limit=limit)
-    assert e.value.response["Error"]["Code"] == "ValidationException"
-    assert e.value.response["Error"]["Message"] == "Invalid ShardIterator"
+    error = e.value.response["Error"]
+    assert (error["Code"], error["Message"]) == answer
     assert e.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
 
 

@@ -542,9 +542,11 @@ class TestStreamArnScope:
         """A shard iterator carries the stream ARN it reads
         (`forge_shard_iterator`). A token carrying a stream ARN the server did
         not issue (another account, aws-cn, us-west-2, DYNAMODB) was
-        canonicalized and served before; it is now ValidationException
+        canonicalized and served before. It is now ValidationException
         "Invalid ShardIterator", the service's answer to a token it did not
-        issue, for an admin and for a no-permissions principal alike."""
+        issue, and "Access is denied" for another account, the answer of
+        GetShardIterator for that stream ARN, for an admin and for a
+        no-permissions principal alike."""
 
         def token(arn: str) -> str:
             return forge_shard_iterator(self.shard_id, arn)
@@ -559,12 +561,16 @@ class TestStreamArnScope:
         # it because its iterators carry a checksum, not a signature.
         admin.streams.get_records(ShardIterator=token(self.table["stream_arn"]), Limit=10)
         for label in ("account_other", "partition_aws_cn", "region_other", "service_DYNAMODB"):
+            expected = (
+                {"Code": "AccessDeniedException", "Message": ACCESS_IS_DENIED}
+                if label == "account_other"
+                else {"Code": "ValidationException", "Message": "Invalid ShardIterator"}
+            )
             for who, p in (("admin", admin), ("noperm", noperm)):
                 with pytest.raises(ClientError) as exc:
                     p.streams.get_records(ShardIterator=token(self.variants[label]), Limit=10)
                 err = exc.value.response["Error"]
-                assert err == {"Code": "ValidationException", "Message": "Invalid ShardIterator"}, (
-                    who, label, err)
+                assert err == expected, (who, label, err)
 
     # -- a label the table never had ------------------------------------------
 

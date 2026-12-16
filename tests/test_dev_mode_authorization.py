@@ -295,8 +295,9 @@ class TestDevModeKeepsStreamArnScope:
 
     def test_getrecords_token_not_issued_here_is_refused(self, stream_table):
         """A token carries the stream ARN it reads (`forge_shard_iterator`).
-        One naming another account is "Invalid ShardIterator"; GetShardIterator
-        issues no such token. A token in the pre-upgrade shape (base64 of four
+        One naming a stream of another account is "Access is denied", the
+        answer of GetShardIterator for that ARN; GetShardIterator issues no
+        such token. A token in the pre-upgrade shape (base64 of four
         fields, no stream ARN) is answered "Shard iterator has expired", as in
         every other build."""
         arn, shard_id, streams = stream_table
@@ -314,7 +315,7 @@ class TestDevModeKeepsStreamArnScope:
         read(forge_shard_iterator(shard_id, arn))
         foreign = arn.replace(f":{account}:", f":{OTHER_ACCOUNT}:", 1)
         err = _error(read, forge_shard_iterator(shard_id, foreign))
-        assert err == {"Code": "ValidationException", "Message": "Invalid ShardIterator"}, err
+        assert err == {"Code": "AccessDeniedException", "Message": "Access is denied"}, err
         err = _error(read, token(shard_id, "AFTER_SEQUENCE_NUMBER", "", str(now)))
         assert err == {
             "Code": "ExpiredIteratorException", "Message": "Shard iterator has expired"
