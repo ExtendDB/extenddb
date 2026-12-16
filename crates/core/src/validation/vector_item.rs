@@ -161,28 +161,31 @@ pub fn vector_attribute(components: &[f32]) -> AttributeValue {
     )
 }
 
-/// Canonical `N` text for one stored component.
+/// Canonical `N` text for one stored component: the shortest decimal that reads
+/// back as the same `f32`, which `Display` and `LowerExp` both print.
 ///
-/// Plain decimal, always, which is `f32`'s `Display`. Measured against the live
-/// service on 2026-08-07: DynamoDB never returns an exponent, whatever it was sent.
-/// `3.4028235E+38` reads back as `340282350000000000000000000000000000000` and
-/// `1E-40` as `0.0000000000000000000000000000000000000001`, both of which are
-/// exactly what `Display` produces for the same `f32`.
-///
-/// This corrects an earlier reading of the 38-digit limit as a limit on characters.
-/// It bounds *significant* digits, and an `f32`'s shortest round-tripping form
-/// carries at most 9 of them, so no stored component can approach it however long
-/// the expansion runs. A 38-significant-digit value was accepted and returned
-/// verbatim in the same probe.
-///
-/// The one departure from `Display` is negative zero, which the service also
-/// normalises: `-0` reads back as `0`.
+/// Measured against the live service on 2026-12-16 (us-east-1). When those digits
+/// put the decimal exponent between -6 and 12, the text is plain with at least one
+/// fraction digit (`0.000001`, `1.0`, `9999999000000.0`). Otherwise it is
+/// scientific, with no `+` and no `.0` (`9.999999e-7`, `1e13`, `3.4028235e38`,
+/// `1e-45`). A negative zero, which a component such as `-1e-46` narrows to, reads
+/// back as `-0.0`. A written `-0` is normalised to `0` before it is indexed, so it
+/// reads back as `0.0`.
 fn format_component(value: f32) -> String {
-    if value == 0.0 {
-        // Covers -0.0, which compares equal to 0.0.
-        return "0".to_owned();
+    let scientific = format!("{value:e}");
+    let exponent = scientific
+        .rsplit_once('e')
+        .and_then(|(_, exponent)| exponent.parse::<i32>().ok());
+    if matches!(exponent, Some(-6..=12)) {
+        let plain = value.to_string();
+        if plain.contains('.') {
+            plain
+        } else {
+            plain + ".0"
+        }
+    } else {
+        scientific
     }
-    format!("{value}")
 }
 
 /// The L2 norm of a vector, precomputed at write time.
@@ -688,12 +691,11 @@ mod tests {
     /// The invariant that makes reconstruction safe: whatever text is produced for a
     /// stored component must parse back to the identical bits. If this fails, a
     /// search returns a vector that is not the one indexed.
-    ///
-    /// Negative zero is the one deliberate exception and is asserted separately.
     #[test]
     fn rebuilding_a_vector_round_trips_the_stored_bits() {
         let components = [
             0.0f32,
+            -0.0,
             1.0,
             -1.0,
             0.1,
@@ -717,45 +719,76 @@ mod tests {
         }
     }
 
-    /// `N` carries one zero, so a stored `-0.0` returns as `0`. The sign of zero is
-    /// unobservable through any of the three distance functions, so normalising it
-    /// cannot change a score or an ordering.
-    #[test]
-    fn negative_zero_is_normalised() {
-        assert_eq!(format_component(-0.0), "0");
-        assert_eq!(format_component(0.0), "0");
-        let parsed = vector_components(&vector_attribute(&[-0.0f32])).expect("valid");
-        assert_eq!(parsed[0].to_bits(), 0.0f32.to_bits());
-    }
+    /// Each component as written and as a SearchVectors that projects the vector
+    /// returned it, measured against the live service on 2026-12-16 (us-east-1): the
+    /// same text twice each from an index that projects `ALL` and one that projects
+    /// `KEYS_ONLY`.
+    const MEASURED_COMPONENT_TEXT: &[(&str, &str)] = &[
+        ("1", "1.0"),
+        ("0", "0.0"),
+        ("0.6", "0.6"),
+        ("0.8", "0.8"),
+        ("0.1", "0.1"),
+        ("16777217", "16777216.0"),
+        ("1.000000059604644775390625", "1.0"),
+        ("7", "7.0"),
+        ("-0.5", "-0.5"),
+        ("-0", "0.0"),
+        ("0.000123", "0.000123"),
+        ("1234567900", "1234568000.0"),
+        ("-1e10", "-10000000000.0"),
+        ("1e-6", "0.000001"),
+        ("1.1e-6", "0.0000011"),
+        ("9.9e-7", "9.9e-7"),
+        ("1e-7", "1e-7"),
+        ("1.25e-7", "1.25e-7"),
+        ("9e12", "9000000000000.0"),
+        ("1e13", "1e13"),
+        ("1.5e13", "1.5e13"),
+        ("1e30", "1e30"),
+        ("3.4e38", "3.4e38"),
+        ("0.5", "0.5"),
+        ("-3", "-3.0"),
+        ("16777216", "16777216.0"),
+        ("16777218", "16777218.0"),
+        ("1.2345678901234567", "1.2345679"),
+        ("9.999999e-7", "9.999999e-7"),
+        ("-1e-6", "-0.000001"),
+        ("-9.999999e-7", "-9.999999e-7"),
+        ("9.999999e12", "9999999000000.0"),
+        ("-1e13", "-1e13"),
+        ("-9.999999e12", "-9999999000000.0"),
+        ("3.4028235e38", "3.4028235e38"),
+        ("-3.4028235e38", "-3.4028235e38"),
+        ("1.1754944e-38", "1.1754944e-38"),
+        ("1e-40", "1e-40"),
+        ("1.4e-45", "1e-45"),
+        ("1.2345679", "1.2345679"),
+        ("1E+2", "100.0"),
+        ("2.5E+13", "2.5e13"),
+        ("1.5E-3", "0.0015"),
+        ("-7.25e-8", "-7.25e-8"),
+        ("123456.79", "123456.79"),
+        ("-1e-46", "-0.0"),
+        ("1e-46", "0.0"),
+        ("-1e-50", "-0.0"),
+    ];
 
-    /// Ordinary embedding magnitudes must not be dressed up in exponents: the plain
-    /// form is what a client wrote and what it expects to read.
+    /// The written text goes through the request's own number normalisation first,
+    /// which is what makes a written `-0` an indexed `0`.
     #[test]
-    fn ordinary_magnitudes_stay_in_plain_decimal() {
-        assert_eq!(format_component(0.5), "0.5");
-        assert_eq!(format_component(-1.25), "-1.25");
-        assert_eq!(format_component(1.0), "1");
-        assert_eq!(format_component(0.000_123), "0.000123");
-    }
-
-    /// `Display` never uses an exponent, and neither does the service. These exact
-    /// strings were read back from real DynamoDB on 2026-08-07 after sending
-    /// `3.4028235E+38` and `1E-40`, so matching them is measured parity rather than
-    /// a formatting preference.
-    #[test]
-    fn extreme_magnitudes_match_the_plain_form_the_service_returns() {
-        assert_eq!(
-            format_component(f32::MAX),
-            "340282350000000000000000000000000000000"
-        );
-        assert_eq!(
-            format_component(1e-40),
-            "0.0000000000000000000000000000000000000001"
-        );
-        assert!(
-            !format_component(f32::MAX).contains('E'),
-            "an exponent is never returned by the service"
-        );
+    fn a_rebuilt_vector_renders_each_component_as_the_service_does() {
+        for &(written, returned) in MEASURED_COMPONENT_TEXT {
+            let value: AttributeValue =
+                serde_json::from_value(serde_json::json!({"L": [{"N": written}]}))
+                    .expect("a list of one number");
+            let stored = vector_components(&value).expect("a valid vector");
+            assert_eq!(
+                vector_attribute(&stored),
+                AttributeValue::L(vec![AttributeValue::N(returned.to_owned())]),
+                "written as {written}"
+            );
+        }
     }
 
     /// A client writing more precision than an `f32` carries reads back the narrowed

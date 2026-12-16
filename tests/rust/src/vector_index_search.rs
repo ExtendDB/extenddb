@@ -566,9 +566,9 @@ async fn the_vector_attribute_is_returned_only_when_named() {
 ///
 /// The service's own validation is the evidence for the width: it rejects a
 /// component outside `[-3.4028235E38, 3.4028235E38]`, which is exactly `f32::MAX`,
-/// and names the expected type "32-bit floating point number". Reading the narrowed
-/// value back could not be measured directly, because `SearchVectors` is not served
-/// by the standard DynamoDB endpoint.
+/// and names the expected type "32-bit floating point number". A search of the
+/// service measured on 2026-12-16 returned `1.2345678901234567` as `1.2345679` and
+/// `0` as `0.0`.
 ///
 /// Both halves are asserted deliberately. Without the base-table half this would
 /// also pass against an implementation that had simply corrupted the item on write.
@@ -629,12 +629,12 @@ async fn the_index_narrows_a_vector_to_f32_but_the_item_keeps_its_own_precision(
         Some("0.12345679"),
         "the index must return the narrowed f32: {json}"
     );
-    // The exactly-representable component must not acquire a decimal point.
+    // An integral component reads back with one fraction digit, as on the service.
     assert_eq!(
         json.pointer("/SearchResults/0/Item/emb/L/1/N")
             .and_then(|v| v.as_str()),
-        Some("0"),
-        "an exact component must round-trip unchanged: {json}"
+        Some("0.0"),
+        "an integral component must read back as the service returns it: {json}"
     );
 
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
