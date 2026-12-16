@@ -63,7 +63,7 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
         }
         WhereExpr::Between(v, low, high) => match bare_key(v, keys) {
             _ if size_of_key(&[v, low, high], keys).is_some() => {
-                Role::KeyAndPath(size_of_key(&[v, low, high], keys).unwrap_or_default())
+                Role::PathAndKey(size_of_key(&[v, low, high], keys).unwrap_or_default())
             }
             Some(key) if is_value(low) && is_value(high) => {
                 if Some(key) == keys.sort {
@@ -91,7 +91,7 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
         WhereExpr::In(v, items) => {
             let operands: Vec<&Operand> = std::iter::once(v).chain(items).collect();
             if let Some(key) = size_of_key(&operands, keys) {
-                return Role::KeyAndPath(key);
+                return Role::PathAndKey(key);
             }
             if bare_key(v, keys).is_some() {
                 return Role::OnKey;
@@ -236,8 +236,23 @@ fn negation_role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
             Some(key) => Role::KeyAndPath(key),
             None => Role::Filter,
         }
+    } else if let Some(key) = negated_size_key(expr.without_nots().1, keys) {
+        // The NOT forms of `size(<key>) IN` and `BETWEEN` are a filter on the
+        // key too, as without the NOT (see [`size_of_key`]).
+        Role::PathAndKey(key)
     } else {
         other_role(expr, keys)
+    }
+}
+
+/// The key a `size(<key>)` names in an IN or BETWEEN.
+fn negated_size_key<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
+    match expr {
+        WhereExpr::Between(v, low, high) => size_of_key(&[v, low, high], keys),
+        WhereExpr::In(v, items) => {
+            size_of_key(&std::iter::once(v).chain(items).collect::<Vec<_>>(), keys)
+        }
+        _ => None,
     }
 }
 
