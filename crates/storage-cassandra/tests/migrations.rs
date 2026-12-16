@@ -1627,7 +1627,6 @@ async fn init_refuses_an_account_keyspace_at_simple_strategy_until_it_is_altered
     assert!(!admin.already_existed && !admin.from_env && admin.generated_password.is_some());
     assert_eq!(store.list_all_accounts().await.expect("list"), accounts);
     drop(drops);
-    helpers::flush_pending_drops(&session).await;
 }
 
 /// An `init` killed after its default account, before its admin user,
@@ -1773,7 +1772,6 @@ async fn init_finishes_a_catalog_stopped_before_its_admin_user() {
         "{refused}"
     );
     drop(drops);
-    helpers::flush_pending_drops(&session).await;
 }
 
 /// The stores that `CatalogMigrations::locked_stores` opens for the

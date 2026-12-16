@@ -71,18 +71,41 @@ fn invalid_argument_count(op: &str) -> String {
     )
 }
 
-/// The checks of the fields an entry holds: `Exists` beside a
-/// `ComparisonOperator`, or false beside a `Value`; neither a `Value` nor a
-/// `ComparisonOperator`; and a `ComparisonOperator` beside both a `Value` and
-/// an `AttributeValueList`, or beside neither when it takes values.
+/// The text of an entry with a `Value` and an `AttributeValueList`, up to the
+/// attribute name.
+pub const VALUE_AND_LIST: &str = "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: ";
+
+/// The text of an entry with an `AttributeValueList` and no
+/// `ComparisonOperator`, up to the attribute name.
+pub const LIST_WITHOUT_OPERATOR: &str = "One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: ";
+
+/// The checks of the fields an entry holds, in this order: `Exists` beside a
+/// `ComparisonOperator`; a `Value` beside an `AttributeValueList`; an
+/// `AttributeValueList` with no `ComparisonOperator`, beside `Exists` or not,
+/// whatever the types of its values; `Exists` false beside a `Value`; neither
+/// a `Value` nor a `ComparisonOperator`; and a `ComparisonOperator` beside
+/// neither when it takes values. The service checks the two
+/// `AttributeValueList` cases in this place (measured 2026-12-16 on `PutItem`,
+/// `UpdateItem` and `DeleteItem`). Here a value in the list that the request
+/// parser refuses (`{}`, a value with two types, an empty set; #2339) and a
+/// number that does not parse (#2177) get their own refusal first.
 fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(), DynamoDbError> {
-    if let Some(exists) = expected.exists {
-        if expected.comparison_operator.is_some() {
-            return Err(DynamoDbError::ValidationException(
-                "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together"
-                    .to_owned(),
-            ));
+    if expected.exists.is_some() && expected.comparison_operator.is_some() {
+        return Err(DynamoDbError::ValidationException(
+            "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together"
+                .to_owned(),
+        ));
+    }
+    match (&expected.attribute_value_list, &expected.value) {
+        (Some(_), Some(_)) => {
+            return Err(single_write(format!("{VALUE_AND_LIST}{attr_name}")));
         }
+        (Some(_), None) if expected.comparison_operator.is_none() => {
+            return Err(single_write(format!("{LIST_WITHOUT_OPERATOR}{attr_name}")));
+        }
+        _ => {}
+    }
+    if let Some(exists) = expected.exists {
         if !exists && expected.value.is_some() {
             return Err(DynamoDbError::ValidationException(
                 "One or more parameter values were invalid: Value cannot be used when Exists is set to false"
@@ -101,9 +124,6 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
         return Ok(());
     };
     match (&expected.attribute_value_list, &expected.value) {
-        (Some(_), Some(_)) => Err(single_write(format!(
-            "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: {attr_name}"
-        ))),
         (None, None) if !matches!(op_str, "NULL" | "NOT_NULL") => Err(single_write(format!(
             "One or more parameter values were invalid: Value or AttributeValueList must be used with ComparisonOperator: {op_str} for Attribute: {attr_name}"
         ))),
@@ -494,11 +514,53 @@ mod tests {
         }
     }
 
+    /// An `AttributeValueList` with no `ComparisonOperator` gets its own text
+    /// alone and beside `Exists`, whatever the types of its values, and the
+    /// text for both fields beside a `Value`, also with an empty list. Both
+    /// come ahead of the nesting check of the list's values (measured
+    /// 2026-12-16 on `PutItem`, `UpdateItem` and `DeleteItem`). The values the
+    /// request parser refuses (#2339) and a number that does not parse (#2177)
+    /// never reach this check.
+    #[test]
+    fn a_list_without_an_operator_gets_the_measured_text() {
+        const ONLY: &str = "1 validation error detected: One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: tested";
+        const BOTH: &str = "1 validation error detected: One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: tested";
+        let exists = |exists, tested| ExpectedAttributeValue {
+            exists: Some(exists),
+            ..tested
+        };
+        let list = |values| make_expected(None, Some(values), None);
+        let both = |values| make_expected(None, Some(values), Some(s("READY")));
+        let mut deep = s("leaf");
+        for _ in 0..33 {
+            deep = AttributeValue::M(std::collections::BTreeMap::from([("n".to_owned(), deep)]));
+        }
+        let rows = [
+            (list(vec![s("READY")]), ONLY),
+            (list(vec![]), ONLY),
+            (list(vec![s("READY"), n("1")]), ONLY),
+            (list(vec![deep.clone()]), ONLY),
+            (exists(true, list(vec![deep.clone()])), ONLY),
+            (exists(false, list(vec![s("READY")])), ONLY),
+            (both(vec![deep]), BOTH),
+            (both(vec![]), BOTH),
+            (exists(true, both(vec![s("READY")])), BOTH),
+            (exists(false, both(vec![s("READY")])), BOTH),
+        ];
+        for (tested, want) in rows {
+            let label = format!("{tested:?}");
+            assert_eq!(message(desugar_tested(tested)), want, "{label}");
+        }
+    }
+
     /// A field fault in `z` comes ahead of a value fault in `a`: a type the
     /// operator does not take, values of two types, an inverted `BETWEEN`
     /// range or a value beside `NOT_NULL` (measured 2026-12-14 on `PutItem`,
-    /// `UpdateItem` and `DeleteItem`). The `Exists` faults and the empty entry
-    /// get the texts of #1077.
+    /// `UpdateItem` and `DeleteItem`, and 2026-12-16 for an
+    /// `AttributeValueList` with no `ComparisonOperator`). `Exists` beside a
+    /// `ComparisonOperator` comes ahead of a `Value` beside an
+    /// `AttributeValueList` (2026-12-16). The `Exists` faults and the empty
+    /// entry get the texts of #1077.
     #[test]
     fn a_field_fault_comes_ahead_of_a_value_fault_in_another_entry() {
         const PREFIX: &str =
@@ -535,6 +597,17 @@ mod tests {
             (
                 make_expected(Some("EQ"), None, None),
                 format!("{PREFIX}Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z"),
+            ),
+            (
+                make_expected(None, Some(vec![s("x")]), None),
+                format!("{PREFIX}AttributeValueList can only be used with a ComparisonOperator for Attribute: z"),
+            ),
+            (
+                ExpectedAttributeValue {
+                    exists: Some(true),
+                    ..make_expected(Some("EQ"), Some(vec![s("x")]), Some(s("x")))
+                },
+                "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together".to_owned(),
             ),
         ];
         for a in &value_faults {
