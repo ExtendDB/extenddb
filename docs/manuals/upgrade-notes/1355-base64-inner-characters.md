@@ -3,8 +3,8 @@
 **What changed** (#1355). DynamoDB stores bytes for some `B` values that the standard base64 decoder refuses, such as a value with `=` or another character inside (measured 2026-11-21 and 2026-11-22). ExtendDB now reads such a value in the same way. This applies to an item, a key, an expression attribute value, a PartiQL parameter and a BatchWriteItem request. 1.1.0 refused each such value with `SerializationException`.
 
 - `Y=Q=` and `A=Q=` store the bytes FF F4, the value `//Q=`, and `=YQ=` stores FD 84, the value `/YQ=`.
-- Of the values that DynamoDB refuses, `A=B=` and `Y=R=` get `Invalid last non-pad Base64 character dectected`, and `Y=QA` and `Y!Q=` get no message. `YQ======` and `Y=======` now get no message too, where the entry for #1260 gives `Invalid last non-pad Base64 character dectected`.
-- A request that holds such a value and a `B` value or `BS` member without its full `=` padding, such as `Y=Q=` and `AA` in one item, gets the length text of the value without its padding, `Base64 encoded length is expected a multiple of 4 bytes but found: 2`, as on DynamoDB (measured 2026-12-15 and 2026-12-16).
+- Of the values that DynamoDB refuses, `A=B=` and `Y=R=` get `Invalid last non-pad Base64 character dectected`, and `Y=QA` and `Y!Q=` get no message.
+- A request can hold such a value beside a `B` value or `BS` member without its full `=` padding, such as `Y=Q=` beside `AA` in one item. That request gets the length text of the value without its padding, as on DynamoDB (measured 2026-12-15 and 2026-12-16). For `AA` the text is `Base64 encoded length is expected a multiple of 4 bytes but found: 2`.
 - When such a value repeats the bytes of another member of a `BS`, the duplicates text lists each member as the base64 of its bytes. `["Y=Q=", "//Q="]` gets `One or more parameter values were invalid: Input collection [//Q=, //Q=]of type BS contains duplicates.`
 - The echo of a BatchExecuteStatement or ExecuteTransaction list past its limit prints the `B` parameter `Y=Q=` as `java.nio.HeapByteBuffer[pos=0 lim=2 cap=2]`. 1.1.0 refused the list with `SerializationException`.
 
