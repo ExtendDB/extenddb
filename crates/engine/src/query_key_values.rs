@@ -161,12 +161,17 @@ pub fn validate_query_select(body: &Value) -> Result<(), DynamoDbError> {
 }
 
 /// `checked`, with a failed check replaced by the shape fault `body` holds, if
-/// any; see [`shape_fault_first`].
+/// any; see [`shape_fault_first`]. The members of `body` are read in one
+/// [`read_request`], as the handler reads the body (measured 2026-12-16:
+/// `Limit` 0 beside `:a` `{"B": "Y=Q="}` and `:b` `{"B": "AA"}` answers the
+/// length text of `AA`).
 fn shape_fault_ahead_of(
     body: &Value,
     checked: Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
-    checked.map_err(|check| shape_fault_first::<QueryInput>(&readable_for_shape_check(body), check))
+    checked.map_err(|check| {
+        read_request(|| shape_fault_first::<QueryInput>(&readable_for_shape_check(body), check))
+    })
 }
 
 /// When a request-time check has failed with `check`, the deserializer's
@@ -181,10 +186,7 @@ fn shape_fault_ahead_of(
 /// member `T` must have), and each `ExpressionAttributeValues` entry on its
 /// own. The answer is the first shape fault in the map's iteration order (see
 /// [`first_fault`]). Inside one member or entry, the deserializer stops at the
-/// first fault. The members are read in one [`read_request`], so the `B`
-/// texts of the body take one reading, as in the handler's deserialization
-/// (measured 2026-12-16: `Limit` 0 beside `:a` `{"B": "Y=Q="}` and `:b`
-/// `{"B": "AA"}` answers the length text of `AA`).
+/// first fault.
 ///
 /// These are not shape faults here:
 ///
@@ -231,42 +233,40 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
         one.insert(name.to_owned(), value);
         shape_fault::<T>(Value::Object(one))
     };
-    read_request(|| {
-        body.as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(name, _)| present(body, name))
-            .find_map(|(name, value)| match (name.as_str(), value) {
-                ("ConsistentRead" | "ScanIndexForward", Value::String(text))
-                    if BOOLEAN_TEXTS
+    body.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| present(body, name))
+        .find_map(|(name, value)| match (name.as_str(), value) {
+            ("ConsistentRead" | "ScanIndexForward", Value::String(text))
+                if BOOLEAN_TEXTS
+                    .iter()
+                    .any(|word| word.eq_ignore_ascii_case(text)) =>
+            {
+                None
+            }
+            ("Limit", Value::Number(_)) => None,
+            ("ExpressionAttributeNames", Value::Object(names)) => read(
+                name,
+                Value::Object(
+                    names
                         .iter()
-                        .any(|word| word.eq_ignore_ascii_case(text)) =>
-                {
-                    None
-                }
-                ("Limit", Value::Number(_)) => None,
-                ("ExpressionAttributeNames", Value::Object(names)) => read(
-                    name,
-                    Value::Object(
-                        names
-                            .iter()
-                            .filter(|(_, alias)| !alias.is_null())
-                            .map(|(key, alias)| (key.clone(), alias.clone()))
-                            .collect(),
-                    ),
+                        .filter(|(_, alias)| !alias.is_null())
+                        .map(|(key, alias)| (key.clone(), alias.clone()))
+                        .collect(),
                 ),
-                ("ExpressionAttributeValues", Value::Object(entries)) => {
-                    entries.iter().find_map(|(key, entry)| {
-                        read(
-                            name,
-                            Value::Object(Map::from_iter([(key.clone(), entry.clone())])),
-                        )
-                    })
-                }
-                _ => read(name, value.clone()),
-            })
-    })
-    .unwrap_or(check)
+            ),
+            ("ExpressionAttributeValues", Value::Object(entries)) => {
+                entries.iter().find_map(|(key, entry)| {
+                    read(
+                        name,
+                        Value::Object(Map::from_iter([(key.clone(), entry.clone())])),
+                    )
+                })
+            }
+            _ => read(name, value.clone()),
+        })
+        .unwrap_or(check)
 }
 
 /// The strings the service reads as a boolean, in any ASCII case: the first
