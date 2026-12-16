@@ -138,13 +138,14 @@ REPEATED_NAME = "The KeySchema contains multiple key attributes with the same na
 
 
 def refused(call) -> str:
-    """Run ``call``, which must be refused with a ValidationException; return
-    the message."""
+    """Run ``call``, which must be refused with HTTP 400 and a
+    ValidationException; return the message."""
     with pytest.raises(ClientError) as ei:
         call()
-    err = ei.value.response["Error"]
-    assert err["Code"] == "ValidationException", err
-    return err["Message"]
+    answer = ei.value.response
+    status = answer["ResponseMetadata"]["HTTPStatusCode"]
+    assert (status, answer["Error"]["Code"]) == (400, "ValidationException"), answer["Error"]
+    return answer["Error"]["Message"]
 
 
 def refused_create(client, table_name: str, **kwargs) -> str:
