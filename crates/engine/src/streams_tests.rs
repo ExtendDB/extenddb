@@ -412,7 +412,11 @@ fn an_edited_token_is_invalid_and_an_earlier_releases_token_is_expired() {
             format!("{}|1|{third}", stream.replace("/T/", "/U/")),
             "Invalid",
         ),
-        ("an empty stream ARN", format!("|1|{third}"), "Invalid"),
+        (
+            "an empty stream ARN, its checksum valid",
+            super::encode_shard_iterator("shardId-1", "AFTER_SEQUENCE_NUMBER", "42", 1000, ""),
+            "Invalid",
+        ),
         ("version 2", format!("{stream}|2|{third}"), "Invalid"),
         (
             "first 11 characters cut",
@@ -435,6 +439,13 @@ fn an_edited_token_is_invalid_and_an_earlier_releases_token_is_expired() {
         (
             "earlier, before the stream ARN",
             b64("shardId-1|T|42|1000"),
+            "Expired",
+        ),
+        // v0.1.14 issued the next iterator of a token without a stream ARN
+        // with an empty fifth field.
+        (
+            "earlier, an empty stream ARN",
+            b64("shardId-1|T|42|1000|"),
             "Expired",
         ),
     ];

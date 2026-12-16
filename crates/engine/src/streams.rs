@@ -408,11 +408,12 @@ pub const SHARD_ITERATOR_EXPIRED_MESSAGE: &str = extenddb_core::error::EXPIRED_I
 ///
 /// A token is three segments joined by `|`, the form the service answers
 /// (measured 2026-12-16, us-east-1): the stream ARN, the version `1`, and
-/// base64 of `shard_id|type|seq|created_at|<random value>` followed by a
-/// CRC-32 of the token up to that point. The random value makes each token
-/// differ from every other one, and the checksum refuses an edited token
-/// ([`decode_shard_iterator`]). The checksum has no key: the third segment
-/// is readable, and a client that computes the checksum can build a token.
+/// base64 of `shard_id|type|seq|created_at|<random value>` followed by the
+/// CRC-32 of the stream ARN, `|1|` and those fields. The random value makes
+/// each token differ from every other one, and the checksum refuses an edited
+/// token ([`decode_shard_iterator`]). The checksum has no key: the third
+/// segment is readable, and a client that computes the checksum can build a
+/// token.
 /// The stream ARN of such a token is still authorized, and its shard is read
 /// only as one of that stream's shards (`handle_get_records`).
 ///
