@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, CreateTableInput, DescribeStreamInput, DescribeTableInput,
     KeySchemaElement, KeyType, ScalarAttributeType, StreamDescription, StreamSpecification,
@@ -84,9 +85,20 @@ pub(crate) async fn put(
     pk: &str,
     view: StreamViewType,
 ) {
-    let key_info = engine.table_key_info(account, name).await.unwrap();
     let mut item = BTreeMap::new();
     item.insert("id".to_owned(), AttributeValue::S(pk.to_owned()));
+    put_item(engine, account, name, item, view).await;
+}
+
+/// Puts `item` on the table `name` with a `view` capture.
+async fn put_item(
+    engine: &CassandraEngine,
+    account: &str,
+    name: &str,
+    item: BTreeMap<String, AttributeValue>,
+    view: StreamViewType,
+) {
+    let key_info = engine.table_key_info(account, name).await.unwrap();
     let capture = StreamCapture {
         view_type: view,
         user_identity: None,
@@ -98,7 +110,7 @@ pub(crate) async fn put(
             item,
             false,
             None,
-            &Default::default(),
+            &ExpressionMaps::default(),
             Some(&capture),
         )
         .await
@@ -592,4 +604,101 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
         .await
         .unwrap();
     assert!(applied, "the write did not apply to the table that exists");
+}
+
+/// Puts `{"id": "p", "n": n}` with a `KEYS_ONLY` capture: every write puts a
+/// new value on one key, so its record lands on that key's shard index and
+/// records a change.
+async fn put_n(engine: &CassandraEngine, account: &str, name: &str, n: usize) {
+    let mut item = BTreeMap::new();
+    item.insert("id".to_owned(), AttributeValue::S("p".to_owned()));
+    item.insert("n".to_owned(), AttributeValue::N(n.to_string()));
+    put_item(engine, account, name, item, StreamViewType::KeysOnly).await;
+}
+
+/// A stream enabled again after a disable shares each shard partition with
+/// the earlier stream's rows, and those rows count against a read's LIMIT. A
+/// read of 16 from the start of the new shard returns 16 records when the
+/// shard holds them. With 10 earlier rows it returned 6, and
+/// `handle_get_records`, which ends a page at a short read, then answered
+/// pages of 6 and 94 where main answered one page of 100.
+#[tokio::test]
+async fn a_read_past_an_earlier_streams_rows_returns_the_records_it_asked_for() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = crate::helpers::unique_test_account();
+    crate::helpers::ensure_test_account(&engine, &account)
+        .await
+        .unwrap();
+    let name = "StreamReenableRead";
+    engine
+        .create_table(
+            &account,
+            CreateTableInput {
+                table_name: name.to_owned(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "id".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "id".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                stream_specification: Some(StreamSpecification {
+                    stream_enabled: true,
+                    stream_view_type: Some(StreamViewType::KeysOnly),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    activate(&engine).await;
+    for n in 0..10 {
+        put_n(&engine, &account, name, n).await;
+    }
+    set_stream(
+        &engine,
+        &account,
+        name,
+        serde_json::json!({"StreamEnabled": false}),
+    )
+    .await
+    .unwrap();
+    let new_arn = set_stream(
+        &engine,
+        &account,
+        name,
+        serde_json::json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}),
+    )
+    .await
+    .unwrap()
+    .latest_stream_arn
+    .unwrap();
+    for n in 10..110 {
+        put_n(&engine, &account, name, n).await;
+    }
+    let mut held = Vec::new();
+    for shard in describe_stream(&engine, &account, &new_arn).await.shards {
+        let n = read_all(&engine, &account, &new_arn, &shard.shard_id)
+            .await
+            .len();
+        if n > 0 {
+            held.push((shard.shard_id, n));
+        }
+    }
+    assert_eq!(held.len(), 1, "{held:?}");
+    let (shard, n) = &held[0];
+    assert_eq!(*n, 100);
+    let (records, last) = engine
+        .get_stream_records(&account, &new_arn, shard, None, 16)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 16);
+    assert_eq!(
+        last.as_deref(),
+        Some(records[15].dynamodb.sequence_number.as_str())
+    );
 }

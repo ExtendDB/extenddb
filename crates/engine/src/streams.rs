@@ -546,12 +546,12 @@ pub async fn handle_get_records(
     // page total (`records_in_page`). Storage is read in batches that double
     // from 16 records, each after the last record read, so a page of large
     // records reads 16 records, not `limit`. The loop ends at the page total,
-    // at `limit` records, or at a batch shorter than asked (the shard holds no
-    // more records now): at most six reads for `limit` 1000 (16, 32, 64, 128,
-    // 256 and 504). One more read follows a first batch that returns no record
-    // but a position: Cassandra skipped an earlier stream's rows up to it. The
-    // next iterator starts after the last record in the page, as it does
-    // after a page that `limit` ends.
+    // at `limit` records, or at a batch shorter than asked, which storage
+    // returns only when the shard has no more records to return now
+    // (`StreamEngine::get_stream_records`). Every other batch returns all it
+    // asked for, so `limit` 1000 takes at most six reads (16, 32, 64, 128,
+    // 256 and 504). The next iterator starts after the last record in the
+    // page, as it does after a page that `limit` ends.
     let mut records: Vec<StreamRecord> = Vec::new();
     let mut last_seq: Option<String> = None;
     let mut batch = 16_i64;
@@ -570,7 +570,6 @@ pub async fn handle_get_records(
             .await
             .map_err(storage_to_dynamo)?;
         let got = i64::try_from(more.len()).unwrap_or(want);
-        let skipped = got == 0 && more_last.is_some() && last_seq.is_none();
         records.extend(more);
         last_seq = more_last.or(last_seq);
         if let Some(kept) = records_in_page(&records) {
@@ -578,7 +577,7 @@ pub async fn handle_get_records(
             last_seq = records.last().map(|r| r.dynamodb.sequence_number.clone());
             break;
         }
-        if read + got >= limit || (got < want && !skipped) {
+        if got < want || read + got >= limit {
             break;
         }
         batch = batch.saturating_mul(2);
@@ -644,19 +643,20 @@ const GET_RECORDS_RECORD_BYTES: i64 = 436;
 /// records of one shard: five 389,131-byte items come in pages of 2, 2 and 1,
 /// three of 260,000 bytes in one page and three of 262,000 bytes in pages of 2
 /// and 1, 100 of 10,000 bytes in pages of 51 and 49, and 450 of 1,000 to 1,002
-/// bytes in pages of 365 and 85. These pages fit a total of 524,288 bytes with
-/// 435 to 438 bytes a record, and totals from 521,389 to 524,317 bytes with
-/// other counts a record. A `KEYS_ONLY` or `NEW_AND_OLD_IMAGES` record counts
-/// like a `NEW_IMAGE` one (the 389,131-byte row in each). A binary attribute
-/// counts its bytes: three 200,013-byte items with a binary value share a
-/// page, which their base64 text would not. In 5 of 63 reads (three
-/// positions, two of them read again) the service ended a first page earlier,
-/// at a point that the request does not show. A second read from the same
-/// position ended at the same record. Here a page is always the largest the
-/// total allows. Six REMOVE records of 200,013-byte items come in one page on
-/// the service, as here. The service ends pages of larger REMOVE records
-/// sooner, and gives a MODIFY record of two 389,131-byte items a page of its
-/// own, where here a MODIFY record counts its new item.
+/// bytes in pages of 365 and 85. The two constants are a fit to these pages:
+/// with 436 bytes a record they allow a total above 523,322 and up to 524,312
+/// bytes, and at 524,288 bytes a count from 435 to 438 bytes a record. A
+/// `KEYS_ONLY` or `NEW_AND_OLD_IMAGES` record counts like a `NEW_IMAGE` one
+/// (the 389,131-byte row in each). A binary attribute counts its bytes: three
+/// 200,013-byte items with a binary value share a page, which their base64
+/// text would not. The service sometimes ends a page before the total, at a
+/// point that the request does not show (5 of 63 measured reads). A second
+/// read from the same position ended at the same record. Here a page is
+/// always the largest that the total and `limit` allow. Six REMOVE records of
+/// 200,013-byte items come in one page on the service, as here. The service
+/// ends pages of larger REMOVE records sooner, and gives a MODIFY record of
+/// two 389,133-byte items a page of its own, where here a MODIFY record
+/// counts its new item.
 fn records_in_page(records: &[StreamRecord]) -> Option<usize> {
     let mut total = 0_i64;
     records

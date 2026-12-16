@@ -161,8 +161,10 @@ pub struct StreamCapture {
 GetRecords handler:
   1. Validate shard iterator
   2. Call storage.get_stream_records(shard_id, after_sequence, n) in batches
-     of 16, 32, 64 and more records, until limit records or about 512 KiB
-  3. End the page at the record that brings it to about 512 KiB (records_in_page)
+     of 16, 32, 64 and more records, until limit records, about 512 KiB, or
+     a batch shorter than asked (the shard has no more records to return now)
+  3. End the page at the record that brings it to about 512 KiB
+     (records_in_page: 524,288 bytes and 436 bytes a record, fitted to measured pages)
   4. Format response with records + next shard iterator
 ```
 
