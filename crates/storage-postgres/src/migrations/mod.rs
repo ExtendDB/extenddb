@@ -377,6 +377,10 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
                 ),
             ],
         },
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the PostgreSQL store reads the creation time of a user or role to the microsecond, \
+             as it stores it, so no aws:userid changes",
+        ),
         MigrationId::TableClassUpdates => Migration::Applies {
             kind: Kind::Breaking,
             convergent: true,
@@ -416,6 +420,7 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::AttributeNameEscape
         | MigrationId::UniqueAccessKeyIds
         | MigrationId::EscapeControlChars
+        | MigrationId::PrincipalCreationSeconds
         | MigrationId::TableClassUpdates => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
