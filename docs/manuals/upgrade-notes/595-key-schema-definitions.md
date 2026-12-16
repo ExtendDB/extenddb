@@ -7,7 +7,7 @@
 - A table key schema or an UpdateTable GSI `Create` whose HASH and RANGE elements name one attribute, in either order, gets `Both the Hash Key and the Range Key element in the KeySchema have the same name`. For the table key schema, 1.2.0 answered another text. For the GSI `Create`, it created the index.
 - A key with no definition gets a list of every key of the key schema and every definition, in DynamoDB's order. For CreateTable, 1.2.0 named only the first key with no definition and listed the definitions in request order. For an UpdateTable GSI `Create`, it listed every key and every definition in request order.
 
-These answers are for the default configuration, with `allow_multipart_table_keys` off. With the multi-part table key preview on, the HASH and RANGE sentence does not apply to a table key schema whose two elements name one attribute. With fewer definitions than keys, CreateTable refuses such a schema with `Invalid KeySchema: Some index key attribute have no definition`, where 1.2.0 accepted it.
+These answers are for the default configuration, with `allow_multipart_table_keys` off. The multi-part table key preview changes two of them. With it on, the HASH and RANGE sentence does not apply to a table key schema whose two elements name one attribute. With fewer definitions than keys, CreateTable refuses such a schema with `Invalid KeySchema: Some index key attribute have no definition`, where 1.2.0 accepted it.
 
 A request with more than one fault can get another error than from 1.2.0, in the order DynamoDB reports the faults. ImportTable checks its `TableCreationParameters` with the checks of CreateTable, so it gets the same answers. DynamoDB's answers to these ImportTable requests are not measured.
 
