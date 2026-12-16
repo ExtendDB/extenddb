@@ -22,6 +22,7 @@
 use extenddb_core::types::{AttributeValue, DistanceFunction, Item};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::vector_lifecycle::partition_value;
+use extenddb_storage::vector_score::score;
 use extenddb_storage::{
     BoxedFuture, VectorHit, VectorSearch, VectorSearchEngine, VectorSearchOutput,
     VectorSearchResult,
@@ -48,82 +49,6 @@ fn decode_vector(bytes: &[u8], dimensions: usize) -> Result<Vec<f32>, StorageErr
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect())
-}
-
-/// The Euclidean norm of a vector, in double precision.
-///
-/// Not the shared `vector_norm`, which returns an `f32` and is what the stored `nrm`
-/// column holds: squaring an `f32` component in `f32` overflows above about 1.8e19 and
-/// underflows below about 1e-22, both well inside the range of components validation
-/// accepts, so the stored norm is unusable for deciding whether a vector is zero.
-fn norm_f64(components: &[f32]) -> f64 {
-    components
-        .iter()
-        .map(|x| f64::from(*x) * f64::from(*x))
-        .sum::<f64>()
-        .sqrt()
-}
-
-/// The inner product of two vectors, in double precision.
-fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| f64::from(*x) * f64::from(*y))
-        .sum()
-}
-
-/// Score one candidate under the index's distance function.
-///
-/// Cosine and Euclidean are distances, so smaller is more similar; dot product is
-/// a similarity, so larger is. The caller must not compare scores across
-/// functions, which is why the output reports which one was used.
-///
-/// Every accumulation is `f64`, and that is a correctness requirement rather than
-/// precision hygiene. In `f32` these overflow for components validation accepts, and
-/// the result was a score that cannot be serialised at all: a Euclidean difference is
-/// doubled before squaring, so `1e19` against `-1e19` gave `inf`; a dot product of
-/// `2e19` gave `inf`; and cosine at `3.4e38` divided two overflowed values and gave
-/// `NaN`. `serde_json` renders both as `null`, so a client received `"Score": null` on
-/// a 200 response. Widened, the worst case in the whole domain is 4096 components at
-/// `f32::MAX` squared, which is 4.7e80 and finite, so no clamping is needed here: the
-/// values are simply correct. The PostgreSQL backend cannot do this, because the
-/// arithmetic happens inside pgvector, so it bounds the result in SQL instead.
-fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f64 {
-    match function {
-        DistanceFunction::Cosine => {
-            let query_norm = norm_f64(query);
-            let candidate_norm = norm_f64(candidate);
-            if query_norm == 0.0 || candidate_norm == 0.0 {
-                // Undefined angle. Reported as maximally distant rather than as
-                // an error, matching how a zero vector is treated elsewhere.
-                //
-                // Genuinely zero, not merely small: the norms above are computed in
-                // f64 for exactly this decision. With an f32 norm a vector of 1e-30
-                // components read as zero, so every row scored 1.0 and the search
-                // silently returned a ranking it had not computed.
-                return 1.0;
-            }
-            // Clamped because the quotient can exceed 1 by a float epsilon when the
-            // vectors are identical, which made an exact self-match report a
-            // NEGATIVE distance (-1.19e-07 was measured against a stored item's own
-            // vector). Cosine distance has domain [0, 2], so a consumer that
-            // clamps, or takes a square root of the score, sees a value the metric
-            // cannot produce. The service returned +1.49e-08 for the same query.
-            let similarity =
-                (dot_f64(query, candidate) / (query_norm * candidate_norm)).clamp(-1.0, 1.0);
-            1.0 - similarity
-        }
-        DistanceFunction::Euclidean => query
-            .iter()
-            .zip(candidate)
-            .map(|(x, y)| {
-                let d = f64::from(*x) - f64::from(*y);
-                d * d
-            })
-            .sum::<f64>()
-            .sqrt(),
-        DistanceFunction::DotProduct => dot_f64(query, candidate),
-    }
 }
 
 /// Keeps the best `k` seen so far, ordered by the index's distance function.
@@ -248,7 +173,7 @@ impl VectorSearchEngine for SqliteEngine {
             let vec_table = vector_table_name(&table_id, &index_id);
             // `nrm` is deliberately not selected. The stored norm is an f32 and cannot
             // be trusted for either the zero test or the cosine denominator, so the
-            // scorer recomputes both sides in f64 from the vector it already decoded.
+            // scorer recomputes both sides from the vector it already decoded.
             // The column stays because dropping it would need a data migration for
             // no benefit; see the reasoning on `create_vector_data_table`.
             let sql = format!("SELECT vec, item_data FROM {vec_table} WHERE part = ?");
@@ -360,7 +285,7 @@ mod tests {
                 s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 v.push(((s >> 33) as f32 / u32::MAX as f32) - 0.5);
             }
-            if norm_f64(&v) == 0.0 {
+            if extenddb_storage::vector_score::norm(&v) == 0.0 {
                 continue;
             }
             let d = score(DistanceFunction::Cosine, &v, &v);
@@ -379,12 +304,12 @@ mod tests {
     /// so a caller cannot understate them, and the clamp is exercised by the self-match
     /// property above instead.
     ///
-    /// These are the magnitudes at which single-precision accumulation broke, measured
-    /// before the widening: `1e19` against `-1e19` gave `inf` under Euclidean, because
-    /// the difference is doubled before squaring; `2e19` gave `inf` under dot product;
-    /// and `3.4e38` gave `NaN` under cosine, dividing two overflowed values. Each
-    /// reached a client as `"Score": null` on a 200 response, because that is how
-    /// `serde_json` renders a non-finite double.
+    /// These are the magnitudes at which single-precision accumulation overflows:
+    /// `1e19` against `-1e19` gives `inf` under Euclidean, because the difference is
+    /// doubled before squaring; `2e19` gives `inf` under dot product; and `3.4e38` gives
+    /// `NaN` under cosine, dividing two overflowed values. Unbounded, each reached a
+    /// client as `"Score": null` on a 200 response, because that is how `serde_json`
+    /// renders a non-finite double.
     ///
     /// The JSON rendering is asserted rather than only `is_finite`, because null is what
     /// the client actually saw and it is what a regression would reintroduce.

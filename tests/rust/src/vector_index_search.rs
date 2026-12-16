@@ -1454,11 +1454,9 @@ async fn a_tiny_query_vector_still_scores_every_hit_as_a_number() {
     );
     assert!(
         (score_of("orthogonal") - 1.0).abs() < 1e-6,
-        "and orthogonal to it is exactly 1.0 on both backends: by the metric on \
-         SQLite, which computes in f64, and by the NaN substitute on PostgreSQL, \
-         where pgvector's own f32 norm underflows and the operator divides zero by \
-         zero. Either way not by the zero-vector guard, which cannot fire because \
-         the query norm is computed in f64: got {}",
+        "and orthogonal to it is exactly 1.0 on both backends: the shared scorer \
+         computes a cosine whose f32 norms underflow in f64. Not by the zero-vector \
+         guard, which cannot fire because the query norm is computed in f64: got {}",
         score_of("orthogonal")
     );
 

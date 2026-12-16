@@ -1,0 +1,5 @@
+### SearchVectors computes each score in single precision
+
+**What changed** (fixes #1952). `SearchVectors` computed each `Score` in double precision from the stored 32-bit components. It now computes the score in 32-bit arithmetic, as Amazon DynamoDB does, and returns the 32-bit result. Most scores change in their last digits: for example, a cosine distance of `0.3999999904632572` is now `0.3999999761581421`. A Euclidean distance or dot product past the 32-bit range is now `3.4028234663852886e38` with its sign, as the service answers. The PostgreSQL backend returned `1e308` there, and the SQLite backend the true distance. On PostgreSQL, the score of each hit now comes from the stored vector and not from pgvector, and the hits are sorted by that score.
+
+**Who is affected.** A client that compares `Score` values with values that an earlier release returned, or that stores them. Two hits whose scores differ by less than one unit in the last place of a 32-bit float can change order. No catalog migration or configuration change is required.

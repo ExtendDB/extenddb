@@ -1,0 +1,180 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""The ``Score`` that SearchVectors returns for each hit.
+
+A vector index holds each component as a 32-bit float, and the service
+computes every score in 32-bit arithmetic from those components. Each score
+is a value a 32-bit float holds. Small terms next to a large one are lost
+where 32-bit arithmetic loses them: ``16777216 + 1`` is ``16777216``.
+
+Measured against the live service in us-east-1 on 2026-12-16, each search
+six times with the same scores every time. The table has five vector
+indexes: three over a 3-component attribute (COSINE, EUCLIDEAN and
+DOT_PRODUCT), one DOT_PRODUCT index over 8 components and one over 16.
+
+The module skips when the target backend does not support vector indexes,
+unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from search_vectors_wire import post_vector_table, signed_post, table_name, wait_active
+
+# Vector index name: its attribute, dimensions and distance function.
+INDEXES = {
+    "cos": ("e3", 3, "COSINE"),
+    "euc": ("e3", 3, "EUCLIDEAN"),
+    "dot": ("e3", 3, "DOT_PRODUCT"),
+    "dot8": ("e8", 8, "DOT_PRODUCT"),
+    "dot16": ("e16", 16, "DOT_PRODUCT"),
+}
+
+ONE = ("1",)
+QUERIES = {
+    ("e3", "q1"): ("1", "0", "0"),
+    ("e3", "q2"): ("0.8481807", "0.09142601", "0.03454507"),
+    ("e8", "q1"): ONE * 8,
+    ("e8", "q2"): ("0.61655676", "6.3940125", "-128.30125", "0.50943", "0.6129312", "1.0737138",
+                   "-3.0351222", "-0.3223305"),
+    ("e16", "q1"): ONE * 16,
+    ("e16", "q2"): ("-0.014060558", "0.012873203", "-0.31896824", "0.061614726", "-0.011793949",
+                    "0.10895744", "43.93184", "-11.493029", "2.084863", "326.8246",
+                    "-0.044758543", "7.450659", "-0.15226692", "0.2788494", "0.16116141",
+                    "0.03168161"),
+}
+
+BIG = "16777216"
+ITEMS = {
+    "e3-mix": ("e3", ("0.6", "0.8", "0")),
+    "e3-precise": ("e3", ("0.1", "16777217", "1.000000059604644775390625")),
+    "e3-f0": ("e3", ("1.471196", "-0.41558674", "-24.483309")),
+    "e3-f5": ("e3", ("-1.0935564", "0.28984824", "-1.3993598")),
+    "e3-f6": ("e3", ("-584.3836", "0.54127634", "-0.4958302")),
+    "e3-f9": ("e3", ("0.44558495", "0.66305685", "-0.7627239")),
+    "e8-eight": ("e8", (BIG,) + ONE * 7),
+    "e8-big2": ("e8", ONE * 2 + (BIG,) + ONE * 5),
+    "e8-s0": ("e8", ("2", "3", "2", "1", BIG, "3", "1", "1")),
+    "e8-f0": ("e8", ("0.107513435", "319.0439", "536.5244", "803.3748", "0.007522432",
+                     "-934.63635", "0.014708579", "0.4617089")),
+    "e8-f1": ("e8", ("0.40608194", "-658.39886", "0.0048232106", "720.6691", "115.857765",
+                     "1.1328499", "53.303967", "-21.005705")),
+    "e16-sixteen": ("e16", (BIG,) + ONE * 15),
+    "e16-big9": ("e16", ONE * 9 + (BIG,) + ONE * 6),
+    "e16-s2": ("e16", ("0", "0", "2", "0", "2", "0", "3", "3", "0", "3", "2", "2", "1", "3", BIG,
+                       "2")),
+    "e16-s5": ("e16", ("1", "1", BIG, "1", "0", "1", "0", "2", "2", "2", "0", "0", "3", "3", "2",
+                       "1")),
+    "e16-f7": ("e16", ("439.39343", "0.7931074", "0.45655146", "-0.21850893", "-25.24469",
+                       "0.042212192", "0.020721292", "0.59023577", "-353.91284", "-11.858496",
+                       "-0.0018257974", "-0.56486744", "0.31830904", "27.947958", "0.0011216365",
+                       "70.874176")),
+}
+
+# Index, query, item, and the score the service returns.
+ROWS = [
+    ("cos", "q1", "e3-mix", 0.3999999761581421),
+    ("cos", "q1", "e3-precise", 1.0),
+    ("cos", "q1", "e3-f0", 0.9400270581245422),
+    ("cos", "q1", "e3-f9", 0.5965760946273804),
+    ("cos", "q2", "e3-f5", 1.6179323196411133),
+    ("euc", "q1", "e3-mix", 0.8944271802902222),
+    ("euc", "q1", "e3-precise", 16777216.0),
+    ("euc", "q1", "e3-f6", 585.384033203125),  # account-ids: not an account ID
+    ("euc", "q1", "e3-f9", 1.1527221202850342),
+    ("euc", "q2", "e3-precise", 16777216.0),
+    ("euc", "q2", "e3-f0", 24.531007766723633),
+    ("dot", "q2", "e3-mix", 0.5820492506027222),
+    ("dot", "q2", "e3-precise", 1533874.0),
+    ("dot", "q2", "e3-f9", 0.4122088551521301),
+    ("dot8", "q1", "e8-eight", 16777222.0),
+    ("dot8", "q1", "e8-s0", 16777228.0),
+    ("dot8", "q1", "e8-f1", 211.9700927734375),
+    ("dot8", "q2", "e8-big2", -2152537856.0),
+    ("dot8", "q2", "e8-f0", -67391.1796875),
+    ("dot16", "q1", "e16-sixteen", 16777230.0),
+    ("dot16", "q1", "e16-s2", 16777240.0),
+    ("dot16", "q1", "e16-s5", 16777236.0),
+    ("dot16", "q2", "e16-big9", 5483206656.0),
+    ("dot16", "q2", "e16-f7", -4619.62353515625),
+]
+
+
+def _search(table: str, index: str, query: str) -> dict[str, float]:
+    attribute = INDEXES[index][0]
+    resp = signed_post(
+        "SearchVectors",
+        {
+            "TableName": table,
+            "IndexName": index,
+            "SearchVector": [{"N": n} for n in QUERIES[(attribute, query)]],
+            "TopK": 20,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return {hit["Item"]["pk"]["S"]: hit["Score"] for hit in resp.json()["SearchResults"]}
+
+
+@pytest.fixture(scope="module")
+def scores(dynamodb_client):
+    """The score of each item under each index and query, once every index
+    serves every item written to its attribute. The table is deleted
+    afterwards through the SDK client."""
+    name = table_name()
+    post_vector_table(
+        name,
+        {
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [
+                {
+                    "IndexName": index,
+                    "VectorAttribute": {"AttributeName": attribute},
+                    "Dimensions": dimensions,
+                    "DistanceFunction": function,
+                    "Projection": {"ProjectionType": "ALL"},
+                }
+                for index, (attribute, dimensions, function) in INDEXES.items()
+            ],
+        },
+    )
+    try:
+        wait_active(name)
+        for pk, (attribute, vector) in ITEMS.items():
+            item = {"pk": {"S": pk}, attribute: {"L": [{"N": n} for n in vector]}}
+            put = signed_post("PutItem", {"TableName": name, "Item": item})
+            assert put.status_code == 200, put.text
+        expected = {
+            index: sum(1 for attribute, _ in ITEMS.values() if attribute == spec[0])
+            for index, spec in INDEXES.items()
+        }
+        # A vector index can take its writes after PutItem returns.
+        deadline = time.monotonic() + 120
+        while True:
+            served = {index: len(_search(name, index, "q1")) for index in INDEXES}
+            if served == expected or time.monotonic() > deadline:
+                break
+            time.sleep(1)
+        assert served == expected, served
+        yield {
+            (index, query): _search(name, index, query)
+            for index in INDEXES
+            for query in ("q1", "q2")
+        }
+    finally:
+        try:
+            dynamodb_client.delete_table(TableName=name)
+        except dynamodb_client.exceptions.ResourceNotFoundException:
+            pass
+
+
+@pytest.mark.parametrize(
+    ("index", "query", "pk", "score"), ROWS, ids=[f"{r[0]}-{r[1]}-{r[2]}" for r in ROWS]
+)
+def test_a_score_is_the_single_precision_result(scores, index, query, pk, score):
+    assert scores[(index, query)][pk] == score, scores[(index, query)]
