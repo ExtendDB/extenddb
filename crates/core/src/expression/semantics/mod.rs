@@ -40,6 +40,10 @@
 //! - operands of a comparison, `BETWEEN`, or `IN` are walked first; a
 //!   function in operand position must be `size`, and `size` in condition
 //!   position is refused (`attribute_exists(pk) = :v`, `size(pk)`);
+//! - an `IN`: after its operands, at most 100 of them, counted as written
+//!   (measured 2026-12-15: 101 operands are refused with the count, after an
+//!   undefined name before the list and an undefined value in it, and before
+//!   an undefined name after it);
 //! - a function call: after its operands, the name must be one of the six
 //!   condition functions as written (`ATTRIBUTE_EXISTS(pk)` is refused),
 //!   `if_not_exists` and `list_append` are refused by name, the operand count
@@ -141,6 +145,7 @@ mod reserved_tests;
 mod tests;
 mod update_rules;
 
+pub(crate) use condition_rules::check_call_operands;
 pub use condition_rules::validate_condition_semantics;
 pub(crate) use refs::check_path_refs;
 pub use update_rules::validate_update_semantics;
