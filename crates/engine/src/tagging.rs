@@ -5,10 +5,11 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
-    ListTagsOfResourceInput, ListTagsOfResourceOutput, TableStatus, TagResourceInput,
-    UntagResourceInput,
+    DescribeStreamInput, ListTagsOfResourceInput, ListTagsOfResourceOutput, TableStatus,
+    TagResourceInput, UntagResourceInput,
 };
 use extenddb_core::validation::{validate_folded_tag_prefix, validate_tag_keys, validate_tags};
+use extenddb_storage::error::StorageError;
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -101,20 +102,26 @@ enum WhileDeleting {
 /// (measured 2026-11-20, five runs). ExtendDB keeps the first answers for the
 /// whole window. On the table's stream ARN both writes are served in the same
 /// window (measured 2026-10-26), so `resource` decides: a stream's tags belong
-/// to the stream, which stays describable after its table is deleted. That
-/// holds for the table's latest stream only. Any other label is
-/// `ResourceNotFoundException`, the service's answer for a label that names no
-/// stream (measured 2026-11-20 on a `DELETING` table). The key info carries no
+/// to the stream, which stays describable after its table is deleted.
+/// ExtendDB serves any stream `DescribeStream` resolves. On the stream of a
+/// deleted table of the name the service served `ListTagsOfResource`,
+/// `UntagResource` and a `TagResource` of a tag the stream held. On an
+/// earlier stream of the table it served `ListTagsOfResource` and
+/// `TagResource`, and an `UntagResource` sent 0.1 s after that tag change
+/// answered `LimitExceededException` (measured 2026-12-09). A label that
+/// names no stream is `ResourceNotFoundException` (measured 2026-11-20 on a
+/// `DELETING` table). The key info carries no
 /// status, and the data plane reads a `DELETING` table as found on PostgreSQL
 /// and SQLite, so the status is read from the catalog
 /// (`table_lifecycle::read_table_description`). A failed read answers as the
-/// key-info read below would: a missing table names the ARN, and any other
-/// error is a fault.
+/// key-info read below would: a missing table names a table ARN, a stream
+/// ARN is served while `DescribeStream` resolves it, and any other error is a
+/// fault.
 ///
-/// Returns whether the table is `DELETING` and the request is served: the
-/// key-info read reports a `DELETING` row as not found on MongoDB and
-/// Cassandra, so such a request skips it and every backend answers the window
-/// the same way.
+/// Returns whether the table is `DELETING` and the request is served, or the
+/// table is gone and `DescribeStream` resolves its stream ARN: the key-info
+/// read reports a `DELETING` row as not found on MongoDB and Cassandra, so
+/// such a request skips it and every backend answers the window the same way.
 async fn refuse_while_deleting(
     table_name: &str,
     arn: &str,
@@ -122,18 +129,20 @@ async fn refuse_while_deleting(
     ctx: &OperationContext,
     while_deleting: WhileDeleting,
 ) -> Result<bool, DynamoDbError> {
-    let desc = crate::table_lifecycle::read_table_description(table_name, ctx)
-        .await
-        .map_err(|e| arn_storage_error(e, arn))?;
+    let desc = match crate::table_lifecycle::read_table_description(table_name, ctx).await {
+        Ok(desc) => desc,
+        Err(StorageError::TableNotFound(_)) if tag_subresource_is_stream(resource) => {
+            describable_stream(arn, ctx).await?;
+            return Ok(true);
+        }
+        Err(e) => return Err(arn_storage_error(e, arn)),
+    };
     if desc.table_status != TableStatus::Deleting {
         return Ok(false);
     }
     if tag_subresource_is_stream(resource) {
         if desc.latest_stream_arn.as_deref() != Some(arn) {
-            return Err(arn_storage_error(
-                extenddb_storage::error::StorageError::TableNotFound(table_name.to_owned()),
-                arn,
-            ));
+            describable_stream(arn, ctx).await?;
         }
     } else if while_deleting == WhileDeleting::Refuse {
         return Err(crate::create_table::table_being_deleted(table_name));
@@ -141,7 +150,33 @@ async fn refuse_while_deleting(
     Ok(true)
 }
 
-/// Validate that the ARN refers to an existing table owned by the caller.
+/// Answer a stream ARN that is not its table's latest stream, or whose table
+/// is gone. A stream keeps its tags for as long as it stays describable, also
+/// after its table is deleted, as on the service (measured 2026-12-04).
+async fn describable_stream(arn: &str, ctx: &OperationContext) -> Result<(), DynamoDbError> {
+    ctx.storage
+        .describe_stream(
+            &ctx.account_id,
+            &DescribeStreamInput {
+                stream_arn: arn.to_owned(),
+                limit: Some(1),
+                exclusive_start_shard_id: None,
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| match e {
+            // A stream ARN that does not parse names no stream either.
+            StorageError::Validation(m) => arn_storage_error(StorageError::TableNotFound(m), arn),
+            other => arn_storage_error(other, arn),
+        })
+}
+
+/// Validate that the ARN names a resource of the caller's: an existing table,
+/// a stream ARN under an existing table, or a stream that `DescribeStream`
+/// resolves after its table is deleted. Under an existing table that is not
+/// `DELETING` the stream label is not checked, where the service answers
+/// `ResourceNotFoundException` for a label the table never had (#452).
 ///
 /// The error classes and messages below match `DynamoDB`, verified against the
 /// service:
@@ -156,10 +191,11 @@ async fn refuse_while_deleting(
 /// | Account differs from the caller's | `AccessDeniedException` |
 /// | Table ARN with a different partition, service, or region | `ValidationException` (invalid `TableArn`) |
 /// | Stream ARN with a different partition, service, or region | `ValidationException` (`Invalid StreamArn`) |
-/// | Table does not exist | `ResourceNotFoundException` |
+/// | Table ARN of a table that does not exist | `ResourceNotFoundException` |
+/// | Stream ARN whose table does not exist and that `DescribeStream` does not resolve | `ResourceNotFoundException` |
 /// | Table is `DELETING`, for `TagResource` and `UntagResource` on the table ARN (`while_deleting` is `Refuse`) | `ResourceInUseException` (`Table is being deleted`) |
-/// | Table is `DELETING`, for `ListTagsOfResource` and for the table's latest stream ARN | served |
-/// | Table is `DELETING`, for a stream ARN whose label is not the table's latest stream | `ResourceNotFoundException` |
+/// | Table is `DELETING`, for `ListTagsOfResource` and for a stream ARN that `DescribeStream` resolves | served |
+/// | Table is `DELETING`, for a stream ARN that `DescribeStream` does not resolve | `ResourceNotFoundException` |
 ///
 /// Account is checked before the partition, service, and region, matching the
 /// service: a cross-account ARN is denied without revealing whether its other
@@ -254,7 +290,9 @@ fn validate_arn_shape_and_account<'a>(
 }
 
 /// Second half of [`validate_resource_arn`]: the partition, service and region,
-/// then the table's existence. `fields` is the first half's parse of `arn`.
+/// then the table's existence, and for a stream ARN whose table is missing,
+/// whether `DescribeStream` resolves the stream. `fields` is the first half's
+/// parse of `arn`.
 /// `while_deleting` gives the answer for a `DELETING` table.
 async fn validate_arn_region_and_table(
     fields: extenddb_core::arn::ArnFields<'_>,
@@ -273,12 +311,17 @@ async fn validate_arn_region_and_table(
         return Ok(());
     }
     // Verify the table exists via table_key_info (lightweight check).
-    ctx.storage
+    match ctx
+        .storage
         .table_key_info(&ctx.account_id, table_name)
         .await
-        .map_err(|e| arn_storage_error(e, arn))?;
-
-    Ok(())
+    {
+        Ok(_) => Ok(()),
+        Err(StorageError::TableNotFound(_)) if tag_subresource_is_stream(fields.resource) => {
+            describable_stream(arn, ctx).await
+        }
+        Err(e) => Err(arn_storage_error(e, arn)),
+    }
 }
 
 /// Report a storage error from the table lookup behind a resource ARN: a

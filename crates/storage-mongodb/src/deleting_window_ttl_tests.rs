@@ -183,8 +183,10 @@ async fn a_ttl_index_build_refuses_a_deleting_document_only() {
 /// this backend, so the answers below depend on the handlers reading the
 /// status first. The tag rows match the service: for the table ARN its first
 /// answers after `DeleteTable` returns (measured 2026-10-25), for the stream
-/// ARN its answers in the window (measured 2026-10-26), and for a stream label
-/// that names no stream its `ResourceNotFoundException` (measured 2026-11-20).
+/// ARN its answers in the window (measured 2026-10-26), for the stream of a
+/// deleted table of the name its answers in the window (measured 2026-12-09,
+/// with a `TagResource` of a tag the stream held), and for a stream label that names no stream its `ResourceNotFoundException`
+/// (measured 2026-11-20).
 /// The `DescribeTimeToLive` rows for `DELETING` and `CREATING` match it too.
 /// The enable runs after the data collection is dropped, as the delete call
 /// drops it before it removes the document, and leaves no collection behind.
@@ -193,7 +195,15 @@ async fn engine_tag_and_ttl_handlers_during_the_window() {
     let Some(f) = Fixture::new().await else {
         return;
     };
+    // A deleted table of the name, whose stream stays describable.
+    let earlier = f.open_window_with_stream().await;
+    f.set_status("ACTIVE").await;
+    f.engine
+        .delete_table(ACCOUNT, delete_input())
+        .await
+        .expect("delete the earlier table");
     let stream_arn = f.open_window_with_stream().await;
+    assert_ne!(earlier, stream_arn, "precondition: two streams");
     let ctx = extenddb_engine::OperationContext {
         storage: Arc::new(f.engine.clone()),
         backup: Arc::new(extenddb_engine::BackupRuntime::new(1)),
@@ -266,6 +276,24 @@ async fn engine_tag_and_ttl_handlers_during_the_window() {
     )
     .await
     .expect("UntagResource on the stream ARN is served");
+
+    extenddb_engine::handle_tag_resource(
+        json!({"ResourceArn": earlier, "Tags": [{"Key": "ek", "Value": "ev"}]}),
+        &ctx,
+    )
+    .await
+    .expect("TagResource on the earlier stream ARN is served");
+    let listed =
+        extenddb_engine::handle_list_tags_of_resource(json!({"ResourceArn": earlier}), &ctx)
+            .await
+            .expect("ListTagsOfResource on the earlier stream ARN is served");
+    assert_eq!(listed["Tags"], json!([{"Key": "ek", "Value": "ev"}]));
+    extenddb_engine::handle_untag_resource(
+        json!({"ResourceArn": earlier, "TagKeys": ["ek"]}),
+        &ctx,
+    )
+    .await
+    .expect("UntagResource on the earlier stream ARN is served");
 
     let tag = extenddb_engine::handle_tag_resource(
         json!({"ResourceArn": made_up, "Tags": [{"Key": "fk", "Value": "fv"}]}),

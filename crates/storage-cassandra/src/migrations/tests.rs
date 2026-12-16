@@ -103,6 +103,24 @@ fn the_baselines_write_no_setting_except_deleting_the_marker() {
 }
 
 #[test]
+fn migration_14_creates_deleted_table_streams_in_the_catalog_and_runs_again() {
+    let migration = migration(MigrationId::DeletedTableStreams);
+    assert_eq!(migration.store_kinds(), [StoreKind::Catalog]);
+    let Body::File { text, .. } = &migration.bodies()[0].body else {
+        panic!("migration 14's body is a file");
+    };
+    let statements = super::cql::statements("ks", "0014", text).expect("qualified");
+    let texts: Vec<&str> = statements.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].starts_with("CREATE TABLE IF NOT EXISTS ks.deleted_table_streams"));
+    assert!(texts[0].contains("PRIMARY KEY ((account_id), table_name, table_id)"));
+    assert_eq!(
+        texts[1],
+        "CREATE INDEX IF NOT EXISTS ON ks.deleted_table_streams (table_id)"
+    );
+}
+
+#[test]
 fn the_baselines_record_every_legacy_file() {
     // A release before 0.1.15 runs no legacy file once every version it knows is
     // recorded in its ledger.

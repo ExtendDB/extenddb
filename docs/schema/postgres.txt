@@ -8,6 +8,7 @@ table backup_index
 table backup_items
 table backup_maintenance
 table backups
+table deleted_table_streams
 table extenddb_migrations
 table iam_group_members
 table iam_groups
@@ -95,6 +96,13 @@ column backups.provisioned_throughput: jsonb
 column backups.stream_specification: jsonb
 column backups.created_at: timestamp with time zone NOT NULL DEFAULT now()
 column backups.vector_indexes: jsonb
+column deleted_table_streams.table_id: text NOT NULL
+column deleted_table_streams.account_id: text NOT NULL
+column deleted_table_streams.table_name: text NOT NULL
+column deleted_table_streams.stream_label: text NOT NULL
+column deleted_table_streams.stream_specification: jsonb
+column deleted_table_streams.key_schema: jsonb NOT NULL
+column deleted_table_streams.deleted_at: timestamp with time zone NOT NULL DEFAULT now()
 column extenddb_migrations.id: integer NOT NULL
 column extenddb_migrations.name: text NOT NULL
 column extenddb_migrations.kind: text NOT NULL
@@ -245,6 +253,7 @@ index backup_definitions_pkey: CREATE UNIQUE INDEX backup_definitions_pkey ON pu
 index backup_index_pkey: CREATE UNIQUE INDEX backup_index_pkey ON public.backup_index USING btree (account_id, backup_id)
 index backup_maintenance_pkey: CREATE UNIQUE INDEX backup_maintenance_pkey ON public.backup_maintenance USING btree (singleton)
 index backups_pkey: CREATE UNIQUE INDEX backups_pkey ON public.backups USING btree (backup_arn)
+index deleted_table_streams_pkey: CREATE UNIQUE INDEX deleted_table_streams_pkey ON public.deleted_table_streams USING btree (table_id)
 index extenddb_migrations_pkey: CREATE UNIQUE INDEX extenddb_migrations_pkey ON public.extenddb_migrations USING btree (id)
 index iam_group_members_pkey: CREATE UNIQUE INDEX iam_group_members_pkey ON public.iam_group_members USING btree (account_id, group_name, user_name)
 index iam_groups_group_arn_key: CREATE UNIQUE INDEX iam_groups_group_arn_key ON public.iam_groups USING btree (group_arn)
@@ -265,6 +274,7 @@ index idx_backup_index_backup_id: CREATE UNIQUE INDEX idx_backup_index_backup_id
 index idx_backup_index_store_status: CREATE INDEX idx_backup_index_store_status ON public.backup_index USING btree (store_kind, store_root, store_id, status)
 index idx_backup_items_arn: CREATE INDEX idx_backup_items_arn ON public.backup_items USING btree (backup_arn)
 index idx_backups_table: CREATE INDEX idx_backups_table ON public.backups USING btree (account_id, table_name)
+index idx_deleted_table_streams_name: CREATE INDEX idx_deleted_table_streams_name ON public.deleted_table_streams USING btree (account_id, table_name)
 index idx_idempotency_tokens_created: CREATE INDEX idx_idempotency_tokens_created ON public.idempotency_tokens USING btree (created_at)
 index idx_login_attempts_principal_time: CREATE INDEX idx_login_attempts_principal_time ON public.login_attempts USING btree (principal, attempted_at DESC)
 index idx_login_attempts_source_ip_time: CREATE INDEX idx_login_attempts_source_ip_time ON public.login_attempts USING btree (source_ip, attempted_at DESC) WHERE (source_ip IS NOT NULL)
@@ -297,6 +307,7 @@ constraint backup_items.backup_items_backup_arn_fkey: FOREIGN KEY (backup_arn) R
 constraint backup_maintenance.backup_maintenance_pkey: PRIMARY KEY (singleton)
 constraint backup_maintenance.backup_maintenance_singleton_check: CHECK (singleton)
 constraint backups.backups_pkey: PRIMARY KEY (backup_arn)
+constraint deleted_table_streams.deleted_table_streams_pkey: PRIMARY KEY (table_id)
 constraint extenddb_migrations.extenddb_migrations_pkey: PRIMARY KEY (id)
 constraint iam_group_members.iam_group_members_account_id_group_name_fkey: FOREIGN KEY (account_id, group_name) REFERENCES iam_groups(account_id, group_name) ON DELETE CASCADE
 constraint iam_group_members.iam_group_members_account_id_user_name_fkey: FOREIGN KEY (account_id, user_name) REFERENCES iam_users(account_id, user_name) ON DELETE CASCADE
@@ -332,7 +343,6 @@ constraint settings.settings_pkey: PRIMARY KEY (key)
 constraint stream_records.stream_records_pkey: PRIMARY KEY (shard_id, sequence_number)
 constraint stream_records.stream_records_shard_id_fkey: FOREIGN KEY (shard_id) REFERENCES stream_shards(shard_id) ON DELETE CASCADE
 constraint stream_shards.stream_shards_pkey: PRIMARY KEY (shard_id)
-constraint stream_shards.stream_shards_table_id_fkey: FOREIGN KEY (table_id) REFERENCES tables(table_id) ON DELETE CASCADE
 constraint table_restores.table_restores_pkey: PRIMARY KEY (table_id)
 constraint table_restores.table_restores_table_id_fkey: FOREIGN KEY (table_id) REFERENCES tables(table_id) ON DELETE CASCADE
 constraint tables.tables_account_id_fkey: FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE

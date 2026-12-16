@@ -1,0 +1,31 @@
+-- SELECT type, name, tbl_name, sql FROM sqlite_master WHERE tbl_name IN ('stream_shards', 'deleted_table_streams') ORDER BY type, name
+index	idx_deleted_table_streams_name	deleted_table_streams	CREATE INDEX idx_deleted_table_streams_name
+    ON deleted_table_streams (account_id, table_name)
+index	idx_stream_shards_table	stream_shards	CREATE INDEX idx_stream_shards_table ON stream_shards (table_id)
+index	sqlite_autoindex_deleted_table_streams_1	deleted_table_streams	NULL
+index	sqlite_autoindex_stream_shards_1	stream_shards	NULL
+table	deleted_table_streams	deleted_table_streams	CREATE TABLE deleted_table_streams (
+    table_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    stream_label TEXT NOT NULL,
+    stream_specification TEXT,
+    key_schema TEXT NOT NULL,
+    deleted_at TEXT NOT NULL
+)
+table	stream_shards	stream_shards	CREATE TABLE "stream_shards" (
+    shard_id TEXT PRIMARY KEY,
+    table_id TEXT NOT NULL,
+    parent_shard_id TEXT,
+    starting_sequence_number TEXT NOT NULL,
+    ending_sequence_number TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+)
+-- SELECT "table", "from", "to", on_delete FROM pragma_foreign_key_list('stream_shards')
+-- SELECT "table", "from", "to", on_delete FROM pragma_foreign_key_list('stream_records')
+stream_shards	shard_id	shard_id	CASCADE
+-- SELECT * FROM stream_shards ORDER BY shard_id
+shardId-66965b15-a794-47d8-b104-08643cdbec37-0000000000000000	66965b15-a794-47d8-b104-08643cdbec37	NULL	000000000000000000000	NULL	2026-10-29T00:40:50.687Z
+shardId-66965b15-a794-47d8-b104-08643cdbec37-0000000000000001	66965b15-a794-47d8-b104-08643cdbec37	NULL	000000000000000000000	NULL	2026-10-29T00:40:50.687Z
+shardId-66965b15-a794-47d8-b104-08643cdbec37-0000000000000002	66965b15-a794-47d8-b104-08643cdbec37	NULL	000000000000000000000	NULL	2026-10-29T00:40:50.687Z
+shardId-66965b15-a794-47d8-b104-08643cdbec37-0000000000000003	66965b15-a794-47d8-b104-08643cdbec37	NULL	000000000000000000000	NULL	2026-10-29T00:40:50.687Z

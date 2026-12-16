@@ -322,6 +322,44 @@ mod tests {
         );
     }
 
+    /// A tag call on a stream ARN that does not parse, under a missing table,
+    /// answers `ResourceNotFoundException`. The HTTP server's ARN check refuses
+    /// these before the engine, so no wire test reaches them.
+    #[tokio::test]
+    async fn a_tag_call_on_a_malformed_stream_arn_of_a_missing_table_is_not_found() {
+        let engine = engine().await;
+        let table = format!("arn:aws:dynamodb:{REGION}:{ACCOUNT_ID}:table/NoSuchTable");
+        let arns = [
+            format!("{table}/stream/"),
+            format!("{table}/stream"),
+            format!("arn:aws:dynamodb:{REGION}:{ACCOUNT_ID}:table//stream/x"),
+            format!("{table}/stream/a/b"),
+            format!("{table}/stream/x/index/g"),
+        ];
+        for arn in &arns {
+            for (operation, body) in [
+                (
+                    "ListTagsOfResource",
+                    serde_json::json!({ "ResourceArn": arn }),
+                ),
+                (
+                    "TagResource",
+                    serde_json::json!({ "ResourceArn": arn, "Tags": [{ "Key": "k", "Value": "v" }] }),
+                ),
+                (
+                    "UntagResource",
+                    serde_json::json!({ "ResourceArn": arn, "TagKeys": ["k"] }),
+                ),
+            ] {
+                let out = engine.submit(operation, &body.to_string()).await;
+                assert!(
+                    error_type(&out).ends_with("#ResourceNotFoundException"),
+                    "{operation} {arn}: {out}"
+                );
+            }
+        }
+    }
+
     /// The answer to a non-string `submit` argument is a `ValidationException`
     /// document that names the argument.
     #[test]

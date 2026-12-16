@@ -20,6 +20,7 @@ mod create_table;
 mod credential_store;
 mod data;
 mod delete_table;
+mod deleted_table_streams;
 pub(crate) mod gsi_queue;
 mod management_store;
 mod metadata_engine;

@@ -70,7 +70,7 @@ async fn a_delete_table_whose_caller_gives_up_still_finishes() {
 
 /// The control plane finishes a delete whose DeleteTable stopped after the
 /// mark (a step that failed, a process that died): the document, the
-/// collections, the index documents, the tags and the stream shards all go,
+/// collections, the index documents and the tags go, the stream shards close,
 /// and the name can be created again. A transition time in the past is one a
 /// stopped DeleteTable leaves once `DELETE_FINISH_AFTER` has passed; none at
 /// all is what a build before this one left.
@@ -95,6 +95,26 @@ async fn the_control_plane_finishes_a_delete_left_deleting() {
         );
         let left = f.leftovers(&desc, &index_ids).await;
         assert!(left.is_empty(), "due {due:?}: these remain: {left:?}");
+        assert_eq!(
+            f.count(
+                &f.engine.catalog_db,
+                "deleted_table_streams",
+                doc! { "_id": &desc.table_id }
+            )
+            .await,
+            1,
+            "due {due:?}: the stream is kept"
+        );
+        assert!(
+            f.count(
+                &f.engine.data_db,
+                "stream_shards",
+                doc! { "table_id": &desc.table_id }
+            )
+            .await
+                > 0,
+            "due {due:?}: the closed shards stay"
+        );
         f.create_full_table().await;
 
         f.finish().await;
@@ -144,9 +164,19 @@ async fn a_late_second_run_of_a_delete_leaves_a_new_table_of_the_name_whole() {
             left.len(),
             6,
             "{new_status}: the new table's document, collections, index document, tag and \
-             stream shards stay: {left:?}"
+             open stream shards stay: {left:?}"
         );
         assert_eq!(f.status().await.as_deref(), Some(new_status));
+        assert_eq!(
+            f.count(
+                &f.engine.catalog_db,
+                "deleted_table_streams",
+                doc! { "_id": &new.table_id }
+            )
+            .await,
+            0,
+            "{new_status}: the late run keeps no stream for the new table"
+        );
 
         f.finish().await;
     }

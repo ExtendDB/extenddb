@@ -116,6 +116,12 @@ migration_ids! {
     /// release into the escape that stores U+0000 (#364).
     EscapeControlChars = 13, "escape_control_chars",
         "re-encode the strings PostgreSQL stores so that they can hold U+0000";
+    /// Creates `deleted_table_streams`, where DeleteTable keeps what a
+    /// deleted table's stream needs to stay describable and readable for
+    /// the retention window, and on SQLite lets `stream_shards` outlive its
+    /// table row.
+    DeletedTableStreams = 14, "deleted_table_streams",
+        "keep a deleted table's stream describable and readable for the retention window";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:
