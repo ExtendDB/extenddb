@@ -9,9 +9,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
-use extenddb_core::types::{
-    BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes, read_request,
-};
+use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
 use extenddb_storage::ReadOptions;
 
@@ -36,8 +34,7 @@ pub async fn handle_batch_get_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: BatchGetItemInput =
-        read_request(|| serde_json::from_value(body)).map_err(crate::deserialize_error)?;
+    let input: BatchGetItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // Validate the table and key counts: RequestItems not empty, at most 100
     // tables, at most 100 keys per table and in total, at least one key per

@@ -7,9 +7,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{expression_paths, refuse_write_path_into_key};
-use extenddb_core::types::{
-    DeleteItemInput, DeleteItemOutput, ReturnValues, item_size_bytes, read_request,
-};
+use extenddb_core::types::{DeleteItemInput, DeleteItemOutput, ReturnValues, item_size_bytes};
 
 use crate::OperationContext;
 use crate::capacity_helpers;
@@ -51,8 +49,7 @@ pub async fn handle_delete_item(
         ],
     )?;
     crate::validate_put_delete_return_values(&body)?;
-    let input: DeleteItemInput =
-        read_request(|| serde_json::from_value(body)).map_err(crate::deserialize_error)?;
+    let input: DeleteItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the

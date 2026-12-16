@@ -15,7 +15,7 @@ use extenddb_core::expression::{
     deep_path_roots, has_duplicate_key_condition, tokenize_for,
 };
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::types::{QueryInput, read_request};
+use extenddb_core::types::QueryInput;
 
 use crate::expression_helpers::build_expression_maps;
 use crate::legacy_filter::{desugar_filter, validate_key_conditions};
@@ -58,7 +58,7 @@ pub(super) fn check_request(
     }
     // An invalid Select still comes ahead of a body that does not
     // deserialize, as it did when it was checked before deserialization.
-    let input: QueryInput = match read_request(|| serde_json::from_value(body)) {
+    let input: QueryInput = match crate::read_body(body) {
         Ok(input) => input,
         Err(err) => {
             select_check?;

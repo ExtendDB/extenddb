@@ -11,7 +11,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
 use extenddb_core::types::{
     AttributeValue, CancellationReason, Item, ItemResponse, TransactGetItemsInput,
-    TransactGetItemsOutput, attribute_value_size, item_size_bytes, read_request,
+    TransactGetItemsOutput, attribute_value_size, item_size_bytes,
 };
 use extenddb_core::validation;
 use extenddb_storage::TransactGetOp;
@@ -52,8 +52,7 @@ pub(crate) async fn transact_get(
     ctx: &OperationContext,
     select: &[Option<Projection>],
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: TransactGetItemsInput =
-        read_request(|| serde_json::from_value(body)).map_err(crate::deserialize_error)?;
+    let input: TransactGetItemsInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.

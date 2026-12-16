@@ -345,6 +345,14 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     }
 }
 
+/// `serde_json::from_value` of a request body, in one
+/// [`extenddb_core::types::read_request`].
+pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
+    body: serde_json::Value,
+) -> Result<T, serde_json::Error> {
+    extenddb_core::types::read_request(|| serde_json::from_value(body))
+}
+
 /// The `SerializationException` for a deserializer's text. The text of a `B`
 /// value that does not decode is the service's own and goes out as it is, an
 /// empty one as no message (see `extenddb_core::types::decode_base64`). Any

@@ -25,7 +25,6 @@ use extenddb_core::expression::{Expr, ExpressionMaps, PathElement, UpdateAction}
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     CancellationReason, Item, TransactWriteItem, TransactWriteItemsInput, TransactWriteItemsOutput,
-    read_request,
 };
 use extenddb_core::validation::{
     AttributeNameRequestForm, validate_attribute_name_sizes,
@@ -47,7 +46,7 @@ pub async fn handle_transact_write_items(
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     let input: TransactWriteItemsInput =
-        read_request(|| serde_json::from_value(body.clone())).map_err(crate::deserialize_error)?;
+        crate::read_body(body.clone()).map_err(crate::deserialize_error)?;
 
     // Compute fingerprint keyed by the client request token for collision
     // resistance. Must happen after parsing so the token is available. The
