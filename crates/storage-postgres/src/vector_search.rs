@@ -130,10 +130,10 @@ fn map_search_error(e: sqlx::Error, index_name: &str) -> StorageError {
 ///
 /// The score is computed from the returned embedding by the scorer the SQLite
 /// backend uses, in the single-precision arithmetic of the service, rather than
-/// taken from the SQL value. pgvector adds its terms in another order and returns
-/// double-precision cosine and Euclidean results, so its value differs from the
-/// service's in the last places (issue #1952). The SQL value still orders the rows
-/// and makes the `top_k` cut.
+/// taken from the SQL value. pgvector 0.8.7 returns cosine and Euclidean results that
+/// differ from the service's in the last places, and an infinity where the service
+/// answers `f32::MAX` (issue #1952). The SQL value still orders the rows and makes the
+/// `top_k` cut.
 fn hit(
     mut item: extenddb_core::types::Item,
     vector_attribute_name: &str,
@@ -252,6 +252,8 @@ impl VectorSearchEngine for PostgresEngine {
             }
 
             let query_norm = vector_score::norm(&query_vector);
+            // The bind below takes the vector; each hit is scored against this copy.
+            let search_vector = query_vector.clone();
             let vec_table = vector_table_name(&index_id);
 
             // Filters are equality over the index's inline-filter attributes,
@@ -306,7 +308,7 @@ impl VectorSearchEngine for PostgresEngine {
                     from: format!("FROM {vec_table} WHERE part = $2{predicates}"),
                     key_columns,
                     vec_table,
-                    vector: Vector::from(query_vector.clone()),
+                    vector: Vector::from(query_vector),
                     partition: partition.into_bytes(),
                     norm: query_norm,
                     filters,
@@ -327,7 +329,7 @@ impl VectorSearchEngine for PostgresEngine {
                             &vector_attribute_name,
                             &embedding,
                             function,
-                            &query_vector,
+                            &search_vector,
                         )
                     })
                     .collect();
@@ -344,7 +346,7 @@ impl VectorSearchEngine for PostgresEngine {
             // reaches the server is the same f32 sequence the engine validated.
             let mut query =
                 sqlx::query_as::<_, (f64, Vector, serde_json::Value)>(sqlx::AssertSqlSafe(sql))
-                    .bind(Vector::from(query_vector.clone()))
+                    .bind(Vector::from(query_vector))
                     // Bytes, matching the BYTEA column: the unscoped sentinel contains
                     // a NUL, so a text comparison would not even be storable.
                     .bind(partition.into_bytes())
@@ -368,7 +370,7 @@ impl VectorSearchEngine for PostgresEngine {
                     &vector_attribute_name,
                     &embedding,
                     function,
-                    &query_vector,
+                    &search_vector,
                 ));
             }
 
