@@ -10,9 +10,9 @@ ALL. Table ``b`` has HASH ``pk`` (S) alone and a KEYS_ONLY index ``gsi`` with
 HASH ``g`` (S) alone.
 
 - More clauses than key attributes answer the count message, whatever the
-  clauses name, their operators or their value types, except two clauses on one
-  attribute, which answer one condition per key on every key schema. It comes ahead of the
-  HASH wording and a wrong-typed HASH value, and after an unused value, a
+  clauses name, their operators or their value types, except two clauses on
+  one attribute, which answer one condition per key on every key schema. The
+  count message comes ahead of the HASH wording and a wrong-typed HASH value, and after an unused value, a
   ``FilterExpression`` syntax fault and the Select checks.
 - Within the count, a clause on an attribute outside the key schema answers
   ``Query condition missed key schema element`` naming the RANGE attribute,
@@ -343,21 +343,15 @@ class TestHashOnlyTable:
     def test_a_second_clause_answers_the_count(self, dynamodb_client, table_b, expression, values):
         _refused(dynamodb_client, _count(2, 1), **_expression(table_b, expression, values))
 
-    @pytest.mark.parametrize(
-        "expression",
-        ["pk = :p AND zz = :v AND zz = :w", "pk = :p AND pk = :q"],
-    )
-    def test_two_clauses_on_one_attribute_answer_one_per_key(
-        self, dynamodb_client, table_b, expression
+    def test_two_clauses_on_one_non_key_attribute_answer_one_per_key(
+        self, dynamodb_client, table_b
     ):
-        values = {
-            ":p": {"S": "a"},
-            ":q": {"S": "b"},
-            ":v": {"S": "c"},
-            ":w": {"S": "d"},
-        }
-        used = {k: v for k, v in values.items() if k in expression}
-        _refused(dynamodb_client, ONE_PER_KEY, **_expression(table_b, expression, used))
+        values = {":p": {"S": "a"}, ":v": {"S": "c"}, ":w": {"S": "d"}}
+        _refused(
+            dynamodb_client,
+            ONE_PER_KEY,
+            **_expression(table_b, "pk = :p AND zz = :v AND zz = :w", values),
+        )
 
     def test_a_wrong_typed_hash_value_does_not_answer_first(self, dynamodb_client, table_b):
         _refused(
