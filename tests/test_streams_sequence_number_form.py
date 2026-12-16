@@ -262,7 +262,9 @@ def start(streams_client, records):
 # Measured 2026-12-16 (us-east-1, each request sent twice). The shard of a new
 # table's stream started at 100002994937782503360 and held records of 22
 # digits. Each number read the shard's records from the first one, with
-# AT_SEQUENCE_NUMBER and AFTER_SEQUENCE_NUMBER alike.
+# AT_SEQUENCE_NUMBER and AFTER_SEQUENCE_NUMBER alike. 5 * 10^20 and 10^21 did
+# the same on the shards of two other new tables, open and after a stream
+# disable.
 NEAR_START = {
     "start minus 1": lambda start: str(int(start) - 1).zfill(len(start)),
     "start minus 1 with no padding": lambda start: str(int(start) - 1),
@@ -270,11 +272,13 @@ NEAR_START = {
     "10^20": lambda start: "1" + "0" * 20,
     "start": lambda start: start,
     "start plus 1": lambda start: str(int(start) + 1).zfill(len(start)),
+    "5 * 10^20": lambda start: "5" + "0" * 20,
+    "10^21": lambda start: "1" + "0" * 21,
 }
 
 
 def test_a_new_tables_shard_starts_from_10_to_the_20_below_its_records(records, start):
-    assert 10**20 <= int(start) < 2 * 10**20
+    assert 10**20 <= int(start) < 10**21
     assert int(start) < int(records[2][0])
 
 
