@@ -157,9 +157,9 @@ fn conflict_answer(
 ///
 /// A state that still refuses the request is answered by `conflict_answer`. A
 /// state that now lets the request pass means the write was refused for
-/// another reason, the table not being ACTIVE at that moment, and it is
-/// ACTIVE again: the answer is the one a write on a table that is not ACTIVE
-/// gets.
+/// another reason: the table was not ACTIVE at that moment, or, on Cassandra,
+/// the TTL generation changed and changed back. The answer is the one a write
+/// on a table that is not ACTIVE gets, as on main.
 fn lost_write_answer(
     now: &TimeToLiveDescription,
     requested_enabled: bool,
@@ -564,8 +564,10 @@ mod tests {
     }
 
     /// A refused write whose state read now lets the request pass was refused
-    /// because the table was not ACTIVE, and answers as a table that is not
-    /// ACTIVE. A state that still refuses the request keeps its answer.
+    /// for another reason: the table was not ACTIVE at that moment, or, on
+    /// Cassandra, the TTL generation changed and changed back. It answers as a
+    /// table that is not ACTIVE, as on main. A state that still refuses the
+    /// request keeps its answer. `ttl_race_tests.rs` checks the handler.
     #[test]
     fn a_refused_write_on_a_state_that_now_passes_is_a_table_not_active() {
         use TimeToLiveStatus::{Disabled, Enabled};
