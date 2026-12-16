@@ -71,13 +71,24 @@ fn invalid_argument_count(op: &str) -> String {
     )
 }
 
+/// The text of an entry with a `Value` and an `AttributeValueList`, up to the
+/// attribute name.
+pub const VALUE_AND_LIST: &str = "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: ";
+
+/// The text of an entry with an `AttributeValueList` and no
+/// `ComparisonOperator`, up to the attribute name.
+pub const LIST_WITHOUT_OPERATOR: &str = "One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: ";
+
 /// The checks of the fields an entry holds, in this order: `Exists` beside a
 /// `ComparisonOperator`; a `Value` beside an `AttributeValueList`; an
 /// `AttributeValueList` with no `ComparisonOperator`, beside `Exists` or not,
-/// whatever its values; `Exists` false beside a `Value`; neither a `Value` nor
-/// a `ComparisonOperator`; and a `ComparisonOperator` beside neither when it
-/// takes values. The service checks the two `AttributeValueList` cases in this
-/// place (measured 2026-12-16 on `PutItem`, `UpdateItem` and `DeleteItem`).
+/// whatever the types of its values; `Exists` false beside a `Value`; neither
+/// a `Value` nor a `ComparisonOperator`; and a `ComparisonOperator` beside
+/// neither when it takes values. The service checks the two
+/// `AttributeValueList` cases in this place (measured 2026-12-16 on `PutItem`,
+/// `UpdateItem` and `DeleteItem`). Here a value in the list that the request
+/// parser refuses (`{}`, a value with two types, an empty set; #2339) and a
+/// number that does not parse (#2177) get their own refusal first.
 fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(), DynamoDbError> {
     if expected.exists.is_some() && expected.comparison_operator.is_some() {
         return Err(DynamoDbError::ValidationException(
@@ -87,14 +98,10 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
     }
     match (&expected.attribute_value_list, &expected.value) {
         (Some(_), Some(_)) => {
-            return Err(single_write(format!(
-                "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: {attr_name}"
-            )));
+            return Err(single_write(format!("{VALUE_AND_LIST}{attr_name}")));
         }
         (Some(_), None) if expected.comparison_operator.is_none() => {
-            return Err(single_write(format!(
-                "One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: {attr_name}"
-            )));
+            return Err(single_write(format!("{LIST_WITHOUT_OPERATOR}{attr_name}")));
         }
         _ => {}
     }
@@ -508,10 +515,12 @@ mod tests {
     }
 
     /// An `AttributeValueList` with no `ComparisonOperator` gets its own text
-    /// alone and beside `Exists`, whatever its values, and the text for both
-    /// fields beside a `Value`, also with an empty list. Both come ahead of the
-    /// nesting check of the list's values (measured 2026-12-16 on `PutItem`,
-    /// `UpdateItem` and `DeleteItem`).
+    /// alone and beside `Exists`, whatever the types of its values, and the
+    /// text for both fields beside a `Value`, also with an empty list. Both
+    /// come ahead of the nesting check of the list's values (measured
+    /// 2026-12-16 on `PutItem`, `UpdateItem` and `DeleteItem`). The values the
+    /// request parser refuses (#2339) and a number that does not parse (#2177)
+    /// never reach this check.
     #[test]
     fn a_list_without_an_operator_gets_the_measured_text() {
         const ONLY: &str = "1 validation error detected: One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: tested";
