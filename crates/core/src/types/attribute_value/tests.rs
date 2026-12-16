@@ -693,7 +693,10 @@ fn a_request_reads_each_binary_with_one_reader() {
     assert!(serde_json::from_value::<AttributeValue>(split.clone()).is_ok());
     let unwound = std::panic::catch_unwind(|| {
         read_request(|| -> Result<AttributeValue, serde_json::Error> {
-            panic!("{:?}", serde_json::from_value::<AttributeValue>(split.clone()))
+            panic!(
+                "{:?}",
+                serde_json::from_value::<AttributeValue>(split.clone())
+            )
         })
     });
     assert!(unwound.is_err());
