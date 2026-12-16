@@ -14,8 +14,8 @@ use extenddb_core::types::{
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
-    changes_capacity, effective_attribute_definitions, enters_updating, table_class_updates,
-    warm_throughput_record_for_create, warm_throughput_record_json,
+    changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
+    table_class_updates, warm_throughput_record_for_create, warm_throughput_record_json,
 };
 
 use crate::CassandraEngine;
@@ -137,11 +137,19 @@ impl CassandraEngine {
         // class changes sent at the same moment no more than the limit apply,
         // and none is left uncounted.
         let class_read: Option<String> = row.get_by_name("table_class_updates").ok().flatten();
+        let updating = if input.table_class.is_some()
+            && transition_at.is_some_and(|at| at > chrono::Utc::now().timestamp_millis())
+        {
+            Some(self.control_plane_delay_secs().await)
+        } else {
+            None
+        };
         let class_updates = table_class_updates(
             &input,
             stored.table_class,
             class_read.as_deref(),
             time::OffsetDateTime::now_utc().unix_timestamp(),
+            updating,
         )?;
 
         // Collect column updates for `tables`. These will be executed as a single
@@ -965,11 +973,10 @@ impl CassandraEngine {
 
     /// The refusal of a request naming a `TableClass` whose conditional write
     /// of the `tables` row did not apply because another request counted a
-    /// class change after this request read `read` from the row:
-    /// `TableNotActive`, the nearest of ExtendDB's answers to the service's
-    /// refusal of a class change while another one applies, which the service
-    /// gives ahead of the limit (measured 2026-12-16). `Ok` when the row of
-    /// table `table_id` still holds `read`, holds another table, or is gone.
+    /// class change after this request read `read` from the row: the
+    /// service's refusal of a `TableClass` while a class change applies, with
+    /// the class the row now holds. `Ok` when the row of table `table_id`
+    /// still holds `read`, holds another table, or is gone.
     async fn refuse_counted_class_change(
         &self,
         account_id: &str,
@@ -981,7 +988,7 @@ impl CassandraEngine {
         let row = crate::cassandra_util::query_rows_serial::<StorageError>(
             &self.session_arc(),
             &format!(
-                "SELECT table_id, table_class_updates FROM {catalog_ks}.tables \
+                "SELECT table_id, table_class, table_class_updates FROM {catalog_ks}.tables \
                  WHERE account_id = ? AND table_name = ?"
             ),
             cdrs_tokio::query_values!(account_id, table_name),
@@ -996,7 +1003,8 @@ impl CassandraEngine {
         let id: Option<String> = row.get_by_name("table_id").ok().flatten();
         let updates: Option<String> = row.get_by_name("table_class_updates").ok().flatten();
         if id.as_deref() == Some(table_id) && updates.as_deref() != read {
-            return Err(StorageError::TableNotActive(table_name.to_owned()));
+            let class: Option<String> = row.get_by_name("table_class").ok().flatten();
+            return Err(class_change_in_window(table_name, class.as_deref()));
         }
         Ok(())
     }

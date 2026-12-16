@@ -44,7 +44,7 @@ pub use key::{
 pub use prefix::string_prefix_upper_bound;
 pub use scan_segment::scan_segment;
 pub use shard_stream::shard_in_stream;
-pub use table_class::table_class_updates;
+pub use table_class::{class_change_in_window, table_class_updates};
 pub use throughput::{TableThroughputRecord, table_throughput_description};
 pub use warm_throughput::{
     parse_warm_throughput_record, warm_throughput_record_for_create,

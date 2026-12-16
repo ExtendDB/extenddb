@@ -377,12 +377,18 @@ impl PostgresEngine {
         // Counted under the row lock and on the database clock, as the
         // UPDATING window below, so of class changes sent at the same moment
         // no more than the limit apply.
+        let updating = if in_window == Some(true) && input.table_class.is_some() {
+            Some(Self::control_plane_delay_secs(&mut tx).await?)
+        } else {
+            None
+        };
         #[allow(clippy::cast_possible_truncation)]
         let class_updates = table_class_updates(
             &input,
             stored.table_class,
             stored_class_updates.as_deref(),
             now.floor() as i64,
+            updating,
         )?;
         let opens_window = enters_updating(&input, &stored);
 

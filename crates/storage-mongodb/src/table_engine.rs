@@ -20,8 +20,8 @@ use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
-    changes_capacity, effective_attribute_definitions, enters_updating, index_arn,
-    merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
+    changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
+    index_arn, merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
     table_class_updates, table_throughput_description,
 };
 
@@ -1017,11 +1017,19 @@ impl MongoEngine {
         // sent at the same moment no more than the limit apply, and none is
         // left uncounted.
         let class_read = table_doc.get_str("table_class_updates").ok();
+        let updating = if input.table_class.is_some()
+            && transition_read.is_some_and(|at| at > bson::DateTime::now())
+        {
+            Some(self.control_plane_delay_seconds().await)
+        } else {
+            None
+        };
         let class_updates = table_class_updates(
             &input,
             stored.table_class,
             class_read,
             time::OffsetDateTime::now_utc().unix_timestamp(),
+            updating,
         )?;
 
         // Reject ProvisionedThroughput when the effective billing mode is
@@ -1206,19 +1214,27 @@ impl MongoEngine {
                 // Deleted or left ACTIVE since the check above, the stream
                 // fields changed under a stream change, or another request
                 // counted a class change under a TableClass; report which. A
-                // stream change the re-read state would still accept (a
-                // disable that overlapped an enable) and a TableClass that
-                // lost to another class change are reported as not ACTIVE, the
+                // TableClass that lost to another class change gets the
+                // service's refusal of a TableClass while a class change
+                // applies, with the class the table now holds. A stream
+                // change the re-read state would still accept (a disable
+                // that overlapped an enable) is reported as not ACTIVE, the
                 // nearest of ExtendDB's answers to the service's in-progress
-                // refusal. The service gives that refusal to a TableClass
-                // while another class change applies, ahead of the limit
-                // (measured 2026-12-16).
+                // refusal.
                 let current = self
                     .require_active_table(&tables_coll, &table_filter, &input.table_name)
                     .await?;
                 let current_at = current.get_datetime("status_transition_at").ok().copied();
                 if capacity_change && current_at.is_some() && current_at != transition_read {
                     return Err(capacity_change_in_window(&input.table_name));
+                }
+                if input.table_class.is_some()
+                    && current.get_str("table_class_updates").ok() != class_read
+                {
+                    return Err(class_change_in_window(
+                        &input.table_name,
+                        current.get_str("table_class").ok(),
+                    ));
                 }
                 if let Some(ss) = &input.stream_specification {
                     let table_doc = tables_coll

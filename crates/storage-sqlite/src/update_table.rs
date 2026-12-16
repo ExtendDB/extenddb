@@ -303,11 +303,17 @@ impl SqliteEngine {
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
+            let updating = if in_window {
+                Some(Self::control_plane_delay_secs(&mut tx).await?)
+            } else {
+                None
+            };
             table_class_updates(
                 &input,
                 stored.table_class,
                 stored_updates.as_deref(),
                 time::OffsetDateTime::now_utc().unix_timestamp(),
+                updating,
             )?
         } else {
             None
