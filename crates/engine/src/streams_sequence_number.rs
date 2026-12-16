@@ -27,9 +27,9 @@ use crate::decimal_digits::fold_decimal_digits;
 /// two streams made in May 2025, a shard accepted its own start minus 10^9
 /// and refused its own start minus 10^20, and the open shard refused the
 /// start of the oldest shard. It also accepts numbers that no record holds.
-/// `DescribeStream` reports 0 as a shard's start on MongoDB, PostgreSQL and
-/// SQLite, whose counters have 21 digits, and Cassandra issues numbers of 23
-/// digits, so a range here would refuse numbers those backends issue.
+/// A shard that an earlier release opened reports 0 as its start and holds
+/// records below 10^20. Cassandra issues numbers of 23 digits. A range here
+/// would refuse numbers those backends hold.
 /// Revisit if sequence numbers move to the service's number space.
 pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
     fold_decimal_digits(raw).parse::<u128>().map_err(|_| {

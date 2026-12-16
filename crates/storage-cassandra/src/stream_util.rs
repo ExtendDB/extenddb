@@ -303,7 +303,9 @@ pub fn assign_shard_id(partition_key: &str, table_id: &str) -> String {
     format!("shardId-{table_id}-{idx:012}")
 }
 
-/// Zero sequence number used as the starting point for new shards.
+/// Zero in the 23-digit width of the sequence numbers: the start of a shard
+/// row that has none. The shards of a table created with its stream start at
+/// [`extenddb_storage::SHARD_START_SEQUENCE`] in this width.
 pub const ZERO_SEQUENCE: &str = "00000000000000000000000"; // 23 zeros
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

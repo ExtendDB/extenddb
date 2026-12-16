@@ -240,7 +240,7 @@ pub(super) async fn write_stream_record_in_tx(
     let idx = (crc32fast::hash(pk_str.as_bytes()) as usize) % shards.len();
     let shard_id = shards[idx].0.clone();
 
-    let seq = format!("{:021}", next_stream_seq(tx).await?);
+    let seq = extenddb_storage::record_sequence_number(next_stream_seq(tx).await?);
     // One wall-clock read feeds both the record's ApproximateCreationDateTime
     // and the created_at column, so the two never disagree.
     let created_at_ms = i64::try_from(

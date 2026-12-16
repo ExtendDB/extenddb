@@ -410,7 +410,7 @@ impl StreamEngine for SqliteEngine {
             tx.commit()
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
-            Ok(format!("{value:021}"))
+            Ok(extenddb_storage::record_sequence_number(value))
         })
     }
 

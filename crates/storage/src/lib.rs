@@ -136,6 +136,26 @@ use error::StorageError;
 /// Default fixed width for stream record sequence numbers in characters (left-padded).
 pub(crate) const DEFAULT_SEQ_NUMBER_WIDTH: usize = 21;
 
+/// The `StartingSequenceNumber` of each shard a stream opens: 10^20, zero-padded
+/// to 23 digits on Cassandra. The service starts the shards of a new table's
+/// stream at 21 digits, from 10^20 up. `GetShardIterator` reads from the
+/// shard's first record for the start minus 1 (measured 2026-12-16,
+/// us-east-1). A shard that an earlier release opened keeps the start 0 that
+/// it stored.
+pub const SHARD_START_SEQUENCE: &str = "100000000000000000000";
+
+/// The sequence number of the stream record that the backend counter numbers
+/// `n`, on `PostgreSQL`, `SQLite` and `MongoDB`: 2 * 10^20 + n. It has 21
+/// digits, so it sorts as text with the numbers below 10^20 that an earlier
+/// release stored, and above them. A number from the start to 2 * 10^20 is
+/// below every record, as the start plus 1 is on the service (measured
+/// 2026-12-16). The `PostgreSQL` numbering statement (`NUMBER_PENDING`)
+/// computes the same number in SQL.
+#[must_use]
+pub fn record_sequence_number(n: i64) -> String {
+    (200_000_000_000_000_000_000_i128 + i128::from(n)).to_string()
+}
+
 // Type aliases for complex return types used in trait methods.
 /// Result of an update/put/delete that may return old and/or new item images.
 pub type ItemPairResult = Result<(Option<Item>, Option<Item>), StorageError>;
@@ -980,6 +1000,27 @@ mod tests {
     fn catalog_store_is_dyn_compatible() {
         // This function just needs to compile - it's never called
         fn _assert_dyn(_: Arc<dyn CatalogStore>) {}
+    }
+
+    /// A number that an earlier release stored sorts below a shard's start.
+    /// The start sorts below every record, from the first counter value to the
+    /// last. The test compares them as 21-digit text, as the stores do.
+    #[test]
+    fn records_sort_above_the_shard_start_and_the_earlier_numbers() {
+        let earlier = format!("{:021}", i64::MAX);
+        let ordered: [&str; 5] = [
+            earlier.as_str(),
+            SHARD_START_SEQUENCE,
+            &record_sequence_number(0),
+            &record_sequence_number(1),
+            &record_sequence_number(i64::MAX),
+        ];
+        assert_eq!(ordered[2], "200000000000000000000");
+        assert_eq!(ordered[4], "209223372036854775807");
+        for pair in ordered.windows(2) {
+            assert_eq!(pair[1].len(), DEFAULT_SEQ_NUMBER_WIDTH, "{pair:?}");
+            assert!(pair[0] < pair[1], "{pair:?}");
+        }
     }
 }
 

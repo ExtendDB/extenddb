@@ -247,3 +247,40 @@ def test_at_a_number_in_any_accepted_form_reads_from_that_record(streams_client,
     arn, sid, seqs = records
     number = _forms(seqs[1])[form]
     assert _read(streams_client, arn, sid, "AT_SEQUENCE_NUMBER", number) == seqs[1:]
+
+
+@pytest.fixture(scope="module")
+def start(streams_client, records):
+    """The StartingSequenceNumber of the records' shard, read once. With one
+    DescribeStream call for each case, the service answered ThrottlingException."""
+    arn, sid, _ = records
+    shards = streams_client.describe_stream(StreamArn=arn)["StreamDescription"]["Shards"]
+    shard = next(s for s in shards if s["ShardId"] == sid)
+    return shard["SequenceNumberRange"]["StartingSequenceNumber"]
+
+
+# Measured 2026-12-16 (us-east-1, each request sent twice). The shard of a new
+# table's stream started at 100002994937782503360 and held records of 22
+# digits. Each number read the shard's records from the first one, with
+# AT_SEQUENCE_NUMBER and AFTER_SEQUENCE_NUMBER alike.
+NEAR_START = {
+    "start minus 1": lambda start: str(int(start) - 1).zfill(len(start)),
+    "start minus 1 in 40 digits": lambda start: str(int(start) - 1).zfill(40),
+    "10^20": lambda start: "1" + "0" * 20,
+    "start": lambda start: start,
+    "start plus 1": lambda start: str(int(start) + 1).zfill(len(start)),
+}
+
+
+def test_a_new_tables_shard_starts_from_10_to_the_20_below_its_records(records, start):
+    assert 10**20 <= int(start) < 2 * 10**20
+    assert int(start) < int(records[2][0])
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("row", NEAR_START)
+def test_a_number_at_or_just_below_the_start_reads_from_the_first_record(
+    streams_client, records, start, kind, row
+):
+    arn, sid, seqs = records
+    assert _read(streams_client, arn, sid, kind, NEAR_START[row](start)) == seqs

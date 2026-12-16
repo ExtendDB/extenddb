@@ -73,7 +73,7 @@ impl SqliteEngine {
             )
             .bind(shard_id(table_id, &label, view_type, i)?)
             .bind(table_id)
-            .bind(format!("{:021}", 0))
+            .bind(extenddb_storage::SHARD_START_SEQUENCE)
             .execute(&mut **tx)
             .await
             .map_err(internal)?;

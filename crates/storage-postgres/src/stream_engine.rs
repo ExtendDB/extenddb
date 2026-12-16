@@ -89,7 +89,7 @@ const NUMBER_PENDING: &str = "\
     ), ranked AS ( \
         SELECT batch.*, row_number() OVER (ORDER BY id) AS rn FROM batch \
     ), numbers AS MATERIALIZED ( \
-        SELECT lpad(n::text, 21, '0') AS seq, row_number() OVER (ORDER BY n) AS rn \
+        SELECT (200000000000000000000 + n)::text AS seq, row_number() OVER (ORDER BY n) AS rn \
         FROM (SELECT nextval('stream_seq') AS n FROM batch) drawn \
     ), moved AS ( \
         DELETE FROM stream_pending p USING batch WHERE p.shard_id = $1 AND p.id = batch.id \
