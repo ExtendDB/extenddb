@@ -629,6 +629,108 @@ async fn a_vector_index_created_with_its_table_is_active_with_the_table() {
     s.cleanup().await;
 }
 
+/// A `DescribeTable` that has read the table row `CREATING` when the pass
+/// activating the table and its vector index commits reports the index
+/// `CREATING` too, as the service does (measured in us-east-1 on 2026-12-15:
+/// every answer while the table was `CREATING` reported the index `CREATING`).
+/// The description is held between its table read and its index read by a lock
+/// on `indexes`, which the activation does not touch.
+#[tokio::test]
+async fn a_description_read_across_the_activation_reports_one_status() {
+    let test = "a_description_read_across_the_activation_reports_one_status";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let Some(s) = vector_scratch(test).await else {
+        return;
+    };
+    sqlx::query("UPDATE settings SET value = '60' WHERE key = 'control_plane_delay_seconds'")
+        .execute(&s.catalog)
+        .await
+        .expect("set the control-plane delay");
+    s.engine
+        .create_table(
+            ACCOUNT,
+            create_input("t_held", vec![vector_spec("vidx", 4, Some("pk"))]),
+        )
+        .await
+        .expect("create a table with a vector index");
+    let id = table_id(&s.catalog, "t_held").await;
+    sqlx::query("UPDATE tables SET status_transition_at = NOW() WHERE table_id = $1")
+        .bind(&id)
+        .execute(&s.catalog)
+        .await
+        .expect("make the transition due");
+
+    let mut lock = s.catalog.begin().await.expect("begin the lock");
+    sqlx::query("LOCK TABLE indexes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("lock indexes");
+    let describe = s.engine.describe_table(
+        ACCOUNT,
+        DescribeTableInput {
+            table_name: "t_held".to_owned(),
+        },
+    );
+    let activate = async {
+        // Until the description has read `tables` and waits on `indexes`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE c.relname = 'indexes' AND NOT l.granted \
+                   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                   AND a.query LIKE 'SELECT index_name, index_id, index_type%')",
+            )
+            .fetch_one(&s.catalog)
+            .await
+            .expect("read pg_locks");
+            if waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the description never waited on indexes"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The pass runs while this test holds ACCESS EXCLUSIVE on `indexes`:
+        // a pass that came to write `indexes` would wait on that lock.
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            s.engine.process_control_plane_transitions(),
+        )
+        .await
+        .expect(
+            "the control-plane pass did not finish in 30 s while the test holds \
+             ACCESS EXCLUSIVE on indexes: it waits on the test's own lock",
+        )
+        .expect("a control-plane pass");
+        assert_eq!(done, [("t_held".to_owned(), "CREATING \u{2192} active")]);
+        lock.rollback().await.expect("release the lock");
+    };
+    let (held, ()) = tokio::join!(describe, activate);
+    let held = held.expect("describe the table");
+    let index = &held.vector_indexes.expect("the index is reported")[0];
+    assert_eq!(
+        (held.table_status, index.index_status),
+        (TableStatus::Creating, IndexStatus::Creating),
+        "the description held across the activation"
+    );
+    assert_eq!(
+        with_table_states(&s, "t_held").await,
+        (
+            TableStatus::Active,
+            IndexStatus::Active,
+            "ACTIVE".to_owned()
+        )
+    );
+
+    s.cleanup().await;
+}
+
 #[tokio::test]
 async fn describe_table_reports_scoped_and_unscoped_vector_indexes() {
     let test = "describe_table_reports_scoped_and_unscoped_vector_indexes";

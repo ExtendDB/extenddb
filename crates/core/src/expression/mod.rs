@@ -72,6 +72,7 @@ pub use search_condition::{
     SearchCondition, search_condition_name_refs, validate_conditions_against_search_schema,
     validate_search_condition_expression,
 };
+pub(crate) use semantics::check_call_operands;
 pub use semantics::{validate_condition_semantics, validate_update_semantics};
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;
@@ -88,4 +89,18 @@ pub(crate) fn distinct_first_operand_text(operator: &str, first_operand: &str) -
         "The first operand must be distinct from the remaining operands for this \
          operator or function; operator: {operator}, first operand: {first_operand}"
     )
+}
+
+/// The most operands an IN list may hold, in a `PartiQL` statement and in a
+/// condition, filter or key condition expression. A longer list is refused,
+/// naming its count (measured 2026-11-02 for `PartiQL`, 101 and 1000 members,
+/// and 2026-12-15 for the expressions, 101 and 150 operands).
+pub const MAX_IN_OPERANDS: usize = 100;
+
+/// The refusal of an IN list with `members` members, more than
+/// [`MAX_IN_OPERANDS`]. The one text for the expressions, the search filters
+/// and the `PartiQL` parser.
+#[must_use]
+pub(crate) fn too_many_in_operands(members: usize) -> String {
+    format!("The IN operator is provided with too many operands; number of operands: {members}")
 }
