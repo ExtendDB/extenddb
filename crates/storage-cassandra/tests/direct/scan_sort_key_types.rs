@@ -23,9 +23,7 @@ use extenddb_storage_cassandra::CassandraEngine;
 use futures::StreamExt;
 use std::str::FromStr;
 
-use crate::helpers::{
-    TestTable, claim_row, emptied_partition, key, put, scan_all, scan_page, setup_engine,
-};
+use crate::helpers::{TestTable, claim_row, emptied_partition, key, put, scan_all, setup_engine};
 use crate::scan::ids;
 use crate::scan_rows_without_item::range_reads;
 
@@ -293,7 +291,7 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
             1,
         );
         let before = range_reads(&engine, &table).await;
-        let (items, last_key) = scan_page(&engine, &table, Some(limit), None, None)
+        let (items, last_key) = crate::helpers::scan_page(&engine, &table, Some(limit), None, None)
             .await
             .expect("scan after a read timed out");
         let reads = range_reads(&engine, &table).await - before;
