@@ -20,15 +20,17 @@
 //! by the session's access key, and checks that each read returns that
 //! session's own policy and tags, and an issue time (`created_at`) inside the
 //! window of the session's `store_session` call: from `CLOCK_MARGIN` before
-//! the call started, rounded down to the whole second (the Cassandra store
-//! reads an issue time in whole seconds), to `CLOCK_MARGIN` after the call
-//! returned. Before it reads, it checks that the later session of each name
-//! started at least `BETWEEN_SESSIONS` after the earlier one's call returned:
-//! without that pause, a store that answers the time of the read, or the
-//! issue time of the other session of the name, could pass. A key no session
-//! holds must read `None`. The expired session's key reads its own data too:
-//! authentication refuses the key, and the read does not check the expiry
-//! again. A store that deletes expired sessions in the background
+//! the call started to `CLOCK_MARGIN` after the call returned. A store that
+//! reads an issue time in whole seconds answers the start of the second in
+//! which the session was issued, and fails this when the call started more
+//! than `CLOCK_MARGIN` into that second. Before it reads, it checks that
+//! the later session of each name started at least `BETWEEN_SESSIONS` after
+//! the earlier one's call returned: without that pause, a store that answers
+//! the time of the read, or the issue time of the other session of the name,
+//! could pass. A key no session holds must read `None`. The expired
+//! session's key reads its own data too: authentication refuses the key, and
+//! the read does not check the expiry again. A store that deletes expired
+//! sessions in the background
 //! ([`Expectations::deletes_expired_sessions`]) may read `None` for it
 //! instead, so on such a store the check does not show that an expired
 //! session's data is read.
@@ -77,9 +79,9 @@ const CLOCK_MARGIN: Duration = Duration::from_millis(100);
 /// `store_session` call returned. The earlier session of each name is then
 /// read at least this long after its call returned, so a store that answers
 /// the time of the read for the issue time fails the check, even one that
-/// reads an issue time in whole seconds, as the Cassandra store does, on a
-/// clock up to [`CLOCK_MARGIN`] behind. So does a store that answers the
-/// issue time of the other session of the name.
+/// reads an issue time in whole seconds on a clock up to [`CLOCK_MARGIN`]
+/// behind. So does a store that answers the issue time of the other session
+/// of the name.
 const BETWEEN_SESSIONS: Duration = Duration::from_secs(1)
     .saturating_add(CLOCK_MARGIN)
     .saturating_add(CLOCK_MARGIN);
@@ -259,8 +261,8 @@ struct Call {
 }
 
 /// The times between which one session's issue time must fall: from
-/// [`CLOCK_MARGIN`] before its `store_session` call started, rounded down to
-/// the whole second, to [`CLOCK_MARGIN`] after the call returned.
+/// [`CLOCK_MARGIN`] before its `store_session` call started to
+/// [`CLOCK_MARGIN`] after the call returned.
 #[derive(Debug)]
 struct Window {
     from: OffsetDateTime,
@@ -269,14 +271,10 @@ struct Window {
 
 impl Window {
     /// The window of a store call that started at `started` and returned at
-    /// `returned`. The margin comes off before the rounding: a whole-second
-    /// issue time from a clock behind the host's can fall in the second
-    /// before the one in which the call started.
+    /// `returned`.
     fn around(started: OffsetDateTime, returned: OffsetDateTime) -> Self {
-        let earliest = started - CLOCK_MARGIN;
         Self {
-            // The Cassandra store reads an issue time in whole seconds.
-            from: earliest.replace_nanosecond(0).unwrap_or(earliest),
+            from: started - CLOCK_MARGIN,
             until: returned + CLOCK_MARGIN,
         }
     }
@@ -431,77 +429,66 @@ mod tests {
         })
     }
 
-    /// `t` on a clock `offset_ms` ahead of the host's (behind when negative),
-    /// to the millisecond and in whole seconds.
-    fn on_clock(t: OffsetDateTime, offset_ms: i64) -> [OffsetDateTime; 2] {
-        let t = t + time::Duration::milliseconds(offset_ms);
-        [t, t.replace_nanosecond(0).unwrap_or(t)]
+    /// `t` on a clock `offset_ms` ahead of the host's (behind when negative).
+    fn on_clock(t: OffsetDateTime, offset_ms: i64) -> OffsetDateTime {
+        t + time::Duration::milliseconds(offset_ms)
     }
 
     /// An issue time taken when the call started or when it returned (and so
-    /// any time between), on a clock up to 100 ms ahead or behind, to the
-    /// millisecond or in whole seconds, falls in the call's window. Among the
-    /// cases: a call that starts 20 ms into a second, whose whole-second issue
-    /// time from a clock 50 ms behind is in the second before, which a window
-    /// that rounds down before it takes off the margin would refuse.
+    /// any time between), on a clock up to 100 ms ahead or behind, falls in
+    /// the call's window.
     #[test]
     fn the_window_holds_an_issue_time_from_a_clock_up_to_100_ms_off() {
         for (started, returned) in calls() {
             let window = Window::around(started, returned);
             for offset in -100..=100 {
                 for during in [started, returned] {
-                    for issued in on_clock(during, offset) {
-                        assert!(
-                            window.holds(issued),
-                            "{issued} from a call of {started} to {returned}, outside {window:?}"
-                        );
-                    }
+                    let issued = on_clock(during, offset);
+                    assert!(
+                        window.holds(issued),
+                        "{issued} from a call of {started} to {returned}, outside {window:?}"
+                    );
                 }
             }
         }
     }
 
     /// An issue time from a clock 101 ms ahead, taken when the call returned,
-    /// falls outside the call's window. So does one from a clock 101 ms
-    /// behind, taken when the call started, to the millisecond or in whole
-    /// seconds, for a call that starts 100 ms into a second: 100 ms before
-    /// that call started is a whole second, where its window starts.
+    /// or from a clock 101 ms behind, taken when the call started, falls
+    /// outside the call's window. So does the start of the second of a call
+    /// that starts more than 100 ms into it, which a store that reads an
+    /// issue time in whole seconds answers.
     #[test]
     fn the_window_refuses_an_issue_time_from_a_clock_101_ms_off() {
         for (started, returned) in calls() {
             let window = Window::around(started, returned);
-            let issued = returned + time::Duration::milliseconds(101);
-            assert!(
-                !window.holds(issued),
-                "{issued} from a call of {started} to {returned}, inside {window:?}"
-            );
-        }
-        let (started, returned) = calls()
-            .nth(100)
-            .expect("a call that starts 100 ms into a second");
-        let window = Window::around(started, returned);
-        for issued in on_clock(started, -101) {
-            assert!(
-                !window.holds(issued),
-                "{issued} from a call of {started} to {returned}, inside {window:?}"
-            );
+            let whole = started.replace_nanosecond(0).unwrap_or(started);
+            let late = (started - whole > time::Duration::milliseconds(100)).then_some(whole);
+            for issued in [on_clock(returned, 101), on_clock(started, -101)]
+                .into_iter()
+                .chain(late)
+            {
+                assert!(
+                    !window.holds(issued),
+                    "{issued} from a call of {started} to {returned}, inside {window:?}"
+                );
+            }
         }
     }
 
     /// An issue time taken [`BETWEEN_SESSIONS`] after the call returned, or
     /// that long before it started, on a clock up to 100 ms ahead or behind,
-    /// to the millisecond or in whole seconds, falls outside the call's
-    /// window.
+    /// falls outside the call's window.
     #[test]
     fn the_window_refuses_an_issue_time_a_pause_away() {
         let pause = time::Duration::try_from(BETWEEN_SESSIONS).expect("a pause of a second or two");
         for (started, returned) in calls() {
             let window = Window::around(started, returned);
             for offset in -100..=100 {
-                for issued in on_clock(returned + pause, offset)
-                    .into_iter()
-                    .chain(on_clock(started - pause, offset))
-                {
+                for issued in [
+                    on_clock(returned + pause, offset),
+                    on_clock(started - pause, offset),
+                ] {
                     assert!(
                         !window.holds(issued),
                         "{issued} from a call of {started} to {returned}, inside {window:?}"

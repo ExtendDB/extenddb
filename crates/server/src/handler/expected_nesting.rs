@@ -1,17 +1,20 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-//! The nesting text of an `Expected` value without `1 validation error
-//! detected: `, for a `PutItem`, `UpdateItem` or `DeleteItem` whose members
-//! that the operation reads are 128 JSON levels deep or more.
+//! The nesting text of an `Expected` value, and the texts of an
+//! `AttributeValueList` beside a `Value` or with no `ComparisonOperator`,
+//! without `1 validation error detected: `, for a `PutItem`, `UpdateItem` or
+//! `DeleteItem` whose members that the operation reads are 128 JSON levels
+//! deep or more.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::params::NESTING_MESSAGE;
+use extenddb_engine::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
 use serde_json::Value;
 
 use crate::request_parse::nesting_depth;
 
-/// Whether the service reads this request in its older form for the nesting
-/// refusal of an `Expected` value: a `PutItem`, `UpdateItem` or `DeleteItem`
+/// Whether the service reads this request in its older form for the texts
+/// of [`bare_nesting_text`]: a `PutItem`, `UpdateItem` or `DeleteItem`
 /// whose members that the operation reads are 128 JSON levels deep or more
 /// ([`read_levels`]). There it sends the nesting text without
 /// `1 validation error detected: ` (measured 2026-12-14, us-east-1: a `Value`
@@ -75,14 +78,24 @@ fn read_levels(operation: &str, input: &Value) -> usize {
         .max(updates)
 }
 
-/// `err` without `1 validation error detected: ` when it is the nesting text,
-/// and unchanged otherwise.
+/// `err` without `1 validation error detected: ` when it is the nesting text
+/// or the text of an `AttributeValueList` beside a `Value` or with no
+/// `ComparisonOperator`, and unchanged otherwise. The service sends both
+/// `AttributeValueList` texts alone for a list of 62 nested maps, 129 levels,
+/// also beside `Exists` or a `ComparisonOperator`, and with the prefix for one
+/// of 61 maps, 127 levels (measured 2026-12-16, us-east-1).
 pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
     match err {
-        DynamoDbError::ValidationException(message)
-            if message.strip_prefix("1 validation error detected: ") == Some(NESTING_MESSAGE) =>
-        {
-            DynamoDbError::ValidationException(NESTING_MESSAGE.to_owned())
+        DynamoDbError::ValidationException(message) => {
+            let bare = message
+                .strip_prefix("1 validation error detected: ")
+                .filter(|text| {
+                    *text == NESTING_MESSAGE
+                        || text.starts_with(VALUE_AND_LIST)
+                        || text.starts_with(LIST_WITHOUT_OPERATOR)
+                })
+                .map(str::to_owned);
+            DynamoDbError::ValidationException(bare.unwrap_or(message))
         }
         other => other,
     }
@@ -180,18 +193,24 @@ mod tests {
     }
 
     #[test]
-    fn only_the_prefixed_nesting_text_changes() {
+    fn only_the_measured_texts_lose_the_prefix() {
         let text = |err| match err {
             DynamoDbError::ValidationException(message) => message,
             other => panic!("{other:?}"),
         };
-        let wrapped = format!("1 validation error detected: {NESTING_MESSAGE}");
-        assert_eq!(
-            text(bare_nesting_text(DynamoDbError::ValidationException(
-                wrapped
-            ))),
-            NESTING_MESSAGE
-        );
+        for bare in [
+            NESTING_MESSAGE,
+            "One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: a",
+            "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: a",
+        ] {
+            let wrapped = format!("1 validation error detected: {bare}");
+            assert_eq!(
+                text(bare_nesting_text(DynamoDbError::ValidationException(
+                    wrapped
+                ))),
+                bare
+            );
+        }
         let other =
             "1 validation error detected: The parameter cannot be converted to a numeric value: x";
         assert_eq!(

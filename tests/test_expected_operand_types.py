@@ -6,9 +6,11 @@ value of a type the `ComparisonOperator` does not take, values of two types,
 a `BETWEEN` range whose lower bound is above its upper bound and a value
 beside `NULL` or `NOT_NULL` are refused before the table lookup, and the item
 stays as it was (issue #1897). The fields of every entry are checked before
-the values of any entry. Every expected response was measured against Amazon
-DynamoDB in us-east-1 on 2026-12-12, 2026-12-13 and 2026-12-14, each request
-twice.
+the values of any entry. An `AttributeValueList` with no `ComparisonOperator`
+is a field fault, refused before the table lookup and ahead of the nesting
+check of its values (issue #2136). Every expected response was measured
+against Amazon DynamoDB in us-east-1 on 2026-12-12, 2026-12-13, 2026-12-14
+and 2026-12-16, each request twice.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ SAME_TYPE = INVALID + "AttributeValues inside AttributeValueList must be of same
 RANGE = INVALID + "The BETWEEN condition was provided a range where the lower bound is greater than the upper bound"
 COUNT = INVALID + "Invalid number of argument(s) for the {} ComparisonOperator"
 BOTH = INVALID + "Value and AttributeValueList cannot be used together for Attribute: {}"
+ONLY = INVALID + "AttributeValueList can only be used with a ComparisonOperator for Attribute: {}"
 NOT_A_NUMBER = "1 validation error detected: The parameter cannot be converted to a numeric value: {}"
 
 
@@ -116,6 +119,11 @@ for _code, _value in TYPED.items():
             _values = [_value, _value] if _op == "BETWEEN" else [_value]
             REFUSED.append((f"{_write}-{_code.lower()}-{_op.lower()}", _write, "t1", {f"a{_code}": _c(_op, _values)}, TYPE.format(_op, _code)))
 
+# A value of 33 nested maps.
+M33 = _s("leaf")
+for _ in range(33):
+    M33 = {"M": {"n": M33}}
+
 # On a table name that no table carries: refused before the table lookup.
 MISSING = [
     ("put-gt-ss", "put", {"s": _c("GT", [SS_A])}, TYPE.format("GT", "SS")),
@@ -123,6 +131,12 @@ MISSING = [
     ("delete-gt-ss", "delete", {"s": _c("GT", [SS_A])}, TYPE.format("GT", "SS")),
     ("update-in-s-n", "update", {"s": _c("IN", [_s("a"), _n("1")])}, SAME_TYPE),
     ("put-between-inverted", "put", {"n": _c("BETWEEN", [_n("9"), _n("1")])}, RANGE),
+    ("put-list-without-operator-33", "put", {"a": {"AttributeValueList": [M33]}}, ONLY.format("a")),
+    ("put-exists-true-list-33", "put", {"a": {"Exists": True, "AttributeValueList": [M33]}}, ONLY.format("a")),
+    ("put-exists-false-list-33", "put", {"a": {"Exists": False, "AttributeValueList": [M33]}}, ONLY.format("a")),
+    ("put-value-and-list-33", "put", {"a": {"Value": _s("x"), "AttributeValueList": [M33]}}, BOTH.format("a")),
+    ("update-exists-true-list", "update", {"a": {"Exists": True, "AttributeValueList": [_s("x")]}}, ONLY.format("a")),
+    ("delete-value-and-list", "delete", {"a": {"Value": _s("x"), "AttributeValueList": [_s("x")]}}, BOTH.format("a")),
 ]
 
 # Shapes the checks accept: (id, Expected, whether the UpdateItem of k1 runs).
@@ -156,6 +170,7 @@ TWO_ENTRIES = [
     ("z-exists-false-with-value", None, {"a": GT_SS, "z": {"Exists": False, "Value": _s("x")}}, INVALID + "Value cannot be used when Exists is false for Attribute: z", OWN_TEXT),
     ("z-value-and-list", None, {"a": GT_SS, "z": _c("EQ", [_s("x")], value=_s("x"))}, BOTH.format("z"), ()),
     ("z-operator-without-value", None, {"a": GT_SS, "z": _c("EQ")}, INVALID + "Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z", ()),
+    ("z-list-without-operator", None, {"a": GT_SS, "z": {"AttributeValueList": [_s("x")]}}, ONLY.format("z"), ()),
     ("1881-row-5", "AND", {"x0": _c("LT", [{"BOOL": True}]), "x1": _c("LT", [{"BOOL": True}])}, TYPE.format("LT", "BOOL"), ()),
     ("and-invalid-first", "AND", {"a": GT_SS, "z": EQ_X}, TYPE.format("GT", "SS"), ()),
     ("and-invalid-second", "AND", {"a": EQ_X, "z": GT_SS}, TYPE.format("GT", "SS"), ()),
