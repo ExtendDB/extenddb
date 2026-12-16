@@ -309,7 +309,7 @@ fn constraint_violations(body: &Value) -> Result<(), DynamoDbError> {
     ))
 }
 
-/// Position for AT_SEQUENCE_NUMBER `raw`, from its stored number (empty
+/// Position for `AT_SEQUENCE_NUMBER` `raw`, from its stored number (empty
 /// before the shard's first record). On a closed shard (`ending` is
 /// `Some`) the number is capped at the shard's last record. MongoDB closes a
 /// shard without a transaction, so a write that raced the close can hold a

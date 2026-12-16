@@ -89,8 +89,8 @@ pub(crate) fn stored_number(raw: &str, width: usize) -> Result<Option<u128>, Dyn
 /// and refused its own start minus 10^20, and the open shard refused the
 /// start of the oldest shard. It also accepts numbers that no record holds.
 /// A client can hold a number that an earlier release reported, below 10^19
-/// on MongoDB, PostgreSQL and SQLite. Cassandra issues numbers of 23 digits.
-/// A range here would refuse numbers that clients hold.
+/// on `MongoDB`, `PostgreSQL` and `SQLite`. Cassandra issues numbers of 23
+/// digits. A range here would refuse numbers that clients hold.
 /// Revisit if sequence numbers move to the service's number space.
 pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
     fold_decimal_digits(raw).parse::<u128>().map_err(|_| {
@@ -98,7 +98,7 @@ pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
     })
 }
 
-/// The AFTER position for AFTER_SEQUENCE_NUMBER `raw`: its stored number
+/// The AFTER position for `AFTER_SEQUENCE_NUMBER` `raw`: its stored number
 /// ([`stored_number`]), zero-padded to the backend's stored width, as for
 /// `at_sequence_to_after`, or empty before the shard's first record. Stored
 /// numbers compare as text, which matches numeric order for a number up to
