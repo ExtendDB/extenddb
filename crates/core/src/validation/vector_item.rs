@@ -719,7 +719,7 @@ mod tests {
         }
     }
 
-    /// Each component as written and as a SearchVectors that projects the vector
+    /// Each component as written and as a `SearchVectors` that projects the vector
     /// returned it, measured against the live service on 2026-12-16 (us-east-1): the
     /// same text twice each from an index that projects `ALL` and one that projects
     /// `KEYS_ONLY`.
