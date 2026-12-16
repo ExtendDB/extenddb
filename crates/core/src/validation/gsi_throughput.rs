@@ -29,10 +29,16 @@
 //!   key schema, their count, a table without a range key, an undefined key,
 //!   and their projection. A key attribute named twice in an LSI answers
 //!   before its key schema checks (measured on 2026-12-08, recorded in
-//!   `tests/test_key_schema_repeated_attribute.py`, and on 2026-12-10 beside
-//!   a GSI without throughput, recorded in
-//!   `tests/test_provisioned_gsi_throughput.py`); its place against the other
-//!   faults in this list is not measured.
+//!   `tests/test_key_schema_repeated_attribute.py`). On 2026-12-10, beside a
+//!   GSI without throughput, an LSI `[pk HASH, pk HASH]` got the repeated-name
+//!   sentence (recorded in `tests/test_provisioned_gsi_throughput.py`). Its
+//!   second element is not RANGE, so that LSI also breaks the LSI key schema
+//!   rule: on 2026-12-16 (2 of 2 each), `[pk HASH, g HASH]` without the repeat
+//!   got the sentence for a second element that is not RANGE, and with the
+//!   repeat the request got the repeated-name sentence. So the repeat answers
+//!   before the LSI key schema check as well as before the throughput
+//!   sentence. Its place against the other faults in this list is not
+//!   measured.
 //! - After the faults of each GSI listed before it, index by index: its key
 //!   schema shape, an undefined key, and its projection. A key attribute named
 //!   twice in such a GSI answers before this sentence (measured on 2026-12-10,
@@ -241,12 +247,17 @@ mod tests {
     // 2026-12-10, twice each, and are recorded in
     // `tests/test_provisioned_gsi_throughput.py`. An index that names an
     // attribute twice answers its own sentence when it comes before the GSI
-    // without throughput, and so does an LSI that does. When the GSI without
-    // throughput comes first and the repeat is in `gsi2`, the throughput
-    // sentence answers (`the_index_s_own_faults_come_after` covers the repeat
-    // in the GSI without throughput itself). The last row has no GSI without
-    // throughput, and `h` is defined but not used: the repeated-name sentence
-    // answers (measured on 2026-12-13, twice).
+    // without throughput, and so does an LSI that does. The GSI that repeats a
+    // name in the two GSI rows has two HASH elements of one name, a valid GSI
+    // key shape, so those rows place the repeat against the throughput
+    // sentence only. The LSI row, `[pk HASH, pk HASH]`, breaks the LSI key
+    // schema rule too, because its second element is not RANGE, so that row
+    // also places the repeat before that rule (2 of 2 on 2026-12-16). When the
+    // GSI without throughput comes first and the repeat is in `gsi2`, the
+    // throughput sentence answers (`the_index_s_own_faults_come_after` covers
+    // the repeat in the GSI without throughput itself). The last row has no
+    // GSI without throughput, and `h` is defined but not used: the
+    // repeated-name sentence answers (measured on 2026-12-13, twice).
     #[test]
     fn a_repeated_name_is_answered_by_its_place_in_the_order() {
         let mut lsi = table(json!([gsi("gsi1", hash("g"), false)]));
