@@ -7,37 +7,34 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::Shard;
+use extenddb_storage::DEFAULT_SEQ_NUMBER_WIDTH;
 
 use crate::decimal_digits::fold_decimal_digits;
 
-/// The start reported for a shard stored with a start of zero. The service
-/// starts the shards of a new table's stream at 21 digits, from 10^20 up. It
-/// reads from a shard's first record for its start minus 1 (measured
-/// 2026-12-16, us-east-1).
-const START: u128 = 10u128.pow(20);
+/// The start reported for a shard stored with a start of zero, 10^20 + 10^16.
+/// The service starts the shards of a new table's stream at 21 digits, from
+/// 10^20 up. It reads from a shard's first record for its start minus 1 and
+/// its start minus 10^15 (measured 2026-12-16, us-east-1). From this start,
+/// both numbers have 21 digits, the shortest `SequenceNumber` that
+/// `GetShardIterator` accepts.
+const START: u128 = 10u128.pow(20) + 10u128.pow(16);
 
 /// The engine reports a stored counter number `n` as `OFFSET + n`, so every
 /// number from [`START`] to `OFFSET` is below every record of the shard.
-const OFFSET: u128 = 2 * START;
+const OFFSET: u128 = 2 * 10u128.pow(20);
 
 /// Above every number an earlier release reported on `PostgreSQL`, `SQLite`
 /// and `MongoDB`, whose counters are `i64`.
 const OLD_LIMIT: u128 = 10u128.pow(19);
-
-/// The width of the counter numbers of `PostgreSQL`, `SQLite` and `MongoDB`.
-/// Cassandra stores 23-digit clock values and reports them as stored.
-const COUNTER_WIDTH: usize = 21;
 
 /// The number a client sees for the stored number `stored`, on a backend
 /// whose numbers have `width` digits. Zero (the start of a shard, or the
 /// ending of a shard with no record) is [`START`]. A counter number `n` is
 /// `OFFSET + n`, and a Cassandra clock value stays as stored.
 pub(crate) fn reported_number(stored: &str, width: usize) -> String {
-    if !stored.is_empty() && stored.bytes().all(|b| b == b'0') {
-        return format!("{START:0>width$}");
-    }
     match stored.parse::<u128>() {
-        Ok(n) if width == COUNTER_WIDTH => (OFFSET + n).to_string(),
+        Ok(0) => format!("{START:0>width$}"),
+        Ok(n) if width == DEFAULT_SEQ_NUMBER_WIDTH => (OFFSET + n).to_string(),
         _ => stored.to_owned(),
     }
 }
@@ -62,7 +59,7 @@ pub(crate) fn report_shards(shards: &mut [Shard], width: usize) {
 pub(crate) fn stored_number(raw: &str, width: usize) -> Result<Option<u128>, DynamoDbError> {
     let n = parse_sequence_number(raw)?;
     Ok(match n {
-        _ if width != COUNTER_WIDTH => Some(n),
+        _ if width != DEFAULT_SEQ_NUMBER_WIDTH => Some(n),
         n if n >= OFFSET => Some(n - OFFSET),
         n if n >= OLD_LIMIT => None,
         n => Some(n),
@@ -91,7 +88,7 @@ pub(crate) fn stored_number(raw: &str, width: usize) -> Result<Option<u128>, Dyn
 /// A client can hold a number that an earlier release reported, below 10^19
 /// on `MongoDB`, `PostgreSQL` and `SQLite`. Cassandra issues numbers of 23
 /// digits. A range here would refuse numbers that clients hold.
-/// Revisit if sequence numbers move to the service's number space.
+/// Revisit with #622, together with the numbers below 10^19.
 pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
     fold_decimal_digits(raw).parse::<u128>().map_err(|_| {
         DynamoDbError::ValidationException("Invalid SequenceNumber for the shard".to_owned())
@@ -202,21 +199,21 @@ mod tests {
         let o: Map = reported_number;
         let i: Map = |n, w| after_sequence_position(n, w).unwrap();
         let rows: &[(Map, &str, usize, &str)] = &[
-            (o, "000000000000000000000", 21, "100000000000000000000"),
-            (o, "00000000000000000000000", 23, "00100000000000000000000"),
+            (o, "000000000000000000000", 21, "100010000000000000000"),
+            (o, "00000000000000000000000", 23, "00100010000000000000000"),
             (o, "000001797432632000001", 21, "200001797432632000001"),
             (o, "17974365036100000006274", 23, "17974365036100000006274"),
             (i, "9999999999999999999", 21, "009999999999999999999"),
             (i, "10000000000000000000", 21, ""),
-            (i, "99999999999999999999", 21, ""),
-            (i, "100000000000000000000", 21, ""),
-            (i, "100000000000000000001", 21, ""),
+            (i, "100009999999999999999", 21, ""),
+            (i, "100010000000000000000", 21, ""),
+            (i, "100010000000000000001", 21, ""),
             (i, "199999999999999999999", 21, ""),
             (i, "200000000000000000000", 21, "000000000000000000000"),
             (i, "200000000000000000001", 21, "000000000000000000001"),
             (i, "1000000000000000000000", 21, "800000000000000000000"),
             (i, "10000000000000000000000", 21, "9800000000000000000000"),
-            (i, "100000000000000000000", 23, "00100000000000000000000"),
+            (i, "100010000000000000000", 23, "00100010000000000000000"),
             (i, "17974365036100000006274", 23, "17974365036100000006274"),
         ];
         let wrong: Vec<_> = rows

@@ -491,6 +491,11 @@ async fn describe_stream_serves_the_children_of_the_named_shard() {
                 .map(|s| &s["ParentShardId"])
                 .collect();
             assert!(parents.iter().all(|p| *p == &json!(id(parent))), "{row}");
+            // A child copies its sibling's stored start of zero.
+            for s in desc["Shards"].as_array().expect("a Shards list") {
+                let start = &s["SequenceNumberRange"]["StartingSequenceNumber"];
+                assert_eq!(start, "100010000000000000000", "{row}");
+            }
         }
     }
 }
