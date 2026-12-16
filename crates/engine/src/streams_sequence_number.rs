@@ -219,8 +219,11 @@ mod tests {
             (i, "100000000000000000000", 23, "00100000000000000000000"),
             (i, "17974365036100000006274", 23, "17974365036100000006274"),
         ];
-        for (map, number, width, expected) in rows {
-            assert_eq!(map(number, *width), *expected, "{number} width={width}");
-        }
+        let wrong: Vec<_> = rows
+            .iter()
+            .filter(|(map, number, width, expected)| map(number, *width) != *expected)
+            .map(|(map, number, width, _)| (*number, *width, map(number, *width)))
+            .collect();
+        assert!(wrong.is_empty(), "rows that map wrong: {wrong:?}");
     }
 }
