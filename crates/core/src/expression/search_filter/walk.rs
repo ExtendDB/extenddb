@@ -12,12 +12,10 @@
 use std::collections::HashMap;
 
 use super::grammar::{Call, Element, Node, Operand};
-use crate::expression::CompareOp;
 use crate::expression::resolver::{ANY_TYPE, attribute_type_code};
+use crate::expression::{CompareOp, MAX_IN_OPERANDS, too_many_in_operands};
 use crate::types::AttributeValue;
 
-/// The most values an IN list takes.
-pub(super) const MAX_IN_OPERANDS: usize = 100;
 /// The most operators an expression takes.
 pub(super) const MAX_OPERATORS: usize = 300;
 /// The combined size limit: the expression plus every substitution it makes.
@@ -76,7 +74,8 @@ fn check_leaf(node: &Node, maps: &Maps<'_>) -> Result<(), String> {
                     unordered_value(side, maps, symbol)?;
                 }
             }
-            distinct_first_operand(compare_symbol(*op), left, [right], maps)
+            let symbol = crate::expression::resolver::compare_op_symbol(*op);
+            distinct_first_operand(symbol, left, [right], maps)
         }
         Node::Between { subject, low, high } => {
             for o in [subject, low, high] {
@@ -94,10 +93,7 @@ fn check_leaf(node: &Node, maps: &Maps<'_>) -> Result<(), String> {
                 operand(o, maps)?;
             }
             if list.len() > MAX_IN_OPERANDS {
-                return Err(format!(
-                    "The IN operator is provided with too many operands; number of operands: {}",
-                    list.len()
-                ));
+                return Err(too_many_in_operands(list.len()));
             }
             distinct_first_operand("IN", subject, list.iter(), maps)
         }
@@ -287,14 +283,6 @@ fn ordering_symbol(op: CompareOp) -> Option<&'static str> {
         CompareOp::Gt => Some(">"),
         CompareOp::Ge => Some(">="),
         CompareOp::Eq | CompareOp::Ne => None,
-    }
-}
-
-pub(super) fn compare_symbol(op: CompareOp) -> &'static str {
-    match op {
-        CompareOp::Eq => "=",
-        CompareOp::Ne => "<>",
-        other => ordering_symbol(other).unwrap_or_default(),
     }
 }
 

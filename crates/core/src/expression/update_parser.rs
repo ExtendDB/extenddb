@@ -26,6 +26,7 @@
 use super::ast::{ArithOp, Expr, UpdateAction};
 use super::kind::ExpressionKind;
 use super::parser_common;
+use super::reserved_words::validate_no_reserved_words;
 use super::semantics::check_update_call_name;
 use super::syntax_error::{is_operator_or_keyword, syntax_error};
 use super::tokenizer::Token;
@@ -41,14 +42,27 @@ const DEFAULT_MAX_DEPTH: usize = 150;
 struct Nesting {
     depth: usize,
     max_depth: usize,
+    /// Report a reserved word written ahead of the crossing before the
+    /// refusal of the crossing (see [`parse_update_sections_reserved`]).
+    reserved_ahead: bool,
 }
 
 impl Nesting {
-    fn new(max_depth: usize) -> Self {
+    fn new(max_depth: usize, reserved_ahead: bool) -> Self {
         Self {
             depth: 0,
             max_depth,
+            reserved_ahead,
         }
+    }
+
+    /// Called before entering a level: at the crossing, a reserved word
+    /// written ahead of it comes first, as on Amazon `DynamoDB`.
+    fn check_ahead(&self, tokens: &[Token], end: usize) -> Result<(), DynamoDbError> {
+        if self.reserved_ahead && self.depth >= self.max_depth {
+            validate_no_reserved_words(&tokens[..end])?;
+        }
+        Ok(())
     }
 
     /// Enter one level, refusing the expression past `max_depth`.
@@ -148,6 +162,23 @@ pub fn parse_update_sections(
     source: &str,
     max_depth: usize,
 ) -> Result<ParsedUpdate, DynamoDbError> {
+    parse_update_sections_reserved(tokens, source, max_depth, false)
+}
+
+/// [`parse_update_sections`], and with `reserved_ahead` a reserved word
+/// written ahead of the call or parenthesis that crosses `max_depth` is
+/// reported instead of the crossing's own refusal (measured 2026-12-16:
+/// `SET out = :n, b = ` and 151 nested `list_append(b, ` report `out`).
+///
+/// # Errors
+///
+/// As [`parse_update_sections`], and the reserved-word error above.
+pub fn parse_update_sections_reserved(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+    reserved_ahead: bool,
+) -> Result<ParsedUpdate, DynamoDbError> {
     parser_common::check_redundant_parens(tokens).map_err(|msg| {
         DynamoDbError::ValidationException(format!("Invalid UpdateExpression: {msg}"))
     })?;
@@ -155,7 +186,7 @@ pub fn parse_update_sections(
     let mut pos = 0;
     let mut actions = Vec::new();
     let mut sections: Vec<UpdateSection> = Vec::new();
-    let mut nesting = Nesting::new(max_depth);
+    let mut nesting = Nesting::new(max_depth, reserved_ahead);
 
     while pos < tokens.len() {
         let start = actions.len();
@@ -347,6 +378,7 @@ fn parse_set_operand(
         }
         Token::Ident(name) => {
             if *pos + 1 < tokens.len() && tokens[*pos + 1] == Token::LParen {
+                nesting.check_ahead(tokens, *pos)?;
                 if nesting.depth >= nesting.max_depth {
                     check_update_call_name(name)?;
                 }
@@ -361,6 +393,7 @@ fn parse_set_operand(
         Token::NameRef(_) => parser_common::parse_path(tokens, pos).map(Expr::Path),
         Token::LParen => {
             *pos += 1; // consume '('
+            nesting.check_ahead(tokens, *pos)?;
             nesting.enter()?;
             let expr = parse_value_expr(tokens, src, pos, nesting)?;
             nesting.leave();

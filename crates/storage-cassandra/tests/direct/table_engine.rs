@@ -471,4 +471,91 @@ mod tests {
             (later.table_id, TableStatus::Active)
         );
     }
+
+    /// A read that times out after the request wrote answers 500, because
+    /// the request can have applied. DeleteTable reads the TTL buckets after
+    /// it dropped the data table. ImportTable reads the key schema of its new
+    /// table, and the item before it writes the first one. A test hook lets
+    /// `after` reads of the named table answer and times out the next one.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn test_a_read_after_the_request_wrote_answers_internal() {
+        use extenddb_core::types::DeleteTableInput;
+        use extenddb_storage::TableEngine;
+        use extenddb_storage_cassandra::test_hooks::time_out_reads;
+
+        if crate::helpers::skip_without_cassandra() {
+            return;
+        }
+        let (isolated, account) = engine_without_delay("readafterwrite").await;
+        let engine = &isolated.engine;
+        let (catalog, data) = (engine.catalog_keyspace(), engine.account_keyspace(&account));
+        for (request, hooked, after) in [
+            ("DeleteTable", format!("{data}.ttl_expiration_buckets"), 0),
+            ("ImportTable", format!("{data}.items_"), 0),
+            // After the table list of the quota check and the read of
+            // DescribeTable in the wait for ACTIVE.
+            ("ImportTableKeys", format!("{catalog}.tables"), 2),
+        ] {
+            if request == "DeleteTable" {
+                let input = crate::update_item_retry::table_input(request);
+                engine
+                    .create_table(&account, input)
+                    .await
+                    .expect("CreateTable");
+            }
+            time_out_reads(&hooked, after, 1);
+            let answer = if request == "DeleteTable" {
+                let input = DeleteTableInput {
+                    table_name: request.to_owned(),
+                };
+                format!("{:?}", engine.delete_table(&account, input).await.map(drop))
+            } else {
+                format!("{:?}", import(engine, &account, request).await.map(drop))
+            };
+            time_out_reads(&hooked, 0, 0);
+            assert!(answer.starts_with("Err(Internal"), "{request}: {answer}");
+        }
+    }
+
+    /// ImportTable of a table `name` keyed as `table_input` keys it, from a
+    /// file of one item, through the engine's handler on `engine`.
+    #[cfg(feature = "test-hooks")]
+    async fn import(
+        engine: &std::sync::Arc<CassandraEngine>,
+        account: &str,
+        name: &str,
+    ) -> Result<serde_json::Value, extenddb_core::error::DynamoDbError> {
+        use std::sync::Arc;
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let root = dir.path().canonicalize().expect("a canonical path");
+        std::fs::create_dir_all(root.join(account)).expect("the account's directory");
+        let file = root.join(account).join("items.json");
+        std::fs::write(&file, r#"{"Item": {"id": {"S": "a"}}}"#).expect("the file");
+        let storage: Arc<CassandraEngine> = Arc::clone(engine);
+        let ctx = extenddb_engine::OperationContext {
+            storage,
+            backup: Arc::new(extenddb_engine::BackupRuntime::new(1)),
+            limits: Arc::new(extenddb_core::limits::LimitsConfig::default()),
+            region: Arc::from("us-east-1"),
+            account_id: Arc::from(account),
+            import_paths: Arc::from(vec![Arc::new(root)]),
+            export_paths: Arc::from(Vec::new()),
+            authorized_key_info: extenddb_engine::AuthorizedKeyInfo::new(),
+            auth_cache: Default::default(),
+            table_key_info_lookup: None,
+            item_authorizer: None,
+        };
+        let body = serde_json::json!({
+            "FileSource": {"Path": file.display().to_string()},
+            "InputFormat": "DYNAMODB_JSON",
+            "TableCreationParameters": {
+                "TableName": name,
+                "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }
+        });
+        extenddb_engine::handle_import_table(body, &ctx).await
+    }
 }

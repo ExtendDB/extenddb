@@ -7,7 +7,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
-    ShardIteratorType, StreamDescription,
+    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::stream_label_creation_date_time;
@@ -157,7 +157,8 @@ pub async fn handle_list_streams(
 /// presence, then the model's constraints in one message (`SequenceNumber`
 /// length, `ShardIteratorType` null or enum, `ShardId` null or length), then
 /// the parameter rules per type, then stream and shard existence, then the
-/// `SequenceNumber` refusal of `TRIM_HORIZON` and `LATEST`.
+/// `SequenceNumber` refusal of `TRIM_HORIZON` and `LATEST`, then the form check
+/// of the `SequenceNumber` of `AT_SEQUENCE_NUMBER` and `AFTER_SEQUENCE_NUMBER`.
 ///
 /// # Errors
 ///
@@ -199,7 +200,12 @@ pub async fn handle_get_shard_iterator(
             let raw = input.sequence_number.as_deref().unwrap_or_default();
             resolve_at_sequence(ctx.storage.as_ref(), &input.shard_id, raw, width, ending).await?
         }
-        ShardIteratorType::AfterSequenceNumber => input.sequence_number.clone().unwrap_or_default(),
+        ShardIteratorType::AfterSequenceNumber => {
+            crate::streams_sequence_number::after_sequence_position(
+                input.sequence_number.as_deref().unwrap_or_default(),
+                width,
+            )?
+        }
         ShardIteratorType::AtTimestamp => {
             resolve_at_timestamp(
                 ctx.storage.as_ref(),
@@ -243,8 +249,9 @@ pub async fn handle_get_shard_iterator(
 /// An absent, null or empty `StreamArn` is `Invalid StreamArn` on its own,
 /// before any clause (measured 2026-11-23, us-east-1; the server refuses a
 /// malformed one before the handler). Then the constraints join one message:
-/// the `SequenceNumber` is at least 21 characters (measured 2026-10-24 with
-/// "0"), the `ShardIteratorType` is present and a member, the `ShardId` is
+/// the `SequenceNumber` is 21 to 40 characters (measured 2026-10-24 with "0"
+/// and 2026-12-08 and 2026-12-14 with 41 digits, which joins the other
+/// clauses in the same order), the `ShardIteratorType` is present and a member, the `ShardId` is
 /// present and at least 28 characters. The service joins every violation under
 /// one `N validation errors detected`, in this order and with no value quoted
 /// (measured 2026-11-20 and 2026-11-23, us-east-1). The `ShardId` maximum is
@@ -262,15 +269,19 @@ fn constraint_violations(body: &Value) -> Result<(), DynamoDbError> {
         ));
     }
     let mut clauses = Vec::new();
-    if body
-        .get("SequenceNumber")
-        .and_then(Value::as_str)
-        .is_some_and(|n| n.chars().count() < 21)
-    {
-        clauses.push(clause(
-            "sequenceNumber",
-            "have length greater than or equal to 21",
-        ));
+    if let Some(n) = body.get("SequenceNumber").and_then(Value::as_str) {
+        let len = n.chars().count();
+        if len < 21 {
+            clauses.push(clause(
+                "sequenceNumber",
+                "have length greater than or equal to 21",
+            ));
+        } else if len > 40 {
+            clauses.push(clause(
+                "sequenceNumber",
+                "have length less than or equal to 40",
+            ));
+        }
     }
     match body.get("ShardIteratorType") {
         None | Some(Value::Null) => clauses.push(clause("shardIteratorType", "not be null")),
@@ -308,7 +319,7 @@ pub(crate) async fn resolve_at_sequence(
     width: usize,
     ending: Option<String>,
 ) -> Result<String, DynamoDbError> {
-    iterator_params::parse_sequence_number(raw)?;
+    crate::streams_sequence_number::parse_sequence_number(raw)?;
     let last = match ending {
         Some(_) => storage
             .latest_sequence_number(shard_id)
@@ -542,17 +553,46 @@ pub async fn handle_get_records(
         Some(it.sequence.clone())
     };
 
-    let (records, last_seq) = ctx
-        .storage
-        .get_stream_records(
-            &ctx.account_id,
-            stream_arn,
-            &it.shard_id,
-            after_sequence.as_deref(),
-            limit,
-        )
-        .await
-        .map_err(storage_to_dynamo)?;
+    // A page ends at `limit` records or at the record that brings it to the
+    // page total (`records_in_page`). Storage is read in batches that double
+    // from 16 records, each after the last record read, so a page of large
+    // records reads 16 records, not `limit`. The loop ends at the page total,
+    // at `limit` records, or at a batch shorter than asked, which storage
+    // returns only when the shard has no more records to return now
+    // (`StreamEngine::get_stream_records`). Every other batch returns all it
+    // asked for, so `limit` 1000 takes at most six reads (16, 32, 64, 128,
+    // 256 and 504). The next iterator starts after the last record in the
+    // page, as it does after a page that `limit` ends.
+    let mut records: Vec<StreamRecord> = Vec::new();
+    let mut last_seq: Option<String> = None;
+    let mut batch = 16_i64;
+    loop {
+        let read = i64::try_from(records.len()).unwrap_or(limit);
+        let want = batch.min(limit - read);
+        let (more, more_last) = ctx
+            .storage
+            .get_stream_records(
+                &ctx.account_id,
+                stream_arn,
+                &it.shard_id,
+                last_seq.as_deref().or(after_sequence.as_deref()),
+                want,
+            )
+            .await
+            .map_err(storage_to_dynamo)?;
+        let got = i64::try_from(more.len()).unwrap_or(want);
+        records.extend(more);
+        last_seq = more_last.or(last_seq);
+        if let Some(kept) = records_in_page(&records) {
+            records.truncate(kept);
+            last_seq = records.last().map(|r| r.dynamodb.sequence_number.clone());
+            break;
+        }
+        if got < want || read + got >= limit {
+            break;
+        }
+        batch = batch.saturating_mul(2);
+    }
 
     // Build next iterator, carrying the same stream ARN and a fresh timestamp
     // so the 15-minute window resets.
@@ -596,6 +636,55 @@ pub const GET_RECORDS_LIMIT_TOO_LARGE: &str =
 
 /// The largest `Limit` `GetRecords` accepts.
 const GET_RECORDS_MAX_LIMIT: i64 = 1000;
+
+/// The page total at which a `GetRecords` page ends (`records_in_page`).
+const GET_RECORDS_PAGE_BYTES: i64 = 524_288;
+
+/// What each record adds to the page total besides its stored `SizeBytes`.
+const GET_RECORDS_RECORD_BYTES: i64 = 436;
+
+/// How many of `records` one `GetRecords` page holds once they reach the page
+/// total: the records up to and including the one that brings the total to
+/// [`GET_RECORDS_PAGE_BYTES`]. A record counts [`GET_RECORDS_RECORD_BYTES`]
+/// plus its stored `SizeBytes` (the size of the item its write left), and a
+/// REMOVE record counts [`GET_RECORDS_RECORD_BYTES`] alone. `None` while the
+/// records stay under the total. A page always holds its first record.
+///
+/// Measured on `DynamoDB` Streams in us-east-1 on 2026-12-16, with INSERT
+/// records of one shard: five 389,131-byte items come in pages of 2, 2 and 1,
+/// three of 260,000 bytes in one page and three of 262,000 bytes in pages of 2
+/// and 1, 100 of 10,000 bytes in pages of 51 and 49, and 450 of 1,000 to 1,002
+/// bytes in pages of 365 and 85. The two constants are a fit to these pages:
+/// with 436 bytes a record they allow a total above 523,322 and up to 524,312
+/// bytes, and at 524,288 bytes a count from 435 to 438 bytes a record. A
+/// `KEYS_ONLY` or `NEW_AND_OLD_IMAGES` record counts like a `NEW_IMAGE` one
+/// (the 389,131-byte row in each). A binary attribute counts its bytes: three
+/// 200,013-byte items with a binary value share a page, which their base64
+/// text would not. The service sometimes ends a page before the total, at a
+/// point that the request does not show (5 of 63 measured reads). A second
+/// read from the same position ended at the same record. Here a page is
+/// always the largest that the total and `limit` allow. Six REMOVE records of
+/// 200,013-byte items come in one page on the service, as here. The service
+/// ends pages of larger REMOVE records sooner, and gives a MODIFY record of
+/// two 389,133-byte items a page of its own, where here a MODIFY record
+/// counts its new item.
+fn records_in_page(records: &[StreamRecord]) -> Option<usize> {
+    let mut total = 0_i64;
+    records
+        .iter()
+        .position(|r| {
+            let size = if r.event_name == StreamEventName::Remove {
+                0
+            } else {
+                r.dynamodb.size_bytes
+            };
+            total = total
+                .saturating_add(size)
+                .saturating_add(GET_RECORDS_RECORD_BYTES);
+            total >= GET_RECORDS_PAGE_BYTES
+        })
+        .map(|last| last + 1)
+}
 
 /// The page size a `GetRecords` call asked for, or the service's refusal.
 ///

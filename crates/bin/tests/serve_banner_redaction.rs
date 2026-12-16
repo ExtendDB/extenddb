@@ -12,7 +12,9 @@
 //! `EXTENDDB_TEST_PG_CONNECTION_STRING` names, as the `PostgreSQL` storage
 //! tests do; without it they report a skip and pass, and
 //! `EXTENDDB_TEST_PG_REQUIRED` turns the skip into a failure.
-//! `EXTENDDB_TEST_SERVE_PORT` sets the port `serve` binds (default 0).
+//! `EXTENDDB_TEST_SERVE_PORT` sets the port `serve` binds (default 0). The
+//! serve tests run in parallel by default, so a fixed port needs
+//! `--test-threads=1`.
 
 #![cfg(feature = "postgres")]
 
@@ -25,6 +27,9 @@ use std::time::Duration;
 use sqlx::Connection;
 
 const SECRET: &str = "SENTINEL7771441";
+
+/// The password of the first admin `init` creates.
+const ADMIN_PASSWORD: &str = "AdminThrowaway1784";
 
 /// A directory removed when the test ends, a failed test included.
 struct Dir(PathBuf);
@@ -169,14 +174,152 @@ fn migrate_hides_a_secret_key_split_by_a_tab_or_line_break() {
             "{key:?}"
         );
     }
-    // sqlx does not read `sslpassword`, and its warning about a parameter it
-    // does not read prints the value (#1784), so this value is no sentinel.
+    // sqlx does not read `sslpassword`; its warning about such a parameter
+    // is not logged (#1784).
     assert_eq!(
         catalog_line(
-            "postgresql://u@h.invalid/d?sslmode=require&ssl\npass\rword=KEYPW",
+            &format!("postgresql://u@h.invalid/d?sslmode=require&ssl\npass\rword={SECRET}"),
             false
         ),
         "postgresql://u@h.invalid/d?sslmode=require&sslpassword=***"
+    );
+}
+
+/// The warning `migrate` prints for the query parameters of its connection
+/// string: a known parameter name is shown, any other key is only counted.
+const UNREAD: &str = "query parameters the driver does not read, so they have no effect: ";
+
+/// The PostgreSQL driver logs a query parameter it does not read with its
+/// value (#1784). It reads `password` and no other secret key, matches keys
+/// case-sensitively, and splits the query at a raw `&`. That line is not
+/// logged; ExtendDB's own warning names the parameter, or counts it when it
+/// is no known parameter name, and shows no value. `migrate` parses the
+/// string before it connects, so no server is needed.
+#[test]
+fn migrate_does_not_log_a_query_value_the_driver_does_not_read() {
+    for (input, shown, unread) in [
+        (
+            format!("postgresql://u:PW@h.invalid/d?sslpassword={SECRET}"),
+            "postgresql://u:***@h.invalid/d?sslpassword=***",
+            "sslpassword.",
+        ),
+        (
+            format!("postgresql://u:PW@h.invalid/d?Password={SECRET}"),
+            "postgresql://u:***@h.invalid/d?Password=***",
+            "Password.",
+        ),
+        (
+            format!("postgresql://u@h.invalid/d?password=SE&{SECRET}"),
+            "postgresql://u@h.invalid/d?password=***",
+            "1 other parameter(s).",
+        ),
+        (
+            "postgresql://u:PW@h.invalid/d?ssl_mode=require".to_owned(),
+            "postgresql://u:***@h.invalid/d?ssl_mode=require",
+            "ssl_mode.",
+        ),
+    ] {
+        let dir = Dir::new("migrate-driver-warning");
+        let config = dir.0.join("extenddb.toml");
+        std::fs::write(
+            &config,
+            format!("[storage.postgres]\nconnection_string = {input:?}\n"),
+        )
+        .unwrap();
+        let mut command = extenddb(&dir.0);
+        command.arg("migrate").arg("--config").arg(&config);
+        let all = printed(&mut command);
+        assert_eq!(
+            line_after(&all, "Catalog:"),
+            format!("{shown} (postgres)"),
+            "{input:?}"
+        );
+        assert!(
+            !all.contains("unrecognized connect parameter"),
+            "{input:?}:\n{all}"
+        );
+        let warnings: Vec<&str> = all.lines().filter(|l| l.contains(UNREAD)).collect();
+        assert_eq!(warnings.len(), 1, "{input:?}: one warning:\n{all}");
+        assert!(
+            warnings[0].contains(&format!("{UNREAD}{unread}")),
+            "{input:?}:\n{all}"
+        );
+    }
+}
+
+/// `manage` loads its configuration for an `https` endpoint and connects
+/// to no database. Its stdout is the server's JSON answer, so the warning
+/// goes to stderr; with no server listening, stdout is empty.
+#[test]
+fn manage_logs_the_warning_on_stderr_and_not_on_stdout() {
+    let dir = Dir::new("manage-warning");
+    let config = dir.0.join("extenddb.toml");
+    let cs = "postgresql://u:PW@h.invalid/d?connect_timeout=5";
+    std::fs::write(
+        &config,
+        format!("[storage.postgres]\nconnection_string = {cs:?}\n"),
+    )
+    .unwrap();
+    let output = extenddb(&dir.0)
+        .args([
+            "manage",
+            "--endpoint",
+            "https://127.0.0.1:9",
+            "--user",
+            "admin",
+        ])
+        .args(["--password", "x", "--config"])
+        .arg(&config)
+        .arg("list-accounts")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(stdout, "", "stderr:\n{stderr}");
+    let warnings = stderr.lines().filter(|l| l.contains(UNREAD)).count();
+    assert_eq!(warnings, 1, "{stderr}");
+    assert!(
+        stderr.contains(&format!("{UNREAD}connect_timeout.")),
+        "{stderr}"
+    );
+}
+
+/// Only the warning moves to stderr: `destroy` (refused without `--yes`)
+/// still logs its other events, such as the backend line, on stdout.
+#[test]
+fn destroy_logs_its_other_events_on_stdout_and_the_warning_on_stderr() {
+    let dir = Dir::new("destroy-warning");
+    let config = dir.0.join("extenddb.toml");
+    let cs = "postgresql://u:PW@h.invalid/d?connect_timeout=5";
+    std::fs::write(
+        &config,
+        format!("[storage.postgres]\nconnection_string = {cs:?}\n"),
+    )
+    .unwrap();
+    let output = extenddb(&dir.0)
+        .args(["destroy", "--pg-user", "postgres", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(!output.status.success(), "destroy ran without --yes");
+    let backend = "extenddb_storage::bootstrapper";
+    assert_eq!(
+        stdout.lines().filter(|l| l.contains(backend)).count(),
+        1,
+        "{stdout}"
+    );
+    assert!(!stderr.contains(backend), "{stderr}");
+    assert!(!stdout.contains(UNREAD), "{stdout}");
+    assert_eq!(
+        stderr.lines().filter(|l| l.contains(UNREAD)).count(),
+        1,
+        "{stderr}"
     );
 }
 
@@ -238,7 +381,9 @@ impl Deployment {
             .arg("--config")
             .arg(&config)
             .env("EXTENDDB_PG_PASSWORD", admin_password)
-            .env("EXTENDDB_APP_PASSWORD", SECRET);
+            .env("EXTENDDB_APP_PASSWORD", SECRET)
+            .env("EXTENDDB_ADMIN_USER", "admin")
+            .env("EXTENDDB_ADMIN_PASSWORD", ADMIN_PASSWORD);
         let all = printed(&mut init);
         assert!(all.contains("extenddb init complete"), "init:\n{all}");
         d.config = std::fs::read_to_string(&config).expect("the config init wrote");
@@ -386,6 +531,138 @@ fn serve_shows_the_password_hidden_in_its_storage_and_startup_lines() {
     }
 }
 
+/// `serve` parses the string in its catalog check and again once its own
+/// subscriber is set; neither logs the value of a query parameter the
+/// driver does not read (#1784); its own warning names a known key and
+/// counts any other. The last form gives the driver a wrong password, so
+/// `serve` stops at its check.
+#[test]
+fn serve_does_not_log_a_query_value_the_driver_does_not_read() {
+    let Some(d) = Deployment::new() else {
+        return;
+    };
+    for (input, starts, unread) in [
+        (
+            format!("postgresql://APP:{SECRET}@HOST/CATALOG?sslpassword={SECRET}"),
+            true,
+            "sslpassword.",
+        ),
+        (
+            format!("postgresql://APP:{SECRET}@HOST/CATALOG?Password={SECRET}"),
+            true,
+            "Password.",
+        ),
+        (
+            format!("postgresql://APP:{SECRET}@HOST/CATALOG?password={SECRET}&RET{SECRET}"),
+            true,
+            "1 other parameter(s).",
+        ),
+        (
+            format!("postgresql://APP:{SECRET}@HOST/CATALOG?ssl_mode=require"),
+            true,
+            "ssl_mode.",
+        ),
+        (
+            format!("postgresql://APP@HOST/CATALOG?password=SE&{SECRET}"),
+            false,
+            "1 other parameter(s).",
+        ),
+    ] {
+        let input = d.fill(&input);
+        let all = d.serve(&input);
+        assert_eq!(
+            all.contains(" catalog_db="),
+            starts,
+            "{input:?}: startup line:\n{all}"
+        );
+        // The check has parsed the string by the time it prints either line.
+        let reached = if starts { "storage:" } else { "Error:" };
+        assert!(!line_after(&all, reached).is_empty(), "{input:?}:\n{all}");
+        assert!(
+            !all.contains("unrecognized connect parameter"),
+            "{input:?}:\n{all}"
+        );
+        // The catalog check logs the warning; a server that starts also
+        // prints it in its banner and logs it once its subscriber is set.
+        let warnings: Vec<&str> = all.lines().filter(|l| l.contains(UNREAD)).collect();
+        assert_eq!(
+            warnings.len(),
+            if starts { 3 } else { 1 },
+            "{input:?}:\n{all}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|l| l.contains(&format!("{UNREAD}{unread}"))),
+            "{input:?}:\n{all}"
+        );
+    }
+}
+
+/// The data database connection string the catalog holds is read back by
+/// each later command; the warning names its unread keys there too, with
+/// no value.
+#[test]
+fn a_later_command_warns_about_the_stored_data_connection_string() {
+    let Some(d) = Deployment::new() else {
+        return;
+    };
+    assert!(!d.config.contains("[auth.encryption]"), "{}", d.config);
+    let kek = d.dir.0.join("kek.b64");
+    // 32 bytes of 'A', in base64.
+    std::fs::write(&kek, "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&kek, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let config = d.config_with(&d.fill(&format!("postgresql://APP:{SECRET}@HOST/CATALOG")));
+    let mut switch = extenddb(&d.dir.0);
+    switch.args(["encryption-key", "switch", "--yes", "--key-file"]);
+    switch.arg(&kek).arg("--config").arg(&config);
+    let all = printed(&mut switch);
+    let mut body = std::fs::read_to_string(&config).unwrap();
+    body.push_str(&format!(
+        "\n[auth.encryption]\nkey_file = {:?}\n",
+        kek.display().to_string()
+    ));
+    std::fs::write(&config, body).unwrap();
+    let data = format!(
+        "postgresql://{}:{SECRET}@{}/{}?ssl_mode=require&sslpassword={SECRET}",
+        d.app, d.host_port, d.data
+    );
+    let mut set = extenddb(&d.dir.0);
+    set.args(["encryption-key", "set-data-connection", "--yes", "--config"])
+        .arg(&config)
+        .stdin(Stdio::piped());
+    let mut child = set.spawn().unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), data.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let set_all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!set_all.contains(SECRET), "{set_all}");
+    assert!(
+        set_all.contains("was written"),
+        "switch:\n{all}\nset:\n{set_all}"
+    );
+    let stored = format!("The data database connection string the catalog holds has {UNREAD}");
+    for command in ["migrate", "verify"] {
+        let mut later = extenddb(&d.dir.0);
+        later.arg(command).arg("--config").arg(&config);
+        let all = printed(&mut later);
+        let lines: Vec<&str> = all.lines().filter(|l| l.contains(&stored)).collect();
+        assert_eq!(lines.len(), 1, "{command}:\n{all}");
+        assert!(
+            lines[0].contains(&format!("{stored}ssl_mode, sslpassword.")),
+            "{all}"
+        );
+        assert!(!all.contains("unrecognized connect parameter"), "{all}");
+    }
+}
+
 #[test]
 fn serve_and_migrate_show_the_password_hidden_when_they_refuse_the_catalog() {
     let Some(d) = Deployment::new() else {
@@ -411,4 +688,87 @@ fn serve_and_migrate_show_the_password_hidden_when_they_refuse_the_catalog() {
         "migrate"
     );
     assert_eq!(line_after(&all, "Error:"), refusal, "migrate");
+}
+
+/// With an unread parameter in the connection string, `manage` prints the
+/// server's JSON answer on stdout and nothing else; the warning it logs
+/// when it loads its configuration is on stderr.
+#[test]
+fn manage_stdout_is_json_with_an_unread_parameter() {
+    let Some(d) = Deployment::new() else {
+        return;
+    };
+    let config = d.config_with(&d.fill(&format!(
+        "postgresql://APP:{SECRET}@HOST/CATALOG?connect_timeout=5"
+    )));
+    let port = std::env::var("EXTENDDB_TEST_SERVE_PORT").unwrap_or_else(|_| "0".to_owned());
+    let mut server = extenddb(&d.dir.0)
+        .args(["serve", "--foreground", "-p", &port, "--config"])
+        .arg(&config)
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    for stream in [
+        Box::new(server.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+        Box::new(server.stderr.take().unwrap()),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+    }
+    drop(tx);
+    let mut bound = None;
+    while let Ok(line) = rx.recv_timeout(Duration::from_secs(60)) {
+        if let Some((_, addr)) = line.split_once(" starting on ") {
+            bound = Some(addr.trim().to_owned());
+        }
+        if line.contains(" catalog_db=") {
+            break;
+        }
+    }
+    let endpoint = format!("https://{}", bound.expect("a banner line"));
+    let mut answer = None;
+    for _ in 0..40 {
+        let output = extenddb(&d.dir.0)
+            .args([
+                "manage",
+                "--endpoint",
+                &endpoint,
+                "--user",
+                "admin",
+                "--config",
+            ])
+            .arg(&config)
+            .arg("list-accounts")
+            .env("EXTENDDB_PASSWORD", ADMIN_PASSWORD)
+            .output()
+            .unwrap();
+        if output.status.success() {
+            answer = Some(output);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    let output = answer.expect("manage list-accounts succeeds");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let accounts: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}):\n{stdout}"));
+    assert!(accounts.is_array(), "{stdout}");
+    assert_eq!(
+        stderr.lines().filter(|l| l.contains(UNREAD)).count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        !format!("{stdout}{stderr}").contains(SECRET),
+        "{stdout}{stderr}"
+    );
 }
