@@ -13,9 +13,9 @@ repeated first operand or a begins_with operand of the wrong type written
 before the bounds comes first, and the bounds come first when they are written
 before it. A number the item number rules refuse comes first wherever it is
 written. A set_add whose first argument is not the assignment target comes
-after a syntax error in the condition and the faults of the condition, and
-before a later SET value's own fault, including one that stops the parse, and
-the checks of a later set_add or set_delete.
+after a syntax error and the faults of the condition, and before a later SET
+value's own fault, including one that stops the parse, and the checks of a
+later set_add or set_delete.
 
 Dual-target: EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the
 tests run against the live service with the default credential chain. The
@@ -72,6 +72,10 @@ DOCUMENT_PATH = (
 SET_ADD = "The first argument to SET_ADD must equal the assignment value at 1:{at}:7"
 SET_DELETE = "The first argument to SET_DELETE must equal the assignment value at 1:{at}:10"
 NEGATIVE_ZERO = "Negative zero decimal is not supported under key root at 1:{zero}:3"
+RIGHT_PAREN = "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN"
+KEYWORD = "Statement wasn't well formed, can't be processed: Unexpected keyword"
+LEFT_OVER = "Statement wasn't well formed, can't be processed: Unexpected token after expression"
+SIMPLE_PATH = "Statement wasn't well formed, can't be processed: Expected identifier for simple path"
 SIZE_COUNT = (
     "Incorrect number of operands for operator or function; operator or function: size, "
     "number of operands: 2"
@@ -81,6 +85,23 @@ MIXED = [{"N": "1"}, {"S": "b"}]
 REVERSED = [{"N": "9"}, {"N": "1"}]
 UPDATE_K1 = "UPDATE \"t\" SET z = 'z' WHERE pk = 'k1' AND score BETWEEN 9 AND 1"
 SET_ADD_TWICE = f"UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = set_add(w, 1) WHERE {K}"
+
+# A syntax error after a set_add or set_delete whose first argument is not the
+# assignment target comes first: (statement, message), in each request kind.
+SYNTAX_AFTER_A_CALL = [
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = (1 WHERE {K}", RIGHT_PAREN),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = WHERE {K}", KEYWORD),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = 1 1 WHERE {K}", LEFT_OVER),
+    (f"UPDATE \"t\" SET x = set_delete(z, 1), y = (1 WHERE {K}", RIGHT_PAREN),
+    (f"UPDATE \"t\" SET x = set_delete(z, 1), y = WHERE {K}", KEYWORD),
+    (f"UPDATE \"t\" SET x = set_delete(z, 1), y = 1 1 WHERE {K}", LEFT_OVER),
+    (f"UPDATE \"t\" SET x = set_add(z, 1) y = 1 WHERE {K}", LEFT_OVER),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), WHERE {K}", SIMPLE_PATH),
+    (f"UPDATE \"t\" SET x = set_add(z, 1) FOO WHERE {K}", LEFT_OVER),
+    (f"UPDATE \"t\" SET x = set_add(z, 1) REMOVE WHERE {K}", SIMPLE_PATH),
+    (f"UPDATE \"t\" SET x = set_add(z, 1) REMOVE 1 WHERE {K}", SIMPLE_PATH),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), 1 = 2 WHERE {K}", SIMPLE_PATH),
+]
 
 # (statement, parameters, message). "t" is a table keyed on pk (S) and sk (S)
 # that holds ITEM, "n" one keyed on pk (S) and sk (N).
@@ -143,6 +164,7 @@ ROWS = [
     (f"UPDATE \"t\" SET x = set_delete(z, <<'a'>>), y = <<1, 1>> WHERE {K}", None, SET_DELETE),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = count(*) WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = y + 1 + 1 WHERE {K}", None, SET_ADD),
+    *[(statement, None, message) for statement, message in SYNTAX_AFTER_A_CALL],
     (f"UPDATE \"t\" SET y = -0.0, x = set_add(z, 1) WHERE {K}", None, NEGATIVE_ZERO),
     # NOT, OR and parameters.
     ("SELECT * FROM \"t\" WHERE NOT (y BETWEEN 1 AND 'b')", None, TYPES),
@@ -185,6 +207,7 @@ BATCHES = [
     ([SET_ADD_TWICE], [SET_ADD]),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}"], [SET_ADD]),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}"], [SET_ADD]),
+    *[([statement], [message]) for statement, message in SYNTAX_AFTER_A_CALL],
     (["SELECT * FROM \"t\" WHERE y BETWEEN 9 AND 1", f"SELECT * FROM \"t\" WHERE {K}"], [ORDER, ITEM_READ]),
 ]
 
@@ -200,6 +223,7 @@ TRANSACTIONS = [
     ([SET_ADD_TWICE], 0, SET_ADD),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}"], 0, SET_ADD),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}"], 0, SET_ADD),
+    *[([statement], 0, message) for statement, message in SYNTAX_AFTER_A_CALL],
     ([f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND attribute_exists(1)"], 0, DOCUMENT_PATH),
     (
         [

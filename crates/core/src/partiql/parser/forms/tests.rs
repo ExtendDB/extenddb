@@ -159,6 +159,9 @@ fn a_call_after_one_whose_first_argument_is_not_its_target_is_not_checked() {
 #[test]
 fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
     const SET_ADD: &str = "The first argument to SET_ADD must equal the assignment value at 1:20:7";
+    const RIGHT_PAREN: &str = "Expected RIGHT_PAREN";
+    const SIMPLE_PATH: &str = "Expected identifier for simple path";
+    const LEFT_OVER: &str = "Unexpected token after expression";
     for later in [
         "y = <<1, 1>>",
         "y = <<1, 'a'>>",
@@ -171,14 +174,37 @@ fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
         let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
         assert_eq!(err(&sql), SET_ADD, "{later}");
     }
-    // A syntax error in the condition comes first, and so does a refusal
-    // written before the call.
-    let sql = format!("{SET_AT}x = set_add(z, <<'a'>>) WHERE pk = 'p' AND");
-    assert_eq!(
-        err(&sql),
-        "Statement wasn't well formed, can't be processed: Missing right-hand side expression of \
-         infix operator"
-    );
+    // Any other syntax error comes first, and so does a refusal written
+    // before the call.
+    for (call, rest, syntax) in [
+        ("set_add", ", y = (1 WHERE pk = 'p'", RIGHT_PAREN),
+        ("set_add", ", y = WHERE pk = 'p'", "Unexpected keyword"),
+        ("set_add", ", y = 1 1 WHERE pk = 'p'", LEFT_OVER),
+        ("set_delete", ", y = (1 WHERE pk = 'p'", RIGHT_PAREN),
+        ("set_delete", ", y = WHERE pk = 'p'", "Unexpected keyword"),
+        ("set_delete", ", y = 1 1 WHERE pk = 'p'", LEFT_OVER),
+        ("set_add", " y = 1 WHERE pk = 'p'", LEFT_OVER),
+        ("set_add", ", WHERE pk = 'p'", SIMPLE_PATH),
+        ("set_add", " FOO WHERE pk = 'p'", LEFT_OVER),
+        ("set_add", " REMOVE WHERE pk = 'p'", SIMPLE_PATH),
+        ("set_add", " REMOVE 1 WHERE pk = 'p'", SIMPLE_PATH),
+        ("set_add", ", 1 = 2 WHERE pk = 'p'", SIMPLE_PATH),
+        (
+            "set_add",
+            " WHERE pk = 'p' AND",
+            "Missing right-hand side expression of infix operator",
+        ),
+        // Only a SET value is marked: the parse stops at a second `+` in the
+        // condition too (#887).
+        ("set_add", " WHERE pk = 'p' AND a = 1 + 1 + 1", LEFT_OVER),
+    ] {
+        let sql = format!("{SET_AT}x = {call}(z, <<'a'>>){rest}");
+        assert_eq!(
+            err(&sql),
+            format!("Statement wasn't well formed, can't be processed: {syntax}"),
+            "{call}{rest}"
+        );
+    }
     let sql = format!("{SET_AT}y = -0.0, x = set_add(z, <<'a'>>) WHERE pk = 'p'");
     assert_eq!(
         err(&sql),

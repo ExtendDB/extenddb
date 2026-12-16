@@ -471,6 +471,10 @@ impl Parser {
             self.open_operators -= 1;
             let right = right?;
             self.note_arithmetic(&left, &right);
+            // The parse stops at a second `+` or `-` (#887).
+            if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+                self.note_unread_value();
+            }
             return Ok(Operand::Arith(Box::new(left), op, Box::new(right)));
         }
         // `*`, `/`, `%` and `||` in a condition read like `+` and `-`.
@@ -698,6 +702,9 @@ impl Parser {
                     } else {
                         None
                     };
+                    if lname == "count" && matches!(self.nth_kind(2), Some(TokenKind::Star)) {
+                        self.note_unread_value();
+                    }
                     self.bump();
                     // In a condition an argument may hold a LIKE (see
                     // [`Parser::argument_with_like`]).
