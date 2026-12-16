@@ -487,6 +487,7 @@ mod tests {
     /// side at the largest of the stored side, that pair and the new units.
     /// Each row: the pair, then the value once the window ends.
     #[test]
+    #[allow(clippy::too_many_lines)] // one data table
     fn a_capacity_change_keeps_the_highest_warm_throughput() {
         let provisioned = |(read, write): (i64, i64), record| {
             let mut table = provisioned_table(read, record);

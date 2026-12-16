@@ -374,7 +374,9 @@ fn an_empty_update_keeps_the_values_and_restarts_the_window() {
 /// that window as it is. Each row: the stored record, the step at t=1 (window
 /// to 11), the description at t=2 and once settled.
 #[test]
+#[allow(clippy::too_many_lines)] // one data table
 fn a_capacity_change_reports_the_previous_pair_active_until_its_window_ends() {
+    use WarmThroughputStatus::{Active, Updating};
     let provisioned = |read, write| WarmThroughputDefaults::for_billing(false, read, write);
     let pair = |read, write| WarmThroughput {
         read_units_per_second: Some(read),
@@ -415,7 +417,6 @@ fn a_capacity_change_reports_the_previous_pair_active_until_its_window_ends() {
             1.5,
         )
     };
-    use WarmThroughputStatus::{Active, Updating};
     for (row, record, units_after, during, settled) in [
         (
             "raise, never set",
@@ -485,10 +486,8 @@ fn a_capacity_change_reports_the_previous_pair_active_until_its_window_ends() {
         );
     }
     // The warm window keeps its own deadline.
-    assert_eq!(
-        capacity(warm_window, pair(5, 7), (25, 30)).updating_until,
-        5.0
-    );
+    let kept = capacity(warm_window, pair(5, 7), (25, 30));
+    assert!(kept.is_updating_at(4.9) && !kept.is_updating_at(5.0));
     // The field is written only when set, and a record without it reads false.
     let text = serde_json::to_string(&raised).expect("serialises");
     assert!(text.contains("\"CapacityChange\":true"), "{text}");
