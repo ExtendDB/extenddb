@@ -29,13 +29,20 @@ const DESCRIBE_STREAM_LIMIT_MAX: i64 = 100;
 ///
 /// Returns [`DynamoDbError::ResourceNotFoundException`] if the stream does not exist.
 /// Returns [`DynamoDbError::ValidationException`] on invalid input, including
-/// a `Limit` below 1 or above 100.
+/// a `Limit` below 1 or above 100 (above 100 only without a `ShardFilter`).
+/// Returns HTTP 500 for a `ShardFilter` without `Type` or `ShardId`, as the
+/// service does (`streams/describe_filter.rs`).
 pub async fn handle_describe_stream(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    let filter = describe_filter::read(&body);
     let input: DescribeStreamInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
+    let filter = filter?;
+    // An empty StreamArn is refused before any member constraint (measured
+    // 2026-12-12); the server refuses a malformed one before the handler.
+    extenddb_storage::util::parse_stream_arn(&input.stream_arn).map_err(storage_to_dynamo)?;
     // The service names every failed member constraint in one message before
     // it looks the stream up, and refuses a Limit above 100 only once it has
     // found the stream (measured in us-east-1; the answers are quoted in
@@ -49,6 +56,7 @@ pub async fn handle_describe_stream(
             "have length greater than or equal to 28",
         ));
     }
+    clauses.extend(describe_filter::clauses(filter.as_ref()));
     if input.limit.is_some_and(|limit| limit < 1) {
         clauses.push(clause("limit", "have value greater than or equal to 1"));
     }
@@ -56,6 +64,11 @@ pub async fn handle_describe_stream(
         return Err(DynamoDbError::ValidationException(
             extenddb_core::error::validation_errors_detected(&clauses),
         ));
+    }
+    if let Some(filter) = &filter {
+        let stream_description =
+            with_creation_request_date_time(describe_filter::describe(ctx, &input, filter).await?);
+        return serialize_output(&DescribeStreamOutput { stream_description });
     }
 
     let desc = ctx
@@ -144,7 +157,8 @@ pub async fn handle_list_streams(
 /// presence, then the model's constraints in one message (`SequenceNumber`
 /// length, `ShardIteratorType` null or enum, `ShardId` null or length), then
 /// the parameter rules per type, then stream and shard existence, then the
-/// `SequenceNumber` refusal of `TRIM_HORIZON` and `LATEST`.
+/// `SequenceNumber` refusal of `TRIM_HORIZON` and `LATEST`, then the form check
+/// of the `SequenceNumber` of `AT_SEQUENCE_NUMBER` and `AFTER_SEQUENCE_NUMBER`.
 ///
 /// # Errors
 ///
@@ -186,7 +200,12 @@ pub async fn handle_get_shard_iterator(
             let raw = input.sequence_number.as_deref().unwrap_or_default();
             resolve_at_sequence(ctx.storage.as_ref(), &input.shard_id, raw, width, ending).await?
         }
-        ShardIteratorType::AfterSequenceNumber => input.sequence_number.clone().unwrap_or_default(),
+        ShardIteratorType::AfterSequenceNumber => {
+            crate::streams_sequence_number::after_sequence_position(
+                input.sequence_number.as_deref().unwrap_or_default(),
+                width,
+            )?
+        }
         ShardIteratorType::AtTimestamp => {
             resolve_at_timestamp(
                 ctx.storage.as_ref(),
@@ -230,8 +249,9 @@ pub async fn handle_get_shard_iterator(
 /// An absent, null or empty `StreamArn` is `Invalid StreamArn` on its own,
 /// before any clause (measured 2026-11-23, us-east-1; the server refuses a
 /// malformed one before the handler). Then the constraints join one message:
-/// the `SequenceNumber` is at least 21 characters (measured 2026-10-24 with
-/// "0"), the `ShardIteratorType` is present and a member, the `ShardId` is
+/// the `SequenceNumber` is 21 to 40 characters (measured 2026-10-24 with "0"
+/// and 2026-12-08 and 2026-12-14 with 41 digits, which joins the other
+/// clauses in the same order), the `ShardIteratorType` is present and a member, the `ShardId` is
 /// present and at least 28 characters. The service joins every violation under
 /// one `N validation errors detected`, in this order and with no value quoted
 /// (measured 2026-11-20 and 2026-11-23, us-east-1). The `ShardId` maximum is
@@ -249,15 +269,19 @@ fn constraint_violations(body: &Value) -> Result<(), DynamoDbError> {
         ));
     }
     let mut clauses = Vec::new();
-    if body
-        .get("SequenceNumber")
-        .and_then(Value::as_str)
-        .is_some_and(|n| n.chars().count() < 21)
-    {
-        clauses.push(clause(
-            "sequenceNumber",
-            "have length greater than or equal to 21",
-        ));
+    if let Some(n) = body.get("SequenceNumber").and_then(Value::as_str) {
+        let len = n.chars().count();
+        if len < 21 {
+            clauses.push(clause(
+                "sequenceNumber",
+                "have length greater than or equal to 21",
+            ));
+        } else if len > 40 {
+            clauses.push(clause(
+                "sequenceNumber",
+                "have length less than or equal to 40",
+            ));
+        }
     }
     match body.get("ShardIteratorType") {
         None | Some(Value::Null) => clauses.push(clause("shardIteratorType", "not be null")),
@@ -295,7 +319,7 @@ pub(crate) async fn resolve_at_sequence(
     width: usize,
     ending: Option<String>,
 ) -> Result<String, DynamoDbError> {
-    iterator_params::parse_sequence_number(raw)?;
+    crate::streams_sequence_number::parse_sequence_number(raw)?;
     let last = match ending {
         Some(_) => storage
             .latest_sequence_number(shard_id)
@@ -615,6 +639,8 @@ fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
         }
     }
 }
+
+mod describe_filter;
 
 #[cfg(test)]
 #[path = "streams_tests.rs"]

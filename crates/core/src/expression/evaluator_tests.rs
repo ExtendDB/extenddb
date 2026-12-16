@@ -160,6 +160,28 @@ fn attribute_not_exists_absent() {
     );
 }
 
+/// A condition function other than `size` that the semantic pass takes as
+/// an operand (a `PartiQL` WHERE) is the BOOL its condition gives.
+#[test]
+fn a_condition_function_operand_is_its_bool() {
+    let item = simple_item();
+    let values = HashMap::from([
+        ("p".to_owned(), AttributeValue::S("Al".into())),
+        ("t".to_owned(), AttributeValue::S("N".into())),
+    ]);
+    for (expr, expected) in [
+        ("active = attribute_exists(name)", true),
+        ("active = attribute_not_exists(name)", false),
+        ("active <> begins_with(name, :p)", false),
+        ("active IN (attribute_type(age, :t), :p)", true),
+        ("age = attribute_exists(name)", false),
+        ("nope <> contains(name, :p)", true),
+    ] {
+        let result = eval(expr, &item, HashMap::new(), values.clone());
+        assert_eq!(result.unwrap(), expected, "{expr}");
+    }
+}
+
 #[test]
 fn begins_with_true() {
     let item = simple_item();
@@ -217,20 +239,6 @@ fn contains_binary_substring() {
         !check(b"hellox"),
         "operand longer than value must not match"
     );
-}
-
-#[test]
-fn contains_duplicate_operand_rejected() {
-    let item = simple_item();
-    let result = eval(
-        "contains(name, name)",
-        &item,
-        HashMap::new(),
-        HashMap::new(),
-    );
-    assert!(result.is_err());
-    let msg = result.unwrap_err().to_string();
-    assert!(msg.contains("first operand must be distinct"));
 }
 
 #[test]

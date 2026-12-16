@@ -75,8 +75,8 @@ fn prepare_order_key(op: &TransactWriteOp<'_>) -> String {
 }
 
 /// Map a key-type validation failure in PREPARE (table key, or a
-/// secondary-index key checked on a written item or a literal operand) to the
-/// internal reason the shared resolver recognises.
+/// secondary-index key checked on a written item or on an operand whose type
+/// the statement fixes) to the internal reason the shared resolver recognises.
 fn key_type_mismatch_cancel(e: extenddb_core::error::DynamoDbError) -> CancellationReason {
     CancellationReason::key_type_mismatch(e.to_string())
 }
@@ -131,10 +131,11 @@ impl CassandraEngine {
             .map_err(key_type_mismatch_cancel)
     }
 
-    /// A literal operand an Update member assigns to a secondary-index key
-    /// must carry the key's declared type. The service checks this on the
-    /// statement itself, ahead of the member's condition and ahead of
-    /// applying any action. Same carrier code as the Put form.
+    /// An operand whose type the statement fixes (a placeholder,
+    /// `list_append`, arithmetic) that an Update member assigns to a
+    /// secondary-index key must carry the key's declared type. The service
+    /// checks this on the statement itself, ahead of the member's condition
+    /// and ahead of applying any action. Same carrier code as the Put form.
     fn cancel_on_index_key_literal_mismatch(
         key_info: &TableKeyInfo,
         actions: &[expression::UpdateAction],
