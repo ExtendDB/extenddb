@@ -48,6 +48,31 @@ fn every_resource_arn_field_is_read() {
             other(op, STREAM)
         );
     }
+    // A shard iterator names its stream in its first segment, whatever
+    // follows; one with no `|`, or a first segment that is not a stream ARN,
+    // names no stream here.
+    for token in [
+        format!("{STREAM}|1"),
+        format!("{STREAM}|1|garbage"),
+        format!("{STREAM}|1|AAAA|x"),
+    ] {
+        assert_eq!(
+            find("GetRecords", &json!({ "ShardIterator": token }), A),
+            other("GetRecords", STREAM),
+            "{token}"
+        );
+    }
+    for token in [
+        STREAM.to_owned(),
+        format!("{FOREIGN}|1|AAAA"),
+        format!("{}|1|AAAA", STREAM.replace(OTHER, A)),
+    ] {
+        assert_eq!(
+            find("GetRecords", &json!({ "ShardIterator": token }), A),
+            None,
+            "{token}"
+        );
+    }
     for op in ["DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"] {
         let input = json!({ "BackupArn": format!("{BACKUP}\n"), "TargetTableName": "r" });
         assert_eq!(

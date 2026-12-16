@@ -189,6 +189,16 @@ fn b64(s: &str) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s)
 }
 
+/// `third` with the lowest bit of its last random-value byte flipped (the
+/// byte before the 4-byte checksum, a hex digit, so the fields stay UTF-8).
+fn flip_last_random_byte(third: &str) -> String {
+    let engine = &base64::engine::general_purpose::STANDARD;
+    let mut bytes = base64::Engine::decode(engine, third).expect("base64");
+    let i = bytes.len() - 5;
+    bytes[i] ^= 1;
+    base64::Engine::encode(engine, bytes)
+}
+
 #[test]
 fn the_shard_id_maximum_applies_once_the_shard_is_not_found() {
     // A shard of a table named with 41 characters, as a release before
@@ -348,6 +358,23 @@ fn the_constraint_sentences_match_the_measured_ones() {
     );
 }
 
+/// A `ShardIterator` over 2048 characters gets the model's sentence
+/// (measured 2026-12-16 with 2049 characters); 2048 characters pass.
+#[test]
+fn a_shard_iterator_over_2048_characters_is_refused() {
+    assert!(super::check_shard_iterator_length(&"|".repeat(2048)).is_ok());
+    let err = super::check_shard_iterator_length(&"|".repeat(2049)).unwrap_err();
+    assert_eq!(
+        format!("{err:?}"),
+        format!(
+            "{:?}",
+            super::DynamoDbError::ValidationException(
+                "1 validation error detected: Value at 'shardIterator' failed to satisfy constraint: Member must have length less than or equal to 2048".to_owned()
+            )
+        )
+    );
+}
+
 #[test]
 fn classify_current_token_is_stream() {
     let stream = "arn:aws:dynamodb:us-east-1:1:table/T/stream/2026-10-20T16:17:40.188";
@@ -365,7 +392,7 @@ fn classify_old_format_four_fields_is_expired() {
     let old = b64("shardId-2|AFTER_SEQUENCE_NUMBER|7|1000");
     assert!(matches!(
         super::classify_shard_iterator(&old),
-        super::ShardIteratorClass::Expired
+        super::ShardIteratorClass::Expired(None)
     ));
 }
 
@@ -430,7 +457,29 @@ fn an_edited_token_is_invalid_and_an_earlier_releases_token_is_expired() {
         ),
         ("empty", format!("{stream}|1|"), "Invalid"),
         ("alone", third.to_owned(), "Invalid"),
+        // The shape of a third segment whose checksum bytes are ASCII, so
+        // it decodes as UTF-8 and reaches the check of the fifth field.
+        (
+            "alone, ending in four ASCII bytes",
+            b64("shardId-1|AFTER_SEQUENCE_NUMBER|42|1000|00000000000000000000000000000000abcd"),
+            "Invalid",
+        ),
+        // The last byte of the random value with its lowest bit flipped:
+        // base64 of the same length that fails only the checksum.
+        ("a byte of the third segment changed", flip_last_random_byte(third), "Invalid"),
         ("four segments", format!("{token}|x"), "Invalid"),
+        // The service drops trailing empty segments and reads the version as
+        // an integer (measured 2026-12-16).
+        ("one trailing |", format!("{token}|"), "Stream"),
+        ("three trailing |", format!("{token}|||"), "Stream"),
+        (
+            "padded with | to 2048 characters",
+            format!("{token:|<2048}"),
+            "Stream",
+        ),
+        ("version 01", format!("{stream}|01|{third}"), "Stream"),
+        ("version 001", format!("{stream}|001|{third}"), "Stream"),
+        ("version +1", format!("{stream}|+1|{third}"), "Stream"),
         (
             "earlier, with the stream ARN",
             b64(&format!("shardId-1|T|42|1000|{stream}")),
@@ -472,7 +521,7 @@ fn a_token_without_a_stream_arn_gets_the_answer_the_authorization_layer_gives() 
     ] {
         let it = super::decode_shard_iterator(&token).expect("the token decodes");
         let expected = match super::classify_shard_iterator(&token) {
-            super::ShardIteratorClass::Expired => super::DynamoDbError::ExpiredIteratorException(
+            super::ShardIteratorClass::Expired(_) => super::DynamoDbError::ExpiredIteratorException(
                 super::SHARD_ITERATOR_EXPIRED_MESSAGE.to_owned(),
             ),
             super::ShardIteratorClass::Invalid => {

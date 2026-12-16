@@ -86,8 +86,10 @@ pub(super) fn check_stream_arn_scope(arn: &str, region: &str) -> Result<(), Dyna
 /// caller's. GetShardIterator refuses a `StreamArn` for which this is false,
 /// so a shard iterator carrying one was hand-built, or issued by an earlier
 /// build or under another `server.region` ([`super::getrecords_resource`]).
-/// A `GetRecords` request names its stream only inside the iterator, which the
-/// cross-account refusal does not read, so the account is compared here.
+/// A `GetRecords` request names its stream only inside the iterator. The
+/// cross-account refusal reads the first segment of a current iterator, not
+/// the stream ARN inside the base64 iterator of an earlier release, so the
+/// account is compared here.
 pub(super) fn stream_arn_in_scope(arn: &str, region: &str, account_id: &str) -> bool {
     check_stream_arn_scope(arn, region).is_ok()
         && extenddb_core::arn::fields(arn).is_some_and(|f| f.account == account_id)
@@ -340,6 +342,31 @@ mod tests {
         match getrecords_resource(&token(STREAM), R, A) {
             GetRecordsResource::Stream(arn) => assert_eq!(arn, STREAM),
             _ => panic!("canonical iterator must authorize its stream"),
+        }
+        // An iterator an earlier release issued carries its stream ARN in a
+        // fifth field. It is Expired only when that ARN passes the same check
+        // (#1936); a table ARN or a respelled ARN makes it Invalid.
+        let earlier = |arn: &str| {
+            json!({ "ShardIterator": base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                format!("shardId-1|TRIM_HORIZON||1000|{arn}")) })
+        };
+        for arn in [
+            STREAM.replace(A, OTHER),
+            STREAM.replace("us-east-1", "us-west-2"),
+            STREAM.replace(":dynamodb:", ":DYNAMODB:"),
+            STREAM.split("/stream/").next().unwrap_or_default().to_owned(),
+        ] {
+            assert!(
+                matches!(getrecords_resource(&earlier(&arn), R, A), GetRecordsResource::Invalid),
+                "{arn}"
+            );
+        }
+        for arn in [STREAM, ""] {
+            assert!(
+                matches!(getrecords_resource(&earlier(arn), R, A), GetRecordsResource::Expired),
+                "{arn:?}"
+            );
         }
     }
 }

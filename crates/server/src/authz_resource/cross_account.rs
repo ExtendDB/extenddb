@@ -21,6 +21,12 @@
 //! runs. An `UpdateContinuousBackups` that enables point-in-time recovery
 //! gets these answers, as a disable does.
 //!
+//! `GetRecords` names its stream in the first `|` segment of its shard
+//! iterator, and takes the answers of `GetShardIterator` for a stream ARN of
+//! another account there. The service answers "Access is denied" to such an
+//! iterator for an account that does not exist, before it checks the rest of
+//! the iterator (measured 2026-12-16).
+//!
 //! `DeleteTable`, `DeleteItem` and `DeleteBackup` were not sent to the
 //! service; they take the answers of `UpdateTable`, `UpdateItem` and
 //! `DescribeBackup`. `SearchVectors` has no service counterpart and takes the
@@ -115,6 +121,13 @@ pub(crate) fn find(operation: &str, input: &Value, account_id: &str) -> Option<O
     match operation {
         "TagResource" | "UntagResource" | "ListTagsOfResource" => named("ResourceArn"),
         "DescribeStream" | "GetShardIterator" => named("StreamArn"),
+        // A shard iterator names its stream in its first `|` segment. The
+        // service refuses a stream ARN of another account there before it
+        // checks the rest of the iterator (#1936).
+        "GetRecords" => field("ShardIterator")
+            .and_then(|token| token.split_once('|'))
+            .filter(|(arn, _)| super::stream_scope::check_stream_arn_kind(arn).is_ok())
+            .and_then(|(arn, _)| other(arn, arn.to_owned())),
         // The engine trims a BackupArn before it resolves it, so the account
         // is read from the trimmed value too.
         "DescribeBackup" | "DeleteBackup" | "RestoreTableFromBackup" => field("BackupArn")

@@ -488,10 +488,11 @@ pub(crate) enum GetRecordsResource {
 /// than canonicalized and served as the caller's own stream. GetShardIterator
 /// encodes the `StreamArn` it is sent and refuses one outside that scope, so
 /// every iterator issued from the canonical stream ARN passes. An iterator
-/// issued before a change of `server.region` is refused as Invalid, and one
-/// that an earlier release issued is Expired. The service answers a token it
-/// did not issue with `Invalid ShardIterator` (measured 2026-10-22,
-/// `live-r2/iter-live.json`).
+/// issued before a change of `server.region` is refused as Invalid. One that
+/// an earlier release issued is Expired when it carries no stream ARN or one
+/// that passes the same check, and Invalid otherwise, as before this release
+/// (#1936). The service answers a token it did not issue with
+/// `Invalid ShardIterator` (measured 2026-10-22, `live-r2/iter-live.json`).
 pub(crate) fn getrecords_resource(
     input: &Value,
     region: &str,
@@ -501,20 +502,26 @@ pub(crate) fn getrecords_resource(
         .get("ShardIterator")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let in_scope = |arn: &str| match parse_resource_identity(arn) {
+        Some(
+            rid @ ResourceId {
+                sub: Some(Sub::Stream(_)),
+                ..
+            },
+        ) if stream_arn_in_scope(arn, region, account_id) => Some(canonical(region, account_id, &rid)),
+        _ => None,
+    };
     match extenddb_engine::classify_shard_iterator(token) {
-        extenddb_engine::ShardIteratorClass::Stream(arn) => match parse_resource_identity(&arn) {
-            Some(
-                rid @ ResourceId {
-                    sub: Some(Sub::Stream(_)),
-                    ..
-                },
-            ) if stream_arn_in_scope(&arn, region, account_id) => {
-                GetRecordsResource::Stream(canonical(region, account_id, &rid))
-            }
-            _ => GetRecordsResource::Invalid,
-        },
-        extenddb_engine::ShardIteratorClass::Expired => GetRecordsResource::Expired,
-        extenddb_engine::ShardIteratorClass::Invalid => GetRecordsResource::Invalid,
+        extenddb_engine::ShardIteratorClass::Stream(arn) => {
+            in_scope(&arn).map_or(GetRecordsResource::Invalid, GetRecordsResource::Stream)
+        }
+        extenddb_engine::ShardIteratorClass::Expired(arn)
+            if arn.as_deref().is_none_or(|arn| in_scope(arn).is_some()) =>
+        {
+            GetRecordsResource::Expired
+        }
+        extenddb_engine::ShardIteratorClass::Expired(_)
+        | extenddb_engine::ShardIteratorClass::Invalid => GetRecordsResource::Invalid,
     }
 }
 

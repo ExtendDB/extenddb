@@ -229,6 +229,17 @@ pub(crate) async fn authorize_request(
     // 2026-10-28 and 2026-11-05).
     authz_resource::validate_stream_arn_kind(operation, input)?;
 
+    // A GetRecords ShardIterator over 2048 characters is refused with the
+    // model's length sentence before any check below splits it (#1936).
+    if operation == "GetRecords" {
+        extenddb_engine::check_shard_iterator_length(
+            input
+                .get("ShardIterator")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )?;
+    }
+
     // A request that names a resource in another account by ARN is refused
     // with the service's answer for the operation and for whether this
     // deployment knows the account, for an admin and a no-policy caller alike

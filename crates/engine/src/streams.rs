@@ -421,13 +421,38 @@ pub const SHARD_ITERATOR_EXPIRED_MESSAGE: &str = extenddb_core::error::EXPIRED_I
 /// `|stream_arn` after it once the stream ARN was carried. Such a token
 /// decodes with `stream_arn` `None`, so it is never read, and with
 /// `created_at` when it has that shape, so it is answered as expired
-/// ([`classify_shard_iterator`]).
+/// ([`classify_shard_iterator`]). The stream ARN it carried is kept in
+/// `earlier_stream_arn`, for the authorization layer to check.
 pub struct ShardIterator {
     pub shard_id: String,
     pub iter_type: String,
     pub sequence: String,
     pub created_at: Option<u64>,
     pub stream_arn: Option<String>,
+    /// The non-empty stream ARN field of a token an earlier release issued.
+    pub earlier_stream_arn: Option<String>,
+}
+
+/// The longest `ShardIterator` the service accepts, in characters.
+const SHARD_ITERATOR_MAX_LEN: usize = 2048;
+
+/// Refuse a `GetRecords` `ShardIterator` over 2048 characters with the
+/// model's constraint sentence (measured 2026-12-16, us-east-1: 2049
+/// characters are refused and 2048 characters padded with `|` are read). The
+/// authorization layer runs this before it reads the iterator, and
+/// [`handle_get_records`] before it decodes one, so no longer token is split.
+///
+/// # Errors
+///
+/// [`DynamoDbError::ValidationException`] for a token over 2048 characters.
+pub fn check_shard_iterator_length(token: &str) -> Result<(), DynamoDbError> {
+    if token.chars().count() > SHARD_ITERATOR_MAX_LEN {
+        return Err(DynamoDbError::ValidationException(constraint(
+            "shardIterator",
+            "have length less than or equal to 2048",
+        )));
+    }
+    Ok(())
 }
 
 /// The middle segment of a shard iterator, as the service answers it.
@@ -459,21 +484,23 @@ fn iterator_checksum(stream_arn: &str, fields: &[u8]) -> u32 {
 }
 
 /// Decode a shard iterator token. Returns `None` for a token this build did
-/// not issue: another number of segments, another version, a third segment
-/// that is not base64 or fails the checksum, or fields of another shape. A
-/// token an earlier release issued decodes without its stream ARN
-/// ([`ShardIterator`]). Callers fail closed on `None`.
+/// not issue: another number of segments, a version that is not the integer
+/// 1, a third segment that is not base64 or fails the checksum, or fields of
+/// another shape. Trailing empty segments are dropped before the count, and
+/// `01`, `001` and `+1` are the version 1, as on the service (measured
+/// 2026-12-16, us-east-1). A token an earlier release issued has no `|` and
+/// decodes without its stream ARN ([`ShardIterator`]). Every split is
+/// bounded. Callers fail closed on `None`.
 #[must_use]
 pub fn decode_shard_iterator(token: &str) -> Option<ShardIterator> {
-    let segments: Vec<&str> = token.split('|').collect();
+    if !token.contains('|') {
+        return decode_earlier_release(token);
+    }
+    let segments: Vec<&str> = token.trim_end_matches('|').splitn(4, '|').collect();
     let [stream_arn, version, third] = segments[..] else {
-        return if segments.len() == 1 {
-            decode_earlier_release(token)
-        } else {
-            None
-        };
+        return None;
     };
-    if stream_arn.is_empty() || version != ITERATOR_VERSION {
+    if stream_arn.is_empty() || version.parse::<i64>() != Ok(1) {
         return None;
     }
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, third).ok()?;
@@ -481,7 +508,7 @@ pub fn decode_shard_iterator(token: &str) -> Option<ShardIterator> {
     if checksum != iterator_checksum(stream_arn, fields).to_be_bytes() {
         return None;
     }
-    let fields: Vec<&str> = std::str::from_utf8(fields).ok()?.split('|').collect();
+    let fields: Vec<&str> = std::str::from_utf8(fields).ok()?.splitn(6, '|').collect();
     let [shard_id, iter_type, sequence, created_at, _nonce] = fields[..] else {
         return None;
     };
@@ -491,6 +518,7 @@ pub fn decode_shard_iterator(token: &str) -> Option<ShardIterator> {
         sequence: sequence.to_owned(),
         created_at: Some(created_at.parse().ok()?),
         stream_arn: Some(stream_arn.to_owned()),
+        earlier_stream_arn: None,
     })
 }
 
@@ -518,6 +546,10 @@ fn decode_earlier_release(encoded: &str) -> Option<ShardIterator> {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|_| issued),
         stream_arn: None,
+        earlier_stream_arn: parts
+            .get(4)
+            .filter(|arn| !arn.is_empty())
+            .map(|arn| (*arn).to_owned()),
     })
 }
 
@@ -528,11 +560,13 @@ pub enum ShardIteratorClass {
     Stream(String),
     /// A token an earlier release issued: base64 with no `|`, of the fields
     /// before the stream ARN with a parseable timestamp, and the stream ARN
-    /// or nothing after them. Answered with `ExpiredIteratorException` so a
-    /// stream client renews it, rather than the non-retryable
-    /// `Invalid ShardIterator` that would break every consumer reading across
-    /// the upgrade.
-    Expired,
+    /// (held here) or nothing after them. Answered with
+    /// `ExpiredIteratorException` so a stream client renews it, rather than
+    /// the non-retryable `Invalid ShardIterator` that would break every
+    /// consumer reading across the upgrade. A stream ARN that an earlier
+    /// release would not have issued makes it Invalid; the authorization
+    /// layer checks that, as it checks a current token's stream ARN.
+    Expired(Option<String>),
     /// A token that does not decode, or decodes to neither of the above.
     Invalid,
 }
@@ -554,7 +588,7 @@ pub fn classify_shard_iterator(token: &str) -> ShardIteratorClass {
             // No stream ARN: a token an earlier release issued, with a
             // parseable timestamp (created_at present); a shorter or
             // unparseable token stays Invalid.
-            None if it.created_at.is_some() => ShardIteratorClass::Expired,
+            None if it.created_at.is_some() => ShardIteratorClass::Expired(it.earlier_stream_arn),
             None => ShardIteratorClass::Invalid,
         },
     }
@@ -581,6 +615,7 @@ pub async fn handle_get_records(
     let input: GetRecordsInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
 
+    check_shard_iterator_length(&input.shard_iterator)?;
     let it = decode_shard_iterator(&input.shard_iterator)
         .ok_or_else(|| DynamoDbError::ValidationException("Invalid ShardIterator".to_owned()))?;
 
