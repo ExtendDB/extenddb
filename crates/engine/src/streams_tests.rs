@@ -436,10 +436,12 @@ fn list_streams_member_clauses_join_in_one_message() {
     // Characters are counted, not bytes.
     assert!(clauses(None, Some("\u{e9}".repeat(1024))).is_empty());
     assert_eq!(clauses(None, Some("\u{e9}".repeat(1025))), [MAX]);
-    // A character above U+FFFF counts as one character, as DynamoDB Streams
-    // counts it (us-east-1, 2026-12-12 and 2026-12-13): these values and the
-    // answers. 18 and 19 U+1F600 get the minimum sentence, 512 and 513 pass
-    // the length check and get `Invalid StreamArn` later.
+    // A character above U+FFFF counts as one character. The rows below are
+    // the values sent to DynamoDB Streams in us-east-1 on 2026-12-12 and
+    // 2026-12-13, each twice, with the service's answers: 18 and 19 U+1F600
+    // and `x` then 18 U+1F600 get the minimum sentence, and 512 and 513
+    // U+1F600 and 1023 `x` then U+1F600 pass the length check and get
+    // `Invalid StreamArn` later.
     let emoji = |n: usize| "\u{1F600}".repeat(n);
     let x_emoji = |x: usize, n: usize| Some(format!("{}{}", "x".repeat(x), emoji(n)));
     assert_eq!(clauses(None, x_emoji(1, 18)), [MIN]);
@@ -448,6 +450,7 @@ fn list_streams_member_clauses_join_in_one_message() {
     assert!(clauses(None, x_emoji(0, 512)).is_empty());
     assert!(clauses(None, x_emoji(1023, 1)).is_empty());
     assert!(clauses(None, x_emoji(0, 513)).is_empty());
+    assert_eq!(clauses(Some(0), x_emoji(0, 18)), [LIMIT, MIN]);
     assert_eq!(clauses(Some(0), x_emoji(1, 18)), [LIMIT, MIN]);
     assert_eq!(clauses(Some(0), x_emoji(0, 19)), [LIMIT, MIN]);
     assert_eq!(clauses(Some(0), x_emoji(1023, 1)), [LIMIT]);

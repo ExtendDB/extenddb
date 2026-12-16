@@ -52,20 +52,18 @@
 //!   `ExclusiveStartStreamArn` takes the stream ARN rules of `arn_gate`
 //!   (measured 2026-11-06), after `TableName`: with both bad the service
 //!   answers the `TableName` sentence in either member order (measured
-//!   2026-11-07). A start ARN under 37 or over 1024 characters whose shape
-//!   is bad (a table segment outside the pattern, or U+0000 in the table
-//!   segment or the label) gets the length sentence from here, with the
-//!   `limit` sentence first when `Limit` is below 1, so it is still
-//!   answered before the IAM decision. The service applies the model's
-//!   length constraints before the ARN's shape (measured 2026-11-21 under
-//!   37 characters, and on 2026-12-12 over 1024). Any other value outside
-//!   the bounds is left to the engine, which gives the same sentence. The
-//!   bounds count characters: a character above U+FFFF counts as one
-//!   (measured 2026-12-12 and 2026-12-13, see the bounds in
-//!   `crates/engine/src/streams.rs`).
-//!   U+0000 in the start ARN's account, region or partition is accepted by
-//!   the service and by storage, which binds only the table segment and
-//!   the label.
+//!   2026-11-07). A start ARN under 37 or over 1024 characters whose shape is
+//!   bad (a table segment outside the pattern, or U+0000 in the table segment
+//!   or the label) gets the length sentence from here, with the `limit`
+//!   sentence first when `Limit` is below 1, so it is still answered before
+//!   the IAM decision. The service applies the model's length constraints
+//!   before the ARN's shape (measured 2026-11-21 under 37 characters, and on
+//!   2026-12-12 over 1024). Any other value outside the bounds is left to the
+//!   engine, which gives the same sentence. The bounds count characters: a
+//!   character above U+FFFF counts as one (measured 2026-12-12 and 2026-12-13,
+//!   see the bounds in `crates/engine/src/streams.rs`). U+0000 in the start
+//!   ARN's account, region or partition is accepted by the service and by
+//!   storage, which binds only the table segment and the label.
 //! - A `RequestItems` key outside the pattern: `at 'requestItems'` with the
 //!   map-key constraint list. The service renders its own dump of the whole
 //!   map inside `Value '...'`; the first offending key the parsed map yields
