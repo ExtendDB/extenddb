@@ -165,10 +165,7 @@ fn a_password_with_an_unencoded_question_mark_is_hidden() {
             "mongodb://u:***@***",
         ),
         ("mongodb://u:Zq7?w=Wx9VbKp3@host/", "mongodb://u:***@***"),
-        (
-            "mongodb://u:Zq7?tls=Wx9VbKp3@host/",
-            "mongodb://u:***@***",
-        ),
+        ("mongodb://u:Zq7?tls=Wx9VbKp3@host/", "mongodb://u:***@***"),
         (
             "mongodb://u:Zq7/x?ssl=Wx9VbKp3@host/",
             "mongodb://u:***@***",
@@ -202,7 +199,10 @@ fn a_password_with_an_unencoded_question_mark_is_hidden() {
             "mongodb://[u:***@***",
         ),
         // A user name with a `/` or `?` before the `:` is hidden too.
-        ("mongodb://h/db?w=majority&appName=x:y@z", "mongodb://***@***"),
+        (
+            "mongodb://h/db?w=majority&appName=x:y@z",
+            "mongodb://***@***",
+        ),
         ("mongodb://h/?appName=Wx9VbKp3@host/", "mongodb://***@***"),
     ] {
         assert_eq!(redact(uri), shown, "{uri}");
