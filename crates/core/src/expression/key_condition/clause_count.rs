@@ -6,8 +6,8 @@
 //!
 //! On such a schema the service refuses more clauses than key attributes with
 //! a count message after the table and index lookup. It checks each clause
-//! first: a reversed `BETWEEN` bound, or two clauses on one attribute under a
-//! key schema with a sort key, answers its own message ahead of the count. A clause on a non-key
+//! first: a reversed `BETWEEN` bound, or two clauses on one attribute, answers
+//! its own message ahead of the count. It refuses a clause on a non-key
 //! attribute with the missed-element message naming the RANGE attribute
 //! (`tests/python/test_query_non_key_clause.py` lists the measured rows). A
 //! storage backend that received such a condition would apply the clause to

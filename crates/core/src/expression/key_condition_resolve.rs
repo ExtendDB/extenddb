@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::ast::{CompareOp, Expr, PathElement};
 use super::key_condition::{KeyCondition, SortKeyCondition, undefined_name_err};
-use crate::error::{DynamoDbError, query_conditions_exceed_key_attributes};
+use crate::error::DynamoDbError;
 use crate::types::{
     KeySchemaElement, KeyType, hash_key_elements, is_multipart_key_schema, range_key_elements,
 };
@@ -212,17 +212,6 @@ impl KeyCondition {
         // RANGE equalities keep this order below.
         hash_eqs.sort_by_key(|(pos, _, _)| *pos);
         range_eqs.sort_by_key(|(pos, _, _)| *pos);
-
-        // More conditions than key attributes (measured 2026-10-21: the count
-        // is reported ahead of which attribute is missing).
-        let condition_count =
-            hash_eqs.len() + range_eqs.len() + other_eqs.len() + usize::from(non_eq.is_some());
-        let key_attribute_count = hash_attrs.len() + range_attrs.len();
-        if condition_count > key_attribute_count {
-            return Err(DynamoDbError::ValidationException(
-                query_conditions_exceed_key_attributes(condition_count, key_attribute_count),
-            ));
-        }
 
         // Every HASH attribute needs an equality condition. On a
         // multi-attribute key schema the service names every HASH attribute
