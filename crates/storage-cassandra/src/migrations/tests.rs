@@ -26,8 +26,9 @@ fn no_migration_is_additive_before_the_old_binary_job() {
 /// `aws:userid` hashes: what an earlier release read
 /// (`from_unix_timestamp(millis / 1000)`), what this release reads, and what
 /// it reads once migration 14 has set the time to whole seconds, which is
-/// the earlier release's text. RFC 3339 writes no fraction for a whole
-/// second. The last row is before 1970, where `/ 1000` divides toward zero.
+/// the earlier release's text. `time` writes no fraction for a whole second
+/// in RFC 3339. The last row is before 1970, where `/ 1000` divides toward
+/// zero.
 #[test]
 fn migration_14_gives_a_creation_time_the_text_an_earlier_release_read() {
     use crate::cassandra_util::timestamp_to_datetime;

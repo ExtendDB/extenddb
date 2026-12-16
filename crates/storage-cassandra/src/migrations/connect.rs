@@ -258,38 +258,6 @@ pub(crate) async fn rows(
         .ok_or_else(|| MigrationError::Store(format!("{context}: the answer holds no rows")))
 }
 
-/// Send a lightweight transaction at `QUORUM` and `SERIAL` and return its
-/// `[applied]` column. Migration 6 has its own copy, which its checksum pins.
-///
-/// # Errors
-///
-/// As [`send`], or the answer holds no `[applied]` row.
-pub(crate) async fn applied(
-    session: &CassandraSession,
-    cql: &str,
-    values: QueryValues,
-    context: &str,
-) -> Result<bool, MigrationError> {
-    let envelope = send(
-        session,
-        cql,
-        values,
-        Consistency::Quorum,
-        Some(Consistency::Serial),
-        context,
-    )
-    .await?;
-    let found = envelope
-        .response_body()
-        .map_err(|e| MigrationError::store(context, e))?
-        .into_rows()
-        .ok_or_else(|| MigrationError::Store(format!("{context}: the answer holds no rows")))?;
-    let row = found
-        .first()
-        .ok_or_else(|| MigrationError::Store(format!("{context}: no [applied] row")))?;
-    column(row, "[applied]", context)
-}
-
 /// A column of a row, or an error naming it.
 ///
 /// # Errors

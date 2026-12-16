@@ -10,10 +10,10 @@
 //! millisecond (#1831), so a row stored with a nonzero millisecond would
 //! read as other text and give the principal another id. The body sets each
 //! such `created_at` to the second that earlier releases read: the
-//! milliseconds divided by 1000, toward zero, as they divided them. The
-//! RFC 3339 text of a whole second has no fraction, so the row reads as the
-//! text those releases hashed and keeps its id. A row created after the
-//! migration keeps its milliseconds.
+//! milliseconds divided by 1000, toward zero, as they divided them.
+//! `time`'s `Rfc3339` format writes a whole second with no fraction, so the
+//! row reads as the text those releases hashed and keeps its id. A row
+//! created after the migration keeps its milliseconds.
 //!
 //! The body reads every row of `iam_users` and `iam_roles`, which hold the
 //! users and roles of every account. Each write is a lightweight transaction
@@ -31,7 +31,8 @@ use cdrs_tokio::consistency::Consistency;
 use extenddb_storage::migrations::{CodeBody, Done, MigrationError};
 
 use super::CassandraStores;
-use super::connect::{applied, column, nullable, rows};
+use super::connect::{column, nullable, rows};
+use super::locks::lwt;
 
 /// This module, whose SHA-256 the checksum test pins.
 pub(crate) const SOURCE: &str = include_str!("m0014_principal_creation_seconds.rs");
@@ -110,11 +111,9 @@ async fn to_whole_seconds(
         );
         let values =
             cdrs_tokio::query_values!(seconds, account_id.as_str(), principal.as_str(), millis);
-        let done = applied(&stores.session, &update, values, &context).await?;
+        let (done, _) = lwt(&stores.session, &update, values, &context).await?;
         stores.progress();
-        if done {
-            written += 1;
-        }
+        written += u32::from(done);
     }
     Ok(written)
 }
