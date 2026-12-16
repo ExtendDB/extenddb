@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The TTL sweep's windows of the index on a live MongoDB replica set: the
-//! resume key, the wrap, the head window, and the end of a cycle at its
-//! recorded text, at the end of the index and at its cap of sweeps.
+//! resume key, the wrap, the head window, and the end of a cycle at the
+//! window ends it recorded when it started.
 
 use std::collections::BTreeSet;
 
@@ -24,7 +24,19 @@ const SMALL: SweepWindows = SweepWindows {
 
 /// One sweep of the ordinary name `ttl` with [`SMALL`] windows; returns the
 /// keys of the items it finds and deletes them, as the worker does.
-async fn sweep(engine: &MongoEngine, key_info: &TableKeyInfo) -> BTreeSet<String> {
+pub(super) async fn sweep(engine: &MongoEngine, key_info: &TableKeyInfo) -> BTreeSet<String> {
+    sweep_with(engine, key_info, 100, &[]).await
+}
+
+/// One sweep with [`SMALL`] windows and a batch of `limit` items; returns
+/// the keys of the items it finds and deletes them, except those in `keep`,
+/// whose delete fails every time.
+pub(super) async fn sweep_with(
+    engine: &MongoEngine,
+    key_info: &TableKeyInfo,
+    limit: usize,
+    keep: &[&str],
+) -> BTreeSet<String> {
     let coll = engine
         .data_db
         .collection::<Document>(&data_collection_name(&key_info.table_id));
@@ -32,7 +44,7 @@ async fn sweep(engine: &MongoEngine, key_info: &TableKeyInfo) -> BTreeSet<String
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_secs() as i64;
-    let items = find_expired(&coll, "ttl", now, 100, SMALL)
+    let items = find_expired(&coll, "ttl", now, limit, SMALL)
         .await
         .expect("sweep");
     let mut found = BTreeSet::new();
@@ -40,16 +52,18 @@ async fn sweep(engine: &MongoEngine, key_info: &TableKeyInfo) -> BTreeSet<String
         let Some(AttributeValue::S(pk)) = item.get("pk") else {
             panic!("item without a string pk");
         };
-        coll.delete_one(doc! { "item_data.pk.S": pk })
-            .await
-            .expect("delete");
+        if !keep.contains(&pk.as_str()) {
+            coll.delete_one(doc! { "item_data.pk.S": pk })
+                .await
+                .expect("delete");
+        }
         found.insert(pk.clone());
     }
     found
 }
 
 /// The resume key of the table's sweep.
-fn resume_key(engine: &MongoEngine, key_info: &TableKeyInfo) -> Option<String> {
+pub(super) fn resume_key(engine: &MongoEngine, key_info: &TableKeyInfo) -> Option<String> {
     resume_after(
         &engine
             .data_db
@@ -195,18 +209,14 @@ async fn the_sweep_reads_the_head_of_the_index_every_time() {
         .expect("clock")
         .as_secs();
     for i in 0..40 {
-        let n = (now + 86_400 + i).to_string();
+        let n = format!("3{i:010}");
         store_raw(&engine, &key_info, &format!("future-{i:02}"), "ttl", &n).await;
     }
     for _ in 0..2 {
         assert!(sweep(&engine, &key_info).await.is_empty());
     }
     let resume = resume_key(&engine, &key_info);
-    assert_eq!(
-        resume,
-        Some((now + 86_400 + 19).to_string()),
-        "two windows read"
-    );
+    assert_eq!(resume.as_deref(), Some("30000000019"), "two windows read");
     store_raw(
         &engine,
         &key_info,
@@ -252,7 +262,7 @@ async fn the_sweep_wraps_at_its_recorded_text_while_writes_land_ahead() {
     }
     let mut written = 0;
     for _ in 0..20 {
-        let n = format!("19{written:08}");
+        let n = format!("19{written:09}");
         store_raw(
             &engine,
             &key_info,
@@ -270,7 +280,7 @@ async fn the_sweep_wraps_at_its_recorded_text_while_writes_land_ahead() {
     while found.is_empty() && sweeps < 10 {
         // More future items than one window holds, ahead of the key.
         for _ in 0..11 {
-            let n = format!("19{written:08}");
+            let n = format!("19{written:09}");
             store_raw(
                 &engine,
                 &key_info,
@@ -375,8 +385,8 @@ async fn the_cycle_ends_at_the_text_recorded_when_it_starts() {
 }
 
 /// TTL writes that land between the resume key and an expired item, up to
-/// half a window a sweep, push the item back but do not keep the key from
-/// reaching it within two cycles.
+/// half a window a sweep, land in one of the cycle's windows and do not
+/// keep the key from reaching the item within the cycle.
 #[tokio::test]
 async fn the_sweep_reaches_an_item_behind_writes_between_the_key_and_it() {
     let Some(uri) = uri() else {
@@ -394,18 +404,19 @@ async fn the_sweep_reaches_an_item_behind_writes_between_the_key_and_it() {
             .await
             .expect("TTL index");
         for i in 0..200 {
-            let n = format!("18{i:08}");
+            let n = format!("18{i:09}");
             store_raw(&engine, &key_info, &format!("future-{i:03}"), "ttl", &n).await;
         }
         // Last in text order.
         store_raw(&engine, &key_info, "expired", "ttl", "999999999").await;
-        // Two cycles, each of 201 keys at 10 - per_sweep keys a sweep.
-        let bound = 2 * (201_u64.div_ceil(10 - per_sweep) + 1);
+        // The first sweep starts the cycle with 201 + per_sweep keys: 21
+        // windows.
+        let bound = (201 + per_sweep).div_ceil(10);
         let mut written = 0_u64;
         let mut sweeps = 0;
         let found = loop {
             for _ in 0..per_sweep {
-                let n = format!("19{written:08}");
+                let n = format!("19{written:09}");
                 store_raw(
                     &engine,
                     &key_info,
@@ -475,11 +486,11 @@ async fn deleting_the_table_forgets_the_resume_key() {
 }
 
 /// TTL writes between the resume key and the recorded text, one window a
-/// sweep or more, keep the key from the recorded text; the cycle ends at its
-/// cap of sweeps instead, and an expired item behind the key and past the
-/// head window is found by the next cycle.
+/// sweep or more, land in one of the cycle's windows and do not lengthen
+/// the cycle, so an expired item behind the key and past the head window is
+/// found by the next cycle.
 #[tokio::test]
-async fn the_cycle_ends_at_its_cap_while_writes_land_before_its_recorded_text() {
+async fn the_cycle_ends_while_writes_land_before_its_recorded_text() {
     let Some(uri) = uri() else {
         eprintln!(
             "SKIP: EXTENDDB_TEST_MONGODB_URI is not set, so there is no MongoDB replica set \
@@ -500,19 +511,20 @@ async fn the_cycle_ends_at_its_cap_while_writes_land_before_its_recorded_text() 
             store_raw(&engine, &key_info, &format!("negative-{i}"), "ttl", &n).await;
         }
         for i in 0..200 {
-            let n = format!("18{i:08}");
+            let n = format!("18{i:09}");
             store_raw(&engine, &key_info, &format!("future-{i:03}"), "ttl", &n).await;
         }
         assert!(sweep(&engine, &key_info).await.is_empty());
         store_raw(&engine, &key_info, "expired", "ttl", "1700000000").await;
-        // 206 keys when the cycle started: a cap of 2 * 21 + 1 sweeps.
-        let bound = 2 * 21 + 2;
+        // 206 keys when the cycle started: 21 windows, the first read by
+        // the sweep above, then the first window of the next cycle.
+        let bound = 20 + 1;
         let mut written = 0_u64;
         let mut sweeps = 0;
         let found = loop {
-            // Texts between 1800000198 and the recorded 1800000199.
+            // Texts between 18000000198 and the recorded 18000000199.
             for _ in 0..per_sweep {
-                let n = format!("1800000198{written:06}");
+                let n = format!("18000000198{written:05}");
                 store_raw(
                     &engine,
                     &key_info,

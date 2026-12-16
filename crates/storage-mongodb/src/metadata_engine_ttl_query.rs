@@ -3,7 +3,7 @@
 
 //! The TTL sweep's candidate query for `MongoDB`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
 use extenddb_core::types::Item;
@@ -132,37 +132,54 @@ pub(super) struct SweepWindows {
     pub(super) head: u64,
 }
 
-/// The worker's windows. A sweep reads at most 10,999 documents plus the
-/// documents that share the resume window's last text, so a sweep of a
-/// table where nothing expires stays bounded.
+/// The worker's windows.
 ///
-/// A cycle of the resume key starts from the start of the index, records the
-/// index's last text and counts its keys from the index alone. It ends when
-/// a window reaches the recorded text, at the end of the index, or after
-/// `2 * ceil(keys / 10,000) + 1` sweeps, whichever comes first, and the next
-/// sweep starts a new cycle. TTL writes that sort after the recorded text do
-/// not lengthen the cycle. Each sweep moves the key one window, less the
-/// `W` TTL writes that land between the key and the recorded text, so a
-/// cycle of `n` keys takes about `n / (10,000 - W)` sweeps, and the cap ends
-/// it when `W` nears a window; a sweep whose resume window fills the batch
-/// keeps the key and still counts against the cap. An expired item in the
-/// index when a cycle starts, with no more than half a window of writes a
-/// sweep between the key and it, is reached by the end of that cycle or the
-/// next, as long as the process does not restart: a restart starts a new
-/// cycle. The head window may reach it sooner.
+/// A cycle of the resume key starts from the start of the index and walks
+/// the index alone once, recording the text of every 10,000th key and the
+/// index's last text. Those texts are the ends of the cycle's `w` windows,
+/// so a cycle takes `w` sweeps, plus one for each sweep whose window fills
+/// the batch, which keeps the key so the rest of the window is read next
+/// sweep. A full batch keeps the key on its window while the batch makes
+/// progress; a batch that holds the same items as at the previous sweep
+/// for two sweeps running ([`STALLED_SWEEPS`]) moves the key past the
+/// window, and the rest of that window waits for the next cycle.
+///
+/// An item in the index when a cycle starts is reached by the end of that
+/// cycle however many TTL writes of future times land ahead of the resume
+/// key. Expired items that land in one window as fast as the batch deletes
+/// them hold the key on that window until a batch holds the same items as
+/// at the previous sweep for two sweeps running, as items deleted and put
+/// back under the same keys do. An item later in the window of a batch of
+/// items that are never deleted is not reached while they stay, and while
+/// new expired items keep landing ahead of them in that window, the key
+/// stays on it and no later window is read.
+/// A restart starts a new cycle. An item written later is reached by the
+/// end of the next cycle. The head window may reach it sooner.
+///
+/// A sweep reads the documents of one window, 10,000 keys when the cycle
+/// started plus the TTL writes that landed in its range since then and the
+/// documents that share its last text, and those of the head window. A scan
+/// that read a fixed number of keys a sweep could not pass a range where
+/// more keys than that land each sweep.
 pub(super) const SWEEP_WINDOWS: SweepWindows = SweepWindows {
     resume: 10_000,
     head: 1_000,
 };
 
-/// Where a table's sweep resumes: after the stored TTL text `after`, until a
-/// window reaches `last`, the index's last text when the cycle started, or
-/// for `sweeps_left` more sweeps.
+/// Sweeps running whose full batch repeats the previous sweep's items
+/// before the key moves past their window.
+const STALLED_SWEEPS: usize = 2;
+
+/// Where a table's sweep resumes: after the stored TTL text `after` (from
+/// the start of the index when `None`), with `ends` the last texts of the
+/// cycle's remaining windows, the next one first. `held` is the window's
+/// last full batch, by `_id`, which `stalls` sweeps running repeated.
 #[derive(Clone)]
 struct Cycle {
-    after: String,
-    last: String,
-    sweeps_left: u64,
+    after: Option<String>,
+    ends: VecDeque<String>,
+    held: Vec<String>,
+    stalls: usize,
 }
 
 /// Each table's cycle, by collection namespace. It lives in memory only:
@@ -177,7 +194,7 @@ pub(super) fn resume_after(namespace: &str) -> Option<String> {
         .lock()
         .expect("resume map")
         .get(namespace)
-        .map(|cycle| cycle.after.clone())
+        .and_then(|cycle| cycle.after.clone())
 }
 
 /// Forget the cycle of the collection `namespace`, when its TTL index is
@@ -210,30 +227,33 @@ pub(super) async fn find_expired(
     }
     let ttl_field = format!("item_data.{ttl_attribute}.N");
     let key = coll.namespace().to_string();
-    // A new cycle records the index's last text, so TTL writes that sort
-    // after it cannot hold the key off the start forever.
+    // A new cycle fixes the ends of its windows, so TTL writes that land
+    // ahead of the key cannot hold it off an item that was in the index.
     let cycle = RESUME_AFTER.lock().expect("resume map").get(&key).cloned();
-    let (after, last, sweeps_left) = match cycle {
-        Some(cycle) => (
-            Some(cycle.after),
-            Some(cycle.last),
-            cycle.sweeps_left.saturating_sub(1),
-        ),
-        None => {
-            let last = index_text(coll, &ttl_field, None, 0, -1).await?;
-            // Counted from the index, which a restart after an unclean
-            // shutdown leaves exact, unlike the collection's stored count.
-            let keys = coll
-                .count_documents(doc! { &ttl_field: { "$exists": true } })
-                .await
-                .map_err(internal)?;
-            (None, last, 2 * keys.div_ceil(windows.resume.max(1)))
-        }
+    let Cycle {
+        after,
+        mut ends,
+        held,
+        stalls,
+    } = match cycle {
+        Some(cycle) => cycle,
+        None => Cycle {
+            after: None,
+            ends: window_ends(coll, &ttl_field, windows.resume.max(1)).await?,
+            held: Vec::new(),
+            stalls: 0,
+        },
     };
+    // An index with no keys at the walk has no window: keys written since
+    // are left to the next cycle rather than read without a bound.
+    if ends.is_empty() {
+        RESUME_AFTER.lock().expect("resume map").remove(&key);
+        return Ok(found.items);
+    }
 
     // The window after the resume key, its last text included, so the
     // next window starts past every document that holds that text.
-    let end = index_text(coll, &ttl_field, after.as_deref(), windows.resume, 1).await?;
+    let end = ends.front().cloned();
     let mut window = filter.clone();
     bound(
         &mut window,
@@ -246,26 +266,38 @@ pub(super) async fn find_expired(
         .await?;
     // A window read to its end moves the key to its last text; a window
     // that filled the batch keeps the key, so the rest of it is read next
-    // sweep. The cycle ends once a window reaches the recorded last text,
-    // at the end of the index, or when its sweeps run out.
-    let next = if found.items.len() < limit {
-        end
+    // sweep, unless its batch repeated the previous one for
+    // `STALLED_SWEEPS` sweeps running. The cycle ends once its last window
+    // is passed.
+    let mut batch = Vec::new();
+    let mut repeats = 0;
+    if found.items.len() >= limit {
+        batch = found.ids.iter().cloned().collect();
+        batch.sort_unstable();
+        repeats = if batch == held { stalls + 1 } else { 0 };
+    }
+    let next = if found.items.len() < limit || repeats >= STALLED_SWEEPS {
+        batch.clear();
+        repeats = 0;
+        ends.pop_front()
     } else {
         after.clone()
     };
     {
         let mut map = RESUME_AFTER.lock().expect("resume map");
-        match (next, last) {
-            (Some(after), Some(last)) if after < last && sweeps_left > 0 => map.insert(
+        if ends.is_empty() {
+            map.remove(&key);
+        } else {
+            map.insert(
                 key,
                 Cycle {
-                    after,
-                    last,
-                    sweeps_left,
+                    after: next,
+                    ends,
+                    held: batch,
+                    stalls: repeats,
                 },
-            ),
-            _ => map.remove(&key),
-        };
+            );
+        }
     }
 
     // The head of the index, where expired epochs sort ahead of future ones,
@@ -288,6 +320,28 @@ fn bound(filter: &mut Document, ttl_field: &str, bound: Option<(&str, &str)>) {
     {
         condition.insert(op, text);
     }
+}
+
+/// The last texts of a new cycle's windows: the text of every `keys`-th
+/// index entry, then the index's last text, read from the index alone.
+/// Empty when the index is.
+async fn window_ends(
+    coll: &Collection<Document>,
+    ttl_field: &str,
+    keys: u64,
+) -> Result<VecDeque<String>, StorageError> {
+    let mut ends = VecDeque::new();
+    let Some(last) = index_text(coll, ttl_field, None, 0, -1).await? else {
+        return Ok(ends);
+    };
+    while let Some(end) = index_text(coll, ttl_field, ends.back().map(String::as_str), keys, 1)
+        .await?
+        .filter(|end| *end < last)
+    {
+        ends.push_back(end);
+    }
+    ends.push_back(last);
+    Ok(ends)
 }
 
 /// The stored text of the `keys`-th index entry after `after` in the order
