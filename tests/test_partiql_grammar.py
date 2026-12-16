@@ -775,6 +775,13 @@ def test_a_bare_expression_is_refused_by_what_it_is(dynamodb_client, statement, 
         ("NOT count(*)", CHECK),
         ("x OR count(*)", CHECK),
         ("count(*); x", f"{WF}Unexpected token after semicolon. (Only one query is allowed.)"),
+        ("count(*) OR x", CHECK),
+        ("count(*) AND x", CHECK),
+        ("(count(*)) OR x", CHECK),
+        ("count(*)x", f"{WF}Unexpected token after expression"),
+        ("(count(*))x", f"{WF}Unexpected token after expression"),
+        ("count(*), 1", f"{WF}Unexpected token after expression"),
+        ('count(*) FROM "t"', f"{WF}Unexpected token after expression"),
     ],
 )
 def test_a_bare_count_star_in_all_three_operations(dynamodb_client, statement, message):
@@ -784,6 +791,24 @@ def test_a_bare_count_star_in_all_three_operations(dynamodb_client, statement, m
     with pytest.raises(ClientError) as e:
         dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
     assert e.value.response["Error"]["Message"] == f"Validation failed in TransactStatements[0]: {message}"
+
+
+@pytest.mark.parametrize(
+    ("groups", "message"),
+    [
+        (1999, "Unsupported operation: CallAgg"),
+        (2000, "Unsupported operation: CallAgg"),
+        (2001, f"{WF}expression nesting depth exceeded"),
+        (4000, f"{WF}expression nesting depth exceeded"),
+    ],
+)
+def test_a_bare_count_star_inside_nested_groups(dynamodb_client, groups, message):
+    # The service answers CallAgg at 1999, 2000 and 2500 groups and a 500 from
+    # 2001; ExtendDB keeps its 2000-group nesting refusal beyond the cap.
+    statement = "(" * groups + "count(*)" + ")" * groups
+    assert _message(dynamodb_client, statement) == message
+    resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert resp["Responses"] == [{"Error": {"Code": "ValidationError", "Message": message}}]
 
 
 def test_a_bare_is_test_on_a_parameter(dynamodb_client):
