@@ -30,6 +30,8 @@ mod metrics_endpoint;
 mod parameter_keys;
 #[cfg(unix)]
 pub mod pid_file;
+#[cfg(test)]
+mod presigned_query_tests;
 pub mod rate_limit;
 mod registration;
 mod repeated_headers;

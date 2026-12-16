@@ -18,6 +18,7 @@
 //! enabled stream with no shards, which records nothing and is replaced by a
 //! disable and an enable.
 
+use crate::data::stored::StoredDoc;
 use futures::TryStreamExt;
 use mongodb::bson::DateTime as BsonDateTime;
 use mongodb::bson::{self, Bson, Document, doc};
@@ -226,7 +227,7 @@ impl MongoEngine {
         session: &mut mongodb::ClientSession,
     ) -> Result<(), crate::data_engine::TxErr> {
         let shards_coll = self.data_db.collection::<Document>("stream_shards");
-        let records_coll = self.data_db.collection::<Document>("stream_records");
+        let records_coll = self.data_db.collection::<StoredDoc>("stream_records");
         let counters_coll = self.data_db.collection::<Document>("counters");
         let open: Vec<Document> = shards_coll
             .find(doc! { "shard_id": { "$in": ids }, "ending_sequence_number": Bson::Null })
@@ -245,7 +246,7 @@ impl MongoEngine {
                 .upsert(true)
                 .session(&mut *session)
                 .await?;
-            let last: Option<Document> = records_coll
+            let last: Option<StoredDoc> = records_coll
                 .find_one(doc! { "shard_id": id })
                 .sort(doc! { "sequence_number": -1 })
                 .session(&mut *session)

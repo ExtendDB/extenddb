@@ -3,6 +3,7 @@
 
 //! `DataEngine` trait implementation for `MongoEngine`.
 
+use crate::data::stored::StoredDoc;
 use bson::{Document, doc};
 use futures::future::BoxFuture;
 use mongodb::options::{FindOneAndReplaceOptions, ReturnDocument};
@@ -466,7 +467,7 @@ impl MongoEngine {
         self.validate_index_keys_for_item(key_info, &item).await?;
 
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(&item, &key_info.key_schema, &key_info.attribute_definitions)?;
 
@@ -502,8 +503,11 @@ impl MongoEngine {
             && stream.is_none()
             && self.gsi_cache_get_fresh(&key_info.table_id) == Some(false)
         {
-            let new_doc =
-                item_to_document(&item, &key_info.key_schema, &key_info.attribute_definitions)?;
+            let new_doc = StoredDoc(item_to_document(
+                &item,
+                &key_info.key_schema,
+                &key_info.attribute_definitions,
+            )?);
             let opts = FindOneAndReplaceOptions::builder()
                 .upsert(true)
                 .return_document(ReturnDocument::Before)
@@ -585,7 +589,7 @@ impl MongoEngine {
                             .return_document(ReturnDocument::Before)
                             .build();
                         let old_doc = coll
-                            .find_one_and_replace(key_filter.clone(), new_doc)
+                            .find_one_and_replace(key_filter.clone(), StoredDoc(new_doc))
                             .with_options(opts)
                             .session(&mut session)
                             .await
@@ -606,7 +610,11 @@ impl MongoEngine {
                         // the winner's image; let WriteConflict fall
                         // through TxErr::Transient and retry — the
                         // retry will re-read and see the winner.
-                        if let Err(e) = coll.insert_one(new_doc).session(&mut session).await {
+                        if let Err(e) = coll
+                            .insert_one(StoredDoc(new_doc))
+                            .session(&mut session)
+                            .await
+                        {
                             if is_duplicate_key(&e) {
                                 let _ = session.abort_transaction().await;
                                 let winner = coll
@@ -645,7 +653,7 @@ impl MongoEngine {
                     // the create race error once that many attempts have met
                     // such a document.
                     let old_doc = match coll
-                        .find_one_and_replace(key_filter.clone(), new_doc)
+                        .find_one_and_replace(key_filter.clone(), StoredDoc(new_doc))
                         .with_options(opts)
                         .session(&mut session)
                         .await
@@ -732,7 +740,7 @@ impl MongoEngine {
         key: &Item,
     ) -> Result<Option<Item>, StorageError> {
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
         let doc = coll
@@ -767,7 +775,7 @@ impl MongoEngine {
         }
 
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
 
@@ -945,7 +953,7 @@ impl MongoEngine {
         }
 
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
 
@@ -1183,7 +1191,7 @@ impl MongoEngine {
                         versioned_filter.insert("_v", current_version);
                     }
                     let result = coll
-                        .replace_one(versioned_filter, new_doc)
+                        .replace_one(versioned_filter, StoredDoc(new_doc))
                         .session(&mut session)
                         .await
                         .map_err(TxErr::from)?;
@@ -1200,7 +1208,7 @@ impl MongoEngine {
                     let opts = mongodb::options::ReplaceOptions::builder()
                         .upsert(true)
                         .build();
-                    coll.replace_one(key_filter.clone(), new_doc)
+                    coll.replace_one(key_filter.clone(), StoredDoc(new_doc))
                         .with_options(opts)
                         .session(&mut session)
                         .await
@@ -1318,7 +1326,7 @@ impl MongoEngine {
                 key_info.key_schema.clone(),
             )
         };
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         // Build the query filter — handle multi-part HASH keys
         let pk_text = if key_condition.extra_pk_conditions.is_empty() {
@@ -1550,7 +1558,7 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let docs: Vec<Document> = cursor
+        let docs: Vec<StoredDoc> = cursor
             .try_collect()
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -1626,7 +1634,7 @@ impl MongoEngine {
                 key_info.key_schema.clone(),
             )
         };
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let is_index = index_name.is_some();
         let mut filter = Document::new();
@@ -2172,7 +2180,7 @@ impl MongoEngine {
             };
 
             let idx_coll_name = data_collection_name(&index_id);
-            let idx_coll = self.data_db.collection::<Document>(&idx_coll_name);
+            let idx_coll = self.data_db.collection::<StoredDoc>(&idx_coll_name);
 
             if let Some(old) = old_item
                 && item_has_index_keys(old, &idx_key_schema)
@@ -2221,7 +2229,7 @@ impl MongoEngine {
                     .upsert(true)
                     .build();
                 idx_coll
-                    .replace_one(filter, idx_doc)
+                    .replace_one(filter, StoredDoc(idx_doc))
                     .with_options(opts)
                     .session(&mut *session)
                     .await
@@ -2354,9 +2362,9 @@ impl MongoEngine {
         if escaped {
             record_doc.insert(NAMES_ESCAPED, true);
         }
-        let records_coll = self.data_db.collection::<Document>("stream_records");
+        let records_coll = self.data_db.collection::<StoredDoc>("stream_records");
         records_coll
-            .insert_one(record_doc)
+            .insert_one(StoredDoc(record_doc))
             .session(&mut *session)
             .await
             .map_err(crate::write_conflict::transaction_error)?;
@@ -2411,7 +2419,7 @@ impl MongoEngine {
         let mut results = Vec::with_capacity(ops.len());
         for (key_info, key) in ops {
             let coll_name = data_collection_name(&key_info.table_id);
-            let coll = self.data_db.collection::<Document>(&coll_name);
+            let coll = self.data_db.collection::<StoredDoc>(&coll_name);
             let filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             let doc = coll
                 .find_one(filter)
@@ -2767,7 +2775,7 @@ impl MongoEngine {
                 }
 
                 let coll_name = data_collection_name(&key_info.table_id);
-                let coll = self.data_db.collection::<Document>(&coll_name);
+                let coll = self.data_db.collection::<StoredDoc>(&coll_name);
                 let key_filter =
                     pk_filter(item, &key_info.key_schema, &key_info.attribute_definitions)
                         .map_err(TransactOpError::Storage)?;
@@ -2814,7 +2822,7 @@ impl MongoEngine {
                 let opts = mongodb::options::ReplaceOptions::builder()
                     .upsert(true)
                     .build();
-                coll.replace_one(key_filter, new_doc)
+                coll.replace_one(key_filter, StoredDoc(new_doc))
                     .with_options(opts)
                     .session(&mut *session)
                     .await
@@ -2866,7 +2874,7 @@ impl MongoEngine {
                 })?;
 
                 let coll_name = data_collection_name(&key_info.table_id);
-                let coll = self.data_db.collection::<Document>(&coll_name);
+                let coll = self.data_db.collection::<StoredDoc>(&coll_name);
                 let key_filter =
                     pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)
                         .map_err(TransactOpError::Storage)?;
@@ -2983,7 +2991,7 @@ impl MongoEngine {
                 })?;
 
                 let coll_name = data_collection_name(&key_info.table_id);
-                let coll = self.data_db.collection::<Document>(&coll_name);
+                let coll = self.data_db.collection::<StoredDoc>(&coll_name);
                 let key_filter =
                     pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)
                         .map_err(TransactOpError::Storage)?;
@@ -3081,7 +3089,7 @@ impl MongoEngine {
                 let opts = mongodb::options::ReplaceOptions::builder()
                     .upsert(true)
                     .build();
-                coll.replace_one(key_filter, new_doc)
+                coll.replace_one(key_filter, StoredDoc(new_doc))
                     .with_options(opts)
                     .session(&mut *session)
                     .await
@@ -3137,7 +3145,7 @@ impl MongoEngine {
                 })?;
 
                 let coll_name = data_collection_name(&key_info.table_id);
-                let coll = self.data_db.collection::<Document>(&coll_name);
+                let coll = self.data_db.collection::<StoredDoc>(&coll_name);
                 let key_filter =
                     pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)
                         .map_err(TransactOpError::Storage)?;
@@ -3197,7 +3205,7 @@ impl MongoEngine {
         maps: &ExpressionMaps,
     ) -> Result<Option<Item>, StorageError> {
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
         let cond_filter = condition_to_filter(condition, maps)?;
@@ -3258,7 +3266,7 @@ impl MongoEngine {
         maps: &ExpressionMaps,
     ) -> Result<(Option<Item>, Option<Item>), StorageError> {
         let coll_name = data_collection_name(&key_info.table_id);
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         let key_filter = pk_filter(key, &key_info.key_schema, &key_info.attribute_definitions)?;
         let cond_filter = condition_to_filter(condition, maps)?;
@@ -3339,7 +3347,7 @@ impl MongoEngine {
                     // would replace that item. A duplicate key means it did,
                     // so the session-scoped path reads the item and
                     // evaluates the condition against it.
-                    if let Err(e) = coll.insert_one(new_doc).await {
+                    if let Err(e) = coll.insert_one(StoredDoc(new_doc)).await {
                         if is_duplicate_key(&e) {
                             return Err(StorageError::Internal(
                                 "pushdown update raced by concurrent writer; retry via session-scoped path"
@@ -3388,7 +3396,7 @@ impl MongoEngine {
         }
 
         let result = coll
-            .replace_one(versioned_filter, new_doc_versioned)
+            .replace_one(versioned_filter, StoredDoc(new_doc_versioned))
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 

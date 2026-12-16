@@ -18,6 +18,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::stream_lineage::{self, ShardRow, TableStreamRow, deleted_table_row};
 
 use crate::MongoEngine;
+use crate::data::stored::StoredDoc;
 use crate::stream_engine::record_docs;
 use crate::stream_lifecycle::{spec_of, table_row};
 
@@ -92,8 +93,10 @@ impl MongoEngine {
         self.data_db
             .collection::<Document>("stream_shards")
             .aggregate(pipeline)
+            .with_type::<StoredDoc>()
             .await
             .map_err(internal)?
+            .map_ok(Document::from)
             .try_collect()
             .await
             .map_err(internal)
