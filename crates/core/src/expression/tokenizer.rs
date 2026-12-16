@@ -60,7 +60,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, DynamoDbError> {
 ///
 /// Returns `ValidationException` if the token count exceeds `max_tokens`, or
 /// for input that is not empty and holds only spaces, tabs, line feeds or
-/// carriage returns ([`end_of_expression_error`]).
+/// carriage returns (the syntax error with the whole input in `near`).
 pub fn tokenize_with_limit(input: &str, max_tokens: usize) -> Result<Vec<Token>, DynamoDbError> {
     let mut tokens = Vec::new();
     let bytes = input.as_bytes();
@@ -214,7 +214,7 @@ pub(super) fn syntax_error(token: &str, near: &str) -> String {
 /// On invalid characters, produces: `"Invalid {expr_type}: Syntax error; token: "{tok}", near: "{near}"`
 /// On empty input, produces: `"Invalid {expr_type}: The expression can not be empty;"`
 /// On input of spaces, tabs, line feeds and carriage returns only, produces
-/// `"Invalid {expr_type}: "` and the syntax error of [`end_of_expression_error`].
+/// `"Invalid {expr_type}: "` and the syntax error with the whole input in `near`.
 pub fn tokenize_for(
     input: &str,
     max_tokens: usize,

@@ -1,15 +1,16 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""An empty FilterExpression or ConditionExpression, with the service's answer.
+"""An empty or whitespace-only expression member, with the service's answer.
 
 Amazon DynamoDB refuses an empty FilterExpression on Query and Scan, and an
 empty ConditionExpression on PutItem, UpdateItem, DeleteItem and the Put,
 Update and Delete actions of TransactWriteItems, on a table that exists and on
 one that does not. The refusal comes after the checks on the request's members
 and ahead of Select, the other expressions, the unused name and value checks,
-the key checks and the table lookup. Every row below was measured on us-east-1
-on 2026-12-09, each request twice with the same answer.
+the key checks and the table lookup. The empty rows were measured on us-east-1
+on 2026-12-09, each request twice with the same answer. The comment above
+`WHITESPACE_ROWS` gives the dates of the whitespace rows.
 
 Dual-target: runs against the service and against ExtendDB on every backend.
 """
@@ -22,6 +23,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
+from expression_fault_helpers import syntax
 from raw_signed_request import client_post
 from search_vectors_wire import create_vector_table, delete_table, refused, signed_post, table_name
 
@@ -333,17 +335,9 @@ RUN_ROWS = [r for r in WHITESPACE_ROWS if r[0] in (
     "query-filter", "query-key-condition", "update-update-expression", "projection-get-item")]
 
 
-def _syntax(prefix: str, member: str, text: str) -> str:
-    return f'{prefix}Invalid {member}: Syntax error; token: "<EOF>", near: "{text}"'
-
-
 def _refused_whitespace(client, table, missing_table, exists, row, text):
     operation, body = row[1](table if exists else missing_table, text)
-    with pytest.raises(ClientError) as exc_info:
-        getattr(client, operation)(**body)
-    err = exc_info.value.response["Error"]
-    assert err["Code"] == "ValidationException", err
-    assert err["Message"] == _syntax(row[3], row[2], text), err
+    _refused(lambda: getattr(client, operation)(**body), row[3] + syntax(row[2], "<EOF>", text))
 
 
 @pytest.mark.parametrize("exists", [True, False], ids=["table", "missing-table"])
@@ -397,7 +391,7 @@ def test_a_whitespace_search_vectors_projection_is_a_syntax_error(vector_table, 
     elif target == "missing-table":
         body["TableName"] = f"extenddb-missing-{uuid.uuid4().hex[:12]}"
     refused(signed_post("SearchVectors", body),
-            _syntax("", "ProjectionExpression", text))
+            syntax("ProjectionExpression", "<EOF>", text))
 
 
 def _refused(call, message: str) -> None:
