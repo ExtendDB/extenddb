@@ -326,6 +326,79 @@ class TestWarmThroughputCreateShapes:
         )
 
 
+def _units(read: int, write: int) -> dict:
+    return {"ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write}}
+
+
+def _active(read: int, write: int) -> dict:
+    return {"ReadUnitsPerSecond": read, "WriteUnitsPerSecond": write, "Status": "ACTIVE"}
+
+
+TO_ON_DEMAND = ({"BillingMode": "PAY_PER_REQUEST"}, [_active(12000, 4000)])
+
+# Measured in us-east-1 on 2026-12-16. Each side of a provisioned table's warm
+# throughput rises with its units and stays when the units go down, and a
+# switch from PAY_PER_REQUEST keeps the on-demand values. Each row: the
+# CreateTable members, the WarmThroughput the table (then each index) reads
+# once ACTIVE, and the UpdateTable steps, each with what the table and its
+# indexes read once they and every WarmThroughput are ACTIVE, or the refusal.
+# Each chain ends on PAY_PER_REQUEST.
+KEPT_WARM_THROUGHPUT = [
+    pytest.param(
+        {
+            "BillingMode": "PROVISIONED",
+            **_units(5, 7),
+            "GlobalSecondaryIndexes": [{**GSI, **_units(3, 4)}],
+        },
+        [_active(5, 7), _active(3, 4)],
+        [
+            (_units(25, 30), [_active(25, 30), _active(3, 4)]),
+            (_units(4, 6), [_active(25, 30), _active(3, 4)]),
+            (_units(40, 2), [_active(40, 30), _active(3, 4)]),
+            ({"BillingMode": "PAY_PER_REQUEST"}, [_active(12000, 4000), _active(12000, 4000)]),
+        ],
+        id="raised-then-lowered",
+    ),
+    pytest.param(
+        {"BillingMode": "PROVISIONED", **_units(5, 7)},
+        [_active(5, 7)],
+        [(_units(4, 6), [_active(5, 7)]), TO_ON_DEMAND],
+        id="lowered",
+    ),
+    pytest.param(
+        {
+            "BillingMode": "PROVISIONED",
+            **_units(5, 7),
+            "WarmThroughput": {"ReadUnitsPerSecond": 30, "WriteUnitsPerSecond": 35},
+        },
+        [_active(30, 35)],
+        [
+            (_units(40, 10), [_active(40, 35)]),
+            (_units(4, 6), [_active(40, 35)]),
+            (
+                {"WarmThroughput": {"ReadUnitsPerSecond": 35}},
+                _sentence("ReadUnitsPerSecond", "table", DECREASE),
+            ),
+            TO_ON_DEMAND,
+        ],
+        id="created-with-warm-throughput",
+    ),
+    pytest.param(
+        {"BillingMode": "PAY_PER_REQUEST"},
+        [_active(12000, 4000)],
+        [({"BillingMode": "PROVISIONED", **_units(5, 5)}, [_active(12000, 4000)]), TO_ON_DEMAND],
+        id="on-demand-to-provisioned",
+    ),
+]
+
+
+def _settled_warm(client, name: str) -> list[dict]:
+    """The table's WarmThroughput, then each index's, once all are ACTIVE."""
+    _wait_all_active(client, name)
+    t = _wait_warm_active(client, name, timeout=900)
+    return [t["WarmThroughput"]] + [g["WarmThroughput"] for g in t.get("GlobalSecondaryIndexes", [])]
+
+
 class TestWarmThroughputAcrossBillingChanges:
     """The values a provisioned table reports around capacity and billing mode
     changes (rows S3, S7a to S7c, T7a to T7d). Statuses the service reports while
@@ -424,6 +497,21 @@ class TestWarmThroughputAcrossBillingChanges:
         _wait_all_active(dynamodb_client, name)
         active = _wait_warm_active(dynamodb_client, name, timeout=900)
         assert active["WarmThroughput"] == {**ON_DEMAND_DEFAULTS, "Status": "ACTIVE"}
+
+    @pytest.mark.parametrize(("create", "created", "steps"), KEPT_WARM_THROUGHPUT)
+    def test_a_capacity_change_keeps_the_highest_warm_throughput(
+        self, dynamodb_client, tables, create, created, steps
+    ):
+        """KEPT_WARM_THROUGHPUT: a lower capacity does not lower the warm
+        throughput the table reports."""
+        name, _ = _create(dynamodb_client, tables, **create)
+        assert _settled_warm(dynamodb_client, name) == created
+        for request, expected in steps:
+            if isinstance(expected, str):
+                _refused(dynamodb_client, expected, TableName=name, **request)
+                continue
+            dynamodb_client.update_table(TableName=name, **request)
+            assert _settled_warm(dynamodb_client, name) == expected, request
 
 
 class TestWarmThroughputConcurrentUpdates:

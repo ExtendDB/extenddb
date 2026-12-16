@@ -136,6 +136,58 @@ pub(crate) fn on_demand_switch_warm_throughput(
     })
 }
 
+/// The `WarmThroughput` an `UpdateTable` that sets the table's
+/// `ProvisionedThroughput` stores with the new units, or `None` when the table
+/// reports the right values without a write.
+///
+/// Measured against `DynamoDB` in us-east-1 on 2026-12-16: each side of a
+/// provisioned table's warm throughput rises with its units and stays when the
+/// units go down. A 5/7 table raised to 25/30 reports 25/30, and 25/30 again
+/// after a decrease to 4/6; a change to 40/2 then reports 40/30. A 5/7 table
+/// lowered to 4/6 reports 5/7. A table created with 30/35 reports 40/35 after
+/// a change to 40/10, and a later `WarmThroughput` of 35 read units is refused
+/// as a decrease. Each side becomes the larger of what the table reports now
+/// and the new units. Both sides are stored when that differs from what the
+/// table reports after the change without a write (its stored sides, else
+/// its new units).
+///
+/// The service reports the previous values with `Status: ACTIVE` until the
+/// table is `ACTIVE`. `ExtendDB` stores the values through the ordinary update
+/// path, as for the switch to `PAY_PER_REQUEST` above, so the member reads
+/// `UPDATING` for `control_plane_delay_seconds` with the values the record
+/// held (a never-set table reports its new units). The client cannot send
+/// `WarmThroughput` beside `ProvisionedThroughput` (the only-operation rule
+/// refuses it), so a request reaching a backend with both carries these
+/// values.
+#[must_use]
+pub(crate) fn provisioned_change_warm_throughput(
+    input: &UpdateTableInput,
+    existing: &TableDescription,
+) -> Option<WarmThroughput> {
+    let units = input.provisioned_throughput.as_ref()?;
+    if crate::gsi_updates::pay_per_request_after(input, existing.billing_mode_summary.as_ref()) {
+        return None;
+    }
+    let (_, now) = current_table_values(existing);
+    let kept = (
+        now.0.max(units.read_capacity_units),
+        now.1.max(units.write_capacity_units),
+    );
+    let after = WarmThroughputDefaults::for_billing(
+        false,
+        units.read_capacity_units,
+        units.write_capacity_units,
+    );
+    let unwritten = existing.warm_throughput_record.as_ref().map_or(
+        (after.read_units_per_second, after.write_units_per_second),
+        |r| r.effective(after),
+    );
+    (kept != unwritten).then_some(WarmThroughput {
+        read_units_per_second: Some(kept.0),
+        write_units_per_second: Some(kept.1),
+    })
+}
+
 /// Apply the measured update rules to `input` against `existing`:
 ///
 /// - the table's `WarmThroughput` may not go below its current values
@@ -434,6 +486,103 @@ mod tests {
                 50_000, None
             ))),
             Some((50_000, 50_000))
+        );
+    }
+
+    /// Measured 2026-12-16: a capacity change stores, per side, the larger of
+    /// the reported warm throughput and the new units, unless the table
+    /// reports that pair without a write.
+    #[test]
+    fn a_capacity_change_keeps_the_highest_warm_throughput() {
+        let provisioned = |(read, write): (i64, i64), record| {
+            let mut table = provisioned_table(read, record);
+            table.provisioned_throughput.write_capacity_units = write;
+            table
+        };
+        let change = |(read, write): (i64, i64), billing: Option<&str>| {
+            let mut v = json!({"ProvisionedThroughput": {
+                "ReadCapacityUnits": read, "WriteCapacityUnits": write
+            }});
+            if let Some(mode) = billing {
+                v["BillingMode"] = json!(mode);
+            }
+            input(v)
+        };
+        for (row, existing, request, expected) in [
+            (
+                "raise, never set",
+                provisioned((5, 7), None),
+                change((25, 30), None),
+                None,
+            ),
+            (
+                "lower, never set",
+                provisioned((5, 7), None),
+                change((4, 6), None),
+                Some((5, 7)),
+            ),
+            (
+                "lower below the stored pair",
+                provisioned((25, 30), stored(Some(25), Some(30))),
+                change((4, 6), None),
+                None,
+            ),
+            (
+                "40/2 over a stored 25/30",
+                provisioned((4, 6), stored(Some(25), Some(30))),
+                change((40, 2), None),
+                Some((40, 30)),
+            ),
+            (
+                "40/10 over a created 30/35",
+                provisioned((5, 7), stored(Some(30), Some(35))),
+                change((40, 10), None),
+                Some((40, 35)),
+            ),
+            (
+                "raise beside a read-only record",
+                provisioned((5, 5), stored(Some(100), None)),
+                change((10, 10), None),
+                None,
+            ),
+            (
+                "lower beside a read-only record",
+                provisioned((10, 10), stored(Some(100), None)),
+                change((5, 5), None),
+                Some((100, 10)),
+            ),
+            (
+                "on-demand never set, to provisioned",
+                on_demand_table(None),
+                change((5, 5), Some("PROVISIONED")),
+                Some((12_000, 4_000)),
+            ),
+            (
+                "on-demand with the stored minimum, to provisioned",
+                on_demand_table(stored(Some(12_000), Some(4_000))),
+                change((5, 5), Some("PROVISIONED")),
+                None,
+            ),
+            (
+                "units on an on-demand table",
+                on_demand_table(None),
+                change((5, 5), None),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                pair(provisioned_change_warm_throughput(&request, &existing)),
+                expected,
+                "{row}"
+            );
+        }
+        assert_eq!(
+            provisioned_change_warm_throughput(
+                &input(json!({"DeletionProtectionEnabled": true})),
+                &provisioned_table(5, None)
+            ),
+            None,
+            "no units in the request"
         );
     }
 
