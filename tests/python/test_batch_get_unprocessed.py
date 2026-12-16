@@ -18,6 +18,7 @@ the projection) and are skipped against DynamoDB.
 from __future__ import annotations
 
 import os
+import time
 
 import pytest
 from botocore.exceptions import ClientError
@@ -31,12 +32,25 @@ LARGE = 389_120
 SMALL = 10_240
 
 
+def _put(client, **kwargs):
+    """PutItem, sent again after a ThrottlingException: CI enables throttling and
+    each 389 KB item costs 380 write units."""
+    for attempt in range(10):
+        try:
+            return client.put_item(**kwargs)
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ThrottlingException" or attempt == 9:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 @pytest.fixture()
 def large_table(table_factory, dynamodb_client):
     name = table_factory()
     for i in range(40):
-        dynamodb_client.put_item(
-            TableName=name, Item={"pk": {"S": f"b{i}"}, "pad": {"S": "x" * LARGE}}
+        _put(
+            dynamodb_client, TableName=name, Item={"pk": {"S": f"b{i}"}, "pad": {"S": "x" * LARGE}}
         )
     return name
 
@@ -70,8 +84,8 @@ def test_large_items_within_the_limit_come_back_whole(large_table, dynamodb_clie
 def test_small_items_come_back_whole(table_factory, dynamodb_client):
     name = table_factory()
     for i in range(100):
-        dynamodb_client.put_item(
-            TableName=name, Item={"pk": {"S": f"s{i}"}, "pad": {"S": "x" * SMALL}}
+        _put(
+            dynamodb_client, TableName=name, Item={"pk": {"S": f"s{i}"}, "pad": {"S": "x" * SMALL}}
         )
     resp = dynamodb_client.batch_get_item(
         RequestItems={name: {"Keys": _keys("s", 100), "ConsistentRead": True}}
@@ -125,8 +139,10 @@ def test_each_table_gets_a_share_of_the_limit(table_factory, dynamodb_client):
     a, b = table_factory(), table_factory()
     for name in (a, b):
         for i in range(23):
-            dynamodb_client.put_item(
-                TableName=name, Item={"pk": {"S": f"b{i}"}, "pad": {"S": "x" * LARGE}}
+            _put(
+                dynamodb_client,
+                TableName=name,
+                Item={"pk": {"S": f"b{i}"}, "pad": {"S": "x" * LARGE}},
             )
     resp = dynamodb_client.batch_get_item(
         RequestItems={n: {"Keys": _keys("b", 23), "ConsistentRead": True} for n in (a, b)}
@@ -178,8 +194,10 @@ def test_two_tables_each_return_every_key_once(table_factory, dynamodb_client):
     a, b = table_factory(), table_factory()
     for name in (a, b):
         for i in range(23):
-            dynamodb_client.put_item(
-                TableName=name, Item={"pk": {"S": f"b{i}"}, "pad": {"S": "x" * LARGE}}
+            _put(
+                dynamodb_client,
+                TableName=name,
+                Item={"pk": {"S": f"b{i}"}, "pad": {"S": "x" * LARGE}},
             )
     request = {n: {"Keys": _keys("b", 23), "ConsistentRead": True} for n in (a, b)}
     resp = dynamodb_client.batch_get_item(RequestItems=request)
@@ -204,9 +222,7 @@ def test_absent_keys_among_a_cut_batch_are_resolved_by_the_drain(large_table, dy
 def test_a_table_with_every_key_left_over_holds_no_empty_answer(table_factory, dynamodb_client):
     tables = [table_factory() for _ in range(12)]
     for name in tables:
-        dynamodb_client.put_item(
-            TableName=name, Item={"pk": {"S": "b0"}, "pad": {"S": "x" * LARGE}}
-        )
+        _put(dynamodb_client, TableName=name, Item={"pk": {"S": "b0"}, "pad": {"S": "x" * LARGE}})
     resp = dynamodb_client.batch_get_item(
         RequestItems={n: {"Keys": _keys("b", 1), "ConsistentRead": True} for n in tables}
     )
@@ -221,9 +237,7 @@ def test_a_table_with_every_key_left_over_holds_no_empty_answer(table_factory, d
 def test_the_last_tables_by_name_are_left_over_first(table_factory, dynamodb_client):
     tables = sorted(table_factory() for _ in range(12))
     for name in tables:
-        dynamodb_client.put_item(
-            TableName=name, Item={"pk": {"S": "b0"}, "pad": {"S": "x" * LARGE}}
-        )
+        _put(dynamodb_client, TableName=name, Item={"pk": {"S": "b0"}, "pad": {"S": "x" * LARGE}})
     resp = dynamodb_client.batch_get_item(
         RequestItems={n: {"Keys": _keys("b", 1), "ConsistentRead": True} for n in tables}
     )
