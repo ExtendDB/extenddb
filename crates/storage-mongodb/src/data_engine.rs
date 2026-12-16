@@ -2182,17 +2182,20 @@ impl MongoEngine {
             let idx_coll_name = data_collection_name(&index_id);
             let idx_coll = self.data_db.collection::<StoredDoc>(&idx_coll_name);
 
+            // index_entry_filter fails for an old image whose index partition
+            // key is not a string, number or binary value (a sort key of
+            // another type is left out of the filter). The insert below, the
+            // backfill and the restore write no document for such an image,
+            // so there is none to delete.
             if let Some(old) = old_item
                 && item_has_index_keys(old, &idx_key_schema)
-            {
-                let projected_old =
-                    project_item(old, &idx_key_schema, &key_info.key_schema, &projection);
-                let old_filter = index_entry_filter(
-                    &projected_old,
+                && let Ok(old_filter) = index_entry_filter(
+                    &project_item(old, &idx_key_schema, &key_info.key_schema, &projection),
                     &idx_key_schema,
                     &key_info.key_schema,
                     &key_info.attribute_definitions,
-                )?;
+                )
+            {
                 // Propagate the error rather than swallowing it — RFC-0003
                 // §2.2 requires deleting the old entry when a write changes
                 // or removes a GSI key attribute, and RFC-0003 §9.1 forbids

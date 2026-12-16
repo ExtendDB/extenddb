@@ -567,7 +567,7 @@ async fn gsi_apply_index(
 ) -> Result<(), extenddb_storage::error::StorageError> {
     use crate::data::ddl::all_sort_key_info;
     use crate::data::index::{
-        delete_index_row_multi, insert_index_row_multi, item_has_index_keys,
+        delete_index_row_multi, index_row_addressable, insert_index_row_multi, item_fits_index,
         project_item_for_index, same_index_row,
     };
 
@@ -584,8 +584,9 @@ async fn gsi_apply_index(
         batch = batch.with_timestamp(stamp);
     }
 
-    let old_indexed = old_item.filter(|old| item_has_index_keys(old, &idx.key_schema));
-    let new_indexed = new_item.filter(|new| item_has_index_keys(new, &idx.key_schema));
+    let defs = &context.attribute_definitions;
+    let old_indexed = old_item.filter(|old| index_row_addressable(old, &idx.key_schema, defs));
+    let new_indexed = new_item.filter(|new| item_fits_index(new, &idx.key_schema, defs));
     // Same rule as sync_indexes: one row deleted and re-inserted at one
     // timestamp ends up deleted, so an unchanged index row is only rewritten.
     let same_row = match (old_indexed, new_indexed) {
