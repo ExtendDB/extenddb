@@ -321,6 +321,10 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
             "SQLite stores U+0000 in strings as written, so its stored form of strings does not \
              change",
         ),
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the SQLite store reads the creation time of a user or role to the millisecond, as \
+             it stores it, so no aws:userid changes",
+        ),
     }
 }
 

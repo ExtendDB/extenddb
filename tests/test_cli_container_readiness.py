@@ -26,6 +26,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 
@@ -510,9 +511,9 @@ class TestForegroundNoPidFile:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     raise
-            assert rc in (0, -signal.SIGTERM), (
-                f"unexpected exit {rc}: " + log_path.read_text(errors="replace")
-            )
+            # 0 only: -SIGTERM means the signal killed the process before the
+            # shutdown handler ran.
+            assert rc == 0, f"unexpected exit {rc}: " + log_path.read_text(errors="replace")
 
     def test_write_pid_file_opt_in(self, cli_env, tmp_path):
         """--write-pid-file restores the PID file, so `stop` works again.
@@ -561,12 +562,132 @@ class TestForegroundNoPidFile:
                 rc = proc.wait(timeout=15)
                 out, err = stop.communicate(timeout=15)
                 assert stop.returncode == 0, out + err
-                assert rc in (0, -signal.SIGTERM), rc
+                assert rc == 0, rc
                 assert not os.path.exists(pid_file), "PID file should be cleaned up"
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=10)
+
+    def test_sigterm_drains_a_request_in_flight(self, cli_env, tmp_path):
+        """SIGTERM logs the drain line, answers a request already in flight,
+        then exits 0.
+
+        The request is a signed ListTables whose body is sent in two parts:
+        the headers and the first byte before the signal, the last byte once
+        the server has logged the drain line.
+        """
+        home = _IsolatedHome(tmp_path)
+        assert _init_with_home(cli_env, home).returncode == 0
+        _patch_config_port(cli_env["config_path"], cli_env["port"])
+        port = cli_env["port"]
+
+        env = os.environ.copy()
+        env.update(home.env)
+        log_path = tmp_path / "foreground-drain.log"
+        drain_line = "Shutdown signal received, draining connections..."
+        with open(log_path, "wb") as log:
+            proc = subprocess.Popen(
+                [EXTENDDB_BINARY, "serve", "--foreground", "--config", cli_env["config_path"]],
+                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
+            )
+            try:
+                assert _wait_for_server(port), (
+                    "server did not become healthy: " + log_path.read_text(errors="replace")
+                )
+                head = _signed_list_tables_head(port, _provision_creds(port))
+
+                ctx = ssl.create_default_context()
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+                    with ctx.wrap_socket(raw, server_hostname="127.0.0.1") as conn:
+                        conn.sendall(head + b"{")
+                        # The body is incomplete, so the server cannot answer yet.
+                        conn.settimeout(0.5)
+                        with pytest.raises(socket.timeout):
+                            early = conn.recv(1)
+                            pytest.fail(f"answered before the body was complete: {early!r}")
+
+                        proc.send_signal(signal.SIGTERM)
+                        deadline = time.monotonic() + 5
+                        while drain_line not in log_path.read_text(errors="replace"):
+                            assert proc.poll() is None, (
+                                f"server exited {proc.returncode} before logging the drain: "
+                                + log_path.read_text(errors="replace")
+                            )
+                            assert time.monotonic() < deadline, (
+                                "no drain line after SIGTERM: "
+                                + log_path.read_text(errors="replace")
+                            )
+                            time.sleep(0.1)
+
+                        # Hold the request open well into the drain, so a
+                        # server that closes connections soon after the signal
+                        # fails. The drain bound (CONNECTION_DRAIN_TIMEOUT) is 5 s.
+                        time.sleep(1.5)
+                        conn.settimeout(10)
+                        response = b""
+                        try:
+                            conn.sendall(b"}")
+                            while chunk := conn.recv(65536):
+                                response += chunk
+                        except socket.timeout:
+                            pytest.fail(f"connection not closed 10 s after the last byte: {response!r}")
+                        except OSError as e:
+                            pytest.fail(f"in-flight request dropped by the shutdown: {e!r} {response!r}")
+                status_line, _, rest = response.partition(b"\r\n")
+                assert status_line.startswith(b"HTTP/1.1 200"), response
+                assert b'"TableNames"' in rest, response
+
+                rc = proc.wait(timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+        assert rc == 0, f"unexpected exit {rc}: " + log_path.read_text(errors="replace")
+
+
+def _provision_creds(port: int) -> tuple[str, str]:
+    """Create a test user with an access key; return (key id, secret)."""
+    env = os.environ.copy()
+    env.update({
+        "EXTENDDB_TEST_ENDPOINT": f"https://127.0.0.1:{port}",
+        "EXTENDDB_ADMIN_USER": "admin",
+        "EXTENDDB_ADMIN_PASSWORD": "TestPass1!",
+    })
+    script = os.path.join(os.path.dirname(__file__), "..", "devtools", "provision-test-credentials")
+    out = subprocess.run(
+        [sys.executable, script], capture_output=True, text=True, env=env, check=True, timeout=30,
+    ).stdout
+    creds = {}
+    for line in out.splitlines():
+        key, _, val = line.strip().removeprefix("export ").partition("=")
+        creds[key] = val.strip("\"'")
+    assert "AWS_ACCESS_KEY_ID" in creds and "AWS_SECRET_ACCESS_KEY" in creds, out
+    return creds["AWS_ACCESS_KEY_ID"], creds["AWS_SECRET_ACCESS_KEY"]
+
+
+def _signed_list_tables_head(port: int, creds: tuple[str, str]) -> bytes:
+    """The request line and headers of a SigV4-signed ListTables with body `{}`."""
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    request = AWSRequest(
+        method="POST",
+        url=f"https://127.0.0.1:{port}/",
+        data=b"{}",
+        headers={
+            "Content-Type": "application/x-amz-json-1.0",
+            "X-Amz-Target": "DynamoDB_20120810.ListTables",
+        },
+    )
+    SigV4Auth(Credentials(*creds), "dynamodb", "us-east-1").add_auth(request)
+    lines = ["POST / HTTP/1.1", f"Host: 127.0.0.1:{port}", "Content-Length: 2"]
+    lines += [f"{name}: {value}" for name, value in request.headers.items()]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode()
 
 
 class TestStopPidFileLock:
