@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::OperationContext;
 use crate::serialize_output;
 use crate::streams_iterator_params as iterator_params;
+use crate::streams_sequence_number::{report_shards, reported_number};
 
 /// Largest `Limit` `DescribeStream` accepts. The API Reference gives the
 /// range 1 to 100 ("The upper limit is 100", minimum value 1,
@@ -65,13 +66,15 @@ pub async fn handle_describe_stream(
             extenddb_core::error::validation_errors_detected(&clauses),
         ));
     }
+    let width = ctx.storage.sequence_number_width();
     if let Some(filter) = &filter {
-        let stream_description =
+        let mut stream_description =
             with_creation_request_date_time(describe_filter::describe(ctx, &input, filter).await?);
+        report_shards(&mut stream_description.shards, width);
         return serialize_output(&DescribeStreamOutput { stream_description });
     }
 
-    let desc = ctx
+    let mut desc = ctx
         .storage
         .describe_stream(&ctx.account_id, &input)
         .await
@@ -85,6 +88,7 @@ pub async fn handle_describe_stream(
              the maximum: {DESCRIBE_STREAM_LIMIT_MAX}"
         )));
     }
+    report_shards(&mut desc.shards, width);
 
     let output = DescribeStreamOutput {
         stream_description: with_creation_request_date_time(desc),
@@ -305,7 +309,8 @@ fn constraint_violations(body: &Value) -> Result<(), DynamoDbError> {
     ))
 }
 
-/// Position for AT_SEQUENCE_NUMBER `raw`. On a closed shard (`ending` is
+/// Position for AT_SEQUENCE_NUMBER `raw`, from its stored number (empty
+/// before the shard's first record). On a closed shard (`ending` is
 /// `Some`) the number is capped at the shard's last record. MongoDB closes a
 /// shard without a transaction, so a write that raced the close can hold a
 /// record past the stored ending, and the cap is the latest stored number. On
@@ -319,7 +324,9 @@ pub(crate) async fn resolve_at_sequence(
     width: usize,
     ending: Option<String>,
 ) -> Result<String, DynamoDbError> {
-    crate::streams_sequence_number::parse_sequence_number(raw)?;
+    let Some(n) = crate::streams_sequence_number::stored_number(raw, width)? else {
+        return Ok(String::new());
+    };
     let last = match ending {
         Some(_) => storage
             .latest_sequence_number(shard_id)
@@ -328,7 +335,7 @@ pub(crate) async fn resolve_at_sequence(
             .or(ending),
         None => None,
     };
-    iterator_params::at_sequence_to_after(raw, width, last.as_deref())
+    iterator_params::at_sequence_to_after(&n.to_string(), width, last.as_deref())
 }
 
 /// The AFTER position for an `AT_TIMESTAMP` request: at the first record
@@ -610,6 +617,13 @@ pub async fn handle_get_records(
             stream_arn,
         ))
     };
+
+    // The iterator above keeps the stored number; the records leave in the
+    // form a client sees.
+    let width = ctx.storage.sequence_number_width();
+    for r in &mut records {
+        r.dynamodb.sequence_number = reported_number(&r.dynamodb.sequence_number, width);
+    }
 
     let output = GetRecordsOutput {
         records,

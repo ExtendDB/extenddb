@@ -83,7 +83,7 @@ impl MongoEngine {
             })?;
 
         let seq_val = doc.get_i64("value").unwrap_or(1);
-        Ok(extenddb_storage::record_sequence_number(seq_val))
+        Ok(format!("{seq_val:021}"))
     }
 
     /// Resolve the shard_id for a given (account, table, partition-key)
@@ -491,7 +491,7 @@ impl StreamEngine for MongoEngine {
                 })?;
 
             let seq_val = doc.get_i64("value").unwrap_or(1);
-            Ok(extenddb_storage::record_sequence_number(seq_val))
+            Ok(format!("{seq_val:021}"))
         })
     }
 

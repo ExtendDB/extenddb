@@ -59,11 +59,7 @@ impl CassandraEngine {
         }
 
         let starts = vec![
-            format!(
-                "{:0>width$}",
-                extenddb_storage::SHARD_START_SEQUENCE,
-                width = crate::stream_util::ZERO_SEQUENCE.len()
-            );
+            crate::stream_util::ZERO_SEQUENCE.to_owned();
             extenddb_storage::stream_lineage::SHARDS_PER_STREAM as usize
         ];
         if let Err(e) = self

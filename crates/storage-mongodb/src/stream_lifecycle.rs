@@ -121,7 +121,7 @@ impl MongoEngine {
                 .insert_one(doc! {
                     "shard_id": shard_id(table_id, label, view_type, i)?,
                     "table_id": table_id,
-                    "starting_sequence_number": extenddb_storage::SHARD_START_SEQUENCE,
+                    "starting_sequence_number": format!("{:021}", 0),
                     "created_at": BsonDateTime::now(),
                 })
                 .await;
