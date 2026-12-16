@@ -76,6 +76,7 @@ RIGHT_PAREN = "Statement wasn't well formed, can't be processed: Expected RIGHT_
 KEYWORD = "Statement wasn't well formed, can't be processed: Unexpected keyword"
 LEFT_OVER = "Statement wasn't well formed, can't be processed: Unexpected token after expression"
 SIMPLE_PATH = "Statement wasn't well formed, can't be processed: Expected identifier for simple path"
+DOUBLE_ANGLE = "Statement wasn't well formed, can't be processed: Expected RIGHT_DOUBLE_ANGLE_BRACKET"
 SIZE_COUNT = (
     "Incorrect number of operands for operator or function; operator or function: size, "
     "number of operands: 2"
@@ -101,6 +102,31 @@ SYNTAX_AFTER_A_CALL = [
     (f"UPDATE \"t\" SET x = set_add(z, 1) REMOVE WHERE {K}", SIMPLE_PATH),
     (f"UPDATE \"t\" SET x = set_add(z, 1) REMOVE 1 WHERE {K}", SIMPLE_PATH),
     (f"UPDATE \"t\" SET x = set_add(z, 1), 1 = 2 WHERE {K}", SIMPLE_PATH),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = (1 1) WHERE {K}", RIGHT_PAREN),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1 1>> WHERE {K}", DOUBLE_ANGLE),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = y + WHERE {K}", KEYWORD),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = NOT WHERE {K}", KEYWORD),
+]
+
+# SET values that the service reads after such a call. The call's refusal
+# comes first, in each request kind: (statement, message). The list, map
+# and bag forms, y - 1 - 1, y < 1, [a.b] and y NOT IN [1] also follow a
+# set_delete.
+READ_FORMS = [
+    "[y + 1 + 1]", "[y + 1]", "[1 + 1]", "[1, y + 1 + 1]", "[(y + 1 + 1)]", "[y - 1 - 1]",
+    "[[y + 1 + 1]]", "[size(z)]", "[count(*)]", "[count(*), 1]", "{'k': y + 1}",
+    "{'k': y + 1 + 1}", "{'k': count(*)}", "<<1 + 1 + 1>>", "NOT y", "y || 'a'", "y * 2",
+    "y / 2", "y % 2", "y = 1", "y[0 + 1]", "y - 1 - 1",
+    "y < 1", "y <= 1", "y > 1", "y >= 1", "y <> 1", "y != 1", "y AND z", "y OR z", "y IN [1]",
+    "y BETWEEN 1 AND 2", "y LIKE 'a'", "CASE WHEN y = 1 THEN 1 ELSE 2 END", "[y < 1]",
+    "[y AND z]", "[NOT y]", "{'k': y < 1}", "[a.b]", "[a[0]]", "[a]",
+    "y NOT IN [1]", "y NOT LIKE 'a'", "y NOT BETWEEN 1 AND 2", "y IS NULL", "y IS NOT MISSING",
+]
+READ_AFTER_A_CALL = [
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = {form} WHERE {K}", SET_ADD) for form in READ_FORMS
+] + [
+    (f"UPDATE \"t\" SET x = set_delete(z, 1), y = {form} WHERE {K}", SET_DELETE)
+    for form in READ_FORMS[:14] + ["y - 1 - 1", "y < 1", "[a.b]", "y NOT IN [1]"]
 ]
 
 # (statement, parameters, message). "t" is a table keyed on pk (S) and sk (S)
@@ -165,6 +191,7 @@ ROWS = [
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = count(*) WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = y + 1 + 1 WHERE {K}", None, SET_ADD),
     *[(statement, None, message) for statement, message in SYNTAX_AFTER_A_CALL],
+    *[(statement, None, message) for statement, message in READ_AFTER_A_CALL],
     (f"UPDATE \"t\" SET y = -0.0, x = set_add(z, 1) WHERE {K}", None, NEGATIVE_ZERO),
     # NOT, OR and parameters.
     ("SELECT * FROM \"t\" WHERE NOT (y BETWEEN 1 AND 'b')", None, TYPES),
@@ -208,6 +235,7 @@ BATCHES = [
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}"], [SET_ADD]),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}"], [SET_ADD]),
     *[([statement], [message]) for statement, message in SYNTAX_AFTER_A_CALL],
+    *[([statement], [message]) for statement, message in READ_AFTER_A_CALL],
     (["SELECT * FROM \"t\" WHERE y BETWEEN 9 AND 1", f"SELECT * FROM \"t\" WHERE {K}"], [ORDER, ITEM_READ]),
 ]
 
@@ -224,6 +252,7 @@ TRANSACTIONS = [
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}"], 0, SET_ADD),
     ([f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}"], 0, SET_ADD),
     *[([statement], 0, message) for statement, message in SYNTAX_AFTER_A_CALL],
+    *[([statement], 0, message) for statement, message in READ_AFTER_A_CALL],
     ([f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND attribute_exists(1)"], 0, DOCUMENT_PATH),
     (
         [

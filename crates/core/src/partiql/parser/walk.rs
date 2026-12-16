@@ -38,10 +38,15 @@
 //!    transaction member an `attribute_exists(1)`; a negative zero and
 //!    `1e126` in a later SET value, the argument count, an empty bag or a
 //!    second argument that is not a set in a later call, and `<<1, 1>>`,
-//!    `<<1, 'a'>>`, `{1: 2}`, `a.*`, `count(*)` and `y + 1 + 1` as a later
-//!    SET value, after it). The parser refuses `count(*)` and a second `+`
-//!    or `-` in a SET value with a syntax error that the service does not
-//!    raise (#887), so the call comes ahead of that syntax error (see
+//!    `<<1, 'a'>>`, `{1: 2}` and `a.*` as a later SET value, after it). The
+//!    parser stops with a syntax error that the service does not raise at
+//!    `count(*)`, `y + 1 + 1`, `y * 2`, `y < 1`, `y AND z`, `y IN [1]`,
+//!    `y NOT IN [1]`, `NOT y`, a whole CASE, `y[0 + 1]`, `[y + 1]`,
+//!    `[a.b]`, `[NOT y]`, `[size(z)]` and `{'k': y + 1}` as a later SET
+//!    value (#887). The service reads them, and the call comes ahead of
+//!    that syntax error there too. It gives its own syntax error for
+//!    `CASE y`, `PIVOT y`, `(1 1)` and `[1 1]`, and for `y *`, `y IN` and
+//!    `y BETWEEN 1` before WHERE (measured 2026-12-16; see
 //!    [`Parser::note_unread_value`]). The condition after a SET value that
 //!    stops the parse is not read, so its faults are not reported there,
 //!    where the service reports them first (measured 2026-12-16 with `a =
@@ -278,9 +283,11 @@ impl Parser {
     }
 
     /// Note a form of a SET value that the service reads and the parser
-    /// refuses with a syntax error, where the parse stops: `count(*)`, or a
-    /// second `+` or `-` (#887). A held SET call refusal comes ahead of that
-    /// syntax error (see [`Parser::resolve`]).
+    /// refuses with a syntax error, where the parse stops: `count(*)`, a call,
+    /// a path or `NOT` in a list, a map or a bag, a run of NOTs before an
+    /// operand, a CASE before WHEN, or an operator after an operand or a
+    /// literal (see [`Parser::note_unread_operator`]) (#887). A held SET call
+    /// refusal comes ahead of that syntax error (see [`Parser::resolve`]).
     pub(super) fn note_unread_value(&mut self) {
         if self.part() == Part::Values {
             self.found.unread_value = true;
@@ -472,8 +479,10 @@ impl Parser {
             //
             // shortcut: the parse stops at that SET value, so a syntax error
             // written after it, or a fault of the condition that the service
-            // reports first, is not seen; upgrade when the parser reads every
-            // SET value the service reads (#887).
+            // reports first, is not seen: `y * 2 3` gets the held refusal. A
+            // form that no mark names, such as a CASE in a list, keeps its
+            // syntax error. Neither is measured. Upgrade when the parser
+            // reads every SET value the service reads (#887).
             Err(e) if e.is_syntax() => {
                 return match found.values {
                     Some(call) if found.values_is_set_call && found.unread_value => {

@@ -146,6 +146,9 @@ fn a_call_after_one_whose_first_argument_is_not_its_target_is_not_checked() {
         "w = set_delete(w, 'b')",
         "w = set_add(w, <<>>)",
         "w = set_add(w)",
+        "y = y IS NULL",
+        "y = y IS NOT MISSING",
+        "y = [a]",
     ] {
         let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
         assert_eq!(
@@ -170,6 +173,49 @@ fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
         "w = set_add(w, <<1, 'a'>>)",
         "y = count(*)",
         "y = y + 1 + 1",
+        "y = [y + 1 + 1]",
+        "y = [y + 1]",
+        "y = [1 + 1]",
+        "y = [1, y + 1 + 1]",
+        "y = [(y + 1 + 1)]",
+        "y = [y - 1 - 1]",
+        "y = [[y + 1 + 1]]",
+        "y = [size(z)]",
+        "y = [count(*)]",
+        "y = [count(*), 1]",
+        "y = {'k': y + 1}",
+        "y = {'k': y + 1 + 1}",
+        "y = {'k': count(*)}",
+        "y = <<1 + 1 + 1>>",
+        "y = NOT y",
+        "y = y || 'a'",
+        "y = y * 2",
+        "y = y / 2",
+        "y = y % 2",
+        "y = y = 1",
+        "y = y[0 + 1]",
+        "y = y - 1 - 1",
+        "y = y < 1",
+        "y = y <= 1",
+        "y = y > 1",
+        "y = y >= 1",
+        "y = y <> 1",
+        "y = y != 1",
+        "y = y AND z",
+        "y = y OR z",
+        "y = y IN [1]",
+        "y = y BETWEEN 1 AND 2",
+        "y = y LIKE 'a'",
+        "y = CASE WHEN y = 1 THEN 1 ELSE 2 END",
+        "y = [y < 1]",
+        "y = [y AND z]",
+        "y = [NOT y]",
+        "y = {'k': y < 1}",
+        "y = [a.b]",
+        "y = [a[0]]",
+        "y = y NOT IN [1]",
+        "y = y NOT LIKE 'a'",
+        "y = y NOT BETWEEN 1 AND 2",
     ] {
         let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
         assert_eq!(err(&sql), SET_ADD, "{later}");
@@ -189,6 +235,14 @@ fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
         ("set_add", " REMOVE WHERE pk = 'p'", SIMPLE_PATH),
         ("set_add", " REMOVE 1 WHERE pk = 'p'", SIMPLE_PATH),
         ("set_add", ", 1 = 2 WHERE pk = 'p'", SIMPLE_PATH),
+        ("set_add", ", y = (1 1) WHERE pk = 'p'", RIGHT_PAREN),
+        ("set_add", ", y = y + WHERE pk = 'p'", "Unexpected keyword"),
+        ("set_add", ", y = NOT WHERE pk = 'p'", "Unexpected keyword"),
+        (
+            "set_add",
+            ", y = <<1 1>> WHERE pk = 'p'",
+            "Expected RIGHT_DOUBLE_ANGLE_BRACKET",
+        ),
         (
             "set_add",
             " WHERE pk = 'p' AND",
@@ -203,6 +257,30 @@ fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
             err(&sql),
             format!("Statement wasn't well formed, can't be processed: {syntax}"),
             "{call}{rest}"
+        );
+    }
+    // The service gives a syntax error of its own for these: no mark comes
+    // before it (its texts differ from the parser's, #887).
+    for rest in [
+        ", y = CASE y",
+        ", y = PIVOT y",
+        ", y = NOT CASE y",
+        ", y = CASE NOT y",
+        ", y = [1 1]",
+        ", y = {'k': 1 1}",
+        ", y = y *",
+        ", y = y <",
+        ", y = y AND",
+        ", y = [y +]",
+        ", y = {'k': y <}",
+        ", y = y IN",
+        ", y = y LIKE",
+        ", y = y BETWEEN 1",
+    ] {
+        let sql = format!("{SET_AT}x = set_add(z, <<'a'>>){rest} WHERE pk = 'p'");
+        assert!(
+            err(&sql).starts_with("Statement wasn't well formed"),
+            "{rest}"
         );
     }
     let sql = format!("{SET_AT}y = -0.0, x = set_add(z, <<'a'>>) WHERE pk = 'p'");
