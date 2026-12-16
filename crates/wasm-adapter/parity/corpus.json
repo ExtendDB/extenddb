@@ -6439,6 +6439,91 @@
           "equals": "Shard iterator has expired"
         }
       ]
+    },
+    {
+      "name": "PutItem an item whose number set is written out of numeric order",
+      "op": "PutItem",
+      "body": {
+        "TableName": "Products",
+        "Item": {
+          "productId": {
+            "S": "nsorder"
+          },
+          "ns": {
+            "NS": [
+              "10",
+              "9",
+              "-1"
+            ]
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "",
+          "equals": {}
+        }
+      ]
+    },
+    {
+      "name": "GetItem lists the members of a number set in numeric order",
+      "op": "GetItem",
+      "body": {
+        "TableName": "Products",
+        "Key": {
+          "productId": {
+            "S": "nsorder"
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/Item/ns/NS",
+          "equals": [
+            "-1",
+            "9",
+            "10"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "The item of a failed PutItem condition lists the members of a number set in numeric order",
+      "op": "PutItem",
+      "body": {
+        "TableName": "Products",
+        "Item": {
+          "productId": {
+            "S": "nsorder"
+          },
+          "ns": {
+            "NS": [
+              "10",
+              "9",
+              "-1"
+            ]
+          }
+        },
+        "ConditionExpression": "attribute_not_exists(productId)",
+        "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+      },
+      "error": "ConditionalCheckFailedException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "The conditional request failed"
+        },
+        {
+          "path": "/Item/ns/NS",
+          "equals": [
+            "-1",
+            "9",
+            "10"
+          ]
+        }
+      ]
     }
   ]
 }
