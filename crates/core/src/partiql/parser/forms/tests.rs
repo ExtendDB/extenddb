@@ -157,6 +157,33 @@ fn a_call_after_one_whose_first_argument_is_not_its_target_is_not_checked() {
 }
 
 #[test]
+fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
+    const SET_ADD: &str = "The first argument to SET_ADD must equal the assignment value at 1:20:7";
+    for later in [
+        "y = <<1, 1>>",
+        "y = <<1, 'a'>>",
+        "y = {1: 2}",
+        "y = a.*",
+        "w = set_add(w, <<1, 'a'>>)",
+    ] {
+        let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
+        assert_eq!(err(&sql), SET_ADD, "{later}");
+    }
+    // A syntax error comes first, and so does a refusal written before the
+    // call.
+    let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), y = (1 WHERE pk = 'p'");
+    assert_eq!(
+        err(&sql),
+        "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN"
+    );
+    let sql = format!("{SET_AT}y = -0.0, x = set_add(z, <<'a'>>) WHERE pk = 'p'");
+    assert_eq!(
+        err(&sql),
+        "Negative zero decimal is not supported under key root at 1:21:3"
+    );
+}
+
+#[test]
 fn set_delete_assigned_to_another_attribute_names_the_function() {
     let sql = format!("{SET_AT}t = set_delete(ss, <<'a'>>) WHERE pk = 'p'");
     assert_eq!(

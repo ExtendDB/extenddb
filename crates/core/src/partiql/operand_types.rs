@@ -146,12 +146,14 @@ fn check_where(
             *bounds_checked &= !refused_call("attribute_type", &[first, other], params, false);
             Ok(())
         }
-        WhereExpr::Function(name, args) => {
-            let args: Vec<&Operand> = args.iter().collect();
-            *bounds_checked &= !refused_call(name, &args, params, false);
-            Ok(())
-        }
-        WhereExpr::Contains(..) | WhereExpr::IsMissing(..) | WhereExpr::IsType(..) => Ok(()),
+        // The parse refuses an `attribute_exists` or `attribute_not_exists`
+        // predicate with an operand count or an operand the checks refuse,
+        // and every other call that stands as a predicate, so no call here
+        // is refused.
+        WhereExpr::Function(..)
+        | WhereExpr::Contains(..)
+        | WhereExpr::IsMissing(..)
+        | WhereExpr::IsType(..) => Ok(()),
     }
 }
 
@@ -174,15 +176,28 @@ fn note_calls<'o>(
 
 /// Whether the checks of the condition after the table lookup refuse the
 /// call `name(args)`: a call other than `size` that an ordering operator
-/// takes (`ordering`), which is a BOOL there, or a call whose operands
-/// [`check_call_operands`] refuses, with the type of each literal and
-/// parameter known, and a call as an operand read as a number.
+/// takes (`ordering`), which is a BOOL there; a call with a call other than
+/// `size`, or a refused `size` call, among its operands, which those checks
+/// refuse for the inner call (measured 2026-12-16: the service refuses
+/// `size(attribute_exists(z))` for its BOOL operand before the bounds after
+/// it); or a call whose operands [`check_call_operands`] refuses, with the
+/// type of each literal and parameter known. A call operand that reaches
+/// `check_call_operands` is then a `size` call, whose type is N, as
+/// `operand_code` in the semantic pass reads it.
 fn refused_call(name: &str, args: &[&Operand], params: &[AttributeValue], ordering: bool) -> bool {
+    let refused_operand = |arg: &&Operand| match arg {
+        Operand::Function(call, inner) => {
+            let inner: Vec<&Operand> = inner.iter().collect();
+            call != "size" || refused_call(call, &inner, params, false)
+        }
+        _ => false,
+    };
     let known_type = |arg: &&Operand| match arg {
         Operand::Function(..) => Some("N"),
         arg => arg.value_in(params).map(attribute_type_code),
     };
     (ordering && name != "size")
+        || args.iter().any(refused_operand)
         || check_call_operands(
             name,
             args,
@@ -364,6 +379,41 @@ mod tests {
             ),
             (
                 "SELECT * FROM \"t\" WHERE attribute_type(z, 'XX') AND y BETWEEN 1 AND 'b'",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE c < attribute_exists(x) AND y BETWEEN 1 AND 'b'",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE size(z, z) = 1 AND y BETWEEN 9 AND 1",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE y BETWEEN 1 AND size(z, z) AND w BETWEEN 9 AND 1",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE y IN (size(z, z), 2) AND w BETWEEN 9 AND 1",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE begins_with(z, size(z)) AND y BETWEEN 9 AND 1",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE size(attribute_exists(z)) = 1 AND y BETWEEN 9 AND 1",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE size(size(z, z)) = 1 AND y BETWEEN 9 AND 1",
                 &[][..],
                 Ok(()),
             ),

@@ -14,7 +14,8 @@ before the bounds comes first, and the bounds come first when they are written
 before it. A number the item number rules refuse comes first wherever it is
 written. A set_add whose first argument is not the assignment target comes
 after a syntax error and the faults of the condition, and before a later SET
-value's own fault and the checks of a later set_add or set_delete.
+value's own fault, including one that stops the parse, and the checks of a
+later set_add or set_delete.
 
 Dual-target: EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the
 tests run against the live service with the default credential chain. The
@@ -69,6 +70,14 @@ DOCUMENT_PATH = (
     "Operator or function requires a document path; operator or function: attribute_exists"
 )
 SET_ADD = "The first argument to SET_ADD must equal the assignment value at 1:{at}:7"
+SET_DELETE = "The first argument to SET_DELETE must equal the assignment value at 1:{at}:10"
+NEGATIVE_ZERO = "Negative zero decimal is not supported under key root at 1:{zero}:3"
+RIGHT_PAREN = "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN"
+SIZE_COUNT = (
+    "Incorrect number of operands for operator or function; operator or function: size, "
+    "number of operands: 2"
+)
+LESS_BOOL = "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL"
 MIXED = [{"N": "1"}, {"S": "b"}]
 REVERSED = [{"N": "9"}, {"N": "1"}]
 UPDATE_K1 = "UPDATE \"t\" SET z = 'z' WHERE pk = 'k1' AND score BETWEEN 9 AND 1"
@@ -127,6 +136,14 @@ ROWS = [
     (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = set_delete(w, 'b') WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = set_add(w, <<>>) WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = set_add(w) WHERE {K}", None, SET_ADD),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}", None, SET_ADD),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 'a'>> WHERE {K}", None, SET_ADD),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}", None, SET_ADD),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = a.* WHERE {K}", None, SET_ADD),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), w = set_add(w, <<1, 'a'>>) WHERE {K}", None, SET_ADD),
+    (f"UPDATE \"t\" SET x = set_delete(z, <<'a'>>), y = <<1, 1>> WHERE {K}", None, SET_DELETE),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = (1 WHERE {K}", None, RIGHT_PAREN),
+    (f"UPDATE \"t\" SET y = -0.0, x = set_add(z, 1) WHERE {K}", None, NEGATIVE_ZERO),
     # NOT, OR and parameters.
     ("SELECT * FROM \"t\" WHERE NOT (y BETWEEN 1 AND 'b')", None, TYPES),
     ("SELECT * FROM \"t\" WHERE y NOT BETWEEN 9 AND 1", None, ORDER),
@@ -141,12 +158,17 @@ ROWS = [
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND (y = 2 OR y BETWEEN ? AND ?)", REVERSED, ORDER),
 ]
 
-# Rows whose first fault is a condition function written before the bounds.
-# The table must exist for these: an extenddb server checks the function's
-# operands once it has read the table.
+# Rows whose first fault is a call written before the bounds. The table must
+# exist for these: an extenddb server checks the call once it has read the
+# table.
 AFTER_A_CALL = [
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND begins_with(z, 1) AND y BETWEEN 1 AND 'b'", BEGINS_WITH),
     ("SELECT * FROM \"t\" WHERE begins_with(z, 1) AND score BETWEEN 9 AND 1", BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE c < attribute_exists(x) AND y BETWEEN 1 AND 'b'", LESS_BOOL),
+    ("SELECT * FROM \"t\" WHERE size(z, z) = 1 AND y BETWEEN 9 AND 1", SIZE_COUNT),
+    ("SELECT * FROM \"t\" WHERE y BETWEEN 1 AND size(z, z) AND w BETWEEN 9 AND 1", SIZE_COUNT),
+    ("SELECT * FROM \"t\" WHERE y IN (size(z, z), 2) AND w BETWEEN 9 AND 1", SIZE_COUNT),
+    ("SELECT * FROM \"t\" WHERE begins_with(z, size(z)) AND y BETWEEN 9 AND 1", BEGINS_WITH),
 ]
 
 # Through BatchExecuteStatement: (statements, the answer of each). ITEM_READ
@@ -161,6 +183,8 @@ BATCHES = [
     (["SELECT * FROM \"t\" WHERE begins_with(z, 'z') AND score BETWEEN 9 AND 1 AND a = a"], [ORDER]),
     ([UPDATE_K1], [ORDER]),
     ([SET_ADD_TWICE], [SET_ADD]),
+    ([f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}"], [SET_ADD]),
+    ([f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}"], [SET_ADD]),
     (["SELECT * FROM \"t\" WHERE y BETWEEN 9 AND 1", f"SELECT * FROM \"t\" WHERE {K}"], [ORDER, ITEM_READ]),
 ]
 
@@ -174,6 +198,8 @@ TRANSACTIONS = [
     ([UPDATE_K1], 0, ORDER),
     ([f"UPDATE \"t\" SET a = ? WHERE {K} AND y BETWEEN 9 AND 1"], 0, ORDER),
     ([SET_ADD_TWICE], 0, SET_ADD),
+    ([f"UPDATE \"t\" SET x = set_add(z, 1), y = <<1, 1>> WHERE {K}"], 0, SET_ADD),
+    ([f"UPDATE \"t\" SET x = set_add(z, 1), y = {{1: 2}} WHERE {K}"], 0, SET_ADD),
     ([f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND attribute_exists(1)"], 0, DOCUMENT_PATH),
     (
         [
@@ -229,7 +255,12 @@ def _named(statement: str, tables: dict, absent: bool) -> str:
 
 
 def _expected(message: str, statement: str) -> str:
-    return message.format(at=statement.index("set_add") + 1) if "{at}" in message else message
+    if "{at}" in message:
+        call = "set_delete" if "SET_DELETE" in message else "set_add"
+        return message.format(at=statement.index(call) + 1)
+    if "{zero}" in message:
+        return message.format(zero=statement.index("-0.0") + 2)
+    return message
 
 
 def _refusal(client, statement: str, parameters) -> str:
