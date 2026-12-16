@@ -488,6 +488,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 
     tracing_subscriber::registry()
         .with(filter_layer)
+        .with(crate::log_filter::driver_parameter_filter())
         .with(fmt_layer)
         .try_init()
         .map_err(|e| anyhow::anyhow!("Failed to initialize tracing: {e}"))?;
@@ -699,6 +700,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
             principal_tags: make_cache_cfg("principal_tags"),
             resource_tags: make_cache_cfg("resource_tags"),
             session_data: make_cache_cfg("session_data"),
+            max_policy_document_bytes: app_config.limits.max_policy_document_bytes,
         };
         Arc::new(if cache_enabled {
             crate::CachedAuthzStore::new(store, cfg)

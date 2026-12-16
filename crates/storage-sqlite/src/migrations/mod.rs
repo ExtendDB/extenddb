@@ -22,7 +22,8 @@ mod commands;
 // The copy taken before a migration, through `libsqlite3-sys`'s online backup.
 #[cfg(not(target_arch = "wasm32"))]
 mod copy;
-// Creates and opens database files, for `SqliteMigrations::open_with` only.
+// The error for a database that cannot be opened, for
+// `SqliteMigrations::open_with` only.
 #[cfg(not(target_arch = "wasm32"))]
 mod open;
 // Locks, reads and migrates a database file; wasm32 opens none.
@@ -319,6 +320,10 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
         MigrationId::EscapeControlChars => Migration::NotApplicable(
             "SQLite stores U+0000 in strings as written, so its stored form of strings does not \
              change",
+        ),
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the SQLite store reads the creation time of a user or role to the millisecond, as \
+             it stores it, so no aws:userid changes",
         ),
     }
 }
