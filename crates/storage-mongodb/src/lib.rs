@@ -31,6 +31,7 @@ mod restore_engine;
 mod sample_toml_support;
 #[cfg(test)]
 mod sample_toml_tests;
+mod size_worker;
 mod snapshot_engine;
 mod stream_at_timestamp;
 mod stream_engine;
@@ -91,10 +92,16 @@ impl ServerRuntimeHooks for MongoRuntimeHooks {
         let control_plane = tokio::spawn(async move {
             ttl_worker::control_plane_worker(storage_for_control_plane, token).await;
         });
+        let storage_for_size = self.engine.clone();
+        let token = ctx.shutdown.clone();
+        let size = tokio::spawn(async move {
+            size_worker::table_size_refresh_worker(storage_for_size, token).await;
+        });
         tracing::info!(
-            "MongoDB backend: TTL, stream cleanup, GSI backfill, and control-plane workers spawned"
+            "MongoDB backend: TTL, stream cleanup, GSI backfill, control-plane and table size \
+             workers spawned"
         );
-        vec![ttl, stream, backfill, control_plane]
+        vec![ttl, stream, backfill, control_plane, size]
     }
 
     fn backend_info(&self) -> Option<String> {

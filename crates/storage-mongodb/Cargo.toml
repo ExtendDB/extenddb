@@ -86,3 +86,6 @@ extenddb-storage-mongodb = { path = ".", features = ["snapshot-test-hooks", "tes
 # The DELETING-window rows call the engine's tag and TTL handlers over a
 # MongoEngine (crates/storage-mongodb/src/deleting_window_tests.rs).
 extenddb-engine = { path = "../engine" }
+# The size worker test builds the WorkerContext `serve` hands the runtime
+# hooks (crates/storage-mongodb/src/size_worker_tests.rs).
+tracing-subscriber = { workspace = true }
