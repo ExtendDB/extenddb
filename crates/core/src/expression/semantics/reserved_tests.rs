@@ -20,6 +20,7 @@ const RESERVED: &str =
 const RESERVED_UPPER: &str =
     "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: OUT";
 const FOO: &str = "Invalid UpdateExpression: Invalid function name; function: foo";
+const BEGINS_WITH: &str = "Invalid UpdateExpression: The function is not allowed in an update expression; function: begins_with";
 const SIZE: &str =
     "Invalid UpdateExpression: The function is not allowed in an update expression; function: size";
 const UNDEFINED_U: &str = "Invalid UpdateExpression: An expression attribute value used in expression is not defined; attribute value: :u";
@@ -73,6 +74,8 @@ fn the_first_fault_in_written_order_wins() {
         ("SET OUT = :n, a = foo(:n)", RESERVED_UPPER),
         ("SET out.#u = :n", RESERVED),
         ("SET #u.out = :n", UNDEFINED_NAME),
+        ("SET a = :n SET out = :n", RESERVED),
+        ("SET a = begins_with(b, :s), out = :n", BEGINS_WITH),
     ];
     for (expr, want) in rows {
         assert_eq!(run(expr, true), want, "{expr}");

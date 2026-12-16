@@ -11,8 +11,10 @@
 //! the service on 2026-10-14; each rule names the request that pinned it.
 //!
 //! Update expression, per node:
-//! - a document path: its elements in written order, every `#name` element
-//!   is defined and every list index is at most 2147483647 (measured
+//! - a document path: its elements in written order, each a bare reserved
+//!   word first (when `enforce_reserved_keywords` is on), then its `#name`
+//!   defined, and every list index is at most 2147483647 (`SET out.#u = :n`
+//!   reports `out`, `SET #u.out = :n` reports `#u`; measured
 //!   2026-12-13: `SET #n[2147483648] = :v` reports `#n`, `SET
 //!   l[2147483648].#n = :v` reports the index, and `SET a = :w,
 //!   l[2147483648] = :v` reports `:w`);

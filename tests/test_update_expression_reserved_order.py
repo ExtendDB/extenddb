@@ -20,10 +20,17 @@ from botocore.exceptions import ClientError
 U = "Invalid UpdateExpression: "
 RESERVED = U + "Attribute name is a reserved keyword; reserved keyword: out"
 FOO = U + "Invalid function name; function: foo"
+BEGINS_WITH = U + "The function is not allowed in an update expression; function: begins_with"
 SIZE = U + "The function is not allowed in an update expression; function: size"
 UNDEFINED_VALUE = U + "An expression attribute value used in expression is not defined; attribute value: :u"
 UNDEFINED_NAME = U + "An expression attribute name used in the document path is not defined; attribute name: #u"
 VALUES = {":n": {"N": "1"}, ":s": {"S": "x"}}
+
+
+
+def _deep(levels: int) -> str:
+    return "list_append(b, " * levels + ":n" + ")" * levels
+
 
 ROWS = [
     ("SET a = foo(:n), out = :n", FOO),
@@ -46,6 +53,12 @@ ROWS = [
     ("SET OUT = :n, a = foo(:n)", RESERVED.replace("out", "OUT")),
     ("SET out.#u = :n", RESERVED),
     ("SET #u.out = :n", UNDEFINED_NAME),
+    ("SET a = :n SET out = :n", RESERVED),
+    ("SET a = begins_with(b, :s), out = :n", BEGINS_WITH),
+    ("SET out = :n, b = " + _deep(151), RESERVED),
+    ("REMOVE out SET b = " + _deep(151), RESERVED),
+    ("SET a.out = " + _deep(151), RESERVED),
+    ("SET b = list_append(out, " + _deep(150) + ")", RESERVED),
 ]
 
 

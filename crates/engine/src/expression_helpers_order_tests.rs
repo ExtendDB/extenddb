@@ -260,3 +260,50 @@ fn update_reserved_word_follows_the_limit() {
     limits.enforce_reserved_keywords = false;
     assert!(parse_update_expr_checked("REMOVE out", &maps, &limits).is_ok());
 }
+
+fn update_err(expr: &str) -> String {
+    let values = HashMap::from([(":n".to_owned(), AttributeValue::N("1".to_owned()))]);
+    let maps = build_expression_maps(None, Some(&values));
+    match parse_update_expr_checked(expr, &maps, &LimitsConfig::default()) {
+        Err(DynamoDbError::ValidationException(msg)) => msg,
+        other => panic!("{expr}: got {other:?}"),
+    }
+}
+
+fn deep(levels: usize) -> String {
+    let open = "list_append(b, ".repeat(levels);
+    let close = ")".repeat(levels);
+    format!("{open}:n{close}")
+}
+
+/// The ordered walk, not a token pass, decides between two faults: a bad
+/// function name written before a reserved word wins (measured 2026-12-15).
+#[test]
+fn update_function_name_before_reserved_word() {
+    assert_eq!(
+        update_err("SET a = foo(:n), out = :n"),
+        "Invalid UpdateExpression: Invalid function name; function: foo"
+    );
+}
+
+/// A reserved word written ahead of the call that crosses the nesting limit
+/// is reported ahead of the crossing's own refusal (measured 2026-12-16,
+/// UpdateItem, twice each).
+#[test]
+fn update_reserved_word_before_the_depth_crossing() {
+    let reserved =
+        "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: out";
+    for expr in [
+        format!("SET out = :n, b = {}", deep(151)),
+        format!("REMOVE out SET b = {}", deep(151)),
+        format!("SET a.out = {}", deep(151)),
+        format!("SET out = :n, a = {}", deep(151).replace(":n)", "foo(:n))")),
+        format!("SET b = list_append(out, {})", deep(150)),
+    ] {
+        assert_eq!(update_err(&expr), reserved, "{expr}");
+    }
+    assert_eq!(
+        update_err(&format!("SET b = {}", deep(151))),
+        "Invalid UpdateExpression: expression nesting depth exceeded"
+    );
+}
