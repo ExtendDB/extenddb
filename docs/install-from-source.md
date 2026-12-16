@@ -350,6 +350,7 @@ What `init` prints, abridged (the full output also names the certificate files i
     Recorded migration 12 unique_access_key_ids in extenddb_catalog as not applicable
     Applied migration 13 escape_control_chars in extenddb_catalog
     Applied migration 13 escape_control_chars in extenddb
+    Recorded migration 14 principal_creation_seconds in extenddb_catalog as not applicable
 --- Generating AES-256-GCM encryption key...
     Encryption key stored.
 --- Creating default account '123456789012'...
