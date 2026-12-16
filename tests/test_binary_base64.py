@@ -254,6 +254,10 @@ ROWS = [
     (put({"B": "Y\tQ="}), NO_MESSAGE),
     (put({"B": "Y\nQ="}), NO_MESSAGE),
     (put({"B": "Y\u00e9="}), NO_MESSAGE),
+    # Measured 2026-12-15 and 2026-12-16: the groups ahead of the last are
+    # read ahead of the last character check.
+    (put({"B": "!!!!YR=="}), NO_MESSAGE),
+    (put({"B": "YW-jYQ,="}), NO_MESSAGE),
     # Measured 2026-11-21: more "=" at the end than the padding.
     (put({"B": "YQ======"}), NO_MESSAGE),
     (put({"B": "========"}), NO_MESSAGE),

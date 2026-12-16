@@ -435,7 +435,7 @@ fn a_value_that_is_not_base64_gets_the_service_text() {
     };
     let last = || Err("Invalid last non-pad Base64 character dectected".to_owned());
     let none = || Err(String::new());
-    let rows: [(&str, Result<&[u8], String>); 156] = [
+    let rows: [(&str, Result<&[u8], String>); 158] = [
         ("YWJj", Ok(b"abc")),
         ("YQ==", Ok(b"a")),
         ("YWE=", Ok(b"aa")),
@@ -587,6 +587,10 @@ fn a_value_that_is_not_base64_gets_the_service_text() {
         ("Y\tQ=", none()),
         ("Y\nQ=", none()),
         ("Y\u{e9}=", none()),
+        // Measured 2026-12-15 and 2026-12-16: the groups ahead of the last
+        // are read ahead of the last character check.
+        ("!!!!YR==", none()),
+        ("YW-jYQ,=", none()),
         // Measured 2026-11-21: more `=` at the end than the padding.
         ("YQ======", none()),
         ("========", none()),
