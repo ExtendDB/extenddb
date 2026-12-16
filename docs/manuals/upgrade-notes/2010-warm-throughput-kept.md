@@ -1,0 +1,7 @@
+### UpdateTable keeps the highest warm throughput of a provisioned table after a capacity change
+
+**What changed** (#2010). An UpdateTable that sets `ProvisionedThroughput` now stores the table's `WarmThroughput`. Each side is the higher of the value the table reports and the new units, as DynamoDB keeps it (measured 2026-12-16). Earlier releases reported the units of a table that never set `WarmThroughput`, so a decrease lowered the value. A switch from `PAY_PER_REQUEST` to `PROVISIONED` keeps 12000 read and 4000 write units, where earlier releases reported the new units. The UpdateTable answer and DescribeTable report the kept values with `Status: ACTIVE` at once. A capacity change sent while a `WarmThroughput` change reads `UPDATING` ends that window.
+
+**Who is affected.** No catalog migration and no configuration change is required. The value goes into the stored `warm_throughput` record that a `WarmThroughput` request already writes. ExtendDB keeps no history of the units. A table whose units went down before the upgrade reports its current units until a later change raises them.
+
+A rollback to an earlier release keeps the stored values, and that release does not raise them when the units go up. The table then reports a warm throughput below its units. For example, a table created at 5/7 and lowered to 4/6 stores 5/7. After the rollback, a raise to 25/30 reports `WarmThroughput` 5/7 with units 25/30. An UpdateTable with `WarmThroughput` 25/30 raises the stored value to the units.
