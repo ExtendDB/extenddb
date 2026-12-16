@@ -123,7 +123,10 @@ fn check_ttl_transition(
 /// backend that reports ENABLING or DISABLING (PostgreSQL, Cassandra) is read
 /// as the steady state it is moving to. DynamoDB reports ENABLED right after
 /// an enable (#1323); what it reports right after a disable is not recorded.
-/// The other requests keep the retry hint.
+/// On 13 Dec 2026 in us-east-1, twice each on new tables, an enable naming
+/// another attribute right after an enable got the different-attribute text,
+/// a repeated enable got "already enabled" and a repeated disable got
+/// "already disabled". The other requests keep the retry hint.
 fn conflict_answer(
     now: &TimeToLiveDescription,
     requested_enabled: bool,
@@ -159,7 +162,7 @@ fn conflict_answer(
 /// state that now lets the request pass means the write was refused for
 /// another reason: the table was not ACTIVE at that moment, or, on Cassandra,
 /// the TTL generation changed and changed back. The answer is the one a write
-/// on a table that is not ACTIVE gets, as on main.
+/// on a table that is not ACTIVE gets.
 fn lost_write_answer(
     now: &TimeToLiveDescription,
     requested_enabled: bool,
@@ -566,7 +569,7 @@ mod tests {
     /// A refused write whose state read now lets the request pass was refused
     /// for another reason: the table was not ACTIVE at that moment, or, on
     /// Cassandra, the TTL generation changed and changed back. It answers as a
-    /// table that is not ACTIVE, as on main. A state that still refuses the
+    /// table that is not ACTIVE. A state that still refuses the
     /// request keeps its answer. `ttl_race_tests.rs` checks the handler.
     #[test]
     fn a_refused_write_on_a_state_that_now_passes_is_a_table_not_active() {

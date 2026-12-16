@@ -172,7 +172,7 @@ async fn an_enable_naming_another_attribute_is_refused() {
 }
 
 /// A refused write whose state read now lets the request pass is answered as
-/// a write on a table that is not ACTIVE, as on main, for an enable and for a
+/// a write on a table that is not ACTIVE, for an enable and for a
 /// disable. This goes through the handler: a handler that gave the retry
 /// answer of `conflict_answer` here would pass the unit test of
 /// `lost_write_answer` and fail this one.
