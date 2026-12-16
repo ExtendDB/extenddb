@@ -91,11 +91,11 @@ def expect_vectors() -> bool | None:
     return value == "1"
 
 
-def wait_active(name: str) -> None:
+def wait_active(name: str, check: Callable[[dict], None] | None = None) -> None:
     """Poll until the table and its vector indexes are all ACTIVE.
 
     The service takes minutes to build a vector index; ExtendDB takes well
-    under a second.
+    under a second. ``check``, when given, gets each table description read.
     """
     timeout = 180.0 if ENDPOINT_VAR else 1800.0
     deadline = time.monotonic() + timeout
@@ -103,6 +103,8 @@ def wait_active(name: str) -> None:
         resp = signed_post("DescribeTable", {"TableName": name})
         if resp.status_code == 200:
             table = resp.json()["Table"]
+            if check is not None:
+                check(table)
             if table["TableStatus"] == "ACTIVE" and all(
                 vi.get("IndexStatus") == "ACTIVE" for vi in table.get("VectorIndexes", [])
             ):
@@ -125,20 +127,30 @@ def delete_table(name: str) -> None:
         return
 
 
-def create_vector_table(name: str, create_body: dict) -> None:
-    """Create a table with one vector index and wait for it.
+def post_vector_table(name: str, create_body: dict) -> requests.Response:
+    """Send CreateTable for a table with vector indexes; return its 200 answer.
 
     Skips when the backend refuses vector indexes, unless
-    ``EXTENDDB_EXPECT_VECTORS=1``; fails when that is 0 and the backend
-    accepts one. Deletes the table when anything after the create fails.
+    ``EXTENDDB_EXPECT_VECTORS=1``.
     """
-    expected = expect_vectors()
     resp = signed_post("CreateTable", {"TableName": name, **create_body})
     if resp.status_code == 400 and message(resp) == INDEX_NOT_SUPPORTED:
-        if expected is True:
+        if expect_vectors() is True:
             pytest.fail("EXTENDDB_EXPECT_VECTORS=1 but the backend refuses vector indexes")
         pytest.skip("target backend does not support vector indexes")
     assert resp.status_code == 200, f"CreateTable failed: {resp.text}"
+    return resp
+
+
+def create_vector_table(name: str, create_body: dict) -> None:
+    """Create a table with one vector index and wait for it.
+
+    Skips as ``post_vector_table`` does; fails when ``EXTENDDB_EXPECT_VECTORS``
+    is 0 and the backend accepts one. Deletes the table when anything after
+    the create fails.
+    """
+    expected = expect_vectors()
+    post_vector_table(name, create_body)
     try:
         assert expected is not False, (
             "EXTENDDB_EXPECT_VECTORS=0 but the backend accepted a vector index"

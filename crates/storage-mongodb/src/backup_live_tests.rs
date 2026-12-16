@@ -56,6 +56,9 @@ use crate::restore_engine::INSERT_MANY_DOCUMENTS;
 #[path = "backup_live_tests_control_chars.rs"]
 mod control_chars;
 
+#[path = "backup_live_tests_extjson_names.rs"]
+mod extjson_names;
+
 #[path = "backup_live_tests_side_by_side.rs"]
 mod side_by_side;
 
@@ -151,13 +154,8 @@ impl Fixture {
 async fn engine_on(catalog: &str, data: &str, liveness: BackupLiveness) -> MongoEngine {
     let client = mongodb::Client::with_uri_str(uri()).await.expect("client");
     MongoEngine {
-        client: client.clone(),
-        catalog_db: client.database(catalog),
-        data_db: client.database(data),
-        region: REGION.to_owned(),
-        gsi_cache: Arc::default(),
-        tx_read_concern: mongodb::options::ReadConcern::snapshot(),
         backup_liveness: liveness,
+        ..MongoEngine::for_test(&client, client.database(catalog), client.database(data))
     }
 }
 
@@ -4041,6 +4039,7 @@ async fn live_update_table_on_a_creating_restore_target_is_refused() {
         vector_index_updates: None,
         warm_throughput: None,
         sse_specification: None,
+        replica_updates: None,
     };
     let changes = vec![
         UpdateTableInput {

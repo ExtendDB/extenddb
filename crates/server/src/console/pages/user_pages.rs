@@ -52,7 +52,7 @@ pub async fn new_user_form(
 <input id="user_name" name="user_name" type="text" required>
 <label for="password">Console Password (optional)</label>
 <input id="password" name="password" type="password" autocomplete="new-password">
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts/{eid}" class="btn">Cancel</a>
 </div>
@@ -329,7 +329,7 @@ fn render_user_page(
     let _ = write!(content, "<h2>Policies ({})</h2>", detail.policies.len());
     let _ = write!(
         content,
-        r#"<a href="/console/accounts/{eid}/users/{eun}/policies/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">Add Policy</a>"#
+        r#"<a href="/console/accounts/{eid}/users/{eun}/policies/new" class="btn btn-primary btn-sm con-btn-add">Add Policy</a>"#
     );
     content.push_str(r"<table><thead><tr><th>Policy Name</th><th></th></tr></thead><tbody>");
     for pname in &detail.policies {

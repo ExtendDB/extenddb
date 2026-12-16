@@ -192,12 +192,24 @@ impl PostgresEngine {
     }
 
     /// Moves every `CREATING` table whose `status_transition_at` has passed
-    /// to `ACTIVE` and returns their names.
+    /// to `ACTIVE` and returns their names. The vector indexes created with
+    /// such a table (`backfilling` NULL) become `ACTIVE` in the same
+    /// statement, so the table and its vector indexes change in one write.
+    /// `DescribeTable` reads `tables`, `indexes` and `vector_indexes` from
+    /// one snapshot (`build_table_description`), so it reports both before
+    /// this statement or both after it.
     async fn activate_due_tables(&self) -> Result<Vec<String>, StorageError> {
         let activated: Vec<(String,)> = sqlx::query_as(
-            r"UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL
-               WHERE table_status = 'CREATING' AND status_transition_at <= NOW()
-               RETURNING table_name",
+            r"WITH activated AS (
+                UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL
+                 WHERE table_status = 'CREATING' AND status_transition_at <= NOW()
+                 RETURNING table_id, table_name
+              ), vector_activated AS (
+                UPDATE vector_indexes SET index_status = 'ACTIVE'
+                 WHERE index_status = 'CREATING' AND backfilling IS NULL
+                   AND table_id IN (SELECT table_id FROM activated)
+              )
+              SELECT table_name FROM activated",
         )
         .fetch_all(&self.pool)
         .await

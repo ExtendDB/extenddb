@@ -331,6 +331,10 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
              when one holds U+0000, which no earlier release could store, so every document an \
              earlier release wrote reads back as written",
         ),
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the MongoDB store reads the creation time of a user or role to the millisecond, as \
+             it stores it, so no aws:userid changes",
+        ),
     }
 }
 

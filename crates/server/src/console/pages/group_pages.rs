@@ -47,7 +47,7 @@ pub async fn new_group_form(
 <form method="post" action="/console/accounts/{eid}/new-group">
 <label for="group_name">Group Name</label>
 <input id="group_name" name="group_name" type="text" required>
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts/{eid}" class="btn">Cancel</a>
 </div>
@@ -196,7 +196,7 @@ pub async fn group_detail(
     if is_admin(&session.identity) && !detail.all_users.is_empty() {
         let _ = write!(
             content,
-            r#"<form class="inline" method="post" action="/console/accounts/{eid}/groups/{egn}/members/add" style="margin-bottom:0.5rem">
+            r#"<form class="inline con-mb-05" method="post" action="/console/accounts/{eid}/groups/{egn}/members/add">
 <select name="user_name">"#
         );
         for u in &detail.all_users {
@@ -232,7 +232,7 @@ pub async fn group_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/groups/{egn}/policies/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">Add Policy</a>"#
+            r#"<a href="/console/accounts/{eid}/groups/{egn}/policies/new" class="btn btn-primary btn-sm con-btn-add">Add Policy</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Policy Name</th><th></th></tr></thead><tbody>");

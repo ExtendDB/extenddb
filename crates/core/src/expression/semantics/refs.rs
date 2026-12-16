@@ -3,15 +3,24 @@
 
 //! The name and value usage checks shared by both passes: every `#name`
 //! element of a document path, and every `:value` placeholder, is defined.
+//! A list index of a path is at most 2147483647.
 
 use super::super::ast::PathElement;
 use super::super::kind::ExpressionKind;
+use super::super::parser_common::list_index_range_refusal;
 use super::super::resolver::ExpressionMaps;
 use super::errors::validation;
 use crate::error::DynamoDbError;
 
-pub(super) fn check_path_refs(
+/// Check the elements of `path` in written order. `list_index` is the first
+/// list index of the expression above 2147483647 as the request wrote it
+/// (`list_index_out_of_range` of its tokens). The walk meets the indexes in
+/// written order, so the first one it refuses is that one. Without the text,
+/// the refusal names the parsed value. `Projection::compile` checks each
+/// projection path with it too.
+pub(crate) fn check_path_refs(
     path: &[PathElement],
+    list_index: Option<&str>,
     maps: &ExpressionMaps,
     kind: ExpressionKind,
 ) -> Result<(), DynamoDbError> {
@@ -26,6 +35,12 @@ pub(super) fn check_path_refs(
                     "An expression attribute name used in the document path is not defined; attribute name: #{ref_name}"
                 ),
             ));
+        }
+        if let PathElement::Index(index) = element
+            && i32::try_from(*index).is_err()
+        {
+            let index = list_index.map_or_else(|| index.to_string(), str::to_owned);
+            return Err(validation(kind, &list_index_range_refusal(&index)));
         }
     }
     Ok(())
