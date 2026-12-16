@@ -12,6 +12,7 @@ use extenddb_storage::TableEngine;
 use extenddb_storage_cassandra::{
     CassandraCatalogStore, CassandraEngine, CassandraSession, CassandraStorageConfig,
 };
+use std::io::Write as _;
 use std::sync::Arc;
 
 /// The result of the migration run `run` for a test's setup, run again
@@ -119,8 +120,9 @@ where
     }
 }
 
-/// The bound on one keyspace drop of [`drop_keyspaces`]. A drop that takes
-/// longer, or fails, leaves its keyspace on the node.
+/// The bound on one keyspace drop of [`drop_keyspaces`]. A drop that fails
+/// leaves its keyspace on the node. A drop that takes longer may leave it:
+/// the node can still apply it after the bound.
 const DROP_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A request to the thread that drops keyspaces: the keyspaces, and the
@@ -167,7 +169,10 @@ pub fn drop_keyspaces(keyspaces: Vec<String>) {
                             None => false,
                         };
                         if !dropped {
-                            eprintln!("keyspace {keyspace} not dropped");
+                            // Not eprintln!: this thread starts inside the
+                            // first test that drops, and libtest captures
+                            // that test's output, so later lines would be lost.
+                            let _ = writeln!(std::io::stderr(), "keyspace {keyspace} may be left");
                         }
                     }
                     let _ = sent.send(());
@@ -962,7 +967,7 @@ pub async fn isolated_account(
     let engine = &isolated.engine;
     let account_id = unique_test_account();
     let keyspace = engine.account_keyspace(&account_id);
-    // Queued first, so a failure below still cleans it up.
+    // Added to the guard first, so a failure below still drops it.
     isolated.keyspaces.lock().unwrap().push(keyspace.clone());
     engine.create_keyspace(&keyspace).await.unwrap();
     ensure_keyspace_rf(engine, &keyspace).await.unwrap();
