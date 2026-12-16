@@ -5,7 +5,9 @@
 
 Measured on DynamoDB (us-east-1, 2026-12-16, four sends each, items of 389 KB
 read strongly consistent; the answer was the same on every send up to 16 keys).
-One table of 8 keys returns 7, 10 returns 8, 12 returns 10 and 16 returns 11;
+The count a table returns depends on the key names: 9 keys come back 7, 8 or 9
+for three sets of names. With the names b0..bN, one table of 8 keys returns 7,
+10 returns 8, 12 returns 10 and 16 returns 11, and 40 return 16 or 17;
 12 tables of one key, 4 tables of 3 keys and 16 tables of 3 keys with
 ProjectionExpression `pk` come back whole; 16 tables of 3 keys without the
 projection return 16 in all. A key left over by a table's own cut is charged
@@ -98,10 +100,19 @@ def test_large_items_beyond_the_limit_return_part(large_table, dynamodb_client, 
     resp = dynamodb_client.batch_get_item(RequestItems={large_table: ka})
     got = resp["Responses"][large_table]
     left = resp["UnprocessedKeys"][large_table]
-    assert 10 <= len(got) <= 18
+    assert 16 <= len(got) <= 17
     assert len(got) + len(left["Keys"]) == 40
     assert left.get("ConsistentRead") == consistent
     assert all(len(item["pad"]["S"]) == LARGE for item in got)
+
+
+def test_the_keys_left_by_a_large_table_are_charged(large_table, dynamodb_client):
+    resp = dynamodb_client.batch_get_item(
+        RequestItems={large_table: {"Keys": _keys("b", 40), "ConsistentRead": True}},
+        ReturnConsumedCapacity="TOTAL",
+    )
+    # 96.0 for each key read, and something for the keys left over.
+    assert resp["ConsumedCapacity"][0]["CapacityUnits"] > 96.0 * len(resp["Responses"][large_table])
 
 
 def test_sending_unprocessed_keys_again_returns_each_key_once(large_table, dynamodb_client):
@@ -240,3 +251,33 @@ def test_a_table_of_absent_keys_is_listed_with_no_items(table_factory, dynamodb_
     )
     assert resp["Responses"] == {name: []}
     assert resp["ConsumedCapacity"][0]["CapacityUnits"] == 2.0
+
+
+def test_a_second_set_of_key_names_is_cut_no_further_than_the_service_does(
+    table_factory, dynamodb_client
+):
+    name = table_factory()
+    for i in range(9):
+        _put(dynamodb_client, TableName=name, Item={"pk": {"S": f"y{i}"}, "pad": {"S": "x" * LARGE}})
+    request = {name: {"Keys": _keys("y", 9), "ConsistentRead": True}}
+    resp = dynamodb_client.batch_get_item(RequestItems=request)
+    got = len(resp["Responses"][name])
+    assert 7 <= got <= 9
+    assert got + len(resp["UnprocessedKeys"].get(name, {"Keys": []})["Keys"]) == 9
+    seen, _ = _drain(dynamodb_client, request)
+    assert sorted(seen) == sorted(f"y{i}" for i in range(9))
+
+
+def test_tables_left_over_by_the_request_total_are_in_neither_answer(
+    table_factory, dynamodb_client
+):
+    names = _tables(table_factory, dynamodb_client, 20, 1)
+    resp = dynamodb_client.batch_get_item(
+        RequestItems={n: {"Keys": _keys("b", 1), "ConsistentRead": True} for n in names},
+        ReturnConsumedCapacity="TOTAL",
+    )
+    left = set(resp["UnprocessedKeys"])
+    assert left
+    assert left.isdisjoint(resp["Responses"])
+    assert left.isdisjoint(c["TableName"] for c in resp["ConsumedCapacity"])
+    assert len(resp["Responses"]) + len(left) == 20

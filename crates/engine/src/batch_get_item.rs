@@ -29,12 +29,13 @@ use crate::{DispatchMetrics, DispatchResult};
 /// A read that starts below this total completes, so an answer can pass it by
 /// one item.
 ///
-/// shortcut: measured on 389 KB items only (2026-12-16, four sends each, the
-/// service answered the same each time for requests under 20 keys). 16 tables
-/// of one, 12 tables of 1 or 3 and 4 tables of 3 keys came back whole, 16
-/// tables of 3 keys with ProjectionExpression `pk` came back whole (48 of 48),
-/// and without the projection 16 of 48 came back. Other item sizes are not
-/// measured. Revisit if a measurement finds the rule.
+/// shortcut: measured on 389 KB items only (2026-12-16, two to four sends
+/// each). 16 tables of one, 12 tables of one and 4 tables of 3 keys came back
+/// whole, 16 tables of 3 keys with ProjectionExpression `pk` came back whole
+/// (48 of 48), and without the projection 16 of 48 came back, as 16 of 36 did
+/// for 12 tables of 3 keys (1536.0 for 16 read). 20 tables of one key left 4
+/// tables over. Other item sizes are not measured. Revisit if a measurement
+/// finds the rule.
 const RESPONSE_BYTES_BUDGET: usize = 6_000_000;
 
 /// Item bytes one table of a `BatchGetItem` reads, before the projection,
@@ -42,10 +43,14 @@ const RESPONSE_BYTES_BUDGET: usize = 6_000_000;
 /// table by how many keys the request names for it: 389 KB items, strongly or
 /// eventually consistent, came back 5 of 5, 6 of 6, 6 of 7, 7 of 8, 7 of 9,
 /// 8 of 10, 9 of 11, 10 of 12, 10 of 13, 10 of 14, 11 of 15, 11 of 16, 12 to
-/// 15 of 20 and 17 or 18 of 40 (2026-12-16, two to four sends each).
+/// 15 of 20 and 16 or 17 of 40 (2026-12-16, two to four sends each).
 ///
-/// shortcut: the row for 17 or more keys is a line through 12 to 15 of 20
-/// and 17 or 18 of 40 and was not measured between; the sizes are those of
+/// shortcut: the count is not a function of the key count alone. Nine keys of
+/// 389 KB come back 7, 8 or 9 depending on the key names (b20..b28 7, y20..y28
+/// 8, a20..a28 9), and 20 keys came back 13 and 15 on two sends of one
+/// request. This table is the lower edge of what was measured, from the key
+/// names b0..bN. The row for 17 or more keys is a line through 12 to 15 of 20
+/// and 16 or 17 of 40 and was not measured between; the sizes are those of
 /// 389 KB items. Revisit if a measurement finds the rule.
 fn table_bytes_budget(keys: usize) -> usize {
     const UNIT: usize = 389_000;
@@ -272,7 +277,13 @@ pub async fn handle_batch_get_item(
             // The first key is always read, so a call makes progress.
             let table_cut = table_bytes.get(table_name).copied().unwrap_or(0)
                 >= table_bytes_budget(ka.keys.len());
-            if table_cut || total_returned_bytes >= RESPONSE_BYTES_BUDGET {
+            // shortcut: a request of one table is cut by its own budget alone, as
+            // 40 keys came back 17 on the service; the total cuts 16. Requests
+            // of several tables with long key lists (4 tables of 10 keys, 17
+            // measured) are not covered. Revisit if a measurement finds the rule.
+            let total_cut = total_returned_bytes >= RESPONSE_BYTES_BUDGET
+                && (input.request_items.len() > 1 || table_cut);
+            if table_cut || total_cut {
                 unprocessed_keys
                     .entry(table_name.clone())
                     .or_insert_with(|| KeysAndAttributes {
@@ -326,7 +337,7 @@ pub async fn handle_batch_get_item(
             };
             // The request total counts the item as returned, the table's
             // budget counts it as read (measured 2026-12-16: 48 of 48 with
-            // ProjectionExpression `pk` over 16 tables, 17 or 18 of 40 in one).
+            // ProjectionExpression `pk` over 16 tables, 16 or 17 of 40 in one).
             total_returned_bytes += item_size_bytes(&item);
             table_items.push(item);
         }
