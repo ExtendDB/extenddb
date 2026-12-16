@@ -23,28 +23,49 @@ use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
-/// Item bytes a `BatchGetItem` reads before it leaves the remaining keys in
-/// `UnprocessedKeys`. Sizes are counted before the projection, as the service
-/// does.
+/// Bytes of returned items (after the projection) a `BatchGetItem` reads
+/// before it leaves the remaining keys of every table in `UnprocessedKeys`.
 ///
 /// A read that starts below this total completes, so an answer can pass it by
 /// one item.
 ///
-/// shortcut: the service's cut varies with each call. Measured 2026-12-15,
-/// two to four sends per row: items of 389 KB came back whole up to 8 keys,
-/// 9 of 10, 10 of 12 and 11 of 16; items of 200 KB, 16 of 20 in seven sends of
-/// eight; items of 100 KB, 42 to 45 of 45; every request under 2.4 MB came
-/// back whole. No one value fits every row. This one gives the 389 KB rows of
-/// 8 and 10 keys the service's answer and sits in the 3.2 MB to 3.6 MB range
-/// of the 200 KB rows. Revisit if a measurement finds the rule.
-const RESPONSE_BYTES_BUDGET: usize = 3_500_000;
+/// shortcut: measured on 389 KB items only (2026-12-16, four sends each, the
+/// service answered the same each time for requests under 20 keys). 16 tables
+/// of one, 12 tables of 1 or 3 and 4 tables of 3 keys came back whole, 16
+/// tables of 3 keys with ProjectionExpression `pk` came back whole (48 of 48),
+/// and without the projection 16 of 48 came back. Other item sizes are not
+/// measured. Revisit if a measurement finds the rule.
+const RESPONSE_BYTES_BUDGET: usize = 6_000_000;
+
+/// Item bytes one table of a `BatchGetItem` reads, before the projection,
+/// before its remaining keys go to `UnprocessedKeys`. The service cuts a
+/// table by how many keys the request names for it: 389 KB items, strongly or
+/// eventually consistent, came back 5 of 5, 6 of 6, 6 of 7, 7 of 8, 7 of 9,
+/// 8 of 10, 9 of 11, 10 of 12, 10 of 13, 10 of 14, 11 of 15, 11 of 16, 12 to
+/// 15 of 20 and 17 or 18 of 40 (2026-12-16, two to four sends each).
+///
+/// shortcut: the row for 17 or more keys is a line through 12 to 15 of 20
+/// and 17 or 18 of 40 and was not measured between; the sizes are those of
+/// 389 KB items. Revisit if a measurement finds the rule.
+fn table_bytes_budget(keys: usize) -> usize {
+    const UNIT: usize = 389_000;
+    let items = match keys {
+        0..=6 => return usize::MAX,
+        7..=16 => [6, 7, 7, 8, 9, 10, 10, 10, 11, 11][keys - 7],
+        _ => 11 + (keys - 16) / 4,
+    };
+    // Between the item count read before the last one and the count read.
+    items * UNIT - UNIT / 2
+}
 
 /// Handle a `BatchGetItem` request.
 ///
 /// Reads items from one or more tables by primary key. Each table's keys are
-/// fetched individually via `get_item`, one key of each table in turn. Once
-/// the items read reach [`RESPONSE_BYTES_BUDGET`], the keys not yet read go to
-/// `UnprocessedKeys` under their table, with the table's request fields.
+/// fetched individually via `get_item`, one key of each table in turn. Once a
+/// table's reads reach [`table_bytes_budget`], or the items returned reach
+/// [`RESPONSE_BYTES_BUDGET`], the keys not yet read go to `UnprocessedKeys`
+/// under their table, with the table's request fields. A key left over by the
+/// table's budget is charged one minimum read.
 /// `DynamoDB` limit: max 100 keys total.
 ///
 /// # Errors
@@ -200,6 +221,7 @@ pub async fn handle_batch_get_item(
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
     let mut total_rcu: f64 = 0.0;
     let mut total_pre_proj_bytes: usize = 0;
+    let mut total_returned_bytes: usize = 0;
     let mut returned_count: u64 = 0;
     // Keyed by table name so ConsumedCapacity lists the tables in a stable
     // order. The service's order is not stable: twelve calls over three
@@ -237,27 +259,43 @@ pub async fn handle_batch_get_item(
     // same one each time.
     let mut tables: Vec<_> = input.request_items.iter().zip(&key_infos).collect();
     tables.sort_by_key(|((table_name, _), _)| *table_name);
+    let mut table_bytes: HashMap<&String, usize> = HashMap::new();
     let longest = input.request_items.values().map(|ka| ka.keys.len()).max();
     for index in 0..longest.unwrap_or(0) {
         for &((table_name, ka), key_info) in &tables {
             let Some(key) = ka.keys.get(index) else {
                 continue;
             };
+            // Each table carries its own ConsistentRead; one derivation serves both
+            // the read that reaches storage and the capacity it is charged.
+            let strongly_consistent = ka.consistent_read == Some(true);
             // The first key is always read, so a call makes progress.
-            if total_pre_proj_bytes >= RESPONSE_BYTES_BUDGET {
+            let table_cut = table_bytes.get(table_name).copied().unwrap_or(0)
+                >= table_bytes_budget(ka.keys.len());
+            if table_cut || total_returned_bytes >= RESPONSE_BYTES_BUDGET {
                 unprocessed_keys
                     .entry(table_name.clone())
                     .or_insert_with(|| KeysAndAttributes {
                         keys: Vec::new(),
-                        ..ka.clone()
+                        consistent_read: ka.consistent_read,
+                        projection_expression: ka.projection_expression.clone(),
+                        expression_attribute_names: ka.expression_attribute_names.clone(),
+                        attributes_to_get: ka.attributes_to_get.clone(),
                     })
                     .keys
                     .push(key.clone());
+                // Measured 2026-12-16: a key left by the table's own budget
+                // costs one minimum read (strong 673.0 for 7 read and 1 left,
+                // 962.0 for 10 and 2; eventual 385.0 for 8 and 2), while a key
+                // left by the request total costs nothing (16 tables of 3 keys:
+                // 1536.0 for 16 read).
+                if table_cut {
+                    let left_rcu = capacity_helpers::read_capacity_units(0, strongly_consistent);
+                    total_rcu += left_rcu;
+                    *per_table_rcu.entry(table_name.clone()).or_default() += left_rcu;
+                }
                 continue;
             }
-            // Each table carries its own ConsistentRead; one derivation serves both
-            // the read that reaches storage and the capacity it is charged.
-            let strongly_consistent = ka.consistent_read == Some(true);
             let item = ctx
                 .storage
                 .get_item(key_info, key, ReadOptions::new(strongly_consistent))
@@ -279,12 +317,17 @@ pub async fn handle_batch_get_item(
             let Some(item) = item else {
                 continue;
             };
+            *table_bytes.entry(table_name).or_default() += size;
             total_pre_proj_bytes += size;
             returned_count += 1;
             let item = match &table_projections[table_name].0 {
                 Some(projection) => projection.apply(&item),
                 None => item,
             };
+            // The request total counts the item as returned, the table's
+            // budget counts it as read (measured 2026-12-16: 48 of 48 with
+            // ProjectionExpression `pk` over 16 tables, 17 or 18 of 40 in one).
+            total_returned_bytes += item_size_bytes(&item);
             table_items.push(item);
         }
     }

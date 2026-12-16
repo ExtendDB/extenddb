@@ -3,30 +3,24 @@
 
 """BatchGetItem answers part of a batch of large items and names the rest.
 
-Measured on DynamoDB (us-east-1, 2026-12-15, two to four sends each): items of
-389 KB came back whole up to 8 keys, 9 of 10, 10 of 12, 11 of 16 and 16 or 17
-of 45. Items of 200 KB came back 16 of 20 in seven sends of eight. Every
-request under 2.4 MB came back whole. The keys left over come back in
+Measured on DynamoDB (us-east-1, 2026-12-16, four sends each, items of 389 KB
+read strongly consistent; the answer was the same on every send up to 16 keys).
+One table of 8 keys returns 7, 10 returns 8, 12 returns 10 and 16 returns 11;
+12 tables of one key, 4 tables of 3 keys and 16 tables of 3 keys with
+ProjectionExpression `pk` come back whole; 16 tables of 3 keys without the
+projection return 16 in all. A key left over by a table's own cut is charged
+one minimum read, and a table whose keys are all left over appears in neither
+Responses nor ConsumedCapacity. The keys left over come back in
 UnprocessedKeys under their table, with the table's request fields, and
-sending them again until none is left returns each key once. Which keys DynamoDB
-leaves over, and how many, change from one send to the next, so these tests
-assert only what holds on every send. The tests marked extenddb_only pin the
-one fixed point ExtendDB uses (3,500,000 bytes of items read, counted before
-the projection) and are skipped against DynamoDB.
+sending them again until none is left returns each key once.
 """
 
 from __future__ import annotations
 
-import os
 import time
 
 import pytest
 from botocore.exceptions import ClientError
-
-_extenddb_only = pytest.mark.skipif(
-    os.environ.get("EXTENDDB_VALIDATION_MODE", "").lower() == "true",
-    reason="extenddb_only: pins the fixed point ExtendDB uses",
-)
 
 LARGE = 389_120
 SMALL = 10_240
@@ -73,12 +67,14 @@ def _drain(client, request):
     return seen, calls
 
 
-def test_large_items_within_the_limit_come_back_whole(large_table, dynamodb_client):
+@pytest.mark.parametrize("keys, returned", [(6, 6), (8, 7), (10, 8), (12, 10), (16, 11)])
+def test_one_table_returns_part_of_its_large_keys(large_table, dynamodb_client, keys, returned):
     resp = dynamodb_client.batch_get_item(
-        RequestItems={large_table: {"Keys": _keys("b", 8), "ConsistentRead": True}}
+        RequestItems={large_table: {"Keys": _keys("b", keys), "ConsistentRead": True}}
     )
-    assert len(resp["Responses"][large_table]) == 8
-    assert resp["UnprocessedKeys"] == {}
+    assert len(resp["Responses"][large_table]) == returned
+    left = resp["UnprocessedKeys"].get(large_table, {"Keys": []})["Keys"]
+    assert len(left) == keys - returned
 
 
 def test_small_items_come_back_whole(table_factory, dynamodb_client):
@@ -102,7 +98,7 @@ def test_large_items_beyond_the_limit_return_part(large_table, dynamodb_client, 
     resp = dynamodb_client.batch_get_item(RequestItems={large_table: ka})
     got = resp["Responses"][large_table]
     left = resp["UnprocessedKeys"][large_table]
-    assert 0 < len(got) < 40
+    assert 10 <= len(got) <= 18
     assert len(got) + len(left["Keys"]) == 40
     assert left.get("ConsistentRead") == consistent
     assert all(len(item["pad"]["S"]) == LARGE for item in got)
@@ -128,50 +124,25 @@ def test_unprocessed_keys_carry_the_projection(large_table, dynamodb_client):
     )
     got = resp["Responses"][large_table]
     left = resp["UnprocessedKeys"][large_table]
-    # The size counts the item read, not the projected answer.
-    assert 0 < len(got) < 40
+    assert 10 <= len(got) < 40
     assert all(set(item) == {"pk"} for item in got)
     assert left["ProjectionExpression"] == "#p"
     assert left["ExpressionAttributeNames"] == {"#p": "pk"}
 
 
-def test_each_table_gets_a_share_of_the_limit(table_factory, dynamodb_client):
-    a, b = table_factory(), table_factory()
-    for name in (a, b):
-        for i in range(23):
-            _put(
-                dynamodb_client,
-                TableName=name,
-                Item={"pk": {"S": f"b{i}"}, "pad": {"S": "x" * LARGE}},
-            )
+@pytest.mark.parametrize(
+    "keys, consistent, returned, units",
+    [(8, True, 7, 673.0), (10, True, 8, 770.0), (12, True, 10, 962.0), (10, False, 8, 385.0)],
+)
+def test_a_key_left_over_by_its_table_is_charged_one_minimum_read(
+    large_table, dynamodb_client, keys, consistent, returned, units
+):
     resp = dynamodb_client.batch_get_item(
-        RequestItems={n: {"Keys": _keys("b", 23), "ConsistentRead": True} for n in (a, b)}
-    )
-    for name in (a, b):
-        assert resp["Responses"][name]
-        assert resp["UnprocessedKeys"][name]["Keys"]
-
-
-@_extenddb_only
-def test_the_fixed_point_cuts_after_3_5_mb_of_items(large_table, dynamodb_client):
-    # 9 items of 389 KB are the first to reach 3,500,000 bytes.
-    resp = dynamodb_client.batch_get_item(
-        RequestItems={large_table: {"Keys": _keys("b", 10), "ConsistentRead": True}}
-    )
-    assert len(resp["Responses"][large_table]) == 9
-    assert len(resp["UnprocessedKeys"][large_table]["Keys"]) == 1
-
-
-def test_a_cut_batch_is_not_charged_for_the_keys_left_over(large_table, dynamodb_client):
-    resp = dynamodb_client.batch_get_item(
-        RequestItems={large_table: {"Keys": _keys("b", 40), "ConsistentRead": True}},
+        RequestItems={large_table: {"Keys": _keys("b", keys), "ConsistentRead": consistent}},
         ReturnConsumedCapacity="TOTAL",
     )
-    got = len(resp["Responses"][large_table])
-    units = resp["ConsumedCapacity"][0]["CapacityUnits"]
-    assert 0 < got < 40
-    # A strongly consistent read of one item of 389 KB is 96 units.
-    assert got * 96 <= units < (got + 1) * 96
+    assert len(resp["Responses"][large_table]) == returned
+    assert resp["ConsumedCapacity"][0]["CapacityUnits"] == units
 
 
 def test_unprocessed_keys_carry_attributes_to_get(large_table, dynamodb_client):
@@ -190,27 +161,69 @@ def test_a_bad_key_behind_the_cut_is_refused_before_any_read(large_table, dynamo
     assert exc.value.response["Error"]["Code"] == "ValidationException"
 
 
+def _tables(table_factory, client, tables, items):
+    names = [table_factory() for _ in range(tables)]
+    for name in names:
+        for i in range(items):
+            _put(client, TableName=name, Item={"pk": {"S": f"b{i}"}, "pad": {"S": "x" * LARGE}})
+    return names
+
+
+@pytest.mark.parametrize("tables, items", [(12, 1), (4, 3)])
+def test_a_request_over_several_tables_is_not_cut_by_the_bytes_of_all(
+    table_factory, dynamodb_client, tables, items
+):
+    names = _tables(table_factory, dynamodb_client, tables, items)
+    resp = dynamodb_client.batch_get_item(
+        RequestItems={n: {"Keys": _keys("b", items), "ConsistentRead": True} for n in names}
+    )
+    assert resp["UnprocessedKeys"] == {}
+    assert all(len(resp["Responses"][n]) == items for n in names)
+
+
+def test_projected_keys_over_16_tables_come_back_whole(table_factory, dynamodb_client):
+    names = _tables(table_factory, dynamodb_client, 16, 3)
+    resp = dynamodb_client.batch_get_item(
+        RequestItems={
+            n: {"Keys": _keys("b", 3), "ConsistentRead": True, "ProjectionExpression": "pk"}
+            for n in names
+        }
+    )
+    assert resp["UnprocessedKeys"] == {}
+    assert sum(len(items) for items in resp["Responses"].values()) == 48
+
+
+def test_16_tables_of_large_items_return_16_in_all(table_factory, dynamodb_client):
+    names = _tables(table_factory, dynamodb_client, 16, 3)
+    request = {n: {"Keys": _keys("b", 3), "ConsistentRead": True} for n in names}
+    resp = dynamodb_client.batch_get_item(RequestItems=request, ReturnConsumedCapacity="TOTAL")
+    assert sum(len(items) for items in resp["Responses"].values()) == 16
+    assert sum(len(ka["Keys"]) for ka in resp["UnprocessedKeys"].values()) == 32
+    # A key the request total leaves over is not charged.
+    assert sum(c["CapacityUnits"] for c in resp["ConsumedCapacity"]) == 16 * 96.0
+    # A table with every key left over is in neither Responses nor ConsumedCapacity.
+    for name in set(names) - set(resp["Responses"]):
+        assert name in resp["UnprocessedKeys"]
+        assert name not in {c["TableName"] for c in resp["ConsumedCapacity"]}
+
+
+def test_two_tables_are_each_cut_by_their_own_key_count(table_factory, dynamodb_client):
+    names = _tables(table_factory, dynamodb_client, 2, 8)
+    resp = dynamodb_client.batch_get_item(
+        RequestItems={n: {"Keys": _keys("b", 8), "ConsistentRead": True} for n in names}
+    )
+    for name in names:
+        assert len(resp["Responses"][name]) == 7
+        assert len(resp["UnprocessedKeys"][name]["Keys"]) == 1
+
+
 def test_two_tables_each_return_every_key_once(table_factory, dynamodb_client):
-    a, b = table_factory(), table_factory()
-    for name in (a, b):
-        for i in range(23):
-            _put(
-                dynamodb_client,
-                TableName=name,
-                Item={"pk": {"S": f"b{i}"}, "pad": {"S": "x" * LARGE}},
-            )
-    request = {n: {"Keys": _keys("b", 23), "ConsistentRead": True} for n in (a, b)}
-    resp = dynamodb_client.batch_get_item(RequestItems=request)
-    assert resp["UnprocessedKeys"]
-    seen = {a: [], b: []}
-    while request:
-        for name, items in resp["Responses"].items():
-            seen[name] += [item["pk"]["S"] for item in items]
-        request = resp["UnprocessedKeys"]
-        if request:
-            resp = dynamodb_client.batch_get_item(RequestItems=request)
-    for name in (a, b):
-        assert sorted(seen[name]) == sorted(f"b{i}" for i in range(23))
+    names = _tables(table_factory, dynamodb_client, 2, 23)
+    seen, calls = _drain(
+        dynamodb_client, {n: {"Keys": _keys("b", 23), "ConsistentRead": True} for n in names}
+    )
+    assert calls > 1
+    assert sorted(seen) == sorted([f"b{i}" for i in range(23)] * 2)
 
 
 def test_absent_keys_among_a_cut_batch_are_resolved_by_the_drain(large_table, dynamodb_client):
@@ -219,27 +232,11 @@ def test_absent_keys_among_a_cut_batch_are_resolved_by_the_drain(large_table, dy
     assert sorted(seen) == sorted(f"b{i}" for i in range(40))
 
 
-def test_a_table_with_every_key_left_over_holds_no_empty_answer(table_factory, dynamodb_client):
-    tables = [table_factory() for _ in range(12)]
-    for name in tables:
-        _put(dynamodb_client, TableName=name, Item={"pk": {"S": "b0"}, "pad": {"S": "x" * LARGE}})
+def test_a_table_of_absent_keys_is_listed_with_no_items(table_factory, dynamodb_client):
+    name = table_factory()
     resp = dynamodb_client.batch_get_item(
-        RequestItems={n: {"Keys": _keys("b", 1), "ConsistentRead": True} for n in tables}
+        RequestItems={name: {"Keys": _keys("absent", 2), "ConsistentRead": True}},
+        ReturnConsumedCapacity="TOTAL",
     )
-    # Every key exists, so a table in Responses holds its item.
-    assert all(resp["Responses"][name] for name in resp["Responses"])
-    assert set(resp["Responses"]) | set(resp["UnprocessedKeys"]) == set(tables)
-    for name in resp["UnprocessedKeys"]:
-        assert name not in resp["Responses"]
-
-
-@_extenddb_only
-def test_the_last_tables_by_name_are_left_over_first(table_factory, dynamodb_client):
-    tables = sorted(table_factory() for _ in range(12))
-    for name in tables:
-        _put(dynamodb_client, TableName=name, Item={"pk": {"S": "b0"}, "pad": {"S": "x" * LARGE}})
-    resp = dynamodb_client.batch_get_item(
-        RequestItems={n: {"Keys": _keys("b", 1), "ConsistentRead": True} for n in tables}
-    )
-    assert sorted(resp["Responses"]) == tables[:9]
-    assert sorted(resp["UnprocessedKeys"]) == tables[9:]
+    assert resp["Responses"] == {name: []}
+    assert resp["ConsumedCapacity"][0]["CapacityUnits"] == 2.0
