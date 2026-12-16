@@ -626,8 +626,10 @@ impl CassandraEngine {
     /// DELETED under a lightweight transaction conditioned on DELETING.
     async fn finish_delete(&self, backup: &StoredBackup) -> Result<(), StorageError> {
         self.remove_backup_index_rows(backup).await?;
+        // After the list entries went, so a read that fails answers 500.
         self.cleanup_backup_payload(&backup.account_id, &backup.backup_arn, backup.item_count)
-            .await?;
+            .await
+            .map_err(crate::cassandra_util::written)?;
         let mark_deleted = format!(
             "UPDATE {}.backups_by_arn SET backup_status = 'DELETED' \
              WHERE account_id = ? AND backup_arn = ? \

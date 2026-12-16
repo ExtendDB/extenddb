@@ -357,7 +357,8 @@ pub fn set_heartbeat_interval(account_id: &str, interval: Duration) {
     });
 }
 
-/// Make `count` reads of the data table `table` (`<keyspace>.items_<id>`),
+/// Make `count` reads whose CQL names `table` (`<keyspace>.<table>`, or the
+/// start of such a name, such as `<keyspace>.items_` for every data table),
 /// the ones after its next `after` reads, answer a `ReadTimeout` without
 /// reaching Cassandra. The reads are those sent with `PolicySession::run`.
 #[cfg(feature = "test-hooks")]

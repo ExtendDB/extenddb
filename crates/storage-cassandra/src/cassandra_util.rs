@@ -528,19 +528,7 @@ impl FromDbError for extenddb_storage::error::StorageError {
     }
 }
 
-/// The error of a request that has already written: `Transient` becomes
-/// `Internal`, because the request can have applied. BatchWriteItem reports a
-/// `Transient` request in UnprocessedItems (`is_deferrable`) as not applied,
-/// and the engine answers 503.
-pub(crate) fn written(
-    error: extenddb_storage::error::StorageError,
-) -> extenddb_storage::error::StorageError {
-    use extenddb_storage::error::StorageError;
-    match error {
-        StorageError::Transient(text) => StorageError::Internal(text),
-        other => other,
-    }
-}
+pub(crate) use extenddb_storage::error::written;
 
 impl FromDbError for extenddb_core::error::DynamoDbError {
     fn db_error(msg: String) -> Self {
