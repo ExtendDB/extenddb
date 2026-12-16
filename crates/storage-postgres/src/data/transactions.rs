@@ -21,8 +21,8 @@ use super::index::{
 };
 use super::key_text::{NUL_IN_KEY, pk_to_text, refuse_nul_index_keys, refuse_nul_key};
 use super::tx_helpers::{
-    check_idempotency_token_in_tx, delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx,
-    insert_item_if_absent_in_tx, stream_record_shard_in_tx, upsert_item_in_tx,
+    check_idempotency_token_in_tx, delete_item_in_tx, fetch_item_for_share, fetch_item_for_update,
+    fetch_item_in_tx, insert_item_if_absent_in_tx, stream_record_shard_in_tx, upsert_item_in_tx,
     write_stream_record_to_shard_in_tx,
 };
 use crate::PostgresEngine;
@@ -906,7 +906,11 @@ async fn execute_transact_write_op(
             .map_err(|e| {
                 TxnOpError::Cancel(CancellationReason::key_type_mismatch(e.to_string()))
             })?;
-            let mut existing = fetch_item_for_update(tx, key_info, key)
+            // A check writes nothing, so it takes the row shared: writers of
+            // the item wait until this transaction ends, and other checks of
+            // it do not. An item that many transactions check, such as a
+            // fencing row, would otherwise run them one at a time.
+            let mut existing = fetch_item_for_share(tx, key_info, key)
                 .await
                 .map_err(TxnOpError::Storage)?;
             if existing.is_none() {

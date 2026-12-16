@@ -56,13 +56,55 @@ pub(super) async fn fetch_item_in_tx(
     json_opt.map(json_to_item).transpose()
 }
 
+/// The row lock a transaction takes on an item it reads.
+#[derive(Clone, Copy)]
+enum RowLock {
+    /// `FOR UPDATE`: for an item the transaction may write.
+    Update,
+    /// `FOR SHARE`: for an item the transaction only reads.
+    Share,
+}
+
+impl RowLock {
+    fn clause(self) -> &'static str {
+        match self {
+            Self::Update => "FOR UPDATE",
+            Self::Share => "FOR SHARE",
+        }
+    }
+}
+
 /// Fetch a single item with `FOR UPDATE` lock within a transaction.
 pub(super) async fn fetch_item_for_update(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     key_info: &TableKeyInfo,
     key: &Item,
 ) -> Result<Option<Item>, StorageError> {
+    fetch_item_locked(tx, key_info, key, RowLock::Update).await
+}
+
+/// Fetch a single item with `FOR SHARE` lock within a transaction.
+///
+/// For an item the transaction reads and never writes. Until the transaction
+/// ends, every update or delete of the row waits, and so does every
+/// `FOR UPDATE` read of it; other `FOR SHARE` reads do not. Transactions that
+/// only check the same item therefore do not wait for each other.
+pub(super) async fn fetch_item_for_share(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    key_info: &TableKeyInfo,
+    key: &Item,
+) -> Result<Option<Item>, StorageError> {
+    fetch_item_locked(tx, key_info, key, RowLock::Share).await
+}
+
+async fn fetch_item_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    key_info: &TableKeyInfo,
+    key: &Item,
+    lock: RowLock,
+) -> Result<Option<Item>, StorageError> {
     let ddb_table = data_table_name(&key_info.table_id);
+    let lock = lock.clause();
     let pk_name = &key_info.key_schema[0].attribute_name;
     let pk_value = key
         .get(pk_name)
@@ -78,12 +120,12 @@ pub(super) async fn fetch_item_for_update(
         let sk = parse_sk(sk_value, sk_type)?;
         let sk_col = sk_column(sk_type);
         let sql =
-            format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2 FOR UPDATE");
+            format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 AND {sk_col} = $2 {lock}");
         let row: Option<(serde_json::Value,)> =
             bind_sk_fetch_optional!(sqlx::AssertSqlSafe(sql), pk_text.as_ref(), &sk, &mut **tx)?;
         row.map(|(v,)| v)
     } else {
-        let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 FOR UPDATE");
+        let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = $1 {lock}");
         let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(pk_text.as_ref())
             .fetch_optional(&mut **tx)

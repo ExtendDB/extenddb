@@ -590,6 +590,128 @@ async fn a_check_of_a_missing_item_waits_for_its_concurrent_create() {
     s.cleanup().await;
 }
 
+/// The condition `attribute_exists(pk)`.
+fn exists() -> Expr {
+    let tokens = expression::tokenize("attribute_exists(pk)").expect("tokenize");
+    expression::parse_condition(&tokens).expect("parse")
+}
+
+/// Begin an outside transaction that holds `pk` as a check does: the row
+/// locked `FOR SHARE`, nothing written. Returns it and its backend pid.
+async fn check_in_flight(
+    db: &PgPool,
+    table: &str,
+    pk: &str,
+) -> (Transaction<'static, Postgres>, i32) {
+    let mut checker = db.begin().await.expect("begin the outside transaction");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *checker)
+        .await
+        .expect("read the backend pid");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM {table} WHERE pk = $1 FOR SHARE"
+    )))
+    .bind(pk)
+    .execute(&mut *checker)
+    .await
+    .expect("lock the item shared");
+    (checker, pid)
+}
+
+#[tokio::test]
+async fn a_check_does_not_wait_for_another_check_of_the_item() {
+    // Many transactions may check one item, a fencing row for example, and
+    // write other items. While one of them is open, another must commit.
+    let test = "a_check_does_not_wait_for_another_check_of_the_item";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let s = scratch().await;
+    let maps = ExpressionMaps::default();
+    let key_info = seeded_table(&s, &maps).await;
+    let table = data_table(&s.db).await;
+    let (checker, _) = check_in_flight(&s.db, &table, "a").await;
+
+    let (cond, a, new_b) = (exists(), key("a"), item("b", "twi"));
+    let ops = [
+        TransactWriteOp::ConditionCheck {
+            key_info: &key_info,
+            key: &a,
+            condition: &cond,
+            maps: &maps,
+            return_values_on_ccf: ReturnValuesOnConditionCheckFailure::None,
+        },
+        put(&key_info, &new_b, &maps),
+    ];
+    // The outside check stays open throughout: a transaction that waited for
+    // it would time out here.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        s.engine.transact_write_items(&ops, None),
+    )
+    .await
+    .expect("the write transaction did not wait for the open check")
+    .expect("the write transaction committed");
+    checker.rollback().await.expect("end the outside check");
+
+    let v: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT item_data->'v'->>'S' FROM {table} WHERE pk = 'b'"
+    )))
+    .fetch_one(&s.db)
+    .await
+    .expect("read the item");
+    assert_eq!(v, "twi");
+
+    s.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_write_waits_for_a_check_of_the_item() {
+    // A check holds its item until its transaction ends: a write of the item
+    // by another transaction waits for it, and commits afterwards.
+    let test = "a_write_waits_for_a_check_of_the_item";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let s = scratch().await;
+    let maps = ExpressionMaps::default();
+    let key_info = seeded_table(&s, &maps).await;
+    let table = data_table(&s.db).await;
+    let (checker, checker_pid) = check_in_flight(&s.db, &table, "a").await;
+
+    let new_a = item("a", "twi");
+    let ops = [put(&key_info, &new_a, &maps)];
+    let twi = s.engine.transact_write_items(&ops, None);
+    let end_check = async {
+        wait_for_lock_waiters(&s.db, checker_pid, 1).await;
+        // The write is waiting, so it has applied nothing yet.
+        let v: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT item_data->'v'->>'S' FROM {table} WHERE pk = 'a'"
+        )))
+        .fetch_one(&s.db)
+        .await
+        .expect("read the item");
+        assert_eq!(v, "seed");
+        checker.rollback().await.expect("end the outside check");
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(twi, end_check)
+    })
+    .await
+    .expect("the write transaction finished");
+    result.expect("the write transaction committed");
+
+    let v: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT item_data->'v'->>'S' FROM {table} WHERE pk = 'a'"
+    )))
+    .fetch_one(&s.db)
+    .await
+    .expect("read the item");
+    assert_eq!(v, "twi");
+
+    s.cleanup().await;
+}
+
 #[tokio::test]
 async fn a_delete_of_a_missing_item_waits_for_its_concurrent_create() {
     // Same race for a Delete: it must order after the create and remove the
