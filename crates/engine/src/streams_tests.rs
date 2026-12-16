@@ -442,7 +442,7 @@ fn an_edited_token_is_invalid_and_an_earlier_releases_token_is_expired() {
         .iter()
         .filter_map(|(row, token, want)| {
             let got = format!("{:?}", super::classify_shard_iterator(token));
-            (!got.starts_with(want)).then(|| (*row, got))
+            (!got.starts_with(want)).then_some((*row, got))
         })
         .collect();
     assert!(wrong.is_empty(), "rows that classify wrong: {wrong:?}");

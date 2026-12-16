@@ -487,12 +487,11 @@ pub(crate) enum GetRecordsResource {
 /// region and the caller's account, or the token is refused as Invalid rather
 /// than canonicalized and served as the caller's own stream. GetShardIterator
 /// encodes the `StreamArn` it is sent and refuses one outside that scope, so
-/// every iterator issued from the canonical stream ARN passes. An iterator an
-/// earlier build issued from a respelled `StreamArn` (`aws-cn`, `US-EAST-1`,
-/// `DYNAMODB`), every iterator chained from it, and every iterator issued
-/// before a change of `server.region` are refused as Invalid. The service
-/// answers a token it did not issue with `Invalid ShardIterator` (measured
-/// 2026-10-22, `live-r2/iter-live.json`).
+/// every iterator issued from the canonical stream ARN passes. An iterator
+/// issued before a change of `server.region` is refused as Invalid, and one
+/// that an earlier release issued is Expired. The service answers a token it
+/// did not issue with `Invalid ShardIterator` (measured 2026-10-22,
+/// `live-r2/iter-live.json`).
 pub(crate) fn getrecords_resource(
     input: &Value,
     region: &str,

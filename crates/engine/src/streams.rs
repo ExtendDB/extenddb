@@ -525,9 +525,9 @@ pub enum ShardIteratorClass {
     /// A token an earlier release issued: base64 with no `|`, of the fields
     /// before the stream ARN with a parseable timestamp, and the stream ARN
     /// or nothing after them. Answered with `ExpiredIteratorException` so a
-    /// stream client renews it, rather than the non-retryable "Invalid
-    /// ShardIterator" that would break every consumer reading across the
-    /// upgrade.
+    /// stream client renews it, rather than the non-retryable
+    /// `Invalid ShardIterator` that would break every consumer reading across
+    /// the upgrade.
     Expired,
     /// A token that does not decode, or decodes to neither of the above.
     Invalid,
