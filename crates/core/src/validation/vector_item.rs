@@ -172,7 +172,8 @@ pub fn vector_attribute(components: &[f32]) -> AttributeValue {
 /// last digit is even: `2097152.25` reads back as `2097152.2`, where `Display`
 /// prints `2097152.3`. A negative zero, which a component such as `-1e-46` narrows
 /// to, reads back as `-0.0`. A written `-0` is normalised to `0` before it is
-/// indexed, so it reads back as `0.0`.
+/// indexed, so it reads back as `0.0`. The value is finite: `vector_components`
+/// refuses any other.
 fn format_component(value: f32) -> String {
     ryu::Buffer::new().format_finite(value).to_owned()
 }
