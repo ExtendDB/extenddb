@@ -82,7 +82,7 @@ fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
     let candidate_norm = norm(candidate);
     if query_norm == 0.0 || candidate_norm == 0.0 {
         // Undefined angle. Reported as maximally distant rather than as an error,
-        // matching how a zero vector is treated elsewhere. Genuinely zero, not merely
+        // matching how a zero vector is treated elsewhere. Exactly zero, not merely
         // small: with an f32 norm a vector of 1e-30 components read as zero, so every
         // row scored 1.0 and the search returned a ranking it had not computed.
         return 1.0;
@@ -128,7 +128,7 @@ fn sum_of_products(n: usize, term: impl Fn(usize) -> (f32, f32)) -> f32 {
 /// and underflows below about 1e-22, both well inside the range of components
 /// validation accepts. Here each component is widened before it is squared, so the
 /// result is finite over the whole valid domain (4096 components at `f32::MAX` sum
-/// to 4.7e80) and zero only for a genuinely zero vector.
+/// to 4.7e80) and zero only for a vector of zeros.
 #[must_use]
 pub fn norm(components: &[f32]) -> f64 {
     components
