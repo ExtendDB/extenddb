@@ -33,25 +33,27 @@ use crate::serialize_output;
 use crate::start_key::validate_scan_exclusive_start_key;
 use crate::{DispatchMetrics, DispatchResult};
 
-/// Handle a `Scan` request.
-///
-/// Reads all items from the table (or segment), applies `FilterExpression`
-/// post-read, applies `ProjectionExpression`, and enforces the 1 MB limit.
-///
-/// # Errors
-///
-/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
-#[allow(clippy::cast_possible_wrap)] // item counts won't exceed i64::MAX
-pub async fn handle_scan(
+/// The checks of a `Scan` body that come ahead of the `AttributesToGet` name
+/// check: the enum fields, the shape of the body, the range checks and the
+/// table ARN length. Returns the typed input and the result of the name walk,
+/// which the caller reports after any fault of the body.
+pub(crate) fn read_request(
     mut body: Value,
-    ctx: &OperationContext,
-) -> Result<DispatchResult, DynamoDbError> {
-    crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
+    limits: &extenddb_core::limits::LimitsConfig,
+) -> Result<(ScanInput, Result<(), DynamoDbError>), DynamoDbError> {
     // Pre-scanned before typed deserialization. Scan AGGREGATES its invalid
     // enums with Select's clause ahead of ReturnConsumedCapacity's, the
     // opposite of Query on both counts (Query stops at the first, RCC-first).
     // Measured 2026-08-24 (us-east-1): both invalid answers "2 validation
     // errors detected: ... 'select' ...; ... 'returnConsumedCapacity' ...".
+    // An empty, oversized or repeated AttributesToGet name comes ahead of an
+    // invalid Select and after an invalid ReturnConsumedCapacity (measured in
+    // Dec 2026), so an invalid Select is dropped from the body for such a
+    // list; the name check below then refuses the request. With both enums
+    // invalid beside such a list DynamoDB answered the one
+    // returnConsumedCapacity error (us-east-1, 2026-12-11 and 2026-12-12).
+    let names = crate::attributes_to_get::check_raw(&body, limits);
+    crate::expression_helpers::empty::defer_select(&mut body, names.is_err());
     crate::validate_enum_fields(
         &body,
         &[
@@ -72,12 +74,33 @@ pub async fn handle_scan(
             },
         ],
     )?;
+    // An empty ExpressionAttributeNames map waits for the name check below.
+    crate::attributes_to_get::defer_empty_names_map(&mut body, |_| names.is_err());
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    validate_scan_ranges(&input)?;
+    extenddb_core::validation::table_name_length::validate_table_arn_length(&input.table_name)?;
+    Ok((input, names))
+}
 
-    // Limit and the Segment range checks come first, then the Filter and
-    // Projection expressions and the Segment pairing checks, all before the
-    // existence check; index resolution, the Select checks that need the index
-    // and the key checks stay after it.
+/// Handle a `Scan` request.
+///
+/// Reads all items from the table (or segment), applies `FilterExpression`
+/// post-read, applies `ProjectionExpression`, and enforces the 1 MB limit.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
+#[allow(clippy::cast_possible_wrap)] // item counts won't exceed i64::MAX
+pub async fn handle_scan(
+    body: Value,
+    ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    let (input, names) = read_request(body, &ctx.limits)?;
+
+    // Limit and the Segment range checks come first (in `read_request`), then
+    // the Filter and Projection expressions and the Segment pairing checks,
+    // all before the existence check; index resolution, the Select checks
+    // that need the index and the key checks stay after it.
 
     // --- Legacy vs expression mutual exclusivity checks ---
     let has_fe = input.filter_expression.is_some();
@@ -89,14 +112,24 @@ pub async fn handle_scan(
         .is_some_and(|a| !a.is_empty());
     let has_cond_op = input.conditional_operator.is_some();
 
-    // The range checks on Limit, Segment and TotalSegments are parameter-level
-    // checks the service runs ahead of every expression check (measured
-    // 2026-10-14: a Scan with an undefined filter value and Limit 0 reports the
-    // limit; see `validate_scan_ranges`). That Segment and TotalSegments go
-    // together, and Segment is below TotalSegments, is checked after the
-    // expressions (see below).
-    validate_scan_ranges(&input)?;
-    extenddb_core::validation::table_name_length::validate_table_arn_length(&input.table_name)?;
+    // The range checks on Limit, Segment and TotalSegments ran in
+    // `read_request`: they are parameter-level checks the service runs ahead
+    // of every expression check (measured 2026-10-14: a Scan with an
+    // undefined filter value and Limit 0 reports the limit; see
+    // `validate_scan_ranges`). That Segment and TotalSegments go together, and
+    // Segment is below TotalSegments, is checked after the expressions (see
+    // below).
+
+    // An empty, oversized or repeated AttributesToGet name comes after the
+    // Limit and Segment range checks and ahead of the parameter mix, the
+    // ExpressionAttributeNames and ExpressionAttributeValues usage checks and
+    // both ConditionalOperator checks. DynamoDB answered the name for each
+    // mix of a FilterExpression (valid, not parsing, with an undefined value,
+    // or empty), of ScanFilter with ProjectionExpression or FilterExpression,
+    // of ConditionalOperator with ProjectionExpression, and of
+    // ProjectionExpression with FilterExpression (us-east-1, 2026-12-11 and
+    // 2026-12-12; the first rows in Dec 2026).
+    names?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[

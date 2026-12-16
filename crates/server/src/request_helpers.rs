@@ -255,8 +255,14 @@ pub(crate) async fn authorize_request(
     // cross-account refusal above; see
     // `extenddb_engine::query_key_values::validate_query_request_body`.
     if operation == "Query" {
-        extenddb_engine::query_key_values::validate_query_request_body(input)?;
+        extenddb_engine::query_key_values::validate_query_request_body(input, &state.limits)?;
     }
+
+    // An empty, oversized or repeated AttributesToGet name of a GetItem,
+    // BatchGetItem or Scan is refused here too, as the service answers a
+    // caller whose policy denies the operation; see
+    // `extenddb_engine::refuse_before_authorization`.
+    extenddb_engine::refuse_before_authorization(operation, input, &state.limits)?;
 
     // A StreamArn (DescribeStream, GetShardIterator) or BackupArn
     // (DescribeBackup, DeleteBackup) that is not a well-formed ARN of that kind,

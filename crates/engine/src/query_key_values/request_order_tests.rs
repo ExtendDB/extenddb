@@ -6,8 +6,9 @@
 use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
 
+use super::tests::validate_query_request_body;
 use super::tests::{LIMIT_ZERO, NUMERIC_BOB, RCC_BAD, SELECT_BAD, message, one_error};
-use super::{LIMIT_BELOW_ONE, validate_query_request_body, validate_query_select};
+use super::{LIMIT_BELOW_ONE, validate_query_select};
 
 #[test]
 fn request_time_checks_run_limit_then_mix_then_numbers() {
