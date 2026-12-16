@@ -53,10 +53,22 @@ fn update_err(expr: &str, m: &ExpressionMaps) -> String {
 }
 
 fn condition_err(expr: &str, m: &ExpressionMaps) -> String {
+    statement_condition_err(expr, m, false)
+}
+
+/// [`condition_err`], with the condition functions taken as operands when
+/// `function_operands` is set, as for a `PartiQL` statement.
+fn statement_condition_err(expr: &str, m: &ExpressionMaps, function_operands: bool) -> String {
     let tokens = tokenize(expr).unwrap();
     let parsed = parse_condition(&tokens).unwrap();
     let list_index = list_index_out_of_range(&tokens);
-    match validate_condition_semantics(&parsed, list_index, m, ExpressionKind::Condition) {
+    match validate_condition_semantics(
+        &parsed,
+        list_index,
+        m,
+        ExpressionKind::Condition,
+        function_operands,
+    ) {
         Ok(()) => "OK".to_owned(),
         Err(DynamoDbError::ValidationException(msg)) => msg,
         Err(other) => panic!("unexpected {other:?}"),
@@ -467,6 +479,53 @@ fn condition_function_names_and_positions() {
     );
 }
 
+/// `ExecuteStatement` on 2026-12-12: a condition function other than `size` is
+/// a BOOL operand of a comparison, BETWEEN or IN, and its call gets the
+/// checks of a condition first.
+#[test]
+fn condition_functions_as_statement_operands() {
+    let m = maps(&[], &[(":v", s()), (":n", n())]);
+    let bool_operand = |op: &str| {
+        format!(
+            "{C}Incorrect operand type for operator or function; operator or function: {op}, operand type: BOOL"
+        )
+    };
+    for (expr, expected) in [
+        ("pk = attribute_exists(a)", "OK".to_owned()),
+        (
+            "pk <> begins_with(a, :v) OR b IN (contains(a, :v), :v)",
+            "OK".to_owned(),
+        ),
+        ("pk = size(a)", "OK".to_owned()),
+        ("pk < attribute_exists(a)", bool_operand("<")),
+        ("pk >= begins_with(a, :v)", bool_operand(">=")),
+        (
+            "n BETWEEN attribute_not_exists(a) AND :n",
+            bool_operand("BETWEEN"),
+        ),
+        (
+            "pk < attribute_exists(a, b)",
+            format!(
+                "{C}Incorrect number of operands for operator or function; operator or function: attribute_exists, number of operands: 2"
+            ),
+        ),
+        (
+            "pk = attribute_exists(:v)",
+            format!(
+                "{C}Operator or function requires a document path; operator or function: attribute_exists"
+            ),
+        ),
+        (
+            "pk = begins_with(a, :n)",
+            format!(
+                "{C}Incorrect operand type for operator or function; operator or function: begins_with, operand type: N"
+            ),
+        ),
+    ] {
+        assert_eq!(statement_condition_err(expr, &m, true), expected, "{expr}");
+    }
+}
+
 #[test]
 fn condition_operand_counts_and_types() {
     let m = maps(
@@ -638,6 +697,46 @@ fn repeated_first_operand() {
         ("m.child[0] = m.child[1]", "OK".to_owned()),
     ] {
         assert_eq!(condition_err(expr, &m), want, "{expr}");
+    }
+}
+
+// Measured on Amazon DynamoDB on 2026-12-15 with Scan filters (#1943): an IN
+// list holds at most 100 operands, counted as written, and the walk refuses a
+// longer one after its operands and the nodes before it.
+#[test]
+fn in_list_operand_count() {
+    let refs: Vec<String> = (0..150).map(|i| format!(":v{i}")).collect();
+    let values: Vec<(&str, AttributeValue)> = refs
+        .iter()
+        .map(|r| (r.as_str(), s()))
+        .chain([(":w", s())])
+        .collect();
+    let m = maps(&[("#s", "status")], &values);
+    let list = |n: usize| refs[..n].join(", ");
+    let count = |n: usize| {
+        format!("{C}The IN operator is provided with too many operands; number of operands: {n}")
+    };
+    for (expr, want) in [
+        (format!("#s IN ({})", list(100)), "OK".to_owned()),
+        (format!("#s IN ({})", list(101)), count(101)),
+        (format!("#s IN ({})", list(150)), count(150)),
+        (format!("#s IN ({})", [":v0"; 101].join(", ")), count(101)),
+        (format!("a IN (a, {})", list(100)), count(101)),
+        (format!("#s IN ({}) AND #q = :w", list(101)), count(101)),
+        (
+            format!("#q = :w AND #s IN ({})", list(101)),
+            format!(
+                "{C}An expression attribute name used in the document path is not defined; attribute name: #q"
+            ),
+        ),
+        (
+            format!("#s IN ({}, :zz)", list(100)),
+            format!(
+                "{C}An expression attribute value used in expression is not defined; attribute value: :zz"
+            ),
+        ),
+    ] {
+        assert_eq!(condition_err(&expr, &m), want, "{expr}");
     }
 }
 
