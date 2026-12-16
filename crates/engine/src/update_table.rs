@@ -323,7 +323,7 @@ pub async fn handle_update_table(
 
 /// Put each -1 that the request sets into the `UpdateTable` answer. The
 /// backend stores such a member as absent
-/// ([`UpdateTableInput::on_demand_after`]), and DynamoDB reports the -1 in
+/// ([`UpdateTableInput::on_demand_after`]), and `DynamoDB` reports the -1 in
 /// its answer only (measured in us-east-1 on 2026-12-15).
 fn answer_sent_minus_one(
     answer: &mut Option<OnDemandThroughput>,

@@ -1310,10 +1310,10 @@ impl UpdateTableInput {
     /// they go when it goes `PROVISIONED`, and a switch back does not bring
     /// them back. A member the request leaves out keeps the stored ceiling. A
     /// -1 is stored as absent, so both members at -1 store
-    /// [`OnDemandThroughput::UNSET`]: DynamoDB reports a -1 that the request
+    /// [`OnDemandThroughput::UNSET`]: `DynamoDB` reports a -1 that the request
     /// sets in the `UpdateTable` answer, and leaves it out of the
-    /// description within 6 s (measured in us-east-1 on 2026-11-13,
-    /// 2026-11-14 and 2026-12-15).
+    /// description within 6 s (the merge measured in us-east-1 on
+    /// 2026-11-13, 2026-11-14 and 2026-12-15, the -1 on 2026-12-15).
     #[must_use]
     pub fn on_demand_after(
         &self,

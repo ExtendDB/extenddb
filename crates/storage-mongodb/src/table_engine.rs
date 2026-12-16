@@ -1224,8 +1224,8 @@ impl MongoEngine {
             .get("on_demand_throughput")
             .cloned()
             .unwrap_or(bson::Bson::Null);
-        if ceilings(&on_demand_read).is_some() {
-            crate::warm_throughput::merge_field(
+        if ceilings(&on_demand_read).is_some()
+            && let Err(e) = crate::warm_throughput::merge_field(
                 &tables_coll,
                 &active_table_filter(&table_filter),
                 "on_demand_throughput",
@@ -1236,7 +1236,12 @@ impl MongoEngine {
                 },
                 || StorageError::TableNotActive(input.table_name.clone()),
             )
-            .await?;
+            .await
+        {
+            // Deleted or left ACTIVE since the first check: report which.
+            self.require_active_table(&tables_coll, &table_filter, &input.table_name)
+                .await?;
+            return Err(e);
         }
 
         // WarmThroughput on the table and on updated indexes: stored as sent,
