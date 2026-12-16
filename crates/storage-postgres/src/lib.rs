@@ -47,6 +47,7 @@ pub mod stream_records_sql;
 mod table_engine;
 mod table_helpers;
 mod ttl_worker;
+mod unread_parameters;
 mod update_table;
 mod vector;
 mod vector_search;
@@ -169,6 +170,9 @@ pub fn backend() -> extenddb_storage::Backend {
         storage_config: |table| {
             let config: PostgresStorageConfig =
                 extenddb_storage::config::parse_table(table, "postgres")?;
+            // Every command loads its configuration here; the driver's own
+            // warning about these parameters is not logged (it prints values).
+            unread_parameters::warn_once(&config.connection_string, unread_parameters::CONFIGURED);
             Ok(Box::new(config) as Box<dyn extenddb_storage::config::StorageConfig>)
         },
         settings_store: |connection_string| {
@@ -483,6 +487,9 @@ impl PostgresEngine {
             DataConnection::Opened(value) => value.map(|v| zeroize::Zeroizing::new(v.to_owned())),
         };
         let mut shared_data_pool = false;
+        if let Some(data_conn) = row.as_deref() {
+            unread_parameters::warn_once(data_conn, unread_parameters::STORED_DATA);
+        }
         let data_pool = match row.as_deref() {
             Some(data_conn) if !data_conn.is_empty() => pool_options()
                 .max_connections(pool_size)

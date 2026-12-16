@@ -102,7 +102,7 @@ pub(super) async fn import_table(
         .storage
         .table_key_info(&ctx.account_id, &tcp.table_name)
         .await
-        .map_err(storage_err_to_dynamo)?;
+        .map_err(after_create)?;
 
     // Read items using spawn_blocking to avoid blocking the async runtime.
     let format = input.input_format;
@@ -239,7 +239,7 @@ pub(super) async fn import_table(
         ctx.storage
             .put_item(&key_info, item, false, None, &maps, None)
             .await
-            .map_err(storage_err_to_dynamo)?;
+            .map_err(after_create)?;
         imported_count += 1;
     }
 
@@ -478,6 +478,12 @@ async fn wait_for_table_active(
     Err(DynamoDbError::InternalServerError(format!(
         "Table {table_name} did not become ACTIVE within timeout"
     )))
+}
+
+/// The answer to a storage error after the import created its table. The
+/// request has written, so a `Transient` error answers 500, not 503.
+fn after_create(error: extenddb_storage::error::StorageError) -> DynamoDbError {
+    storage_err_to_dynamo(extenddb_storage::error::written(error))
 }
 
 /// Log the file an import reads or an export writes. The table name and the
