@@ -62,13 +62,14 @@
 #                    token only after the checks, for the push.
 #
 # Off until configured. The App's client id is the repository variable
-# RELEASE_APP_CLIENT_ID and its private key the secret
-# RELEASE_APP_PRIVATE_KEY of the `release-please` environment, whose
-# deployment branch rule is `branch: main` and which has no required
-# reviewers. Without the variable every job is skipped; packaging/README.md,
-# "The release PR", says when to set it. The App needs read and write
-# access to contents, pull requests and issues (release-please labels its
-# PR).
+# RELEASE_APP_CLIENT_ID. Its private key is in AWS Secrets Manager, read
+# through an OIDC role that trusts only the `release-please` environment,
+# whose deployment branch rule is `branch: main` and which has no required
+# reviewers and administrator bypass off. Without the variable every job is
+# skipped; packaging/README.md, "The release PR", says when to set it.
+# The App needs read and write access to contents, pull requests, issues
+# (release-please labels its PR) and workflows (see the release-please
+# job's token).
 #
 # Repository settings this relies on (packaging/README.md): squash is the
 # only merge method on main, with the PR title as the commit subject and the
@@ -96,6 +97,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-please
+    permissions:
+      contents: read
+      id-token: write   # OIDC role that reads the App key from Secrets Manager
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
@@ -105,15 +109,57 @@ jobs:
       pr: ${{ steps.release.outputs.pr }}
       pr_head: ${{ steps.head.outputs.sha }}
     steps:
+      - name: Assume the App-key role via OIDC
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::975306274793:role/ExtendDBReleaseApp
+          role-session-name: extenddb-release-please-${{ github.run_id }}
+          role-duration-seconds: 900   # one secret read; the minimum session
+          aws-region: us-east-1
+
+      - name: Read the App private key from Secrets Manager
+        # Masked in the log, line by line as well as whole.
+        uses: aws-actions/aws-secretsmanager-get-secrets@2297f9a879480a9e3af9b293ed15c70caf8e1c88 # v3.0.2
+        with:
+          secret-ids: RELEASE_APP,extenddb/release-app
+          parse-json-secrets: true
+
       - name: Mint a GitHub App token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          private-key: ${{ env.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
+          # release-please creates the draft release on the release PR's
+          # merge commit. GitHub refuses that for an App token without the
+          # workflows permission when the commit adds or modifies a file
+          # under .github/workflows relative to main, which it does once
+          # main has moved past it with a workflow change. push-release-pr
+          # asks only for contents, but it reads the same private key, so
+          # it could mint a token with every permission of the
+          # installation.
+          permission-workflows: write
+
+      # The first two steps put the key and the AWS credentials in the job's
+      # environment, which every later step inherits. release-please-action
+      # needs only the token, so this step clears the credentials and every
+      # variable the secrets action exported (it lists them in
+      # SECRETS_LIST_CLEAN_UP). A later step can still request an OIDC token
+      # and read the key again, since the job has id-token: write.
+      # release-please-action is pinned to a commit, and its token already
+      # has every permission of the App.
+      - name: Drop the App key and the AWS credentials
+        run: |
+          set -euo pipefail
+          {
+            jq -r '.[] | . + "="' <<< "${SECRETS_LIST_CLEAN_UP:-[]}"
+            echo "AWS_ACCESS_KEY_ID="
+            echo "AWS_SECRET_ACCESS_KEY="
+            echo "AWS_SESSION_TOKEN="
+          } >> "$GITHUB_ENV"
 
       - name: Run release-please
         id: release
@@ -378,6 +424,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-please
+    permissions:
+      contents: read
+      id-token: write   # OIDC role that reads the App key from Secrets Manager
     # The commit and the branch come from the release-please job, not from
     # prepare-release-pr, which runs build scripts and so cannot be trusted
     # with them.
@@ -517,13 +566,37 @@ jobs:
           sys.exit(1 if errors else 0)
           EOF
 
+      - name: Assume the App-key role via OIDC
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::975306274793:role/ExtendDBReleaseApp
+          role-session-name: extenddb-push-release-pr-${{ github.run_id }}
+          role-duration-seconds: 900   # one secret read; the minimum session
+          aws-region: us-east-1
+
+      - name: Read the App private key from Secrets Manager
+        uses: aws-actions/aws-secretsmanager-get-secrets@2297f9a879480a9e3af9b293ed15c70caf8e1c88 # v3.0.2
+        with:
+          secret-ids: RELEASE_APP,extenddb/release-app
+          parse-json-secrets: true
+
       - name: Mint a GitHub App token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          private-key: ${{ env.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
+
+      - name: Drop the App key and the AWS credentials
+        run: |
+          set -euo pipefail
+          {
+            jq -r '.[] | . + "="' <<< "${SECRETS_LIST_CLEAN_UP:-[]}"
+            echo "AWS_ACCESS_KEY_ID="
+            echo "AWS_SECRET_ACCESS_KEY="
+            echo "AWS_SESSION_TOKEN="
+          } >> "$GITHUB_ENV"
 
       - name: Commit and push to the release PR's branch
         env:

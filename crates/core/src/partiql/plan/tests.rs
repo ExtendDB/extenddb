@@ -779,4 +779,27 @@ fn values_are_the_same_by_value() {
     ));
 }
 
+#[test]
+fn a_call_operand_with_a_key_attribute_as_an_argument_is_found() {
+    for (condition, names_key) in [
+        ("pk = 'p' AND b = begins_with(sk, 's1')", true),
+        ("pk = 'p' AND b IN [contains(sk, '2')]", true),
+        ("NOT (b <> attribute_exists(pk))", true),
+        ("pk = 'p' OR b = attribute_type(sk, 'S')", true),
+        ("pk = attribute_exists(a)", false),
+        ("sk = begins_with(a, 'x')", false),
+        ("b = size(sk)", false),
+        ("begins_with(sk, 's1') AND contains(pk, 'p')", false),
+    ] {
+        let expr = where_of(&select(condition));
+        assert_eq!(
+            call_operand_names_key(&expr, KEYS),
+            names_key,
+            "{condition}"
+        );
+    }
+    let expr = where_of(&select("b = begins_with(sk, 's1')"));
+    assert!(!call_operand_names_key(&expr, HASH_ONLY));
+}
+
 mod overlap;

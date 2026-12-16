@@ -18,7 +18,7 @@ use crate::partiql::lexer::TokenKind;
 use crate::types::AttributeValue;
 
 /// The functions a WHERE condition recognizes.
-const CONDITION_FUNCTIONS: [&str; 6] = [
+pub(super) const CONDITION_FUNCTIONS: [&str; 6] = [
     "attribute_exists",
     "attribute_not_exists",
     "attribute_type",
