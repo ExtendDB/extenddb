@@ -466,7 +466,11 @@ fn an_edited_token_is_invalid_and_an_earlier_releases_token_is_expired() {
         ),
         // The last byte of the random value with its lowest bit flipped:
         // base64 of the same length that fails only the checksum.
-        ("a byte of the third segment changed", flip_last_random_byte(third), "Invalid"),
+        (
+            "a byte of the third segment changed",
+            flip_last_random_byte(third),
+            "Invalid",
+        ),
         ("four segments", format!("{token}|x"), "Invalid"),
         // The service drops trailing empty segments and reads the version as
         // an integer (measured 2026-12-16).
@@ -521,9 +525,11 @@ fn a_token_without_a_stream_arn_gets_the_answer_the_authorization_layer_gives() 
     ] {
         let it = super::decode_shard_iterator(&token).expect("the token decodes");
         let expected = match super::classify_shard_iterator(&token) {
-            super::ShardIteratorClass::Expired(_) => super::DynamoDbError::ExpiredIteratorException(
-                super::SHARD_ITERATOR_EXPIRED_MESSAGE.to_owned(),
-            ),
+            super::ShardIteratorClass::Expired(_) => {
+                super::DynamoDbError::ExpiredIteratorException(
+                    super::SHARD_ITERATOR_EXPIRED_MESSAGE.to_owned(),
+                )
+            }
             super::ShardIteratorClass::Invalid => {
                 super::DynamoDbError::ValidationException("Invalid ShardIterator".to_owned())
             }

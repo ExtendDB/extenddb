@@ -355,16 +355,26 @@ mod tests {
             STREAM.replace(A, OTHER),
             STREAM.replace("us-east-1", "us-west-2"),
             STREAM.replace(":dynamodb:", ":DYNAMODB:"),
-            STREAM.split("/stream/").next().unwrap_or_default().to_owned(),
+            STREAM
+                .split("/stream/")
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
         ] {
             assert!(
-                matches!(getrecords_resource(&earlier(&arn), R, A), GetRecordsResource::Invalid),
+                matches!(
+                    getrecords_resource(&earlier(&arn), R, A),
+                    GetRecordsResource::Invalid
+                ),
                 "{arn}"
             );
         }
         for arn in [STREAM, ""] {
             assert!(
-                matches!(getrecords_resource(&earlier(arn), R, A), GetRecordsResource::Expired),
+                matches!(
+                    getrecords_resource(&earlier(arn), R, A),
+                    GetRecordsResource::Expired
+                ),
                 "{arn:?}"
             );
         }

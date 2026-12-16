@@ -508,7 +508,9 @@ pub(crate) fn getrecords_resource(
                 sub: Some(Sub::Stream(_)),
                 ..
             },
-        ) if stream_arn_in_scope(arn, region, account_id) => Some(canonical(region, account_id, &rid)),
+        ) if stream_arn_in_scope(arn, region, account_id) => {
+            Some(canonical(region, account_id, &rid))
+        }
         _ => None,
     };
     match extenddb_engine::classify_shard_iterator(token) {

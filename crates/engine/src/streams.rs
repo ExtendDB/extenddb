@@ -430,7 +430,7 @@ pub struct ShardIterator {
     pub created_at: Option<u64>,
     pub stream_arn: Option<String>,
     /// The non-empty stream ARN field of a token an earlier release issued.
-    pub earlier_stream_arn: Option<String>,
+    earlier_stream_arn: Option<String>,
 }
 
 /// The longest `ShardIterator` the service accepts, in characters.

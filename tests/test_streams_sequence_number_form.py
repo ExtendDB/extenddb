@@ -348,7 +348,7 @@ READ = None
 # us-east-1, each request sent twice: the rows up to "version 2" on
 # 2026-12-16, except the row of Limit 1001, on 2026-12-10; the three rows of
 # the third segment cut, replaced by A or sent alone on 2026-11-20 and
-# 2026-11-21; the rows after them on 2026-12-16 and 2026-12-17.
+# 2026-11-21; the rows after them on 2026-12-16.
 EDITED = {
     "last character replaced": (
         10,
