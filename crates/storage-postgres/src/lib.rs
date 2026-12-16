@@ -757,7 +757,6 @@ impl PostgresEngine {
     /// Both are read live, for the same reason the batch delay is. Held inside
     /// the detached build task rather than in the request path, because the
     /// phase is only observable to a client after `UpdateTable` has returned.
-    /// The SQLite backend holds the same phase.
     pub(crate) async fn vector_allocation_phase_delay(&self) -> std::time::Duration {
         let lever: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = $1")
             .bind(extenddb_core::settings_keys::VECTOR_ALLOCATION_PHASE_DELAY_MS)
