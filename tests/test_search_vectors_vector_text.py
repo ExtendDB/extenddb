@@ -8,6 +8,7 @@ the vector attribute in ``ProjectionExpression`` returns each component as
 the shortest decimal that reads back as the same float. The text is plain,
 with at least one fraction digit, when the decimal exponent of those digits
 is between -6 and 12. Otherwise it is scientific, with no ``+`` and no ``.0``.
+When two shortest decimals are equally near the float, the last digit is even.
 
 Measured against the live service in us-east-1 on 2026-12-16, each search
 twice with the same answer, from an index that projects ``ALL`` and one that
@@ -41,6 +42,8 @@ ROWS = [
     ("x2", ("1.4e-45", "1.2345679", "1E+2", "-0"), ("1e-45", "1.2345679", "100.0", "0.0")),
     ("x3", ("2.5E+13", "1.5E-3", "-7.25e-8", "123456.79"), ("2.5e13", "0.0015", "-7.25e-8", "123456.79")),
     ("u1", ("-1e-46", "1e-46", "-1e-50", "1"), ("-0.0", "0.0", "-0.0", "1.0")),
+    ("t1", ("0.000244140625", "2097152.25", "2097153.25", "-0.000244140625"), ("0.00024414062", "2097152.2", "2097153.2", "-0.00024414062")),  # account-ids: not an account ID
+    ("t2", ("-2097152.25", "2097154.25", "-2097153.25", "1"), ("-2097152.2", "2097154.2", "-2097153.2", "1.0")),
 ]
 INDEXES = ("all", "keys-only")
 

@@ -86,6 +86,8 @@ serde = { version = "1", features = ["derive"] }
 # 1.0.129 added `Value::sort_all_objects`, which the transaction token hash
 # calls.
 serde_json = "1.0.129"
+# The text SearchVectors returns for each component of a vector.
+ryu = "1"
 toml = "0.8"
 
 # Error handling

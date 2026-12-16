@@ -161,31 +161,20 @@ pub fn vector_attribute(components: &[f32]) -> AttributeValue {
     )
 }
 
-/// Canonical `N` text for one stored component: the shortest decimal that reads
-/// back as the same `f32`, which `Display` and `LowerExp` both print.
+/// Canonical `N` text for one stored component: Ryu's text for an `f32`, the
+/// shortest decimal that reads back as the same value.
 ///
 /// Measured against the live service on 2026-12-16 (us-east-1). When those digits
 /// put the decimal exponent between -6 and 12, the text is plain with at least one
 /// fraction digit (`0.000001`, `1.0`, `9999999000000.0`). Otherwise it is
 /// scientific, with no `+` and no `.0` (`9.999999e-7`, `1e13`, `3.4028235e38`,
-/// `1e-45`). A negative zero, which a component such as `-1e-46` narrows to, reads
-/// back as `-0.0`. A written `-0` is normalised to `0` before it is indexed, so it
-/// reads back as `0.0`.
+/// `1e-45`). When two shortest decimals are equally near the stored value, the
+/// last digit is even: `2097152.25` reads back as `2097152.2`, where `Display`
+/// prints `2097152.3`. A negative zero, which a component such as `-1e-46` narrows
+/// to, reads back as `-0.0`. A written `-0` is normalised to `0` before it is
+/// indexed, so it reads back as `0.0`.
 fn format_component(value: f32) -> String {
-    let scientific = format!("{value:e}");
-    let exponent = scientific
-        .rsplit_once('e')
-        .and_then(|(_, exponent)| exponent.parse::<i32>().ok());
-    if matches!(exponent, Some(-6..=12)) {
-        let plain = value.to_string();
-        if plain.contains('.') {
-            plain
-        } else {
-            plain + ".0"
-        }
-    } else {
-        scientific
-    }
+    ryu::Buffer::new().format_finite(value).to_owned()
 }
 
 /// The L2 norm of a vector, precomputed at write time.
@@ -772,6 +761,13 @@ mod tests {
         ("-1e-46", "-0.0"),
         ("1e-46", "0.0"),
         ("-1e-50", "-0.0"),
+        ("0.000244140625", "0.00024414062"), // account-ids: not an account ID
+        ("2097152.25", "2097152.2"),
+        ("2097153.25", "2097153.2"),
+        ("-0.000244140625", "-0.00024414062"), // account-ids: not an account ID
+        ("-2097152.25", "-2097152.2"),
+        ("2097154.25", "2097154.2"),
+        ("-2097153.25", "-2097153.2"),
     ];
 
     /// The written text goes through the request's own number normalisation first,
