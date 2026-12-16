@@ -216,7 +216,14 @@ impl PolicySession for CassandraSession {
             "{kind:?} statement: {}",
             shape_error(kind, &query).unwrap_or_default()
         );
-        async move { self.query_with_params(query, params(kind, values)).await }
+        async move {
+            if kind.is_read()
+                && let Some(error) = crate::test_hooks::read_timeout(&query)
+            {
+                return Err(error);
+            }
+            self.query_with_params(query, params(kind, values)).await
+        }
     }
 
     fn run_paged<Q: AsRef<str>>(
@@ -462,37 +469,42 @@ pub trait FromDbError: Sized {
 
     /// The error, with the text `msg`, of a statement of `kind` that failed
     /// with `error`: [`FromDbError::unavailable`] for a read that the
-    /// coordinator refused (Unavailable, or IsBootstrapping) or that no node
-    /// took ([`NO_NODES`]), [`FromDbError::db_error`] otherwise. ExtendDB
-    /// marks no statement idempotent, so the driver's default retry policy
-    /// sends a statement to the next node only after these two refusals. It
-    /// resends a read that timed out to the same node once, when enough
-    /// replicas answered. A timeout does not prove that no replica ran the
-    /// statement.
+    /// coordinator refused (Unavailable, or IsBootstrapping), that no node
+    /// took ([`NO_NODES`]) or that timed out (ReadTimeout, #1624), and
+    /// [`FromDbError::db_error`] otherwise. ExtendDB marks no statement
+    /// idempotent, so the driver's default retry policy sends a statement to
+    /// the next node only after the two refusals. It resends a read that
+    /// timed out to the same node once, when enough replicas answered. A
+    /// replica can have run a read that timed out, but the read wrote
+    /// nothing, so the request can be sent again. A read that a replica
+    /// failed (ReadFailure, such as a read past too many deleted rows) fails
+    /// again when it is sent again, and keeps [`FromDbError::db_error`].
     ///
     /// Writes keep [`FromDbError::db_error`]: Cassandra 4.1 checks the live
     /// replicas again for the commit of a lightweight transaction, after a
     /// quorum accepted the proposal, and the next Paxos round on the
     /// partition then commits that proposal. A read at `LOCAL_SERIAL` can
     /// commit another client's proposal that way and then fail with
-    /// Unavailable, but the request that sent the read has written nothing.
-    /// A caller that has already written in the same request maps the error
-    /// with `written`.
+    /// Unavailable or time out, but the request that sent the read has
+    /// written nothing. A caller that has already written in the same
+    /// request maps the error with `written`.
     fn from_driver(msg: String, kind: Stmt, error: &cdrs_tokio::error::Error) -> Self {
         use cdrs_tokio::error::Error;
         use cdrs_tokio::frame::message_error::ErrorType;
 
-        let not_run = match error {
+        let retryable = match error {
             Error::Server { body, .. } => {
                 matches!(
                     body.ty,
-                    ErrorType::Unavailable(_) | ErrorType::IsBootstrapping
+                    ErrorType::Unavailable(_)
+                        | ErrorType::IsBootstrapping
+                        | ErrorType::ReadTimeout(_)
                 )
             }
             Error::General(text) => text == NO_NODES,
             _ => false,
         };
-        if kind.is_read() && not_run {
+        if kind.is_read() && retryable {
             Self::unavailable(msg)
         } else {
             Self::db_error(msg)
@@ -1113,10 +1125,12 @@ mod tests {
     /// A node that is bootstrapping refuses a read before it contacts a
     /// replica. A one-node cluster cannot produce that error. On one node,
     /// cdrs-tokio 9.1.0 returns the Unavailable error itself, where 9.0.2
-    /// returned [`super::NO_NODES`].
+    /// returned [`super::NO_NODES`]. A read that timed out is transient too
+    /// (#1624). A read that a replica failed is not, and no write is.
     #[test]
-    fn only_a_read_that_no_replica_ran_is_transient() {
+    fn only_a_read_that_no_replica_ran_or_that_timed_out_is_transient() {
         use super::FromDbError as _;
+        use crate::test_hooks::read_error;
         use cdrs_tokio::consistency::Consistency;
         use cdrs_tokio::error::Error;
         use cdrs_tokio::frame::message_error::{ErrorBody, ErrorType, UnavailableError};
@@ -1144,6 +1158,10 @@ mod tests {
             (Stmt::Write, refused(ErrorType::IsBootstrapping), false),
             (Stmt::Read, no_nodes(), true),
             (Stmt::Write, no_nodes(), false),
+            (Stmt::Read, read_error(0x1200), true),
+            (Stmt::SerialRead, read_error(0x1200), true),
+            (Stmt::Lwt, read_error(0x1200), false),
+            (Stmt::Read, read_error(0x1300), false),
             (
                 Stmt::Read,
                 Error::General("No active connections".to_owned()),

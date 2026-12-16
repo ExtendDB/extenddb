@@ -206,9 +206,6 @@ pub(super) async fn rows_of(
     values: Vec<Value>,
     context: &'static str,
 ) -> Result<Vec<Row>, (&'static str, CdrsError)> {
-    if let Some(error) = crate::test_hooks::read_timeout(query) {
-        return Err((context, error));
-    }
     let result = session
         .run(Stmt::Read, query, QueryValues::SimpleValues(values))
         .await
@@ -283,9 +280,6 @@ pub(super) async fn scan_rows(
 /// is lowered to it, so the reads after it do not grow back past it.
 /// `*timeouts` counts the reads of the call that timed out; only the first
 /// of them logs a warning, because a call can time out once at each size.
-/// A read that still times out at one row is `StorageError::Transient`,
-/// which the engine answers with 503: the read wrote nothing, and the same
-/// read answers once the node is less loaded.
 pub(super) async fn read_halving<F, Fut>(
     limit: &mut usize,
     ceiling: &mut usize,
@@ -325,16 +319,7 @@ where
                 *limit /= 2;
                 *ceiling = *limit;
             }
-            Err((context, error)) => {
-                let timed_out = matches!(
-                    &error,
-                    CdrsError::Server { body, .. } if matches!(body.ty, ErrorType::ReadTimeout(_))
-                );
-                return Err(match read_failed(context, &error) {
-                    StorageError::Internal(text) if timed_out => StorageError::Transient(text),
-                    other => other,
-                });
-            }
+            Err((context, error)) => return Err(read_failed(context, &error)),
         }
     }
 }

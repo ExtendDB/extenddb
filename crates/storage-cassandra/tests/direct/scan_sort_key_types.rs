@@ -288,6 +288,7 @@ async fn test_scan_after_items_past_partitions_with_many_deleted_rows() {
     for (limit, n, key_of, want_reads) in [(128, 5, None, 5), (3, 3, Some(2), 2)] {
         extenddb_storage_cassandra::test_hooks::time_out_reads(
             &crate::helpers::data_table(&engine, &table),
+            0,
             1,
         );
         let before = range_reads(&engine, &table).await;
