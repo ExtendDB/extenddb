@@ -1,7 +1,7 @@
 -- Copyright 2026 ExtendDB contributors
 -- SPDX-License-Identifier: Apache-2.0
 --
--- Migration 14, transaction_tokens, Cassandra catalog keyspace: the
+-- Migration 15, transaction_tokens, Cassandra catalog keyspace: the
 -- ClientRequestToken rows of TransactWriteItems, one partition per account
 -- and token (#1718). idempotency_tokens_by_account keeps every token of an
 -- account in one partition, where the lightweight transactions of different

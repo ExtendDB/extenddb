@@ -18,7 +18,7 @@ use crate::partiql::lexer::TokenKind;
 use crate::types::AttributeValue;
 
 /// The functions a WHERE condition recognizes.
-const CONDITION_FUNCTIONS: [&str; 6] = [
+pub(super) const CONDITION_FUNCTIONS: [&str; 6] = [
     "attribute_exists",
     "attribute_not_exists",
     "attribute_type",
@@ -65,6 +65,7 @@ impl Parser {
             set_members: clauses.set_members,
             where_clause,
             returning,
+            operator_count_refused: false,
         })
     }
 
@@ -111,6 +112,7 @@ impl Parser {
             let action = self.set_members_call(path, op)?;
             clauses.set_members.push(action);
         } else {
+            self.value_start = self.value_operators;
             let value = self.operand()?;
             self.note_set_number(&value);
             // An IS test as the value parses and is refused (measured

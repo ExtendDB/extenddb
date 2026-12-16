@@ -101,10 +101,11 @@ pub enum StorageError {
     /// and the worker dropped claimed rows on transient errors.
     ///
     /// The MongoDB backend also returns it for a single-item write that could
-    /// not commit in its 50 attempts; the message names the operation, the
-    /// attempt count and the last error that ended an attempt. The engine logs
-    /// the message and answers HTTP 503 `ServiceUnavailable`, which the SDKs
-    /// retry.
+    /// not commit in 1,000 attempts or within its 10 s contention deadline. The
+    /// message names the operation, the bound that ended the retries (the
+    /// attempts or the seconds) and the last error that ended an attempt. The
+    /// engine logs the message and answers HTTP 503 `ServiceUnavailable`, which
+    /// the SDKs retry.
     #[error("{0}")]
     Transient(String),
     /// The backend discarded a consistent snapshot before the reader drained
@@ -122,4 +123,16 @@ pub enum StorageError {
     Unsupported(String),
     #[error("Internal error: {0}")]
     Internal(String),
+}
+
+/// The error of a request that has already written: `Transient` becomes
+/// `Internal`, because the request can have applied. BatchWriteItem reports a
+/// `Transient` request in UnprocessedItems (`is_deferrable`) as not applied,
+/// and the engine answers 503.
+#[must_use]
+pub fn written(error: StorageError) -> StorageError {
+    match error {
+        StorageError::Transient(text) => StorageError::Internal(text),
+        other => other,
+    }
 }

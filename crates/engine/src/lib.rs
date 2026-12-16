@@ -49,6 +49,7 @@ mod describe_endpoints;
 mod describe_limits;
 mod describe_table;
 mod expected;
+pub use expected::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
 // The export file writer of `import_export`'s file I/O, which the WebAssembly
 // build does not compile.
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,13 +64,15 @@ mod import_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
 mod index_helpers;
+mod index_name_length;
+pub use index_name_length::{check_index_name_length, check_read_index_name};
 #[cfg(test)]
 mod index_read_stale_key_info_tests;
 mod int32_member;
 mod item_authorizer;
-mod java_hash_order;
 mod legacy_filter;
 mod list_tables;
+mod nested_enums;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
@@ -88,6 +91,10 @@ mod query;
 mod query_key_size_tests;
 pub mod query_key_values;
 mod read_helpers;
+// The tests use the backup module's storage double, which compiles only
+// with the `backup` feature.
+#[cfg(all(test, feature = "backup", not(target_arch = "wasm32")))]
+mod read_options_tests;
 mod request_limits;
 mod scan;
 mod search_vectors;
@@ -97,6 +104,7 @@ mod start_key;
 pub mod stream_capture;
 mod streams;
 mod streams_iterator_params;
+mod streams_sequence_number;
 mod table_lifecycle;
 mod table_limits;
 mod tagging;
@@ -422,15 +430,20 @@ pub(crate) fn enum_clauses(body: &serde_json::Value, fields: &[EnumField<'_>]) -
         {
             errors.push(match field.clause {
                 EnumClause::Named(api_name) => format!(
-                    "Value '{s}' at '{api_name}' failed to satisfy constraint: \
-                         Member must satisfy enum value set: [{}]",
-                    field.valid.join(", ")
+                    "Value '{s}' at '{api_name}' failed to satisfy constraint: {}",
+                    enum_constraint(field.valid)
                 ),
                 EnumClause::Bare(clause) => clause.to_owned(),
             });
         }
     }
     errors
+}
+
+/// The constraint a value outside the enum `valid` fails, as the service
+/// words it.
+pub(crate) fn enum_constraint(valid: &[&str]) -> String {
+    format!("Member must satisfy enum value set: [{}]", valid.join(", "))
 }
 
 /// Validate the `ReturnValues` field for `PutItem` / `DeleteItem`, which accept

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The `ClientRequestToken` rows of `TransactWriteItems`, in the catalog
-//! keyspace's `transaction_tokens` (migration 14), one partition per account
+//! keyspace's `transaction_tokens` (migration 15), one partition per account
 //! and token.
 //!
 //! A row records the send that holds its token:
@@ -19,7 +19,7 @@
 //! * `state = 'COMMITTED'`: the transaction committed. Written without a TTL.
 //!
 //! A row of `idempotency_tokens_by_account`, where 1.1.0 and earlier kept
-//! their tokens, is read as a committed token. Migration 14 is breaking, so
+//! their tokens, is read as a committed token. Migration 15 is breaking, so
 //! no 1.1.0 server writes that table beside this version.
 //!
 //! A send writes its ledger entry, then reserves the token, marks the row

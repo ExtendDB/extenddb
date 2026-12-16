@@ -47,7 +47,7 @@ struct Schema {
 /// catalog migrations V001 to V005 of 0.1.14 and earlier, apart from
 /// `continuous_backups` and `metrics`, which migrations 5 and 10 drop (see [`DROPPED`]), and with
 /// `account_metrics`, which migration 10 creates in place of `metrics`, and
-/// `transaction_tokens`, which migration 14 creates. The
+/// `transaction_tokens`, which migration 15 creates. The
 /// runner's ledger and the serving registrations are in neither list.
 const CATALOG: Schema = Schema {
     tables: &[
@@ -136,7 +136,7 @@ async fn pooled_session() -> Arc<CassandraSession> {
         .build()
         .await
         .expect("pooled session");
-    Arc::new(session)
+    Arc::new(CassandraSession::Tcp(session))
 }
 
 async fn create_keyspaces(session: &Arc<CassandraSession>, keyspaces: &[String]) {
@@ -157,8 +157,8 @@ async fn create_keyspaces(session: &Arc<CassandraSession>, keyspaces: &[String])
 }
 
 /// Drops `keyspaces` now. Each migrated keyspace holds 13 to 26 tables, so
-/// leaving them for the harness's queued drops would grow the node's schema
-/// by hundreds of tables per run.
+/// keeping every round's keyspaces until the test ends would grow the node's
+/// schema by hundreds of tables.
 async fn drop_keyspaces(session: &Arc<CassandraSession>, keyspaces: &[String]) {
     for keyspace in keyspaces {
         session

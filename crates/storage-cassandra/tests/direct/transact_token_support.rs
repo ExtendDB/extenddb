@@ -14,7 +14,9 @@ use extenddb_core::types::{
     AttributeValue, Item, ReturnValuesOnConditionCheckFailure, TableKeyInfo,
 };
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{DataEngine, IdempotencyKey, TransactWriteImages, TransactWriteOp};
+use extenddb_storage::{
+    DataEngine, IdempotencyKey, ReadOptions, TransactWriteImages, TransactWriteOp,
+};
 use extenddb_storage_cassandra::CassandraEngine;
 use extenddb_storage_cassandra::data::transaction_ledger::LedgerEntry;
 use extenddb_storage_cassandra::test_hooks::Pause;
@@ -181,7 +183,7 @@ impl Send {
 
 pub async fn exists(engine: &CassandraEngine, key_info: &TableKeyInfo, id: &str) -> bool {
     engine
-        .get_item(key_info, &item(id))
+        .get_item(key_info, &item(id), ReadOptions::new(true))
         .await
         .expect("get_item")
         .is_some()
@@ -194,7 +196,7 @@ pub async fn counter(
     id: &str,
 ) -> Option<String> {
     engine
-        .get_item(key_info, &item(id))
+        .get_item(key_info, &item(id), ReadOptions::new(true))
         .await
         .expect("get_item")
         .and_then(|item| match item.get("c") {

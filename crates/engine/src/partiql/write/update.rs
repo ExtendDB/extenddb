@@ -159,7 +159,8 @@ fn request_actions(
 }
 
 /// Refuse an action that gives a secondary index key of the table a value
-/// of the wrong type as a literal operand, as `UpdateItem` does.
+/// of the wrong type through an operand whose type the statement fixes (a
+/// literal, `list_append`, arithmetic), as `UpdateItem` does.
 fn check_index_keys(
     actions: &[UpdateAction],
     key_info: &TableKeyInfo,

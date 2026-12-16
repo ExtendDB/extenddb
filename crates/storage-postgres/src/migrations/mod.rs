@@ -377,6 +377,10 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
                 ),
             ],
         },
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the PostgreSQL store reads the creation time of a user or role to the microsecond, \
+             as it stores it, so no aws:userid changes",
+        ),
         MigrationId::TransactionTokens => Migration::NotApplicable(
             "a PostgreSQL TransactWriteItems records its token inside the transaction that \
              writes its items, so no other send reads the token before that transaction ends",
@@ -411,6 +415,7 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::AttributeNameEscape
         | MigrationId::UniqueAccessKeyIds
         | MigrationId::EscapeControlChars
+        | MigrationId::PrincipalCreationSeconds
         | MigrationId::TransactionTokens => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }

@@ -10,7 +10,9 @@ use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    ExpressionMaps, PathElement, UpdateAction, collect_value_placeholders,
+    ExpressionMaps, PathElement, UpdateAction, collect_value_placeholders, expression_paths,
+    refuse_operand_path_into_index_key, refuse_write_path_into_key, update_operand_paths,
+    update_paths,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
@@ -19,8 +21,9 @@ use extenddb_core::types::{
     item_size_bytes,
 };
 use extenddb_core::validation::{
-    validate_attribute_values_nesting_depth, validate_expression_value_nesting_depth,
-    validate_key_not_empty,
+    index_key_refs, validate_attribute_values_nesting_depth,
+    validate_expression_value_nesting_depth, validate_index_key_literal_operands,
+    validate_index_keys, validate_key_not_empty,
 };
 use extenddb_storage::TransactWriteOp;
 use hmac::{Hmac, Mac};
@@ -296,6 +299,59 @@ impl PreparedOp {
             })
     }
 
+    /// The per-item cancellation reason for a path into a key attribute in
+    /// the item's expressions, or `None`. An `Update`'s update is checked
+    /// before its condition (measured 2026-12-12), and the function and
+    /// arithmetic operands of its update after the condition (measured
+    /// 2026-12-13).
+    fn key_path_reason(&self) -> Option<CancellationReason> {
+        let (condition, maps, actions) = match self {
+            Self::Put {
+                condition, maps, ..
+            }
+            | Self::Delete {
+                condition, maps, ..
+            } => (condition.as_ref(), maps, &[][..]),
+            Self::Update {
+                condition,
+                maps,
+                actions,
+                ..
+            } => (condition.as_ref(), maps, actions.as_slice()),
+            Self::ConditionCheck {
+                condition, maps, ..
+            } => (Some(condition), maps, &[][..]),
+        };
+        let key_info = self.key_info();
+        refuse_write_path_into_key(update_paths(actions), maps, key_info)
+            .and_then(|()| {
+                let paths = condition.into_iter().flat_map(expression_paths);
+                refuse_write_path_into_key(paths, maps, key_info)
+            })
+            .and_then(|()| {
+                refuse_operand_path_into_index_key(update_operand_paths(actions), maps, key_info)
+            })
+            .err()
+            .map(|e| CancellationReason::validation_error(e.to_string()))
+    }
+
+    /// Whether this item supplies a secondary index key that the storage
+    /// layer refuses: a `Put` item's index key attribute of the wrong type or
+    /// empty, or an `Update`'s literal operand of the wrong type for an index
+    /// key.
+    fn supplies_bad_index_key(&self) -> bool {
+        let key_info = self.key_info();
+        let indexes = index_key_refs(key_info);
+        let definitions = &key_info.attribute_definitions;
+        match self {
+            Self::Put { item, .. } => validate_index_keys(item, &indexes, definitions).is_err(),
+            Self::Update { actions, maps, .. } => {
+                validate_index_key_literal_operands(actions, &indexes, definitions, maps).is_err()
+            }
+            Self::Delete { .. } | Self::ConditionCheck { .. } => false,
+        }
+    }
+
     /// An empty string or binary key value, as the top-level
     /// `ValidationException` the service answers.
     fn validate_key_value_not_empty(&self) -> Result<(), DynamoDbError> {
@@ -314,18 +370,35 @@ impl PreparedOp {
 ///
 /// One item after another, the first failing item decides. Inside an item the
 /// order is the service's (measured): a key that does not fit the schema, then
-/// a key attribute named in an `Update`, both returned as the cancellation
-/// reasons of the transaction (the failing item's reason, `None` for every
-/// other item), then an empty key value, returned as a top-level
-/// `ValidationException`.
+/// a key attribute named in an `Update`, then a path into a key attribute,
+/// each returned as the cancellation reasons of the transaction (the failing
+/// item's reason, `None` for every other item), then an empty key value,
+/// returned as a top-level `ValidationException`. An index key that an item
+/// supplies with the wrong type, or a vector or search schema fault of the
+/// item, comes before the paths of every later item, and an `Update`'s before
+/// its own paths. A `Put` reports its own paths first. A later pass reports
+/// these faults, so the pass checks no path of a later item (measured
+/// 2026-12-12 and 2026-12-13).
 pub(crate) fn key_pass_failure(
     prepared: &[PreparedOp],
     limits: &LimitsConfig,
 ) -> Result<Option<Vec<CancellationReason>>, DynamoDbError> {
+    let mut check_paths = true;
     for (index, op) in prepared.iter().enumerate() {
+        let bad_index_key = check_paths && op.supplies_bad_index_key();
+        let bad_vector =
+            check_paths && crate::transact_write_items::vector_write_check(op).is_err();
+        let path_reason = || {
+            let own_fault_first =
+                (bad_index_key || bad_vector) && matches!(op, PreparedOp::Update { .. });
+            (check_paths && !own_fault_first)
+                .then(|| op.key_path_reason())
+                .flatten()
+        };
         if let Some(reason) = op
             .key_schema_reason(limits)
             .or_else(|| op.key_update_reason())
+            .or_else(path_reason)
         {
             return Ok(Some(
                 (0..prepared.len())
@@ -340,6 +413,7 @@ pub(crate) fn key_pass_failure(
             ));
         }
         op.validate_key_value_not_empty()?;
+        check_paths &= !(bad_index_key || bad_vector);
     }
     Ok(None)
 }
@@ -487,9 +561,20 @@ pub(crate) fn compute_fingerprint(
     return_item_collection_metrics: ReturnItemCollectionMetrics,
 ) -> String {
     let items = body.get("TransactItems").unwrap_or(&Value::Null);
+    // The service replays a retry that writes the members of an object in
+    // another order (measured 2026-11-10 for an item's attributes and
+    // 2026-11-16 for a Put's members), so the hash covers a copy with the
+    // members of every object sorted by name. Those are the bytes that a
+    // build without serde_json's `preserve_order` feature hashed before every
+    // build kept the client's order, so its stored tokens still match. A
+    // build with the feature (MongoDB, or the whole workspace) hashed the
+    // client's order: its token for a request whose members were not in name
+    // order no longer matches.
+    let mut sorted = items.clone();
+    sorted.sort_all_objects();
     // serde_json::to_string on a Value is infallible — all Value variants
     // are representable as JSON. Using unwrap_or_default as a defensive fallback.
-    let json = serde_json::to_string(items).unwrap_or_default();
+    let json = serde_json::to_string(&sorted).unwrap_or_default();
     // HMAC-SHA256 accepts any key length — new_from_slice cannot fail.
     // `InvalidLength` is impossible for HMAC per RFC 2104 (oversized keys are hashed).
     #[allow(clippy::expect_used)]
@@ -547,6 +632,36 @@ pub(crate) fn validate_no_key_updates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each row's fingerprint under token "tok-1" is the one a build without
+    /// serde_json's `preserve_order` feature stored before every build kept
+    /// the client's member order: it hashed the items with the members of
+    /// every object sorted by name. A retry that writes the members in another
+    /// order, at either level, gets the same fingerprint.
+    #[test]
+    fn fingerprint_hashes_the_members_sorted_by_name() {
+        for (body, stored) in [
+            (
+                r#"{"TransactItems":[{"Put":{"Item":{"pk":{"S":"a"}},"TableName":"t"}}]}"#,
+                "ef18f4e7c37d6b12",
+            ),
+            (
+                r#"{"TransactItems":[{"Put":{"TableName":"t","Item":{"pk":{"S":"a"}}}}]}"#,
+                "ef18f4e7c37d6b12",
+            ),
+            (
+                r#"{"TransactItems":[{"Put":{"Item":{"a":{"N":"1"},"pk":{"S":"k"}},"TableName":"t"}}]}"#,
+                "89c79e090f17b7af",
+            ),
+            (
+                r#"{"TransactItems":[{"Put":{"TableName":"t","Item":{"pk":{"S":"k"},"a":{"N":"1"}}}}]}"#,
+                "89c79e090f17b7af",
+            ),
+        ] {
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(fp(&body, "tok-1"), stored, "{body}");
+        }
+    }
 
     #[test]
     fn validate_token_valid() {

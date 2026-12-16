@@ -15,6 +15,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
+use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare};
 use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -24,7 +25,7 @@ use crate::response::{
 };
 use crate::throttle_helpers::{
     classify_data_operation, extract_partition_value, table_description_to_throughput,
-    update_throttle_buckets,
+    throttle_error, update_throttle_buckets,
 };
 
 /// Main Virtual `DynamoDB` request handler.
@@ -128,6 +129,17 @@ pub(crate) async fn handle_request(
         return error_response(&e, &request_id);
     }
 
+    // A request signed in the Authorization header that also carries the
+    // X-Amz-Algorithm query parameter is refused here, after the checks above
+    // and before the header is verified (measured 2026-12-12, see
+    // extenddb_auth::sigv4::presigned_query).
+    if let Err(e) = extenddb_auth::sigv4::presigned_query::refuse_header_with_presigned_query(
+        uri.query(),
+        &headers,
+    ) {
+        return error_response(&e, &request_id);
+    }
+
     // --- Auth segment ---
     let auth_start = std::time::Instant::now();
     let identity = match state.auth.authenticate(&headers, &body).await {
@@ -177,13 +189,21 @@ pub(crate) async fn handle_request(
     // that lacks a required member, which the service names before it refuses
     // a name. Otherwise a table name outside its pattern answers first, from
     // `authorize_request`, and no length check applies to the table name here
-    // (#1462). The checked request goes to the engine at dispatch, so the
+    // (#1462). An `IndexName` of fewer than 3 or more than 255 characters
+    // answers ahead of that pattern check, as the gate passes it on to these
+    // checks. The checked request goes to the engine at dispatch, so the
     // checks run once. A failure is recorded in the request metrics as an
     // engine error is: the error, the request count and the latency segments,
     // the checks' time as the dispatch segment.
     let mut checked_search = None;
     if operation == "SearchVectors"
-        && (crate::table_name_gate::check_table_name_chars(&operation, &input, &account_id).is_ok()
+        && (crate::table_name_gate::check_table_name_chars(
+            &operation,
+            &input,
+            &account_id,
+            &state.region,
+        )
+        .is_ok()
             || extenddb_engine::search_vectors_lacks_required_member(&input))
     {
         let check_start = std::time::Instant::now();
@@ -323,8 +343,17 @@ pub(crate) async fn handle_request(
             .and_then(|tn| ctx.authorized_key_info.get(tn))
             .and_then(Option::as_ref),
     );
+    // A name the table name rules refuse (length or pattern), and the ARN of
+    // a table in another Region, are not throttled: the engine answers them
+    // as it does with capacity left. The service refuses such a name before
+    // any throttle (measured 2026-11-25 with GetItem and PutItem on `ab`, an
+    // empty name, 256 characters and the ARN of a table in another Region).
+    // The ARN of a table in this account and Region is checked by the name it
+    // carries, and a throttle refusal names that table.
     if let Some(ref tn) = table_name
         && (is_read_op || is_write_op)
+        && let name = crate::authz_resource::key_lookup_name(tn, &state.region, &ctx.account_id)
+        && extenddb_core::validation::validate_table_name(&name, &state.limits).is_ok()
     {
         if !state.throttle.is_registered(&ctx.account_id, tn)
             && let Ok(desc) = ctx
@@ -350,8 +379,12 @@ pub(crate) async fn handle_request(
             is_write_op,
             partition_value.as_deref(),
         );
-        if result != extenddb_core::throttle::ThrottleResult::Allowed {
-            let metric = if result == extenddb_core::throttle::ThrottleResult::ThrottledRead {
+        if let Some(cause) = result.cause() {
+            let throttled_read = matches!(
+                result,
+                extenddb_core::throttle::ThrottleResult::ThrottledRead(_)
+            );
+            let metric = if throttled_read {
                 extenddb_core::metrics::MetricName::ReadThrottleEvents
             } else {
                 extenddb_core::metrics::MetricName::WriteThrottleEvents
@@ -372,19 +405,23 @@ pub(crate) async fn handle_request(
                 None,
                 Some(&operation),
             );
+            // The service names the throttled resource and the limit on a
+            // throttle: one reason with the table ARN, the same string
+            // DescribeTable returns as TableArn. The error class, the message
+            // and the limit follow the bucket that refused and the table's
+            // billing mode.
+            let table_arn =
+                extenddb_storage::util::table_arn(&state.region, &ctx.account_id, &name);
             return error_response(
-                &DynamoDbError::ProvisionedThroughputExceededException(
-                    "The level of configured provisioned throughput for the table \
-                         was exceeded. Consider increasing your provisioning level \
-                         with the UpdateTable API."
-                        .to_owned(),
-                ),
+                &throttle_error(cause, throttled_read, &table_arn),
                 &request_id,
             );
         }
     }
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
+
+    let bare_nesting = expected_nesting_is_bare(&operation, depth, &input);
 
     // --- Dispatch segment ---
     let dispatch_start = std::time::Instant::now();
@@ -415,6 +452,9 @@ pub(crate) async fn handle_request(
             }
             Err(e) => Err(e),
         };
+    }
+    if bare_nesting {
+        dispatch_result = dispatch_result.map_err(bare_nesting_text);
     }
     #[allow(clippy::cast_precision_loss)]
     let dispatch_us = dispatch_start.elapsed().as_micros() as f64;
@@ -569,3 +609,12 @@ pub(crate) async fn handle_request(
 
     response
 }
+
+mod expected_nesting;
+
+#[cfg(test)]
+mod throttle_wire_tests;
+
+#[cfg(test)]
+#[path = "handler_member_order_tests.rs"]
+mod member_order_tests;

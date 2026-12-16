@@ -27,10 +27,13 @@ mod cql;
 mod guarded;
 mod locks;
 // Frozen once released: neither rustfmt nor a later clippy lint may require
-// an edit that changes its checksum.
+// an edit that changes their checksums.
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
 mod m0006_backup_catalog_index;
+#[rustfmt::skip]
+#[allow(clippy::all, deprecated)]
+mod m0014_principal_creation_seconds;
 pub mod postcheck;
 mod registrar;
 mod registrations;
@@ -55,8 +58,8 @@ pub use commands::CassandraCatalogMigrations;
 pub(crate) use commands::lease_of;
 pub use connect::Deployment;
 pub(crate) use connect::{
-    LOCKED_DDL_TIMEOUT, REQUEST_TIMEOUT, alter_steps, cluster_datacenters, is_account_keyspace,
-    is_deployment_keyspace, replication_differs, tables_of,
+    LOCKED_DDL_TIMEOUT, REQUEST_TIMEOUT, UNLOCKED_DDL_TIMEOUT, alter_steps, cluster_datacenters,
+    is_account_keyspace, is_deployment_keyspace, replication_differs, tables_of,
 };
 // Public for the integration tests only.
 #[cfg(any(test, feature = "test-util"))]
@@ -318,6 +321,20 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
             "Cassandra stores U+0000 in strings as written, so its stored form of strings does \
              not change",
         ),
+        // Breaking: an earlier release reads a creation time in whole
+        // seconds, so a user or role that this release creates would have
+        // another aws:userid on a server of that release. Not convergent: a
+        // second run would set to whole seconds the creation time of a user
+        // or role created since the first, and change its aws:userid.
+        MigrationId::PrincipalCreationSeconds => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: false,
+            bodies: vec![StoreBody::code(
+                StoreKind::Catalog,
+                &m0014_principal_creation_seconds::PrincipalCreationSeconds,
+                m0014_principal_creation_seconds::SOURCE,
+            )],
+        },
         // Breaking: a 1.1.0 server answers a token from
         // idempotency_tokens_by_account alone, so it must not serve beside a
         // server that records tokens in this table.
@@ -327,7 +344,7 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
             bodies: vec![file_body!(
                 StoreKind::Catalog,
                 "migrations/catalog",
-                "0014_transaction_tokens.cql"
+                "0015_transaction_tokens.cql"
             )],
         },
     }

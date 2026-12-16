@@ -4,8 +4,9 @@
 //! The catalog migrations against a live node: migration 1's definitions,
 //! the status of keyspaces that are not catalogs, the ledger, the migration
 //! lock's lease, the serving registration, CreateAccount's account
-//! migrations and the startup policy `serve` runs before it opens the
-//! catalog. Each test uses keyspaces of its own prefix and drops them.
+//! migrations, the startup policy `serve` runs before it opens the catalog,
+//! and CreateTable's schema changes on more than one node. Each test uses
+//! keyspaces of its own prefix and drops them.
 //! Skipped without a node unless `EXTENDDB_TEST_CASSANDRA=required`.
 //!
 //! With `EXTENDDB_BLESS_EXPECTED=1`,
@@ -22,6 +23,9 @@ mod lock;
 mod migrations_support;
 #[path = "migrations/startup.rs"]
 mod startup;
+
+#[path = "migrations/create_table.rs"]
+mod create_table;
 
 use std::sync::Arc;
 
@@ -1623,7 +1627,6 @@ async fn init_refuses_an_account_keyspace_at_simple_strategy_until_it_is_altered
     assert!(!admin.already_existed && !admin.from_env && admin.generated_password.is_some());
     assert_eq!(store.list_all_accounts().await.expect("list"), accounts);
     drop(drops);
-    helpers::flush_pending_drops(&session).await;
 }
 
 /// An `init` killed after its default account, before its admin user,
@@ -1769,7 +1772,6 @@ async fn init_finishes_a_catalog_stopped_before_its_admin_user() {
         "{refused}"
     );
     drop(drops);
-    helpers::flush_pending_drops(&session).await;
 }
 
 /// The stores that `CatalogMigrations::locked_stores` opens for the
