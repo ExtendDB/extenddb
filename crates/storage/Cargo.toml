@@ -22,9 +22,11 @@ homepage.workspace = true
 # behind), `key_conformance` (the encryption-key commands and startup cases),
 # `metrics_conformance` (the metrics store keeps accounts apart),
 # `session_data_conformance` (a role session's data is read by its access
-# key) and `update_window_conformance` (of capacity changes sent at the same
+# key), `update_window_conformance` (of capacity changes sent at the same
 # moment one applies, and a value equal to the stored one opens no UPDATING
-# window). Production code never enables it.
+# window) and `login_attempts_conformance` (a cleanup sweep deletes the login
+# attempt records past its age and keeps the others counted). Production code
+# never enables it.
 test-util = []
 # Compiles the `snapshot_conformance` check that each backend's tests run
 # against a real database. Production builds do not compile it.

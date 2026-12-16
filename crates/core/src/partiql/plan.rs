@@ -438,8 +438,7 @@ pub const SCALAR_KEY_REFUSAL: &str = "Key attributes must be scalars; list rando
 /// The refusal of a path into a key attribute among the conditions a write
 /// checks against its item, before the key's name (see
 /// [`condition_key_path`]).
-pub const CONDITION_KEY_REFUSAL: &str = "Key attributes must be scalars; list random access '[]' and map lookup '.' are \
-     not allowed: Key: ";
+pub use crate::expression::CONDITION_KEY_REFUSAL;
 
 /// The key attribute of a condition of a write's WHERE that tests a path
 /// into it against values alone: a comparison with a value on either side,
@@ -453,6 +452,19 @@ pub const CONDITION_KEY_REFUSAL: &str = "Key attributes must be scalars; list ra
 #[must_use]
 pub fn path_tested_against_values<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
     roles::value_test_of_path_into_key(expr, keys)
+}
+
+/// Whether a condition function other than `size` is an operand of the
+/// WHERE with a key attribute of the target as an argument. The service
+/// reads `begins_with` of the sort key there as the sort key condition, and
+/// returns other items than the BOOL of the call selects (measured
+/// 2026-12-13: with `pk = 'p'`, `b = begins_with(sk, 's2')` returns no item
+/// where an item with a false `b` does not begin with s2, and `b IN
+/// [begins_with(sk, 's2')]` refuses sk in the filter), so a SELECT with such
+/// a call keeps the refusal of a call as an operand.
+#[must_use]
+pub fn call_operand_names_key(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
+    roles::call_operand_names_key(expr, keys)
 }
 
 /// The key attribute the refusal of a path into a key attribute among a

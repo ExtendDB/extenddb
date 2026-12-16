@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::Projection;
+use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
 use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
+use extenddb_storage::ReadOptions;
 
 use crate::OperationContext;
 use crate::capacity_helpers;
@@ -68,7 +69,7 @@ pub async fn handle_batch_get_item(
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
     // Compiled projections are reused below; per-key schema check stays in the loop.
-    let mut table_projections: HashMap<String, Option<Projection>> = HashMap::new();
+    let mut table_projections: HashMap<String, (Option<Projection>, Vec<String>)> = HashMap::new();
     for (table_name, ka) in &input.request_items {
         extenddb_core::expression::validate_expression_param_usage(
             ka.expression_attribute_names.as_ref(),
@@ -148,7 +149,11 @@ pub async fn handle_batch_get_item(
             }
         }
 
-        table_projections.insert(table_name.clone(), projection);
+        let roots = match parsed_projection {
+            Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
+            None => Vec::new(),
+        };
+        table_projections.insert(table_name.clone(), (projection, roots));
     }
 
     // A number the service cannot read in a key is checked after every
@@ -182,23 +187,38 @@ pub async fn handle_batch_get_item(
     // different orders (measured 2026-10-24).
     let mut per_table_rcu: BTreeMap<String, f64> = BTreeMap::new();
 
-    for (table_name, ka) in &input.request_items {
+    // Every table is looked up before the path and key checks of any table
+    // (measured 2026-12-12: a path into a key attribute, or a key that does
+    // not match the schema, beside a table that does not exist answers
+    // ResourceNotFoundException).
+    let mut key_infos = Vec::with_capacity(input.request_items.len());
+    for table_name in input.request_items.keys() {
         let key_info = ctx
             .table_key_info_uncached(table_name)
             .await
             .map_err(storage_err_to_dynamo)?;
+        key_infos.push(key_info);
+    }
 
-        let projection = table_projections.get(table_name).and_then(Option::as_ref);
+    for ((table_name, ka), key_info) in input.request_items.iter().zip(&key_infos) {
+        let (projection, roots) = &table_projections[table_name];
+        let projection = projection.as_ref();
+        // A projection path into a key attribute comes ahead of the key
+        // checks (measured 2026-12-12).
+        refuse_read_path_into_key(roots, key_info, false)?;
+        // Each table carries its own ConsistentRead; one derivation serves both
+        // the read that reaches storage and the capacity it is charged.
+        let strongly_consistent = ka.consistent_read == Some(true);
+        let read_opts = ReadOptions::new(strongly_consistent);
 
         let mut table_items: Vec<Item> = Vec::new();
-        let strongly_consistent = ka.consistent_read == Some(true);
         for key in &ka.keys {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             validate_key_sizes(key, &key_info.key_schema, &ctx.limits)?;
 
             let item = ctx
                 .storage
-                .get_item(&key_info, key)
+                .get_item(key_info, key, read_opts)
                 .await
                 .map_err(storage_err_to_dynamo)?;
             // An absent key is charged the minimum read (0.5 eventually
