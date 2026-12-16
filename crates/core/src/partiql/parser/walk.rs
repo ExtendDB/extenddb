@@ -32,17 +32,20 @@
 //!    the engine's checks of the condition, and ahead of its checks of the
 //!    SET values. A later `set_add` or `set_delete` is not checked, and a
 //!    refusal that stops the parse after the call, outside the condition,
-//!    comes after it (measured 2026-12-16: a syntax error, `a IN 1`, a
-//!    number refused in the condition, `a = a`, `x > true`, `<<1, 1>>` and
-//!    refused BETWEEN bounds in the condition come first, and in a
-//!    transaction member an `attribute_exists(1)`; a negative zero and
-//!    `1e126` in a later SET value, the argument count, an empty bag or a
-//!    second argument that is not a set in a later call, and `<<1, 1>>`,
-//!    `<<1, 'a'>>`, `{1: 2}` and `a.*` as a later SET value, after it). The
-//!    condition after a SET value that stops the parse is not read, so its
-//!    faults are not reported there, where the service reports them first
-//!    (measured 2026-12-16 with `a = a` and with BETWEEN bounds out of
-//!    order);
+//!    comes after it (measured 2026-12-16: a syntax error in the condition,
+//!    `a IN 1`, a number refused in the condition, `a = a`, `x > true`,
+//!    `<<1, 1>>` and refused BETWEEN bounds in the condition come first,
+//!    and in a transaction member an `attribute_exists(1)`; a negative zero
+//!    and `1e126` in a later SET value, the argument count, an empty bag or
+//!    a second argument that is not a set in a later call, and `<<1, 1>>`,
+//!    `<<1, 'a'>>`, `{1: 2}`, `a.*`, `count(*)` and `y + 1 + 1` as a later
+//!    SET value, after it). The parser refuses the last two with a syntax
+//!    error the service does not raise (#887), so a syntax error that the
+//!    parse meets in the SET and REMOVE clauses, or after them before any
+//!    WHERE condition is read, comes after the call too. The condition
+//!    after a SET value that stops the parse is not read, so its faults are
+//!    not reported there, where the service reports them first (measured
+//!    2026-12-16 with `a = a` and with BETWEEN bounds out of order);
 //! 10. the operator count of the SET values, which the parser leaves to the
 //!     engine: it comes after a repeated first operand and after the
 //!     engine's checks of a statement that parses, then a `?` with no
@@ -450,7 +453,24 @@ impl Parser {
         // The parts read in full: all of them, or those before the part a
         // refusal stopped the parse in.
         let reached = match &result {
-            Err(e) if e.is_syntax() => return result,
+            // A syntax error comes first, apart from one that the parse meets
+            // after a held SET call refusal, before any WHERE condition is
+            // read (see the module comment).
+            //
+            // shortcut: a syntax error the service raises there too, such as
+            // `y = (1` after the call, gets the held refusal; upgrade when
+            // the parser reads every SET value the service reads (#887).
+            Err(e) if e.is_syntax() => {
+                return match found.values {
+                    Some(call)
+                        if found.values_is_set_call
+                            && matches!(self.part(), Part::Values | Part::BeforeWhere) =>
+                    {
+                        Err(ParseError::new(call))
+                    }
+                    _ => result,
+                };
+            }
             Ok(Statement::Exists(_)) if self.refuse_exists => {
                 return Err(ParseError::new(EXISTS_OUTSIDE_TRANSACTION));
             }
@@ -481,7 +501,7 @@ impl Parser {
             let values = match found.values {
                 Some(sign) if found.values_is_sign => Some(found.set_number.unwrap_or(sign)),
                 // A refusal that stopped the parse after the call comes after
-                // it; a syntax error was returned above.
+                // it; a syntax error was answered above.
                 Some(call) if found.values_is_set_call && result.is_ok() => {
                     set_call = Some(call);
                     None

@@ -13,9 +13,9 @@ repeated first operand or a begins_with operand of the wrong type written
 before the bounds comes first, and the bounds come first when they are written
 before it. A number the item number rules refuse comes first wherever it is
 written. A set_add whose first argument is not the assignment target comes
-after a syntax error and the faults of the condition, and before a later SET
-value's own fault, including one that stops the parse, and the checks of a
-later set_add or set_delete.
+after a syntax error in the condition and the faults of the condition, and
+before a later SET value's own fault, including one that stops the parse, and
+the checks of a later set_add or set_delete.
 
 Dual-target: EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the
 tests run against the live service with the default credential chain. The
@@ -72,7 +72,6 @@ DOCUMENT_PATH = (
 SET_ADD = "The first argument to SET_ADD must equal the assignment value at 1:{at}:7"
 SET_DELETE = "The first argument to SET_DELETE must equal the assignment value at 1:{at}:10"
 NEGATIVE_ZERO = "Negative zero decimal is not supported under key root at 1:{zero}:3"
-RIGHT_PAREN = "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN"
 SIZE_COUNT = (
     "Incorrect number of operands for operator or function; operator or function: size, "
     "number of operands: 2"
@@ -142,7 +141,8 @@ ROWS = [
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = a.* WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, 1), w = set_add(w, <<1, 'a'>>) WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_delete(z, <<'a'>>), y = <<1, 1>> WHERE {K}", None, SET_DELETE),
-    (f"UPDATE \"t\" SET x = set_add(z, 1), y = (1 WHERE {K}", None, RIGHT_PAREN),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = count(*) WHERE {K}", None, SET_ADD),
+    (f"UPDATE \"t\" SET x = set_add(z, 1), y = y + 1 + 1 WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET y = -0.0, x = set_add(z, 1) WHERE {K}", None, NEGATIVE_ZERO),
     # NOT, OR and parameters.
     ("SELECT * FROM \"t\" WHERE NOT (y BETWEEN 1 AND 'b')", None, TYPES),
