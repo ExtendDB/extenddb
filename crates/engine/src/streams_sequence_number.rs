@@ -14,24 +14,23 @@ use crate::decimal_digits::fold_decimal_digits;
 /// value that is not decimal digits with an optional leading `+` (a letter,
 /// a space, a sign other than `+`, a decimal point, a `0x` prefix, a
 /// superscript, a circled digit, a digit outside the Basic Multilingual
-/// Plane) and every number outside the range of the stream. It accepts leading zeros, one
-/// leading `+`, and a decimal digit (category `Nd`) of any script below
+/// Plane) and every number far from the numbers of the shard. It accepts
+/// leading zeros, one leading `+`, and a decimal digit (category `Nd`) of any script below
 /// U+10000, read as the digit it stands for (measured 2026-12-14 and
 /// 2026-12-15, us-east-1, `AT` and `AFTER`, each request sent twice; 14
 /// scripts, mixed scripts, and `+` before non-ASCII digits). A full-width
 /// `+` is refused. [`fold_decimal_digits`] reads the digits as the `N`
 /// check does; `u128` parsing then has the form of the rest.
 ///
-/// shortcut: the service also refuses a number below the start of the
-/// stream's first shard and one above a ceiling, both in its own number
-/// space and both moving with the stream. On a stream made in May 2025,
-/// whose open shard starts at 2640616800004092081173347361, it refused 10^19
-/// to 10^22 and accepted the start minus 1 and plus 1. It also accepts
-/// numbers that no record holds. ExtendDB issues counters of 21 digits on
-/// MongoDB, PostgreSQL and SQLite, below that floor, and numbers of 23
-/// digits on Cassandra. `DescribeStream` reports 0 as a shard's start, so a
-/// floor here would refuse every number those three backends issue. Revisit
-/// if sequence numbers move to the service's number space.
+/// shortcut: the service also refuses a number far from the numbers of the
+/// shard itself, in its own number space. Each shard has its own range. On
+/// two streams made in May 2025, a shard accepted its own start minus 10^9
+/// and refused its own start minus 10^20, and the open shard refused the
+/// start of the oldest shard. It also accepts numbers that no record holds.
+/// `DescribeStream` reports 0 as a shard's start on MongoDB, PostgreSQL and
+/// SQLite, whose counters have 21 digits, and Cassandra issues numbers of 23
+/// digits, so a range here would refuse numbers those backends issue.
+/// Revisit if sequence numbers move to the service's number space.
 pub(crate) fn parse_sequence_number(raw: &str) -> Result<u128, DynamoDbError> {
     fold_decimal_digits(raw).parse::<u128>().map_err(|_| {
         DynamoDbError::ValidationException("Invalid SequenceNumber for the shard".to_owned())

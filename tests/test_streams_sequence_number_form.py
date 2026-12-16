@@ -15,9 +15,9 @@ outside the Basic Multilingual Plane, a superscript and a circled digit are
 not. The refusal comes after the
 shard lookup, so an unknown shard is still "Shard does not exist".
 
-The service also refuses a number below the start of the stream's first shard
-and one above a ceiling, both in its own number space; ExtendDB does not apply
-those bounds (see the comment in streams_sequence_number.rs), so they are not
+The service also refuses a number far from the numbers of the shard, in its
+own number space, and each shard has its own range; ExtendDB does not apply
+that bound (see the comment in streams_sequence_number.rs), so it is not
 tested. The 2^128 limit is ExtendDB's u128: the service also refused 2^128 - 1.
 """
 
