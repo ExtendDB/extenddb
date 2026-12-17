@@ -511,6 +511,19 @@ def _bad_actions(*entries: str) -> dict:
     return {entry: {"Action": "BOGUS", "Value": {"S": "x"}} for entry in entries}
 
 
+def _item_x(value) -> dict:
+    """The key, and `value` as the attribute `x`."""
+    return {"pk": {"S": "a"}, "sk": {"S": "1"}, "x": value}
+
+
+def _expected_e(entry: dict) -> dict:
+    """The base `Expected` value, and `entry` as the entry `e`."""
+    return {"data": {"Value": _deep(100)}, "other": {"Value": {"S": "a"}}, "e": entry}
+
+
+UNKNOWN = {"X": "a"}
+
+
 # The service's texts for a member of the wrong JSON type.
 NOT_A_STRING = ("SerializationException", "NUMBER_VALUE cannot be converted to String")
 FIELD_TYPE = ("SerializationException", "Unexpected field type")
@@ -901,7 +914,8 @@ OLDER_FORM_ROWS = [
         for op in ("PutItem", "UpdateItem")
     ),
     # The operator of an `Expected` entry and the action of an
-    # `AttributeUpdates` entry, in the order the request lists the entries.
+    # `AttributeUpdates` entry. The rows after the Java `HashMap` comment below
+    # give the order of several entries.
     pytest.param(
         "PutItem",
         {"Expected": _entries_bad_operator("other"), **BAD_RV},
@@ -1034,7 +1048,8 @@ OLDER_FORM_ROWS = [
     pytest.param("PutItem", {"TableName": OTHER_ACCOUNT}, ACCESS_DENIED, id="put-other-account"),
     # The entries come in the order of a Java HashMap of the entries, whose
     # table holds the smallest power of two of buckets at or above 4/3 of the
-    # entry count, and the entries of one bucket in the order of the request.
+    # entry count, and the entries of one bucket in the order of the request,
+    # while no bucket holds nine entries (see the last of these rows).
     pytest.param(
         "PutItem",
         {"Expected": _entries_bad_operator("mid", "zeta", "alpha")},
@@ -1089,6 +1104,20 @@ OLDER_FORM_ROWS = [
         _faults(_operator("q"), _operator("a")),
         id="put-entry-operators-sharing-a-bucket",
     ),
+    # Nine entries in one bucket of 16: the service's table grows to 32
+    # buckets, and lists bucket 0, then bucket 16.
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": _bad_actions("kk", "eu", "pp", "xx", "br", "cc", "ue", "dd", "nn")},
+        _faults(*map(_action, ("kk", "pp", "xx", "cc", "dd", "nn", "eu", "br", "ue"))),
+        id="update-nine-entry-actions-in-one-bucket",
+        marks=pytest.mark.xfail(
+            not _is_real_dynamodb(),
+            reason="ExtendDB keeps nine entries of one bucket in the order of the request (#2396)",
+            raises=AssertionError,
+            strict=True,
+        ),
+    ),
     # A value of the wrong JSON type inside a member, beside an operator fault.
     pytest.param(
         "PutItem",
@@ -1139,6 +1168,82 @@ OLDER_FORM_ROWS = [
         id="put-deep-value-unknown-descriptor",
     ),
     pytest.param("PutItem", {"Bogus": 5, **XOR}, _faults(CO), id="put-unknown-member"),
+    pytest.param(
+        "PutItem", {"Item": _item_x({"L": [UNKNOWN]}), **XOR}, _faults(CO), id="put-unknown-descriptor-in-list"
+    ),
+    pytest.param(
+        "PutItem",
+        {"Item": _item_x({"M": {"a": {"M": {"x": UNKNOWN}}}}), **XOR},
+        _faults(CO),
+        id="put-unknown-descriptor-two-maps-deep",
+    ),
+    # `AttributeUpdates` is a member of `UpdateItem` only, and `Item` of
+    # `PutItem` only: the service does not read them in another operation.
+    *(
+        pytest.param(
+            op,
+            {"AttributeUpdates": {"a": {"Action": 5, "Value": {"S": "v"}}}, **XOR},
+            _faults(CO),
+            id=f"{op}-attribute-updates-action-number",
+        )
+        for op in ("DeleteItem", "PutItem")
+    ),
+    pytest.param(
+        "UpdateItem", {"Item": {"x": {"S": 5}}, **XOR}, _faults(CO), id="update-item-attribute-number"
+    ),
+    # A value of the wrong JSON type before or after an unknown type
+    # descriptor, in one value, a map, a list, a set or two maps deep.
+    *(
+        pytest.param("PutItem", {"Item": _item_x(value), **XOR}, answer, id=f"put-{name}")
+        for name, value, answer in (
+            ("unknown-then-number-in-map", {"M": {"a": UNKNOWN, "b": {"S": 5}}}, NOT_A_STRING),
+            ("number-then-unknown-in-map", {"M": {"b": {"S": 5}, "a": UNKNOWN}}, NOT_A_STRING),
+            ("unknown-then-number-in-value", {"X": "a", "S": 5}, NOT_A_STRING),
+            ("number-then-unknown-in-value", {"S": 5, "X": "a"}, NOT_A_STRING),
+            ("unknown-then-number-in-list", {"L": [UNKNOWN, {"S": 5}]}, NOT_A_STRING),
+            ("unknown-then-number-in-string-set", {"M": {"a": UNKNOWN, "b": {"SS": [5]}}}, NOT_A_STRING),
+            ("unknown-then-string-for-number-set", {"M": {"a": UNKNOWN, "b": {"NS": "1"}}}, FIELD_TYPE),
+            (
+                "unknown-then-number-two-maps-deep",
+                {"M": {"a": {"M": {"x": UNKNOWN, "y": {"S": 5}}}}},
+                NOT_A_STRING,
+            ),
+            # A number in a set, and a number beside a second type descriptor.
+            ("number-in-string-set", {"SS": [5]}, NOT_A_STRING),
+            ("number-in-number-set", {"NS": [5]}, NOT_A_STRING),
+            (
+                "number-in-binary-set",
+                {"BS": [5]},
+                ("SerializationException", "only base-64-encoded strings are convertible to bytes"),
+            ),
+            ("string-then-number-type", {"S": "a", "N": 5}, NOT_A_STRING),
+        )
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": _expected_e({"Value": {"M": {"a": UNKNOWN, "b": {"S": 5}}}}), **XOR},
+        NOT_A_STRING,
+        id="put-entry-value-unknown-then-number",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": _expected_e({"ComparisonOperator": "EQ", "AttributeValueList": [UNKNOWN, {"S": 5}]}), **XOR},
+        NOT_A_STRING,
+        id="put-entry-list-unknown-then-number",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": {"u": {"Action": "PUT", "Value": {"M": {"a": UNKNOWN, "b": {"S": 5}}}}}, **XOR},
+        NOT_A_STRING,
+        id="update-entry-value-unknown-then-number",
+    ),
+    # A string that holds the deserializer's text for an unknown descriptor.
+    pytest.param(
+        "PutItem",
+        {"Item": "unknown AttributeValue type descriptor: X", **XOR},
+        FIELD_TYPE,
+        id="put-item-descriptor-text",
+    ),
 ]
 
 

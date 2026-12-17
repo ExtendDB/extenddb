@@ -163,9 +163,6 @@ pub const EMPTY_ATTRIBUTE_VALUE: &str =
     "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
 /// The deserializer's text for a value with more than one type descriptor.
 pub const MULTI_ATTRIBUTE_VALUE: &str = "Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes";
-/// The start of the deserializer's text for a type descriptor it does not
-/// know, which the descriptor follows.
-pub const UNKNOWN_DESCRIPTOR: &str = "unknown AttributeValue type descriptor: ";
 
 /// The service's texts for a `B` value or a `BS` member it cannot decode
 /// (measured 2026-11-20), with its spelling. See [`decode_base64`].
@@ -373,7 +370,7 @@ pub(crate) fn from_descriptor(
             )),
             _ => Err("M value must be an object".to_owned()),
         },
-        other => Err(format!("{UNKNOWN_DESCRIPTOR}{other}")),
+        other => Err(format!("unknown AttributeValue type descriptor: {other}")),
     }
 }
 
