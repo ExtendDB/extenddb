@@ -1048,8 +1048,9 @@ OLDER_FORM_ROWS = [
     pytest.param("PutItem", {"TableName": OTHER_ACCOUNT}, ACCESS_DENIED, id="put-other-account"),
     # The entries come in the order of a Java HashMap of the entries, whose
     # table holds the smallest power of two of buckets at or above 4/3 of the
-    # entry count, and the entries of one bucket in the order of the request,
-    # while no bucket holds nine entries (see the last of these rows).
+    # entry count, and the entries of one bucket in the order of the request.
+    # A ninth entry in one bucket of a table under 64 buckets doubles the
+    # table (the last of these rows).
     pytest.param(
         "PutItem",
         {"Expected": _entries_bad_operator("mid", "zeta", "alpha")},
@@ -1111,12 +1112,6 @@ OLDER_FORM_ROWS = [
         {"AttributeUpdates": _bad_actions("kk", "eu", "pp", "xx", "br", "cc", "ue", "dd", "nn")},
         _faults(*map(_action, ("kk", "pp", "xx", "cc", "dd", "nn", "eu", "br", "ue"))),
         id="update-nine-entry-actions-in-one-bucket",
-        marks=pytest.mark.xfail(
-            not _is_real_dynamodb(),
-            reason="ExtendDB keeps nine entries of one bucket in the order of the request (#2396)",
-            raises=AssertionError,
-            strict=True,
-        ),
     ),
     # A value of the wrong JSON type inside a member, beside an operator fault.
     pytest.param(
