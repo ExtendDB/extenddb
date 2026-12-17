@@ -16,7 +16,7 @@ use super::check_condition_call_name;
 use super::errors::{
     operand_count_err, operand_type_err, requires_document_path, validation, with_kind,
 };
-use super::refs::{check_path_refs, check_value_defined};
+use super::refs::{check_levels_first, check_path_refs, check_value_defined, collect_paths};
 use crate::error::DynamoDbError;
 use crate::types::AttributeValue;
 
@@ -44,6 +44,9 @@ pub fn validate_condition_semantics(
     kind: ExpressionKind,
     function_operands: bool,
 ) -> Result<(), DynamoDbError> {
+    let mut paths = Vec::new();
+    collect_paths(expr, &mut paths);
+    check_levels_first(&paths, list_index, maps, kind)?;
     walk_condition(expr, list_index, maps, kind, function_operands)
 }
 
