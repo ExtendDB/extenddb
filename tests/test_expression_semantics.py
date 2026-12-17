@@ -53,7 +53,6 @@ Dual-target: runs against the service and against ExtendDB on every backend.
 
 from __future__ import annotations
 
-import json
 import re
 import uuid
 
@@ -146,6 +145,12 @@ def _lsi_table(client, pk_type: str):
 
 @pytest.fixture(scope="module")
 def lsi_table(dynamodb_client):
+    with _lsi_table(dynamodb_client, "S") as name:
+        yield name
+
+
+@pytest.fixture(scope="module")
+def lsi_table_2(dynamodb_client):
     with _lsi_table(dynamodb_client, "S") as name:
         yield name
 
@@ -738,9 +743,9 @@ class TestKeyShapeMessages:
 # entry has SizeEstimateRangeGB [0.0, 1.0], and the entries come in no fixed
 # order. A row gives the items put before the batch as (table, partition key,
 # sort key), the writes of the batch, and the partition keys listed for each
-# table. Table "s" is lsi_table (pk S) and "n" is lsi_number_table (pk N).
-# {p} is a number of the test's own. Measured in us-east-1 on 2026-12-17, each
-# request twice.
+# table. Tables "s" and "s2" are lsi_table and lsi_table_2 (pk S), and "n" is
+# lsi_number_table (pk N). {p} is a number of the test's own. Measured in
+# us-east-1 on 2026-12-17, each request twice.
 COLLECTION_ROWS = [
     pytest.param([], [("put", "s", "{p}a", "1"), ("put", "s", "{p}a", "2"), ("put", "s", "{p}b", "1")],
                  {"s": ["{p}a", "{p}b"]}, id="two-puts-in-one-collection"),
@@ -749,6 +754,8 @@ COLLECTION_ROWS = [
     pytest.param([], [("put", "s", "{p}a", "1"), ("put", "s", "{p}a", "2"),
                       ("put", "n", "{p}", "1"), ("put", "n", "{p}", "2")],
                  {"s": ["{p}a"], "n": ["{p}"]}, id="two-tables"),
+    pytest.param([], [("put", "s", "{p}a", "1"), ("put", "s", "{p}a", "2"), ("put", "s2", "{p}a", "1")],
+                 {"s": ["{p}a"], "s2": ["{p}a"]}, id="one-key-in-two-tables"),
     pytest.param([("s", "{p}a", "1")], [("delete", "s", "{p}a", "1"), ("put", "s", "{p}b", "1")],
                  {"s": ["{p}a", "{p}b"]}, id="a-delete-empties-its-collection"),
     pytest.param([], [("put", "n", "{p}", "1"), ("put", "n", "{p}.0", "2")],
@@ -758,16 +765,16 @@ COLLECTION_ROWS = [
 
 class TestBatchWriteItemCollectionMetrics:
     @pytest.mark.parametrize("before,writes,listed", COLLECTION_ROWS)
-    def test_each_collection_is_listed_once(self, dynamodb_client, lsi_table, lsi_number_table,
+    def test_each_collection_is_listed_once(self, dynamodb_client, lsi_table, lsi_table_2, lsi_number_table,
                                             before, writes, listed):
         p = str(10**8 + uuid.uuid4().int % (9 * 10**8))
-        tables = {"s": (lsi_table, "S"), "n": (lsi_number_table, "N")}
+        tables = {"s": (lsi_table, "S"), "s2": (lsi_table_2, "S"), "n": (lsi_number_table, "N")}
 
         def key(t, pk, sk):
             return {"pk": {tables[t][1]: pk.format(p=p)}, "sk": {"S": sk}}
 
         def by_key(metrics):
-            return sorted(metrics, key=lambda m: json.dumps(m["ItemCollectionKey"], sort_keys=True))
+            return sorted(metrics, key=lambda m: str(m["ItemCollectionKey"]))
 
         for t, pk, sk in before:
             dynamodb_client.put_item(TableName=tables[t][0], Item={**key(t, pk, sk), "alt": {"S": "l"}})
