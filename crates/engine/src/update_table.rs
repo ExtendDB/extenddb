@@ -65,10 +65,7 @@ pub async fn handle_update_table(
     )?;
     // Same per-index rules CreateTable applies, so a malformed index is rejected
     // identically whichever path it arrives by.
-    extenddb_core::validation::validate_vector_index_updates(
-        input.vector_index_updates.as_ref(),
-        input.attribute_definitions.as_deref().unwrap_or_default(),
-    )?;
+    extenddb_core::validation::validate_vector_index_updates(input.vector_index_updates.as_ref())?;
     // Same collapse CreateTable applies, for the same reason: an index added by
     // either path must reach every backend in one shape.
     for update in input.vector_index_updates.iter_mut().flatten() {
@@ -156,6 +153,22 @@ pub async fn handle_update_table(
     // answered before the stream rule and the index length).
     crate::gsi_updates::validate_gsi_updates(&input)?;
 
+    // A switch to PROVISIONED beside a vector index Create or Delete gets the
+    // text the stores give for a table with vector indexes, before the table
+    // is read: after the throughput and index update rules above and before
+    // the vector index rules below (measured 2026-12-15 on a table that does
+    // not exist). The stores keep the checks that need the table.
+    if matches!(input.billing_mode, Some(BillingMode::Provisioned)) && has_vector_updates {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_TABLE_REQUIRES_PAY_PER_REQUEST_MODE.to_owned(),
+        ));
+    }
+
+    // The service answers the element, attribute definition and ProjectionType
+    // rules of the vector index changes, element by element, after the rules
+    // above and before the stream rules below (measured 2026-12-17).
+    extenddb_core::validation::validate_vector_index_actions(&input)?;
+
     validate_stream_specification(&input)?;
     // A disable carries no view type (measured 2026-10-24 on a never-streamed
     // table and on an enabled one alike; checked before the no-stream rule).
@@ -196,6 +209,9 @@ pub async fn handle_update_table(
         ));
     }
     let companion = stream_change_companion(&input);
+    // The service answers the one online index limit after the stream rules,
+    // the table lookup and the stream change sentence (measured 2026-12-17).
+    let index_limit = extenddb_core::validation::online_index_limit(&input);
 
     // A created GSI's projected attributes count toward the table's limit
     // together with the indexes it already has: the total CreateTable checks,
@@ -226,6 +242,7 @@ pub async fn handle_update_table(
     let raises_capacity =
         extenddb_core::validation::provisioned_limits::changes_provisioned_capacity(&input);
     if companion.is_some()
+        || index_limit.is_err()
         || projects_attributes
         || touches_warm
         || bare_update
@@ -257,6 +274,7 @@ pub async fn handle_update_table(
         if let Some(companion) = companion {
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
+        index_limit?;
         if let Some(updates) = &input.global_secondary_index_updates
             && projects_attributes
         {
@@ -283,6 +301,13 @@ pub async fn handle_update_table(
         if raises_capacity {
             refuse_ahead_of_the_maxima(&input, &existing)?;
             crate::table_limits::enforce_update_table(ctx, &input, &existing).await?;
+            // After every validation, as for the switch above: the client
+            // cannot send WarmThroughput beside ProvisionedThroughput.
+            if let Some(warm) =
+                crate::warm_throughput::provisioned_change_warm_throughput(&input, &existing)
+            {
+                input.warm_throughput = Some(warm);
+            }
         }
     }
 
@@ -344,9 +369,12 @@ fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoD
 /// deletes an index, sets an index's `WarmThroughput`, or changes deletion
 /// protection. `None` when the request carries no stream change or no such
 /// companion; an index `Update` without `WarmThroughput` is not one (measured
-/// 2026-11-11). With both the billing and the index companion present the
-/// IOPS sentence is answered (measured); the order of the WarmThroughput and
-/// deletion-protection sentences against the others is not measured.
+/// 2026-11-11). A vector index `Create` or `Delete` is an index change too,
+/// alone, beside another one, and beside `DeletionProtectionEnabled`
+/// (measured 2026-12-17). With both the billing and the index companion
+/// present the IOPS sentence is answered (measured); the order of the
+/// `WarmThroughput` and deletion-protection sentences against the others is
+/// not measured.
 fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
     use extenddb_core::validation::{
         DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, INDEX_CHANGE_WITH_STREAM_CHANGE,
@@ -363,6 +391,11 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
         .iter()
         .flatten()
         .any(|u| u.create.is_some() || u.delete.is_some())
+        || input
+            .vector_index_updates
+            .iter()
+            .flatten()
+            .any(|u| u.create.is_some() || u.delete.is_some())
     {
         return Some(INDEX_CHANGE_WITH_STREAM_CHANGE);
     }

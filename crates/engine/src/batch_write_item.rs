@@ -136,6 +136,20 @@ pub(crate) async fn batch_write_item(
     for (table_name, _) in &tables {
         lookups.push(ctx.table_key_info_uncached(table_name).await);
     }
+    // The vector indexes of each table that allocate resources: a write
+    // charges them nothing.
+    let mut allocating = HashMap::with_capacity(tables.len());
+    for ((table_name, _), lookup) in tables.iter().zip(&lookups) {
+        if let Ok(key_info) = lookup {
+            let indexes = crate::index_helpers::allocating_vector_indexes(
+                ctx,
+                key_info,
+                input.return_consumed_capacity,
+            )
+            .await;
+            allocating.insert(*table_name, indexes);
+        }
+    }
 
     // One contention deadline for the batch's writes: see `request_clock`.
     extenddb_storage::request_clock::scope(
@@ -147,6 +161,7 @@ pub(crate) async fn batch_write_item(
             &input,
             &tables,
             lookups,
+            &allocating,
             throttled_tables,
         ),
     )
@@ -214,6 +229,11 @@ fn padding_refusal(request_items: &Value) -> Option<String> {
 /// whose keys the storage layer checks at write time. A storage error that a
 /// replay does not clear (see `is_deferrable`) can still fail the batch after
 /// earlier requests were applied.
+///
+/// `allocating` names, per table, the vector indexes that allocate resources,
+/// which a write charges nothing. `throttled_tables` gets the count of the
+/// throttled requests of each table.
+#[allow(clippy::too_many_arguments)]
 async fn write_batch(
     data: &dyn DataEngine,
     limits: &LimitsConfig,
@@ -221,6 +241,7 @@ async fn write_batch(
     input: &BatchWriteItemInput,
     tables: &[(&str, &[WriteRequest])],
     lookups: Vec<Result<TableKeyInfo, StorageError>>,
+    allocating: &HashMap<&str, Vec<String>>,
     throttled_tables: &mut BTreeMap<String, u32>,
 ) -> Result<DispatchResult, DynamoDbError> {
     let key_infos = check_batch(tables, lookups, limits)?;
@@ -237,6 +258,10 @@ async fn write_batch(
         input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::Indexes;
     let mut per_table_gsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
     let mut per_table_lsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    // Per-table per-vector-index `VectorWriteRequestBytes`, the sum of each
+    // write's charge (measured 2026-12-17: the three puts of the wire test
+    // row `batch-puts-sum` report 1024 + 1143 + 1024 = 3191).
+    let mut per_table_vector: HashMap<String, HashMap<String, f64>> = HashMap::new();
 
     // Requests the batch did not apply: each write that failed because the
     // backend could not apply it now. Amazon DynamoDB tolerates the failure of
@@ -303,6 +328,10 @@ async fn write_batch(
     {
         let table_name = *table_name;
         let view_type = stream_capture::stream_view_type(key_info);
+        let table_allocating = allocating
+            .get(table_name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
 
         for (request_index, wr) in reqs.iter().enumerate() {
             let stream = view_type.map(|vt| extenddb_storage::StreamCapture {
@@ -418,6 +447,15 @@ async fn write_batch(
                 for (name, cu) in lsi {
                     *l.entry(name).or_default() += cu;
                 }
+                let v = per_table_vector.entry(table_name.to_owned()).or_default();
+                for (name, bytes) in capacity_helpers::vector_write_charges(
+                    old_item.as_ref(),
+                    new_item,
+                    key_info,
+                    table_allocating,
+                ) {
+                    *v.entry(name).or_default() += bytes;
+                }
             }
         }
     }
@@ -467,6 +505,7 @@ async fn write_batch(
                         per_table_lsi.remove(t).unwrap_or_default(),
                         true,
                     )
+                    .with_vector_writes(per_table_vector.remove(t).unwrap_or_default(), true)
                 })
                 .collect(),
         )
@@ -686,6 +725,11 @@ fn extract_write_key(wr: &WriteRequest, key_schema: &[KeySchemaElement]) -> Item
 }
 
 /// Collect `ItemCollectionMetrics` for a single item if requested and the table has an LSI.
+///
+/// The service lists each item collection of a table once, however many Puts
+/// and Deletes of the batch reach it (measured 2026-12-17 in us-east-1). The
+/// request parser stores a number in its shortest form, so `61` and `61.0`
+/// are one collection here too.
 fn collect_icm_if_needed(
     ricm: ReturnItemCollectionMetrics,
     key_info: &extenddb_core::types::TableKeyInfo,
@@ -696,7 +740,13 @@ fn collect_icm_if_needed(
     if let Some(m) =
         capacity_helpers::item_metrics(ricm, &key_info.key_schema, item_or_key, key_info.has_lsi)
     {
-        all_icm.entry(table_name.to_owned()).or_default().push(m);
+        let listed = all_icm.entry(table_name.to_owned()).or_default();
+        if !listed
+            .iter()
+            .any(|seen| seen.item_collection_key == m.item_collection_key)
+        {
+            listed.push(m);
+        }
     }
 }
 
