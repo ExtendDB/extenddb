@@ -2336,6 +2336,9 @@ RETURNING_TAILS = {
     "RETURNING ALL OLD * , ALL NEW *": "Invalid syntax with multiple returning elements in RETURNING clause",
     "RETURNING ALL NEW * *": "Missing right-hand side expression of infix operator",
     "RETURNING ALL OLD * ,": RETURNING_ELEMENT,
+    # #2240: no `*` and nothing after the element.
+    "RETURNING ALL OLD": "Unexpected term",
+    "RETURNING MODIFIED NEW;": "Unexpected term",
 }
 
 

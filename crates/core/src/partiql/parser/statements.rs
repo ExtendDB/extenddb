@@ -464,11 +464,10 @@ impl Parser {
 
     /// The RETURNING clause of an UPDATE or a DELETE. A clause that does not
     /// start with `(MODIFIED | ALL) (NEW | OLD)` is a syntax error with one
-    /// text. After a valid element, four tails have their own measured texts
-    /// (`element_tail`); any other tail keeps the caller's "Unexpected token
-    /// after expression", and a missing `*` at the end of the statement still
-    /// runs (#2240). Measured on us-east-1 for both statements and all three
-    /// operations.
+    /// text. After a valid element, the tails in `element_tail` have their own
+    /// measured texts; any other tail keeps the caller's "Unexpected token
+    /// after expression". Measured on us-east-1 for both statements and all
+    /// three operations (#2226 review, #2240).
     pub(super) fn returning(&mut self) -> PResult<Option<Returning>> {
         if !self.eat_keyword("RETURNING") {
             return Ok(None);
@@ -488,8 +487,8 @@ impl Parser {
     }
 
     /// What follows `(MODIFIED | ALL) (NEW | OLD)`: the `*`, then the end of
-    /// the statement. Only the shapes below are measured (us-east-1,
-    /// LJMart11's review of #2226); everything else is left to the caller.
+    /// the statement. Only the shapes below are measured (us-east-1, #2226
+    /// review and #2240); everything else is left to the caller.
     fn element_tail(&mut self) -> PResult<()> {
         fn after(p: &Parser, n: usize) -> Option<&TokenKind> {
             p.tokens.get(p.pos + n).map(|t| &t.kind)
@@ -508,8 +507,12 @@ impl Parser {
                     if ends(after(self, 1)) {
                         return Err(Self::returning_element());
                     }
-                    if matches!(after(self, 1), Some(TokenKind::Ident(w))
-                        if w.eq_ignore_ascii_case("ALL") || w.eq_ignore_ascii_case("MODIFIED"))
+                    // shortcut: only `, ALL NEW *` is measured as the second
+                    // element; other second elements keep the caller's text.
+                    let word = |n, w: &str| matches!(after(self, n), Some(TokenKind::Ident(x)) if x.eq_ignore_ascii_case(w));
+                    if word(1, "ALL")
+                        && word(2, "NEW")
+                        && matches!(after(self, 3), Some(TokenKind::Star))
                     {
                         return Err(ParseError::well_formed(
                             "Invalid syntax with multiple returning elements in RETURNING clause",
@@ -518,6 +521,9 @@ impl Parser {
                 }
                 _ => {}
             }
+        } else if ends(Some(&self.peek().kind)) {
+            // `ALL OLD` with no `*` (#2240).
+            return Err(ParseError::well_formed("Unexpected term"));
         } else if matches!(&self.peek().kind, TokenKind::QuotedIdent(_))
             || matches!(&self.peek().kind, TokenKind::Ident(w) if word_class(w) == WordClass::Name)
         {

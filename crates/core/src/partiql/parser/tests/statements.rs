@@ -652,24 +652,37 @@ fn a_bad_returning_clause_is_a_syntax_error() {
 
 #[test]
 fn a_bad_tail_after_a_valid_returning_element_has_its_measured_text() {
-    // LJMart11's measurements on us-east-1 (#2226, #2240), UPDATE and DELETE.
+    // Measured on us-east-1 (#2226 review, #2240), UPDATE and DELETE.
     let star = wf("Expected '*' after ( MODIFIED | ALL ) ( NEW | OLD ) in RETURNING clause");
     let many = wf("Invalid syntax with multiple returning elements in RETURNING clause");
     let infix = wf("Missing right-hand side expression of infix operator");
     let element = wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.");
     let leftover = wf("Unexpected token after expression");
+    let term = wf("Unexpected term");
     for (tail, want) in [
         ("RETURNING ALL NEW BOGUS", &star),
         ("RETURNING ALL OLD \"*\"", &star),
         ("RETURNING ALL OLD x", &star),
         ("returning modified new x;", &star),
         ("RETURNING ALL OLD * , ALL NEW *", &many),
-        ("RETURNING ALL OLD *, MODIFIED NEW *", &many),
         ("RETURNING ALL NEW * *", &infix),
         ("RETURNING ALL NEW * *;", &infix),
         ("RETURNING ALL OLD * ,", &element),
         ("RETURNING ALL OLD * ,;", &element),
-        // Not measured: the caller's text stays.
+        ("RETURNING ALL OLD", &term),
+        ("RETURNING MODIFIED NEW;", &term),
+        ("returning all old ;", &term),
+        // Not measured (the head's answers, kept so a change is seen): the
+        // caller's text stays for a second element that is not `ALL NEW *`,
+        // and for words that are not a plain name after the element.
+        ("RETURNING ALL OLD x.y", &star),
+        ("RETURNING ALL OLD \"\"", &star),
+        ("RETURNING ALL OLD *, MODIFIED NEW *", &leftover),
+        ("RETURNING ALL OLD * , ALL", &leftover),
+        ("RETURNING ALL OLD AND", &leftover),
+        ("RETURNING ALL OLD true", &leftover),
+        ("RETURNING ALL OLD null", &leftover),
+        ("RETURNING ALL OLD as", &leftover),
         ("RETURNING ALL OLD * , x", &leftover),
         ("RETURNING ALL OLD * * x", &leftover),
         ("RETURNING ALL OLD 1", &leftover),
