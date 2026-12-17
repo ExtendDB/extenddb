@@ -95,19 +95,23 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 /// Below 4 dimensions, a squared norm that overflows `f32` next to a normal one
 /// answered `1`, the `f32` result `1 - qc / inf`, for either sign of the inner
 /// product (`[1]` and `[-1]` against `[3e19]`, `[1, 0, 0]` and `[-1, 0, 0]` against
-/// `[3e19, 0, 0]` and `[-3e19, 0, 0]`). This rule reads the inner product as the
-/// `f32` products added in double precision and rounded once to `f32`. The lanes can
-/// overflow where that sum does not: at 3 dimensions they add the products of places
-/// 0 and 2 first. Items with components up to `3.3e38` answered `1` or the
+/// `[3e19, 0, 0]` and `[-3e19, 0, 0]`). The rule holds while the inner product is in
+/// the `f32` range in either of two sums: the lanes, or the `f32` products added in
+/// double precision and rounded once to `f32`. Either sum can overflow where the
+/// other does not: at 3 dimensions the lanes add the products of places 0 and 2
+/// first. Items with components from about `1e18` to `3.3e38` answered `1` or the
 /// double-precision distance from one search to the next on two tables. They
-/// answered `1` about as often whether the lanes overflow or not (80 pairs, 40
-/// searches each, 2026-12-17). A third table answered `1` in 10 of 10 searches for 11
-/// of 14 pairs whose lanes overflow. At 4, 5 and 8 dimensions the service answered the
-/// true distance, and so did `[3e-23, 0, 0]` against `[-3e19, 0, 0]`, whose query's
-/// squared norm is subnormal (`2` in 12 of 12 searches). Those inputs, an inner
-/// product past the `f32` range in that sum (not measured: `qc / inf` is then NaN in
-/// the service), and any other input whose squared norms are not both normal take the
-/// double-precision cosine.
+/// answered `1` about as often whichever sum overflows (80 pairs, 40 searches each,
+/// and 20 pairs, 20 searches each, 2026-12-17). Other tables answered `1` in 10 of
+/// 10 searches for 11 of 14 pairs whose lanes overflow, and in 50 of 50 for 4 of 6
+/// pairs whose second sum overflows. At 4, 5 and 8 dimensions the service answered
+/// the true distance, and so did `[3e-23, 0, 0]` against `[-3e19, 0, 0]`, whose
+/// query's squared norm is subnormal (`2` in 12 of 12 searches). Those inputs, an
+/// inner product past the `f32` range in both sums, and any other input whose squared
+/// norms are not both normal take the double-precision cosine. Where an `f32` product
+/// or both sums overflow, the service also answered `1` or the double-precision
+/// distance from one search to the next (7 pairs at 3 dimensions, 20 searches each,
+/// 2026-12-17).
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
@@ -144,7 +148,7 @@ fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
             |i| f64::from(query[i] * candidate[i]),
         )
     };
-    if n < 4 && overflow && inner().is_finite() {
+    if n < 4 && overflow && (qc.is_finite() || inner().is_finite()) {
         return 1.0;
     }
     cosine_f64(query, candidate) as f32
@@ -730,11 +734,13 @@ mod tests {
         }
     }
 
-    /// An inner product past the `f32` range next to an overflowed squared norm takes
-    /// the double-precision cosine, not the rule below 4 dimensions. So does a pair
-    /// whose `f32` product overflows where the exact inner product is in range. Not
-    /// measured: `qc / inf` is then NaN in the service, so these vectors are not sent
-    /// to it.
+    /// An inner product past the `f32` range in both sums, next to an overflowed
+    /// squared norm, takes the double-precision cosine, not the rule below 4
+    /// dimensions. So does a pair whose `f32` product overflows where the exact inner
+    /// product is in range. At 3 dimensions the service answered `1` or the
+    /// double-precision distance for such pairs from one search to the next
+    /// (2026-12-17). The last pair pins the rounding of the second sum to `f32`: its
+    /// sum `6e38` is finite in double precision.
     #[test]
     fn an_overflowed_inner_product_takes_the_double_precision_cosine() {
         assert_eq!(score(Cosine, &[2.0], &[3.4e38]), 0.0);
@@ -742,6 +748,17 @@ mod tests {
             score(Cosine, &[2.0, 1.0, 0.0], &[3e38, -3e38, 0.0]),
             0.683_772_206_306_457_5
         );
+        assert_eq!(score(Cosine, &[1.0, 1.0, 0.0], &[3e38, 3e38, 0.0]), 0.0);
+    }
+
+    /// The rule below 4 dimensions also holds where the lanes are finite and the `f32`
+    /// products added in double precision round past the `f32` range. The service
+    /// answered `1` and `0.1950351595878601` for this pair from one search to the next
+    /// (2026-12-17).
+    #[test]
+    fn the_overflow_rule_reads_the_lanes_too() {
+        let candidate = [1.990_437e38, 6.409_797_7e31, 1.412_386e38];
+        assert_eq!(score(Cosine, &[1.0, 1.0, 1.0], &candidate), 1.0);
     }
 
     /// The rule below 4 dimensions reads the inner product as the `f32` products added
