@@ -50,6 +50,8 @@ mod index_delay_reads;
 mod index_propagation_setting;
 #[path = "direct/keyspace_migrations.rs"]
 mod keyspace_migrations;
+#[path = "direct/login_name_empty_parts.rs"]
+mod login_name_empty_parts;
 #[path = "direct/metadata_engine.rs"]
 mod metadata_engine;
 #[path = "direct/metrics_store.rs"]

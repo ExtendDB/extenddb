@@ -21,6 +21,9 @@ impl PasswordHashStore for CassandraCatalogStore {
         let session = self.session().clone();
         let catalog_keyspace = self.catalog_keyspace();
         Box::pin(async move {
+            if names_no_principal(&[&admin_name]) {
+                return Ok(None);
+            }
             let query = format!(
                 "SELECT password_hash FROM {catalog_keyspace}.admin_users WHERE admin_name = ?"
             );
@@ -45,6 +48,9 @@ impl PasswordHashStore for CassandraCatalogStore {
         let session = self.session().clone();
         let catalog_keyspace = self.catalog_keyspace();
         Box::pin(async move {
+            if names_no_principal(&[&account_id, &user_name]) {
+                return Ok(None);
+            }
             let query = format!(
                 "SELECT password_hash FROM {catalog_keyspace}.iam_users \
                  WHERE account_id = ? AND user_name = ?"
@@ -67,6 +73,17 @@ impl PasswordHashStore for CassandraCatalogStore {
     }
 }
 
+/// Whether a login name with these parts names no admin or IAM user before
+/// any lookup. An empty admin name, account id or user name names nobody: no
+/// create accepts one. Cassandra refuses an empty partition key ("Key may not
+/// be empty"), so the lookups answer "no such principal" for such a name
+/// without a query, as the other backends do with one. An empty user name
+/// is a clustering key, which Cassandra accepts and answers with no row;
+/// the check covers it too, which saves that query.
+pub(crate) fn names_no_principal(parts: &[&str]) -> bool {
+    parts.iter().any(|part| part.is_empty())
+}
+
 /// The `password_hash` column of the first row: `None` when there is no row
 /// or the column is null.
 fn password_hash_of(rows: Vec<Row>, context: &str) -> OpResult<Option<String>> {
@@ -77,4 +94,20 @@ fn password_hash_of(rows: Vec<Row>, context: &str) -> OpResult<Option<String>> {
         tracing::error!("{context} parse password_hash: {e}");
         OpError::Internal("Database error".to_owned())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_no_principal;
+
+    #[test]
+    fn a_name_with_an_empty_part_names_no_principal() {
+        assert!(names_no_principal(&[""]));
+        assert!(names_no_principal(&["", "nobody"]));
+        assert!(names_no_principal(&["123456789012", ""]));
+        assert!(names_no_principal(&["", ""]));
+        assert!(!names_no_principal(&["admin"]));
+        assert!(!names_no_principal(&["123456789012", "alice"]));
+        assert!(!names_no_principal(&["/"]));
+    }
 }

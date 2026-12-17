@@ -162,6 +162,9 @@ impl extenddb_storage::management_store::AdminStore for CassandraCatalogStore {
         let session = self.session().clone();
         let catalog_keyspace = self.catalog_keyspace();
         Box::pin(async move {
+            if crate::password_hash_store::names_no_principal(&[&admin_name]) {
+                return Ok(None);
+            }
             let query = format!(
                 "SELECT password_hash FROM {catalog_keyspace}.admin_users WHERE admin_name = ?"
             );
