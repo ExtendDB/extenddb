@@ -6,23 +6,25 @@
 //! whose members that the operation reads hold 128 JSON levels or more
 //! (`crates/server/src/handler/expected_nesting.rs`).
 
+use std::iter::once;
+
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::map_order::hash_map_order;
+use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
-    AttributeValue, AttributeValueUpdate, DeleteItemInput, ExpectedAttributeValue, PutItemInput,
-    UpdateItemInput,
+    AttributeValueUpdate, DeleteItemInput, ExpectedAttributeValue, PutItemInput, UpdateItemInput,
+    decode_base64,
 };
 use extenddb_core::validation::table_name_length::{
     MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT, PATTERN_CLAUSE, count_clause, table_name_bounds,
 };
 use extenddb_core::validation::validate_table_name_chars;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde::de::value::MapDeserializer;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
-use crate::query_key_values::TYPE_DESCRIPTORS;
 use crate::request_limits::Found;
 
 /// A member that the older form checks, or the members of the entries of a
@@ -265,12 +267,12 @@ fn entries(
 /// service lists the member faults beside it (measured 2026-12-17 on
 /// `DeleteItem` and `PutItem` for an `Action` of 5).
 ///
-/// The read takes one member at a time, and the attribute values of a member
-/// through [`value_fault`], from the parsed body, so it holds the typed value
-/// of one member, entry field or type descriptor at most. The enum members
-/// this check lists are left out when they are strings, and a null member is
-/// left out, as a missing one is. A `TableName`, `Item` or `Key` that the
-/// member read needs is an empty one.
+/// The read takes one member at a time from the parsed body, and the
+/// attribute values of a member through [`value_fault`], so it holds the
+/// typed value of one member or entry field at most. The enum members this
+/// check lists are left out when they are strings, and a null member is left
+/// out, as a missing one is. A `TableName`, `Item` or `Key` that the member
+/// read needs is an empty one.
 fn type_fault<T: DeserializeOwned>(
     body: &Value,
     values: &str,
@@ -292,52 +294,36 @@ fn type_fault<T: DeserializeOwned>(
             }
             _ => {
                 let others = fillers.into_iter().filter(|(filler, _)| *filler != member);
-                let one = std::iter::once((member, value)).chain(others);
-                serialization_fault(T::deserialize(MapDeserializer::new(one)).map(drop))
+                read_fault::<T>(MapDeserializer::new(once((member, value)).chain(others)))
             }
         }
     })
 }
 
-/// The fault of a typed read when it is a `SerializationException`.
-fn serialization_fault(read: serde_json::Result<()>) -> Option<DynamoDbError> {
-    read.err()
+/// The fault of the typed read of `read` as `T` when it is a
+/// `SerializationException`.
+fn read_fault<'de, T: Deserialize<'de>>(
+    read: impl Deserializer<'de, Error = serde_json::Error>,
+) -> Option<DynamoDbError> {
+    T::deserialize(read)
+        .err()
         .map(crate::deserialize_error)
         .filter(|fault| matches!(fault, DynamoDbError::SerializationException(_)))
 }
 
-/// The `SerializationException` of the typed read of the attribute value
-/// `value`, or `None`. Each type descriptor that the service knows is read
-/// alone, and each value of an `M` or `L` and each member of a set one at a
-/// time, so the read finds a value of the wrong JSON type anywhere in `value`.
-/// A type descriptor that the service does not know is passed over. The
-/// service lists the member faults beside such a descriptor alone, and gives
-/// the exception for a value of the wrong JSON type before or after it in one
-/// value, in a list, in a set, or two maps deep (measured 2026-12-17). It
-/// gives the exception for `{"S": "a", "N": 5}` too.
+/// The `SerializationException` of [`check_types`] for the attribute value
+/// `value`, with the `B` decoder of an item, or `None`. It finds a payload of
+/// the wrong JSON type anywhere in `value`, the first in the order of the
+/// body. It reads a type descriptor with a null payload as absent, and a null
+/// value of an `M` or item of an `L` as no fault, and passes over a type
+/// descriptor that it does not know. The service lists the member faults
+/// beside these, and gives the exception for a payload of the wrong JSON type
+/// before or after them in one value, in a list, in a set, or two maps deep
+/// (measured 2026-12-17).
 fn value_fault(value: &Value) -> Option<DynamoDbError> {
-    let Value::Object(tags) = value else {
-        return serialization_fault(AttributeValue::deserialize(value).map(drop));
-    };
-    tags.iter()
-        .find_map(|(tag, payload)| match (tag.as_str(), payload) {
-            ("M", Value::Object(map)) => map.values().find_map(value_fault),
-            ("L", Value::Array(list)) => list.iter().find_map(value_fault),
-            ("SS" | "NS" | "BS", Value::Array(members)) => members
-                .iter()
-                .filter(|member| !member.is_null())
-                .find_map(|member| serialization_fault(String::deserialize(member).map(drop)))
-                .or_else(|| descriptor_fault(tag, payload)),
-            (tag, _) if TYPE_DESCRIPTORS.contains(&tag) => descriptor_fault(tag, payload),
-            _ => None,
-        })
-}
-
-/// The `SerializationException` of the type descriptor `tag` with its
-/// `payload`, read alone, or `None`.
-fn descriptor_fault(tag: &str, payload: &Value) -> Option<DynamoDbError> {
-    let one = std::iter::once((tag, payload));
-    serialization_fault(AttributeValue::deserialize(MapDeserializer::new(one)).map(drop))
+    check_types(value, decode_base64)
+        .err()
+        .map(crate::serialization_exception)
 }
 
 /// The `SerializationException` of an entry of `Expected` or
@@ -346,7 +332,7 @@ fn descriptor_fault(tag: &str, payload: &Value) -> Option<DynamoDbError> {
 /// read alone. A null field is left out, as a missing one is.
 fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
     let Value::Object(fields) = entry else {
-        return serialization_fault(E::deserialize(entry).map(drop));
+        return read_fault::<E>(entry);
     };
     fields
         .iter()
@@ -354,10 +340,7 @@ fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
             (_, Value::Null) => None,
             ("Value", value) => value_fault(value),
             ("AttributeValueList", Value::Array(list)) => list.iter().find_map(value_fault),
-            (field, value) => {
-                let one = std::iter::once((field, value));
-                serialization_fault(E::deserialize(MapDeserializer::new(one)).map(drop))
-            }
+            (field, value) => read_fault::<E>(MapDeserializer::new(once((field, value)))),
         })
 }
 
@@ -418,6 +401,48 @@ mod tests {
                 }
                 (answer, _) => panic!("{body}: {answer:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn the_first_type_fault_in_the_body_is_the_answer() {
+        // `PutItem` bodies with a number for a string and a string for a
+        // number set. The service answered the one written first, in the
+        // `Item` and across `Item` and `ExpressionAttributeValues` (measured
+        // 2026-12-17, us-east-1).
+        let string = "S value must be a string";
+        let set = "NS value must be an array";
+        let values = json!({":v": {"NS": "1"}});
+        let rows = [
+            (
+                json!({"Item": {"pk": {"S": "a"}, "a": {"S": 5}, "b": {"NS": "1"}}}),
+                string,
+            ),
+            (
+                json!({"Item": {"pk": {"S": "a"}, "b": {"NS": "1"}, "a": {"S": 5}}}),
+                set,
+            ),
+            (
+                json!({"Item": {"pk": {"S": "a"}, "x": {"S": 5}}, "ExpressionAttributeValues": values}),
+                string,
+            ),
+            (
+                json!({"ExpressionAttributeValues": values, "Item": {"pk": {"S": "a"}, "x": {"S": 5}}}),
+                set,
+            ),
+        ];
+        for (mut body, text) in rows {
+            body["TableName"] = json!("t");
+            body["ConditionalOperator"] = json!("XOR");
+            let answer = check_older_form_members("PutItem", &body, &LimitsConfig::default());
+            let Err(DynamoDbError::SerializationException(message)) = answer else {
+                panic!("{body}: {answer:?}");
+            };
+            assert_eq!(
+                message,
+                format!("Start of structure or map found where not expected: {text}"),
+                "{body}"
+            );
         }
     }
 }

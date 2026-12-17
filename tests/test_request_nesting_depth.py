@@ -1210,6 +1210,7 @@ OLDER_FORM_ROWS = [
             ),
             # A number in a set, and a number beside a second type descriptor.
             ("number-in-string-set", {"SS": [5]}, NOT_A_STRING),
+            ("number-after-string-in-string-set", {"SS": ["a", 5]}, NOT_A_STRING),
             ("number-in-number-set", {"NS": [5]}, NOT_A_STRING),
             (
                 "number-in-binary-set",
@@ -1217,6 +1218,20 @@ OLDER_FORM_ROWS = [
                 ("SerializationException", "only base-64-encoded strings are convertible to bytes"),
             ),
             ("string-then-number-type", {"S": "a", "N": 5}, NOT_A_STRING),
+        )
+    ),
+    # A type descriptor with a null payload is read as absent, and a null
+    # value of an `M` or item of an `L` is not a value of the wrong JSON type.
+    *(
+        pytest.param("PutItem", {"Item": _item_x(value), **XOR}, _faults(CO), id=f"put-{name}")
+        for name, value in (
+            ("null-string", {"S": None}),
+            ("string-and-null-number", {"S": "a", "N": None}),
+            ("unknown-and-null-string", {"X": "a", "S": None}),
+            ("null-in-list", {"L": [None]}),
+            ("null-in-list-after-unknown", {"M": {"a": UNKNOWN, "b": {"L": [None]}}}),
+            ("null-in-map", {"M": {"a": None}}),
+            ("null-in-map-after-unknown", {"M": {"u": UNKNOWN, "a": None}}),
         )
     ),
     pytest.param(

@@ -61,8 +61,7 @@ const NULL_VALUE: &str = "The supplied Item contains a null AttributeValue";
 /// 2026-11-24), `N` ahead of `NS`, `NS` ahead of `BS`, and `NS` and `M` ahead
 /// of `L`. Core's list is a private constant of its `partiql` module, as for
 /// [`NULL_VALUE`].
-pub(crate) const TYPE_DESCRIPTORS: [&str; 10] =
-    ["SS", "S", "N", "B", "NS", "BS", "M", "L", "NULL", "BOOL"];
+const TYPE_DESCRIPTORS: [&str; 10] = ["SS", "S", "N", "B", "NS", "BS", "M", "L", "NULL", "BOOL"];
 
 /// The members of the two enums the request-time checks read.
 const RETURN_CONSUMED_CAPACITY: &[&str] = &["INDEXES", "TOTAL", "NONE"];
