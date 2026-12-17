@@ -11,9 +11,13 @@ both times, on a PAY_PER_REQUEST table keyed on pk, with tenant defined, the
 GSI by-tenant on tenant and the vector index idx-drop on embedding.
 DescribeTable was the same before and after each request. The element with no
 action was measured on 2026-11-13 to 2026-11-20 the same way, and its row runs
-on ExtendDB only. The last rows hold the order of these rules after the
-billing mode rule, the index rules and the attribute definitions of a Create.
-Every Delete names an index that the table does not have.
+on ExtendDB only. The other rows hold the order of these rules: the
+projection rule comes after the billing mode rule, the index rules and the
+attribute definitions of a Create, and the one online index limit comes after
+the stream rules and the table lookup. Every Delete names an index that the
+table does not have. Where ExtendDB gives the service's error type with
+another text, the message test is an expected failure on ExtendDB that names
+the issue.
 
 Requests are raw JSON (a client library may not model vector indexes). The
 module skips on a backend that refuses vector indexes.
@@ -54,6 +58,8 @@ TABLE = {
 }
 KEYS_ONLY = {"ProjectionType": "KEYS_ONLY", "NonKeyAttributes": ["label"]}
 TITLE = [{"AttributeName": "title", "AttributeType": "S"}]
+NO_VIEW_TYPE = {"StreamEnabled": True}
+NEW_IMAGE = {"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"}
 LIMIT = (
     "LimitExceededException",
     "Subscriber limit exceeded: Only 1 online index can be created or deleted "
@@ -70,6 +76,19 @@ NO_THROUGHPUT = (
 UNDEFINED_GSI_KEY = (
     "ValidationException",
     f"{INVALID}AttributeDefinitions is not specified for index: byTitle",
+)
+VIEW_TYPE_REQUIRED = (
+    "ValidationException",
+    f"{INVALID}If stream is being enabled then UpdateViewType is required",
+)
+INDEX_WITH_STREAM_CHANGE = (
+    "ValidationException",
+    f"{INVALID}You cannot create or delete index while changing stream status",
+)
+# {table} is the name the row is sent to.
+TABLE_NOT_FOUND = (
+    "ResourceNotFoundException",
+    "Requested resource not found: Table: {table} not found",
 )
 
 
@@ -96,6 +115,14 @@ def gsi_create(name: str) -> dict:
     }
 
 
+# A GSI Create and a vector index Create: two online index actions.
+TWO_INDEXES = {
+    "AttributeDefinitions": TITLE,
+    "GlobalSecondaryIndexUpdates": [gsi_create("byTitle")],
+    "VectorIndexUpdates": [vector_create("one")],
+}
+TWO_VECTOR_INDEXES = {"VectorIndexUpdates": [vector_create("one"), vector_create("two")]}
+
 # Each row: the UpdateTable members, and the service's error type and message.
 ROWS = {
     "an-element-with-no-action": (
@@ -110,14 +137,7 @@ ROWS = {
         {"VectorIndexUpdates": [vector_create("vix", KEYS_ONLY)]},
         KEYS_ONLY_REFUSED,
     ),
-    "a-gsi-create-beside-a-vector-create": (
-        {
-            "AttributeDefinitions": TITLE,
-            "GlobalSecondaryIndexUpdates": [gsi_create("byTitle")],
-            "VectorIndexUpdates": [vector_create("one")],
-        },
-        LIMIT,
-    ),
+    "a-gsi-create-beside-a-vector-create": (TWO_INDEXES, LIMIT),
     "a-gsi-delete-beside-a-vector-create": (
         {
             "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "GsiMissing"}}],
@@ -134,11 +154,7 @@ ROWS = {
         LIMIT,
     ),
     "keys-only-before-the-index-limit": (
-        {
-            "AttributeDefinitions": TITLE,
-            "GlobalSecondaryIndexUpdates": [gsi_create("byTitle")],
-            "VectorIndexUpdates": [vector_create("vix", KEYS_ONLY)],
-        },
+        {**TWO_INDEXES, "VectorIndexUpdates": [vector_create("vix", KEYS_ONLY)]},
         KEYS_ONLY_REFUSED,
     ),
     "keys-only-after-an-undefined-filter-attribute": (
@@ -147,7 +163,9 @@ ROWS = {
                 vector_create(
                     "vix",
                     KEYS_ONLY,
-                    SearchSchema=[{"AttributeName": "tier", "SearchSchemaElementType": "INLINE_FILTER"}],
+                    SearchSchema=[
+                        {"AttributeName": "tier", "SearchSchemaElementType": "INLINE_FILTER"}
+                    ],
                 )
             ]
         },
@@ -181,11 +199,95 @@ ROWS = {
         },
         UNDEFINED_GSI_KEY,
     ),
+    "the-index-limit-after-a-stream-without-a-view-type": (
+        {**TWO_INDEXES, "StreamSpecification": NO_VIEW_TYPE},
+        VIEW_TYPE_REQUIRED,
+    ),
+    "two-vector-creates-after-a-stream-without-a-view-type": (
+        {**TWO_VECTOR_INDEXES, "StreamSpecification": NO_VIEW_TYPE},
+        VIEW_TYPE_REQUIRED,
+    ),
+    "the-index-limit-after-a-stream-disable-with-a-view-type": (
+        {**TWO_INDEXES, "StreamSpecification": {**NEW_IMAGE, "StreamEnabled": False}},
+        (
+            "ValidationException",
+            f"{INVALID}If stream is being disabled, then UpdateViewType must not be specified",
+        ),
+    ),
+    "the-index-limit-after-a-table-warm-throughput": (
+        {
+            **TWO_INDEXES,
+            "WarmThroughput": {"ReadUnitsPerSecond": 13000, "WriteUnitsPerSecond": 5000},
+        },
+        (
+            "ValidationException",
+            f"{INVALID}Create global secondary index cannot be specified when updating "
+            "WarmThroughput",
+        ),
+    ),
+    "the-index-limit-after-a-table-class-and-a-stream-enable": (
+        {
+            **TWO_INDEXES,
+            "TableClass": "STANDARD_INFREQUENT_ACCESS",
+            "StreamSpecification": NEW_IMAGE,
+        },
+        INDEX_WITH_STREAM_CHANGE,
+    ),
+    "the-index-limit-after-a-stream-disable-without-a-stream": (
+        {**TWO_INDEXES, "StreamSpecification": {"StreamEnabled": False}},
+        INDEX_WITH_STREAM_CHANGE,
+    ),
+    "the-index-limit-after-the-stream-change-sentence": (
+        {**TWO_INDEXES, "StreamSpecification": NEW_IMAGE},
+        INDEX_WITH_STREAM_CHANGE,
+    ),
+    "a-stream-without-a-view-type-before-the-table-lookup": (
+        {**TWO_INDEXES, "StreamSpecification": NO_VIEW_TYPE},
+        VIEW_TYPE_REQUIRED,
+    ),
+    "the-index-limit-after-the-table-lookup": (TWO_INDEXES, TABLE_NOT_FOUND),
+    "two-vector-creates-after-the-table-lookup": (TWO_VECTOR_INDEXES, TABLE_NOT_FOUND),
 }
+# The rows sent to a table that does not exist.
+ON_A_MISSING_TABLE = {
+    "a-stream-without-a-view-type-before-the-table-lookup",
+    "the-index-limit-after-the-table-lookup",
+    "two-vector-creates-after-the-table-lookup",
+}
+# The rows where ExtendDB gives the service's error type with another text.
+OTHER_TEXT = {
+    "the-index-limit-after-a-table-warm-throughput": (
+        "#<WARM-THROUGHPUT-GSI-CREATE>: ExtendDB answers that WarmThroughput must be "
+        "the only operation"
+    ),
+    "the-index-limit-after-a-table-class-and-a-stream-enable": (
+        "#<TABLE-CLASS-STREAM-INDEX>: ExtendDB answers that TableClass must be the only operation"
+    ),
+    "the-index-limit-after-a-stream-disable-without-a-stream": (
+        "#<NO-STREAM-INDEX>: ExtendDB answers that the table has no stream to disable"
+    ),
+    "the-index-limit-after-the-table-lookup": (
+        "#1055: ExtendDB answers 'Requested resource not found' without the table name"
+    ),
+    "two-vector-creates-after-the-table-lookup": (
+        "#1055: ExtendDB answers 'Requested resource not found' without the table name"
+    ),
+}
+ON_EXTENDDB = not _is_real_dynamodb()
+EXTENDDB_ONLY_ROW = "an-element-with-no-action"
 EXTENDDB_ONLY = pytest.mark.skipif(
-    _is_real_dynamodb(),
+    not ON_EXTENDDB,
     reason="sends an element as an empty object, which this file does not send to the service",
 )
+
+
+def _marks(row: str, otherwise: str | None = None) -> list:
+    """EXTENDDB_ONLY for the row of the empty element, and a strict xfail on
+    ExtendDB when ExtendDB answers `otherwise`."""
+    marks = [EXTENDDB_ONLY] if row == EXTENDDB_ONLY_ROW else []
+    if otherwise:
+        marks.append(pytest.mark.xfail(ON_EXTENDDB, strict=True, reason=otherwise))
+    return marks
 
 
 def _indexes(client, name: str) -> tuple:
@@ -200,8 +302,10 @@ def _indexes(client, name: str) -> tuple:
 
 
 @pytest.fixture(scope="module")
-def table(dynamodb_client):
-    """The table of the measurement, deleted afterwards."""
+def answers(dynamodb_client):
+    """Each row of ROWS sent once, in order: the status, error type and
+    message, the table it was sent to, and the indexes of the measurement's
+    table before and after. The table is deleted afterwards."""
     name = table_name()
     status, answer = raw_signed_request.client_post(
         dynamodb_client, "CreateTable", {"TableName": name, **TABLE}
@@ -212,7 +316,22 @@ def table(dynamodb_client):
     assert status == 200, answer
     try:
         wait_active(name)
-        yield name
+        recorded = {}
+        for row, (members, _expected) in ROWS.items():
+            if row == EXTENDDB_ONLY_ROW and not ON_EXTENDDB:
+                continue
+            target = f"{name}-missing" if row in ON_A_MISSING_TABLE else name
+            before = _indexes(dynamodb_client, name)
+            status, answer = raw_signed_request.client_post(
+                dynamodb_client, "UpdateTable", {"TableName": target, **members}
+            )
+            got = (
+                status,
+                answer.get("__type", "").rsplit("#", 1)[-1],
+                answer.get("message", answer.get("Message")),
+            )
+            recorded[row] = (got, target, before, _indexes(dynamodb_client, name))
+        yield recorded
     finally:
         try:
             dynamodb_client.delete_table(TableName=name)
@@ -220,19 +339,16 @@ def table(dynamodb_client):
             pass
 
 
+@pytest.mark.parametrize("row", [pytest.param(row, marks=_marks(row)) for row in ROWS])
+def test_the_refused_update_keeps_the_indexes(answers, row):
+    (status, error, _message), _target, before, after = answers[row]
+    assert (status, error) == (400, ROWS[row][1][0]), answers[row]
+    assert after == before
+
+
 @pytest.mark.parametrize(
-    "row",
-    [
-        pytest.param(row, marks=[EXTENDDB_ONLY] if row == "an-element-with-no-action" else [])
-        for row in ROWS
-    ],
+    "row", [pytest.param(row, marks=_marks(row, OTHER_TEXT.get(row))) for row in ROWS]
 )
-def test_the_refused_update_keeps_the_indexes(dynamodb_client, table, row):
-    members, (error, message) = ROWS[row]
-    before = _indexes(dynamodb_client, table)
-    status, answer = raw_signed_request.client_post(
-        dynamodb_client, "UpdateTable", {"TableName": table, **members}
-    )
-    got = (status, answer.get("__type", "").rsplit("#", 1)[-1], answer.get("message", answer.get("Message")))
-    assert got == (400, error, message), answer
-    assert _indexes(dynamodb_client, table) == before
+def test_the_answer_is_the_services(answers, row):
+    (_status, _error, message), target, _before, _after = answers[row]
+    assert message == ROWS[row][1][1].format(table=target), answers[row]

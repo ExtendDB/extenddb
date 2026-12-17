@@ -156,9 +156,9 @@ pub async fn handle_update_table(
     // answered before the stream rule and the index length).
     crate::gsi_updates::validate_gsi_updates(&input)?;
 
-    // The service answers a vector index Create's ProjectionType and the one
-    // online index action rule after the billing mode rules and the index
-    // rules above (measured 2026-12-17).
+    // The service answers a vector index Create's ProjectionType after the
+    // billing mode rules and the index rules above, and before the stream
+    // rules below (measured 2026-12-17).
     extenddb_core::validation::validate_vector_index_actions(&input)?;
 
     validate_stream_specification(&input)?;
@@ -201,6 +201,11 @@ pub async fn handle_update_table(
         ));
     }
     let companion = stream_change_companion(&input);
+    // The service answers the one online index limit after the stream rules,
+    // the table lookup and the stream change sentence (measured 2026-12-17).
+    // `validate_gsi_updates` above has refused an index element with no
+    // action or two, as `online_index_limit` needs.
+    let index_limit = extenddb_core::validation::online_index_limit(&input);
 
     // A created GSI's projected attributes count toward the table's limit
     // together with the indexes it already has: the total CreateTable checks,
@@ -231,6 +236,7 @@ pub async fn handle_update_table(
     let raises_capacity =
         extenddb_core::validation::provisioned_limits::changes_provisioned_capacity(&input);
     if companion.is_some()
+        || index_limit.is_err()
         || projects_attributes
         || touches_warm
         || bare_update
@@ -262,6 +268,7 @@ pub async fn handle_update_table(
         if let Some(companion) = companion {
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
+        index_limit?;
         if let Some(updates) = &input.global_secondary_index_updates
             && projects_attributes
         {
