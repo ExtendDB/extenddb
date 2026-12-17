@@ -16,22 +16,37 @@ body has none of these faults:
   that comes with no expression
 - expression and non-expression parameters in one request
 - a `BatchGetItem` key listed twice in one table
-- a key or value with two type descriptors
+- a `BatchGetItem` key value with two type descriptors
 - a number that cannot be read
 - an empty set
 - an attribute name over the size limit
-- a `BatchWriteItem` `B` value that does not decode as base64, such as `!`
+- a `B` value that does not decode as base64, such as `!` or `YR==`
+
+Amazon DynamoDB finds three faults while it counts the keys or write requests,
+in a table order of its own. They are a number that cannot be read, an empty
+set and a `BatchWriteItem` value with two type descriptors. It answers the
+count for such a fault past the limit in that order, and the fault's text
+otherwise (#2406). ExtendDB answers a number and an empty set wherever they
+sit. It gives the count to two type descriptors in a `BatchWriteItem`, as
+1.2.0 did.
 
 The count still comes ahead of a table that does not exist and a key that
 does not match the schema. It also comes ahead of a `BatchWriteItem` key listed
-twice and a `BatchWriteItem` `B` value that leaves out its `=` padding, such as
-`YQ`. One item can hold such a `B` value and then a value of another JSON
-type. Amazon DynamoDB answers the base64 length text there, and ExtendDB
-answers the text of the later value (#2330). The server gives these answers
-before authorization, where it gave the count. 1.2.0 answered the count first.
+twice. A `B` value that Amazon DynamoDB reads and ExtendDB refuses, such as
+`_w==` or `Y=Q=` (#1307, #2414), gets the count. A `BatchWriteItem` `B` value
+that leaves out its `=` padding, such as `YQ`, gets the count when the body
+has no other fault. With another fault, such as a value of another JSON type
+or two type descriptors, it gets `Base64 encoded length is expected a multiple
+of 4 bytes but found: 2`. The server gives these answers before
+authorization, where it gave the count. 1.2.0 answered the count first.
+
 A dev-mode build of 1.2.0 answered the faults that its request deserializer
-and its `B` padding check find ahead of the count.
+and its `B` padding check find ahead of the count. So a dev-mode client that
+sent `YQ` over the total with no other fault got the base64 length text, and
+it now gets the count.
 
 **Who is affected.** Clients that send a batch over its total count with
-another fault in the body. They get the other fault instead of the count. No
-catalog migration or configuration change is required.
+another fault in the body. They get the other fault instead of the count.
+Dev-mode clients that send a `B` value such as `YQ` over the total get the
+count instead of the base64 length text. No catalog migration or
+configuration change is required.
