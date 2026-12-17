@@ -137,7 +137,17 @@ const CLAUSE_LIMIT: usize = 10;
 /// `ValidationException` with one clause per failed constraint.
 pub fn validate_name_members<P: AsRef<str>>(
     members: &[(&str, P)],
+    bounds: (usize, usize),
+) -> Result<(), DynamoDbError> {
+    validate_members(members, bounds, true)
+}
+
+/// [`validate_name_members`], with the pattern clause only when `pattern`
+/// is `true`.
+fn validate_members<P: AsRef<str>>(
+    members: &[(&str, P)],
     (min, max): (usize, usize),
+    pattern: bool,
 ) -> Result<(), DynamoDbError> {
     let too_short = format!("Member must have length greater than or equal to {min}");
     let too_long = format!("Member must have length less than or equal to {max}");
@@ -153,7 +163,7 @@ pub fn validate_name_members<P: AsRef<str>>(
         } else if length > max {
             failed.push((value, path, too_long.as_str()));
         }
-        if value.is_empty() || validate_table_name_chars(value).is_err() {
+        if pattern && (value.is_empty() || validate_table_name_chars(value).is_err()) {
             failed.push((
                 value,
                 path,
@@ -192,6 +202,60 @@ pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 
 #[cfg(test)]
 mod index_name_tests;
+
+/// The length bounds of an attribute name in a `KeySchema` or
+/// `AttributeDefinitions` member, in characters.
+const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
+
+/// Refuse a `CreateTable` key attribute name outside 1 to 255 characters
+/// (`KEY_ATTRIBUTE_NAME_BOUNDS`), with one clause per name, in the order
+/// `DynamoDB` lists them: the key schema of each global secondary index, the
+/// table's key schema, the attribute definitions, then the key schema of
+/// each local secondary index. These members have no pattern. The length is
+/// counted in characters, as for an index name: `DynamoDB` refuses 256 U+00E9
+/// with these clauses, and not 128 U+1F600 (256 UTF-16 code units). It
+/// refuses a name of more than 255 UTF-8 bytes with another sentence, which
+/// this check does not give (measured in us-east-1 on 2026-12-15).
+///
+/// Only `CreateTable` calls this. A restore does not, so that the backup of
+/// a table that an earlier release created with a longer name still
+/// restores. `ImportTable` and the GSI `Create` of `UpdateTable` do not call
+/// it either, although `DynamoDB` refuses such a name in both (#2271).
+///
+/// # Errors
+///
+/// `ValidationException` with one clause per name outside the bounds, up to
+/// 10 (`CLAUSE_LIMIT`).
+pub fn validate_key_attribute_name_lengths(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    fn push_keys<'a>(
+        members: &mut Vec<(&'a str, String)>,
+        prefix: &str,
+        schema: &'a [KeySchemaElement],
+    ) {
+        members.extend(schema.iter().enumerate().map(|(n, key)| {
+            let path = format!("{prefix}keySchema.{}.member.attributeName", n + 1);
+            (key.attribute_name.as_str(), path)
+        }));
+    }
+    let mut members = Vec::new();
+    for (n, gsi) in input.global_secondary_indexes.iter().flatten().enumerate() {
+        let prefix = format!("globalSecondaryIndexes.{}.member.", n + 1);
+        push_keys(&mut members, &prefix, &gsi.key_schema);
+    }
+    push_keys(&mut members, "", &input.key_schema);
+    for (n, definition) in input.attribute_definitions.iter().enumerate() {
+        let path = format!("attributeDefinitions.{}.member.attributeName", n + 1);
+        members.push((definition.attribute_name.as_str(), path));
+    }
+    for (n, lsi) in input.local_secondary_indexes.iter().flatten().enumerate() {
+        let prefix = format!("localSecondaryIndexes.{}.member.", n + 1);
+        push_keys(&mut members, &prefix, &lsi.key_schema);
+    }
+    validate_members(&members, KEY_ATTRIBUTE_NAME_BOUNDS, false)
+}
+
+#[cfg(test)]
+mod key_attribute_name_length_tests;
 
 /// Validate a `CreateTable` request: the table name, then
 /// [`validate_create_table_constraints`], then

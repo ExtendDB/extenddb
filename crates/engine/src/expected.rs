@@ -11,7 +11,10 @@ use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{CompareOp, Expr, ExpressionMaps, PathElement};
-use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
+use extenddb_core::limits::LimitsConfig;
+use extenddb_core::types::{
+    AttributeValue, ConditionalOperator, ExpectedAttributeValue, attribute_value_size,
+};
 use extenddb_core::validation::number::operations::single_write;
 
 /// Desugar a legacy `Expected` map into a condition expression AST and maps.
@@ -64,6 +67,41 @@ pub fn desugar_expected(
     Ok((combined, maps))
 }
 
+/// Refuse an `Expected` map larger than the item size limit.
+///
+/// The service sizes the map as it sizes an item: the UTF-8 bytes of every
+/// attribute name, plus the size of every `Value` and `AttributeValueList`
+/// member under the item sizing rules. A PutItem, UpdateItem or DeleteItem
+/// whose map exceeds `max_item_size_bytes` is refused after the table lookup
+/// and the key checks, and before the condition is evaluated (measured
+/// 2026-12-11, us-east-1). `ScanFilter` and `QueryFilter` have no such limit.
+///
+/// # Errors
+///
+/// Returns `ValidationException` when the map exceeds `max_item_size_bytes`.
+pub fn validate_expected_size(
+    expected: Option<&HashMap<String, ExpectedAttributeValue>>,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    let mut size = 0usize;
+    for (name, entry) in expected.into_iter().flatten() {
+        size += name.len();
+        size += entry.value.iter().map(attribute_value_size).sum::<usize>();
+        size += entry
+            .attribute_value_list
+            .iter()
+            .flatten()
+            .map(attribute_value_size)
+            .sum::<usize>();
+        if size > limits.max_item_size_bytes {
+            return Err(DynamoDbError::ValidationException(
+                "Item size has exceeded the maximum allowed size".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The text `DynamoDB` gives a `ComparisonOperator` with the wrong number of values.
 fn invalid_argument_count(op: &str) -> String {
     format!(
@@ -71,18 +109,41 @@ fn invalid_argument_count(op: &str) -> String {
     )
 }
 
-/// The checks of the fields an entry holds: `Exists` beside a
-/// `ComparisonOperator`, or false beside a `Value`; neither a `Value` nor a
-/// `ComparisonOperator`; and a `ComparisonOperator` beside both a `Value` and
-/// an `AttributeValueList`, or beside neither when it takes values.
+/// The text of an entry with a `Value` and an `AttributeValueList`, up to the
+/// attribute name.
+pub const VALUE_AND_LIST: &str = "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: ";
+
+/// The text of an entry with an `AttributeValueList` and no
+/// `ComparisonOperator`, up to the attribute name.
+pub const LIST_WITHOUT_OPERATOR: &str = "One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: ";
+
+/// The checks of the fields an entry holds, in this order: `Exists` beside a
+/// `ComparisonOperator`; a `Value` beside an `AttributeValueList`; an
+/// `AttributeValueList` with no `ComparisonOperator`, beside `Exists` or not,
+/// whatever the types of its values; `Exists` false beside a `Value`; neither
+/// a `Value` nor a `ComparisonOperator`; and a `ComparisonOperator` beside
+/// neither when it takes values. The service checks the two
+/// `AttributeValueList` cases in this place (measured 2026-12-16 on `PutItem`,
+/// `UpdateItem` and `DeleteItem`). Here a value in the list that the request
+/// parser refuses (`{}`, a value with two types, an empty set; #2339) and a
+/// number that does not parse (#2177) get their own refusal first.
 fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(), DynamoDbError> {
-    if let Some(exists) = expected.exists {
-        if expected.comparison_operator.is_some() {
-            return Err(DynamoDbError::ValidationException(
-                "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together"
-                    .to_owned(),
-            ));
+    if expected.exists.is_some() && expected.comparison_operator.is_some() {
+        return Err(DynamoDbError::ValidationException(
+            "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together"
+                .to_owned(),
+        ));
+    }
+    match (&expected.attribute_value_list, &expected.value) {
+        (Some(_), Some(_)) => {
+            return Err(single_write(format!("{VALUE_AND_LIST}{attr_name}")));
         }
+        (Some(_), None) if expected.comparison_operator.is_none() => {
+            return Err(single_write(format!("{LIST_WITHOUT_OPERATOR}{attr_name}")));
+        }
+        _ => {}
+    }
+    if let Some(exists) = expected.exists {
         if !exists && expected.value.is_some() {
             return Err(DynamoDbError::ValidationException(
                 "One or more parameter values were invalid: Value cannot be used when Exists is set to false"
@@ -101,9 +162,6 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
         return Ok(());
     };
     match (&expected.attribute_value_list, &expected.value) {
-        (Some(_), Some(_)) => Err(single_write(format!(
-            "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: {attr_name}"
-        ))),
         (None, None) if !matches!(op_str, "NULL" | "NOT_NULL") => Err(single_write(format!(
             "One or more parameter values were invalid: Value or AttributeValueList must be used with ComparisonOperator: {op_str} for Attribute: {attr_name}"
         ))),
@@ -111,15 +169,20 @@ fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(),
     }
 }
 
+/// A `ValidationException` of a check of an `Expected` value, with the prefix
+/// `PutItem`, `UpdateItem` and `DeleteItem` give its text. Any other error
+/// stays as it is.
+fn prefixed(err: DynamoDbError) -> DynamoDbError {
+    match err {
+        DynamoDbError::ValidationException(text) => single_write(text),
+        other => other,
+    }
+}
+
 /// The nesting check of an `Expected` value, with the prefix `PutItem`,
 /// `UpdateItem` and `DeleteItem` give its text (measured 2026-12-12).
 fn check_value_depth(value: &AttributeValue) -> Result<(), DynamoDbError> {
-    extenddb_core::validation::validate_expression_value_nesting_depth(value).map_err(|err| {
-        match err {
-            DynamoDbError::ValidationException(text) => single_write(text),
-            other => other,
-        }
-    })
+    extenddb_core::validation::validate_expression_value_nesting_depth(value).map_err(prefixed)
 }
 
 /// Desugar a single `ExpectedAttributeValue` into a condition expression.
@@ -217,6 +280,14 @@ fn desugar_one(
     if !count_ok {
         return Err(single_write(invalid_argument_count(op_str)));
     }
+    // The value checks of `ScanFilter` follow the value count above, as on
+    // the service: a type the operator does not take, values of two types,
+    // and a `BETWEEN` range whose lower bound is above its upper bound. The
+    // service sends each after `1 validation error detected: `, also for a
+    // table that does not exist (measured 2026-12-12 and 2026-12-13 on
+    // PutItem, UpdateItem and DeleteItem). The count above is the only count
+    // check of an entry.
+    crate::legacy_filter::validate_legacy_values(op_str, vals).map_err(prefixed)?;
 
     match op_str {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" => {
@@ -296,16 +367,12 @@ fn desugar_one(
 }
 
 /// Combine multiple conditions with AND or OR.
-fn combine_conditions(mut conditions: Vec<Expr>, op: ConditionalOperator) -> Expr {
-    debug_assert!(!conditions.is_empty());
-    let mut result = conditions.remove(0);
-    for cond in conditions {
-        result = match op {
-            ConditionalOperator::And => Expr::And(Box::new(result), Box::new(cond)),
-            ConditionalOperator::Or => Expr::Or(Box::new(result), Box::new(cond)),
-        };
-    }
-    result
+fn combine_conditions(conditions: Vec<Expr>, op: ConditionalOperator) -> Expr {
+    let join = match op {
+        ConditionalOperator::And => Expr::And,
+        ConditionalOperator::Or => Expr::Or,
+    };
+    Expr::join_balanced(conditions, join).expect("an empty Expected is refused before this")
 }
 
 /// Generate a unique placeholder name for desugared values.
@@ -357,6 +424,14 @@ mod tests {
         AttributeValue::S(v.to_owned())
     }
 
+    fn n(v: &str) -> AttributeValue {
+        AttributeValue::N(v.to_owned())
+    }
+
+    fn ss(v: &str) -> AttributeValue {
+        AttributeValue::SS([v.to_owned()].into())
+    }
+
     fn desugar_tested(
         tested: ExpectedAttributeValue,
     ) -> Result<(Expr, ExpressionMaps), DynamoDbError> {
@@ -376,7 +451,8 @@ mod tests {
     /// UpdateItem or DeleteItem: a wrong number of values (2026-11-13,
     /// 2026-11-14 and 2026-11-17, and NOT_NULL with a one-value list on
     /// 2026-12-13), both `Value` and `AttributeValueList` (2026-11-17), and
-    /// neither (2026-11-14).
+    /// neither (2026-11-14). A wrong number of values of a type the operator
+    /// does not take gets the count text (2026-12-12 and 2026-12-14).
     #[test]
     fn refused_entries_get_the_measured_text() {
         const PREFIX: &str =
@@ -443,6 +519,15 @@ mod tests {
                 make_expected(Some("FOO"), Some(vec![s("READY")]), Some(s("READY"))),
                 BOTH.to_owned(),
             ),
+            (make_expected(Some("GT"), Some(vec![ss("a"), ss("b")]), None), count("GT")),
+            (
+                make_expected(Some("BETWEEN"), Some(vec![AttributeValue::Bool(true)]), None),
+                count("BETWEEN"),
+            ),
+            (
+                make_expected(Some("BEGINS_WITH"), Some(vec![n("1"), n("2")]), None),
+                count("BEGINS_WITH"),
+            ),
         ];
         for op in [
             "LE",
@@ -460,6 +545,112 @@ mod tests {
             let label = format!("{tested:?}");
             let got = message(desugar_tested(tested));
             assert_eq!(got, format!("{PREFIX}{want}"), "{label}");
+        }
+    }
+
+    /// An `AttributeValueList` with no `ComparisonOperator` gets its own text
+    /// alone and beside `Exists`, whatever the types of its values, and the
+    /// text for both fields beside a `Value`, also with an empty list. Both
+    /// come ahead of the nesting check of the list's values (measured
+    /// 2026-12-16 on `PutItem`, `UpdateItem` and `DeleteItem`). The values the
+    /// request parser refuses (#2339) and a number that does not parse (#2177)
+    /// never reach this check.
+    #[test]
+    fn a_list_without_an_operator_gets_the_measured_text() {
+        const ONLY: &str = "1 validation error detected: One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: tested";
+        const BOTH: &str = "1 validation error detected: One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: tested";
+        let exists = |exists, tested| ExpectedAttributeValue {
+            exists: Some(exists),
+            ..tested
+        };
+        let list = |values| make_expected(None, Some(values), None);
+        let both = |values| make_expected(None, Some(values), Some(s("READY")));
+        let mut deep = s("leaf");
+        for _ in 0..33 {
+            deep = AttributeValue::M(std::collections::BTreeMap::from([("n".to_owned(), deep)]));
+        }
+        let rows = [
+            (list(vec![s("READY")]), ONLY),
+            (list(vec![]), ONLY),
+            (list(vec![s("READY"), n("1")]), ONLY),
+            (list(vec![deep.clone()]), ONLY),
+            (exists(true, list(vec![deep.clone()])), ONLY),
+            (exists(false, list(vec![s("READY")])), ONLY),
+            (both(vec![deep]), BOTH),
+            (both(vec![]), BOTH),
+            (exists(true, both(vec![s("READY")])), BOTH),
+            (exists(false, both(vec![s("READY")])), BOTH),
+        ];
+        for (tested, want) in rows {
+            let label = format!("{tested:?}");
+            assert_eq!(message(desugar_tested(tested)), want, "{label}");
+        }
+    }
+
+    /// A field fault in `z` comes ahead of a value fault in `a`: a type the
+    /// operator does not take, values of two types, an inverted `BETWEEN`
+    /// range or a value beside `NOT_NULL` (measured 2026-12-14 on `PutItem`,
+    /// `UpdateItem` and `DeleteItem`, and 2026-12-16 for an
+    /// `AttributeValueList` with no `ComparisonOperator`). `Exists` beside a
+    /// `ComparisonOperator` comes ahead of a `Value` beside an
+    /// `AttributeValueList` (2026-12-16). The `Exists` faults and the empty
+    /// entry get the texts of #1077.
+    #[test]
+    fn a_field_fault_comes_ahead_of_a_value_fault_in_another_entry() {
+        const PREFIX: &str =
+            "1 validation error detected: One or more parameter values were invalid: ";
+        let value_faults = [
+            make_expected(Some("GT"), Some(vec![ss("a")]), None),
+            make_expected(Some("IN"), Some(vec![s("x"), n("1")]), None),
+            make_expected(Some("BETWEEN"), Some(vec![n("9"), n("1")]), None),
+            make_expected(Some("NOT_NULL"), Some(vec![s("x")]), None),
+        ];
+        let field_faults = [
+            (
+                ExpectedAttributeValue {
+                    exists: Some(true),
+                    ..make_expected(Some("EQ"), Some(vec![s("x")]), None)
+                },
+                "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together".to_owned(),
+            ),
+            (
+                ExpectedAttributeValue {
+                    exists: Some(false),
+                    ..make_expected(None, None, Some(s("x")))
+                },
+                "One or more parameter values were invalid: Value cannot be used when Exists is set to false".to_owned(),
+            ),
+            (
+                make_expected(None, None, None),
+                "One or more parameter values were invalid: Value or ComparisonOperator must be specified".to_owned(),
+            ),
+            (
+                make_expected(Some("EQ"), Some(vec![s("x")]), Some(s("x"))),
+                format!("{PREFIX}Value and AttributeValueList cannot be used together for Attribute: z"),
+            ),
+            (
+                make_expected(Some("EQ"), None, None),
+                format!("{PREFIX}Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z"),
+            ),
+            (
+                make_expected(None, Some(vec![s("x")]), None),
+                format!("{PREFIX}AttributeValueList can only be used with a ComparisonOperator for Attribute: z"),
+            ),
+            (
+                ExpectedAttributeValue {
+                    exists: Some(true),
+                    ..make_expected(Some("EQ"), Some(vec![s("x")]), Some(s("x")))
+                },
+                "One or more parameter values were invalid: Exists and ComparisonOperator cannot be used together".to_owned(),
+            ),
+        ];
+        for a in &value_faults {
+            for (z, want) in &field_faults {
+                let expected =
+                    HashMap::from([("a".to_owned(), a.clone()), ("z".to_owned(), z.clone())]);
+                let got = message(desugar_expected(&expected, ConditionalOperator::And));
+                assert_eq!(&got, want, "a: {a:?}, z: {z:?}");
+            }
         }
     }
 
@@ -519,6 +710,98 @@ mod tests {
             let result = desugar_tested(tested);
             assert!(result.is_ok(), "{label}: {result:?}");
         }
+    }
+
+    fn exists_false() -> ExpectedAttributeValue {
+        ExpectedAttributeValue {
+            value: None,
+            exists: Some(false),
+            comparison_operator: None,
+            attribute_value_list: None,
+        }
+    }
+
+    /// Entries whose values the service sizes as an item's: 100 bytes for the
+    /// two strings, 16 for a 30-digit number (its text is 30), 10 for the
+    /// binary, 9 for the list, 7 for the map. Their names are 10 bytes.
+    fn valued_entries() -> (HashMap<String, ExpectedAttributeValue>, usize) {
+        let s = |t: &str| AttributeValue::S(t.to_owned());
+        let mut entries = HashMap::new();
+        entries.insert(
+            "v".to_owned(),
+            make_expected(Some("EQ"), None, Some(s(&"y".repeat(50)))),
+        );
+        entries.insert(
+            "w".to_owned(),
+            make_expected(
+                Some("BETWEEN"),
+                Some(vec![s(&"a".repeat(25)), s(&"b".repeat(25))]),
+                None,
+            ),
+        );
+        entries.insert(
+            "x".to_owned(),
+            make_expected(None, None, Some(AttributeValue::N("1".repeat(30)))),
+        );
+        entries.insert(
+            "y".to_owned(),
+            make_expected(
+                Some("EQ"),
+                Some(vec![AttributeValue::B(b"0123456789".to_vec())]),
+                None,
+            ),
+        );
+        entries.insert(
+            "z1".to_owned(),
+            make_expected(
+                Some("EQ"),
+                Some(vec![AttributeValue::L(vec![
+                    s("ab"),
+                    AttributeValue::N("1".to_owned()),
+                ])]),
+                None,
+            ),
+        );
+        entries.insert(
+            "z2".to_owned(),
+            make_expected(
+                Some("EQ"),
+                Some(vec![AttributeValue::M(std::collections::BTreeMap::from([
+                    ("k".to_owned(), s("ab")),
+                ]))]),
+                None,
+            ),
+        );
+        entries.insert("é".to_owned(), exists_false());
+        (entries, 10 + 50 + 50 + 16 + 10 + 9 + 7)
+    }
+
+    /// An `Expected` map whose names and values total `total` bytes.
+    fn expected_of_size(total: usize) -> HashMap<String, ExpectedAttributeValue> {
+        let (mut entries, used) = valued_entries();
+        let rest = total - used;
+        let count = rest / 8 - 1;
+        for i in 0..count {
+            entries.insert(format!("n{i:07}"), exists_false());
+        }
+        entries.insert("r".repeat(rest - count * 8), exists_false());
+        entries
+    }
+
+    #[test]
+    fn expected_size_counts_names_and_values_up_to_the_item_limit() {
+        let limits = LimitsConfig::default();
+        assert_eq!(limits.max_item_size_bytes, 409_600);
+        let at_limit = expected_of_size(409_600);
+        assert!(validate_expected_size(Some(&at_limit), &limits).is_ok());
+        let over = expected_of_size(409_601);
+        match validate_expected_size(Some(&over), &limits) {
+            Err(DynamoDbError::ValidationException(msg)) => {
+                assert_eq!(msg, "Item size has exceeded the maximum allowed size");
+            }
+            other => panic!("expected the size refusal, got {other:?}"),
+        }
+        assert!(validate_expected_size(None, &limits).is_ok());
     }
 
     #[test]

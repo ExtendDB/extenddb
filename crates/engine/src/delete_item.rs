@@ -89,6 +89,12 @@ pub async fn handle_delete_item(
     // A legacy Expected value's number is read ahead of the condition
     // (measured 2026-11-11).
     extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
+    // Values over the size limit come next (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
     // The single-item write APIs name no expression in the values message and
     // wrap every expression-stage error in `1 validation error detected: `.
     extenddb_core::expression::validate_expression_param_usage(
@@ -151,6 +157,8 @@ pub async fn handle_delete_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
     // A condition path into a key attribute comes after the key checks
     // (measured 2026-12-12) and before a value of 32 wrappers (measured
     // 2026-12-14).

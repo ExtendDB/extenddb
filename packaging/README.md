@@ -424,9 +424,14 @@ tags as before.
   power wherever it is used.
 - A GitHub environment `release-please` with deployment branch rule
   `branch: main`, no required reviewers and administrator bypass off
-  ("Allow administrators to bypass configured protection rules"), and the
-  App's private key as the secret `RELEASE_APP_PRIVATE_KEY`. Only the two
-  jobs that mint the App's token name this environment.
+  ("Allow administrators to bypass configured protection rules"), and no
+  secrets. Only the two jobs that mint the App's token name this
+  environment.
+- The App's private key in AWS Secrets Manager, as the JSON key
+  `private_key` of the secret that `release.yml` names. An AWS role, also
+  named in `release.yml`, trusts only the `release-please` environment
+  through the OIDC `sub` claim and may read only that secret. Build the JSON
+  and rotate the key as the header of `project-status-sweep.yml` says.
 - A new tag ruleset, `release-tag-creation`, on `refs/tags/v*` with the one
   rule "Restrict creations" and the App as its only bypass actor
   ("Always allow"). Clear the rules that GitHub selects by default for a new
@@ -661,10 +666,11 @@ Setup, in this order (this section and "The release PR" above):
    ```
 
    `release-auto` needs no setup; the first run that names it creates it.
-4. Switch the release PR on ("The release PR", one-time setup): the App,
-   the `release-please` environment, the `release-tag-creation` ruleset,
-   the release branch ruleset, and last `RELEASE_APP_CLIENT_ID`. Until the
-   variable is set, releases are made by hand ("Releasing by hand").
+4. Switch the release PR on ("The release PR", one-time setup): the App
+   and its key in AWS Secrets Manager, the `release-please` environment,
+   the `release-tag-creation` ruleset, the release branch ruleset, and last
+   `RELEASE_APP_CLIENT_ID`. Until the variable is set, releases are made by
+   hand ("Releasing by hand").
 5. Within two days before the first run of `release-publish.yml`, add the
    trusted publishers: before you approve the first release PR, or before a
    whole release by hand ("Releasing by hand"), whichever comes first. npm
