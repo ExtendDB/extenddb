@@ -223,6 +223,21 @@ pub async fn handle_transact_write_items(
         fingerprint: fingerprint.as_str(),
     });
 
+    // Collect ItemCollectionMetrics per table for write operations. When SIZE
+    // was requested the member is present even with nothing to report (no
+    // table has a local secondary index): the service returns `{}` there
+    // (measured 2026-10-14), and omits the member only when it was not asked for.
+    let mut all_icm: HashMap<String, Vec<extenddb_core::types::ItemCollectionMetrics>> =
+        HashMap::new();
+    for p in &prepared {
+        if let Some(m) = p.item_collection_metric(input.return_item_collection_metrics) {
+            all_icm
+                .entry(p.table_name().to_owned())
+                .or_default()
+                .push(m);
+        }
+    }
+
     let images = match ctx.storage.transact_write_items(&ops, idempotency).await {
         Ok(images) => images,
         Err(extenddb_storage::error::StorageError::IdempotentReplay) => {
@@ -255,9 +270,13 @@ pub async fn handle_transact_write_items(
                     )
                 }
             };
+            // The replay lists the same item collections as the first send,
+            // and leaves the member out when it has none to list: with SIZE
+            // and no local secondary index the first send answers `{}` and
+            // the replay no member (measured 2026-12-17).
             let output = TransactWriteItemsOutput {
                 consumed_capacity,
-                item_collection_metrics: None,
+                item_collection_metrics: (!all_icm.is_empty()).then_some(all_icm),
             };
             return Ok(DispatchResult::body_only(serialize_output(&output)?));
         }
@@ -321,20 +340,6 @@ pub async fn handle_transact_write_items(
         }),
     );
 
-    // Collect ItemCollectionMetrics per table for write operations. When SIZE
-    // was requested the member is present even with nothing to report (no
-    // table has a local secondary index): the service returns `{}` there
-    // (measured 2026-10-14), and omits the member only when it was not asked for.
-    let mut all_icm: HashMap<String, Vec<extenddb_core::types::ItemCollectionMetrics>> =
-        HashMap::new();
-    for p in &prepared {
-        if let Some(m) = p.item_collection_metric(input.return_item_collection_metrics) {
-            all_icm
-                .entry(p.table_name().to_owned())
-                .or_default()
-                .push(m);
-        }
-    }
     let item_collection_metrics = match input.return_item_collection_metrics {
         extenddb_core::types::ReturnItemCollectionMetrics::None => None,
         extenddb_core::types::ReturnItemCollectionMetrics::Size => Some(all_icm),
