@@ -1,10 +1,11 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-//! The nesting text of an `Expected` value, and the texts of an
-//! `AttributeValueList` beside a `Value` or with no `ComparisonOperator`,
-//! without `1 validation error detected: `, for a `PutItem`, `UpdateItem` or
+//! The older form in which the service reads a `PutItem`, `UpdateItem` or
 //! `DeleteItem` whose members that the operation reads are 128 JSON levels
-//! deep or more.
+//! deep or more ([`older_form`]): its member checks
+//! (`extenddb_engine::check_older_form_members`), and the nesting text of an
+//! `Expected` value and the texts of an `AttributeValueList` beside a `Value`
+//! or with no `ComparisonOperator`, without `1 validation error detected: `.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::params::NESTING_MESSAGE;
@@ -13,34 +14,43 @@ use serde_json::Value;
 
 use crate::request_parse::nesting_depth;
 
-/// Whether the service reads this request in its older form for the texts
-/// of [`bare_nesting_text`]: a `PutItem`, `UpdateItem` or `DeleteItem`
-/// whose members that the operation reads are 128 JSON levels deep or more
-/// ([`read_levels`]). There it sends the nesting text without
-/// `1 validation error detected: ` (measured 2026-12-14, us-east-1: a `Value`
-/// of 62 nested maps, 128 levels, gets the text alone, and one of 61 maps
-/// around a string set, 127 levels, gets the prefix). `depth` is the depth of
+/// Whether the service reads this request in its older form: a `PutItem`,
+/// `UpdateItem` or `DeleteItem` whose members that the operation reads are
+/// 128 JSON levels deep or more ([`read_levels`]). `depth` is the depth of
 /// the whole body, never less than that of the members read, so a body of
-/// fewer than 128 levels is not walked. A body with `ExpressionAttributeValues`
-/// is left out: the nesting text there comes from those values, which the
-/// service names in its older form (#1858).
-pub(super) fn expected_nesting_is_bare(operation: &str, depth: usize, input: &Value) -> bool {
+/// fewer than 128 levels is not walked. Measured 2026-12-14 and 2026-12-17,
+/// us-east-1: a `Value` of 62 nested maps, 128 levels, is read in that form,
+/// and one of 61 maps, 126 levels, or of 61 maps around a string set, 127
+/// levels, is not.
+pub(super) fn older_form(operation: &str, depth: usize, input: &Value) -> bool {
     depth >= 128
         && matches!(operation, "PutItem" | "UpdateItem" | "DeleteItem")
+        && read_levels(operation, input) >= 128
+}
+
+/// Whether the texts of [`bare_nesting_text`] go without
+/// `1 validation error detected: `: a request in the [`older_form`] with no
+/// `ExpressionAttributeValues`. Beside those values the service answers an
+/// `Expected` value with its usage text, and a value nested past the limit
+/// in them with a text that names its key (#1858).
+pub(super) fn expected_nesting_is_bare(operation: &str, depth: usize, input: &Value) -> bool {
+    older_form(operation, depth, input)
         && input
             .get("ExpressionAttributeValues")
             .is_none_or(Value::is_null)
-        && read_levels(operation, input) >= 128
 }
 
 /// The JSON levels of `input` counted over the members that the operation
 /// reads: `Item` (`PutItem`) or `Key`, the `Value` of each `AttributeUpdates`
-/// entry (`UpdateItem`), and the `Value` and `AttributeValueList` of each
-/// `Expected` entry. The service counts no other member (measured 2026-12-14,
-/// us-east-1, beside a `Value` of 33 maps: an unknown member of 127 to 130
-/// nested lists, at the top level or in the entry, keeps the prefix, and so
-/// does a `Key`, `Item` or `AttributeUpdates` value of 63 maps in an
-/// operation that does not have that member).
+/// entry (`UpdateItem`), the `Value` and `AttributeValueList` of each
+/// `Expected` entry, and `ExpressionAttributeValues`. The service counts no
+/// other member (measured 2026-12-14, us-east-1, beside a `Value` of 33 maps:
+/// an unknown member of 127 to 130 nested lists, at the top level or in the
+/// entry, keeps the prefix, and so does a `Key`, `Item` or `AttributeUpdates`
+/// value of 63 maps in an operation that does not have that member). Measured
+/// 2026-12-17, us-east-1: an `ExpressionAttributeValues` value of 62 maps,
+/// 127 levels, is not read in the older form, and one of 62 maps around a
+/// string set, 128 levels, is.
 fn read_levels(operation: &str, input: &Value) -> usize {
     let levels = |value: Option<&Value>| {
         value.map_or(0, |value| {
@@ -76,6 +86,7 @@ fn read_levels(operation: &str, input: &Value) -> usize {
     1 + levels(input.get(item))
         .max(entries("Expected", &["Value", "AttributeValueList"]))
         .max(updates)
+        .max(levels(input.get("ExpressionAttributeValues")))
 }
 
 /// `err` without `1 validation error detected: ` when it is the nesting text
@@ -103,7 +114,7 @@ pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
 
 #[cfg(test)]
 mod tests {
-    use super::{bare_nesting_text, expected_nesting_is_bare};
+    use super::{bare_nesting_text, expected_nesting_is_bare, older_form};
     use crate::request_parse::nesting_depth;
     use extenddb_core::error::DynamoDbError;
     use extenddb_core::partiql::params::NESTING_MESSAGE;
@@ -189,6 +200,40 @@ mod tests {
                 !expected_nesting_is_bare("TransactWriteItems", depth, &body),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn the_older_form_counts_the_expression_attribute_values() {
+        // Each body, and whether `PutItem`, `UpdateItem` and `DeleteItem` read
+        // it in the older form (measured 2026-12-17, us-east-1). The nesting
+        // text keeps its prefix beside `ExpressionAttributeValues`.
+        let leaf = json!({"S": "leaf"});
+        let set = json!({"SS": ["x"]});
+        let rows = [
+            (
+                "values-maps-62",
+                json!({"ExpressionAttributeValues": {":v": maps(62, &leaf)}}),
+                false,
+            ),
+            (
+                "values-maps-62-around-set",
+                json!({"ExpressionAttributeValues": {":v": maps(62, &set)}}),
+                true,
+            ),
+            (
+                "value-maps-62-beside-values",
+                json!({"Expected": {"a": {"Value": maps(62, &leaf)}}, "ExpressionAttributeValues": {":v": leaf}}),
+                true,
+            ),
+        ];
+        for (name, body, older) in rows {
+            let depth = nesting_depth(body.to_string().as_bytes());
+            for op in ["PutItem", "UpdateItem", "DeleteItem"] {
+                assert_eq!(older_form(op, depth, &body), older, "{name} {op}");
+                assert!(!expected_nesting_is_bare(op, depth, &body), "{name} {op}");
+            }
+            assert!(!older_form("TransactWriteItems", depth, &body), "{name}");
         }
     }
 

@@ -55,6 +55,73 @@ pub(crate) fn validation_refusal(mut parts: Vec<String>) -> DynamoDbError {
     })
 }
 
+/// The constraint a member the request does not carry fails.
+const NOT_NULL: &str = "Member must not be null";
+
+/// The values of `ReturnValuesOnConditionCheckFailure`, as the service lists
+/// them.
+const ON_FAILURE_VALUES: &[&str] = &["ALL_OLD", "NONE"];
+
+/// The values of `ReturnConsumedCapacity`, as the service lists them.
+const CONSUMED_CAPACITY_VALUES: &[&str] = &["INDEXES", "TOTAL", "NONE"];
+
+/// The failed constraints of one request, each worded as the service words
+/// it, in the order the service reports them. The request checks of
+/// `crate::partiql` and of `crate::older_form` build it.
+#[derive(Default)]
+pub(crate) struct Found(Vec<String>);
+
+impl Found {
+    /// A value that fails `constraint`, echoed as it was sent.
+    pub(crate) fn add(&mut self, value: &str, path: &str, constraint: &str) {
+        self.0.push(format!(
+            "Value '{value}' at '{path}' failed to satisfy constraint: {constraint}"
+        ));
+    }
+
+    /// A member the request does not carry.
+    pub(crate) fn null(&mut self, path: &str) {
+        self.0.push(format!(
+            "Value null at '{path}' failed to satisfy constraint: {NOT_NULL}"
+        ));
+    }
+
+    /// An enum member's value, which must be one of `values`.
+    pub(crate) fn one_of(&mut self, value: Option<&Value>, path: &str, values: &[&str]) {
+        if let Some(Value::String(value)) = value
+            && !values.contains(&value.as_str())
+        {
+            self.add(value, path, &crate::enum_constraint(values));
+        }
+    }
+
+    /// A request object's `ReturnValuesOnConditionCheckFailure`.
+    pub(crate) fn on_failure(&mut self, request: &Value, path: &str) {
+        self.one_of(
+            request.get("ReturnValuesOnConditionCheckFailure"),
+            path,
+            ON_FAILURE_VALUES,
+        );
+    }
+
+    /// The request's `ReturnConsumedCapacity`.
+    pub(crate) fn consumed_capacity(&mut self, body: &Value) {
+        self.one_of(
+            body.get("ReturnConsumedCapacity"),
+            "returnConsumedCapacity",
+            CONSUMED_CAPACITY_VALUES,
+        );
+    }
+
+    /// The [`validation_refusal`] of the failed constraints, if any.
+    pub(crate) fn into_result(self) -> Result<(), DynamoDbError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        Err(validation_refusal(self.0))
+    }
+}
+
 /// The longest `ClientRequestToken`, in code points.
 pub(crate) const MAX_CLIENT_REQUEST_TOKEN: usize = 36;
 

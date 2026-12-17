@@ -60,18 +60,21 @@ pub const MAP_KEYS_NAME: &str = "Map keys must satisfy constraint: \
 /// The clause of a table name under the minimum length. It names the
 /// service's minimum, 3, whatever the deployment's is, as the sentence of
 /// [`validate_table_name`] does.
-pub(crate) const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
+pub const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
 
 /// The clause of a table name over the maximum length, which names the
 /// service's maximum, 255, in the same way.
-pub(crate) const TOO_LONG: &str = "Member must have length less than or equal to 255";
+pub const TOO_LONG: &str = "Member must have length less than or equal to 255";
+
+/// The clause of a name outside the table name pattern.
+pub const PATTERN_CLAUSE: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
 
 /// The bound of the `TableName` member, in characters.
-const MEMBER_MAX: usize = 1024;
+pub const MEMBER_MAX: usize = 1024;
 
 /// The clauses of the `TableName` member's bounds.
-const MEMBER_TOO_SHORT: &str = "Member must have length greater than or equal to 1";
-const MEMBER_TOO_LONG: &str = "Member must have length less than or equal to 1024";
+pub const MEMBER_TOO_SHORT: &str = "Member must have length greater than or equal to 1";
+pub const MEMBER_TOO_LONG: &str = "Member must have length less than or equal to 1024";
 
 /// The constraint list of a `BatchWriteItem` `RequestItems` key over the
 /// member's bound (measured 2026-12-03).

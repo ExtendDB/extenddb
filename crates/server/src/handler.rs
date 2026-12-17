@@ -15,7 +15,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
-use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare};
+use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare, older_form};
 use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -181,6 +181,16 @@ pub(crate) async fn handle_request(
             return error_response(&e, &request_id);
         }
     };
+
+    // A PutItem, UpdateItem or DeleteItem that the service reads in its older
+    // form gets the member checks of that form first, ahead of the table name
+    // gate in `authorize_request` (see `extenddb_engine::check_older_form_members`).
+    if older_form(&operation, depth, &input)
+        && let Err(e) = extenddb_engine::check_older_form_members(&operation, &input, &state.limits)
+    {
+        record_refused_request(&state.metrics, &e, &account_id, &operation);
+        return error_response(&e, &request_id);
+    }
 
     // A SearchVectors request is checked before it is authorized, as far as
     // the checks need no table: the body, IndexName, SearchVector, TopK, the

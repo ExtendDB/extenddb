@@ -94,10 +94,10 @@ def deep_recursion():
     sys.setrecursionlimit(previous)
 
 
-def _deep(wrappers: int) -> dict:
-    """`wrappers` single-key maps around a string leaf: depth 1 is
-    `{"M":{"n":{"S":"leaf"}}}`."""
-    value: dict = {"S": "leaf"}
+def _deep(wrappers: int, leaf: dict | None = None) -> dict:
+    """`wrappers` single-key maps around `leaf`, a string leaf by default:
+    depth 1 is `{"M":{"n":{"S":"leaf"}}}`."""
+    value: dict = leaf or {"S": "leaf"}
     for _ in range(wrappers):
         value = {"M": {"n": value}}
     return value
@@ -433,6 +433,440 @@ def test_only_the_members_read_drop_the_prefix_of_the_nesting_text(
     body.update(members)
     status, answer = client_post(dynamodb_client, operation, body)
     message = NEST_FULL if operation in bare_on else "1 validation error detected: " + NEST_FULL
+    assert status == 400, answer
+    assert (
+        answer.get("__type", "").split("#")[-1],
+        answer.get("message", answer.get("Message")),
+    ) == ("ValidationException", message), answer
+
+
+def _clause(value: str, member: str, constraint: str) -> str:
+    return f"Value '{value}' at '{member}' failed to satisfy constraint: {constraint}"
+
+
+def _value_set(value: str, member: str, values: list[str]) -> str:
+    return _clause(value, member, f"Member must satisfy enum value set: [{', '.join(values)}]")
+
+
+def _null(member: str) -> str:
+    return f"Value null at '{member}' failed to satisfy constraint: Member must not be null"
+
+
+def _faults(*clauses: str) -> str:
+    count = len(clauses)
+    return f"{count} validation error{'' if count == 1 else 's'} detected: " + "; ".join(clauses)
+
+
+def _name(value: str, constraint: str) -> str:
+    return _clause(value, "tableName", constraint)
+
+
+# The member faults as the service words them in its older form.
+RV = _value_set("BOGUS", "returnValues", ["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"])
+CO = _value_set("XOR", "conditionalOperator", ["OR", "AND"])
+RCC = _value_set("BOGUS", "returnConsumedCapacity", ["INDEXES", "TOTAL", "NONE"])
+RICM = _value_set("BOGUS", "returnItemCollectionMetrics", ["SIZE", "NONE"])
+RVOCCF = _value_set("BOGUS", "returnValuesOnConditionCheckFailure", ["ALL_OLD", "NONE"])
+SHORT = "Member must have length greater than or equal to 3"
+LONG = "Member must have length less than or equal to 255"
+PATTERN = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+EMPTY = "Member must have length greater than or equal to 1"
+MEMBER_LONG = "Member must have length less than or equal to 1024"
+
+XOR = {"ConditionalOperator": "XOR"}
+BAD_RV = {"ReturnValues": "BOGUS"}
+BAD_RCC = {"ReturnConsumedCapacity": "BOGUS"}
+BAD_RICM = {"ReturnItemCollectionMetrics": "BOGUS"}
+BAD_RVOCCF = {"ReturnValuesOnConditionCheckFailure": "BOGUS"}
+ALL_BAD = {**XOR, **BAD_RV, **BAD_RCC, **BAD_RICM, **BAD_RVOCCF}
+LEFT_OUT = object()
+EMOJI = "\U0001f600"
+OPS = ("PutItem", "UpdateItem", "DeleteItem")
+
+
+def _two_entries(wrappers: int) -> dict:
+    return {"a": {"Value": _deep(wrappers)}, "b": {"Value": {"S": "x"}}}
+
+
+# PutItem, UpdateItem and DeleteItem bodies that the service reads in its older
+# form, and its answer. Each body names a table that no table carries, holds
+# the key as its `Item` or `Key` and the `Expected` value
+# `{"data": {"Value": <100 maps>}, "other": {"Value": {"S": "a"}}}` (204 JSON
+# levels), with the row's members on top; LEFT_OUT leaves a member out. The
+# service lists every member fault in one message, in a fixed order for each
+# operation. A missing or empty table name, and one over 1024 UTF-16 code
+# units, is a member fault in that order. Any other fault of the name is
+# checked only when every member passes, with the length in UTF-16 code
+# units. The rows of 61 maps (126 levels) are read in the newer form.
+# Measured in us-east-1 on 2026-12-17, 2 of 2 sends per row.
+OLDER_FORM_ROWS = [
+    pytest.param("PutItem", {**XOR, **BAD_RV}, _faults(RV, CO), id="put-xor-rv"),
+    pytest.param(
+        "PutItem", {**XOR, **BAD_RV, **BAD_RCC}, _faults(RV, CO, RCC), id="put-xor-rv-rcc"
+    ),
+    pytest.param(
+        "PutItem", {**XOR, **BAD_RV, **BAD_RICM}, _faults(RV, CO, RICM), id="put-xor-rv-ricm"
+    ),
+    pytest.param("PutItem", {**BAD_RV, **BAD_RCC}, _faults(RV, RCC), id="put-rv-rcc"),
+    pytest.param(
+        "PutItem",
+        {**XOR, "ReturnValues": "NONE", **BAD_RCC},
+        _faults(CO, RCC),
+        id="put-xor-rv-none-rcc",
+    ),
+    pytest.param("PutItem", ALL_BAD, _faults(RV, CO, RVOCCF, RCC, RICM), id="put-all-bad"),
+    pytest.param(
+        "PutItem",
+        {**ALL_BAD, "Item": LEFT_OUT},
+        _faults(RV, CO, _null("item"), RVOCCF, RCC, RICM),
+        id="put-all-bad-no-item",
+    ),
+    pytest.param(
+        "PutItem", {"Item": None, **BAD_RV}, _faults(RV, _null("item")), id="put-null-item-rv"
+    ),
+    pytest.param("UpdateItem", {**XOR, **BAD_RV}, _faults(RV, CO), id="update-xor-rv"),
+    pytest.param(
+        "UpdateItem", {**XOR, **BAD_RV, **BAD_RCC}, _faults(RCC, RV, CO), id="update-xor-rv-rcc"
+    ),
+    pytest.param(
+        "UpdateItem",
+        {**XOR, **BAD_RV, **BAD_RICM},
+        _faults(RV, CO, RICM),
+        id="update-xor-rv-ricm",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {**XOR, **BAD_RV, **BAD_RCC, **BAD_RICM},
+        _faults(RCC, RV, CO, RICM),
+        id="update-xor-rv-rcc-ricm",
+    ),
+    pytest.param("UpdateItem", ALL_BAD, _faults(RCC, RV, CO, RVOCCF, RICM), id="update-all-bad"),
+    pytest.param(
+        "UpdateItem",
+        {**ALL_BAD, "Key": LEFT_OUT},
+        _faults(RCC, RV, CO, RVOCCF, RICM, _null("key")),
+        id="update-all-bad-no-key",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {**XOR, **BAD_RV, "Key": LEFT_OUT},
+        _faults(RV, CO, _null("key")),
+        id="update-xor-rv-no-key",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {**XOR, **BAD_RV, "Key": None},
+        _faults(RV, CO, _null("key")),
+        id="update-xor-rv-null-key",
+    ),
+    pytest.param("DeleteItem", {**XOR, **BAD_RV}, _faults(RV, CO), id="delete-xor-rv"),
+    pytest.param(
+        "DeleteItem", {**XOR, **BAD_RV, **BAD_RCC}, _faults(RV, CO, RCC), id="delete-xor-rv-rcc"
+    ),
+    pytest.param(
+        "DeleteItem",
+        {**XOR, **BAD_RV, **BAD_RICM},
+        _faults(RV, CO, RICM),
+        id="delete-xor-rv-ricm",
+    ),
+    pytest.param(
+        "DeleteItem",
+        {**XOR, **BAD_RV, **BAD_RCC, **BAD_RICM},
+        _faults(RV, CO, RCC, RICM),
+        id="delete-xor-rv-rcc-ricm",
+    ),
+    pytest.param(
+        "DeleteItem",
+        {**XOR, **BAD_RV, **BAD_RVOCCF},
+        _faults(RV, CO, RVOCCF),
+        id="delete-xor-rv-rvoccf",
+    ),
+    pytest.param("DeleteItem", ALL_BAD, _faults(RV, CO, RVOCCF, RCC, RICM), id="delete-all-bad"),
+    pytest.param(
+        "DeleteItem",
+        {**ALL_BAD, "Key": LEFT_OUT},
+        _faults(RV, CO, RVOCCF, RCC, RICM, _null("key")),
+        id="delete-all-bad-no-key",
+    ),
+    pytest.param(
+        "DeleteItem", {**XOR, "Key": None}, _faults(CO, _null("key")), id="delete-xor-null-key"
+    ),
+    pytest.param("DeleteItem", XOR, _faults(CO), id="delete-xor"),
+    pytest.param(
+        "DeleteItem", {**XOR, "ReturnValues": "ALL_NEW"}, _faults(CO), id="delete-xor-rv-all-new"
+    ),
+    pytest.param(
+        "DeleteItem",
+        {**XOR, "ReturnValues": "A; B", **BAD_RCC},
+        _faults(RV.replace("'BOGUS'", "'A; B'"), CO, RCC),
+        id="delete-xor-rv-with-semicolon-rcc",
+    ),
+    pytest.param(
+        "PutItem",
+        {"TableName": LEFT_OUT, **BAD_RV},
+        _faults(RV, _null("tableName")),
+        id="put-no-name-rv",
+    ),
+    pytest.param(
+        "PutItem",
+        {"TableName": LEFT_OUT, "Item": LEFT_OUT, **ALL_BAD},
+        _faults(RV, CO, _null("item"), RVOCCF, RCC, RICM, _null("tableName")),
+        id="put-no-name-no-item-all-bad",
+    ),
+    pytest.param(
+        "PutItem",
+        {"TableName": "", **BAD_RV},
+        _faults(RV, _name("", EMPTY)),
+        id="put-empty-name-rv",
+    ),
+    pytest.param(
+        "PutItem",
+        {"TableName": "", "Item": LEFT_OUT},
+        _faults(_null("item"), _name("", EMPTY)),
+        id="put-empty-name-no-item",
+    ),
+    pytest.param("PutItem", {"TableName": "ab", **BAD_RV}, _faults(RV), id="put-short-name-rv"),
+    pytest.param(
+        "PutItem",
+        {"TableName": "bad name!", **BAD_RV},
+        _faults(RV),
+        id="put-name-outside-pattern-rv",
+    ),
+    pytest.param(
+        "PutItem",
+        {"TableName": "ab", "Item": LEFT_OUT},
+        _faults(_null("item")),
+        id="put-short-name-no-item",
+    ),
+    pytest.param(
+        "PutItem",
+        {"TableName": "x" * 300, **XOR, **BAD_RV},
+        _faults(RV, CO),
+        id="put-long-name-xor-rv",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"TableName": LEFT_OUT, "Key": LEFT_OUT, **ALL_BAD},
+        _faults(RCC, _null("tableName"), RV, CO, RVOCCF, RICM, _null("key")),
+        id="update-no-name-no-key-all-bad",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"TableName": "", **BAD_RCC},
+        _faults(RCC, _name("", EMPTY)),
+        id="update-empty-name-rcc",
+    ),
+    pytest.param(
+        "UpdateItem", {"TableName": "a!", **BAD_RCC}, _faults(RCC), id="update-bad-name-rcc"
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"TableName": "x" * 300, "Key": LEFT_OUT},
+        _faults(_null("key")),
+        id="update-long-name-no-key",
+    ),
+    pytest.param(
+        "DeleteItem",
+        {"TableName": LEFT_OUT, **XOR},
+        _faults(CO, _null("tableName")),
+        id="delete-no-name-xor",
+    ),
+    pytest.param(
+        "DeleteItem",
+        {"TableName": LEFT_OUT, "Key": LEFT_OUT, **ALL_BAD},
+        _faults(RV, CO, RVOCCF, RCC, RICM, _null("key"), _null("tableName")),
+        id="delete-no-name-no-key-all-bad",
+    ),
+    pytest.param(
+        "DeleteItem",
+        {"TableName": None, "ReturnValues": "ALL_NEW", **XOR},
+        _faults(CO, _null("tableName")),
+        id="delete-null-name-rv-all-new-xor",
+    ),
+    pytest.param("DeleteItem", {"TableName": "a!", **XOR}, _faults(CO), id="delete-bad-name-xor"),
+    pytest.param(
+        "PutItem",
+        {"TableName": LEFT_OUT, "Expected": {"d": {"Value": _deep(63)}}, **BAD_RV},
+        _faults(RV, _null("tableName")),
+        id="put-no-name-value-maps-63-rv",
+    ),
+    pytest.param("PutItem", {"TableName": "ab"}, _faults(_name("ab", SHORT)), id="put-short-name"),
+    pytest.param(
+        "PutItem",
+        {"TableName": "a!"},
+        _faults(_name("a!", SHORT), _name("a!", PATTERN)),
+        id="put-short-name-outside-pattern",
+    ),
+    pytest.param(
+        "UpdateItem", {"TableName": ""}, _faults(_name("", EMPTY)), id="update-empty-name"
+    ),
+    pytest.param(
+        "PutItem", {"TableName": "x" * 256}, _faults(_name("x" * 256, LONG)), id="put-name-256"
+    ),
+    pytest.param(
+        "PutItem",
+        {"TableName": "ab", "ReturnValues": "ALL_NEW"},
+        _faults(_name("ab", SHORT)),
+        id="put-short-name-rv-all-new",
+    ),
+    pytest.param(
+        "DeleteItem",
+        {"TableName": "ab", "ReturnValues": "ALL_NEW"},
+        _faults(_name("ab", SHORT)),
+        id="delete-short-name-rv-all-new",
+    ),
+    pytest.param(
+        "PutItem",
+        {"TableName": EMOJI * 2, "ReturnValues": "ALL_NEW"},
+        _faults(_name(EMOJI * 2, PATTERN)),
+        id="put-two-emoji-name-rv-all-new",
+    ),
+    *(
+        pytest.param(
+            op,
+            {"TableName": "x" * 1100},
+            _faults(_name("x" * 1100, MEMBER_LONG)),
+            id=f"{op}-name-1100",
+        )
+        for op in OPS
+    ),
+    pytest.param(
+        "PutItem",
+        {"TableName": EMOJI * 600},
+        _faults(_name(EMOJI * 600, MEMBER_LONG)),
+        id="put-name-600-emoji",
+    ),
+    *(
+        pytest.param(
+            op, {"TableName": EMOJI * 2}, _faults(_name(EMOJI * 2, PATTERN)), id=f"{op}-name-2-emoji"
+        )
+        for op in OPS
+    ),
+    *(
+        pytest.param(
+            op,
+            {"TableName": EMOJI * 128},
+            _faults(_name(EMOJI * 128, LONG), _name(EMOJI * 128, PATTERN)),
+            id=f"{op}-name-128-emoji",
+        )
+        for op in OPS
+    ),
+    *(
+        pytest.param(
+            op,
+            {"Expected": _two_entries(62), **BAD_RV, **XOR},
+            _faults(RV, CO),
+            id=f"{op}-value-maps-62-rv-xor",
+        )
+        for op in OPS
+    ),
+    *(
+        pytest.param(
+            op,
+            {"Expected": _two_entries(wrappers), **XOR},
+            _faults(CO if wrappers == 62 else CO.replace("[OR, AND]", "[AND, OR]")),
+            id=f"{op}-value-maps-{wrappers}-xor",
+        )
+        for op in OPS
+        for wrappers in (61, 62)
+    ),
+    pytest.param(
+        "PutItem",
+        {
+            "Expected": LEFT_OUT,
+            "ConditionExpression": "a = :v",
+            "ExpressionAttributeValues": {":v": _deep(62, {"SS": ["x"]})},
+            **XOR,
+        },
+        _faults(CO),
+        id="put-values-maps-62-around-set-xor",
+    ),
+    pytest.param(
+        "PutItem",
+        {
+            "Expected": LEFT_OUT,
+            "Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "d": _deep(63)},
+            **BAD_RV,
+            **BAD_RCC,
+        },
+        _faults(RV, RCC),
+        id="put-item-maps-63-rv-rcc",
+    ),
+    *(
+        pytest.param(
+            op,
+            {
+                "Expected": LEFT_OUT,
+                "Key": {"pk": _deep(63), "sk": {"S": "1"}},
+                **BAD_RV,
+                **BAD_RCC,
+            },
+            faults,
+            id=f"{op}-key-maps-63-rv-rcc",
+        )
+        for op, faults in (("UpdateItem", _faults(RCC, RV)), ("DeleteItem", _faults(RV, RCC)))
+    ),
+    pytest.param(
+        "UpdateItem",
+        {
+            "Expected": LEFT_OUT,
+            "AttributeUpdates": {"c": {"Action": "PUT", "Value": _deep(63)}},
+            **BAD_RV,
+            **BAD_RCC,
+        },
+        _faults(RCC, RV),
+        id="update-attribute-updates-maps-63-rv-rcc",
+    ),
+    *(
+        pytest.param(
+            op,
+            {
+                "Expected": LEFT_OUT,
+                member: expression,
+                "ExpressionAttributeValues": {":v": _deep(63)},
+                **BAD_RV,
+                **BAD_RCC,
+            },
+            faults,
+            id=f"{op}-values-maps-63-rv-rcc",
+        )
+        for op, member, expression, faults in (
+            ("PutItem", "ConditionExpression", "a = :v", _faults(RV, RCC)),
+            ("UpdateItem", "UpdateExpression", "SET a = :v", _faults(RCC, RV)),
+            ("DeleteItem", "ConditionExpression", "a = :v", _faults(RV, RCC)),
+        )
+    ),
+    pytest.param(
+        "PutItem",
+        {
+            "Expected": {"a": {"Value": _deep(62)}},
+            "ExpressionAttributeValues": {":v": {"S": "x"}},
+            **BAD_RV,
+            **BAD_RCC,
+        },
+        _faults(RV, RCC),
+        id="put-value-maps-62-beside-values-rv-rcc",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"Expected": {"a": {"Value": _deep(62)}}, **BAD_RV, **BAD_RCC},
+        _faults(RCC, RV),
+        id="update-value-maps-62-rv-rcc",
+    ),
+]
+
+
+@pytest.mark.parametrize(("operation", "members", "message"), OLDER_FORM_ROWS)
+def test_the_older_form_lists_the_member_faults(dynamodb_client, operation, members, message):
+    # Sent as a raw body: the rows carry members that no client library sends.
+    body = {
+        "TableName": "extenddb-test-missing-" + uuid.uuid4().hex[:12],
+        ("Item" if operation == "PutItem" else "Key"): {"pk": {"S": "a"}, "sk": {"S": "1"}},
+        "Expected": {"data": {"Value": _deep(100)}, "other": {"Value": {"S": "a"}}},
+    }
+    body.update(members)
+    body = {member: value for member, value in body.items() if value is not LEFT_OUT}
+    status, answer = client_post(dynamodb_client, operation, body)
     assert status == 400, answer
     assert (
         answer.get("__type", "").split("#")[-1],
