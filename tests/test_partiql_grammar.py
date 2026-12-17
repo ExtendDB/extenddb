@@ -761,6 +761,76 @@ def test_a_bare_expression_is_refused_by_what_it_is(dynamodb_client, statement, 
     assert _message(dynamodb_client, statement) == message
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        "(EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a'))",
+        "NOT EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a')",
+        "EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a') AND 1 = 1",
+        "EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a') OR 1 = 1",
+        "EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a'))",
+        "(EXISTS(SELECT * FROM \"{t}\" WHERE attribute_exists(1)))",
+        "NOT EXISTS(SELECT * FROM \"{t}\" WHERE attribute_exists(1))",
+        "((EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a')))",
+        "(NOT EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a'))",
+        "EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a') AND (1 = 1)",
+        "NOT EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a') = true",
+        "(EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a')) IN [true]",
+        "NOT EXISTS(SELECT * FROM \"{t}\" WHERE sk IN 1)",
+        "NOT EXISTS(SELECT * FROM \"{t}\" WHERE 1 IS MISSING)",
+        "EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a') AND sk IN 1)",
+        "EXISTS(SELECT * FROM \"{t}\" WHERE EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a')[0] = 1)",
+        "EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a' LIMIT 1))",
+        "EXISTS(SELECT * FROM EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a') WHERE pk = 'a')",
+        "NOT EXISTS(SELECT * FROM \"{t}\" WHERE EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a') AND attribute_exists(1))",
+    ],
+    ids=["parentheses", "not", "and", "or", "nested", "parentheses-presence", "not-presence",
+         "double-parentheses", "parentheses-not", "and-parentheses", "not-comparison", "parentheses-in",
+         "not-in-operand", "not-is-missing", "nested-then-in", "nested-bracket", "nested-limit",
+         "nested-source", "nested-then-presence"],
+)
+def test_an_exists_in_any_position_is_refused_outside_a_transaction(dynamodb_client, stable, template):
+    # Measured 2026-11-30 on ExecuteStatement, with a 40-character table name.
+    assert _message(dynamodb_client, template.format(t=stable)) == CHECK
+
+
+@pytest.mark.parametrize(
+    "template, message",
+    [
+        ("EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"{t}\" WHERE pk = ))", "Unexpected term"),
+        ("(EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a')", "Expected RIGHT_PAREN"),
+        ("NOT EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a'", "Expected RIGHT_PAREN"),
+        ("EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a')", "Expected RIGHT_PAREN"),
+        ("NOT EXISTS(SELECT * FROM \"{t}\" WHERE sk IN 1 AND pk = )", "Unexpected term"),
+        ("NOT EXISTS(SELECT * FROM \"{t}\" WHERE 'x' IS NOT MISSING AND pk = )", "Unexpected term"),
+        ("EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a' LIMIT ))", "Unexpected term"),
+        ("NOT EXISTS(SELECT * FROM \"{t}\" WHERE EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a') AND attribute_exists(1) AND pk = )", "Unexpected term"),
+    ],
+    ids=["nested-syntax-error", "unclosed-parenthesis", "unclosed-after-not", "unclosed-nested",
+         "in-then-syntax-error", "is-missing-then-syntax-error", "limit-then-syntax-error",
+         "restore-then-syntax-error"],
+)
+def test_a_syntax_error_in_an_exists_comes_before_the_refusal(dynamodb_client, stable, template, message):
+    assert _message(dynamodb_client, template.format(t=stable)) == f"{WF}{message}"
+
+
+@pytest.mark.parametrize(
+    "template, message",
+    [
+        ("EXISTS(SELECT * FROM \"{t}\" WHERE pk = 'a'", "Expected RIGHT_PAREN"),
+        ("EXISTS(SELECT * FROM \"{t}\" WHERE attribute_exists(1) AND pk = )", "Unexpected term"),
+    ],
+    ids=["unclosed", "presence-then-syntax-error"],
+)
+def test_an_exists_in_a_transaction_answers_the_syntax_error(dynamodb_client, stable, template, message):
+    # Measured 2026-12-15 on ExecuteTransaction.
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": template.format(t=stable)}])
+    assert e.value.response["Error"]["Message"] == (
+        f"Validation failed in TransactStatements[0]: {WF}{message}"
+    )
+
+
 def test_a_bare_is_test_on_a_parameter(dynamodb_client):
     assert _message(dynamodb_client, "? IS NULL", Parameters=[{"S": "v"}]) == "Unsupported operation: IsType"
 

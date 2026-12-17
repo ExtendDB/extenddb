@@ -229,12 +229,15 @@ impl Parser {
 
     /// Whether the statement is `EXISTS(SELECT ...)`.
     pub(super) fn at_exists_statement(&self) -> bool {
-        self.is_keyword("EXISTS")
-            && self.at_call()
-            && matches!(
-                self.tokens.get(self.pos + 2).map(|t| &t.kind),
-                Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("SELECT")
-            )
+        self.exists_ahead(0)
+    }
+
+    /// Whether `EXISTS(SELECT` starts `offset` tokens ahead.
+    pub(super) fn exists_ahead(&self, offset: usize) -> bool {
+        let kind = |n: usize| self.tokens.get(self.pos + offset + n).map(|t| &t.kind);
+        matches!(kind(0), Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("EXISTS"))
+            && matches!(kind(1), Some(TokenKind::LParen))
+            && matches!(kind(2), Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("SELECT"))
     }
 
     /// `EXISTS(SELECT ...)`, with the current token on `EXISTS`.
@@ -242,9 +245,19 @@ impl Parser {
         self.bump();
         self.bump();
         self.bump();
-        let select = self.select(false)?;
+        let outer = std::mem::replace(&mut self.in_exists, true);
+        let select = self.select(false);
+        self.in_exists = outer;
+        let select = select?;
+        // A LIMIT in a nested EXISTS reads (measured 2026-12-15); one in the
+        // statement's own EXISTS keeps its answer.
+        if outer && self.outside_transaction && self.eat_keyword("LIMIT") {
+            self.operand()?;
+        }
         if !self.eat(&TokenKind::RParen) {
-            return Err(ParseError::well_formed("Expected ) to close function call"));
+            // The service names the parenthesis (measured 2026-12-15, nested,
+            // after NOT and in parentheses).
+            return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
         }
         Ok(select)
     }
