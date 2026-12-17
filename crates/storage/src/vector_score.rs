@@ -5,10 +5,11 @@
 //!
 //! The service computes each score in single precision from the stored `f32`
 //! components and answers the `f32` result. A sum of products here adds its terms
-//! as the service does for the measured rows: fewer than 8 terms as `f32` products
-//! added in double precision, the sum rounded once to `f32`; 8 or more in sixteen
-//! `f32` lanes, term `i` added to lane `i % 16` with one rounding, whose sums are
-//! then added in halves, 16 to 8 to 4 to 2 to 1.
+//! as the service does for the measured rows: fewer than 8 terms in double
+//! precision, the sum rounded once to `f32`, with the products of the first
+//! `4 * (n / 4)` terms rounded to `f32` first; 8 or more in sixteen `f32` lanes, term
+//! `i` added to lane `i % 16` with one rounding, whose sums are then added in halves,
+//! 16 to 8 to 4 to 2 to 1.
 //!
 //! Measured in us-east-1 on 2026-12-16 and 2026-12-17. The service does not always
 //! give one answer in the last place: between two identical searches, or on another
@@ -38,13 +39,24 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
     let n = query.len().min(candidate.len());
     let score = match function {
         DistanceFunction::Cosine => cosine(query, candidate),
-        DistanceFunction::Euclidean => sum_of_products(n, |i| {
-            let d = query[i] - candidate[i];
-            (d, d)
-        })
+        DistanceFunction::Euclidean => sum_of_products(
+            n,
+            |i| {
+                let d = query[i] - candidate[i];
+                (d, d)
+            },
+            |i| {
+                let d = f64::from(query[i]) - f64::from(candidate[i]);
+                d * d
+            },
+        )
         .sqrt(),
         DistanceFunction::DotProduct => {
-            let dot = sum_of_products(n, |i| (query[i], candidate[i]));
+            let dot = sum_of_products(
+                n,
+                |i| (query[i], candidate[i]),
+                |i| f64::from(query[i]) * f64::from(candidate[i]),
+            );
             if dot.is_nan() { -f32::MAX } else { dot }
         }
     };
@@ -62,9 +74,11 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 /// quotient above gives `7.745864394337332e-9`).
 ///
 /// Where a squared norm is zero in `f32` and the other is finite, the service
-/// answered `1` when the zero one's nonzero components all lie in its first
-/// `4 * (n / 4)` places, and otherwise `0` or `2` by the sign of the inner product
-/// in double precision, `2` where it is zero. The sign is read before the inner
+/// answered `1` when the nonzero components of a vector whose squared norm is zero
+/// all lie in its first `4 * (n / 4)` places, and otherwise `0` or `2` by the sign of
+/// the inner product in double precision, `2` where it is zero. Where both squared
+/// norms are zero, either vector can give the `1` (`[0, 0, 0, 0, 1e-30]` against
+/// `[2e-30, 0, 0, 0, 0]`: `1` in 4 of 4 searches). The sign is read before the inner
 /// product rounds to `f32`, where it can round to zero (`[1e-30, 0, 0]` against
 /// itself: `0`, and against `[-1e-30, 0, 0]`: `2`). Measured 2026-12-17 at 3, 4, 5,
 /// 6, 8 and 16 dimensions with `1e-30` and `2e-30` components on either side; at 3,
@@ -84,9 +98,11 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
-    let qq = sum_of_products(n, |i| (query[i], query[i]));
-    let cc = sum_of_products(n, |i| (candidate[i], candidate[i]));
-    let qc = sum_of_products(n, |i| (query[i], candidate[i]));
+    // The cosine's sums round every product to `f32`.
+    let sum = |a: &[f32], b: &[f32]| sum_of_products(n, |i| (a[i], b[i]), |i| f64::from(a[i] * b[i]));
+    let qq = sum(query, query);
+    let cc = sum(candidate, candidate);
+    let qc = sum(query, candidate);
     if qq.is_normal() && cc.is_normal() {
         if n == 1 {
             return if qc > 0.0 { 0.0 } else { 2.0 };
@@ -98,8 +114,8 @@ fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
         return (1.0 - similarity.clamp(-1.0, 1.0)) as f32;
     }
     if (qq == 0.0 && cc.is_finite()) || (cc == 0.0 && qq.is_finite()) {
-        let zero = if qq == 0.0 { query } else { candidate };
-        if zero[n - n % 4..n].iter().all(|x| *x == 0.0) {
+        let block_only = |v: &[f32]| v[n - n % 4..n].iter().all(|x| *x == 0.0);
+        if (qq == 0.0 && block_only(query)) || (cc == 0.0 && block_only(candidate)) {
             return 1.0;
         }
         return if dot_f64(query, candidate) > 0.0 {
@@ -133,9 +149,16 @@ fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
 }
 
 /// The sum of `x * y` over the `n` pairs that `term` gives, added as the service
-/// adds them: fewer than 8 as `f32` products added in double precision, the sum
-/// rounded once to `f32`; 8 or more in sixteen `f32` lanes, each term added to lane
+/// adds them: fewer than 8 in double precision and rounded once to `f32`, the first
+/// `4 * (n / 4)` as `f32` products and the last `n % 4` as `tail` gives them in
+/// double precision; 8 or more in sixteen `f32` lanes, each term added to lane
 /// `i % 16` with one rounding, the lanes then added in halves.
+///
+/// Below 8 terms the measured dot products and Euclidean distances fit products
+/// that are exact in the last `n % 4` places (`[0.8481807, 0.09142601, 0.03454507]`
+/// against `[1.471196, -0.41558674, -24.483309]`: `0.364067018032074` in 7 of 7
+/// searches on two tables, where `f32` products give `0.36406710743904114`), and the
+/// measured cosines fit `f32` products in every place.
 ///
 /// With 16777216 and seven `1`s the sum is `16777222`, where a serial `f32` sum
 /// gives `16777216` and the exact sum is `16777223` (issue #1952).
@@ -147,12 +170,21 @@ fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
 /// rounds onto the midpoint of two `f32` values that the exact sum is not on: no sum
 /// of the 1,563 sums of 8 or more terms in the measured rows does.
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
-fn sum_of_products(n: usize, term: impl Fn(usize) -> (f32, f32)) -> f32 {
+fn sum_of_products(
+    n: usize,
+    term: impl Fn(usize) -> (f32, f32),
+    tail: impl Fn(usize) -> f64,
+) -> f32 {
     if n < 8 {
+        let block = n - n % 4;
         return (0..n)
             .map(|i| {
-                let (x, y) = term(i);
-                f64::from(x * y)
+                if i < block {
+                    let (x, y) = term(i);
+                    f64::from(x * y)
+                } else {
+                    tail(i)
+                }
             })
             .sum::<f64>() as f32;
     }
@@ -307,8 +339,45 @@ mod tests {
         (DotProduct, &[1.0; 16], &big_at::<16>(0), 16_777_230.0),
         // Sixteen lanes, not eight.
         (DotProduct, &[1.0; 32], &big_at::<32>(0), 16_777_246.0),
-        // Seven terms: their `f32` products added in double precision.
+        // Seven terms, added in double precision.
         (DotProduct, &[1.0; 7], &big_at::<7>(2), 16_777_222.0),
+        // Three and six terms: the products of the last `n % 4` terms exact. With
+        // every product rounded to `f32` these are `0.36406710743904114` and
+        // `218.1411590576172`.
+        (
+            DotProduct,
+            &[0.848_180_7, 0.091_426_01, 0.034_545_07],
+            &[1.471_196, -0.415_586_74, -24.483_309],
+            0.364_067_018_032_074,
+        ),
+        (
+            DotProduct,
+            &[
+                0.001_154_342_3,
+                0.063_739_78,
+                -0.445_595_35,
+                51.475_883,
+                0.963_197_47,
+                -0.032_300_71,
+            ],
+            &[
+                -0.771_396,
+                0.003_946_798,
+                -8.637_95,
+                -0.970_810_65,
+                274.333_95,
+                -0.877_566_64,
+            ],
+            218.141_174_316_406_25,
+        ),
+        // The differences of the last `n % 4` places in double precision: with `f32`
+        // differences and products this is `19.758438110351562`.
+        (
+            Euclidean,
+            &[1.0, 0.0, 0.0],
+            &[0.048_929_024, -0.212_856_44, 19.734_388],
+            19.758_440_017_700_195,
+        ),
         // Four terms: the products rounded to `f32` first. With exact products, and in
         // sixteen `f32` lanes, the sum is `0.09300269186496735`.
         (
@@ -462,6 +531,16 @@ mod tests {
             &[0.25, -0.75, 0.625, 0.125, -0.375, 0.5],
             1.0,
         ),
+        // Both squared norms zero: `1` when either vector's nonzero components lie in
+        // its first `4 * (n / 4)` places.
+        (
+            Cosine,
+            &[0.0, 0.0, 0.0, 0.0, 1e-30],
+            &[2e-30, 0.0, 0.0, 0.0, 0.0],
+            1.0,
+        ),
+        (Cosine, &[1e-30; 5], &[2e-30, 0.0, 0.0, 0.0, 0.0], 1.0),
+        (Cosine, &[1e-30; 5], &[0.0; 5], 1.0),
         // The inner product rounds to zero in `f32`; its sign before rounding decides.
         (Cosine, &[1e-30, 0.0, 0.0], &[1e-30, 0.0, 0.0], 0.0),
         (Cosine, &[1e-30, 0.0, 0.0], &[-1e-30, 0.0, 0.0], 2.0),
