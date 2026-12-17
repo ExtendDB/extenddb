@@ -311,10 +311,10 @@ pub(super) async fn check_idempotency_token_in_tx(
 
     if let Some((stored_fp, created_at)) = existing {
         return if stored_fp == fingerprint {
-            // Read as `TableKeyInfo::creation_date_time` is read (`ddl.rs`).
-            let created_at = crate::sqlite_util::parse_timestamp(&created_at)
-                .ok()
-                .map(|dt| dt.unix_timestamp_nanos() as f64 / 1e9);
+            // Epoch seconds, as `TableKeyInfo::creation_date_time` holds them;
+            // `None` for text that does not parse (the helper answers 0).
+            let created_at = Some(crate::sqlite_util::timestamp_epoch_seconds(&created_at))
+                .filter(|secs| *secs > 0.0);
             Err(StorageError::IdempotentReplay { created_at })
         } else {
             Err(StorageError::IdempotentMismatch)
@@ -383,7 +383,9 @@ mod idempotency_tests {
         // Same account + token + fingerprint = idempotent replay.
         assert!(matches!(
             check(&pool, "acctA", "tok", "fpX").await,
-            Err(StorageError::IdempotentReplay { created_at: Some(_) })
+            Err(StorageError::IdempotentReplay {
+                created_at: Some(_)
+            })
         ));
 
         // Same account + token, different fingerprint = mismatch.

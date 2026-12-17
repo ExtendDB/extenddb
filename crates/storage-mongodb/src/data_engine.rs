@@ -4146,7 +4146,7 @@ pub(crate) enum CommitOutcome {
 /// is read (`table_engine.rs`): epoch milliseconds, as seconds.
 fn token_created_at(doc: &Document) -> Option<f64> {
     let created_at = doc.get_datetime("created_at").ok()?;
-    Some(created_at.timestamp_millis() as f64 / 1000.0)
+    Some(crate::backup_catalog::datetime_epoch_secs(*created_at))
 }
 
 pub(crate) fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
