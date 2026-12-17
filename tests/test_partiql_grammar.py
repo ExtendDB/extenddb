@@ -1976,6 +1976,11 @@ def test_a_size_call_is_the_first_operand_of_not_in_and_not_between(dynamodb_cli
         ("size(sk) NOT IN [1] = false", "sk"),
         ("(size(sk) IN [1] OR a = 1)", "sk"),
         ("(a = 1 OR size(sk) BETWEEN 1 AND 1)", "sk"),
+        ("size(sk.x) IN [1]", "sk"),
+        ("NOT size(sk.x) BETWEEN 1 AND 2", "sk"),
+        ("size(sk[0]) IN [1]", "sk"),
+        ("size(pk.x) IN [1]", "pk"),
+        ("a IN [size(sk.x)]", "sk"),
     ],
 )
 def test_the_size_of_a_key_before_in_or_between_is_refused(dynamodb_client, ctable, pair, condition, key):

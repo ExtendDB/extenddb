@@ -5,7 +5,7 @@
 Two groups of statements that answered differently before now match DynamoDB:
 
 - A `size` call followed by `NOT` and anything but `IN` or `BETWEEN` answers as DynamoDB does: `size(m) NOT = 1`, `size(m) NOT`, `size(m) NOT NOT IN [3]` and `size(m) NOT IS NULL` answer `Unexpected token after expression`, `(size(m) NOT = 1)` answers `Expected RIGHT_PAREN`, and `size(m) NOT LIKE 'x'` answers `Unsupported operator in Condition Expression. Operator: like`. Before, all six answered `Expected a comparison operator`.
-- A `size` of a key attribute anywhere in an IN or BETWEEN is refused as a filter on the key, including the later operands: `pk = 'p' AND a IN [size(sk)]`, `a BETWEEN size(sk) AND 3` and `sk IN [size(sk)]` ran before and now answer `Filter Expression can only contain non-primary key attributes: Primary key attribute: sk`.
+- A `size` of a key attribute anywhere in an IN or BETWEEN is refused as a filter on the key, including the later operands: `pk = 'p' AND a IN [size(sk)]`, `a BETWEEN size(sk) AND 3` and `sk IN [size(sk)]` ran before and now answer `Filter Expression can only contain non-primary key attributes: Primary key attribute: sk`. The same holds for `size` of a path into a key: `size(sk.x) IN [1]`, `size(sk[0]) IN [1]` and `size(pk.x) IN [1]` answered `Expected a comparison operator` before, and `a IN [size(sk.x)]` answered `Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key sk`; all four now get the filter-on-key refusal. An OR that holds `size(sk.x) IN [1]` keeps the path-into-key text, as an OR holding `sk.x = 1` does.
 
 A `size` call before a comparison operator is read as before.
 
