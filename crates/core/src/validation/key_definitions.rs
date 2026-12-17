@@ -39,6 +39,7 @@ use std::collections::HashSet;
 
 use super::TOO_FEW_DEFINITIONS;
 use crate::error::DynamoDbError;
+use crate::map_order::hash_map_order;
 use crate::types::{AttributeDefinition, KeySchemaElement};
 
 /// Rule 1: refuse a key schema with more keys than `defs` has entries.
@@ -137,67 +138,28 @@ pub fn keys_not_defined(
     ))
 }
 
-/// The hash a `java.util.HashMap` spreads for a `String` key: Java's
-/// `String.hashCode` of `name` over its UTF-16 code units (31 times the hash
-/// plus each unit, wrapping at 32 bits), combined by XOR with itself shifted
-/// right by 16 bits. The key's bucket in a table of `buckets` buckets is this
-/// value masked by `buckets - 1`.
-#[must_use]
-pub fn spread_hash(name: &str) -> u32 {
-    let hash = name.encode_utf16().fold(0_u32, |h, unit| {
-        h.wrapping_mul(31).wrapping_add(u32::from(unit))
-    });
-    hash ^ (hash >> 16)
-}
-
-/// The bucket count of a `java.util.HashMap` sized up front for `n` keys: the
-/// smallest power of two not below `ceil(n / 0.75)`.
-#[must_use]
-pub fn presized_buckets(n: usize) -> usize {
-    (n * 4).div_ceil(3).next_power_of_two()
-}
-
 /// The order in which the service lists the names of a key schema or of
-/// `AttributeDefinitions`: the iteration order of a `java.util.HashMap` with
-/// load factor 0.75, sized for the list up front, into which the names go in
-/// request order. For `n` names the table starts with the smallest power of
-/// two not below `ceil(n / 0.75)` buckets. A name's bucket is its
-/// [`spread_hash`] masked by `buckets - 1`. The table doubles when a bucket
-/// that holds eight or more names takes another while the table has fewer
-/// than 64 buckets. The names come out bucket by bucket, in insertion order
-/// within a bucket (measured 2026-11-25, with lists of up to 21 names and up
-/// to ten names in one bucket). A name is listed each time it appears. No
-/// measured answer lists a name twice: the service refuses a key schema that
-/// names one attribute twice, and a name defined twice, with their own
-/// sentences first (measured 2026-11-25 and 2026-12-13). Here a `CreateTable`
-/// index whose HASH and RANGE elements name one undefined attribute still
-/// reaches the listing (#1073).
+/// `AttributeDefinitions`: the iteration order of a `java.util.HashMap` sized
+/// for the list up front, into which the names go in request order, as
+/// [`hash_map_order`] gives it (measured 2026-11-25, with lists of up to 21
+/// names and up to ten names in one bucket). A name is listed each time it
+/// appears. No measured answer lists a name twice: the service refuses a key
+/// schema that names one attribute twice, and a name defined twice, with
+/// their own sentences first (measured 2026-11-25 and 2026-12-13). Here a
+/// `CreateTable` index whose HASH and RANGE elements name one undefined
+/// attribute still reaches the listing (#1073).
 ///
-/// Not modelled: a bucket that holds eight or more names and takes another
-/// while the table has 64 or more buckets. `HashMap` turns that bucket into a
-/// tree, which it iterates in another order. A list of 13 names with ten in
-/// one bucket reaches it. The measured list of 12 names with ten in one
-/// bucket does not, as the table for 12 names starts with 16 buckets and the
-/// one for 13 with 32 (measured 2026-11-25).
-fn listed<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Vec<&'a str> {
-    let mut buckets = presized_buckets(names.len());
-    let mut entries: Vec<(&str, usize)> = Vec::new();
-    for name in names {
-        let spread = spread_hash(name) as usize;
-        let mask = buckets - 1;
-        let crowded = buckets < 64
-            && entries
-                .iter()
-                .filter(|&&(_, s)| s & mask == spread & mask)
-                .count()
-                >= 8;
-        entries.push((name, spread));
-        if crowded {
-            buckets *= 2;
-        }
-    }
-    entries.sort_by_key(|&(_, s)| s & (buckets - 1));
-    entries.into_iter().map(|(name, _)| name).collect()
+/// Not modelled by [`hash_map_order`]: a bucket that holds eight or more
+/// names and takes another while the table has 64 or more buckets. `HashMap`
+/// turns that bucket into a tree, which it iterates in another order. A list
+/// of 13 names with ten in one bucket reaches it. The measured list of 12
+/// names with ten in one bucket does not, as the table for 12 names starts
+/// with 16 buckets and the one for 13 with 32 (measured 2026-11-25).
+fn listed<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    hash_map_order(names.map(|name| (name, ())))
+        .into_iter()
+        .map(|(name, ())| name)
+        .collect()
 }
 
 #[cfg(test)]

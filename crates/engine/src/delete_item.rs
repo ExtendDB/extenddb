@@ -220,8 +220,15 @@ pub async fn handle_delete_item(
 
     // Consumed capacity — INDEXES mode uses the deleted (old) item to determine
     // which indexes the delete propagated to. Index metadata comes from the
-    // (cached) `TableKeyInfo`, so no extra catalog round-trip is needed. If
-    // nothing was deleted, only base-table capacity is reported.
+    // (cached) `TableKeyInfo`; the catalog is read only for the phase of a
+    // vector index. If nothing was deleted, only base-table capacity is
+    // reported.
+    let allocating = crate::index_helpers::allocating_vector_indexes(
+        ctx,
+        &key_info,
+        input.return_consumed_capacity,
+    )
+    .await;
     let consumed_capacity = match old_item.as_ref() {
         Some(cc_item) => capacity_helpers::write_capacity_indexed(
             input.return_consumed_capacity,
@@ -231,6 +238,7 @@ pub async fn handle_delete_item(
             None,
             false,
             &key_info,
+            &allocating,
         ),
         None => {
             capacity_helpers::write_capacity(input.return_consumed_capacity, &input.table_name, wcu)

@@ -438,6 +438,22 @@ impl SqliteEngine {
         // nothing acts on it. Validated by the engine against the current values.
         Self::store_warm_throughput_updates(&mut tx, account_id, &table_id, &input).await?;
 
+        // A vector index Create that projects attributes is checked against
+        // the budget of 100 after the index checks below, which the service
+        // answers first (measured 2026-12-17). The count starts from the
+        // indexes the table has before this request changes them.
+        let before_index_changes = if extenddb_core::validation::vector_projected_attribute_count(
+            extenddb_core::validation::index_budget::created_vector_indexes(&input),
+        ) > 0
+        {
+            Some(
+                self.build_table_description_on(&mut tx, account_id, &input.table_name)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
         // GSI create/delete.
         let mut created: Vec<String> = Vec::new();
         let mut deleted: Vec<String> = Vec::new();
@@ -782,6 +798,14 @@ impl SqliteEngine {
                 }
             }
         }
+        if let Some(before) = &before_index_changes {
+            extenddb_core::validation::validate_projected_attribute_total(
+                extenddb_core::validation::index_budget::projected_after_index_updates(
+                    before, &input,
+                ),
+            )
+            .map_err(|e| StorageError::Validation(e.message().to_owned()))?;
+        }
 
         // The WebAssembly build cannot run a vector index backfill: it is a
         // detached tokio task timed by tokio's clock, and that build runs no
@@ -1037,17 +1061,16 @@ impl SqliteEngine {
 
         let batch_delay =
             std::time::Duration::from_millis(self.vector_backfill_batch_delay().await);
-        // The floor on how long the index stays CREATING. Captured with the
-        // creation instant here rather than inside the task, so the hold
-        // measures from when the caller could first observe the index, and a
-        // live settings change mid-build does not move an in-flight deadline.
-        // The wait itself lives in the shared driver, beside the flip it delays.
+        // The floor on how long the index reports `Backfilling: true` before it
+        // is ACTIVE. Read here rather than inside the task, so a live settings
+        // change mid-build does not move an in-flight deadline. It counts from
+        // the flip to backfilling below, so the second phase is observable
+        // however long the first one lasts. The wait itself lives in the
+        // shared driver, beside the flip it delays.
         let min_creating =
             std::time::Duration::from_millis(self.vector_index_min_creating_ms().await);
-        let created_at = tokio::time::Instant::now();
 
-        let allocation_delay =
-            std::time::Duration::from_millis(self.vector_allocation_phase_delay().await);
+        let allocation_delay = self.vector_allocation_phase_delay().await;
         let owned_index_id = index_id.to_owned();
         let owned_index_name = create.index_name.clone();
 
@@ -1089,8 +1112,9 @@ impl SqliteEngine {
             }
             let _deregister = Deregister(registry, owned_index_id);
 
-            // Nothing waits and no branch is taken when the lever is unset, which is
-            // the same shape the shared driver uses for its own inter-batch pause.
+            // The resource-allocation phase, `Backfilling: false`. Nothing waits when
+            // the delay is zero, which is the same shape the shared driver uses for
+            // its own inter-batch pause.
             if !allocation_delay.is_zero() {
                 tokio::time::sleep(allocation_delay).await;
             }
@@ -1124,7 +1148,7 @@ impl SqliteEngine {
                 &owned_index_name,
                 extenddb_storage::vector_lifecycle::BACKFILL_BATCH,
                 batch_delay,
-                Some(created_at + min_creating),
+                Some(tokio::time::Instant::now() + min_creating),
             )
             .await;
         });
