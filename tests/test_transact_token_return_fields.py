@@ -1016,6 +1016,17 @@ SAME_MEANING = [
         )
         for levels in (74, 75, 98, 99)
     ),
+    # An UPDATE with 297 NOTs ahead of a = 'q', sent again with 1.0 for 1,
+    # replays. The 297 NOTs, the comparison, the key equality and its AND are
+    # the 300 operators a WHERE may hold, and the compared condition nests
+    # 298 levels.
+    pytest.param(
+        XYN,
+        _et(_add_n("1") + " AND " + "NOT " * 297 + "a = 'q'"),
+        _et(_add_n("1.0") + " AND " + "NOT " * 297 + "a = 'q'"),
+        True,
+        id="et-update-297-not-then-number-1.0",
+    ),
     # One ExecuteTransaction statement against another, the WHERE grouped
     # another way or NOT written another way (#2410).
     pytest.param(XYN, _et(_set_c(CHAIN)), _et(_set_c(CHAIN_REGROUPED)), False, id="et-update-chain-regrouped"),
