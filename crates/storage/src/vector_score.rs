@@ -95,12 +95,19 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 /// Below 4 dimensions, a squared norm that overflows `f32` next to a normal one
 /// answered `1`, the `f32` result `1 - qc / inf`, for either sign of the inner
 /// product (`[1]` and `[-1]` against `[3e19]`, `[1, 0, 0]` and `[-1, 0, 0]` against
-/// `[3e19, 0, 0]` and `[-3e19, 0, 0]`). At 4, 5 and 8 dimensions it answered the true
-/// distance, and so did `[3e-23, 0, 0]` against `[-3e19, 0, 0]`, whose query's squared
-/// norm is subnormal (`2` in 12 of 12 searches). Those inputs, an inner product past
-/// the `f32` range (not measured: `qc / inf` is then NaN in the service), and any
-/// other input whose squared norms are not both normal take the double-precision
-/// cosine.
+/// `[3e19, 0, 0]` and `[-3e19, 0, 0]`). This rule reads the inner product as the
+/// `f32` products added in double precision and rounded once to `f32`. The lanes can
+/// overflow where that sum does not: at 3 dimensions they add the products of places
+/// 0 and 2 first. Items with components up to `3.3e38` answered `1` or the
+/// double-precision distance from one search to the next on two tables. They
+/// answered `1` about as often whether the lanes overflow or not (80 pairs, 40
+/// searches each, 2026-12-17). A third table answered `1` in 10 of 10 searches for 11
+/// of 14 pairs whose lanes overflow. At 4, 5 and 8 dimensions the service answered the
+/// true distance, and so did `[3e-23, 0, 0]` against `[-3e19, 0, 0]`, whose query's
+/// squared norm is subnormal (`2` in 12 of 12 searches). Those inputs, an inner
+/// product past the `f32` range in that sum (not measured: `qc / inf` is then NaN in
+/// the service), and any other input whose squared norms are not both normal take the
+/// double-precision cosine.
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
@@ -130,7 +137,14 @@ fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
         };
     }
     let overflow = (qq.is_infinite() && cc.is_normal()) || (cc.is_infinite() && qq.is_normal());
-    if n < 4 && overflow && qc.is_finite() {
+    let inner = || {
+        sum_of_products(
+            n,
+            |i| (query[i], candidate[i]),
+            |i| f64::from(query[i] * candidate[i]),
+        )
+    };
+    if n < 4 && overflow && inner().is_finite() {
         return 1.0;
     }
     cosine_f64(query, candidate) as f32
@@ -717,11 +731,29 @@ mod tests {
     }
 
     /// An inner product past the `f32` range next to an overflowed squared norm takes
-    /// the double-precision cosine, not the rule below 4 dimensions. Not measured:
-    /// `qc / inf` is then NaN in the service, so these vectors are not sent to it.
+    /// the double-precision cosine, not the rule below 4 dimensions. So does a pair
+    /// whose `f32` product overflows where the exact inner product is in range. Not
+    /// measured: `qc / inf` is then NaN in the service, so these vectors are not sent
+    /// to it.
     #[test]
     fn an_overflowed_inner_product_takes_the_double_precision_cosine() {
         assert_eq!(score(Cosine, &[2.0], &[3.4e38]), 0.0);
+        assert_eq!(
+            score(Cosine, &[2.0, 1.0, 0.0], &[3e38, -3e38, 0.0]),
+            0.683_772_206_306_457_5
+        );
+    }
+
+    /// The rule below 4 dimensions reads the inner product as the `f32` products added
+    /// in double precision. The lanes of this pair overflow, because they add the
+    /// products of places 0 and 2 first, and that sum is finite. The service answered
+    /// `1` and `0.7795467972755432` for this pair from one search to the next
+    /// (2026-12-17), as it did for pairs whose lanes do not overflow.
+    #[test]
+    fn the_overflow_rule_reads_the_inner_product_in_double_precision() {
+        let query = [-3.93257, 0.881_988_8, -0.819_061_6];
+        let candidate = [-3.029_846_2e37, -8.889_148e37, -3.293_706_7e38];
+        assert_eq!(score(Cosine, &query, &candidate), 1.0);
     }
 
     /// Where the inner product is exactly zero next to a zero squared norm, the
