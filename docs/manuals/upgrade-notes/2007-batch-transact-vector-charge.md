@@ -1,0 +1,5 @@
+### BatchWriteItem, TransactWriteItems and ExecuteTransaction report the `VectorIndexes` charge of their writes
+
+**What changed** (fixes #2007). Under `ReturnConsumedCapacity` `INDEXES`, the `ConsumedCapacity` entry of a BatchWriteItem, TransactWriteItems or ExecuteTransaction now has a `VectorIndexes` member when the request writes to a vector index. Each written item costs the `VectorWriteRequestBytes` that a PutItem, UpdateItem or DeleteItem of that item costs. The entry of each table gives the sum for each of its vector indexes. A ConditionCheck adds nothing. Before, these entries had no `VectorIndexes` member. A BatchExecuteStatement entry still has none. Amazon DynamoDB answers the same way (measured in us-east-1 on 2026-12-17). PostgreSQL and SQLite behave alike. MongoDB and Cassandra have no vector indexes.
+
+**Who is affected.** Clients and billing tools that read `VectorIndexes` from the `ConsumedCapacity` of a BatchWriteItem, TransactWriteItems or ExecuteTransaction on a table with a vector index. No catalog migration or configuration change is required.

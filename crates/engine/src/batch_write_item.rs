@@ -223,6 +223,10 @@ async fn write_batch(
         input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::Indexes;
     let mut per_table_gsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
     let mut per_table_lsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    // Per-table per-vector-index `VectorWriteRequestBytes`, the sum of each
+    // write's charge (measured 2026-12-17: three puts to one index report
+    // 1024 + 1132 + 1024 = 3180).
+    let mut per_table_vector: HashMap<String, HashMap<String, f64>> = HashMap::new();
 
     // Requests the batch did not apply: each write that failed because the
     // backend could not apply it now. Amazon DynamoDB tolerates the failure of
@@ -380,6 +384,12 @@ async fn write_batch(
                 for (name, cu) in lsi {
                     *l.entry(name).or_default() += cu;
                 }
+                let v = per_table_vector.entry(table_name.to_owned()).or_default();
+                for (name, bytes) in
+                    capacity_helpers::vector_write_charges(old_item.as_ref(), new_item, key_info)
+                {
+                    *v.entry(name).or_default() += bytes;
+                }
             }
         }
     }
@@ -421,6 +431,7 @@ async fn write_batch(
                         per_table_lsi.remove(t).unwrap_or_default(),
                         true,
                     )
+                    .with_vector_writes(per_table_vector.remove(t).unwrap_or_default(), true)
                 })
                 .collect(),
         )

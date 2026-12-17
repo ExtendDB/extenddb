@@ -1,7 +1,8 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""The vector write charge of an item that a search schema does not take.
+"""The vector write charge of an item that a search schema does not take, and
+of BatchWriteItem and TransactWriteItems.
 
 A vector index with a ``SearchSchema`` HASH element holds only the items that
 carry the vector attribute and the HASH attribute. Measured on Amazon DynamoDB
@@ -11,6 +12,10 @@ in us-east-1 on 16 Dec 2026, each request twice with the same answer, under
 - A write, update or delete of an item that lacks the HASH attribute before
   and after the write reports no ``VectorIndexes`` member, in BatchWriteItem
   and TransactWriteItems too.
+- A BatchWriteItem, TransactWriteItems or ExecuteTransaction entry charges
+  each item as a single-item write charges it, and reports the sum for each
+  table and index. A ConditionCheck adds nothing. A BatchExecuteStatement
+  INSERT reports no ``VectorIndexes`` member. Measured on 17 Dec 2026, twice.
 - A write that adds the HASH attribute is charged the new image, and one that
   removes it the old image: 1,146 bytes, where the image without the HASH
   attribute has 1,138.
@@ -48,22 +53,26 @@ INDEXES = {
 }
 
 
-def charge(units: float, index: str | None = None, written: float | None = None) -> dict:
-    """The ConsumedCapacity of a single-item write; ``<t>`` is the table name."""
-    capacity = {"TableName": "<t>", "CapacityUnits": units, "Table": {"CapacityUnits": units}}
+def charge(units: float, index: str | None = None, written: float | None = None,
+           table: str = "<t>") -> dict:
+    """The ConsumedCapacity of a single-item or batch write. ``<t>`` is the row's
+    table and ``<f>`` the ``filter`` table."""
+    capacity = {"TableName": table, "CapacityUnits": units, "Table": {"CapacityUnits": units}}
     if index is not None:
         capacity["VectorIndexes"] = {index: {"VectorWriteRequestBytes": written}}
     return capacity
 
 
-TRANSACT = [
-    {
-        "TableName": "<t>",
-        "CapacityUnits": 2.0,
-        "WriteCapacityUnits": 2.0,
-        "Table": {"CapacityUnits": 2.0, "WriteCapacityUnits": 2.0},
-    }
-]
+def transact(units: float, index: str | None = None, written: float | None = None,
+             table: str = "<t>") -> dict:
+    """One table's ConsumedCapacity entry of a TransactWriteItems."""
+    capacity = charge(units, index, written, table)
+    capacity["WriteCapacityUnits"] = units
+    capacity["Table"]["WriteCapacityUnits"] = units
+    return capacity
+
+
+TRANSACT = [transact(2.0)]
 
 
 def key(pk: str) -> dict:
@@ -77,6 +86,15 @@ def outside(pk: str) -> dict:
 
 def inside(pk: str) -> dict:
     return {**outside(pk), "tenant": T1}
+
+
+def member(pk: str) -> dict:
+    """An item in the index of either table, charged the 1,024-byte floor."""
+    return {**key(pk), "tenant": T1, "embedding": V}
+
+
+# A PartiQL INSERT of ``member`` with the key the ``%`` operand names.
+INSERT = "INSERT INTO \"<t>\" VALUE {'pk': '%s', 'tenant': 't1', 'embedding': [1, 0, 0]}"
 
 
 # (id, table, item written first or None, operation, request, ConsumedCapacity)
@@ -126,16 +144,77 @@ ROWS = [
     ("put-filter-no-hash", "filter", None, "put_item",
      {"TableName": "<t>", "Item": {**key("f-filter-1"), "color": {"S": "red"}, "embedding": V}},
      charge(1.0)),
+    ("batch-put-hash", "hash", None, "batch_write_item",
+     {"RequestItems": {"<t>": [{"PutRequest": {"Item": member("bw-in-1")}}]}},
+     [charge(1.0, "schema", 1024.0)]),
+    # 1,024 + 1,143 + 1,024: the item with BLOB is charged over the floor.
+    ("batch-puts-sum", "hash", None, "batch_write_item",
+     {"RequestItems": {"<t>": [{"PutRequest": {"Item": member("bw-sum-a")}},
+                               {"PutRequest": {"Item": inside("bw-sum-b")}},
+                               {"PutRequest": {"Item": {**member("bw-sum-c"), "embedding": V2}}}]}},
+     [charge(4.0, "schema", 3191.0)]),
+    ("batch-two-tables", "hash", None, "batch_write_item",
+     {"RequestItems": {"<t>": [{"PutRequest": {"Item": member("bw-two-a")}}],
+                       "<f>": [{"PutRequest": {"Item": inside("bw-two-b")}}]}},
+     [charge(1.0, "schema", 1024.0), charge(2.0, "filt", 1143.0, "<f>")]),
+    ("batch-put-identical", "hash", member("bw-same-1"), "batch_write_item",
+     {"RequestItems": {"<t>": [{"PutRequest": {"Item": member("bw-same-1")}}]}}, [charge(1.0)]),
+    ("batch-delete-hash", "hash", member("bw-del-in-1"), "batch_write_item",
+     {"RequestItems": {"<t>": [{"DeleteRequest": {"Key": key("bw-del-in-1")}}]}},
+     [charge(1.0, "schema", 1024.0)]),
+    ("transact-put-hash", "hash", None, "transact_write_items",
+     {"TransactItems": [{"Put": {"TableName": "<t>", "Item": member("tw-in-1")}}]},
+     [transact(2.0, "schema", 1024.0)]),
+    ("transact-put-and-update", "hash", member("tw-pu-u"), "transact_write_items",
+     {"TransactItems": [{"Put": {"TableName": "<t>", "Item": member("tw-pu-p")}},
+                        {"Update": {"TableName": "<t>", "Key": key("tw-pu-u"),
+                                    "UpdateExpression": "SET embedding = :v",
+                                    "ExpressionAttributeValues": {":v": V2}}}]},
+     [transact(4.0, "schema", 2048.0)]),
+    ("transact-put-identical", "hash", member("tw-same-1"), "transact_write_items",
+     {"TransactItems": [{"Put": {"TableName": "<t>", "Item": member("tw-same-1")}}]}, TRANSACT),
+    ("transact-delete-hash", "hash", member("tw-del-in-1"), "transact_write_items",
+     {"TransactItems": [{"Delete": {"TableName": "<t>", "Key": key("tw-del-in-1")}}]},
+     [transact(2.0, "schema", 1024.0)]),
+    ("transact-update-removes-hash", "hash", member("tw-leave-1"), "transact_write_items",
+     {"TransactItems": [{"Update": {"TableName": "<t>", "Key": key("tw-leave-1"),
+                                    "UpdateExpression": "REMOVE tenant"}}]},
+     [transact(2.0, "schema", 1024.0)]),
+    ("transact-check-and-put", "hash", member("tw-cc-1"), "transact_write_items",
+     {"TransactItems": [{"ConditionCheck": {"TableName": "<t>", "Key": key("tw-cc-1"),
+                                            "ConditionExpression": "attribute_exists(pk)"}},
+                        {"Put": {"TableName": "<t>", "Item": member("tw-cc-p")}}]},
+     [transact(4.0, "schema", 1024.0)]),
+    ("transact-two-tables", "hash", None, "transact_write_items",
+     {"TransactItems": [{"Put": {"TableName": "<t>", "Item": member("tw-two-a")}},
+                        {"Put": {"TableName": "<f>", "Item": inside("tw-two-b")}}]},
+     [transact(2.0, "schema", 1024.0), transact(4.0, "filt", 1143.0, "<f>")]),
+    ("execute-transaction-insert-hash", "hash", None, "execute_transaction",
+     {"TransactStatements": [{"Statement": INSERT % "et-in-1"}]}, [transact(2.0, "schema", 1024.0)]),
+    ("batch-execute-insert-hash", "hash", None, "batch_execute_statement",
+     {"Statements": [{"Statement": INSERT % "be-in-1"}]}, [charge(1.0)]),
 ]
 
 
-def _fill(value, name: str):
-    """``value`` with every ``<t>``, as a key or a string, replaced by ``name``."""
+def _fill(value, names: dict):
+    """``value`` with each placeholder of ``names``, in a key or a string,
+    replaced by its table name."""
     if isinstance(value, dict):
-        return {(name if k == "<t>" else k): _fill(v, name) for k, v in value.items()}
+        return {_fill(k, names): _fill(v, names) for k, v in value.items()}
     if isinstance(value, list):
-        return [_fill(v, name) for v in value]
-    return name if value == "<t>" else value
+        return [_fill(v, names) for v in value]
+    if isinstance(value, str):
+        for placeholder, name in names.items():
+            value = value.replace(placeholder, name)
+    return value
+
+
+def _by_table(capacity):
+    """A batch or transaction's entries in table name order: the tests do not
+    depend on the order the service lists the tables in."""
+    if isinstance(capacity, list):
+        return sorted(capacity, key=lambda entry: entry["TableName"])
+    return capacity
 
 
 @pytest.fixture(scope="module")
@@ -170,10 +249,10 @@ def tables(dynamodb_client):
 )
 def test_vector_write_charge(dynamodb_client, tables, table, setup, operation, request_shape,
                              expected):
-    name = tables[table]
+    names = {"<t>": tables[table], "<f>": tables["filter"]}
     if setup is not None:
-        dynamodb_client.put_item(TableName=name, Item=setup)
+        dynamodb_client.put_item(TableName=names["<t>"], Item=setup)
     response = getattr(dynamodb_client, operation)(
-        **_fill(request_shape, name), ReturnConsumedCapacity="INDEXES"
+        **_fill(request_shape, names), ReturnConsumedCapacity="INDEXES"
     )
-    assert response["ConsumedCapacity"] == _fill(expected, name)
+    assert _by_table(response["ConsumedCapacity"]) == _by_table(_fill(expected, names))
