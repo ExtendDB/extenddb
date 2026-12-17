@@ -10,7 +10,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
     capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
-    warm_throughput_record_for_create,
+    table_class_updates, warm_throughput_record_for_create,
 };
 
 use crate::PostgresEngine;
@@ -174,8 +174,8 @@ impl PostgresEngine {
         }
 
         // Lock the row and fetch table_id, key_schema, attribute_definitions,
-        // the stored billing mode and throughput, and NOW(), the start of this
-        // transaction on the database clock.
+        // the stored billing mode, throughput and class change times, and
+        // NOW(), the start of this transaction on the database clock.
         //
         // `stored_billing_mode` is read once here and threaded through every
         // later check that needs it, matching the SQLite backend. Re-querying it
@@ -194,10 +194,11 @@ impl PostgresEngine {
             Option<String>,
             Option<bool>,
             f64,
+            Option<String>,
         )> = sqlx::query_as(
             "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
              provisioned_throughput, table_class, status_transition_at > NOW() AS in_window, \
-             EXTRACT(EPOCH FROM NOW())::FLOAT8 \
+             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates \
              FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
         )
         .bind(account_id)
@@ -216,6 +217,7 @@ impl PostgresEngine {
             stored_table_class,
             in_window,
             now,
+            stored_class_updates,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         refuse_unless_active(&status, &input.table_name)?;
 
@@ -371,6 +373,45 @@ impl PostgresEngine {
         };
         if in_window == Some(true) && changes_capacity(&input, &stored) {
             return Err(capacity_change_in_window(&input.table_name));
+        }
+        // Counted under the row lock and on the database clock, as the
+        // UPDATING window below, so of class changes sent at the same moment
+        // no more than the limit apply.
+        let updating = if in_window == Some(true) && input.table_class.is_some() {
+            Some(Self::control_plane_delay_secs(&mut tx).await?)
+        } else {
+            None
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let (class_updates, class_refusal) = match table_class_updates(
+            &input,
+            stored.table_class,
+            stored_class_updates.as_deref(),
+            now.floor() as i64,
+            updating,
+        ) {
+            Ok(updates) => (updates, None),
+            Err((refusal, store)) => (store, Some(refusal)),
+        };
+        // Written ahead of the other columns, so that a refusal commits this
+        // value alone.
+        if let Some(updates) = &class_updates {
+            sqlx::query(
+                "UPDATE tables SET table_class_updates = $1 \
+                 WHERE account_id = $2 AND table_name = $3",
+            )
+            .bind(updates)
+            .bind(account_id)
+            .bind(&input.table_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        }
+        if let Some(refusal) = class_refusal {
+            tx.commit()
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            return Err(refusal);
         }
         let opens_window = enters_updating(&input, &stored);
 
