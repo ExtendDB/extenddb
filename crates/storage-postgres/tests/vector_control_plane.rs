@@ -629,6 +629,108 @@ async fn a_vector_index_created_with_its_table_is_active_with_the_table() {
     s.cleanup().await;
 }
 
+/// A `DescribeTable` that has read the table row `CREATING` when the pass
+/// activating the table and its vector index commits reports the index
+/// `CREATING` too, as the service does (measured in us-east-1 on 2026-12-15:
+/// every answer while the table was `CREATING` reported the index `CREATING`).
+/// The description is held between its table read and its index read by a lock
+/// on `indexes`, which the activation does not touch.
+#[tokio::test]
+async fn a_description_read_across_the_activation_reports_one_status() {
+    let test = "a_description_read_across_the_activation_reports_one_status";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let Some(s) = vector_scratch(test).await else {
+        return;
+    };
+    sqlx::query("UPDATE settings SET value = '60' WHERE key = 'control_plane_delay_seconds'")
+        .execute(&s.catalog)
+        .await
+        .expect("set the control-plane delay");
+    s.engine
+        .create_table(
+            ACCOUNT,
+            create_input("t_held", vec![vector_spec("vidx", 4, Some("pk"))]),
+        )
+        .await
+        .expect("create a table with a vector index");
+    let id = table_id(&s.catalog, "t_held").await;
+    sqlx::query("UPDATE tables SET status_transition_at = NOW() WHERE table_id = $1")
+        .bind(&id)
+        .execute(&s.catalog)
+        .await
+        .expect("make the transition due");
+
+    let mut lock = s.catalog.begin().await.expect("begin the lock");
+    sqlx::query("LOCK TABLE indexes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("lock indexes");
+    let describe = s.engine.describe_table(
+        ACCOUNT,
+        DescribeTableInput {
+            table_name: "t_held".to_owned(),
+        },
+    );
+    let activate = async {
+        // Until the description has read `tables` and waits on `indexes`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE c.relname = 'indexes' AND NOT l.granted \
+                   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                   AND a.query LIKE 'SELECT index_name, index_id, index_type%')",
+            )
+            .fetch_one(&s.catalog)
+            .await
+            .expect("read pg_locks");
+            if waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the description never waited on indexes"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The pass runs while this test holds ACCESS EXCLUSIVE on `indexes`:
+        // a pass that came to write `indexes` would wait on that lock.
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            s.engine.process_control_plane_transitions(),
+        )
+        .await
+        .expect(
+            "the control-plane pass did not finish in 30 s while the test holds \
+             ACCESS EXCLUSIVE on indexes: it waits on the test's own lock",
+        )
+        .expect("a control-plane pass");
+        assert_eq!(done, [("t_held".to_owned(), "CREATING \u{2192} active")]);
+        lock.rollback().await.expect("release the lock");
+    };
+    let (held, ()) = tokio::join!(describe, activate);
+    let held = held.expect("describe the table");
+    let index = &held.vector_indexes.expect("the index is reported")[0];
+    assert_eq!(
+        (held.table_status, index.index_status),
+        (TableStatus::Creating, IndexStatus::Creating),
+        "the description held across the activation"
+    );
+    assert_eq!(
+        with_table_states(&s, "t_held").await,
+        (
+            TableStatus::Active,
+            IndexStatus::Active,
+            "ACTIVE".to_owned()
+        )
+    );
+
+    s.cleanup().await;
+}
+
 #[tokio::test]
 async fn describe_table_reports_scoped_and_unscoped_vector_indexes() {
     let test = "describe_table_reports_scoped_and_unscoped_vector_indexes";
@@ -2188,6 +2290,107 @@ async fn a_real_build_holds_the_allocation_phase_and_the_delete_rule_follows_it(
         vector_item("after", None, &["0", "1"]),
     )
     .await;
+
+    s.cleanup().await;
+}
+
+/// A vector index that `UpdateTable` adds reports `CREATING` with
+/// `Backfilling` false for `control_plane_delay_seconds` when
+/// `vector_allocation_phase_delay_ms` is unset, then `Backfilling` true for
+/// `vector_index_min_creating_ms`, then `ACTIVE`: the phases measured in
+/// us-east-1 on 2026-12-16.
+///
+/// A poll every 50 ms reads the three states in this order. The times have
+/// lower bounds only, so a slow host shifts them and cannot reorder them.
+#[tokio::test]
+async fn an_added_vector_index_reports_backfilling_false_then_true() {
+    use std::time::Duration;
+    let test = "an_added_vector_index_reports_backfilling_false_then_true";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let Some(s) = vector_scratch(test).await else {
+        return;
+    };
+
+    s.engine
+        .create_table(ACCOUNT, create_input("t_allocating", vec![]))
+        .await
+        .expect("create a table with no vector index");
+    // Set after the CreateTable, which completes inline only with a delay of
+    // 0: a first phase of 2 s and a second phase of at least 3 s.
+    for (key, value) in [
+        ("control_plane_delay_seconds", "2"),
+        ("vector_index_min_creating_ms", "3000"),
+    ] {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ($1, $2) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&s.catalog)
+        .await
+        .expect("setting");
+    }
+    let start = tokio::time::Instant::now();
+    s.engine
+        .update_table(
+            ACCOUNT,
+            UpdateTableInput {
+                vector_index_updates: Some(vec![VectorIndexUpdate {
+                    create: Some(vector_spec("vidx", 2, Some("pk"))),
+                    delete: None,
+                }]),
+                ..update_input("t_allocating")
+            },
+        )
+        .await
+        .expect("add a vector index");
+    // Each state in the order read, when its first answer arrived, and when
+    // its last request was sent, as times since the UpdateTable.
+    let mut states: Vec<((IndexStatus, Option<bool>), Duration, Duration)> = Vec::new();
+    while states
+        .last()
+        .is_none_or(|(state, ..)| state.0 != IndexStatus::Active)
+    {
+        assert!(start.elapsed() < Duration::from_secs(30), "{states:?}");
+        let sent = start.elapsed();
+        let desc = s
+            .engine
+            .describe_table(
+                ACCOUNT,
+                DescribeTableInput {
+                    table_name: "t_allocating".to_owned(),
+                },
+            )
+            .await
+            .expect("describe");
+        let index = &desc.vector_indexes.expect("the index must be reported")[0];
+        let state = (index.index_status, index.backfilling);
+        if states.last().is_some_and(|(last, ..)| *last == state) {
+            states.last_mut().expect("a state").2 = sent;
+        } else {
+            states.push((state, start.elapsed(), sent));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let read: Vec<_> = states.iter().map(|(state, ..)| *state).collect();
+    assert_eq!(
+        read,
+        [
+            (IndexStatus::Creating, Some(false)),
+            (IndexStatus::Creating, Some(true)),
+            (IndexStatus::Active, None),
+        ]
+    );
+    // The flip waits out the first phase. ACTIVE waits out the floor after
+    // the flip, which came after the last request that read `false`.
+    assert!(states[1].1 >= Duration::from_millis(1_950), "{states:?}");
+    assert!(
+        states[2].1 >= states[0].2 + Duration::from_millis(2_950),
+        "{states:?}"
+    );
 
     s.cleanup().await;
 }

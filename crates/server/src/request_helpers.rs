@@ -185,7 +185,7 @@ pub(crate) async fn authorize_request(
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }
-    crate::table_name_gate::check_table_name_chars(operation, input, account_id)?;
+    crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
 
     let table_name = extract_table_name(input);
     let mut authorized_key_info = extenddb_engine::AuthorizedKeyInfo::new();
@@ -276,8 +276,8 @@ pub(crate) async fn authorize_request(
     //
     // A token that does not decode, or decodes to neither a current token nor
     // the pre-upgrade shape, is rejected with ValidationException "Invalid
-    // ShardIterator" before authorization. A pre-upgrade token (the four
-    // pre-stream-ARN fields with a parseable timestamp) is answered with
+    // ShardIterator" before authorization. A pre-upgrade token (one an
+    // earlier release issued, with a parseable timestamp) is answered with
     // ExpiredIteratorException before authorization, so a consumer reading
     // across the upgrade renews its iterator instead of failing on the
     // non-retryable "Invalid ShardIterator". The service answers an iterator it

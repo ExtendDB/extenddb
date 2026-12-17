@@ -16,32 +16,100 @@
 /// both placeholder maps, and the names, in this order too, by its own
 /// choice.
 ///
-/// The table has the smallest power of two of buckets at or above
-/// `size / 0.75` rounded up. A key sits in the bucket its Java
-/// `String.hashCode` picks once the hash's high 16 bits are folded into its
-/// low 16 by exclusive or. The buckets come in ascending order, and the keys
-/// of one bucket in the order the request sends them.
+/// The table has, at first, the smallest power of two of buckets at or above
+/// `size / 0.75` rounded up, and grows as [`table_order`] says. A key sits in
+/// the bucket its Java `String.hashCode` picks once the hash's high 16 bits
+/// are folded into its low 16 by exclusive or. The buckets come in ascending
+/// order, and the keys of one bucket in the order the request sends them.
 ///
 /// The keys of one bucket keep the order `members` yields them in. For a
 /// parsed request that is the request's order in every build that includes
 /// the server: its crate turns on serde_json's `preserve_order` feature.
 pub fn hash_map_order<K: AsRef<str>, V>(members: impl IntoIterator<Item = (K, V)>) -> Vec<(K, V)> {
-    let mut members: Vec<(K, V)> = members.into_iter().collect();
-    // `size / 0.75` rounded up, in whole numbers.
-    let buckets = (members.len() * 4).div_ceil(3).next_power_of_two();
-    // The sort is stable, so the keys of one bucket keep their order.
-    members.sort_by_cached_key(|(key, _)| bucket(key.as_ref(), buckets));
-    members
+    let members: Vec<(K, V)> = members.into_iter().collect();
+    let buckets = presized_buckets(members.len());
+    table_order(members, |(key, _)| key.as_ref(), buckets)
 }
 
-/// The bucket of `key` in a Java `HashMap` table of `buckets` buckets.
-fn bucket(key: &str, buckets: usize) -> usize {
-    // Java's `String.hashCode`: 31 times the hash plus each UTF-16 unit,
-    // wrapping at 32 bits.
+/// The names in the iteration order of a Java `HashSet` that has `buckets`
+/// buckets at first, a power of two, given in the order they are added. A
+/// name added again keeps its first place. The table grows as
+/// [`table_order`] says.
+pub fn hash_set_order<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    buckets: usize,
+) -> Vec<&'a str> {
+    let mut added = std::collections::HashSet::new();
+    let names: Vec<&str> = names
+        .into_iter()
+        .filter(|name| added.insert(*name))
+        .collect();
+    table_order(names, |name| name, buckets)
+}
+
+/// `items` in the order a Java `HashMap` table of `buckets` buckets at first
+/// lists the keys `key` gives, after it takes them in turn. The table doubles
+/// when a ninth key lands in one bucket while it has fewer than 64 buckets,
+/// where Java resizes instead of making that bucket a tree, and when it holds
+/// more than three quarters of its buckets. The keys of one bucket keep the
+/// order they came in, through each resize.
+///
+/// shortcut: with 64 buckets or more, Java makes a bucket of nine keys a tree
+/// and lists the tree's root first, which this order does not follow. A tree
+/// that a later resize splits keeps its order in buckets of fewer than nine
+/// keys, so a final list can differ from Java there too. Upgrade when a
+/// measured list has nine names in one bucket of such a table.
+fn table_order<T>(items: Vec<T>, key: impl Fn(&T) -> &str, mut buckets: usize) -> Vec<T> {
+    let hashes: Vec<u32> = items.iter().map(|item| spread_hash(key(item))).collect();
+    let mut counts = vec![0_usize; buckets];
+    for (added, &hash) in hashes.iter().enumerate() {
+        let in_bucket = &mut counts[hash as usize & (buckets - 1)];
+        *in_bucket += 1;
+        let before = buckets;
+        if *in_bucket > 8 && buckets < 64 {
+            buckets *= 2;
+        }
+        if added + 1 > buckets * 3 / 4 {
+            buckets *= 2;
+        }
+        if buckets != before {
+            counts = vec![0; buckets];
+            for &hash in &hashes[..=added] {
+                counts[hash as usize & (buckets - 1)] += 1;
+            }
+        }
+    }
+    let mut keyed: Vec<(usize, T)> = hashes
+        .iter()
+        .map(|&hash| hash as usize & (buckets - 1))
+        .zip(items)
+        .collect();
+    // The sort is stable, so the keys of one bucket keep their order.
+    keyed.sort_by_key(|&(bucket, _)| bucket);
+    keyed.into_iter().map(|(_, item)| item).collect()
+}
+
+/// `size / 0.75` rounded up, in whole numbers, then the next power of two:
+/// the buckets of a table sized up front for `size` keys.
+#[must_use]
+pub fn presized_buckets(size: usize) -> usize {
+    (size * 4).div_ceil(3).next_power_of_two()
+}
+
+/// Java's `String.hashCode` of `key` (31 times the hash plus each UTF-16
+/// unit, wrapping at 32 bits), with its high 16 bits folded into its low 16
+/// by exclusive or, as `HashMap` folds it.
+fn spread_hash(key: &str) -> u32 {
     let hash = key.encode_utf16().fold(0_u32, |hash, unit| {
         hash.wrapping_mul(31).wrapping_add(u32::from(unit))
     });
-    (hash ^ (hash >> 16)) as usize & (buckets - 1)
+    hash ^ (hash >> 16)
+}
+
+/// The bucket of `key` in a Java `HashMap` table of `buckets` buckets.
+#[cfg(test)]
+fn bucket(key: &str, buckets: usize) -> usize {
+    spread_hash(key) as usize & (buckets - 1)
 }
 
 #[cfg(test)]
@@ -83,12 +151,50 @@ mod tests {
         );
     }
 
+    /// Nine keys in bucket 0 of the 16 a map of ten starts with double the
+    /// table to 32 (the echo of a statement list past its limit, measured in
+    /// us-east-1 on 2026-12-17).
+    #[test]
+    fn a_ninth_key_in_one_bucket_doubles_a_map_under_64() {
+        assert_eq!(
+            visited(["aq", "aa", "br", "bb", "cs", "cc", "dt", "dd", "eu", "pk"]),
+            ["aa", "bb", "cc", "dd", "aq", "br", "cs", "dt", "eu", "pk"]
+        );
+    }
+
     #[test]
     fn keys_that_share_a_bucket_keep_the_order_they_come_in() {
         // q and a share bucket 1 of 4.
         assert_eq!(bucket("q", 4), bucket("a", 4));
         assert_eq!(visited(["q", "a"]), ["q", "a"]);
         assert_eq!(visited(["a", "q"]), ["a", "q"]);
+    }
+
+    /// Nine names that share a bucket of 16 double the table to 32, and nine
+    /// names that share a bucket of 32 double it to 64 (the lists of the
+    /// service's unused-definition text, measured in us-east-1 on 2026-12-17).
+    #[test]
+    fn a_ninth_name_in_one_bucket_doubles_a_table_under_64() {
+        let nine = ["av", "af", "bw", "bg", "cx", "ch", "dy", "di", "ez"];
+        assert!(nine.iter().all(|name| bucket(name, 16) == bucket("av", 16)));
+        assert_eq!(
+            hash_set_order(nine.into_iter().chain(["pk"]), 16),
+            ["af", "bg", "ch", "di", "av", "bw", "cx", "dy", "ez", "pk"]
+        );
+        assert_eq!(
+            hash_set_order(nine.into_iter().take(8).chain(["pk"]), 16),
+            ["av", "af", "bw", "bg", "cx", "ch", "dy", "di", "pk"]
+        );
+        let names = [
+            "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "ii", "pk", "x1", "x2", "x3", "spare",
+        ];
+        assert_eq!(
+            hash_set_order(names, presized_buckets(names.len())),
+            [
+                "bb", "dd", "ff", "hh", "spare", "aa", "cc", "ee", "gg", "ii", "x1", "x2", "pk",
+                "x3"
+            ]
+        );
     }
 
     #[test]

@@ -4784,6 +4784,115 @@
       ]
     },
     {
+      "name": "table ARNs: BatchGetItem with a RequestItems key ARN whose table name has two characters answers the map keys sentence of an ARN",
+      "op": "BatchGetItem",
+      "body": {
+        "RequestItems": {
+          "arn:aws:dynamodb:us-east-1:000000000000:table/ab": {
+            "Keys": [
+              {
+                "productId": {
+                  "S": "p1"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/ab' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Valid resource name or resource arn must be given. Valid resource arn format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', where Resource name must have length less than or equal to 255, Resource name must have length greater than or equal to 3, Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: BatchWriteItem with a RequestItems key ARN whose table name has 256 characters answers the map keys sentence of an ARN",
+      "op": "BatchWriteItem",
+      "body": {
+        "RequestItems": {
+          "arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx": [
+            {
+              "PutRequest": {
+                "Item": {
+                  "productId": {
+                    "S": "x"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Valid resource name or resource arn must be given. Valid resource arn format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', where Resource name must have length less than or equal to 255, Resource name must have length greater than or equal to 3, Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: TransactWriteItems with a member TableName ARN whose table name has two characters answers the length clause of an ARN",
+      "op": "TransactWriteItems",
+      "body": {
+        "TransactItems": [
+          {
+            "Put": {
+              "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/ab",
+              "Item": {
+                "productId": {
+                  "S": "x"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/ab' at 'transactItems.1.member.put.tableName' failed to satisfy constraint: Table name of ARN must have length greater than or equal to 3"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: Query with a TableName ARN whose table name has two characters answers the length clause of an ARN",
+      "op": "Query",
+      "body": {
+        "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/ab",
+        "KeyConditionExpression": "pk = :p",
+        "ExpressionAttributeValues": {
+          ":p": {
+            "S": "a"
+          }
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/ab' at 'tableName' failed to satisfy constraint: Table name of ARN must have length greater than or equal to 3"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: Scan with a TableName ARN whose table name has 256 characters answers the length clause of an ARN",
+      "op": "Scan",
+      "body": {
+        "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' at 'tableName' failed to satisfy constraint: Table name of ARN must have length less than or equal to 255"
+        }
+      ]
+    },
+    {
       "name": "names inside other ARNs: DescribeStream with a stream ARN whose table is outside the pattern answers ResourceNotFoundException",
       "op": "DescribeStream",
       "body": {
@@ -5449,7 +5558,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator for a stream in another region that no table has answers ResourceNotFoundException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy13ZXN0LTI6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0vc3RyZWFtLzIwMjYtMDEtMDFUMDA6MDA6MDAuMDAw"
+        "ShardIterator": "arn:aws:dynamodb:us-west-2:000000000000:table/Strm/stream/2026-01-01T00:00:00.000|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYm0D9/"
       },
       "error": "ResourceNotFoundException",
       "checks": [
@@ -6279,7 +6388,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy1lYXN0LTE6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0="
+        "ShardIterator": "arn:aws:dynamodb:us-east-1:000000000000:table/Strm|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWb0n+75"
       },
       "error": "ValidationException",
       "checks": [
@@ -6290,10 +6399,10 @@
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid StreamArn",
+      "name": "GetRecords iterator scope: GetRecords with an iterator whose stream ARN segment is not an ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8fG5vdC1hbi1hcm4="
+        "ShardIterator": "not-an-arn|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWZUS1Oe"
       },
       "error": "ValidationException",
       "checks": [
@@ -6307,7 +6416,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator more than 15 minutes old that carries a table ARN answers ExpiredIteratorException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHxhcm46YXdzOmR5bmFtb2RiOnVzLWVhc3QtMTowMDAwMDAwMDAwMDA6dGFibGUvU3RybQ=="
+        "ShardIterator": "arn:aws:dynamodb:us-east-1:000000000000:table/Strm|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHwwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZvZq4xw="
       },
       "error": "ExpiredIteratorException",
       "checks": [
@@ -6321,13 +6430,98 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator more than 15 minutes old for a stream in another region answers ExpiredIteratorException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHxhcm46YXdzOmR5bmFtb2RiOnVzLXdlc3QtMjowMDAwMDAwMDAwMDA6dGFibGUvU3RybS9zdHJlYW0vMjAyNi0wMS0wMVQwMDowMDowMC4wMDA="
+        "ShardIterator": "arn:aws:dynamodb:us-west-2:000000000000:table/Strm/stream/2026-01-01T00:00:00.000|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHwwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZnuy3tw="
       },
       "error": "ExpiredIteratorException",
       "checks": [
         {
           "path": "/message",
           "equals": "Shard iterator has expired"
+        }
+      ]
+    },
+    {
+      "name": "PutItem an item whose number set is written out of numeric order",
+      "op": "PutItem",
+      "body": {
+        "TableName": "Products",
+        "Item": {
+          "productId": {
+            "S": "nsorder"
+          },
+          "ns": {
+            "NS": [
+              "10",
+              "9",
+              "-1"
+            ]
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "",
+          "equals": {}
+        }
+      ]
+    },
+    {
+      "name": "GetItem lists the members of a number set in numeric order",
+      "op": "GetItem",
+      "body": {
+        "TableName": "Products",
+        "Key": {
+          "productId": {
+            "S": "nsorder"
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/Item/ns/NS",
+          "equals": [
+            "-1",
+            "9",
+            "10"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "The item of a failed PutItem condition lists the members of a number set in numeric order",
+      "op": "PutItem",
+      "body": {
+        "TableName": "Products",
+        "Item": {
+          "productId": {
+            "S": "nsorder"
+          },
+          "ns": {
+            "NS": [
+              "10",
+              "9",
+              "-1"
+            ]
+          }
+        },
+        "ConditionExpression": "attribute_not_exists(productId)",
+        "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+      },
+      "error": "ConditionalCheckFailedException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "The conditional request failed"
+        },
+        {
+          "path": "/Item/ns/NS",
+          "equals": [
+            "-1",
+            "9",
+            "10"
+          ]
         }
       ]
     }
