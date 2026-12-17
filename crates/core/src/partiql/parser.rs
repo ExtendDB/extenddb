@@ -22,7 +22,9 @@ mod statements;
 mod terms;
 mod walk;
 
-pub use limits::{MAX_STATEMENT_LENGTH, statement_length_refusal, too_many_operators};
+pub use limits::{
+    MAX_OPERATORS, MAX_STATEMENT_LENGTH, statement_length_refusal, too_many_operators,
+};
 use limits::{Nest, Nesting};
 use operands::Brackets;
 use walk::Findings;
