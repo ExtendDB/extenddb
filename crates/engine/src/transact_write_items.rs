@@ -271,7 +271,7 @@ pub async fn handle_transact_write_items(
             // are now. When there are none, the member is left out, where the first send
             // answers `{}` (measured 2026-12-17). After a table is deleted and created
             // again under its name, this lists the new table's collections, where the
-            // service answers the first send's (#<RECREATED>).
+            // service answers the first send's (#2405).
             let output = TransactWriteItemsOutput {
                 consumed_capacity,
                 item_collection_metrics: (!all_icm.is_empty()).then_some(all_icm),
