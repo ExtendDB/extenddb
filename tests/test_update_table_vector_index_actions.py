@@ -17,9 +17,10 @@ comes after the billing mode rule and the index rules. The element, attribute
 definition and projection rules come after it, element by element, and before
 the stream rules. The one online index limit comes after the stream rules,
 the stream change sentence and the table lookup. Every Delete names an index
-that the table does not have. Where ExtendDB gives the service's error type
-with another text, the message test is an expected failure on ExtendDB that
-names the issue.
+that the table does not have. The rows of a stream disable beside a vector
+index Create or Delete go to a table of the same shape with a NEW_IMAGE
+stream. Where ExtendDB gives the service's error type with another text, the
+message test is an expected failure on ExtendDB that names the issue.
 
 A GSI Update is not an index action of the limit: DynamoDB applies an Update
 of by-tenant's OnDemandThroughput beside a vector index Create, on a table of
@@ -437,6 +438,20 @@ ROWS = {
     ),
     "the-index-limit-after-the-table-lookup": (TWO_INDEXES, TABLE_NOT_FOUND),
     "two-vector-creates-after-the-table-lookup": (TWO_VECTOR_INDEXES, TABLE_NOT_FOUND),
+    "a-vector-create-beside-a-stream-disable": (
+        {
+            "VectorIndexUpdates": [vector_create("one")],
+            "StreamSpecification": {"StreamEnabled": False},
+        },
+        INDEX_WITH_STREAM_CHANGE,
+    ),
+    "a-vector-delete-beside-a-stream-disable": (
+        {
+            "VectorIndexUpdates": [{"Delete": {"IndexName": "vix-missing"}}],
+            "StreamSpecification": {"StreamEnabled": False},
+        },
+        INDEX_WITH_STREAM_CHANGE,
+    ),
     # Last: before this change, ExtendDB applied this request and enabled the stream.
     "a-vector-create-beside-a-stream-enable": (
         {"VectorIndexUpdates": [vector_create("one")], "StreamSpecification": NEW_IMAGE},
@@ -449,6 +464,11 @@ ON_A_MISSING_TABLE = {
     "a-stream-without-a-view-type-before-the-table-lookup",
     "the-index-limit-after-the-table-lookup",
     "two-vector-creates-after-the-table-lookup",
+}
+# The rows sent to a table of the same shape with a NEW_IMAGE stream.
+ON_A_TABLE_WITH_A_STREAM = {
+    "a-vector-create-beside-a-stream-disable",
+    "a-vector-delete-beside-a-stream-disable",
 }
 # The rows where ExtendDB gives the service's error type with another text.
 TABLE_IOPS_OTHERWISE = (
@@ -515,12 +535,12 @@ def _indexes(client, name: str) -> tuple:
     )
 
 
-def _create(client) -> str:
-    """A table of the measurement's shape, ACTIVE, or a skip on a backend
-    that refuses vector indexes."""
+def _create(client, **extra) -> str:
+    """A table of the measurement's shape with `extra`, or a skip on a
+    backend that refuses vector indexes."""
     name = table_name()
     status, answer = raw_signed_request.client_post(
-        client, "CreateTable", {"TableName": name, **TABLE}
+        client, "CreateTable", {"TableName": name, **TABLE, **extra}
     )
     message = answer.get("message", answer.get("Message"))
     if (status, message) == (400, INDEX_NOT_SUPPORTED) and expect_vectors() is not True:
@@ -549,16 +569,20 @@ def _delete(client, name: str) -> None:
 def answers(dynamodb_client):
     """Each row of ROWS sent once, in order: the status, error type and
     message, the table it was sent to, and the indexes of the measurement's
-    table before and after. The table is deleted afterwards."""
+    table (or of the table with a stream) before and after. The tables are
+    deleted afterwards."""
     name = _create(dynamodb_client)
+    streamed = _create(dynamodb_client, StreamSpecification=NEW_IMAGE)
     try:
         wait_active(name)
+        wait_active(streamed)
         recorded = {}
         for row, (members, _expected) in ROWS.items():
             if row in EXTENDDB_ONLY_ROWS and not ON_EXTENDDB:
                 continue
-            target = f"{name}-missing" if row in ON_A_MISSING_TABLE else name
-            before = _indexes(dynamodb_client, name)
+            table = streamed if row in ON_A_TABLE_WITH_A_STREAM else name
+            target = f"{name}-missing" if row in ON_A_MISSING_TABLE else table
+            before = _indexes(dynamodb_client, table)
             status, answer = raw_signed_request.client_post(
                 dynamodb_client, "UpdateTable", {"TableName": target, **members}
             )
@@ -567,10 +591,11 @@ def answers(dynamodb_client):
                 answer.get("__type", "").rsplit("#", 1)[-1],
                 answer.get("message", answer.get("Message")),
             )
-            recorded[row] = (got, target, before, _indexes(dynamodb_client, name))
+            recorded[row] = (got, target, before, _indexes(dynamodb_client, table))
         yield recorded
     finally:
         _delete(dynamodb_client, name)
+        _delete(dynamodb_client, streamed)
 
 
 @pytest.mark.parametrize("row", [pytest.param(row, marks=_marks(row)) for row in ROWS])
