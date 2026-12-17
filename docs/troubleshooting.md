@@ -33,7 +33,7 @@ pg_ctl -D ~/pgdata status          # check if running
 pg_ctl -D ~/pgdata -l ~/pgdata/server.log start  # start it
 ```
 
-### `Failed to connect to postgres: Connection error: error with configuration: empty host`
+### `the catalog connection string cannot be read: it is not a URL (empty host)`
 
 **Cause:** The connection string in `extenddb.toml` has an invalid format, typically from using a Unix socket path with `--pg-host` during `extenddb init` in version tagged 0.1.
 

@@ -179,8 +179,9 @@ async fn read_connection_row(
 ///
 /// # Errors
 ///
-/// The row is not a PostgreSQL URL, or it names another data database than
-/// the target's, which was not given on the command line, or the catalog
+/// The row cannot be read as a PostgreSQL connection string, or it names
+/// another data database than the target's, which was not given on the
+/// command line, or the catalog
 /// has a key ring and the target's key does not open the row.
 pub(crate) async fn served_data(
     target: &PostgresTarget,
@@ -190,16 +191,16 @@ pub(crate) async fn served_data(
 }
 
 /// [`served_data`] from the row's value.
-fn served_from(
+pub(super) fn served_from(
     target: &PostgresTarget,
     row: Option<&String>,
 ) -> Result<PgConnectOptions, MigrationError> {
     let Some(row) = row.filter(|r| !r.is_empty()) else {
         return Ok(target.data());
     };
-    let served: PgConnectOptions = row.parse().map_err(|e| {
+    let served = crate::connect_options::parse(row).map_err(|e| {
         MigrationError::Refused(format!(
-            "the catalog's data_database_connection_string row is not a PostgreSQL URL ({e}); \
+            "the catalog's data_database_connection_string row cannot be read ({e}); \
              the server cannot connect with it either; correct the row"
         ))
     })?;
