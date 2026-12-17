@@ -696,7 +696,9 @@ mod tests {
     /// schema `tenant` HASH, and `color` `INLINE_FILTER` where a row says so.
     /// On 2026-12-17 a table has two indexes on `embedding`: `keys`
     /// (`KEYS_ONLY`, `tenant` HASH) and `incl` (`INCLUDE` of `note`, `region`
-    /// HASH). An empty list of charges is an answer with no `VectorIndexes`.
+    /// HASH). Its rows with `blob` are charged the 1,024-byte floor, because
+    /// neither index projects `blob`. An empty list of charges is an answer
+    /// with no `VectorIndexes`.
     #[test]
     fn a_vector_index_charges_only_the_items_its_search_schema_takes() {
         use extenddb_core::types::SearchSchemaElementType::{self, Hash, InlineFilter};
@@ -731,6 +733,13 @@ mod tests {
         let no_tenant = item("f-filter-1", vec![("color", s("red"))]);
         let region = item("opt-x2-1", vec![("region", s("r1"))]);
         let new_vector_two = item("opt-x4-1", vec![blob.clone(), ("embedding", vector("0"))]);
+        // In both indexes of the two-index table, with `blob`, which neither
+        // index projects.
+        let both = |pk: &str| item(pk, vec![blob.clone(), t1.clone(), ("region", s("r1"))]);
+        let mut noted_two = both("p-k2-1");
+        noted_two.insert("note".to_owned(), s("n"));
+        let mut extra_two = both("p-k4-1");
+        extra_two.insert("extra1".to_owned(), s("n"));
         // A vector index on `embedding`, 3 dimensions.
         let index = |name: &str,
                      schema: &[(&str, SearchSchemaElementType)],
@@ -778,6 +787,9 @@ mod tests {
             ("two indexes, put with region", &two, None, Some(region), vec![("incl", 1024.0)]),
             ("two indexes, put with neither", &two, None, Some(item("opt-x3-1", vec![])), vec![]),
             ("two indexes, update of the vector", &two, out("opt-x4-1"), Some(new_vector_two), vec![]),
+            ("two indexes, put with tenant and blob", &two, None, Some(item("p-k1-1", vec![blob.clone(), t1.clone()])), vec![("keys", 1024.0)]),
+            ("two indexes, update of the INCLUDE attribute", &two, Some(both("p-k2-1")), Some(noted_two), vec![("incl", 1024.0)]),
+            ("two indexes, update of an attribute no index projects", &two, Some(both("p-k4-1")), Some(extra_two), vec![]),
         ];
         let mut wrong = Vec::new();
         for (what, indexes, old, new, expected) in rows {
