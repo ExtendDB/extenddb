@@ -807,6 +807,9 @@ pub trait StreamEngine: Send + Sync {
     /// another stream of the same table therefore yields no records; a closed stream's
     /// shards keep reading under the closed stream's ARN after the table has a newer
     /// stream.
+    ///
+    /// It returns fewer than `limit` records only when the shard has no more records to
+    /// return now: `handle_get_records` reads in batches and ends a page at a short batch.
     fn get_stream_records(
         &self,
         account_id: &str,

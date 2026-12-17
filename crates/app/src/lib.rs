@@ -264,7 +264,19 @@ fn print_version(build: BuildInfo) {
 fn run_interactive<T>(
     future: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    // The warning about unread connection string parameters is logged when
+    // the configuration loads, so it goes to stderr: `manage` connects to no
+    // database and its stdout is JSON. Other events stay on stdout.
+    let writer = std::io::stderr
+        .with_filter(extenddb_server::log_filter::is_unread_parameter_warning)
+        .or_else(std::io::stdout);
     tracing_subscriber::fmt()
+        .with_writer(writer)
+        .finish()
+        .with(extenddb_server::log_filter::driver_parameter_filter())
         .try_init()
         .unwrap_or_else(|e| eprintln!("Warning: logging init failed: {e}"));
     let runtime = tokio::runtime::Builder::new_current_thread()

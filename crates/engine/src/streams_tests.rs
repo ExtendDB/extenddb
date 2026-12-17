@@ -121,6 +121,61 @@ fn get_records_limit_bounds_carry_the_measured_sentences() {
     assert_eq!(super::get_records_limit(None).unwrap(), 1000);
 }
 
+/// The page splits measured on `DynamoDB` Streams (`records_in_page`), by the
+/// items' sizes, and the edges: records under the total give `None`, a record
+/// over the total alone is still one page, a sum that would overflow stops the
+/// page, and a REMOVE record counts its per-record bytes alone (six REMOVE
+/// records of 200,013-byte items share one page on the service).
+#[test]
+fn a_get_records_page_ends_with_the_record_that_brings_it_to_512_kib() {
+    use extenddb_core::types::StreamEventName::{Insert, Remove};
+    use extenddb_core::types::{StreamEventName, StreamRecord, StreamRecordData, StreamViewType};
+    let record = |event_name: StreamEventName, size_bytes: i64| StreamRecord {
+        event_id: String::new(),
+        event_name,
+        event_version: "1.1".to_owned(),
+        event_source: "aws:dynamodb".to_owned(),
+        aws_region: "us-east-1".to_owned(),
+        dynamodb: StreamRecordData {
+            approximate_creation_date_time: 0,
+            keys: std::collections::BTreeMap::new(),
+            new_image: None,
+            old_image: None,
+            sequence_number: String::new(),
+            size_bytes,
+            stream_view_type: StreamViewType::KeysOnly,
+        },
+        user_identity: None,
+    };
+    let small: Vec<i64> = [vec![1_000; 10], vec![1_001; 90], vec![1_002; 350]].concat();
+    let cases: Vec<(StreamEventName, Vec<i64>, Option<usize>)> = vec![
+        (Insert, vec![389_131; 5], Some(2)),
+        (Insert, vec![260_000; 3], Some(3)),
+        (Insert, vec![262_000; 3], Some(2)),
+        (Insert, vec![261_720; 3], Some(2)),
+        (Insert, vec![300_011; 3], Some(2)),
+        (Insert, vec![200_013; 3], Some(3)),
+        (Insert, vec![10_000; 100], Some(51)),
+        (Insert, small, Some(365)),
+        (Insert, vec![100; 5], None),
+        (Insert, vec![800_000, 1], Some(1)),
+        (Insert, vec![i64::MAX, 1], Some(1)),
+        (Insert, vec![], None),
+        (Remove, vec![200_013; 6], None),
+        (Remove, vec![i64::MAX; 3], None),
+    ];
+    for (event, sizes, kept) in cases {
+        let records: Vec<StreamRecord> = sizes.iter().map(|&s| record(event, s)).collect();
+        assert_eq!(
+            super::records_in_page(&records),
+            kept,
+            "{event:?}: {} records, first {:?}",
+            sizes.len(),
+            sizes.first()
+        );
+    }
+}
+
 fn b64(s: &str) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s)
 }
