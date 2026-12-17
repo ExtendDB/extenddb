@@ -490,8 +490,9 @@ impl CassandraEngine {
                 )
                 .await?;
                 // The (old, new) image of each member: PREPARE's read for the
-                // old one, the request's item (Put) or the computed post-image
-                // (Update) for the new one.
+                // old one, the request's item (Put), the computed post-image
+                // (Update) or the item a ConditionCheck left as it was for the
+                // new one.
                 ops.iter()
                     .zip(&computed_items)
                     .map(|(op, (post, pre))| {
@@ -501,15 +502,12 @@ impl CassandraEngine {
                                 .transpose()
                                 .map_err(|e| StorageError::Internal(e.to_string()))
                         };
+                        let old = parse(pre)?;
                         let new = match op {
                             TransactWriteOp::Put { item, .. } => Some((*item).clone()),
                             TransactWriteOp::Update { .. } => parse(post)?,
-                            TransactWriteOp::Delete { .. }
-                            | TransactWriteOp::ConditionCheck { .. } => None,
-                        };
-                        let old = match op {
-                            TransactWriteOp::ConditionCheck { .. } => None,
-                            _ => parse(pre)?,
+                            TransactWriteOp::ConditionCheck { .. } => old.clone(),
+                            TransactWriteOp::Delete { .. } => None,
                         };
                         Ok((old, new))
                     })

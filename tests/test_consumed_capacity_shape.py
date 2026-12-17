@@ -7,11 +7,27 @@ Real DynamoDB returns only ``CapacityUnits`` (top-level and in the nested
 ``Table`` breakdown) for these single-item and batch operations at both TOTAL
 and INDEXES granularity — it does NOT emit granular ``ReadCapacityUnits`` /
 ``WriteCapacityUnits`` sub-fields. Verified against real DynamoDB (us-east-1).
+
+``BILLED_ROWS`` holds the units a BatchWriteItem, TransactWriteItems or
+ExecuteTransaction write is billed against the item the table stores,
+measured on Amazon DynamoDB in us-east-1 on 17 Dec 2026, each request twice
+with the same answer. A BatchWriteItem put is billed on the larger of its
+item and the item it replaces, and a delete on the item it deletes. A
+transaction member is billed twice the units of the larger of the item before
+it and the item after it, a ConditionCheck on the item it checks. The rows
+on ``<v>`` need a backend with vector indexes and skip without one.
 """
 
 from __future__ import annotations
 
+import json
+import uuid
+
 import pytest
+
+from conftest import scoped_table
+from search_vectors_wire import create_vector_table, table_name
+from test_vector_write_charge_search_schema import _by_table, _fill
 
 
 @pytest.fixture()
@@ -83,3 +99,182 @@ def test_batch_write_consumed_capacity_shape(dynamodb_client, table):
         ReturnConsumedCapacity="TOTAL",
     )
     _assert_only_capacity_units(resp["ConsumedCapacity"][0])
+
+
+def _sized(key: str, size: int, **attrs: dict) -> dict:
+    """An item of ``size`` bytes under the 11-character S key ``key``."""
+    item = {"pk": {"S": key}, **attrs}
+    used = 2 + 11 + sum(len(name) + len(value["S"]) for name, value in attrs.items())
+    item["d"] = {"S": "f" * (size - used - 1)}
+    return item
+
+
+def _vector_item(key: str, pad: int) -> dict:
+    """An item of ``37 + pad`` bytes at 4 bytes per dimension of the index on
+    ``embedding``, and ``91 + pad`` bytes stored, under an 11-character key."""
+    n38 = {"N": "12345678901234567890123456789012345678"}
+    return {"pk": {"S": key}, "embedding": {"L": [n38, n38, n38]}, "pad": {"S": "p" * pad}}
+
+
+def _units(table: str, units: float, transact: bool = False) -> dict:
+    entry = {"TableName": table, "CapacityUnits": units}
+    if transact:
+        entry["WriteCapacityUnits"] = units
+    return entry
+
+
+def _indexed(table: str, units: float, table_units: float, gsi: float | None = None) -> dict:
+    entry = {"TableName": table, "CapacityUnits": units, "Table": {"CapacityUnits": table_units}}
+    if gsi is not None:
+        entry["GlobalSecondaryIndexes"] = {"gsi": {"CapacityUnits": gsi}}
+    return entry
+
+
+SMALL_N = {"pk": {"N": "<new>"}, "d": {"S": "small"}}
+G1 = {"g": {"S": "g1"}}
+
+# (id, stored items as (table, item), operation, request, expected
+# ConsumedCapacity). <h> has the key pk (S), <n> the key pk (N), <g> a GSI
+# ``gsi`` on g (S) projecting all attributes, <v> a vector index on
+# ``embedding`` (3 dimensions). <p> and <q> are 11-character keys and <k> and
+# <new> numbers that no earlier request wrote.
+BILLED_ROWS = [
+    ("batch-delete-1536", [("<h>", _sized("<p>", 1536))], "batch_write_item",
+     {"RequestItems": {"<h>": [{"DeleteRequest": {"Key": {"pk": {"S": "<p>"}}}}]},
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 2.0)]),
+    ("batch-put-100-over-3000", [("<h>", _sized("<p>", 3000))], "batch_write_item",
+     {"RequestItems": {"<h>": [{"PutRequest": {"Item": _sized("<p>", 100)}}]},
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 3.0)]),
+    ("batch-indexes-two-tables",
+     [("<h>", _sized("<p>", 4500)), ("<n>", {"pk": {"N": "<k>"}, "d": {"S": "x" * 2500}})],
+     "batch_write_item",
+     {"RequestItems": {
+         "<h>": [{"PutRequest": {"Item": _sized("<q>", 1536)}},
+                 {"DeleteRequest": {"Key": {"pk": {"S": "<p>"}}}}],
+         "<n>": [{"DeleteRequest": {"Key": {"pk": {"N": "<k>"}}}},
+                 {"PutRequest": {"Item": SMALL_N}}]},
+      "ReturnConsumedCapacity": "INDEXES"},
+     [_indexed("<h>", 7.0, 7.0), _indexed("<n>", 4.0, 4.0)]),
+    ("batch-delete-missing-key", [], "batch_write_item",
+     {"RequestItems": {"<h>": [{"DeleteRequest": {"Key": {"pk": {"S": "<p>"}}}}]},
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 1.0)]),
+    ("batch-gsi-delete-3000", [("<g>", _sized("<p>", 3000, **G1))], "batch_write_item",
+     {"RequestItems": {"<g>": [{"DeleteRequest": {"Key": {"pk": {"S": "<p>"}}}}]},
+      "ReturnConsumedCapacity": "INDEXES"},
+     [_indexed("<g>", 6.0, 3.0, gsi=3.0)]),
+    ("batch-gsi-put-100-over-3000", [("<g>", _sized("<p>", 3000, **G1))], "batch_write_item",
+     {"RequestItems": {"<g>": [{"PutRequest": {"Item": _sized("<p>", 100, **G1)}}]},
+      "ReturnConsumedCapacity": "INDEXES"},
+     [_indexed("<g>", 6.0, 3.0, gsi=3.0)]),
+    ("batch-vector-delete-1025", [("<v>", _vector_item("<p>", 988))], "batch_write_item",
+     {"RequestItems": {"<v>": [{"DeleteRequest": {"Key": {"pk": {"S": "<p>"}}}}]},
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<v>", 2.0)]),
+    ("transact-conditioncheck-3000", [("<h>", _sized("<p>", 3000))], "transact_write_items",
+     {"TransactItems": [
+         {"ConditionCheck": {"TableName": "<h>", "Key": {"pk": {"S": "<p>"}},
+                             "ConditionExpression": "attribute_exists(pk)"}},
+         {"Put": {"TableName": "<n>", "Item": SMALL_N}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 6.0, True), _units("<n>", 2.0, True)]),
+    ("transact-conditioncheck-missing", [], "transact_write_items",
+     {"TransactItems": [
+         {"ConditionCheck": {"TableName": "<h>", "Key": {"pk": {"S": "<p>"}},
+                             "ConditionExpression": "attribute_not_exists(pk)"}},
+         {"Put": {"TableName": "<n>", "Item": SMALL_N}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 2.0, True), _units("<n>", 2.0, True)]),
+    ("transact-put-1024-over-4100", [("<h>", _sized("<p>", 4100))], "transact_write_items",
+     {"TransactItems": [{"Put": {"TableName": "<h>", "Item": _sized("<p>", 1024)}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 10.0, True)]),
+    ("transact-update-3000", [("<h>", _sized("<p>", 3000))], "transact_write_items",
+     {"TransactItems": [{"Update": {
+         "TableName": "<h>", "Key": {"pk": {"S": "<p>"}}, "UpdateExpression": "SET e = :v",
+         "ExpressionAttributeValues": {":v": {"S": "small"}}}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 6.0, True)]),
+    ("transact-delete-3000", [("<h>", _sized("<p>", 3000))], "transact_write_items",
+     {"TransactItems": [{"Delete": {"TableName": "<h>", "Key": {"pk": {"S": "<p>"}}}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 6.0, True)]),
+    ("transact-vector-put-1024-over-4100", [("<v>", _vector_item("<p>", 4063))],
+     "transact_write_items",
+     {"TransactItems": [{"Put": {"TableName": "<v>", "Item": _vector_item("<p>", 987)}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<v>", 10.0, True)]),
+    ("partiql-transaction-delete-3000", [("<h>", _sized("<p>", 3000))], "execute_transaction",
+     {"TransactStatements": [{"Statement": "DELETE FROM \"<h>\" WHERE pk = '<p>'"}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 6.0, True)]),
+    ("partiql-transaction-exists-3000", [("<h>", _sized("<p>", 3000))], "execute_transaction",
+     {"TransactStatements": [
+         {"Statement": "EXISTS(SELECT * FROM \"<h>\" WHERE pk = '<p>' AND d IS NOT MISSING)"},
+         {"Statement": "INSERT INTO \"<n>\" VALUE {'pk': <new>, 'd': 'small'}"}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 6.0, True), _units("<n>", 2.0, True)]),
+]
+
+
+@pytest.fixture(scope="module")
+def billed_tables(dynamodb_client):
+    """The tables <h>, <n> and <g> of ``BILLED_ROWS``."""
+    gsi = [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}}]
+    with scoped_table(dynamodb_client) as h, scoped_table(
+        dynamodb_client,
+        [{"AttributeName": "pk", "AttributeType": "N"}],
+    ) as n, scoped_table(
+        dynamodb_client,
+        [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "g", "AttributeType": "S"}],
+        GlobalSecondaryIndexes=gsi,
+    ) as g:
+        yield {"<h>": h, "<n>": n, "<g>": g}
+
+
+@pytest.fixture(scope="module")
+def billed_vector_table(dynamodb_client):
+    """The table <v> of ``BILLED_ROWS``, deleted afterwards through the SDK client."""
+    name = table_name()
+    create_vector_table(name, {
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "BillingMode": "PAY_PER_REQUEST",
+        "VectorIndexes": [{
+            "IndexName": "vix", "VectorAttribute": {"AttributeName": "embedding"},
+            "Dimensions": 3, "DistanceFunction": "COSINE",
+            "Projection": {"ProjectionType": "ALL"},
+        }],
+    })
+    try:
+        yield name
+    finally:
+        try:
+            dynamodb_client.delete_table(TableName=name)
+        except dynamodb_client.exceptions.ResourceNotFoundException:
+            pass
+
+
+@pytest.mark.parametrize(
+    "stored, operation, request_shape, expected",
+    [pytest.param(*row[1:], id=row[0]) for row in BILLED_ROWS],
+)
+def test_write_billed_on_stored_item(
+    dynamodb_client, billed_tables, request, stored, operation, request_shape, expected
+):
+    names = dict(billed_tables)
+    if "<v>" in json.dumps([stored, request_shape]):
+        names["<v>"] = request.getfixturevalue("billed_vector_table")
+    names.update({
+        "<p>": f"k{uuid.uuid4().hex[:10]}",
+        "<q>": f"k{uuid.uuid4().hex[:10]}",
+        "<k>": str(uuid.uuid4().int % 10**12),
+        "<new>": str(uuid.uuid4().int % 10**12),
+    })
+    for table, item in stored:
+        dynamodb_client.put_item(TableName=names[table], Item=_fill(item, names))
+    resp = getattr(dynamodb_client, operation)(**_fill(request_shape, names))
+    assert _by_table(resp["ConsumedCapacity"]) == _by_table(_fill(expected, names))
