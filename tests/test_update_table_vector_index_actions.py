@@ -604,7 +604,9 @@ GSI_UPDATE_BESIDE_A_VECTOR_CREATE = {
 @pytest.fixture(scope="module")
 def gsi_update_answer(dynamodb_client):
     """The answer to GSI_UPDATE_BESIDE_A_VECTOR_CREATE on a table of its own,
-    which the service changes. The table is deleted afterwards."""
+    which the service changes. The table is deleted afterwards, once the
+    vector index the request created is ACTIVE: the service builds it for
+    minutes and refuses the delete while it builds."""
     name = _create(dynamodb_client)
     try:
         wait_active(name)
@@ -613,6 +615,7 @@ def gsi_update_answer(dynamodb_client):
         )
         yield status, answer.get("__type", "").rsplit("#", 1)[-1], answer
     finally:
+        wait_active(name)
         _delete(dynamodb_client, name)
 
 
