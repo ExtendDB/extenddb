@@ -498,6 +498,16 @@ EDITED = {
         lambda t, arn, s, other: f"{_table_named(_other_account(arn), 'Tab')}|1|garbage",
         DENIED,
     ),
+    "a stream ARN of another account with the table name Ta$b": (
+        10,
+        lambda t, arn, s, other: f"{_table_named(_other_account(arn), 'Ta$b')}|1|garbage",
+        INVALID,
+    ),
+    "a stream ARN of another account with the table name Ta b": (
+        10,
+        lambda t, arn, s, other: f"{_table_named(_other_account(arn), 'Ta b')}|1|garbage",
+        INVALID,
+    ),
     "a stream ARN of another account and a table that does not exist": (
         10,
         lambda t, arn, s, other: f"{_no_table(_other_account(arn))}|1|garbage",
