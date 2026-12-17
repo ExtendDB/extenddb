@@ -621,4 +621,26 @@ mod stored_value_tests {
         };
         extenddb_storage::update_window_conformance::run(&engine, ACCOUNT, "w", &set_delay).await;
     }
+
+    /// The index Create throughput check every backend runs
+    /// (`extenddb_storage::gsi_create_billing_conformance`).
+    #[tokio::test]
+    async fn an_index_create_is_checked_against_the_stored_billing_mode() {
+        let engine = engine().await;
+        let pool = engine.pool.clone();
+        let set_delay = move |value: &'static str| -> futures::future::BoxFuture<'static, ()> {
+            let pool = pool.clone();
+            Box::pin(async move {
+                sqlx::query(
+                    "UPDATE settings SET value = ? WHERE key = 'control_plane_delay_seconds'",
+                )
+                .bind(value)
+                .execute(&pool)
+                .await
+                .expect("delay");
+            })
+        };
+        extenddb_storage::gsi_create_billing_conformance::run(&engine, ACCOUNT, "b", &set_delay)
+            .await;
+    }
 }

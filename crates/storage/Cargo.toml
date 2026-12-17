@@ -24,7 +24,8 @@ homepage.workspace = true
 # `session_data_conformance` (a role session's data is read by its access
 # key), `update_window_conformance` (of capacity changes sent at the same
 # moment one applies, and a value equal to the stored one opens no UPDATING
-# window) and `login_attempts_conformance` (a cleanup sweep deletes the login
+# window), `gsi_create_billing_conformance` (a store checks an index Create's
+# throughput against the billing mode it reads) and `login_attempts_conformance` (a cleanup sweep deletes the login
 # attempt records past its age and keeps the others counted). Production code
 # never enables it.
 test-util = []

@@ -20,6 +20,9 @@ pub mod config_secret_support;
 pub mod diagnostics;
 pub mod diagnostics_store;
 pub mod error;
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+pub mod gsi_create_billing_conformance;
 pub mod hooks;
 #[doc(hidden)]
 #[cfg(feature = "test-util")]
