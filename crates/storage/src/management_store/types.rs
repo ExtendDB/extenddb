@@ -20,7 +20,8 @@ pub enum OpError {
     Internal(String),
     /// A database statement failed with this error code (PostgreSQL's
     /// SQLSTATE). `message` is the driver's text, for logs and the
-    /// operator's commands; API responses never carry it.
+    /// operator's commands; API responses never carry it. The code is empty
+    /// when the backend keeps none (Cassandra).
     Database { message: String, sqlstate: String },
 }
 
@@ -30,8 +31,9 @@ impl OpError {
     #[must_use]
     pub fn sqlstate(&self) -> Option<&str> {
         match self {
-            Self::Database { sqlstate, .. } => Some(sqlstate),
-            Self::Validation(_)
+            Self::Database { sqlstate, .. } if !sqlstate.is_empty() => Some(sqlstate),
+            Self::Database { .. }
+            | Self::Validation(_)
             | Self::AlreadyExists(_)
             | Self::NotFound(_)
             | Self::HasDependents(_)
@@ -253,5 +255,22 @@ impl MetricsFilter {
     #[must_use]
     pub fn metric(&self) -> Option<&str> {
         self.metric.as_deref().filter(|s| !s.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OpError;
+
+    /// A code is kept; an empty code is no code.
+    #[test]
+    fn an_empty_database_error_code_is_no_code() {
+        let database = |sqlstate: &str| OpError::Database {
+            message: "it failed".to_owned(),
+            sqlstate: sqlstate.to_owned(),
+        };
+        assert_eq!(database("55P03").sqlstate(), Some("55P03"));
+        assert_eq!(database("").sqlstate(), None);
+        assert_eq!(OpError::Internal("it failed".to_owned()).sqlstate(), None);
     }
 }

@@ -342,13 +342,15 @@ impl MigrationError {
     }
 
     /// The database error code of the statement that failed, when the error
-    /// carries one.
+    /// carries one. An empty code is none: a Cassandra management store
+    /// error has no code.
     #[must_use]
     pub fn sqlstate(&self) -> Option<&str> {
         match self {
-            Self::Database { sqlstate, .. } => Some(sqlstate),
+            Self::Database { sqlstate, .. } if !sqlstate.is_empty() => Some(sqlstate),
             Self::Stopped { error, .. } => error.sqlstate(),
-            Self::Store(_)
+            Self::Database { .. }
+            | Self::Store(_)
             | Self::Status(_)
             | Self::Refused(_)
             | Self::Locked(_)
@@ -359,8 +361,19 @@ impl MigrationError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BEHIND_NAMED, Pending, behind_line};
+    use super::{BEHIND_NAMED, MigrationError, Pending, behind_line};
     use crate::migrations::table::{Kind, StoreKind};
+
+    /// A code is kept; an empty code is no code, as for a store error.
+    #[test]
+    fn an_empty_database_error_code_is_no_code() {
+        let database = |sqlstate: &str| MigrationError::Database {
+            message: "it failed".to_owned(),
+            sqlstate: sqlstate.to_owned(),
+        };
+        assert_eq!(database("55P03").sqlstate(), Some("55P03"));
+        assert_eq!(database("").sqlstate(), None);
+    }
 
     fn account(n: usize) -> Pending {
         Pending {

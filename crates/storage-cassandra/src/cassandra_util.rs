@@ -509,12 +509,23 @@ pub(crate) async fn rows_at<E: FromDbError>(
         E::from_driver(format!("{context}: {e}"), kind, &e)
     })?;
 
-    let body = result.response_body().map_err(|e| {
+    Ok(body_of::<E>(&result, context)?
+        .into_rows()
+        .unwrap_or_default())
+}
+
+/// The body of `result`. The error keeps the driver's message.
+///
+/// # Errors
+/// Returns an error if the response cannot be parsed.
+pub(crate) fn body_of<E: FromDbError>(
+    result: &cdrs_tokio::frame::Envelope,
+    context: &str,
+) -> Result<cdrs_tokio::frame::message_response::ResponseBody, E> {
+    result.response_body().map_err(|e| {
         tracing::error!("{context} response_body failed: {e}");
         E::db_error(format!("{context} response_body: {e}"))
-    })?;
-
-    Ok(body.into_rows().unwrap_or_default())
+    })
 }
 
 /// Execute a lightweight transaction: Paxos at `LOCAL_SERIAL`, commit at
@@ -595,11 +606,22 @@ pub trait FromDbError: Sized {
     }
 }
 
+/// `OpError::Database`, whose text the console and the management API do
+/// not show (#2335): `msg` can hold the driver's error, which names the
+/// node, the keyspace and the table. The operator's commands print it. The
+/// code is empty because these helpers keep no Cassandra error code.
 impl FromDbError for extenddb_storage::management_store::OpError {
     fn db_error(msg: String) -> Self {
-        extenddb_storage::management_store::OpError::Internal(msg)
+        extenddb_storage::management_store::OpError::Database {
+            message: msg,
+            sqlstate: String::new(),
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "cassandra_util_op_error_tests.rs"]
+mod op_error_tests;
 
 impl FromDbError for extenddb_storage::error::StorageError {
     fn db_error(msg: String) -> Self {

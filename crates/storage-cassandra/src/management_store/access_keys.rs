@@ -3,6 +3,7 @@
 
 //! Access key, session, and caller-tag operations for `CassandraCatalogStore`.
 
+use crate::cassandra_util::FromDbError as _;
 use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use crate::catalog_store::CassandraCatalogStore;
@@ -92,15 +93,17 @@ impl CassandraCatalogStore {
                 cdrs_tokio::query_values!(key_id, account_id, user_name),
             )
             .await
-            .map_err(|e| OpError::Internal(e.to_string()))?;
+            .map_err(|e| {
+                tracing::error!("delete_access_key lwt failed: {e}");
+                OpError::db_error(format!("delete_access_key: {e}"))
+            })?;
 
-        let applied: bool = result
-            .response_body()
-            .map_err(|e| OpError::Internal(e.to_string()))?
-            .into_rows()
-            .and_then(|mut rows| rows.pop())
-            .and_then(|row| row.get_r_by_name("[applied]").ok())
-            .unwrap_or(false);
+        let applied: bool =
+            crate::cassandra_util::body_of::<OpError>(&result, "delete_access_key")?
+                .into_rows()
+                .and_then(|mut rows| rows.pop())
+                .and_then(|row| row.get_r_by_name("[applied]").ok())
+                .unwrap_or(false);
 
         if !applied {
             return Err(OpError::NotFound("Access key not found".to_owned()));

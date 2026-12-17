@@ -10,6 +10,7 @@
 use crate::cassandra_util::CassandraSession;
 use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
+use crate::cassandra_util::body_of;
 use std::sync::Arc;
 
 use cdrs_tokio::query_values;
@@ -565,9 +566,7 @@ impl RateLimitStore for CassandraCatalogStore {
                     tracing::error!("count_principal_failures: {e}");
                     OpError::Internal("Database error".to_owned())
                 })?;
-            let count: i64 = result
-                .response_body()
-                .map_err(|e| OpError::Internal(e.to_string()))?
+            let count: i64 = body_of::<OpError>(&result, "count_principal_failures")?
                 .into_rows()
                 .and_then(|mut rows| rows.pop())
                 .and_then(|row| row.get_r_by_name("count").ok())
@@ -605,9 +604,7 @@ impl RateLimitStore for CassandraCatalogStore {
                     tracing::error!("count_ip_failures: {e}");
                     OpError::Internal("Database error".to_owned())
                 })?;
-            let count: i64 = result
-                .response_body()
-                .map_err(|e| OpError::Internal(e.to_string()))?
+            let count: i64 = body_of::<OpError>(&result, "count_ip_failures")?
                 .into_rows()
                 .and_then(|mut rows| rows.pop())
                 .and_then(|row| row.get_r_by_name("count").ok())
@@ -776,9 +773,7 @@ impl MetricsStore for CassandraCatalogStore {
                     OpError::Internal("Database error".to_owned())
                 })?;
 
-            let rows = result
-                .response_body()
-                .map_err(|e| OpError::Internal(e.to_string()))?
+            let rows = body_of::<OpError>(&result, "query_metrics")?
                 .into_rows()
                 .unwrap_or_default();
 
