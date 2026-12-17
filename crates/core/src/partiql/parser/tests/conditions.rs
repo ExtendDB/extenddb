@@ -21,6 +21,8 @@ fn a_size_call_is_the_first_operand_of_in_and_between() {
         "size(a) IN [size(a)]",
         "size(a) BETWEEN a AND a",
         "NOT size(a) IN [1]",
+        "size(a) NOT IN [size(a)]",
+        "size(a) NOT BETWEEN 2 AND 3",
     ] {
         let sql = format!("SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}");
         let Some(WhereExpr::And(_, right)) =
@@ -41,14 +43,6 @@ fn a_size_call_is_the_first_operand_of_in_and_between() {
             }
             other => panic!("{condition}: {other:?}"),
         }
-    }
-}
-
-#[test]
-fn a_size_call_is_the_first_operand_of_not_in_and_not_between() {
-    for condition in ["size(a) NOT IN [3]", "size(a) NOT BETWEEN 2 AND 3"] {
-        let sql = format!("SELECT pk FROM \"t\" WHERE pk = 'a' AND {condition}");
-        parse(&sql).unwrap_or_else(|e| panic!("{condition}: {}", e.message));
     }
 }
 

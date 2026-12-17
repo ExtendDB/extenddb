@@ -60,19 +60,21 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
                 .is_some_and(|key| matches!(key_comparison(key, *op, r, keys), Role::OnKey));
             comparison_role(&[l, r], scan, keys)
         }
-        WhereExpr::Between(v, low, high) => match bare_key(v, keys) {
-            _ if size_of_key(&[v, low, high], keys).is_some() => {
-                Role::PathAndKey(size_of_key(&[v, low, high], keys).unwrap_or_default())
+        WhereExpr::Between(v, low, high) => {
+            if let Some(key) = size_of_key(&[v, low, high], keys) {
+                return Role::PathAndKey(key);
             }
-            Some(key) if is_value(low) && is_value(high) => {
-                if Some(key) == keys.sort {
-                    Role::Sort(SortCondition::Between(low, high))
-                } else {
-                    Role::OnKey
+            match bare_key(v, keys) {
+                Some(key) if is_value(low) && is_value(high) => {
+                    if Some(key) == keys.sort {
+                        Role::Sort(SortCondition::Between(low, high))
+                    } else {
+                        Role::OnKey
+                    }
                 }
+                key => comparison_role(&[v, low, high], key == Some(keys.partition), keys),
             }
-            key => comparison_role(&[v, low, high], key == Some(keys.partition), keys),
-        },
+        }
         WhereExpr::BeginsWith(v, prefix) => match bare_key(v, keys) {
             Some(key) if is_value(prefix) => {
                 if Some(key) == keys.sort {
@@ -325,6 +327,9 @@ fn mirror(op: CompareOp) -> CompareOp {
 /// The key attribute a `size` call among `operands` takes as its argument
 /// (measured 2026-12-07 on #1673: `size(sk) IN [1]` and `size(sk) BETWEEN 1
 /// AND 1` are refused as a filter on a key, `size(sk) = 1` runs).
+// shortcut: only the first argument of `size` is read, so `size(sk, 1) IN [1]`
+// (a wrong operand count, whose service answer is not measured) is refused as
+// a filter on the key; read every argument if the service answers the arity error.
 fn size_of_key<'a>(operands: &[&'a Operand], keys: KeyNames<'_>) -> Option<&'a str> {
     operands.iter().find_map(|op| match op {
         Operand::Function(name, args) if name == "size" => {
