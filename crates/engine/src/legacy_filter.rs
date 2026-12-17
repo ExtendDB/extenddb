@@ -496,20 +496,12 @@ pub fn desugar_filter(
         conditions.push(expr);
     }
 
-    let combined = if conditions.len() == 1 {
-        conditions.into_iter().next().unwrap()
-    } else {
-        match conditional_operator {
-            ConditionalOperator::And => conditions
-                .into_iter()
-                .reduce(|acc, c| Expr::And(Box::new(acc), Box::new(c)))
-                .unwrap(),
-            ConditionalOperator::Or => conditions
-                .into_iter()
-                .reduce(|acc, c| Expr::Or(Box::new(acc), Box::new(c)))
-                .unwrap(),
-        }
+    let join = match conditional_operator {
+        ConditionalOperator::And => Expr::And,
+        ConditionalOperator::Or => Expr::Or,
     };
+    let combined =
+        Expr::join_balanced(conditions, join).expect("an empty filter is refused before this");
 
     let maps = ExpressionMaps::new(HashMap::new(), value_map);
     Ok((combined, maps))
