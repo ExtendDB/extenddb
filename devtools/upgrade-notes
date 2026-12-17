@@ -21,6 +21,7 @@ Exit 0 on success, 1 with one `FAIL:` line per problem otherwise.
 import argparse
 import pathlib
 import re
+import stat
 import sys
 import tomllib
 
@@ -42,7 +43,13 @@ def read_notes(root):
     """The notes as (path, title, body) in file name order, and the problems found."""
     notes, problems = [], []
     for path in sorted((root / NOTES).iterdir()):
-        if path.name in ("README.md", EDITS.name):
+        if path.name == "README.md":
+            continue
+        if not stat.S_ISREG(path.lstat().st_mode):
+            # release-pr.yml accepts the deletion of a regular file only.
+            problems.append(f"{NOTES / path.name}: the file is a symlink or not a regular file")
+            continue
+        if path.name == EDITS.name:
             continue
         if not NAME_RE.fullmatch(path.name):
             # Not read: a file with another name is no note, and can be binary.
@@ -97,7 +104,8 @@ def edit_manual(root, manual):
     edits before it left.
     """
     path = root / EDITS
-    if not path.exists():
+    if path.is_symlink() or not path.is_file():
+        # No edits, or another kind of file, which read_notes refuses.
         return manual, []
     try:
         edits = tomllib.loads(path.read_text(encoding="utf-8"))

@@ -294,6 +294,35 @@ class UpgradeNotesTest(unittest.TestCase):
                                  ["1087-first.md", "README.md", un.EDITS.name])
                 self.assertFalse((root / un.ASSEMBLED).exists())
 
+    def test_check_and_assemble_refuse_a_note_or_edits_file_that_is_not_a_regular_file(self):
+        # release-pr.yml accepts the deletion of a regular file in either mode.
+        cases = {
+            "1500-link.md": lambda path: path.symlink_to("1087-first.md"),
+            "1501-dangling.md": lambda path: path.symlink_to("missing.md"),
+            un.EDITS.name: lambda path: path.symlink_to("1087-first.md"),
+            "1502-directory.md": lambda path: path.mkdir(),
+        }
+        for name, make in cases.items():
+            with self.subTest(name=name):
+                root = self.tree({"1087-first.md": NOTE})
+                make(root / un.NOTES / name)
+                code, lines = self.run_check(root)
+                self.assertEqual((code, lines), (1, [
+                    f"FAIL: {un.NOTES / name}: the file is a symlink or not a regular file"
+                ]))
+                _, problems = un.assemble(root, "1.2.0")
+                self.assertEqual(problems, [lines[0].removeprefix("FAIL: ")])
+                self.assertEqual((root / un.MANUAL).read_text(encoding="utf-8"), MANUAL)
+                self.assertTrue((root / un.NOTES / "1087-first.md").exists())
+
+    def test_assemble_moves_an_executable_note(self):
+        root = self.tree({"1087-first.md": "### First\n\nA.\n"})
+        (root / un.NOTES / "1087-first.md").chmod(0o755)
+        self.assertEqual(self.run_check(root), (0, []))
+        self.assertEqual(un.assemble(root, "1.2.0")[1], [])
+        self.assertIn("### v1.2.0: First\n", (root / un.MANUAL).read_text(encoding="utf-8"))
+        self.assertEqual([path.name for path in (root / un.NOTES).iterdir()], ["README.md"])
+
     def test_the_repository_notes_pass_the_check(self):
         # The Scripts test workflow checks out devtools, the notes, and the files
         # directly under docs/manuals and the root, the manual and Cargo.toml among them.

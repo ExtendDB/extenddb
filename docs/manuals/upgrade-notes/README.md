@@ -21,6 +21,7 @@ the release is made.
   `11-deployment-guide.md#transaction-isolation` does.
 - The body has no `#`, `##` or `###` heading. A `####` heading is allowed.
 - The file ends with one newline.
+- The file is a regular file, not a symlink.
 
 ## The release's edits of the manual
 
@@ -58,11 +59,13 @@ right after the opening `'''` is not part of the string.
 
 `devtools/upgrade-notes check` checks the rules of a note for each file in
 this directory except this README and `manual-edits.toml`. Of the body, it
-checks only that it is not empty. It checks that `manual-edits.toml` holds one
-or more `[[edit]]` tables, each with an `old` text that is not empty and a
-`new` text. It also checks that the `old` text of each edit occurs once in the
-manual, after the edits before it. So a PR that changes the text that an edit
-replaces fails the check until the edit changes too.
+checks only that it is not empty. It refuses a symlink and any other entry
+that is not a regular file, `manual-edits.toml` included. It checks that
+`manual-edits.toml` holds one or more `[[edit]]` tables, each with an `old`
+text that is not empty and a `new` text. It also checks that the `old` text
+of each edit occurs once in the manual, after the edits before it. So a PR
+that changes the text that an edit replaces fails the check until the edit
+changes too.
 
 The check also fails when the manual has a `### vX.Y.Z:` entry for a version
 above the workspace version in the root `Cargo.toml`. Such an entry belongs in
