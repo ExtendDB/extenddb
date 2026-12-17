@@ -913,7 +913,9 @@ fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError
 /// it to the layer that knows. Those messages are recorded as
 /// [`VECTOR_INDEX_ALREADY_EXISTS`](crate::types::VECTOR_INDEX_ALREADY_EXISTS) and
 /// [`VECTOR_INDEX_CREATE_IN_USE_PREFIX`](crate::types::VECTOR_INDEX_CREATE_IN_USE_PREFIX)
-/// so both backends produce identical text.
+/// so both backends produce identical text. The rules that the service checks
+/// after the billing and index update rules are in
+/// [`validate_vector_index_actions`].
 ///
 /// # Errors
 /// Returns [`DynamoDbError::ValidationException`] if a create action carries a
@@ -955,15 +957,64 @@ pub fn validate_vector_index_updates(
             )?;
         }
     }
+    Ok(())
+}
+
+/// The rules of an `UpdateTable` request's `VectorIndexUpdates` that the
+/// service checks after its billing mode and `GlobalSecondaryIndexUpdates`
+/// rules, and after the attribute definitions of a `Create` (measured
+/// 2026-12-17): each element carries a `Create` or a `Delete`, each
+/// `Create`'s projection passes the rule `CreateTable` applies, and then the
+/// request creates or deletes one index at most, counting its vector index
+/// and global secondary index actions together. The order of the element rule
+/// against the other rules is not measured.
+///
+/// # Errors
+///
+/// `ValidationException` for an element with no action or a projection
+/// fault, `LimitExceededException` for a second index action.
+pub fn validate_vector_index_actions(
+    input: &crate::types::UpdateTableInput,
+) -> Result<(), DynamoDbError> {
+    let updates = input.vector_index_updates.as_deref().unwrap_or_default();
+    if updates.is_empty() {
+        return Ok(());
+    }
+    for update in updates {
+        match (&update.create, &update.delete) {
+            (None, None) => {
+                return Err(DynamoDbError::ValidationException(
+                    "One or more parameter values were invalid: One of VectorIndexUpdate.Create \
+                     or VectorIndexUpdate.Delete must not be null"
+                        .to_owned(),
+                ));
+            }
+            (Some(create), _) => {
+                if let Some(projection) = &create.projection {
+                    check_projection(projection)?;
+                }
+            }
+            (None, Some(_)) => {}
+        }
+    }
     // One online index action per call, enforced with the online-index
     // machinery's own error class and wording. Pinned by the ground-truth runs
     // of 2026-08-24 (us-east-1 and eu-west-2): two well-formed Create actions
     // in one UpdateTable answer LimitExceededException with exactly this
-    // sentence. Counted over actions rather than elements, so an element
-    // carrying both a Create and a Delete counts as two.
+    // sentence. A global secondary index Create or Delete beside a vector
+    // index Create or Delete answers it too (measured 2026-12-17). Counted
+    // over actions rather than elements, so an element carrying both a Create
+    // and a Delete counts as two.
+    let gsi_actions = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .map(|u| (u.create.is_some(), u.delete.is_some()));
     let actions = updates
         .iter()
-        .map(|u| usize::from(u.create.is_some()) + usize::from(u.delete.is_some()))
+        .map(|u| (u.create.is_some(), u.delete.is_some()))
+        .chain(gsi_actions)
+        .map(|(create, delete)| usize::from(create) + usize::from(delete))
         .sum::<usize>();
     if actions > 1 {
         return Err(DynamoDbError::LimitExceededException(
@@ -3049,7 +3100,10 @@ mod tests {
                 }),
             },
         ];
-        match validate_vector_index_updates(Some(&updates), &[])
+        let mut input: crate::types::UpdateTableInput =
+            serde_json::from_value(serde_json::json!({"TableName": "t"})).unwrap();
+        input.vector_index_updates = Some(updates);
+        match validate_vector_index_actions(&input)
             .expect_err("two online index actions in one call must be refused")
         {
             DynamoDbError::LimitExceededException(m) => assert_eq!(
@@ -3058,6 +3112,76 @@ mod tests {
                  simultaneously per table"
             ),
             other => panic!("expected LimitExceededException, got {other:?}"),
+        }
+    }
+
+    /// The answers of `validate_vector_index_actions`, measured on the service
+    /// on 2026-12-17 (the element with no action on 13 to 20 Nov 2026). Global
+    /// secondary index actions alone are not counted here (#1742).
+    #[test]
+    fn vector_index_actions_get_the_measured_answers() {
+        use serde_json::json;
+        let vector = |projection: serde_json::Value| {
+            json!({"Create": {"IndexName": "vix", "VectorAttribute": {"AttributeName": "emb"},
+                "Dimensions": 3, "DistanceFunction": "COSINE", "Projection": projection}})
+        };
+        let gsi_create = json!({"Create": {"IndexName": "byTitle",
+            "KeySchema": [{"AttributeName": "title", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}}});
+        let gsi_delete = json!({"Delete": {"IndexName": "gone"}});
+        let all = json!({"ProjectionType": "ALL"});
+        let keys_only = json!({"ProjectionType": "KEYS_ONLY", "NonKeyAttributes": ["label"]});
+        let invalid = |m: &str| {
+            Some((
+                "ValidationException",
+                format!("One or more parameter values were invalid: {m}"),
+            ))
+        };
+        let limit = Some((
+            "LimitExceededException",
+            crate::types::ONLINE_INDEX_LIMIT.to_owned(),
+        ));
+        let rows = [
+            (
+                json!([{}]),
+                json!([]),
+                invalid(
+                    "One of VectorIndexUpdate.Create or VectorIndexUpdate.Delete must not be null",
+                ),
+            ),
+            (
+                json!([vector(keys_only)]),
+                json!([gsi_create]),
+                invalid("ProjectionType is KEYS_ONLY, but NonKeyAttributes is specified"),
+            ),
+            (
+                json!([vector(all.clone())]),
+                json!([gsi_create]),
+                limit.clone(),
+            ),
+            (
+                json!([vector(all.clone())]),
+                json!([gsi_delete]),
+                limit.clone(),
+            ),
+            (
+                json!([{"Delete": {"IndexName": "gone"}}]),
+                json!([gsi_create]),
+                limit,
+            ),
+            (json!([vector(all)]), json!([]), None),
+            (json!([]), json!([gsi_create, gsi_delete]), None),
+        ];
+        for (vector_updates, gsi_updates, expected) in rows {
+            let request = json!({"TableName": "t", "VectorIndexUpdates": vector_updates,
+                "GlobalSecondaryIndexUpdates": gsi_updates});
+            let input: crate::types::UpdateTableInput =
+                serde_json::from_value(request.clone()).unwrap();
+            let answer = validate_vector_index_actions(&input)
+                .err()
+                .map(|e| (e.error_type().to_owned(), e.message().to_owned()));
+            let expected = expected.map(|(error, message)| (error.to_owned(), message));
+            assert_eq!(answer, expected, "{request}");
         }
     }
 

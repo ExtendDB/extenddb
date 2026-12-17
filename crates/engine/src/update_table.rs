@@ -155,6 +155,10 @@ pub async fn handle_update_table(
     // PAY_PER_REQUEST with throughput and a table throughput of 0 each
     // answered before the stream rule and the index length).
     crate::gsi_updates::validate_gsi_updates(&input)?;
+    // The service answers a vector index Create's ProjectionType and the one
+    // online index action rule after the billing mode rules and the index
+    // rules above (measured 2026-12-17).
+    extenddb_core::validation::validate_vector_index_actions(&input)?;
 
     validate_stream_specification(&input)?;
     // A disable carries no view type (measured 2026-10-24 on a never-streamed
