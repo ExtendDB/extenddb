@@ -751,27 +751,15 @@ mod tests {
                 non_key_attributes: non_key.map(|name| vec![name.to_owned()]),
             },
         };
-        let hash = vec![index(
-            "schema",
-            &[("tenant", Hash)],
-            ProjectionType::All,
-            None,
-        )];
-        let filter = vec![index(
-            "schema",
-            &[("tenant", Hash), ("color", InlineFilter)],
-            ProjectionType::All,
-            None,
-        )];
-        let two = vec![
-            index("keys", &[("tenant", Hash)], ProjectionType::KeysOnly, None),
-            index(
-                "incl",
-                &[("region", Hash)],
-                ProjectionType::Include,
-                Some("note"),
-            ),
-        ];
+        #[rustfmt::skip]
+        let (hash, filter, two) = (
+            vec![index("schema", &[("tenant", Hash)], ProjectionType::All, None)],
+            vec![index("schema", &[("tenant", Hash), ("color", InlineFilter)], ProjectionType::All, None)],
+            vec![
+                index("keys", &[("tenant", Hash)], ProjectionType::KeysOnly, None),
+                index("incl", &[("region", Hash)], ProjectionType::Include, Some("note")),
+            ],
+        );
         // (what, indexes, old item, new item, charges). A write that drops
         // `tenant` is charged the old item.
         #[rustfmt::skip]
