@@ -486,7 +486,8 @@ ROWS = [
     ),
     # The lists of the unused definition text: the keys used grow past 12 of
     # 16 buckets, a ninth name in one bucket of a table under 64 buckets
-    # doubles it, and the definitions start in a table sized for them.
+    # doubles it, the doubled table counts the names it holds before it takes
+    # the next one, and the definitions start in a table sized for them.
     (
         "unused-twelve-gsi-keys",
         body([PK] + [ad(k) for k in TWELVE] + [ad("spare")], GlobalSecondaryIndexes=gsis_on(TWELVE)),
@@ -497,6 +498,11 @@ ROWS = [
         "unused-nine-keys-in-one-bucket",
         body([ad(k) for k in NINE_16] + [PK, ad("spare")], GlobalSecondaryIndexes=gsis_on(NINE_16)),
         unused("af, bg, ch, di, av, bw, cx, dy, ez, pk, spare", "af, bg, ch, di, av, bw, cx, dy, ez, pk"),
+    ),
+    (
+        "unused-tenth-key-after-a-resize",
+        body([ad(k) for k in NINE_16 + ["ej"]] + [PK, ad("spare")], GlobalSecondaryIndexes=gsis_on(NINE_16 + ["ej"])),
+        unused("af, bg, ch, di, ej, av, bw, cx, dy, ez, pk, spare", "af, bg, ch, di, ej, av, bw, cx, dy, ez, pk"),
     ),
     (
         "unused-definitions-sized-up-front",

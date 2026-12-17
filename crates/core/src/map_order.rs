@@ -55,8 +55,10 @@ pub fn hash_set_order<'a>(
 /// order they came in, through each resize.
 ///
 /// shortcut: with 64 buckets or more, Java makes a bucket of nine keys a tree
-/// and lists the tree's root first, which this order does not follow. Upgrade
-/// when a measured list has nine names in one bucket of such a table.
+/// and lists the tree's root first, which this order does not follow. A tree
+/// that a later resize splits keeps its order in buckets of fewer than nine
+/// keys, so a final list can differ from Java there too. Upgrade when a
+/// measured list has nine names in one bucket of such a table.
 fn table_order<T>(items: Vec<T>, key: impl Fn(&T) -> &str, mut buckets: usize) -> Vec<T> {
     let hashes: Vec<u32> = items.iter().map(|item| spread_hash(key(item))).collect();
     let mut counts = vec![0_usize; buckets];
