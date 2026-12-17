@@ -5558,7 +5558,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator for a stream in another region that no table has answers ResourceNotFoundException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy13ZXN0LTI6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0vc3RyZWFtLzIwMjYtMDEtMDFUMDA6MDA6MDAuMDAw"
+        "ShardIterator": "arn:aws:dynamodb:us-west-2:000000000000:table/Strm/stream/2026-01-01T00:00:00.000|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYm0D9/"
       },
       "error": "ResourceNotFoundException",
       "checks": [
@@ -6388,7 +6388,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy1lYXN0LTE6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0="
+        "ShardIterator": "arn:aws:dynamodb:us-east-1:000000000000:table/Strm|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWb0n+75"
       },
       "error": "ValidationException",
       "checks": [
@@ -6399,10 +6399,10 @@
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid StreamArn",
+      "name": "GetRecords iterator scope: GetRecords with an iterator whose stream ARN segment is not an ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8fG5vdC1hbi1hcm4="
+        "ShardIterator": "not-an-arn|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWZUS1Oe"
       },
       "error": "ValidationException",
       "checks": [
@@ -6416,7 +6416,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator more than 15 minutes old that carries a table ARN answers ExpiredIteratorException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHxhcm46YXdzOmR5bmFtb2RiOnVzLWVhc3QtMTowMDAwMDAwMDAwMDA6dGFibGUvU3RybQ=="
+        "ShardIterator": "arn:aws:dynamodb:us-east-1:000000000000:table/Strm|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHwwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZvZq4xw="
       },
       "error": "ExpiredIteratorException",
       "checks": [
@@ -6430,7 +6430,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator more than 15 minutes old for a stream in another region answers ExpiredIteratorException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHxhcm46YXdzOmR5bmFtb2RiOnVzLXdlc3QtMjowMDAwMDAwMDAwMDA6dGFibGUvU3RybS9zdHJlYW0vMjAyNi0wMS0wMVQwMDowMDowMC4wMDA="
+        "ShardIterator": "arn:aws:dynamodb:us-west-2:000000000000:table/Strm/stream/2026-01-01T00:00:00.000|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHwwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZnuy3tw="
       },
       "error": "ExpiredIteratorException",
       "checks": [

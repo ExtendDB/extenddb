@@ -35,6 +35,7 @@ mod update_evaluator;
 mod update_parser;
 
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
+pub(crate) use evaluator::between_bounds_fault;
 pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{
     KeyClauseOperand, KeyCondition, SortKeyCondition, has_duplicate_key_condition,

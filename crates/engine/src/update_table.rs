@@ -293,6 +293,13 @@ pub async fn handle_update_table(
         if raises_capacity {
             refuse_ahead_of_the_maxima(&input, &existing)?;
             crate::table_limits::enforce_update_table(ctx, &input, &existing).await?;
+            // After every validation, as for the switch above: the client
+            // cannot send WarmThroughput beside ProvisionedThroughput.
+            if let Some(warm) =
+                crate::warm_throughput::provisioned_change_warm_throughput(&input, &existing)
+            {
+                input.warm_throughput = Some(warm);
+            }
         }
     }
 
