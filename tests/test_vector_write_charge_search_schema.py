@@ -17,18 +17,15 @@ in us-east-1 on 16 Dec 2026, each request twice with the same answer, under
 - An item with the HASH attribute and without the ``INLINE_FILTER``
   attribute is charged.
 
-The module skips when the target backend does not support vector indexes.
+The module skips when the target backend does not support vector indexes,
+unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.
 """
 
 from __future__ import annotations
 
-from contextlib import ExitStack
-
 import pytest
-from botocore.exceptions import ClientError
 
-from conftest import scoped_table
-from search_vectors_wire import INDEX_NOT_SUPPORTED, expect_vectors, wait_active
+from search_vectors_wire import create_vector_table, table_name
 
 V = {"L": [{"N": "1"}, {"N": "0"}, {"N": "0"}]}
 V2 = {"L": [{"N": "0"}, {"N": "1"}, {"N": "0"}]}
@@ -140,28 +137,31 @@ def _fill(value, name: str):
 
 @pytest.fixture(scope="module")
 def tables(dynamodb_client):
-    """One table per search schema, each with one ACTIVE vector index."""
-    with ExitStack() as stack:
-        names = {}
+    """One table per search schema, each with one ACTIVE vector index. The
+    tables are deleted afterwards through the SDK client."""
+    names = {}
+    try:
         for kind, (index, schema) in INDEXES.items():
+            name = table_name()
             defs = [{"AttributeName": e["AttributeName"], "AttributeType": "S"} for e in schema]
-            try:
-                names[kind] = stack.enter_context(scoped_table(
-                    dynamodb_client,
-                    attribute_definitions=[{"AttributeName": "pk", "AttributeType": "S"}, *defs],
-                    VectorIndexes=[{
-                        "IndexName": index, "VectorAttribute": {"AttributeName": "embedding"},
-                        "Dimensions": 3, "DistanceFunction": "COSINE",
-                        "Projection": {"ProjectionType": "ALL"}, "SearchSchema": schema,
-                    }],
-                ))
-            except ClientError as error:
-                if error.response["Error"]["Message"] != INDEX_NOT_SUPPORTED or expect_vectors():
-                    raise
-                pytest.skip("target backend does not support vector indexes")
-        for name in names.values():
-            wait_active(name)
+            create_vector_table(name, {
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, *defs],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "BillingMode": "PAY_PER_REQUEST",
+                "VectorIndexes": [{
+                    "IndexName": index, "VectorAttribute": {"AttributeName": "embedding"},
+                    "Dimensions": 3, "DistanceFunction": "COSINE",
+                    "Projection": {"ProjectionType": "ALL"}, "SearchSchema": schema,
+                }],
+            })
+            names[kind] = name
         yield names
+    finally:
+        for name in names.values():
+            try:
+                dynamodb_client.delete_table(TableName=name)
+            except dynamodb_client.exceptions.ResourceNotFoundException:
+                pass
 
 
 @pytest.mark.parametrize(
