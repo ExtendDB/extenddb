@@ -34,18 +34,24 @@ sit. It gives the count to two type descriptors in a `BatchWriteItem`, as
 The count still comes ahead of a table that does not exist and a key that
 does not match the schema. It also comes ahead of a `BatchWriteItem` key listed
 twice. A `B` value that Amazon DynamoDB reads and ExtendDB refuses, such as
-`_w==` or `Y=Q=` (#1307, #2414), gets the count. Amazon DynamoDB reads such a
-value when it ends in `=` and holds only bytes from `(` to DEL. The value
-must also decode once each byte outside the base64 alphabet in its last group
-of four reads as `/`. A `B` value that leaves out its `=` padding, such as
-`YQ`, gets the count when the body has no other fault. Some later faults get
-`Base64 encoded length is expected a multiple of 4 bytes but found: 2`
-instead. They are a value of another JSON type and two type descriptors.
-A value with no type descriptor and a `B` value that Amazon DynamoDB does not
-read are two more.
-An unknown enum value, an empty set, a `NULL` of false and a set member
-listed twice keep their own text. The server gives these answers before
-authorization, where it gave the count. 1.2.0 answered the count first.
+`_w==` or `Y=Q=` (#1307, #2414), gets the count when it is the only fault.
+Amazon DynamoDB reads such a value when it ends in `=` and holds only bytes
+from `(` to DEL. The value must also decode once each byte outside the base64
+alphabet in its last group of four reads as `/`. A `B` value that leaves out
+its `=` padding, such as `YQ`, also gets the count when it is the only fault.
+
+Some faults make ExtendDB read the values of the body again, in request
+order. It answers the first fault of that second read, as Amazon DynamoDB
+does. These faults are a `B` value that ExtendDB refuses, a value of another
+JSON type, two type descriptors and a value with no type descriptor. In the second
+read, a `B` value such as `YQ` gets `Base64 encoded length is expected a
+multiple of 4 bytes but found: 2`. A `B` value that Amazon DynamoDB reads
+passes, and any other refused `B` value gets its own text. A value of another
+JSON type gets its type fault. So `Y,Q=` and then `YQ` get the length text,
+and `_w==` and then `{"S": 1}` get the type fault. After `YQ`, an unknown enum
+value, an empty set, a `NULL` of false and a set member listed twice keep their
+own text. The server gives these answers before authorization, where it gave
+the count. 1.2.0 answered the count first.
 
 A dev-mode build of 1.2.0 answered the faults that its request deserializer
 and its `B` padding check find ahead of the count. So a dev-mode client that
