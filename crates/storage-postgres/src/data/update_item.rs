@@ -76,14 +76,25 @@ impl PostgresEngine {
         // a GSI until the UpdateTable that adds it returns; this read lists it
         // from the moment its CREATING row commits, so such an operand of the
         // wrong type for an index still being built gets the same per-index
-        // wording.
+        // wording. An empty index key written through AttributeUpdates is
+        // judged on this read alone (the engine leaves it here), so an index
+        // another server deleted is not enforced.
         if !indexes.is_empty() {
+            let refs = super::transactions::index_key_refs(&indexes);
             validation::validate_index_key_literal_operands(
                 actions,
-                &super::transactions::index_key_refs(&indexes),
+                &refs,
                 super::index::fresh_attr_defs(&indexes, &key_info.attribute_definitions),
                 maps,
             )
+            .and_then(|()| {
+                validation::validate_legacy_index_key_not_empty(
+                    actions,
+                    &refs,
+                    maps,
+                    self.max_item_size_bytes,
+                )
+            })
             .map_err(|e| StorageError::Validation(e.to_string()))?;
         }
         // Read whenever anything can propagate, secondary or vector. Gating this on

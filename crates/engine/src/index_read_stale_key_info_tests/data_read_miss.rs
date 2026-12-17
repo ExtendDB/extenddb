@@ -6,11 +6,14 @@
 //! Query or Scan: the data reads and the parallel Scan start key check answer
 //! `IndexNotFound`, and the table read answers `TableNotFound`. The index
 //! lookup still finds the index. While `table_read_error` holds an error, the
-//! table read answers it.
+//! table read answers it. While `legacy_checks` holds a value, it answers
+//! [`DataEngine::update_item_checks_legacy_index_keys`] with that value in
+//! place of the inner engine's. `updates` counts the UpdateItem calls that
+//! reach storage.
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use extenddb_core::backup_format::BackupArn;
@@ -28,6 +31,8 @@ pub(super) struct DataReadMiss {
     pub(super) inner: Arc<dyn StorageEngine>,
     pub(super) gone: AtomicBool,
     pub(super) table_read_error: Mutex<Option<StorageError>>,
+    pub(super) legacy_checks: Mutex<Option<bool>>,
+    pub(super) updates: AtomicUsize,
 }
 
 impl DataReadMiss {
@@ -36,6 +41,8 @@ impl DataReadMiss {
             inner,
             gone: AtomicBool::new(false),
             table_read_error: Mutex::new(None),
+            legacy_checks: Mutex::new(None),
+            updates: AtomicUsize::new(0),
         })
     }
 
@@ -143,6 +150,12 @@ impl DataEngine for DataReadMiss {
         self.inner
             .delete_item(key_info, key, return_old, condition, maps, stream)
     }
+    fn update_item_checks_legacy_index_keys(&self) -> bool {
+        self.legacy_checks
+            .lock()
+            .unwrap()
+            .unwrap_or_else(|| self.inner.update_item_checks_legacy_index_keys())
+    }
     fn update_item(
         &self,
         key_info: &TableKeyInfo,
@@ -154,6 +167,7 @@ impl DataEngine for DataReadMiss {
         maps: &ExpressionMaps,
         stream: Option<&StreamCapture>,
     ) -> BoxFuture<'_, ItemPairResult> {
+        self.updates.fetch_add(1, Ordering::SeqCst);
         self.inner.update_item(
             key_info, key, actions, return_old, return_new, condition, maps, stream,
         )

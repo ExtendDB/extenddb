@@ -30,6 +30,10 @@ pub struct ExpressionMaps {
     /// The service sizes that statement by its finished item alone, and not
     /// by the statement as it sizes `UpdateItem`.
     pub finished_item_sizing: bool,
+    /// Set by the engine for an `UpdateItem` translated from the legacy
+    /// `AttributeUpdates` parameter, whose empty index key values the service
+    /// reports with the `PutItem` wording.
+    pub legacy_attribute_updates: bool,
     /// Pre-parsed `BigDecimal` values for numeric placeholders, `None` for a
     /// placeholder whose `N` is not a number the service can store.
     /// Populated eagerly by `new()` and refreshed by `pre_parse_numerics()`.
@@ -55,6 +59,7 @@ impl ExpressionMaps {
             names,
             values,
             finished_item_sizing: false,
+            legacy_attribute_updates: false,
             parsed_numerics: HashMap::new(),
         };
         maps.pre_parse_numerics();

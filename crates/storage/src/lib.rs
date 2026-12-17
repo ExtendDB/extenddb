@@ -459,6 +459,14 @@ pub trait DataEngine: Send + Sync {
         stream: Option<&StreamCapture>,
     ) -> BoxFuture<'_, ItemPairResult>;
 
+    /// Whether `update_item` reads the table's secondary indexes afresh and
+    /// runs `validate_legacy_index_key_not_empty` on that read itself. The
+    /// engine then leaves the check to it, so an index deleted by another
+    /// server after the engine's key info was cached is not enforced.
+    fn update_item_checks_legacy_index_keys(&self) -> bool {
+        false
+    }
+
     /// Query items by partition key with optional sort key condition.
     ///
     /// Returns items matching the key condition, ordered by sort key.
@@ -1110,6 +1118,15 @@ mod vector_opt_out_tests {
     fn a_backend_that_ignores_vector_search_hands_over_nothing() {
         let engine: Box<dyn DataEngine> = Box::new(MinimalDataEngine);
         assert!(engine.as_vector_search().is_none());
+    }
+
+    /// A backend that writes no UpdateItem index key code does not claim the
+    /// legacy `AttributeUpdates` empty index key check, so the engine runs it
+    /// (issue #423).
+    #[test]
+    fn a_minimal_backend_leaves_the_legacy_index_key_check_to_the_engine() {
+        let engine: Box<dyn DataEngine> = Box::new(MinimalDataEngine);
+        assert!(!engine.update_item_checks_legacy_index_keys());
     }
 
     /// A participating backend, proving the other half of the pattern. The point
