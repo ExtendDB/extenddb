@@ -1010,7 +1010,7 @@ pub fn validate_vector_index_actions(
 /// A request with a table `ProvisionedThroughput` is not counted. The service
 /// answers it with `You cannot create or delete index while updating table
 /// IOPS` before the limit, beside a GSI action and beside vector actions alone
-/// (measured 2026-12-17). ExtendDB does not make that rule (#1742), and the
+/// (measured 2026-12-17). The engine does not make that rule (#1742), and the
 /// rules of the table's billing mode refuse such a request with their own
 /// `ValidationException`.
 ///

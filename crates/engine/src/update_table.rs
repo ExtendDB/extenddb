@@ -373,8 +373,8 @@ fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoD
 /// alone, beside another one, and beside `DeletionProtectionEnabled`
 /// (measured 2026-12-17). With both the billing and the index companion
 /// present the IOPS sentence is answered (measured); the order of the
-/// WarmThroughput and deletion-protection sentences against the others is not
-/// measured.
+/// `WarmThroughput` and deletion-protection sentences against the others is
+/// not measured.
 fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
     use extenddb_core::validation::{
         DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, INDEX_CHANGE_WITH_STREAM_CHANGE,
