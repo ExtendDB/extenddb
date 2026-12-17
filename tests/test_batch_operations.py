@@ -938,6 +938,21 @@ _TOTAL_ORDER_ROWS = [
          _b_puts({"L": [_READ, {"S": 1}]}), _n_puts(13), _NUMBER_FOR_STRING, raw=True),
     _row("write_read_binary_then_without_padding_in_map", "BatchWriteItem",
          _b_puts({"M": {"x": _READ, "y": _YQ}}), _n_puts(13), _PADDING, raw=True),
+    _row("write_read_binary_then_number_for_string_then_without_padding_in_second_table",
+         "BatchWriteItem", _b_puts(_READ, {"S": 1}),
+         [{"PutRequest": {"Item": {"pk": {"N": "7300000"}, "b": _YQ}}}] + _n_puts(12),
+         _NUMBER_FOR_STRING, raw=True),
+    _row("write_without_padding_then_read_binary_then_number_for_string_in_second_table",
+         "BatchWriteItem", _b_puts(_YQ),
+         [{"PutRequest": {"Item": {"pk": {"N": "7300000"}, "b": _READ}}},
+          {"PutRequest": {"Item": {"pk": {"N": "7300001"}, "b": {"S": 1}}}}] + _n_puts(11),
+         _PADDING, raw=True),
+    _row("get_key_read_binary_then_number_for_string_then_without_padding_in_second_table",
+         "BatchGetItem", {"Keys": [{"pk": _READ}, {"pk": {"S": 1}}] + _s_keys(49)},
+         {"Keys": [{"pk": _YQ}] + _n_keys(49)}, _NUMBER_FOR_STRING, raw=True),
+    _row("get_key_without_padding_then_read_binary_then_number_for_string_in_second_table",
+         "BatchGetItem", {"Keys": [{"pk": _YQ}] + _s_keys(50)},
+         {"Keys": [{"pk": _READ}, {"pk": {"S": 1}}] + _n_keys(48)}, _PADDING, raw=True),
 ]
 
 
