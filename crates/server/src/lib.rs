@@ -37,6 +37,9 @@ pub mod rate_limit;
 mod registration;
 mod repeated_headers;
 mod request_attributes;
+mod request_duplicates;
+#[cfg(test)]
+mod request_duplicates_tests;
 mod request_helpers;
 mod request_parse;
 #[cfg(test)]

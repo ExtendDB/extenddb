@@ -149,9 +149,9 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let auth_us = auth_start.elapsed().as_micros() as f64;
 
-    // The body is parsed now, on a thread whose stack
-    // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = match crate::request_parse::parse_request_value(&body, depth) {
+    // The body is parsed now, on a thread whose stack `REQUEST_WORKER_STACK_SIZE`
+    // sizes for the ceiling. It refuses a repeated name (see request_duplicates).
+    let input: Value = match crate::request_duplicates::parse_checked(&operation, &body, depth) {
         Ok(v) => v,
         Err(e) => return error_response(&e, &request_id),
     };
