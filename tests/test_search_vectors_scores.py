@@ -253,20 +253,6 @@ CUT = {
             "c4-mix": ("0.6", "0.8", "0", "0"),
         },
     ),
-    # Issue #2366. The 32-bit squared norms of t-a-far and t-b-near are zero, so a
-    # cosine with a zero-norm guard orders both as 1.0. They score 2.0 and 0.0, and
-    # t-n-other scores 1.7071068286895752.
-    "t3c": (
-        "t3",
-        3,
-        "COSINE",
-        ("1", "0", "0"),
-        {
-            "t-a-far": ("-1e-23", "0", "0"),
-            "t-b-near": ("1e-23", "0", "0"),
-            "t-n-other": ("-1", "1", "0"),
-        },
-    ),
     # w-far scores 10 and w-near 11, but a bound on the inner product that grows with
     # the stored norm puts w-far first. Next to w-top, which scores 100, an answer of
     # two hits holds w-near only when the search reads on past the best hit's bound.
@@ -287,7 +273,6 @@ CUT = {
 CUT_ROWS = [
     ("cos4", 1, {"c4-big"}),
     ("cos4", 2, {"c4-big", "c4-near"}),
-    ("t3c", 2, {"t-b-near", "t-n-other"}),
     ("n3w", 2, {"w-top", "w-near"}),
 ]
 

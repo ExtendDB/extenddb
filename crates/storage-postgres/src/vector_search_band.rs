@@ -626,6 +626,19 @@ mod tests {
         assert!((lower..=upper).contains(&-score), "[{lower}, {upper}]");
     }
 
+    /// A row outside the stored-norm range gets an infinite band, so it always reaches
+    /// the scorer: under cosine, `[-1e-23, 0, 0]` has a stored norm below `2^-50`, and
+    /// the scorer gives it `2` against `[1, 0, 0]` where pgvector's value is `1`.
+    #[test]
+    fn a_row_outside_the_stored_range_always_reaches_the_scorer() {
+        let band = band(DistanceFunction::Cosine, &[1.0, 0.0, 0.0]).expect("a band");
+        let (lower, upper) = band.bounds(1.0, 1e-23, false);
+        assert!(
+            lower.is_infinite() && upper.is_infinite() && lower < upper,
+            "[{lower}, {upper}]"
+        );
+    }
+
     /// The server sorts the tied rows to a `LIMIT`, so the hit read returns at most `k`
     /// rows however many tie.
     #[test]
