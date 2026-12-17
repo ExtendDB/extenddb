@@ -255,7 +255,7 @@ fn entries(
     for (entry, value) in entries.map(hash_map_order).unwrap_or_default() {
         found.one_of(
             value.get(field),
-            &format!("{map_path}.{entry}.member.{field_path}"),
+            format_args!("{map_path}.{entry}.member.{field_path}"),
             values,
         );
     }

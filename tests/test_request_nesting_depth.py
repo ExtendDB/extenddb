@@ -1139,6 +1139,13 @@ OLDER_FORM_ROWS = [
         _faults(*map(_action, ("kk", "pp", "xx", "cc", "dd", "nn", "eu", "br", "ue"))),
         id="update-nine-entry-actions-in-one-bucket",
     ),
+    # Of 12 operator faults the message lists and counts the first 10.
+    pytest.param(
+        "PutItem",
+        {"Expected": _entries_bad_operator(*(f"e{n:02d}" for n in range(12)))},
+        _faults(*map(_operator, ("e00", "e11", "e10", "e02", "e01", "e04", "e03", "e06", "e05", "e08"))),
+        id="put-twelve-entry-operators",
+    ),
     # A value of the wrong JSON type inside a member, beside an operator fault.
     pytest.param(
         "PutItem",

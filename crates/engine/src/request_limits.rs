@@ -25,6 +25,8 @@
 //! lists the keys of the raw JSON object, and the handler the keys of a
 //! `HashMap`, so the two paths can name the same tables in another order.
 
+use std::fmt::Display;
+
 use extenddb_core::error::DynamoDbError;
 use serde_json::Value;
 
@@ -72,26 +74,34 @@ const CONSUMED_CAPACITY_VALUES: &[&str] = &["INDEXES", "TOTAL", "NONE"];
 pub(crate) struct Found(Vec<String>);
 
 impl Found {
-    /// A value that fails `constraint`, echoed as it was sent.
+    /// A value that fails `constraint`, echoed as it was sent. A refusal
+    /// lists the first [`MAX_PARTS`] faults, so a later fault is not kept.
     pub(crate) fn add(&mut self, value: &str, path: &str, constraint: &str) {
-        self.0.push(format!(
-            "Value '{value}' at '{path}' failed to satisfy constraint: {constraint}"
-        ));
+        if self.0.len() < MAX_PARTS {
+            self.0.push(format!(
+                "Value '{value}' at '{path}' failed to satisfy constraint: {constraint}"
+            ));
+        }
     }
 
-    /// A member the request does not carry.
+    /// A member the request does not carry, kept as [`Found::add`] keeps a
+    /// fault.
     pub(crate) fn null(&mut self, path: &str) {
-        self.0.push(format!(
-            "Value null at '{path}' failed to satisfy constraint: {NOT_NULL}"
-        ));
+        if self.0.len() < MAX_PARTS {
+            self.0.push(format!(
+                "Value null at '{path}' failed to satisfy constraint: {NOT_NULL}"
+            ));
+        }
     }
 
-    /// An enum member's value, which must be one of `values`.
-    pub(crate) fn one_of(&mut self, value: Option<&Value>, path: &str, values: &[&str]) {
+    /// An enum member's value, which must be one of `values`. The path and
+    /// the value set are written only for a fault that is kept.
+    pub(crate) fn one_of(&mut self, value: Option<&Value>, path: impl Display, values: &[&str]) {
         if let Some(Value::String(value)) = value
             && !values.contains(&value.as_str())
+            && self.0.len() < MAX_PARTS
         {
-            self.add(value, path, &crate::enum_constraint(values));
+            self.add(value, &path.to_string(), &crate::enum_constraint(values));
         }
     }
 
@@ -381,6 +391,23 @@ mod tests {
 
     fn names(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("t{i:03}")).collect()
+    }
+
+    #[test]
+    fn found_keeps_the_faults_that_a_refusal_lists() {
+        // Of 13 faults the refusal lists and counts the first 10, as the
+        // service does for 12 `Expected` entries with a bad operator
+        // (measured 2026-12-17). The list keeps no more than those.
+        let mut found = Found::default();
+        for n in 0..11 {
+            found.add("BOGUS", &format!("e{n}"), "c");
+        }
+        found.null("item");
+        found.one_of(Some(&json!("BOGUS")), "returnValues", &["NONE"]);
+        assert_eq!(found.0.len(), MAX_PARTS);
+        let m = message(found.into_result());
+        assert!(m.starts_with("10 validation errors detected: Value 'BOGUS' at 'e0' "), "{m}");
+        assert!(m.ends_with("Value 'BOGUS' at 'e9' failed to satisfy constraint: c"), "{m}");
     }
 
     #[test]
