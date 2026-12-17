@@ -46,20 +46,17 @@ pub(crate) fn check_request(
     // Over the total, the key texts the decoder refuses and a key without its
     // padding answer as `request_limits::over_total` says. Within the total
     // the service reads a key without its padding.
-    let (unread, padding) = if total.is_err() {
-        let keys = || key_values(&body["RequestItems"]);
-        (
-            request_limits::unread_binary(keys()),
-            request_limits::padding_refusal(keys()),
-        )
-    } else {
-        (None, None)
-    };
+    let keys = || key_values(&body["RequestItems"]);
+    let unread = total
+        .is_err()
+        .then(|| request_limits::unread_binary(keys()))
+        .flatten();
+    let padding = total
+        .is_err()
+        .then(|| request_limits::padding_refusal(keys()))
+        .flatten();
     let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
-        Err(count) => {
-            let count = bounds.clone().err().unwrap_or_else(|| count.clone());
-            request_limits::over_total(fault, &count, unread, padding)
-        }
+        Err(count) => request_limits::over_total(fault, &bounds, count, unread, padding),
         Ok(()) => fault,
     })?;
     bounds?;

@@ -75,10 +75,9 @@ pub(crate) fn check_request(
         let Err(count) = &total else {
             return fault;
         };
-        let count = bounds.clone().err().unwrap_or_else(|| count.clone());
-        match request_limits::over_total(fault, &count, unread, padding) {
+        match request_limits::over_total(fault, &bounds, count, unread, padding) {
             DynamoDbError::ValidationException(text) if text.contains(MULTI_ATTRIBUTE_VALUE) => {
-                count
+                bounds.clone().err().unwrap_or_else(|| count.clone())
             }
             fault => fault,
         }

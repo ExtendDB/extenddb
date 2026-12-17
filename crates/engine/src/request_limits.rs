@@ -352,7 +352,7 @@ pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, Dynam
 }
 
 /// The answer to `fault`, the deserializer's refusal of a batch body over its
-/// total count, where `count` is the bounds or the count refusal. The service
+/// total count `count`, which a refusal of the `bounds` comes ahead of. The service
 /// reads the values in request order ahead of the count (measured 2026-12-17,
 /// each body twice). A `B` text that the decoder refuses gets the count when
 /// the service reads every such text, and else the refusal `unread` of the
@@ -362,13 +362,14 @@ pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, Dynam
 /// values, holds then.
 pub(crate) fn over_total(
     fault: DynamoDbError,
+    bounds: &Result<(), DynamoDbError>,
     count: &DynamoDbError,
     unread: Option<String>,
     padding: Option<String>,
 ) -> DynamoDbError {
     match (fault, padding.filter(|text| !text.is_empty())) {
         (DynamoDbError::SerializationException(text), padding) if text.is_empty() => match unread {
-            None => count.clone(),
+            None => bounds.clone().err().unwrap_or_else(|| count.clone()),
             Some(text) => crate::serialization_exception(padding.unwrap_or(text)),
         },
         (fault, Some(text)) if read_fault(&fault) => crate::serialization_exception(text),
@@ -423,7 +424,7 @@ pub(crate) fn unread_binary<'a>(values: impl IntoIterator<Item = &'a Value>) -> 
 /// text for `w_==`, `YQ,=` and `,,==`.
 fn service_reads(text: &str) -> bool {
     let bytes = text.as_bytes();
-    if bytes.len() % 4 != 0
+    if !bytes.len().is_multiple_of(4)
         || !text.ends_with('=')
         || !bytes.iter().all(|b| (b'('..=0x7f).contains(b))
     {
@@ -445,7 +446,7 @@ fn service_reads(text: &str) -> bool {
 /// The refusal of the first `B` value or `BS` member of `values` that does
 /// not decode with its padding, unless a fault of the wrong JSON type comes
 /// first, which the deserializer reports. The service reads the items and
-/// keys in request order, inside a value too, as it reads PartiQL parameters
+/// keys in request order, inside a value too, as it reads `PartiQL` parameters
 /// in its first pass, so [`check_parameter_types`] reads them. Measured
 /// 2026-12-02 and 2026-12-03, each body twice, on a table that does not
 /// exist: `{"S": 1}` ahead of `{"B": "YQ"}` answers `NUMBER_VALUE cannot be
