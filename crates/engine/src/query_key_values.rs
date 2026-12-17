@@ -239,7 +239,7 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
             {
                 None
             }
-            ("Limit", Value::Number(_)) => None,
+            ("Limit" | "Segment" | "TotalSegments", Value::Number(_)) => None,
             ("ExpressionAttributeNames", Value::Object(names)) => read(
                 name,
                 Value::Object(

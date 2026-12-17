@@ -158,10 +158,15 @@ pub(super) struct Findings {
     /// give this refusal; a number overflow, a missing parameter and a
     /// projection refusal keep their own; measured 2026-12-07).
     pub(super) distinct_operand: Option<String>,
-    /// Set once a predicate holds an operand an ordering operator refuses
-    /// before any repeat is found: the service reports that refusal, so no
-    /// repeat is kept after it (see `Parser::refuse_repeated_first_operand`).
+    /// Set once a predicate holds an operand an ordering operator refuses,
+    /// or a call with a fault of its own, before any repeat is found: the
+    /// service reports that refusal, so no repeat is kept after it (see
+    /// `Parser::refuse_repeated_first_operand`).
     pub(super) ordering_fault_first: bool,
+    /// In a member of an `ExecuteTransaction` request, the refusal of the
+    /// first call with a fault of its own found where a repeat could be (see
+    /// `Parser::call_fault`). It is reported where a repeat is.
+    pub(super) call_fault: Option<String>,
     /// The first refusal found after the WHERE condition.
     after_where: Option<String>,
 }
@@ -456,9 +461,10 @@ impl Parser {
         // refusal that stops the parse (a call with a wrong argument, as in
         // `a = @a AND attribute_exists(1)`) comes first here; the service
         // reports the repeat for those (measured 2026-12-08), which is not
-        // changed.
+        // changed. A call with a fault of its own, kept for a transaction
+        // member in place of a repeat, comes at the same place.
         if result.is_ok() && condition {
-            refusal = refusal.or(found.distinct_operand);
+            refusal = refusal.or(found.distinct_operand).or(found.call_fault);
         }
         // The engine reports the operator count of the SET values after the
         // refusals above and after its own checks of the statement.
