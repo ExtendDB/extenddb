@@ -10,9 +10,10 @@ with at least one fraction digit, when the decimal exponent of those digits
 is between -6 and 12. Otherwise it is scientific, with no ``+`` and no ``.0``.
 When two shortest decimals are equally near the float, the last digit is even.
 
-Measured against the live service in us-east-1 on 2026-12-16, each search
-twice with the same answer, from an index that projects ``ALL`` and one that
-projects ``KEYS_ONLY``.
+Measured against the live service in us-east-1, each search twice with the
+same answer: on 2026-12-16 from an index that projects ``ALL`` and one that
+projects ``KEYS_ONLY``, and on 2026-12-17 from an index that projects
+``INCLUDE`` with the vector attribute in ``NonKeyAttributes``.
 
 The module skips when the target backend does not support vector indexes,
 unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.
@@ -24,7 +25,7 @@ import time
 
 import pytest
 
-from search_vectors_wire import post_vector_table, signed_post, table_name, wait_active
+from search_vectors_wire import create_vector_table, signed_post, table_name
 
 # Each item: its key, its four components as written, and as a search returns them.
 ROWS = [
@@ -45,16 +46,16 @@ ROWS = [
     ("t1", ("0.000244140625", "2097152.25", "2097153.25", "-0.000244140625"), ("0.00024414062", "2097152.2", "2097153.2", "-0.00024414062")),  # account-ids: not an account ID
     ("t2", ("-2097152.25", "2097154.25", "-2097153.25", "1"), ("-2097152.2", "2097154.2", "-2097153.2", "1.0")),
 ]
-INDEXES = ("all", "keys-only")
+INDEXES = ("all", "keys-only", "include")
 
 
-def _vector_index(name: str, projection: str) -> dict:
+def _vector_index(name: str, projection: str, **extra) -> dict:
     return {
         "IndexName": name,
         "VectorAttribute": {"AttributeName": "v"},
         "Dimensions": 4,
         "DistanceFunction": "DOT_PRODUCT",
-        "Projection": {"ProjectionType": projection},
+        "Projection": {"ProjectionType": projection, **extra},
     }
 
 
@@ -79,10 +80,10 @@ def _served(table: str, index: str) -> dict[str, list[str]]:
 
 @pytest.fixture(scope="module")
 def served(dynamodb_client):
-    """What each index serves once both serve every item. The table is deleted
-    afterwards through the SDK client."""
+    """What each index serves once every index serves every item. The table is
+    deleted afterwards through the SDK client."""
     name = table_name()
-    post_vector_table(
+    create_vector_table(
         name,
         {
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
@@ -91,11 +92,11 @@ def served(dynamodb_client):
             "VectorIndexes": [
                 _vector_index("all", "ALL"),
                 _vector_index("keys-only", "KEYS_ONLY"),
+                _vector_index("include", "INCLUDE", NonKeyAttributes=["v"]),
             ],
         },
     )
     try:
-        wait_active(name)
         for pk, written, _ in ROWS:
             item = {"pk": {"S": pk}, "v": {"L": [{"N": n} for n in written]}}
             put = signed_post("PutItem", {"TableName": name, "Item": item})
