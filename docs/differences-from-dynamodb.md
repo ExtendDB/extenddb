@@ -311,16 +311,29 @@ and 2026-12-12). ExtendDB checks only the finished item there (#937).
 
 ExtendDB decides whether a `TransactWriteItems` request, or an
 `ExecuteTransaction` write, with a known `ClientRequestToken` is a replay. It
-compares a fingerprint of the `TransactItems` JSON, `ReturnConsumedCapacity`
-and `ReturnItemCollectionMetrics` with the fingerprint stored for the token.
-For an `ExecuteTransaction` write, ExtendDB builds the `TransactItems` from the
-parsed statements. The service compares the parsed request.
+compares a fingerprint of the meaning of the `TransactItems`, with
+`ReturnConsumedCapacity` and `ReturnItemCollectionMetrics`, with the
+fingerprint stored for the token. As on the service (measured 2026-12-17), a
+retry replays when it writes the same members in another form. A number can
+have another spelling, and a binary value can come without its `=` padding.
+Set members, attributes, map entries or update actions can come in another
+order. An expression can have other spacing, keyword case or placeholders. An
+`AND` or `OR` chain compares as nested from the right: `a AND b AND c` and
+`a AND (b AND c)` replay each other, and `(a AND b) AND c` gets the mismatch.
+Parentheses around one term or around the whole condition do not count.
+`ReturnValuesOnConditionCheckFailure` `NONE` counts as no setting.
+`ExpressionAttributeNames` and `ExpressionAttributeValues` do not count on a
+member with no expression. Beside an expression, the service and ExtendDB
+refuse a name or a value that it does not use. An `ExecuteTransaction`
+statement compares as the service reads it. Its `WHERE` compares without its
+key equality, with each chain nested from the left. `NOT` and a comparison
+with `TRUE` or `FALSE` compare as written.
+An `UPDATE` compares as `attribute_exists` of the partition key `AND` that,
+and a `DELETE` or an `EXISTS` as that alone. The terms of a condition keep
+their order.
 
 | Area | DynamoDB | ExtendDB |
 |------|----------|------|
-| `TransactWriteItems` token retry that changes only the spelling of a number (`1` and `1.0`) or the spacing of an expression | Replays it (measured 2026-10-24) | Answers `IdempotentParameterMismatchException`, because the fingerprint hashes the `TransactItems` JSON as the request writes it (measured on SQLite) |
-| `TransactWriteItems` token retry that names an attribute through an `ExpressionAttributeNames` alias, or adds `ReturnValuesOnConditionCheckFailure: NONE` inside an item | Replays it (measured 2026-10-24) | Answers `IdempotentParameterMismatchException`, for the same reason (measured on SQLite) |
-| `TransactWriteItems` token retry whose item lists the same attributes in another key order | Answers 200, as it does to an identical retry (measured 2026-11-10) | Replays in a build without the MongoDB backend, where serde_json writes map keys in sorted order. A build with the MongoDB backend keeps map keys in request order (bson enables serde_json's `preserve_order`), so the retry answers `IdempotentParameterMismatchException` *(from the code)* |
 | `TransactWriteItems` replay with `ReturnItemCollectionMetrics: SIZE` after a table of the request was deleted and created again under its name | Answers the item collections of the first answer (measured 2026-12-17 for a table that gained or lost a local secondary index) | Leaves out each table whose creation time is after the time stored with the token. That matches DynamoDB for a table that had no local secondary index at the first send. A table that had one gets no entry (#2405). The comparison resolves under a microsecond on SQLite and PostgreSQL and a millisecond on MongoDB and Cassandra. A table with the same time as the token is kept. On PostgreSQL the token's time comes from the data database and the table's from the catalog database, which `data_database_connection_string` can put on another server. On MongoDB and Cassandra, each time comes from the clock of the ExtendDB instance that served the request. The clock that timed the `CreateTable` can run ahead of the clock that timed the first send. When it leads by more than the time between the two, the replay also leaves out a table that existed at the first send |
 
 ## PartiQL
