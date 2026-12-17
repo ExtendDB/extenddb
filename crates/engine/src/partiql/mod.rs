@@ -68,6 +68,10 @@ mod write;
 /// The confined PartiQL surface, implemented once for [`OperationContext`].
 pub trait PartiqlExecutor {
     /// `ExecuteStatement`: one statement, response under `Items`.
+    ///
+    /// `body` is read as the server's `mark_integer_members` leaves it: a
+    /// `-0` or an integer past the `u64` or `i64` range is an integer `Number`
+    /// there, and a caller that does not mark them gets the decimal text.
     fn execute_statement(
         &self,
         body: Value,
@@ -371,15 +375,25 @@ pub(crate) fn check_request_parameter_types<'a>(
 
 /// The JSON types of an `ExecuteStatement`'s members, checked in the order the
 /// request writes them: the service reports the first member of the wrong type
-/// (measured 2026-11-20, 2026-12-14 and 2026-12-17). The members checked are
+/// (measured 2026-11-20 for `Limit` and `Parameters`; 2026-12-14 for every JSON
+/// type of `NextToken`, and for `Parameters`). The members checked are
 /// `Parameters`, `Limit`, the four String members (see [`is_string_member`])
-/// and the Boolean `ConsistentRead`. The request body keeps its members in the client's order (see
-/// `extenddb-server`'s `serde_json` features).
+/// and the Boolean `ConsistentRead`. The request body keeps its members in the
+/// client's order (see `extenddb-server`'s `serde_json` features).
+///
+/// Of the other members, a reviewer measured on 2026-12-17 `Statement` and
+/// `ReturnValuesOnConditionCheckFailure` as `5` with a later `NextToken: true`,
+/// `Statement: {}`, `ReturnConsumedCapacity: true`, and `ConsistentRead` as
+/// `"x"` and `5`. Every other cell (a decimal, a boolean, an array or a `-0`
+/// for these members, any `ConsistentRead` but those) takes the texts measured
+/// for `NextToken`, by analogy, and has not been measured.
 ///
 /// A number is a `DECIMAL_VALUE` when its `Number` is an `f64`. The server
 /// writes an integer token that `serde_json` reads as an `f64` (`-0`, one past
 /// `u64` or below `i64`) as the integer `0` before this runs (see
-/// `extenddb-server`'s `mark_integer_members`).
+/// `extenddb-server`'s `mark_integer_members`). A caller that skips that step
+/// gets `DECIMAL_VALUE` for those tokens; [`PartiqlExecutor::execute_statement`]
+/// has the same contract.
 ///
 /// # Errors
 ///
@@ -435,7 +449,7 @@ fn check_member_types(body: &Value) -> Result<(), DynamoDbError> {
 
 const STRUCTURE_TEXT: &str = "Start of structure or map found where not expected";
 
-/// The members of an `ExecuteStatement` of type String, other than `Parameters`'s.
+/// The members of an `ExecuteStatement` request that are of type String.
 fn is_string_member(name: &str) -> bool {
     matches!(
         name,
@@ -741,7 +755,7 @@ mod tests {
 
     #[test]
     fn the_first_member_of_the_wrong_json_type_in_written_order_is_refused() {
-        // (measured 2026-11-20)
+        // The first five rows are the issue's, measured 2026-11-20.
         let first = |json: &str| match check_member_types(&serde_json::from_str(json).unwrap()) {
             Err(DynamoDbError::SerializationException(m)) => m,
             other => panic!("expected a SerializationException, got {other:?}"),
@@ -796,8 +810,11 @@ mod tests {
         ] {
             assert_eq!(first(body), message, "{body}");
         }
-        // Every member that takes a String answers the same texts, the first
-        // one written winning over a later `NextToken` (measured 2026-12-17).
+        // The other String members are given the texts measured for
+        // `NextToken`, the first member written winning over a later one. Of
+        // these 18 cells, a reviewer measured on 2026-12-17 `Statement: 5`,
+        // `Statement: {}`, `ReturnConsumedCapacity: true` and
+        // `ReturnValuesOnConditionCheckFailure: 5`; the others are unmeasured.
         for member in [
             "Statement",
             "ReturnConsumedCapacity",

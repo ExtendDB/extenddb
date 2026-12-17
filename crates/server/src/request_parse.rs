@@ -200,7 +200,8 @@ const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
 /// is never used, since a number is refused for its type.
 ///
 /// `body` is the request body `value` was parsed from. A number [`rewrite_numbers`]
-/// rewrites (`1.` is the integer `1`) is read as rewritten, as `value` was.
+/// rewrites (`1.` is the integer `1`, `-` is `0`) is read as rewritten, as
+/// `value` was.
 pub(crate) fn mark_integer_members(body: &[u8], value: &mut Value) {
     let Some(members) = value.as_object_mut() else {
         return;
@@ -604,6 +605,20 @@ mod tests {
                 "{token}"
             );
         }
+        // Each of the five checked members is marked, so removing one from
+        // `NUMBER_CHECKED_MEMBERS` fails here.
+        for member in [
+            "Statement",
+            "NextToken",
+            "ConsistentRead",
+            "ReturnConsumedCapacity",
+            "ReturnValuesOnConditionCheckFailure",
+        ] {
+            for token in ["-0", "100000000000000000000"] {
+                let body = format!(r#"{{"{member}": {token}}}"#);
+                assert_eq!(marked_kinds(&body), [(member.to_owned(), false)], "{body}");
+            }
+        }
         // Each checked member is marked; a member that is not checked, and a
         // number inside another member, is left as parsed.
         assert_eq!(
@@ -616,7 +631,7 @@ mod tests {
                 ("Limit".to_owned(), true),
             ]
         );
-        // A number the body rewrites is read as rewritten: `1.` is the integer 1.
+        // A number the body rewrites is read as rewritten: `-` is the integer 0.
         let mut value = serde_json::json!({"NextToken": 0.5});
         mark_integer_members(br#"{"NextToken": -}"#, &mut value);
         assert!(value["NextToken"].is_u64());

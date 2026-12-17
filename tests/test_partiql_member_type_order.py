@@ -1,12 +1,18 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""The JSON type of an ExecuteStatement's Limit and NextToken, checked with the
-Parameters in the order the request writes them (#1202).
+"""The JSON type of an ExecuteStatement's members, checked in the order the
+request writes them (#1202).
 
-Measured in us-east-1 on 2026-11-20 and 2026-12-14: the service answers the first member of
-the wrong type in the written order, and refuses a NextToken of every JSON
-type but a string and null, and a Parameters that is not an array. The
+Measured in us-east-1 on 2026-11-20 (Limit with Parameters) and 2026-12-14
+(every JSON type of NextToken, and Parameters): the service answers the first
+member of the wrong type in the written order. On 2026-12-17 a reviewer
+measured Statement and ReturnValuesOnConditionCheckFailure as 5, Statement as
+{}, ReturnConsumedCapacity as true and ConsistentRead as "x" and 5, each ahead
+of a bad NextToken. The rows for those members with any other value, and the
+`-0` and big-integer rows for ConsistentRead, ReturnConsumedCapacity and
+ReturnValuesOnConditionCheckFailure, take NextToken's texts by analogy and
+are not measured: a service that answers differently makes them fail. The
 Parameters element texts of the rows where Parameters is a list and the later
 member belong to #884 and are not asserted here.
 """
@@ -104,6 +110,25 @@ def _refusal(client, members: str):
             "NUMBER_VALUE cannot be converted to String",
         ),
         ('{"Statement": -0, "NextToken": true}', "NUMBER_VALUE cannot be converted to String"),
+        # By analogy with NextToken (not measured on these members).
+        ('{"ReturnConsumedCapacity": -0, "NextToken": true}', "NUMBER_VALUE cannot be converted to String"),
+        (
+            '{"ReturnConsumedCapacity": 100000000000000000000, "NextToken": true}',
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            '{"ReturnValuesOnConditionCheckFailure": -0, "NextToken": true}',
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        (
+            '{"ReturnValuesOnConditionCheckFailure": 100000000000000000000, "NextToken": true}',
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        ('{"ConsistentRead": -0, "NextToken": true}', "NUMBER_VALUE cannot be converted to Boolean"),
+        (
+            '{"ConsistentRead": 100000000000000000000, "NextToken": true}',
+            "NUMBER_VALUE cannot be converted to Boolean",
+        ),
         ('{"ConsistentRead": 5, "NextToken": true}', "NUMBER_VALUE cannot be converted to Boolean"),
         (
             '{"ConsistentRead": {}, "NextToken": 5}',
