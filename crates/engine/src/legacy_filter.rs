@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use extenddb_core::error::DynamoDbError;
+use extenddb_core::error::{DynamoDbError, missed_range_element};
 use extenddb_core::expression::{
     CompareOp, Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
     attribute_type_code, compare_orderable,
@@ -35,10 +35,10 @@ use extenddb_core::validation::validate_no_empty_key_value;
 ///    does not match schema type`, and a hash key with an operator other than
 ///    `EQ` answers `Query key condition not supported` (the type is checked
 ///    first: `pk LT N` on an S key names the type);
-/// 2. a condition on an attribute outside the key schema answers `Query
-///    condition missed key schema element: <hash>` (the service names the
-///    first absent key, and refuses three conditions on a two-key schema with
-///    its own message; neither is changed here).
+/// 2. a condition on an attribute outside the key schema is left out here;
+///    [`refuse_non_key_entry`] refuses it after the Select checks, which the
+///    service reports first. More conditions than key attributes are refused
+///    by the caller with the count message before this runs.
 ///
 /// The Query handler runs [`validate_key_conditions`] before the table
 /// lookup, so every entry has passed the value checks and the non-indexable
@@ -94,15 +94,6 @@ pub fn desugar_key_conditions(
         check_key_schema_type(name, cond, attribute_definitions)?;
     }
 
-    // Check for non-key attributes in KeyConditions (invalid)
-    for attr_name in conditions.keys() {
-        if attr_name != hash_attr && range_attr != Some(attr_name.as_str()) {
-            return Err(DynamoDbError::ValidationException(format!(
-                "Query condition missed key schema element: {hash_attr}"
-            )));
-        }
-    }
-
     let mut values = HashMap::new();
     let pk_placeholder = "_kc_pk".to_owned();
     values.insert(
@@ -130,6 +121,31 @@ pub fn desugar_key_conditions(
         },
         maps,
     ))
+}
+
+/// Refuse an entry of legacy `KeyConditions` on an attribute outside a
+/// one-HASH key schema with the missed-element message for the RANGE
+/// attribute, the first absent key (measured 2026-12-14). The Query handler
+/// calls it after the Select checks and after [`desugar_key_conditions`]
+/// found the HASH entry, and has already refused a count over the key
+/// attributes.
+///
+/// # Errors
+///
+/// Returns `ValidationException` for such an entry.
+pub fn refuse_non_key_entry(
+    conditions: &HashMap<String, Condition>,
+    key_schema: &[KeySchemaElement],
+) -> Result<(), DynamoDbError> {
+    if conditions
+        .keys()
+        .any(|name| key_schema.iter().all(|ks| ks.attribute_name != *name))
+    {
+        return Err(DynamoDbError::ValidationException(missed_range_element(
+            key_schema,
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse a key condition value whose type is not the key's
@@ -496,20 +512,12 @@ pub fn desugar_filter(
         conditions.push(expr);
     }
 
-    let combined = if conditions.len() == 1 {
-        conditions.into_iter().next().unwrap()
-    } else {
-        match conditional_operator {
-            ConditionalOperator::And => conditions
-                .into_iter()
-                .reduce(|acc, c| Expr::And(Box::new(acc), Box::new(c)))
-                .unwrap(),
-            ConditionalOperator::Or => conditions
-                .into_iter()
-                .reduce(|acc, c| Expr::Or(Box::new(acc), Box::new(c)))
-                .unwrap(),
-        }
+    let join = match conditional_operator {
+        ConditionalOperator::And => Expr::And,
+        ConditionalOperator::Or => Expr::Or,
     };
+    let combined =
+        Expr::join_balanced(conditions, join).expect("an empty filter is refused before this");
 
     let maps = ExpressionMaps::new(HashMap::new(), value_map);
     Ok((combined, maps))

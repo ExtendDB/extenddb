@@ -128,6 +128,12 @@ pub struct VectorIndexKeyInfo {
     /// attribute IS charged under `ALL` and is not under `KEYS_ONLY`, and
     /// under `KEYS_ONLY` the vector blob itself is not counted either.
     pub projection: super::table::Projection,
+    /// Whether the catalog row read `ACTIVE` when this key info was read. An
+    /// index only moves from `CREATING` to `ACTIVE`, and an `UpdateTable` that
+    /// adds or deletes one drops the cached key info, so a cached `true` stays
+    /// true. The write path reads the catalog for the phase of an index only
+    /// when this is `false`.
+    pub active: bool,
 }
 
 impl TableKeyInfo {
