@@ -281,11 +281,9 @@ where
     }
 
     // The target's input, with the overrides, validated as CreateTable does,
-    // less the three rules earlier releases did not apply at CreateTable
-    // (`validate_recorded_table`): a key schema naming an attribute twice
-    // (1.0.0's CreateTable accepted three such GSI rows and an UpdateTable
-    // index `Create` accepted them), a name defined twice, and more keys
-    // than definitions. The backup of such a table must restore.
+    // less the rules `validate_recorded_table` names, which earlier releases
+    // did not apply at CreateTable, so a backup of a table an earlier release
+    // created restores.
     let mut input = restore_input_from_manifest(source_table, target_table_name, overrides);
     index_overrides.apply(&mut input, overrides)?;
     extenddb_core::validation::validate_recorded_table(&input, limits)?;

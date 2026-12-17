@@ -1556,10 +1556,12 @@ fn validate_index_key_definitions(
     validate_keys_defined(key_schema, defs)
 }
 
-/// Every key attribute of the table and of its global and local secondary
-/// indexes has a definition. The service checks the vector index attributes
-/// in `validate_vector_indexes` and an unused definition in
-/// `unused_definitions` later (measured 2026-12-17).
+/// Rule 4 of `key_definitions.rs` on the table's key schema, then rules 1
+/// and 4 on each LSI's and then each GSI's key schema
+/// (`validate_index_key_definitions`). A recorded table skips rule 1. The
+/// service checks the vector index attributes in `validate_vector_indexes`
+/// and an unused definition in `unused_definitions` later (measured
+/// 2026-12-17).
 fn validate_attribute_definitions(
     input: &CreateTableInput,
     recorded: bool,
