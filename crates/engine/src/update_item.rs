@@ -365,7 +365,13 @@ pub(crate) async fn handle_update_item_with(
     // Index capacity follows the old-to-new transition, so removing a sparse
     // index key charges the deleted projection and changing an index key charges
     // both the old deletion and new insertion. Metadata comes from cached
-    // `TableKeyInfo`; no describe-table round-trip is needed.
+    // `TableKeyInfo`; the catalog is read only for the phase of a vector index.
+    let allocating = crate::index_helpers::allocating_vector_indexes(
+        ctx,
+        &key_info,
+        input.return_consumed_capacity,
+    )
+    .await;
     let consumed_capacity = capacity_helpers::write_capacity_indexed(
         input.return_consumed_capacity,
         &input.table_name,
@@ -374,6 +380,7 @@ pub(crate) async fn handle_update_item_with(
         new_item.as_ref(),
         false,
         &key_info,
+        &allocating,
     );
 
     // Select the appropriate return value.

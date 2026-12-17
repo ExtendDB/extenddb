@@ -27,6 +27,10 @@ import urllib3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, SSLError
 
+# tests/python imports its helpers from helpers.py and cannot import this
+# conftest, so this suite imports the one copy of the helper from there.
+from python.helpers import forge_shard_iterator  # noqa: F401
+
 # D4: Suppress InsecureRequestWarning for self-signed TLS certs from ``extenddb init``.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # The message of every refused point-in-time recovery request, because
@@ -287,8 +291,10 @@ def scoped_table(
         def my_table(dynamodb_client):
             with scoped_table(dynamodb_client) as name:
                 yield name
+
+    A `TableName` in `extra_kwargs` replaces the generated name.
     """
-    name = f"extenddb-test-{uuid.uuid4().hex[:12]}"
+    name = extra_kwargs.pop("TableName", f"extenddb-test-{uuid.uuid4().hex[:12]}")
     create_kwargs: dict = {
         "TableName": name,
         "AttributeDefinitions": attribute_definitions or [
