@@ -401,19 +401,24 @@ fn validate_create_table_definition_with(
     // then the billing mode and count of the vector indexes (measured
     // 2026-12-17).
     validate_vector_indexes(input)?;
-    // `refuse_repeated_key_attribute` is `false` only for a recorded table
-    // (`validate_recorded_table`). Its vector indexes stay out of the budget,
-    // as 1.2.0 counted, so the backup of a table 1.2.0 created restores.
-    let vector_projected: usize = if refuse_repeated_key_attribute {
-        input
-            .vector_indexes
-            .iter()
-            .flatten()
-            .map(vector_index_projected_attributes)
-            .sum()
-    } else {
-        0
-    };
+    // A vector index that projects `ALL` adds nothing to the budget (measured
+    // 2026-12-17). `refuse_repeated_key_attribute` is `false` only for a
+    // recorded table (`validate_recorded_table`). Its vector indexes stay out
+    // of the budget, as 1.2.0 counted, so the backup of a table 1.2.0 created
+    // restores.
+    let vector_projected: usize = input
+        .vector_indexes
+        .iter()
+        .flatten()
+        .filter(|vi| {
+            refuse_repeated_key_attribute
+                && !vi
+                    .projection
+                    .as_ref()
+                    .is_some_and(|p| p.projection_type == crate::types::ProjectionType::All)
+        })
+        .map(vector_index_projected_attributes)
+        .sum();
     validate_projected_attribute_total(
         projected_non_key_attribute_count(
             input
@@ -516,14 +521,17 @@ fn validate_local_index_faults(
 
 /// Most attributes a table may project across all of its indexes: the
 /// `NonKeyAttributes` of its global and local secondary indexes, and what
-/// [`vector_index_projected_attributes`] counts for each vector index. An
-/// attribute projected into two indexes counts twice.
+/// [`vector_index_projected_attributes`] counts for each vector index that
+/// projects `INCLUDE` or `KEYS_ONLY`. An attribute projected into two indexes
+/// counts twice.
 pub const MAX_PROJECTED_NON_KEY_ATTRIBUTES: usize = 100;
 
-/// The attributes one vector index projects, as the service counts them in
-/// [`MAX_PROJECTED_NON_KEY_ATTRIBUTES`]: the names of its `NonKeyAttributes`,
-/// its vector attribute and its `INLINE_FILTER` elements, each name once, and
-/// no `HASH` element (measured in us-east-1 on 2026-12-17).
+/// The attributes the service counts in [`MAX_PROJECTED_NON_KEY_ATTRIBUTES`]
+/// for one vector index that projects `INCLUDE` or `KEYS_ONLY`: the names of
+/// its `NonKeyAttributes`, its vector attribute and its `INLINE_FILTER`
+/// elements, each name once, and no `HASH` element (measured in us-east-1 on
+/// 2026-12-17). A vector index that projects `ALL` adds nothing, and the
+/// caller leaves it out.
 fn vector_index_projected_attributes(vi: &crate::types::VectorIndexSpecification) -> usize {
     let mut names: std::collections::HashSet<&str> = vi
         .projection
@@ -969,10 +977,9 @@ fn validate_vector_index_table_rules(input: &CreateTableInput) -> Result<(), Dyn
     //
     // Wording measured against the service on 2026-08-11 and held in the
     // constant, which the UpdateTable paths share: the service returns one
-    // string for every direction of this rule.
-    if !vis.is_empty()
-        && input.billing_mode.unwrap_or(BillingMode::Provisioned) != BillingMode::PayPerRequest
-    {
+    // string for every direction of this rule. `validate_vector_indexes` has
+    // refused an empty list before this runs.
+    if input.billing_mode.unwrap_or(BillingMode::Provisioned) != BillingMode::PayPerRequest {
         return Err(DynamoDbError::ValidationException(
             VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST.to_owned(),
         ));

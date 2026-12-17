@@ -180,6 +180,92 @@ fn the_vector_index_create_checks_answer_in_the_order_dynamodb_gives() {
     }
 }
 
+/// The keys used list an LSI key before a GSI key in one bucket (`Aa` and
+/// `BB` have one Java hash, `q` and `a` share a bucket of 16). Five vector
+/// indexes that project `ALL`, beside 96 GSI names, pass the budget and get
+/// the stream text, with or without an `INLINE_FILTER` element on each.
+#[test]
+fn lsi_keys_come_before_gsi_keys_and_an_all_projection_adds_nothing() {
+    let with_lsi_and_gsi = |lsi_key: &str, gsi_key: &str| {
+        json!({
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"},
+            ],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "lix",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": lsi_key, "KeyType": "RANGE"},
+                ],
+                "Projection": {"ProjectionType": "KEYS_ONLY"},
+            }],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "gix",
+                "KeySchema": [{"AttributeName": gsi_key, "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"},
+            }],
+            "VectorIndexes": [vector("vix", "emb", 4, 0)],
+        })
+    };
+    let all_projections = |search_schema: Option<Value>| {
+        let gsis: Vec<Value> = [20, 20, 20, 20, 16]
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let names: Vec<String> = (0..n).map(|j| format!("g{i}-{j}")).collect();
+                gsi(
+                    &format!("idx{i}"),
+                    &json!({"ProjectionType": "INCLUDE", "NonKeyAttributes": names}),
+                )
+            })
+            .collect();
+        let vectors: Vec<Value> = (0..5)
+            .map(|p| {
+                let mut v = vector(&format!("vectors-{p}"), &format!("emb{p}"), 4, 0);
+                v["Projection"] = json!({"ProjectionType": "ALL"});
+                if let Some(schema) = &search_schema {
+                    v["SearchSchema"] = schema.clone();
+                }
+                v
+            })
+            .collect();
+        json!({
+            "VectorIndexes": vectors, "GlobalSecondaryIndexes": gsis,
+            "StreamSpecification": {"StreamEnabled": true},
+        })
+    };
+    let stream = "One or more parameter values were invalid: Table is being created with a \
+                  stream enabled, UpdateViewType is required";
+    let rows: [(&[&str], Value, &str); 4] = [
+        (
+            &["pk", "sk", "Aa", "BB", "spare"],
+            with_lsi_and_gsi("Aa", "BB"),
+            "One or more parameter values were invalid: Some AttributeDefinitions are not used. \
+             AttributeDefinitions: [sk, Aa, BB, pk, spare], keys used: [Aa, BB, sk, pk]",
+        ),
+        (
+            &["pk", "sk", "a", "q", "spare"],
+            with_lsi_and_gsi("q", "a"),
+            "One or more parameter values were invalid: Some AttributeDefinitions are not used. \
+             AttributeDefinitions: [sk, a, q, pk, spare], keys used: [q, a, sk, pk]",
+        ),
+        (&["pk", "g"], all_projections(None), stream),
+        (
+            &["pk", "g", "tier"],
+            all_projections(Some(
+                json!([{"AttributeName": "tier", "SearchSchemaElementType": "INLINE_FILTER"}]),
+            )),
+            stream,
+        ),
+    ];
+    for (defs, members, want) in rows {
+        let got = validate_create_table(&input(defs, &members), &LimitsConfig::default())
+            .map_err(|e| e.to_string());
+        assert_eq!(got, Err(want.to_owned()), "{members}");
+    }
+}
+
 /// A recorded table counts as 1.2.0 counted, without its vector indexes, so
 /// the backup of a table 1.2.0 created restores.
 #[test]

@@ -27,11 +27,39 @@
 /// the server: its crate turns on serde_json's `preserve_order` feature.
 pub fn hash_map_order<K: AsRef<str>, V>(members: impl IntoIterator<Item = (K, V)>) -> Vec<(K, V)> {
     let mut members: Vec<(K, V)> = members.into_iter().collect();
-    // `size / 0.75` rounded up, in whole numbers.
-    let buckets = (members.len() * 4).div_ceil(3).next_power_of_two();
+    let buckets = presized_buckets(members.len());
     // The sort is stable, so the keys of one bucket keep their order.
     members.sort_by_cached_key(|(key, _)| bucket(key.as_ref(), buckets));
     members
+}
+
+/// The names in the iteration order of a Java `HashSet` that has `buckets`
+/// buckets at first, a power of two, given in the order they are added. A
+/// name added again keeps its first place. The table doubles while it holds
+/// more than three quarters of its buckets, so it ends with the larger of
+/// `buckets` and the table [`hash_map_order`] sizes for the names.
+///
+/// shortcut: Java also doubles the table, or makes a tree of a bucket, when
+/// one bucket holds 9 names. The order here does not follow that: it needs 9
+/// names that share the low bits of their hash.
+pub fn hash_set_order<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    buckets: usize,
+) -> Vec<&'a str> {
+    let mut set: Vec<&str> = Vec::new();
+    for name in names {
+        if !set.contains(&name) {
+            set.push(name);
+        }
+    }
+    let buckets = presized_buckets(set.len()).max(buckets);
+    set.sort_by_cached_key(|name| bucket(name, buckets));
+    set
+}
+
+/// `size / 0.75` rounded up, in whole numbers, then the next power of two.
+fn presized_buckets(size: usize) -> usize {
+    (size * 4).div_ceil(3).next_power_of_two()
 }
 
 /// The bucket of `key` in a Java `HashMap` table of `buckets` buckets.

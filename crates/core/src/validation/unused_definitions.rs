@@ -4,6 +4,7 @@
 //! The `CreateTable` rule that a key uses every attribute definition.
 
 use crate::error::{DynamoDbError, ErrorMessageKey, error_message};
+use crate::map_order::hash_set_order;
 use crate::types::CreateTableInput;
 
 /// Refuse an attribute definition that no key uses. A key is a key of the
@@ -11,7 +12,10 @@ use crate::types::CreateTableInput;
 /// element of a vector index, `HASH` or `INLINE_FILTER`. A table with no index
 /// gets the `KeySchema` count text. A table with an index gets the service's
 /// text, which lists the definitions and the keys used (measured in us-east-1
-/// on 2026-12-17).
+/// on 2026-12-17). The service lists the definitions as a set sized for them,
+/// and the keys used as a set with 16 buckets at first, to which it adds the
+/// table's keys, then the LSI keys, then the GSI keys, then the
+/// `SearchSchema` elements.
 pub(super) fn validate_attribute_definitions_used(
     input: &CreateTableInput,
 ) -> Result<(), DynamoDbError> {
@@ -24,8 +28,8 @@ pub(super) fn validate_attribute_definitions_used(
     let used: Vec<&str> = input
         .key_schema
         .iter()
-        .chain(gsis.iter().flat_map(|g| &g.key_schema))
         .chain(lsis.iter().flat_map(|l| &l.key_schema))
+        .chain(gsis.iter().flat_map(|g| &g.key_schema))
         .map(|k| k.attribute_name.as_str())
         .chain(
             vectors
@@ -50,49 +54,14 @@ pub(super) fn validate_attribute_definitions_used(
     Err(DynamoDbError::ValidationException(format!(
         "One or more parameter values were invalid: Some AttributeDefinitions are not used. \
          AttributeDefinitions: [{}], keys used: [{}]",
-        java_hash_set_order(defined, input.attribute_definitions.len()).join(", "),
-        java_hash_set_order(used, 16).join(", ")
+        hash_set_order(defined, 1).join(", "),
+        hash_set_order(used, 16).join(", ")
     )))
-}
-
-/// `names` in the order a `java.util.HashSet<String>` made with
-/// `initial_capacity` lists them after it adds them in turn. The service
-/// lists the definitions of the text above as a set sized to their count, and
-/// the keys used as a set of the default size, 16 (measured on 2026-12-17).
-///
-/// shortcut: Java also resizes, or makes a tree of, a bucket of 9 names, and
-/// this order does not follow that. It needs 9 names that share the low bits
-/// of their hash.
-fn java_hash_set_order<'a>(
-    names: impl IntoIterator<Item = &'a str>,
-    initial_capacity: usize,
-) -> Vec<&'a str> {
-    let mut set: Vec<&str> = Vec::new();
-    for name in names {
-        if !set.contains(&name) {
-            set.push(name);
-        }
-    }
-    // The table has a power of two buckets, and doubles when the set holds
-    // more than three quarters of that.
-    let mut buckets = initial_capacity.max(1).next_power_of_two();
-    while set.len() > buckets * 3 / 4 {
-        buckets *= 2;
-    }
-    // `String.hashCode`, spread as `HashMap.hash` spreads it. The stable sort
-    // keeps the order in which the names of one bucket were added.
-    set.sort_by_key(|name| {
-        let hash = name.encode_utf16().fold(0u32, |h, unit| {
-            h.wrapping_mul(31).wrapping_add(u32::from(unit))
-        });
-        (hash ^ (hash >> 16)) as usize & (buckets - 1)
-    });
-    set
 }
 
 #[cfg(test)]
 mod tests {
-    use super::java_hash_set_order;
+    use crate::map_order::hash_set_order;
 
     /// Each row: the definitions in request order, the keys used in the order
     /// the rule adds them, and the two lists of the service's text.
@@ -138,8 +107,8 @@ mod tests {
             (&["pk", "g", "spare"], &["pk", "g"], "pk, g, spare", "g, pk"),
         ];
         for (defs, keys, want_defs, want_keys) in rows {
-            let got_defs = java_hash_set_order(defs.iter().copied(), defs.len()).join(", ");
-            let got_keys = java_hash_set_order(keys.iter().copied(), 16).join(", ");
+            let got_defs = hash_set_order(defs.iter().copied(), 1).join(", ");
+            let got_keys = hash_set_order(keys.iter().copied(), 16).join(", ");
             assert_eq!(
                 (got_defs.as_str(), got_keys.as_str()),
                 (want_defs, want_keys),

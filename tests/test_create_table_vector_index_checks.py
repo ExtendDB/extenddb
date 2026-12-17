@@ -8,10 +8,11 @@ order beside the other CreateTable checks.
 Each row is a CreateTable request that Amazon DynamoDB refused in us-east-1
 on 17 Dec 2026, twice, with the same answer both times. No row creates a
 table. The budget counts the ``NonKeyAttributes`` of each global and local
-secondary index, and for each vector index the names of its
-``NonKeyAttributes``, its vector attribute and its ``INLINE_FILTER``
-elements, each name once. The unused definition text lists both sets in the
-order the service lists them.
+secondary index, and for each vector index that projects ``INCLUDE`` or
+``KEYS_ONLY`` the names of its ``NonKeyAttributes``, its vector attribute
+and its ``INLINE_FILTER`` elements, each name once. A vector index that
+projects ``ALL`` adds nothing. The unused definition text lists both sets in
+the order the service lists them.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ LSI_RANGE = (
     PREFIX + "Table KeySchema does not have a range key, which is required when specifying "
     "a LocalSecondaryIndex"
 )
+STREAM_VIEW = PREFIX + "Table is being created with a stream enabled, UpdateViewType is required"
 
 
 def unused(defs: str, keys: str) -> str:
@@ -143,6 +145,9 @@ SIX_GSIS = [gsi(f"idx{i}", "gsi", inc(names(f"x{i}-", 17))) for i in range(6)]
 GSIS_21 = [gsi(f"gix{i:02d}", "g") for i in range(21)]
 TIER_FILTER = [("tier", "INLINE_FILTER")]
 DIFFERENT_DIMENSIONS = [vi("vix0", "emb"), vi("vix1", "emb", dims=8)]
+# Five GSIs that project 96 names (20, 20, 20, 20 and 16).
+GSIS_96 = [gsi(f"idx{i}", "gsi", inc(names(f"g{i}-", n))) for i, n in enumerate([20, 20, 20, 20, 16])]
+ALL = {"ProjectionType": "ALL"}
 
 ROWS = [
     # An empty list, an unused definition and the budget.
@@ -207,6 +212,20 @@ ROWS = [
         body([PK, ad("sk"), ad("x"), ad("spare")], KeySchema=PK_SK, GlobalSecondaryIndexes=[gsi("gix", "x")]),
         unused("sk, x, pk, spare", "sk, x, pk"),
     ),
+    # The keys used list an LSI key before a GSI key in one bucket: "Aa" and
+    # "BB" have one Java hash, "q" and "a" share a bucket of 16.
+    (
+        "unused-lsi-key-before-gsi-key",
+        body([PK, ad("sk"), ad("Aa"), ad("BB"), ad("spare")], KeySchema=PK_SK, LocalSecondaryIndexes=[lsi("Aa")],
+             GlobalSecondaryIndexes=[gsi("gix", "BB")], VectorIndexes=[vi("vix", "emb")]),
+        unused("sk, Aa, BB, pk, spare", "Aa, BB, sk, pk"),
+    ),
+    (
+        "unused-lsi-key-before-gsi-key-shared-bucket",
+        body([PK, ad("sk"), ad("a"), ad("q"), ad("spare")], KeySchema=PK_SK, LocalSecondaryIndexes=[lsi("q")],
+             GlobalSecondaryIndexes=[gsi("gix", "a")], VectorIndexes=[vi("vix", "emb")]),
+        unused("sk, a, q, pk, spare", "q, a, sk, pk"),
+    ),
     # A table with a GSI or an LSI and no vector index gets the same text.
     (
         "unused-gsi-table",
@@ -254,6 +273,20 @@ ROWS = [
             GlobalSecondaryIndexes=[gsi("idx", "gsi", inc(["g0", "g1"]))],
         ),
         budget(102),
+    ),
+    # A vector index that projects ALL adds nothing: with 96 GSI names the
+    # budget passes and the stream rule after it answers.
+    (
+        "budget-all-projection-adds-nothing",
+        body([PK, ad("gsi")], GlobalSecondaryIndexes=GSIS_96, StreamSpecification=STREAM_FAULT,
+             VectorIndexes=[vi(f"vectors-{p}", f"emb{p}", proj=ALL) for p in range(5)]),
+        STREAM_VIEW,
+    ),
+    (
+        "budget-all-projection-with-inline-filter",
+        body([PK, ad("gsi"), ad("tier")], GlobalSecondaryIndexes=GSIS_96, StreamSpecification=STREAM_FAULT,
+             VectorIndexes=[vi(f"vectors-{p}", f"emb{p}", proj=ALL, ss=TIER_FILTER) for p in range(5)]),
+        STREAM_VIEW,
     ),
     # An empty list beside another fault.
     ("empty-beside-empty-gsis", body([PK], VectorIndexes=[], GlobalSecondaryIndexes=[]),
