@@ -3,6 +3,7 @@
 
 //! `BatchWriteItem` operation handler.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,8 +14,9 @@ use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::params::check_parameter_types;
 use extenddb_core::types::{
-    BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
-    TableKeyInfo, WriteRequest, extract_key, is_base64_refusal, item_size_bytes,
+    BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, MULTI_ATTRIBUTE_VALUE,
+    ReturnItemCollectionMetrics, TableKeyInfo, WriteRequest, extract_key, is_base64_refusal,
+    item_size_bytes,
 };
 use extenddb_core::validation::{
     AttributeNameRequestForm, IndexKeyRef, validate_attribute_name_sizes, validate_batch_item_keys,
@@ -42,40 +44,55 @@ use crate::{DispatchMetrics, DispatchResult};
 ///
 /// Returns `DynamoDbError` for the first check that fails.
 pub(crate) fn check_request(
-    body: Value,
+    body: Cow<'_, Value>,
     limits: &LimitsConfig,
 ) -> Result<BatchWriteItemInput, DynamoDbError> {
+    // The table and request counts: RequestItems not empty, at most 25
+    // tables, at most 25 requests per table, at least one request per table,
+    // and the total, which comes last, below. The server runs them before
+    // authorization.
+    let (bounds, total) = request_limits::raw_checks("BatchWriteItem", &body);
     // The service reads a B value or a BS member of this operation only with
     // its padding, in a PutRequest item and in a DeleteRequest key. Every
     // other operation reads the padding left out or cut short (measured
     // 2026-11-22), and so does the deserializer, so the items and keys are
-    // checked with the decoder that requires the padding first. A batch over
-    // the total gets the count instead, wherever the value sits: the service
-    // answered the count to `{"B": "YQ"}` sent as written in the first and in
-    // the last request of a table, and the base64 texts to `!` and `YR==`
-    // (2026-12-17, each body twice). It now stores `YQ` in a batch within the
-    // total (#2312), which this check still refuses.
-    let total = request_limits::raw_counts("BatchWriteItem", &body).map_or(Ok(()), |tables| {
-        request_limits::check_batch_total("BatchWriteItem", tables.iter().filter_map(|t| t.1))
-    });
+    // checked with the decoder that requires the padding first. The service
+    // now stores `YQ` in a batch within the total (#2312), which this check
+    // still refuses.
+    let padding = padding_refusal(&body["RequestItems"]);
     if total.is_ok()
-        && let Some(text) = padding_refusal(&body["RequestItems"])
+        && let Some(text) = &padding
     {
-        return Err(crate::serialization_exception(text));
+        return Err(crate::serialization_exception(text.clone()));
     }
-    let input: BatchWriteItemInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
-
-    // Validate the table and request counts: RequestItems not empty, at most
-    // 25 tables, at most 25 requests per table, at least one request per
-    // table. The server runs the same checks before authorization. The total
-    // comes last, below.
-    let counts: Vec<(&str, Option<usize>)> = input
-        .request_items
-        .iter()
-        .map(|(table_name, reqs)| (table_name.as_str(), Some(reqs.len())))
-        .collect();
-    request_limits::check_batch_counts("BatchWriteItem", &counts)?;
+    let reads_binary = total.is_err()
+        && request_limits::reads_first_refused_binary(written_values(&body["RequestItems"]));
+    // Over the total, measured 2026-12-17 on bodies sent as written, each
+    // twice: a text the decoder refuses that the service reads (`_w==`, see
+    // `request_limits::reads_first_refused_binary`) gets the count, and so
+    // does `YQ` with no other fault. `YQ` and then a value of another type,
+    // two type descriptors or an `SS` member of another type get the padding
+    // text. Two type descriptors alone get the count, as before this check
+    // moved: the service answers the count for them past the limit in its
+    // table order and their text ahead of it (#2406).
+    let input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| {
+        let Err(count) = &total else {
+            return fault;
+        };
+        match fault {
+            DynamoDbError::SerializationException(text) if text.is_empty() && reads_binary => {
+                request_limits::counted(&bounds, count)
+            }
+            _ if padding.is_some() => {
+                crate::serialization_exception(padding.clone().unwrap_or_default())
+            }
+            DynamoDbError::ValidationException(text) if text.contains(MULTI_ATTRIBUTE_VALUE) => {
+                request_limits::counted(&bounds, count)
+            }
+            fault => fault,
+        }
+    })?;
+    bounds?;
 
     // A key of a bad length comes ahead of a WriteRequest that holds no
     // request, an attribute name over the size limit and a number the service
@@ -140,7 +157,7 @@ pub async fn handle_batch_write_item(
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     let started = web_time::Instant::now();
-    let input = check_request(body, &ctx.limits)?;
+    let input = check_request(Cow::Owned(body), &ctx.limits)?;
 
     // Read every table's key info before anything is written. A lookup that
     // failed is reported where `check_batch` reaches its table, so the first

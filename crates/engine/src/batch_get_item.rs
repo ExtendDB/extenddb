@@ -3,6 +3,7 @@
 
 //! `BatchGetItem` operation handler.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
@@ -35,22 +36,36 @@ type TableProjections = HashMap<String, (Option<Projection>, Vec<String>)>;
 ///
 /// Returns `DynamoDbError` for the first check that fails.
 pub(crate) fn check_request(
-    body: Value,
+    body: Cow<'_, Value>,
     limits: &LimitsConfig,
 ) -> Result<(BatchGetItemInput, TableProjections), DynamoDbError> {
+    // The table and key counts: RequestItems not empty, at most 100 tables,
+    // at most 100 keys per table, at least one key per table, and the total,
+    // which comes last, below. The server runs them before authorization.
+    let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body);
+    // Over the total, a key text that the service reads and the decoder
+    // refuses gets the count (see `request_limits::reads_first_refused_binary`).
+    let reads_binary = total.is_err()
+        && request_limits::reads_first_refused_binary(
+            body["RequestItems"]
+                .as_object()
+                .into_iter()
+                .flat_map(serde_json::Map::values)
+                .filter_map(|table| table["Keys"].as_array())
+                .flatten()
+                .filter_map(Value::as_object)
+                .flat_map(serde_json::Map::values),
+        );
     let input: BatchGetItemInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
-
-    // Validate the table and key counts: RequestItems not empty, at most 100
-    // tables, at most 100 keys per table, at least one key per table. The
-    // server runs the same checks before authorization. The total comes last,
-    // below.
-    let counts: Vec<(&str, Option<usize>)> = input
-        .request_items
-        .iter()
-        .map(|(table_name, ka)| (table_name.as_str(), Some(ka.keys.len())))
-        .collect();
-    request_limits::check_batch_counts("BatchGetItem", &counts)?;
+        request_limits::read(body).map_err(|fault| match (&fault, &total) {
+            (DynamoDbError::SerializationException(text), Err(count))
+                if text.is_empty() && reads_binary =>
+            {
+                request_limits::counted(&bounds, count)
+            }
+            _ => fault,
+        })?;
+    bounds?;
 
     // Reject mixing expression and non-expression parameters anywhere in the
     // request. The check is request-wide: ProjectionExpression on one table and
@@ -165,10 +180,7 @@ pub(crate) fn check_request(
         limits,
     )?;
 
-    request_limits::check_batch_total(
-        "BatchGetItem",
-        input.request_items.values().map(|ka| ka.keys.len()),
-    )?;
+    total?;
     Ok((input, table_projections))
 }
 
@@ -185,7 +197,7 @@ pub async fn handle_batch_get_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let (input, table_projections) = check_request(body, &ctx.limits)?;
+    let (input, table_projections) = check_request(Cow::Owned(body), &ctx.limits)?;
 
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
     let mut total_rcu: f64 = 0.0;

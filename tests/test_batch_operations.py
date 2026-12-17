@@ -737,6 +737,8 @@ _TWO_TYPES = _invalid(
     "Supplied AttributeValue has more than one datatypes set, must contain exactly one "
     "of the supported datatypes"
 )
+_PADDING = ("SerializationException",
+            "Base64 encoded length is expected a multiple of 4 bytes but found: 2")
 
 
 def _value_put(**values) -> dict:
@@ -753,17 +755,18 @@ def _row(name, operation, first, second, answer, absent=False, raw=False, **extr
 # Every row but the two at the bound holds 101 keys or 26 write requests
 # across two tables, each table under its own bound. The service answers
 # each check of the request body ahead of the total, and the total ahead of
-# a missing table and a key that does not match the schema. A BatchWriteItem
-# sent as written with a B value without its padding (the raw rows) gets the
-# total, in the first and in the last request of a table, and a B value that
-# does not decode gets its base64 text ahead of the total. The service reads
+# a missing table and a key that does not match the schema. The raw rows go
+# out as written. A B value without its padding gets the count when the body
+# holds no other fault, and the padding text when it does. A B value that the
+# service reads and ExtendDB does not (#1307, #2414), such as _w==, gets the
+# count, and one that does not decode gets its base64 text. The service reads
 # a value with two type descriptors one request at a time while it counts
-# them, in a table order of its own, and a fault past the limit in that walk
-# gets the count. That row puts the fault first in a table, which is within
-# the limit whichever table the service reads first. A BatchGetItem key with
-# a number the service cannot read got the number text or the count from one
-# set of table names to the next, so no row pins it. Measured in us-east-1 on
-# 2026-12-09 and 2026-12-17, each body twice.
+# them, in a table order of its own, and gives the count for one past the
+# limit in that walk and its text otherwise (#2406). ExtendDB gives the count,
+# so no row pins it. A BatchGetItem key with a number the service cannot read
+# got the number text or the count from one set of table names to the next,
+# so no row pins it either. Measured in us-east-1 on 2026-12-09 and
+# 2026-12-17, each body twice.
 _TOTAL_ORDER_ROWS = [
     _row("get_projection_syntax", "BatchGetItem",
          {"Keys": _s_keys(51), "ProjectionExpression": "a,,b"}, {"Keys": _n_keys(50)}, _SYNTAX),
@@ -847,8 +850,23 @@ _TOTAL_ORDER_ROWS = [
          _s_puts(12) + [_value_put(b={"B": "YR=="})], _n_puts(13),
          ("SerializationException", "Invalid last non-pad Base64 character dectected"),
          raw=True),
-    _row("write_two_type_descriptors", "BatchWriteItem",
-         [_value_put(v={"S": "a", "N": "1"})] + _s_puts(12), _n_puts(13), _TWO_TYPES),
+    _row("write_binary_url_safe", "BatchWriteItem",
+         _s_puts(12) + [_value_put(b={"B": "_w=="})], _n_puts(13), _WRITE_COUNT, raw=True),
+    _row("get_key_binary_url_safe", "BatchGetItem",
+         {"Keys": _s_keys(50) + [{"pk": {"B": "_w=="}}]}, {"Keys": _n_keys(50)}, _GET_COUNT,
+         raw=True),
+    _row("write_binary_without_padding_then_number_for_string", "BatchWriteItem",
+         _s_puts(12) + [_value_put(b={"B": "YQ"}, v={"S": 1})], _n_puts(13), _PADDING, raw=True),
+    _row("write_binary_without_padding_then_number_for_string_next_put", "BatchWriteItem",
+         _s_puts(11) + [_value_put(b={"B": "YQ"}),
+                        {"PutRequest": {"Item": {"pk": {"S": "bw-w"}, "v": {"S": 1}}}}],
+         _n_puts(13), _PADDING, raw=True),
+    _row("write_binary_without_padding_then_two_type_descriptors", "BatchWriteItem",
+         _s_puts(12) + [_value_put(b={"B": "YQ"}, v={"S": "a", "N": "1"})], _n_puts(13),
+         _PADDING, raw=True),
+    _row("write_binary_without_padding_then_set_member_of_another_type", "BatchWriteItem",
+         _s_puts(12) + [_value_put(b={"B": "YQ"}, v={"SS": [1]})], _n_puts(13), _PADDING,
+         raw=True),
 ]
 
 

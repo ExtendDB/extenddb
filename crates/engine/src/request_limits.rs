@@ -18,31 +18,31 @@
 //! `TransactWriteItems` item before the handler's one-operation rule rejects an
 //! item with several, so a transaction reads at most 400 tables (100 items, four
 //! sub-operations each) and evaluates at most 400 targets. Both paths run
-//! [`check_batch_counts`] and
+//! [`check_batch_counts`] on the raw body ([`raw_checks`]) and
 //! [`check_transact_count`], so they apply the checks in one order and return
-//! the same text, with one exception. A `BatchGetItem` refusal that names two
-//! or more tables names them in the order its caller lists them. The server
-//! lists the keys of the raw JSON object, and the handler the keys of a
-//! `HashMap`, so the two paths can name the same tables in another order.
+//! the same text.
 //!
 //! The total count of a batch comes after every check of the body and ahead
 //! of every check that reads a table: the service answers a type or enum
 //! fault, a projection or name fault, the expression mix, a key listed twice
 //! in a `BatchGetItem` table, a number it cannot read and an empty set ahead
 //! of it, and the count ahead of a missing table and a key that does not
-//! match the schema (measured 2026-12-09 and 2026-12-17). An empty set in the
-//! last request of the third of three tables got the count on one of four
-//! sends (2026-12-17). So
+//! match the schema (measured 2026-12-09 and 2026-12-17). So
 //! [`check_batch_total`] is the last of the handler's request checks
 //! (`check_request` of each batch handler), and for a body over the total
 //! the server runs those checks before authorization. The service reads a
-//! number, and two type descriptors in a `BatchWriteItem` value, while it
-//! counts, in a table order of its own, and answers the count for such a
-//! fault past the limit in that order. Here the fault gets its own text
-//! wherever it sits.
+//! number, an empty set and two type descriptors in a `BatchWriteItem` value
+//! while it counts, in a table order of its own, and answers the count for
+//! such a fault past the limit in that order (#2406). Here a number and an
+//! empty set get their own text wherever they sit, and two type descriptors
+//! in a `BatchWriteItem` get the count, as before this check moved.
+
+use std::borrow::Cow;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
+use extenddb_core::types::{check_binaries, decode_base64};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 /// Maximum number of keys across all tables in one `BatchGetItem` request,
@@ -290,17 +290,17 @@ pub fn check_request_item_counts(
             }
         }
         "BatchGetItem" | "BatchWriteItem" => {
-            if let Some(tables) = raw_counts(operation, body) {
-                check_batch_counts(operation, &tables)?;
-                if let Err(count) = check_batch_total(operation, tables.iter().filter_map(|t| t.1))
-                {
-                    let checked = if operation == "BatchGetItem" {
-                        crate::batch_get_item::check_request(body.clone(), limits).map(drop)
-                    } else {
-                        crate::batch_write_item::check_request(body.clone(), limits).map(drop)
-                    };
-                    return Err(checked.err().unwrap_or(count));
-                }
+            let (bounds, total) = raw_checks(operation, body);
+            bounds?;
+            if let Err(count) = total {
+                // The body is read in place, so no second copy of it is made
+                // before authorization.
+                let checked = if operation == "BatchGetItem" {
+                    crate::batch_get_item::check_request(Cow::Borrowed(body), limits).map(drop)
+                } else {
+                    crate::batch_write_item::check_request(Cow::Borrowed(body), limits).map(drop)
+                };
+                return Err(checked.err().unwrap_or(count));
             }
         }
         _ => {}
@@ -308,29 +308,64 @@ pub fn check_request_item_counts(
     Ok(())
 }
 
-/// Each entry of the `RequestItems` of a raw batch `body`, with the length
-/// of its `Keys` (`BatchGetItem`) or of its list (`BatchWriteItem`), or `None`
-/// when that is not an array. `None` when `RequestItems` is not an object.
-pub(crate) fn raw_counts<'a>(
+/// [`check_batch_counts`] and [`check_batch_total`] of a raw batch `body`,
+/// each on its own: the count of an entry of `RequestItems` is the length of
+/// its `Keys` (`BatchGetItem`) or of its list (`BatchWriteItem`), or `None`
+/// when that is not an array. Both pass when `RequestItems` is not an object.
+pub(crate) fn raw_checks(
     operation: &str,
-    body: &'a Value,
-) -> Option<Vec<(&'a str, Option<usize>)>> {
-    let map = body.get("RequestItems")?.as_object()?;
-    Some(
-        map.iter()
-            .map(|(table_name, entry)| {
-                let items = if operation == "BatchGetItem" {
-                    entry.get("Keys")
-                } else {
-                    Some(entry)
-                };
-                (
-                    table_name.as_str(),
-                    items.and_then(Value::as_array).map(Vec::len),
-                )
-            })
-            .collect(),
-    )
+    body: &Value,
+) -> (Result<(), DynamoDbError>, Result<(), DynamoDbError>) {
+    let Some(map) = body.get("RequestItems").and_then(Value::as_object) else {
+        return (Ok(()), Ok(()));
+    };
+    let tables: Vec<(&str, Option<usize>)> = map
+        .iter()
+        .map(|(table_name, entry)| {
+            let items = if operation == "BatchGetItem" {
+                entry.get("Keys")
+            } else {
+                Some(entry)
+            };
+            (
+                table_name.as_str(),
+                items.and_then(Value::as_array).map(Vec::len),
+            )
+        })
+        .collect();
+    let total = check_batch_total(operation, tables.iter().filter_map(|t| t.1));
+    (check_batch_counts(operation, &tables), total)
+}
+
+/// The refusal of a batch over its total `count`: the bounds of
+/// [`raw_checks`] when they fail, else the count.
+pub(crate) fn counted(bounds: &Result<(), DynamoDbError>, count: &DynamoDbError) -> DynamoDbError {
+    bounds.clone().err().unwrap_or_else(|| count.clone())
+}
+
+/// `body` read as `T`: an owned body is moved into it, and a borrowed one is
+/// read in place.
+pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, DynamoDbError> {
+    match body {
+        Cow::Owned(body) => serde_json::from_value(body),
+        Cow::Borrowed(body) => T::deserialize(body),
+    }
+    .map_err(crate::deserialize_error)
+}
+
+/// Whether the first `B` text or `BS` member of `values` that the decoder
+/// refuses is one that the service reads in a batch over its total count:
+/// a text that the decoder refuses with no message, other than `==` (#1307,
+/// #2414). Over the total the service answered the count to `_w==`, `-w==`,
+/// `Y.Q=` and `Y=Q=` in an item, a key and a `BS` member, and no message to
+/// `==` (2026-12-17).
+pub(crate) fn reads_first_refused_binary<'a>(values: impl IntoIterator<Item = &'a Value>) -> bool {
+    values.into_iter().find_map(|value| {
+        check_binaries(value, |text| {
+            decode_base64(text).map_err(|e| e.is_empty() && text != "==")
+        })
+        .err()
+    }) == Some(true)
 }
 
 #[cfg(test)]
@@ -448,6 +483,33 @@ mod tests {
             message(check("BatchWriteItem", &body)).starts_with(
                 "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity'"
             )
+        );
+        // Two type descriptors, in the first request of a table too, keep the
+        // count (see the module docs).
+        let mut body = bwi(&[("t-a", 13), ("t-b", 13)]);
+        body["RequestItems"]["t-a"][0]["PutRequest"]["Item"]["v"] = json!({"S": "a", "N": "1"});
+        assert_eq!(
+            message(check("BatchWriteItem", &body)),
+            "Too many items requested for the BatchWriteItem call"
+        );
+    }
+
+    #[test]
+    fn each_handler_checks_the_total() {
+        // A dev-mode build and the WebAssembly build run no check before the
+        // handler, so the handler's own total is the only one there.
+        let limits = LimitsConfig::default();
+        let body = bgi(&[("t-a", 60), ("t-b", 41)]);
+        let get = crate::batch_get_item::check_request(Cow::Owned(body), &limits);
+        assert_eq!(
+            message(get.map(drop)),
+            "Too many items requested for the BatchGetItem call"
+        );
+        let body = bwi(&[("t-a", 13), ("t-b", 13)]);
+        let write = crate::batch_write_item::check_request(Cow::Owned(body), &limits);
+        assert_eq!(
+            message(write.map(drop)),
+            "Too many items requested for the BatchWriteItem call"
         );
     }
 
