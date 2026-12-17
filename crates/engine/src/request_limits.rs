@@ -406,8 +406,14 @@ mod tests {
         found.one_of(Some(&json!("BOGUS")), "returnValues", &["NONE"]);
         assert_eq!(found.0.len(), MAX_PARTS);
         let m = message(found.into_result());
-        assert!(m.starts_with("10 validation errors detected: Value 'BOGUS' at 'e0' "), "{m}");
-        assert!(m.ends_with("Value 'BOGUS' at 'e9' failed to satisfy constraint: c"), "{m}");
+        assert!(
+            m.starts_with("10 validation errors detected: Value 'BOGUS' at 'e0' "),
+            "{m}"
+        );
+        assert!(
+            m.ends_with("Value 'BOGUS' at 'e9' failed to satisfy constraint: c"),
+            "{m}"
+        );
     }
 
     #[test]
