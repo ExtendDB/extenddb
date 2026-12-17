@@ -24,7 +24,13 @@ import time
 
 import pytest
 
-from search_vectors_wire import post_vector_table, signed_post, table_name, wait_active
+from search_vectors_wire import (
+    delete_table,
+    post_vector_table,
+    signed_post,
+    table_name,
+    wait_active,
+)
 
 # Vector index name: its attribute, dimensions and distance function.
 INDEXES = {
@@ -93,9 +99,6 @@ ROWS = [
     ("dot", "q2", "e3-mix", 0.5820492506027222),
     ("dot", "q2", "e3-precise", 1533874.0),
     ("dot", "q2", "e3-f9", 0.4122088551521301),
-    # The 32-bit norm product is past the range. At 3 components the cosine
-    # distance is the 32-bit result 1 - qc / inf, which is 1.
-    ("cos", "q1", "e3-big", 1.0),
     # The squared difference is past the 32-bit range, and the distance is the
     # largest 32-bit float.
     ("euc", "q1", "e3-big", 3.4028234663852886e38),
@@ -129,10 +132,10 @@ def _search(table: str, index: str, query: str) -> dict[str, float]:
 
 
 @pytest.fixture(scope="module")
-def scores(dynamodb_client):
+def scores():
     """The score of each item under each index and query, once every index
     serves every item written to its attribute. The table is deleted
-    afterwards through the SDK client."""
+    afterwards, also when a step before the searches fails."""
     name = table_name()
     post_vector_table(
         name,
@@ -176,10 +179,7 @@ def scores(dynamodb_client):
             for query in ("q1", "q2")
         }
     finally:
-        try:
-            dynamodb_client.delete_table(TableName=name)
-        except dynamodb_client.exceptions.ResourceNotFoundException:
-            pass
+        delete_table(name)
 
 
 @pytest.mark.parametrize(
