@@ -262,7 +262,13 @@ impl CassandraEngine {
         let mut warm_read: Option<String> = None;
         if let Some(spec) = &input.warm_throughput {
             let merge = self
-                .merged_table_warm_throughput(account_id, &input.table_name, spec)
+                .merged_table_warm_throughput(
+                    account_id,
+                    &input.table_name,
+                    &table_id,
+                    spec,
+                    input.provisioned_throughput.as_ref(),
+                )
                 .await?;
             add_update!("warm_throughput", merge.merged.as_str());
             warm_read = merge.read;
@@ -690,14 +696,12 @@ impl CassandraEngine {
                 //   on-demand ceilings after this request read them.
                 // The loop retries only the last case, merged again over what
                 // that request wrote, the ceilings with the billing mode read
-                // again. With a stream change pending, the other two end the
-                // loop, and the code below answers them. Without one, the
-                // read of the ceilings ends it on a row that is gone or holds
-                // another `table_id`. The warm merge reads the record by name,
-                // so without ceilings the loop retries a table created again
-                // until MERGE_ATTEMPTS and then answers Internal. A stream
-                // change that finds its table and stream fields as it read
-                // them ran into one of those writes.
+                // again. The warm merge answers TableNotFound for the first
+                // case and the read of the ceilings finds it, so either ends
+                // the loop; with a stream change pending the second ends the
+                // loop too. The code below answers both. A stream change that
+                // finds its table and stream fields as it read them ran into
+                // one of those writes.
                 if warm_col.is_none() && on_demand_col.is_none() {
                     break Ok(false);
                 }
@@ -724,7 +728,13 @@ impl CassandraEngine {
                 }
                 if let (Some(col), Some(spec)) = (warm_col, input.warm_throughput.as_ref()) {
                     match self
-                        .merged_table_warm_throughput(account_id, &input.table_name, spec)
+                        .merged_table_warm_throughput(
+                            account_id,
+                            &input.table_name,
+                            table_id,
+                            spec,
+                            input.provisioned_throughput.as_ref(),
+                        )
                         .await
                     {
                         Ok(merge) => {

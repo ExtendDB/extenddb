@@ -10,7 +10,8 @@
 
 use bson::{Bson, Document, doc};
 use extenddb_core::types::{
-    UpdateTableInput, WarmThroughput, WarmThroughputRecord, epoch_seconds_now,
+    ProvisionedThroughput, UpdateTableInput, WarmThroughput, WarmThroughputRecord,
+    epoch_seconds_now,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::warm_throughput_record_for_create;
@@ -102,15 +103,17 @@ pub(crate) async fn merge_field(
     )))
 }
 
-/// `spec` merged over the `warm_throughput` field `current`.
+/// `spec` merged over the `warm_throughput` field `current`. `units` is the
+/// request's `ProvisionedThroughput` (see `WarmThroughputRecord::apply_update`).
 fn merged_warm_throughput(
     current: &Bson,
-    spec: &WarmThroughput,
+    (spec, units): (&WarmThroughput, Option<&ProvisionedThroughput>),
     (updating_until, now): (f64, f64),
 ) -> Result<Bson, StorageError> {
     let record = WarmThroughputRecord::apply_update(
         warm_record_from_bson(Some(current)),
         spec,
+        units,
         updating_until,
         now,
     );
@@ -159,7 +162,13 @@ impl MongoEngine {
                     .get("warm_throughput")
                     .cloned()
                     .unwrap_or(Bson::Null),
-                |current| merged_warm_throughput(current, spec, (updating_until, now)),
+                |current| {
+                    merged_warm_throughput(
+                        current,
+                        (spec, input.provisioned_throughput.as_ref()),
+                        (updating_until, now),
+                    )
+                },
                 || StorageError::TableNotFound(input.table_name.clone()),
             )
             .await?;
@@ -190,7 +199,7 @@ impl MongoEngine {
                     .get("warm_throughput")
                     .cloned()
                     .unwrap_or(Bson::Null),
-                |current| merged_warm_throughput(current, spec, (updating_until, now)),
+                |current| merged_warm_throughput(current, (spec, None), (updating_until, now)),
                 || StorageError::IndexNotFound(index_name.clone()),
             )
             .await?;
@@ -211,6 +220,7 @@ mod tests {
             previous_read_units_per_second: Some(12_000),
             previous_write_units_per_second: None,
             updating_until: 1.5,
+            capacity_change: false,
         };
         let doc = doc! { "warm_throughput": warm_record_bson(Some(&record)).expect("bson") };
         assert_eq!(warm_record_from_doc(&doc), Some(record));
