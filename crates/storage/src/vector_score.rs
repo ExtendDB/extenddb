@@ -5,10 +5,10 @@
 //!
 //! The service computes each score in single precision from the stored `f32`
 //! components and answers the `f32` result. A sum of products here adds its terms
-//! as the service does for the measured rows: fewer than 8 terms in double
-//! precision, rounded once to `f32`; 8 or more in sixteen `f32` lanes, term `i`
-//! fused into lane `i % 16` with one rounding, whose sums are then added in halves,
-//! 16 to 8 to 4 to 2 to 1.
+//! as the service does for the measured rows: fewer than 8 terms as `f32` products
+//! added in double precision, the sum rounded once to `f32`; 8 or more in sixteen
+//! `f32` lanes, term `i` added to lane `i % 16` with one rounding, whose sums are
+//! then added in halves, 16 to 8 to 4 to 2 to 1.
 //!
 //! Measured in us-east-1 on 2026-12-16 and 2026-12-17. The service does not always
 //! give one answer in the last place: between two identical searches, or on another
@@ -25,8 +25,13 @@ use extenddb_core::types::DistanceFunction;
 /// A Euclidean distance or a dot product beyond the `f32` range is answered as
 /// `f32::MAX` with its sign, as the service answers it (measured 2026-12-16: `1e19`
 /// against `-1e19` under Euclidean, `2e19` against `2e19` and `-2e19` under dot
-/// product). Without the bound the score is an infinity, which `serde_json` renders as
-/// `null` on a 200 response.
+/// product; 2026-12-17: `3.4e38` in one, two or every component of 1, 3, 4 and 8
+/// dimensions against queries of either sign). Without the bound the score is an
+/// infinity, which `serde_json` renders as `null` on a 200 response.
+///
+/// A dot product whose `f32` terms reach both infinities is NaN in single precision,
+/// and the service answered `-f32::MAX` for it (4 dimensions, 9 of 9 searches,
+/// 2026-12-17), so it ranks last.
 #[must_use]
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f64 {
@@ -40,14 +45,7 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
         .sqrt(),
         DistanceFunction::DotProduct => {
             let dot = sum_of_products(n, |i| (query[i], candidate[i]));
-            if dot.is_nan() {
-                // An overflow to both infinities. Not measured: no vector whose score
-                // can be NaN in the service is sent to it. The double-precision value
-                // is a number, so the client gets one.
-                dot_f64(query, candidate) as f32
-            } else {
-                dot
-            }
+            if dot.is_nan() { -f32::MAX } else { dot }
         }
     };
     f64::from(score.clamp(-f32::MAX, f32::MAX))
@@ -59,20 +57,30 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 /// `1.4127854108810425` in 8 of 8 searches; with the quotient in `f32` it is
 /// `1.412785291671753`.
 ///
-/// Where a squared norm is zero in `f32`, the service answered `1` when that
-/// vector's nonzero components all lie in its first `4 * (n / 4)` places, and
-/// otherwise `0` or `2` by the sign of the inner product: the `f32` quotient is an
-/// infinity, clamped. Measured 2026-12-17 at 3, 4, 5, 6, 8 and 16 dimensions with
-/// `1e-30` and `2e-30` components on either side; at 3, 5 and 6 dimensions some
-/// searches answered `1` where this gives `0` or `2`.
+/// At 1 dimension two vectors are parallel or opposite, and the service answered
+/// `0` or `2` (`[-1]` against `[-0.28353956]`: `0` in 8 of 8 searches, where the
+/// quotient above gives `7.745864394337332e-9`).
+///
+/// Where a squared norm is zero in `f32` and the other is finite, the service
+/// answered `1` when the zero one's nonzero components all lie in its first
+/// `4 * (n / 4)` places, and otherwise `0` or `2` by the sign of the inner product
+/// in double precision, `2` where it is zero. The sign is read before the inner
+/// product rounds to `f32`, where it can round to zero (`[1e-30, 0, 0]` against
+/// itself: `0`, and against `[-1e-30, 0, 0]`: `2`). Measured 2026-12-17 at 3, 4, 5,
+/// 6, 8 and 16 dimensions with `1e-30` and `2e-30` components on either side; at 3,
+/// 5 and 6 dimensions some searches answered `1` where this gives `0` or `2`. Next
+/// to an infinite squared norm the service answered the true distance
+/// (`[1e-30, 0, ...]` against `[3e19, 0, ...]` at 8 dimensions: `0` in 8 of 8).
 ///
 /// Below 4 dimensions, a squared norm that overflows `f32` next to a normal one
 /// answered `1`, the `f32` result `1 - qc / inf`, for either sign of the inner
 /// product (`[1]` and `[-1]` against `[3e19]`, `[1, 0, 0]` and `[-1, 0, 0]` against
 /// `[3e19, 0, 0]` and `[-3e19, 0, 0]`). At 4, 5 and 8 dimensions it answered the true
 /// distance, and so did `[3e-23, 0, 0]` against `[-3e19, 0, 0]`, whose query's squared
-/// norm is subnormal (`2` in 12 of 12 searches). Those inputs, and any other input
-/// whose squared norms are not both normal, take the double-precision cosine.
+/// norm is subnormal (`2` in 12 of 12 searches). Those inputs, an inner product past
+/// the `f32` range (not measured: `qc / inf` is then NaN in the service), and any
+/// other input whose squared norms are not both normal take the double-precision
+/// cosine.
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
@@ -80,18 +88,21 @@ fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let cc = sum_of_products(n, |i| (candidate[i], candidate[i]));
     let qc = sum_of_products(n, |i| (query[i], candidate[i]));
     if qq.is_normal() && cc.is_normal() {
+        if n == 1 {
+            return if qc > 0.0 { 0.0 } else { 2.0 };
+        }
         // Clamped because the quotient can exceed 1 for parallel vectors of different
         // lengths, which would report a NEGATIVE distance. Cosine distance has domain
         // [0, 2].
         let similarity = f64::from(qc) / (f64::from(qq) * f64::from(cc)).sqrt();
         return (1.0 - similarity.clamp(-1.0, 1.0)) as f32;
     }
-    if qq == 0.0 || cc == 0.0 {
+    if (qq == 0.0 && cc.is_finite()) || (cc == 0.0 && qq.is_finite()) {
         let zero = if qq == 0.0 { query } else { candidate };
-        if qc == 0.0 || zero[n - n % 4..n].iter().all(|x| *x == 0.0) {
+        if zero[n - n % 4..n].iter().all(|x| *x == 0.0) {
             return 1.0;
         }
-        return 1.0 - qc.signum();
+        return if dot_f64(query, candidate) > 0.0 { 0.0 } else { 2.0 };
     }
     let overflow = (qq.is_infinite() && cc.is_normal()) || (cc.is_infinite() && qq.is_normal());
     if n < 4 && overflow && qc.is_finite() {
@@ -113,26 +124,34 @@ fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
 }
 
 /// The sum of `x * y` over the `n` pairs that `term` gives, added as the service
-/// adds them: fewer than 8 in double precision, rounded once to `f32`; 8 or more in
-/// sixteen `f32` lanes, each term fused into lane `i % 16` with one rounding
-/// (`mul_add`), the lanes then added in halves.
+/// adds them: fewer than 8 as `f32` products added in double precision, the sum
+/// rounded once to `f32`; 8 or more in sixteen `f32` lanes, each term added to lane
+/// `i % 16` with one rounding, the lanes then added in halves.
 ///
 /// With 16777216 and seven `1`s the sum is `16777222`, where a serial `f32` sum
 /// gives `16777216` and the exact sum is `16777223` (issue #1952).
+///
+/// A lane step takes the product and the sum in double precision and rounds once to
+/// `f32`, which the default x86-64 target compiles inline (`f32::mul_add` is a call
+/// to `fmaf` there). The product of two `f32` values is exact in double precision,
+/// so the step differs from a fused multiply-add only where the double-precision sum
+/// rounds onto the midpoint of two `f32` values that the exact sum is not on: no sum
+/// of the 1,563 sums of 8 or more terms in the measured rows does.
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn sum_of_products(n: usize, term: impl Fn(usize) -> (f32, f32)) -> f32 {
     if n < 8 {
         return (0..n)
             .map(|i| {
                 let (x, y) = term(i);
-                f64::from(x) * f64::from(y)
+                f64::from(x * y)
             })
             .sum::<f64>() as f32;
     }
     let mut lanes = [0.0f32; 16];
     for i in 0..n {
         let (x, y) = term(i);
-        lanes[i % 16] = x.mul_add(y, lanes[i % 16]);
+        let lane = &mut lanes[i % 16];
+        *lane = (f64::from(x) * f64::from(y) + f64::from(*lane)) as f32;
     }
     let mut width = 8;
     while width > 0 {
@@ -240,7 +259,7 @@ mod tests {
     /// search of it. The rows of issue #1952 (measured 13, 14 and 20 Nov 2026 and again
     /// on 2026-12-16) and the rows of each sum path (2026-12-16) came back the same in
     /// six searches; the bounds at the edge of the `f32` range (2026-12-16) and the
-    /// cosine rows of 2026-12-17 in each of two to twelve. `16777217` and
+    /// rows of 2026-12-17 in each of two to twelve. `16777217` and
     /// `1.000000059604644775390625`, as the issue writes them, narrow to `16777216`
     /// and `1` when they are stored.
     const MEASURED: &[(DistanceFunction, &[f32], &[f32], f64)] = &[
@@ -279,20 +298,15 @@ mod tests {
         (DotProduct, &[1.0; 16], &big_at::<16>(0), 16_777_230.0),
         // Sixteen lanes, not eight.
         (DotProduct, &[1.0; 32], &big_at::<32>(0), 16_777_246.0),
-        // Seven terms take the double-precision sum.
+        // Seven terms: their `f32` products added in double precision.
         (DotProduct, &[1.0; 7], &big_at::<7>(2), 16_777_222.0),
-        // Three terms: a double-precision sum, rounded once.
+        // Four terms: the products rounded to `f32` first. With exact products, and in
+        // sixteen `f32` lanes, the sum is `0.09300269186496735`.
         (
             DotProduct,
-            &[0.848_180_7, 0.091_426_01, 0.034_545_07],
-            &[1.471_196, -0.415_586_74, -24.483_309],
-            0.364_067_018_032_074,
-        ),
-        (
-            Euclidean,
-            &[1.0, 0.0, 0.0],
-            &[0.048_929_024, -0.212_856_44, 19.734_388],
-            19.758_440_017_700_195,
+            &[0.059_621_807, 0.018_891_58, -0.061_204_39, -0.582_412_5],
+            &[0.280_346_18, -0.065_573_37, -0.022_561_12, -0.130_742_21],
+            0.093_002_699_315_547_94,
         ),
         (
             Cosine,
@@ -366,6 +380,11 @@ mod tests {
             &[-2e19, 0.0, 0.0, 0.0],
             -MAX,
         ),
+        // The sums of a cosine take the products rounded to `f32` too: with exact
+        // products this is `0.1293979287147522`.
+        (Cosine, &[1.0, 2.0], &[-0.027_274_178, 0.537_236_2], 0.129_397_884_011_268_62),
+        // At 1 dimension, `0` or `2`: the quotient gives `7.745864394337332e-9`.
+        (Cosine, &[-1.0], &[-0.283_539_56], 0.0),
         // Below 4 dimensions, a squared norm past the `f32` range next to a normal one
         // gives `1` whatever the sign of the inner product.
         (Cosine, &[1.0], &[3e19], 1.0),
@@ -411,6 +430,23 @@ mod tests {
         (Cosine, &[1.0, 0.5, 0.25, 1.0, 0.5], &[2e-30; 5], 0.0),
         (Cosine, &[-1.0, -0.5, -0.25, -1.0, -0.5], &[2e-30; 5], 2.0),
         (Cosine, &[1.0, 0.5, 0.25], &[2e-30, 0.0, 0.0], 0.0),
+        // The zero one is the query: the item's last two places are not zero.
+        (
+            Cosine,
+            &[1e-30, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &[0.25, -0.75, 0.625, 0.125, -0.375, 0.5],
+            1.0,
+        ),
+        // The inner product rounds to zero in `f32`; its sign before rounding decides.
+        (Cosine, &[1e-30, 0.0, 0.0], &[1e-30, 0.0, 0.0], 0.0),
+        (Cosine, &[1e-30, 0.0, 0.0], &[-1e-30, 0.0, 0.0], 2.0),
+        // A zero squared norm next to an infinite one: the true distance.
+        (
+            Cosine,
+            &[1e-30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &[3e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            0.0,
+        ),
     ];
 
     /// Measured rows whose vectors are written as text: function, query, item, score.
@@ -469,14 +505,29 @@ mod tests {
         );
     }
 
-    /// Two lanes overflow to `+inf` and `-inf`, and their sum is NaN. The score is
-    /// the double-precision value. Not measured: no vector whose score can be NaN in
-    /// the service is sent to it.
+    /// Two terms overflow to `+inf` and `-inf`, and their sum is NaN in `f32`. The
+    /// service answered `-f32::MAX` for such a sum at 4 dimensions (9 of 9 searches,
+    /// 2026-12-17), where the double-precision sum is past `+f32::MAX`; these vectors
+    /// are not sent to it.
     #[test]
-    fn a_dot_product_whose_lanes_overflow_both_ways_is_a_number() {
-        let query = [2e19, 2e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let candidate = [2e19, -2e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        assert!(score(DotProduct, &query, &candidate).is_finite());
+    fn a_dot_product_whose_terms_overflow_both_ways_ranks_last() {
+        for (query, candidate) in [
+            (&[3e19, 2e19, 0.0, 0.0][..], &[3e19, -2e19, 0.0, 0.0][..]),
+            (
+                &[3e19, 2e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0][..],
+                &[3e19, -2e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0][..],
+            ),
+        ] {
+            assert_eq!(score(DotProduct, query, candidate), -MAX, "{query:?}");
+        }
+    }
+
+    /// An inner product past the `f32` range next to an overflowed squared norm takes
+    /// the double-precision cosine, not the rule below 4 dimensions. Not measured:
+    /// `qc / inf` is then NaN in the service, so these vectors are not sent to it.
+    #[test]
+    fn an_overflowed_inner_product_takes_the_double_precision_cosine() {
+        assert_eq!(score(Cosine, &[2.0], &[3.4e38]), 0.0);
     }
 
     /// The norm is finite for every valid input and zero only for a zero vector:
