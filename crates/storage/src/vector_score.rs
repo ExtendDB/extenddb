@@ -546,6 +546,14 @@ mod tests {
         assert_eq!(score(Cosine, &[2.0], &[3.4e38]), 0.0);
     }
 
+    /// Where the inner product is exactly zero next to a zero squared norm, the
+    /// service answered `2` at 3 dimensions (2026-12-17). These vectors are `0 / 0` in
+    /// `f32`, so they are not sent to it.
+    #[test]
+    fn a_zero_inner_product_next_to_a_zero_squared_norm_answers_2() {
+        assert_eq!(score(Cosine, &[1e-30, 0.0, 0.0], &[0.0, 1e-30, 0.0]), 2.0);
+    }
+
     /// The norm is finite for every valid input and zero only for a zero vector:
     /// the smallest positive subnormal is the worst case for underflow and the
     /// dimension cap at `f32::MAX` the worst case for overflow.
