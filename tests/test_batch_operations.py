@@ -777,15 +777,15 @@ def _row(name, operation, first, second, answer, absent=False, raw=False, **extr
 # set. A B value that the service reads and ExtendDB does not (#1307, #2414),
 # such as _w==, gets the count, and one that it does not read gets its base64
 # text or no message. After such a value the service reads the values again
-# in request order and answers the first fault it finds then, such as YQ or
-# a value of another JSON type. The service reads
-# a value with two type descriptors one request at a time while it counts
-# them, in a table order of its own, and gives the count for one past the
-# limit in that walk and its text otherwise (#2406). ExtendDB gives the count,
-# so no row pins it. A BatchGetItem key with a number the service cannot read
-# got the number text or the count from one set of table names to the next,
-# so no row pins it either. Measured in us-east-1 on 2026-12-09 and
-# 2026-12-17, each body twice.
+# in request order, across the tables and inside an M or an L, and answers
+# the first fault it finds then, such as YQ or a value of another JSON type.
+# The service reads a value with two type descriptors one request at a time
+# while it counts them, in a table order of its own, and gives the count for
+# one past the limit in that walk and its text otherwise (#2406). ExtendDB
+# gives the count, so no row pins it. A BatchGetItem key with a number the
+# service cannot read got the number text or the count from one set of table
+# names to the next, so no row pins it either. Measured in us-east-1 on
+# 2026-12-09 and 2026-12-17, each body twice.
 _TOTAL_ORDER_ROWS = [
     _row("get_projection_syntax", "BatchGetItem",
          {"Keys": _s_keys(51), "ProjectionExpression": "a,,b"}, {"Keys": _n_keys(50)}, _SYNTAX),
@@ -859,9 +859,9 @@ _TOTAL_ORDER_ROWS = [
     _row("write_number_for_string", "BatchWriteItem",
          _s_puts(12) + [_value_put(v={"S": 1})], _n_puts(13), _NUMBER_FOR_STRING),
     _row("write_binary_without_padding_first", "BatchWriteItem",
-         [_value_put(b={"B": "YQ"})] + _s_puts(12), _n_puts(13), _WRITE_COUNT, raw=True),
+         [_value_put(b=_YQ)] + _s_puts(12), _n_puts(13), _WRITE_COUNT, raw=True),
     _row("write_binary_without_padding_last", "BatchWriteItem",
-         _s_puts(12) + [_value_put(b={"B": "YQ"})], _n_puts(13), _WRITE_COUNT, raw=True),
+         _s_puts(12) + [_value_put(b=_YQ)], _n_puts(13), _WRITE_COUNT, raw=True),
     _row("write_binary_not_base64", "BatchWriteItem",
          _s_puts(12) + [_value_put(b={"B": "!"})], _n_puts(13),
          ("SerializationException", "Buffer is too short for base64 encoding"), raw=True),
@@ -882,28 +882,28 @@ _TOTAL_ORDER_ROWS = [
            raw=True)
       for name, text in _REFUSED_TEXTS[1:]],
     _row("get_key_binary_without_padding_then_number_for_string", "BatchGetItem",
-         {"Keys": _s_keys(49) + [{"pk": {"B": "YQ"}}, {"pk": {"S": 1}}]}, {"Keys": _n_keys(50)},
+         {"Keys": _s_keys(49) + [{"pk": _YQ}, {"pk": {"S": 1}}]}, {"Keys": _n_keys(50)},
          _PADDING, raw=True),
     _row("write_binary_without_padding_then_rcc_bogus", "BatchWriteItem",
-         _s_puts(12) + [_value_put(b={"B": "YQ"})], _n_puts(13), _RCC, raw=True,
+         _s_puts(12) + [_value_put(b=_YQ)], _n_puts(13), _RCC, raw=True,
          ReturnConsumedCapacity="BOGUS"),
     _row("write_binary_without_padding_then_empty_set", "BatchWriteItem",
-         _s_puts(11) + [_value_put(b={"B": "YQ"}),
+         _s_puts(11) + [_value_put(b=_YQ),
                         {"PutRequest": {"Item": {"pk": {"S": "bw-empty"}, "s": {"SS": []}}}}],
          _n_puts(13),
          _invalid("One or more parameter values were invalid: An string set  may not be empty"),
          raw=True),
     _row("write_binary_without_padding_then_number_for_string", "BatchWriteItem",
-         _s_puts(12) + [_value_put(b={"B": "YQ"}, v={"S": 1})], _n_puts(13), _PADDING, raw=True),
+         _s_puts(12) + [_value_put(b=_YQ, v={"S": 1})], _n_puts(13), _PADDING, raw=True),
     _row("write_binary_without_padding_then_number_for_string_next_put", "BatchWriteItem",
-         _s_puts(11) + [_value_put(b={"B": "YQ"}),
+         _s_puts(11) + [_value_put(b=_YQ),
                         {"PutRequest": {"Item": {"pk": {"S": "bw-w"}, "v": {"S": 1}}}}],
          _n_puts(13), _PADDING, raw=True),
     _row("write_binary_without_padding_then_two_type_descriptors", "BatchWriteItem",
-         _s_puts(12) + [_value_put(b={"B": "YQ"}, v={"S": "a", "N": "1"})], _n_puts(13),
+         _s_puts(12) + [_value_put(b=_YQ, v={"S": "a", "N": "1"})], _n_puts(13),
          _PADDING, raw=True),
     _row("write_binary_without_padding_then_set_member_of_another_type", "BatchWriteItem",
-         _s_puts(12) + [_value_put(b={"B": "YQ"}, v={"SS": [1]})], _n_puts(13), _PADDING,
+         _s_puts(12) + [_value_put(b=_YQ, v={"SS": [1]})], _n_puts(13), _PADDING,
          raw=True),
     _row("write_read_binary_then_without_padding", "BatchWriteItem",
          _b_puts(_READ, _YQ), _n_puts(13), _PADDING, raw=True),
@@ -926,6 +926,18 @@ _TOTAL_ORDER_ROWS = [
     _row("get_key_read_binary_then_number_for_string", "BatchGetItem",
          {"Keys": [{"pk": _READ}, {"pk": {"S": 1}}] + _s_keys(49)}, {"Keys": _n_keys(50)},
          _NUMBER_FOR_STRING, raw=True),
+    _row("write_read_binary_then_without_padding_in_second_table", "BatchWriteItem",
+         _s_puts(13),
+         [{"PutRequest": {"Item": {"pk": {"N": "7300000"}, "b": _READ}}},
+          {"PutRequest": {"Item": {"pk": {"N": "7300001"}, "b": _YQ}}}] + _n_puts(11),
+         _PADDING, raw=True),
+    _row("get_key_read_binary_then_without_padding_in_second_table", "BatchGetItem",
+         {"Keys": [{"pk": _READ}] + _s_keys(50)}, {"Keys": [{"pk": _YQ}] + _n_keys(49)},
+         _PADDING, raw=True),
+    _row("write_read_binary_then_number_for_string_in_list", "BatchWriteItem",
+         _b_puts({"L": [_READ, {"S": 1}]}), _n_puts(13), _NUMBER_FOR_STRING, raw=True),
+    _row("write_read_binary_then_without_padding_in_map", "BatchWriteItem",
+         _b_puts({"M": {"x": _READ, "y": _YQ}}), _n_puts(13), _PADDING, raw=True),
 ]
 
 
