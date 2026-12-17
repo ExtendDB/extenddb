@@ -46,16 +46,7 @@ pub(crate) fn check_request(
     // Over the total, a key text that the service reads and the decoder
     // refuses gets the count (see `request_limits::reads_first_refused_binary`).
     let reads_binary = total.is_err()
-        && request_limits::reads_first_refused_binary(
-            body["RequestItems"]
-                .as_object()
-                .into_iter()
-                .flat_map(serde_json::Map::values)
-                .filter_map(|table| table["Keys"].as_array())
-                .flatten()
-                .filter_map(Value::as_object)
-                .flat_map(serde_json::Map::values),
-        );
+        && request_limits::reads_first_refused_binary(key_values(&body["RequestItems"]));
     let input: BatchGetItemInput =
         request_limits::read(body).map_err(|fault| match (&fault, &total) {
             (DynamoDbError::SerializationException(text), Err(count))
@@ -294,6 +285,19 @@ pub async fn handle_batch_get_item(
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
     serde_json::to_vec(key).unwrap_or_default()
+}
+
+/// The attribute values of the `Keys` of `RequestItems`, in the order the
+/// deserializer reads them.
+fn key_values(request_items: &Value) -> impl Iterator<Item = &Value> {
+    request_items
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .filter_map(|table| table["Keys"].as_array())
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(serde_json::Map::values)
 }
 
 /// The projection of one table: its `ProjectionExpression`, or its
