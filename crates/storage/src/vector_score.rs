@@ -111,16 +111,21 @@ fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     cosine_f64(query, candidate) as f32
 }
 
-/// The cosine distance in double precision, for inputs whose `f32` norms do not fit.
+/// The cosine distance in double precision, for inputs whose `f32` norms do not fit:
+/// `1 - qc / sqrt(qq * cc)` with one root of the product, as the service answered
+/// (`[1, 1, 0, 0]` against `[3e19, 3e19, 0, 0]`: `0` in 3 of 3 searches, where the
+/// product of two roots gives `1.1102230246251565e-16`). The product is finite and
+/// nonzero over the whole valid domain: at most 4096 components at `f32::MAX` on
+/// each side give 2.2e161, and the smallest subnormal on each side 3.8e-180.
 fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
-    let query_norm = norm(query);
-    let candidate_norm = norm(candidate);
-    if query_norm == 0.0 || candidate_norm == 0.0 {
+    let qq = dot_f64(query, query);
+    let cc = dot_f64(candidate, candidate);
+    if qq == 0.0 || cc == 0.0 {
         // Undefined angle. Reported as maximally distant rather than as an error,
         // matching how a zero vector is treated elsewhere.
         return 1.0;
     }
-    1.0 - (dot_f64(query, candidate) / (query_norm * candidate_norm)).clamp(-1.0, 1.0)
+    1.0 - (dot_f64(query, candidate) / (qq * cc).sqrt()).clamp(-1.0, 1.0)
 }
 
 /// The sum of `x * y` over the `n` pairs that `term` gives, added as the service
@@ -400,6 +405,17 @@ mod tests {
             0.04063449800014496,
         ),
         (Cosine, &[3.4e38, 0.0, 0.0, 0.0], &[1.0, 0.0, 0.0, 0.0], 0.0),
+        // One root of the product of the squared norms: with the product of two roots
+        // these are `1.1102230246251565e-16` and `2.220446049250313e-16`.
+        (Cosine, &[1.0, 1.0, 0.0, 0.0], &[3e19, 3e19, 0.0, 0.0], 0.0),
+        (Cosine, &[1.0, 2.0, 0.0, 0.0], &[2e19, 4e19, 0.0, 0.0], 0.0),
+        (
+            Cosine,
+            &[3.0, 4.0, 0.0, 0.0],
+            &[6e19, 8e19, 0.0, 0.0],
+            1.110_223_024_625_156_5e-16,
+        ),
+        (Cosine, &[3.0, 5.0, 0.0, 0.0], &[6e19, 1e20, 0.0, 0.0], 0.0),
         (
             Cosine,
             &[1.0, 0.0, 0.0, 0.0, 0.0],
