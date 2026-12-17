@@ -23,6 +23,22 @@ use crate::expression_helpers::build_expression_maps;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
+/// The checks of a `GetItem` body that come ahead of the `AttributesToGet`
+/// name check: the shape of the body and a number the service cannot read in
+/// the key (measured 2026-10-27). Returns the typed input and the result of
+/// the name walk, which the caller reports after any fault of the body. An
+/// empty `ExpressionAttributeNames` map waits for that walk.
+pub(crate) fn read_request(
+    mut body: Value,
+    limits: &extenddb_core::limits::LimitsConfig,
+) -> Result<(GetItemInput, Result<(), DynamoDbError>), DynamoDbError> {
+    let names = crate::attributes_to_get::check_raw(&body, limits);
+    crate::attributes_to_get::defer_empty_names_map(&mut body, |_| names.is_err());
+    let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    extenddb_core::validation::number::operations::get_item(&input)?;
+    Ok((input, names))
+}
+
 /// Handle a `GetItem` request.
 ///
 /// Validates the input, reads the item by primary key, and returns it.
@@ -35,12 +51,14 @@ pub async fn handle_get_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let (input, names) = read_request(body, &ctx.limits)?;
 
-    // A number the service cannot read in the key is reported ahead of the
-    // projection checks, the table lookup and the key schema checks
-    // (measured 2026-10-27).
-    extenddb_core::validation::number::operations::get_item(&input)?;
+    // An empty, oversized or repeated AttributesToGet name is refused after
+    // the key number check and ahead of the ExpressionAttributeNames usage
+    // check and the ProjectionExpression mix, also for a table that does not
+    // exist (measured 2026-12-13, us-east-1; the repeated name also in Dec
+    // 2026, issue #1852). See `attributes_to_get`.
+    names?;
 
     // Validate the projection (and EAN usage) before the existence
     // check, so a missing table returns ValidationException, not
