@@ -3,19 +3,25 @@
 
 //! `SearchVectors` for the PostgreSQL backend: exact nearest-neighbour scan.
 //!
-//! One statement reads every candidate row of the partition, with the partition
-//! scope and the inline equality filters evaluated in the server, ordered by
-//! pgvector's distance and then the base key. This process scores each row with the
-//! shared scorer, evaluates a condition on the decoded item, and keeps the best
-//! `top_k`, as the `SQLite` backend does: pgvector's operators do not give the service's
-//! single-precision scores, and a cut by pgvector's value can leave out a row that
-//! scores better than one it keeps (issue #2366).
+//! The partition scope and the inline equality filters are evaluated in the server.
+//! pgvector's operators do not give the service's single-precision scores, and a cut
+//! by pgvector's value can leave out a row that scores better than one it keeps
+//! (issue #2366), so this process scores the rows with the shared scorer, evaluates
+//! a condition on the decoded item, and keeps the best `top_k`, as the `SQLite`
+//! backend does. The rows it scores are the ones a [`Band`] around pgvector's value
+//! cannot rule out: a first statement reads rows by the band's lower bound with a
+//! `LIMIT`, and the second reads only the rows the first one kept, ordered by
+//! pgvector's value and then the base key. A query the band does not cover, or a
+//! read that does not close the band, scores every candidate of the partition.
 //!
 //! Exact scan only, per ADR-0004 and the port plan. An approximate index is a
 //! later `CREATE INDEX ... USING hnsw` against this same column, with no table
 //! rewrite, which is what the column type buys.
 
+use std::collections::HashMap;
+
 use extenddb_core::types::{AttributeValue, DistanceFunction};
+use extenddb_storage::VectorItemFilter;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::vector_lifecycle::partition_value;
 use extenddb_storage::vector_score::{self, TopK};
@@ -111,6 +117,237 @@ fn score_expression(function: DistanceFunction, norm_param: usize) -> String {
         // The operator returns the NEGATED inner product, so its overflow is at the
         // bottom: floor it and the most similar row stays most similar.
         DistanceFunction::DotProduct => "GREATEST((embedding <#> $1)::float8, -1e308)".to_owned(),
+    }
+}
+
+/// Rows of the first read by lower bound, at least.
+const FIRST_LIMIT_MIN: i64 = 64;
+/// Rows of a read by lower bound, at most. A band that this many rows do not close
+/// scores every candidate instead.
+const MAX_LIMIT: i64 = 65_536;
+/// Items read per statement while a condition is evaluated during the read.
+const ITEM_BATCH: usize = 1024;
+/// The norms, the query's and the stored one, inside which a [`Band`] holds.
+const NORM_MIN: f64 = 8.881_784_197_001_252e-16; // 2^-50
+const NORM_MAX: f64 = 1_125_899_906_842_624.0; // 2^50
+
+/// How far the scorer's score can lie from pgvector's value `v` for one row:
+/// `b0 + b1 * v + b2 * nrm`, with `nrm` the stored norm, in the order of `v` (the
+/// negated inner product for dot product).
+///
+/// Both compute each sum of products in `f32`, pgvector in its order and the scorer
+/// in the service's. A sum of `n` products computed in any order of additions, with
+/// every product and partial sum inside the `f32` range, lies within
+/// `g * sum(|x_i * y_i|) + n * 2^-150` of the exact sum, where `g = n * u / (1 - n * u)`
+/// and `u = 2^-24`; the second term covers products below the normal range. By
+/// Cauchy-Schwarz, `sum(|q_i * c_i|)` is at most `|q| * |c|`. So:
+///
+/// - Dot product: the two values differ by at most `2 * g * |q| * |c|` plus the
+///   underflow terms, and `nrm` (an `f32` sum, then a root) is within `g` of `|c|`.
+/// - Cosine: with both squared norms at least `2^-100`, each of the inner product and
+///   the squared norms is within `3 * n * u` of its exact value relative to `|q| * |c|`,
+///   `|q|^2` or `|c|^2`, so each quotient lies within `6 * n * u` of the exact cosine,
+///   and the scorer's rounding to `f32` adds `2^-23`.
+/// - Euclidean: both sum the squares of the same `f32` differences, so each sum is
+///   within `g` of the exact one relative, plus the underflow term, and the root
+///   halves the relative part.
+///
+/// The constants take `8 * (n + 2) * u` for every relative term, which covers the
+/// roundings of the roots and the double-precision steps with room to spare. They
+/// hold while the query's norm and the stored norm lie in `[2^-50, 2^50]`: every
+/// product and partial sum is then inside the `f32` range and every squared norm
+/// normal. A row outside it, such as a stored vector whose `f32` squared norm
+/// overflows or underflows and which pgvector scores far from the scorer, gets an
+/// infinite band and always reaches the scorer. A query outside it scores every
+/// candidate.
+///
+/// With each row's score within its band, take the `k` rows with the smallest upper
+/// bound `v + b`, and let `m` be the largest of those bounds: `k` rows score `m` or
+/// better. A row whose lower bound `v - b` passes `m` scores worse than all of them,
+/// so it is not a hit, also when scores tie. The search reads rows in the order of the
+/// lower bound and stops at the first one that passes `m`.
+struct Band {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+}
+
+impl Band {
+    /// The band for a query, or `None` when the query's norm is outside the range the
+    /// bound covers.
+    #[allow(clippy::cast_precision_loss)] // a dimension count, far below 2^52
+    fn new(function: DistanceFunction, dimensions: usize, query_norm: f64) -> Option<Self> {
+        if !(NORM_MIN..=NORM_MAX).contains(&query_norm) {
+            return None;
+        }
+        let e = 8.0 * (dimensions as f64 + 2.0) * f64::from(f32::EPSILON) / 2.0;
+        // The underflow terms: 4 * sqrt(n * 2^-149).
+        let tiny = 4.0 * (dimensions as f64 * 2f64.powi(-149)).sqrt();
+        Some(match function {
+            DistanceFunction::Cosine => Self {
+                b0: 2.0 * e + 2f64.powi(-22),
+                b1: 0.0,
+                b2: 0.0,
+            },
+            DistanceFunction::Euclidean => Self {
+                b0: tiny,
+                b1: e,
+                b2: 0.0,
+            },
+            DistanceFunction::DotProduct => Self {
+                b0: e * query_norm * tiny + tiny,
+                b1: 0.0,
+                b2: e * query_norm,
+            },
+        })
+    }
+}
+
+/// The search statement's parts that both reads share.
+struct Statement<'a> {
+    vec_table: &'a str,
+    score: &'a str,
+    predicates: &'a str,
+    vector: &'a Vector,
+    partition: &'a [u8],
+    norm: f64,
+    filters: &'a [(String, String)],
+}
+
+impl Statement<'_> {
+    /// The rows of the partition by the band's lower bound, `$3` of them, as
+    /// `(row address, lower bound, upper bound)`. Each row's value is computed once,
+    /// in the fenced subquery; the address text and the upper bound only for the rows
+    /// the `LIMIT` keeps. Rows with equal lower bounds need no order between them: the
+    /// read stops only at a lower bound that passes the cut, and every row after it has
+    /// a lower bound at least as large.
+    fn band_sql(&self) -> String {
+        let b = 5 + 2 * self.filters.len();
+        let slack = format!("(${b} + ${} * v + ${} * nrm)", b + 1, b + 2);
+        let inside = format!("nrm BETWEEN {NORM_MIN:e} AND {NORM_MAX:e}");
+        format!(
+            "SELECT ctid::text, lb, CASE WHEN {inside} THEN v + {slack} ELSE 'Infinity'::float8 END \
+             FROM (SELECT ctid, v, nrm, \
+             CASE WHEN {inside} THEN v - {slack} ELSE '-Infinity'::float8 END AS lb \
+             FROM (SELECT ctid, nrm, {score} AS v FROM {table} WHERE part = $2{predicates} \
+             OFFSET 0) AS scored ORDER BY lb LIMIT $3) AS banded ORDER BY lb",
+            score = self.score,
+            table = self.vec_table,
+            predicates = self.predicates,
+        )
+    }
+
+    /// Bind the parameters every statement of the search reads: `$1` the vector, `$2`
+    /// the partition, `$3` the limit, `$4` the query norm, then two per filter.
+    fn bind<'q, O>(
+        &self,
+        query: sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments>,
+        limit: i64,
+    ) -> sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments>
+    where
+        O: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow>,
+    {
+        let mut query = query
+            .bind(self.vector.clone())
+            .bind(self.partition.to_vec())
+            .bind(limit)
+            .bind(self.norm);
+        for (name, value) in self.filters {
+            query = query.bind(name.clone()).bind(value.clone());
+        }
+        query
+    }
+}
+
+/// The addresses of the rows the scorer must see for the best `k`: every row before
+/// the first whose lower bound passes the `k`-th smallest upper bound of the rows
+/// kept, keeping only the rows whose item matches `filter`. `None` when a read of
+/// [`MAX_LIMIT`] rows does not reach such a row.
+async fn band_rows(
+    scan: &mut ScanConnection,
+    statement: &Statement<'_>,
+    band: &Band,
+    k: usize,
+    filter: Option<&dyn VectorItemFilter>,
+    map_sql: &(dyn Fn(sqlx::Error) -> StorageError + Send + Sync),
+) -> Result<Option<Vec<String>>, StorageError> {
+    if k == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let sql = statement.band_sql();
+    let items_sql = format!(
+        "SELECT ctid::text, item_data FROM {} WHERE ctid = ANY($1::text[]::tid[])",
+        statement.vec_table
+    );
+    let mut limit = i64::try_from(k)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(4)
+        .clamp(FIRST_LIMIT_MIN, MAX_LIMIT);
+    // Whether a row's item matches, kept across reads: a longer read starts again from
+    // the first row.
+    let mut matched: HashMap<String, bool> = HashMap::new();
+    loop {
+        let query = sqlx::query_as::<_, (String, f64, f64)>(sqlx::AssertSqlSafe(sql.as_str()));
+        let rows = statement
+            .bind(query, limit)
+            .bind(band.b0)
+            .bind(band.b1)
+            .bind(band.b2)
+            .fetch_all(scan.connection())
+            .await
+            .map_err(map_sql)?;
+        let mut kept = Vec::new();
+        // The k smallest upper bounds of the kept rows, ascending.
+        let mut upper: Vec<f64> = Vec::with_capacity(k + 1);
+        let mut closed = false;
+        'read: for batch in rows.chunks(ITEM_BATCH) {
+            if let Some(filter) = filter {
+                let rids: Vec<&str> = batch
+                    .iter()
+                    .map(|(rid, _, _)| rid.as_str())
+                    .filter(|rid| !matched.contains_key(*rid))
+                    .collect();
+                if !rids.is_empty() {
+                    let found: Vec<(String, serde_json::Value)> =
+                        sqlx::query_as(sqlx::AssertSqlSafe(items_sql.as_str()))
+                            .bind(rids)
+                            .fetch_all(scan.connection())
+                            .await
+                            .map_err(map_sql)?;
+                    for (rid, stored) in found {
+                        let item = crate::data::json_to_item(stored)?;
+                        matched.insert(rid, filter.matches(&item)?);
+                    }
+                }
+            }
+            for (rid, lower, upper_bound) in batch {
+                if upper.len() == k && *lower > upper[k - 1] {
+                    closed = true;
+                    break 'read;
+                }
+                if filter.is_some() {
+                    let matches = matched.get(rid).copied().ok_or_else(|| {
+                        StorageError::Internal(format!(
+                            "vector row {rid} vanished inside one snapshot"
+                        ))
+                    })?;
+                    if !matches {
+                        continue;
+                    }
+                }
+                kept.push(rid.clone());
+                let at = upper.partition_point(|u| u <= upper_bound);
+                upper.insert(at, *upper_bound);
+                upper.truncate(k);
+            }
+        }
+        if closed || i64::try_from(rows.len()).unwrap_or(i64::MAX) < limit {
+            return Ok(Some(kept));
+        }
+        if limit == MAX_LIMIT {
+            return Ok(None);
+        }
+        limit = limit.saturating_mul(8).min(MAX_LIMIT);
     }
 }
 
@@ -238,9 +475,9 @@ impl VectorSearchEngine for PostgresEngine {
             let vec_table = vector_table_name(&index_id);
 
             // Filters are equality over the index's inline-filter attributes,
-            // evaluated in SQL against the stored payload so that LIMIT applies
-            // after filtering. Filtering after the limit would silently return
-            // fewer than top_k matching rows.
+            // evaluated in SQL against the stored payload so that the band read's
+            // LIMIT applies after filtering. Filtering after the limit would
+            // silently return fewer than top_k matching rows.
             //
             // jsonb equality is well defined for these values because numbers are
             // normalised when an item is deserialised, so two equal numbers have
@@ -282,40 +519,72 @@ impl VectorSearchEngine for PostgresEngine {
                 })
                 .collect::<Result<Vec<_>, StorageError>>()?;
 
-            // Every candidate is scored here and the best `top_k` are kept, so an answer
-            // never leaves out a candidate that scores better than a hit it holds. The
-            // SQL value orders the rows only to fix the order of equal scores: pgvector's
-            // value, then the base key. A condition is evaluated here, on the decoded
-            // item, with the semantics FilterExpression uses; translating it to SQL would
-            // give a second implementation of them. The statement runs in one read-only
-            // transaction, and dropping the search cancels it in the server.
+            // The rows the band cannot rule out are scored here and the best `top_k`
+            // are kept, so an answer never leaves out a candidate that scores better
+            // than a hit it holds. The SQL value orders the scored rows only to fix the
+            // order of equal scores: pgvector's value, then the base key. A condition is
+            // evaluated here, on the decoded item, with the semantics FilterExpression
+            // uses; translating it to SQL would give a second implementation of them.
+            // The statements run in one read-only transaction, and dropping the search
+            // cancels the one in flight in the server.
             let score = score_expression(function, 4);
-            let sql = format!(
-                "SELECT embedding, item_data FROM {vec_table} WHERE part = $2{predicates} \
-                 ORDER BY {score} ASC, {tie_break}"
-            );
-
             // Bound as a typed vector rather than a text literal, so the value that
-            // reaches the server is the same f32 sequence the engine validated. `$3`,
-            // the limit, is bound and not read, so the parameters keep the numbering
-            // above.
-            let mut query =
-                sqlx::query_as::<_, (Vector, serde_json::Value)>(sqlx::AssertSqlSafe(sql))
-                    .bind(Vector::from(query_vector))
-                    // Bytes, matching the BYTEA column: the unscoped sentinel contains
-                    // a NUL, so a text comparison would not even be storable.
-                    .bind(partition.into_bytes())
-                    .bind(top_k)
-                    .bind(query_norm);
-            for (name, value_json) in filters {
-                query = query.bind(name).bind(value_json);
-            }
+            // reaches the server is the same f32 sequence the engine validated.
+            let vector = Vector::from(query_vector);
+            // Bytes, matching the BYTEA column: the unscoped sentinel contains a NUL,
+            // so a text comparison would not even be storable.
+            let partition = partition.into_bytes();
+            let statement = Statement {
+                vec_table: &vec_table,
+                score: &score,
+                predicates: &predicates,
+                vector: &vector,
+                partition: &partition,
+                norm: query_norm,
+                filters: &filters,
+            };
 
             let map_sql = |e: sqlx::Error| map_search_error(e, &index_name);
-            let mut top = TopK::new(usize::try_from(top_k.max(0)).unwrap_or(0), function);
+            let k = usize::try_from(top_k.max(0)).unwrap_or(0);
             let mut scan = ScanConnection::begin(&self.data_pool)
                 .await
                 .map_err(map_sql)?;
+            let kept = match Band::new(function, dimensions, query_norm) {
+                Some(band) => {
+                    band_rows(
+                        &mut scan,
+                        &statement,
+                        &band,
+                        k,
+                        item_filter.as_deref(),
+                        &map_sql,
+                    )
+                    .await?
+                }
+                None => None,
+            };
+            // Without kept rows, every candidate of the partition. `$3`, the limit, is
+            // bound and not read here, so the parameters keep the numbering above.
+            let restrict = if kept.is_some() {
+                format!(" AND ctid = ANY(${}::text[]::tid[])", 5 + 2 * filters.len())
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "SELECT embedding, item_data FROM {vec_table} WHERE part = $2{predicates}\
+                 {restrict} ORDER BY {score} ASC, {tie_break}"
+            );
+            let mut query = statement.bind(
+                sqlx::query_as::<_, (Vector, serde_json::Value)>(sqlx::AssertSqlSafe(
+                    sql.as_str(),
+                )),
+                top_k,
+            );
+            if let Some(rids) = kept {
+                query = query.bind(rids);
+            }
+
+            let mut top = TopK::new(k, function);
             {
                 let mut rows = query.fetch(scan.connection());
                 while let Some((embedding, stored)) = rows.try_next().await.map_err(map_sql)? {

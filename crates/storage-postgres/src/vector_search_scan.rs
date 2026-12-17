@@ -3,9 +3,10 @@
 
 //! The connection a vector search reads through.
 //!
-//! The search reads every candidate row of a partition in one statement, inside
-//! one `REPEATABLE READ READ ONLY` transaction. A read-only transaction at that
-//! level never fails to serialize.
+//! The search reads the candidate rows of a partition in one or more statements,
+//! inside one `REPEATABLE READ READ ONLY` transaction, so all of them read one
+//! snapshot and a row address stays valid between them. A read-only transaction
+//! at that level never fails to serialize.
 //!
 //! A connection that leaves this type normally has committed. Every other
 //! exit, an error or a dropped future, closes the connection instead of
