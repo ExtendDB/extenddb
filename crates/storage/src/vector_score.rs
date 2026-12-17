@@ -102,7 +102,11 @@ fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
         if zero[n - n % 4..n].iter().all(|x| *x == 0.0) {
             return 1.0;
         }
-        return if dot_f64(query, candidate) > 0.0 { 0.0 } else { 2.0 };
+        return if dot_f64(query, candidate) > 0.0 {
+            0.0
+        } else {
+            2.0
+        };
     }
     let overflow = (qq.is_infinite() && cc.is_normal()) || (cc.is_infinite() && qq.is_normal());
     if n < 4 && overflow && qc.is_finite() {
@@ -387,7 +391,12 @@ mod tests {
         ),
         // The sums of a cosine take the products rounded to `f32` too: with exact
         // products this is `0.1293979287147522`.
-        (Cosine, &[1.0, 2.0], &[-0.027_274_178, 0.537_236_2], 0.129_397_884_011_268_62),
+        (
+            Cosine,
+            &[1.0, 2.0],
+            &[-0.027_274_178, 0.537_236_2],
+            0.129_397_884_011_268_62,
+        ),
         // At 1 dimension, `0` or `2`: the quotient gives `7.745864394337332e-9`.
         (Cosine, &[-1.0], &[-0.283_539_56], 0.0),
         // Below 4 dimensions, a squared norm past the `f32` range next to a normal one

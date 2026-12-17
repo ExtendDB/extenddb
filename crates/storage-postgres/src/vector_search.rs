@@ -588,9 +588,7 @@ impl VectorSearchEngine for PostgresEngine {
                  {restrict} ORDER BY {score} ASC, {tie_break}"
             );
             let mut query = statement.bind(
-                sqlx::query_as::<_, (Vector, serde_json::Value)>(sqlx::AssertSqlSafe(
-                    sql.as_str(),
-                )),
+                sqlx::query_as::<_, (Vector, serde_json::Value)>(sqlx::AssertSqlSafe(sql.as_str())),
                 top_k,
             );
             if let Some(rids) = kept {
