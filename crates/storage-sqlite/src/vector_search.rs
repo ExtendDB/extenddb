@@ -22,7 +22,7 @@
 use extenddb_core::types::{AttributeValue, DistanceFunction, Item};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::vector_lifecycle::partition_value;
-use extenddb_storage::vector_score::score;
+use extenddb_storage::vector_score::{TopK, score};
 use extenddb_storage::{
     BoxedFuture, VectorHit, VectorSearch, VectorSearchEngine, VectorSearchOutput,
     VectorSearchResult,
@@ -49,64 +49,6 @@ fn decode_vector(bytes: &[u8], dimensions: usize) -> Result<Vec<f32>, StorageErr
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect())
-}
-
-/// Keeps the best `k` seen so far, ordered by the index's distance function.
-///
-/// A full sort of the partition would dominate the scan for a large partition and
-/// is unnecessary: only `k` rows are ever returned. Insertion into a `k`-sized
-/// vector is cheap because the common case after the first `k` candidates is a
-/// single comparison against the current worst.
-struct TopK {
-    k: usize,
-    function: DistanceFunction,
-    /// The decoded components ride along with each retained hit so the returned
-    /// attribute is rebuilt only for the `k` survivors. Rebuilding during the scan
-    /// would allocate a decimal string per component per row examined, which at
-    /// 4096 dimensions over a large partition would cost far more than the scan.
-    /// Moving the already-decoded vector in is free.
-    hits: Vec<(f64, Item, Vec<f32>)>,
-}
-
-impl TopK {
-    fn new(k: usize, function: DistanceFunction) -> Self {
-        Self {
-            k,
-            function,
-            hits: Vec::with_capacity(k.saturating_add(1)),
-        }
-    }
-
-    /// True when `a` should rank ahead of `b`.
-    fn ranks_before(&self, a: f64, b: f64) -> bool {
-        self.function.ranks_before(a, b)
-    }
-
-    fn offer(&mut self, candidate_score: f64, item: Item, components: Vec<f32>) {
-        if self.hits.len() < self.k {
-            let pos = self
-                .hits
-                .iter()
-                .position(|(s, _, _)| self.ranks_before(candidate_score, *s))
-                .unwrap_or(self.hits.len());
-            self.hits.insert(pos, (candidate_score, item, components));
-            return;
-        }
-        if self.k == 0 {
-            return;
-        }
-        let worst = self.hits[self.k - 1].0;
-        if !self.ranks_before(candidate_score, worst) {
-            return;
-        }
-        let pos = self
-            .hits
-            .iter()
-            .position(|(s, _, _)| self.ranks_before(candidate_score, *s))
-            .unwrap_or(self.k - 1);
-        self.hits.insert(pos, (candidate_score, item, components));
-        self.hits.truncate(self.k);
-    }
 }
 
 impl VectorSearchEngine for SqliteEngine {
@@ -216,14 +158,14 @@ impl VectorSearchEngine for SqliteEngine {
                 }
 
                 let candidate_score = score(function, &query_vector, &candidate);
-                top.offer(candidate_score, item, candidate);
+                top.offer(candidate_score, (item, candidate));
             }
 
             Ok(VectorSearchOutput {
                 hits: top
-                    .hits
+                    .into_hits()
                     .into_iter()
-                    .map(|(score, mut item, components)| {
+                    .map(|(score, (mut item, components))| {
                         // Reinstated from the stored `f32`s rather than from a
                         // second copy in the payload, so what comes back is the
                         // narrowed value that was actually indexed. The engine drops
@@ -246,10 +188,6 @@ impl VectorSearchEngine for SqliteEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn item() -> Item {
-        Item::new()
-    }
 
     #[test]
     fn cosine_of_identical_vectors_is_zero() {
@@ -344,19 +282,6 @@ mod tests {
                 "{function:?} produced a score that serialises as null: {s}"
             );
         }
-
-        // The other end: components small enough that their f32 squares underflow must
-        // NOT read as a zero vector, or the guard fires and every row scores 1.0.
-        let tiny = [1e-30f32, 0.0, 0.0, 0.0];
-        assert!(
-            score(DistanceFunction::Cosine, &tiny, &[1.0, 0.0, 0.0, 0.0]) < 1e-9,
-            "a tiny vector parallel to the candidate is a near-zero distance, not the \
-             zero-vector answer"
-        );
-        assert!(
-            (score(DistanceFunction::Cosine, &tiny, &[0.0, 1.0, 0.0, 0.0]) - 1.0).abs() < 1e-9,
-            "and orthogonal to it is exactly 1.0, by the metric rather than by the guard"
-        );
     }
 
     #[test]
@@ -388,56 +313,6 @@ mod tests {
         let b = [-2.0f32, 0.0];
         let s = score(DistanceFunction::DotProduct, &a, &b);
         assert!((s + 2.0).abs() < 1e-6, "expected -2.0, got {s}");
-    }
-
-    /// The direction of "better" is not uniform, so top-k must consult the
-    /// distance function. A single ordering would silently return the *worst*
-    /// matches for dot product.
-    #[test]
-    fn top_k_orders_distances_ascending_and_similarities_descending() {
-        let mut cosine = TopK::new(2, DistanceFunction::Cosine);
-        for s in [0.9, 0.1, 0.5] {
-            cosine.offer(s, item(), vec![]);
-        }
-        assert_eq!(
-            cosine.hits.iter().map(|(s, _, _)| *s).collect::<Vec<_>>(),
-            vec![0.1, 0.5]
-        );
-
-        let mut dot = TopK::new(2, DistanceFunction::DotProduct);
-        for s in [0.9, 0.1, 0.5] {
-            dot.offer(s, item(), vec![]);
-        }
-        assert_eq!(
-            dot.hits.iter().map(|(s, _, _)| *s).collect::<Vec<_>>(),
-            vec![0.9, 0.5]
-        );
-    }
-
-    /// Each retained hit must keep its *own* vector. The components are inserted at
-    /// a computed position alongside the score, so an off-by-one there would return
-    /// a neighbour's vector against this item's attributes: wrong data, no error.
-    #[test]
-    fn a_retained_hit_keeps_its_own_vector() {
-        let mut t = TopK::new(3, DistanceFunction::Cosine);
-        // Offered worst-first so every insert lands at the front and the pairing is
-        // exercised rather than incidentally correct.
-        for (score, tag) in [(0.9f64, 9.0f32), (0.5, 5.0), (0.1, 1.0)] {
-            t.offer(score, item(), vec![tag]);
-        }
-        let paired: Vec<(f64, f32)> = t
-            .hits
-            .iter()
-            .map(|(s, _, components)| (*s, components[0]))
-            .collect();
-        assert_eq!(paired, vec![(0.1, 1.0), (0.5, 5.0), (0.9, 9.0)]);
-    }
-
-    #[test]
-    fn top_k_of_zero_returns_nothing_rather_than_panicking() {
-        let mut t = TopK::new(0, DistanceFunction::Cosine);
-        t.offer(0.5, item(), vec![]);
-        assert!(t.hits.is_empty());
     }
 
     #[test]

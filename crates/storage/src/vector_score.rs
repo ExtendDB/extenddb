@@ -6,16 +6,13 @@
 //! The service computes each score in single precision from the stored `f32`
 //! components and answers the `f32` result. A sum of products here adds its terms
 //! as the service does for the measured rows: fewer than 8 terms in double
-//! precision, rounded once to `f32`; 8 or more in sixteen `f32` lanes, term `i` in
-//! lane `i % 16`, whose sums are then added in halves, 16 to 8 to 4 to 2 to 1.
+//! precision, rounded once to `f32`; 8 or more in sixteen `f32` lanes, term `i`
+//! fused into lane `i % 16` with one rounding, whose sums are then added in halves,
+//! 16 to 8 to 4 to 2 to 1.
 //!
-//! Measured in us-east-1 on 2026-12-16, 898 scores of 1 to 128 dimensions on four
-//! tables, each search sent six times. The service does not give one answer in the
-//! last place: between two identical searches 66 to 69 of the 898 scores changed by
-//! one unit. This arithmetic gives the measured score for 690 of the 776 scores that
-//! came back the same all six times on those tables, and for every row of issue
-//! #1952. On a new table with the same items, some of those scores came back one unit
-//! different.
+//! Measured in us-east-1 on 2026-12-16 and 2026-12-17. The service does not always
+//! give one answer in the last place: between two identical searches, or on another
+//! table with the same items, some scores changed by one unit.
 
 use extenddb_core::types::DistanceFunction;
 
@@ -56,32 +53,48 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
     f64::from(score.clamp(-f32::MAX, f32::MAX))
 }
 
-/// The cosine distance, in single precision while its norms fit in `f32`.
+/// The cosine distance `1 - qc / sqrt(qq * cc)` over the `f32` sums of products, with
+/// the product, the root, the quotient and `1 - x` in double precision and rounded
+/// once. `[1, 0, 0]` against `[-0.62366295, 0.97999024, 0.96611416]` answered
+/// `1.4127854108810425` in 8 of 8 searches; with the quotient in `f32` it is
+/// `1.412785291671753`.
 ///
-/// Where the `f32` norm product overflows and the inner product does not, the
-/// service answered the `f32` result `1 - qc / inf = 1` below 4 dimensions and the
-/// true distance at 4 or more (measured 2026-12-16 and 2026-12-17, `[1, 0, ...]`
-/// against `[3e19, 0, ...]`): `1` at 1 and 3 dimensions, `1` and `0` to two
-/// identical searches at 2, and `0` at 4, 5 and 8. At 4 dimensions,
-/// `[3.4e38, 1e38, 0, 0]` against `[1, 0, 0, 0]` gave the true `0.040634498`. Those
-/// inputs at 4 or more dimensions, and inputs whose norms underflow or whose inner
-/// product overflows, are computed in double precision and rounded.
+/// Where a squared norm is zero in `f32`, the service answered `1` when that
+/// vector's nonzero components all lie in its first `4 * (n / 4)` places, and
+/// otherwise `0` or `2` by the sign of the inner product: the `f32` quotient is an
+/// infinity, clamped. Measured 2026-12-17 at 3, 4, 5, 6, 8 and 16 dimensions with
+/// `1e-30` and `2e-30` components on either side; at 3, 5 and 6 dimensions some
+/// searches answered `1` where this gives `0` or `2`.
+///
+/// Below 4 dimensions, a squared norm that overflows `f32` next to a normal one
+/// answered `1`, the `f32` result `1 - qc / inf`, for either sign of the inner
+/// product (`[1]` and `[-1]` against `[3e19]`, `[1, 0, 0]` and `[-1, 0, 0]` against
+/// `[3e19, 0, 0]` and `[-3e19, 0, 0]`). At 4, 5 and 8 dimensions it answered the true
+/// distance, and so did `[3e-23, 0, 0]` against `[-3e19, 0, 0]`, whose query's squared
+/// norm is subnormal (`2` in 12 of 12 searches). Those inputs, and any other input
+/// whose squared norms are not both normal, take the double-precision cosine.
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
     let qq = sum_of_products(n, |i| (query[i], query[i]));
     let cc = sum_of_products(n, |i| (candidate[i], candidate[i]));
     let qc = sum_of_products(n, |i| (query[i], candidate[i]));
-    let norms = qq * cc;
-    if norms.is_normal() {
-        // Clamped because the quotient can exceed 1 by one unit in the last place
-        // for parallel vectors of different lengths, which would report a NEGATIVE
-        // distance. `[1.6557602, 8.194081, -5.7060366, -8.281055]` against 7 times
-        // itself gives `1.0000001`, and the service answered `0` (measured
-        // 2026-12-17). Cosine distance has domain [0, 2].
-        return 1.0 - (qc / norms.sqrt()).clamp(-1.0, 1.0);
+    if qq.is_normal() && cc.is_normal() {
+        // Clamped because the quotient can exceed 1 for parallel vectors of different
+        // lengths, which would report a NEGATIVE distance. Cosine distance has domain
+        // [0, 2].
+        let similarity = f64::from(qc) / (f64::from(qq) * f64::from(cc)).sqrt();
+        return (1.0 - similarity.clamp(-1.0, 1.0)) as f32;
     }
-    if n < 4 && norms.is_infinite() && qc.is_finite() {
+    if qq == 0.0 || cc == 0.0 {
+        let zero = if qq == 0.0 { query } else { candidate };
+        if qc == 0.0 || zero[n - n % 4..n].iter().all(|x| *x == 0.0) {
+            return 1.0;
+        }
+        return 1.0 - qc.signum();
+    }
+    let overflow = (qq.is_infinite() && cc.is_normal()) || (cc.is_infinite() && qq.is_normal());
+    if n < 4 && overflow && qc.is_finite() {
         return 1.0;
     }
     cosine_f64(query, candidate) as f32
@@ -93,9 +106,7 @@ fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
     let candidate_norm = norm(candidate);
     if query_norm == 0.0 || candidate_norm == 0.0 {
         // Undefined angle. Reported as maximally distant rather than as an error,
-        // matching how a zero vector is treated elsewhere. Exactly zero, not merely
-        // small: with an f32 norm a vector of 1e-30 components read as zero, so every
-        // row scored 1.0 and the search returned a ranking it had not computed.
+        // matching how a zero vector is treated elsewhere.
         return 1.0;
     }
     1.0 - (dot_f64(query, candidate) / (query_norm * candidate_norm)).clamp(-1.0, 1.0)
@@ -103,7 +114,8 @@ fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
 
 /// The sum of `x * y` over the `n` pairs that `term` gives, added as the service
 /// adds them: fewer than 8 in double precision, rounded once to `f32`; 8 or more in
-/// sixteen `f32` lanes, term `i` in lane `i % 16`, the lanes then added in halves.
+/// sixteen `f32` lanes, each term fused into lane `i % 16` with one rounding
+/// (`mul_add`), the lanes then added in halves.
 ///
 /// With 16777216 and seven `1`s the sum is `16777222`, where a serial `f32` sum
 /// gives `16777216` and the exact sum is `16777223` (issue #1952).
@@ -120,7 +132,7 @@ fn sum_of_products(n: usize, term: impl Fn(usize) -> (f32, f32)) -> f32 {
     let mut lanes = [0.0f32; 16];
     for i in 0..n {
         let (x, y) = term(i);
-        lanes[i % 16] += x * y;
+        lanes[i % 16] = x.mul_add(y, lanes[i % 16]);
     }
     let mut width = 8;
     while width > 0 {
@@ -158,6 +170,57 @@ fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
+/// The best `k` hits offered so far, ordered by the index's distance function.
+///
+/// Both backends score every candidate of the partition and keep the best `k` here,
+/// so an answer never leaves out a candidate that scores better than a hit it holds.
+/// A hit whose score equals one already kept goes after it, so hits with equal scores
+/// keep the order in which they were offered. A full sort of the partition would
+/// dominate the scan for a large partition and is unnecessary: only `k` hits are ever
+/// returned, and the common case after the first `k` candidates is a single
+/// comparison against the current worst.
+pub struct TopK<T> {
+    k: usize,
+    function: DistanceFunction,
+    hits: Vec<(f64, T)>,
+}
+
+impl<T> TopK<T> {
+    /// Keep at most `k` hits, ordered by `function`.
+    #[must_use]
+    pub fn new(k: usize, function: DistanceFunction) -> Self {
+        Self {
+            k,
+            function,
+            hits: Vec::with_capacity(k.saturating_add(1)),
+        }
+    }
+
+    /// Offer one candidate with its score.
+    pub fn offer(&mut self, score: f64, hit: T) {
+        if self.k == 0 {
+            return;
+        }
+        if self.hits.len() == self.k && !self.function.ranks_before(score, self.hits[self.k - 1].0)
+        {
+            return;
+        }
+        let pos = self
+            .hits
+            .iter()
+            .position(|(s, _)| self.function.ranks_before(score, *s))
+            .unwrap_or(self.hits.len());
+        self.hits.insert(pos, (score, hit));
+        self.hits.truncate(self.k);
+    }
+
+    /// The kept hits with their scores, most similar first.
+    #[must_use]
+    pub fn into_hits(self) -> Vec<(f64, T)> {
+        self.hits
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp, clippy::unreadable_literal)] // exact answers, as the service writes them
 mod tests {
@@ -173,13 +236,13 @@ mod tests {
         v
     }
 
-    /// Scores measured on Amazon `DynamoDB` in us-east-1. The rows of issue #1952
-    /// (measured 13, 14 and 20 Nov 2026 and again on 2026-12-16) and the rows of each
-    /// sum path (2026-12-16) came back the same in six searches. The bounds at the
-    /// edge of the `f32` range (2026-12-16), the cosine overflow at 1, 3, 5 and 8
-    /// dimensions and a clamped parallel pair (2026-12-17) came back the same in each
-    /// of two to four searches. `16777217` and `1.000000059604644775390625`, as the
-    /// issue writes them, narrow to `16777216` and `1` when they are stored.
+    /// Scores measured on Amazon `DynamoDB` in us-east-1, each the same in every
+    /// search of it. The rows of issue #1952 (measured 13, 14 and 20 Nov 2026 and again
+    /// on 2026-12-16) and the rows of each sum path (2026-12-16) came back the same in
+    /// six searches; the bounds at the edge of the `f32` range (2026-12-16) and the
+    /// cosine rows of 2026-12-17 in each of two to twelve. `16777217` and
+    /// `1.000000059604644775390625`, as the issue writes them, narrow to `16777216`
+    /// and `1` when they are stored.
     const MEASURED: &[(DistanceFunction, &[f32], &[f32], f64)] = &[
         (
             Cosine,
@@ -231,14 +294,36 @@ mod tests {
             &[0.048_929_024, -0.212_856_44, 19.734_388],
             19.758_440_017_700_195,
         ),
-        // The cosine square root and quotient in single precision.
         (
             Cosine,
             &[1.0, 0.0, 0.0],
             &[-0.504_023_2, 0.413_495_63, 0.149_452_78],
             1.753_572_106_361_389_2,
         ),
-        // The quotient is `1.0000001` before the clamp.
+        // The quotient in double precision: in `f32` it gives `1.412785291671753`.
+        (
+            Cosine,
+            &[1.0, 0.0, 0.0],
+            &[-0.623_662_95, 0.979_990_24, 0.966_114_16],
+            1.412_785_410_881_042_5,
+        ),
+        // The sums in `f32`: in double precision the cosine is `0.7077395915985107`.
+        (
+            Cosine,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &[
+                0.457_435,
+                -0.681_463_1,
+                -0.128_792_6,
+                0.785_502_43,
+                0.002_486_144_2,
+                -0.687_668_86,
+                -0.814_118_2,
+                -0.082_519_67,
+            ],
+            0.707_739_531_993_866,
+        ),
+        // The quotient passes 1 before the clamp.
         (
             Cosine,
             &[1.655_760_2, 8.194_081, -5.706_036_6, -8.281_055],
@@ -281,9 +366,13 @@ mod tests {
             &[-2e19, 0.0, 0.0, 0.0],
             -MAX,
         ),
-        // Below 4 dimensions an overflowed norm product gives `1`.
+        // Below 4 dimensions, a squared norm past the `f32` range next to a normal one
+        // gives `1` whatever the sign of the inner product.
         (Cosine, &[1.0], &[3e19], 1.0),
-        (Cosine, &[1.0, 0.0, 0.0], &[3e19, 0.0, 0.0], 1.0),
+        (Cosine, &[-1.0], &[3e19], 1.0),
+        (Cosine, &[-1.0, 0.0, 0.0], &[3e19, 0.0, 0.0], 1.0),
+        // Next to a subnormal squared norm, the true distance.
+        (Cosine, &[3e-23, 0.0, 0.0], &[-3e19, 0.0, 0.0], 2.0),
         (Cosine, &[1.0, 0.0, 0.0, 0.0], &[3e19, 0.0, 0.0, 0.0], 0.0),
         (
             Cosine,
@@ -304,17 +393,80 @@ mod tests {
             &[3e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             0.0,
         ),
+        // A squared norm that is zero in `f32`: `1` while the vector's nonzero
+        // components lie in its first `4 * (n / 4)` places, else `0` or `2` by the
+        // sign of the inner product.
+        (
+            Cosine,
+            &[1.0, 0.5, 0.25, 1.0, 0.5, 0.25, 1.0, 0.5],
+            &[2e-30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            1.0,
+        ),
+        (
+            Cosine,
+            &[1e-30, 0.0, 0.0, 0.0, 0.0],
+            &[0.6, 0.8, 0.0, 0.0, 0.0],
+            1.0,
+        ),
+        (Cosine, &[1.0, 0.5, 0.25, 1.0, 0.5], &[2e-30; 5], 0.0),
+        (Cosine, &[-1.0, -0.5, -0.25, -1.0, -0.5], &[2e-30; 5], 2.0),
+        (Cosine, &[1.0, 0.5, 0.25], &[2e-30, 0.0, 0.0], 0.0),
     ];
 
+    /// Measured rows whose vectors are written as text: function, query, item, score.
+    const LONG: &[(DistanceFunction, &str, &str, f64)] = &[
+        // Sixteen lanes, each term fused: unfused lanes give `16216.734375`.
+        (
+            DotProduct,
+            concat!(
+                "10.903556 0.77092266 0.54967076 -217.20123 -0.48294654 -0.03572146 ",
+                "-0.14966157 -0.2944323 0.17303568 0.51271087 -730.56836 -0.5656119 ",
+                "0.62959385 -0.029217735 0.10062622 0.4266709 -0.4179465 -0.12198819 ",
+                "-0.45507196 -202.14525 0.83393204 2.6836786 85.53464 443.6918 1.2240443 ",
+                "-0.37286162 0.0014994071 -0.6814237 -91.86854 -333.10837 239.89153 ",
+                "-0.67555195",
+            ),
+            concat!(
+                "-0.047685657 631.18787 0.8802379 -0.001254107 -0.5362626 38.061672 ",
+                "-0.7709216 0.0774674 0.028910467 -31.013767 -16.48535 0.53553635 ",
+                "64.205185 -779.46704 0.86663115 -663.2265 0.7033031 -0.9253846 -4.408435 ",
+                "-0.16498594 -97.62359 -0.0336495 -9.291241 0.31128684 -5.3761587 ",
+                "-2.2453246 0.6087455 405.06207 15.998413 0.5110544 27.294357 -0.18236595",
+            ),
+            16216.732421875,
+        ),
+    ];
+
+    fn components(text: &str) -> Vec<f32> {
+        text.split_whitespace()
+            .map(|t| t.parse().expect("a component"))
+            .collect()
+    }
+
+    /// Every row is checked, and every wrong row is reported.
     #[test]
     fn each_score_is_the_measured_single_precision_answer() {
-        for (function, query, candidate, expected) in MEASURED {
-            assert_eq!(
-                score(*function, query, candidate),
-                *expected,
-                "{function:?} {query:?} {candidate:?}"
+        let rows = MEASURED
+            .iter()
+            .map(|(f, q, c, s)| (*f, q.to_vec(), c.to_vec(), *s))
+            .chain(
+                LONG.iter()
+                    .map(|(f, q, c, s)| (*f, components(q), components(c), *s)),
             );
-        }
+        let wrong: Vec<String> = rows
+            .filter_map(|(function, query, candidate, measured)| {
+                let got = score(function, &query, &candidate);
+                (got != measured).then(|| {
+                    format!("{function:?} {query:?} {candidate:?}: {got}, measured {measured}")
+                })
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} rows differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 
     /// Two lanes overflow to `+inf` and `-inf`, and their sum is NaN. The score is
@@ -336,5 +488,57 @@ mod tests {
         assert!(norm(&[1e-30f32; 4]) > 0.0);
         assert!(norm(&[f32::from_bits(1)]) > 0.0);
         assert_eq!(norm(&[0.0f32; 4]), 0.0);
+    }
+
+    fn scores<T>(top: TopK<T>) -> Vec<f64> {
+        top.into_hits().into_iter().map(|(s, _)| s).collect()
+    }
+
+    /// Distances ascend, similarities descend.
+    #[test]
+    fn top_k_orders_distances_ascending_and_similarities_descending() {
+        let mut cosine = TopK::new(2, Cosine);
+        let mut dot = TopK::new(2, DotProduct);
+        for s in [0.9, 0.1, 0.5] {
+            cosine.offer(s, ());
+            dot.offer(s, ());
+        }
+        assert_eq!(scores(cosine), [0.1, 0.5]);
+        assert_eq!(scores(dot), [0.9, 0.5]);
+    }
+
+    /// Each kept hit keeps its own value: offered worst first, so every insert lands
+    /// at the front and an off-by-one would pair a score with a neighbour's value.
+    #[test]
+    fn a_kept_hit_keeps_its_own_value() {
+        let mut top = TopK::new(3, Cosine);
+        for (score, tag) in [(0.9, 9), (0.5, 5), (0.1, 1)] {
+            top.offer(score, tag);
+        }
+        assert_eq!(top.into_hits(), [(0.1, 1), (0.5, 5), (0.9, 9)]);
+    }
+
+    /// Hits with equal scores keep the order in which they were offered, also when a
+    /// later one would fit.
+    #[test]
+    fn equal_scores_keep_the_order_they_were_offered_in() {
+        let mut top = TopK::new(3, DotProduct);
+        for (score, tag) in [
+            (16_777_216.0, "a"),
+            (16_777_218.0, "b"),
+            (16_777_218.0, "c"),
+            (16_777_218.0, "d"),
+        ] {
+            top.offer(score, tag);
+        }
+        let tags: Vec<_> = top.into_hits().into_iter().map(|(_, tag)| tag).collect();
+        assert_eq!(tags, ["b", "c", "d"]);
+    }
+
+    #[test]
+    fn top_k_of_zero_keeps_nothing() {
+        let mut top = TopK::new(0, Cosine);
+        top.offer(0.5, ());
+        assert!(top.into_hits().is_empty());
     }
 }
