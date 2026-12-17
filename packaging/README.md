@@ -218,10 +218,10 @@ deliberate second step, each a separately approved workflow run):
    registry at `X.Y.Z` with a provenance attestation whose signed statement
    names this repository, `main`, and `npm-publish.yml` or
    `release-publish.yml` (which calls it), and refuses to move `latest`
-   backwards; the five verify legs run again; then the run re-reads every
-   `latest`, adds and removes a transient tag on every package (a write,
-   which proves the OIDC credential and the dist-tag permission on each
-   entry before `latest` moves), moves `latest` to `X.Y.Z` on each platform
+   backwards; the five verify legs run again; then the run adds and removes
+   a transient tag on every package (a write, which proves the OIDC
+   credential and the dist-tag permission on each entry before `latest`
+   moves), re-reads every `latest`, moves `latest` to `X.Y.Z` on each platform
    package and the launcher with `npm dist-tag add` over the same OIDC
    credential, and reads every tag back from the registry. No maintainer
    login or token is involved. Re-running `promote` for the version `latest`
