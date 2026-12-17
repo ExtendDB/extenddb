@@ -20,8 +20,9 @@ Amazon DynamoDB in us-east-1 on 16 Dec 2026, on four tables, two of them
 holding one item. The UpdateTable answer and each DescribeTable of the first 25
 to 35 s reported the index with ``Backfilling`` false. SearchVectors answered
 that the table does not have the index, and so did Query and Scan with the
-index name (measured 17 Dec 2026). A PutItem with ``ReturnConsumedCapacity``
-INDEXES carried no ``VectorIndexes`` member. After that, DescribeTable reported
+index name (measured 17 Dec 2026). A PutItem, an UpdateItem that sets the
+vector and a DeleteItem with ``ReturnConsumedCapacity`` INDEXES carried no
+``VectorIndexes`` member (measured 16 and 17 Dec 2026). After that, DescribeTable reported
 ``Backfilling`` true, and SearchVectors answered that it cannot search the
 backfilling index. On 5 of 14 tables polled until ACTIVE, DescribeTable
 reported ``Backfilling`` false again for about 1 to 2 s before ACTIVE (measured
@@ -91,7 +92,7 @@ SEARCH_ANSWER = {
     "backfilling": (400, "ValidationException", "Cannot search backfilling vector index: vix"),
 }
 READ_ANSWER = {"allocating": NOT_FOUND}
-PUT_ANSWER = {"allocating": {"CapacityUnits": 1.0, "Table": {"CapacityUnits": 1.0}}}
+WRITE_ANSWER = {"allocating": {"CapacityUnits": 1.0, "Table": {"CapacityUnits": 1.0}}}
 # Each row: a reading, the phase it is taken in, and the answers of its kind.
 ROWS = {
     "update-table-answer": ("allocating", INDEX),
@@ -99,7 +100,9 @@ ROWS = {
     "search-vectors-allocating": ("allocating", SEARCH_ANSWER),
     "query-allocating": ("allocating", READ_ANSWER),
     "scan-allocating": ("allocating", READ_ANSWER),
-    "put-item-allocating": ("allocating", PUT_ANSWER),
+    "put-item-allocating": ("allocating", WRITE_ANSWER),
+    "update-item-allocating": ("allocating", WRITE_ANSWER),
+    "delete-item-allocating": ("allocating", WRITE_ANSWER),
     "describe-table-backfilling": ("backfilling", INDEX),
     "search-vectors-backfilling": ("backfilling", SEARCH_ANSWER),
 }
@@ -129,11 +132,10 @@ def refusal(operation: str, name: str, body: dict) -> tuple:
     return resp.status_code, resp.json().get("__type", "").split("#")[-1], message(resp)
 
 
-def put_capacity(name: str) -> dict:
-    """The ConsumedCapacity of a PutItem of a new item, without its TableName."""
-    item = {**ITEM, "pk": {"S": "w-1"}}
+def write_capacity(name: str, operation: str, body: dict) -> dict:
+    """The ConsumedCapacity of a write with INDEXES, without its TableName."""
     resp = signed_post(
-        "PutItem", {"TableName": name, "Item": item, "ReturnConsumedCapacity": "INDEXES"}
+        operation, {"TableName": name, **body, "ReturnConsumedCapacity": "INDEXES"}
     )
     assert resp.status_code == 200, resp.text
     capacity = resp.json()["ConsumedCapacity"]
@@ -185,7 +187,17 @@ def readings(dynamodb_client):
         take("search-vectors-allocating", refusal("SearchVectors", table, SEARCH))
         take("query-allocating", refusal("Query", table, QUERY))
         take("scan-allocating", refusal("Scan", table, {"IndexName": "vix"}))
-        take("put-item-allocating", put_capacity(table))
+        written = {**ITEM, "pk": {"S": "w-1"}}
+        take("put-item-allocating", write_capacity(table, "PutItem", {"Item": written}))
+        new_vector = {"L": [{"N": "0"}, {"N": "1"}, {"N": "0"}]}
+        set_vector = {
+            "Key": {"pk": ITEM["pk"]},
+            "UpdateExpression": "SET embedding = :v",
+            "ExpressionAttributeValues": {":v": new_vector},
+        }
+        take("update-item-allocating", write_capacity(table, "UpdateItem", set_vector))
+        removed = {"Key": {"pk": written["pk"]}}
+        take("delete-item-allocating", write_capacity(table, "DeleteItem", removed))
         # Each reading of the first phase was taken in it.
         assert described_phase(table) == INDEX["allocating"], "the first phase ended"
 
@@ -203,13 +215,15 @@ def readings(dynamodb_client):
         take("search-vectors-backfilling", searched)
         yield taken
     finally:
-        if ENDPOINT_VAR:
-            # ExtendDB refuses DeleteTable while the index is CREATING.
+        # ExtendDB refuses DeleteTable while the index is CREATING, and DynamoDB
+        # while it reports Backfilling true. wait_active gives up after 180 s
+        # on ExtendDB and 1800 s on the service.
+        if signed_post("DescribeTable", {"TableName": table}).status_code == 200:
             wait_active(table)
-        try:
-            dynamodb_client.delete_table(TableName=table)
-        except dynamodb_client.exceptions.ResourceNotFoundException:
-            pass
+            try:
+                dynamodb_client.delete_table(TableName=table)
+            except dynamodb_client.exceptions.ResourceNotFoundException:
+                pass
 
 
 def test_the_first_requests_after_the_index_reports_active_are_served(name):
