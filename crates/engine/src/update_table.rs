@@ -155,6 +155,7 @@ pub async fn handle_update_table(
     // PAY_PER_REQUEST with throughput and a table throughput of 0 each
     // answered before the stream rule and the index length).
     crate::gsi_updates::validate_gsi_updates(&input)?;
+
     // The service answers a vector index Create's ProjectionType and the one
     // online index action rule after the billing mode rules and the index
     // rules above (measured 2026-12-17).
