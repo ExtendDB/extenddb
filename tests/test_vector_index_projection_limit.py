@@ -10,7 +10,8 @@ with ``ValidationException`` and the count of the first index over the limit.
 The rows that pair the count with another fault give the answer the service
 reports first, and the UpdateTable rows with no index over the limit hold the
 order of the rules around the count. Every row was measured twice in us-east-1
-on 2026-12-15.
+on 2026-12-15, and the two rows beside the budget of 100 projected attributes
+on 2026-12-17.
 
 Requests are raw JSON (a client library may not model VectorIndexes). A row
 is skipped on a backend that refuses vector indexes before these checks.
@@ -120,6 +121,21 @@ NINETEEN = tuple(f"f{i}" for i in range(19))
 FIRST = {"Create": vector(0, 20)}
 GSI_CREATE = {"Create": gsi("gsi1", {"ProjectionType": "KEYS_ONLY"})}
 GSI_DEFS = [{"AttributeName": "gsi", "AttributeType": "S"}]
+# Five GSIs that project 20 names each: 100, the budget of projected attributes
+# across all indexes.
+FIVE_GSIS = [
+    gsi(f"idx{i}", {"ProjectionType": "INCLUDE", "NonKeyAttributes": [f"g{i}-{j}" for j in range(20)]})
+    for i in range(5)
+]
+# The table an UpdateTable row goes to, created first under the row's name.
+TABLE_FIRST = {
+    "update_before_budget": {
+        "AttributeDefinitions": [{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "gsi")],
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "BillingMode": "PAY_PER_REQUEST",
+        "GlobalSecondaryIndexes": FIVE_GSIS,
+    },
+}
 
 # (label, operation, body without TableName, expected message or None if served)
 ROWS = [
@@ -281,6 +297,12 @@ ROWS = [
         "before_stream_specification",
         "CreateTable",
         table([vector(0, 20)], StreamSpecification={"StreamEnabled": True}),
+        over(21),
+    ),
+    (
+        "before_budget",
+        "CreateTable",
+        table([vector(0, 20)], ("gsi",), GlobalSecondaryIndexes=FIVE_GSIS),
         over(21),
     ),
     (
@@ -447,6 +469,8 @@ ROWS = [
         {"StreamSpecification": {"StreamEnabled": True}, "VectorIndexUpdates": [FIRST]},
         over(21),
     ),
+    # On a table whose GSIs project 100 names (TABLE_FIRST).
+    ("update_before_budget", "UpdateTable", {"VectorIndexUpdates": [FIRST]}, over(21)),
     # UpdateTable with no index over the limit: the order of the rules around the count.
     (
         "update_projection_all",
@@ -549,6 +573,12 @@ def name(dynamodb_client, unique_table_name):
 
 @pytest.mark.parametrize("label,operation,body,expected", ROWS, ids=[r[0] for r in ROWS])
 def test_vector_index_projection_limit(dynamodb_client, name, label, operation, body, expected):
+    if label in TABLE_FIRST:
+        status, answer = raw_signed_request.client_post(
+            dynamodb_client, "CreateTable", {"TableName": name, **TABLE_FIRST[label]}
+        )
+        assert status == 200, answer
+        wait_active(name)
     status, answer = raw_signed_request.client_post(
         dynamodb_client, operation, {"TableName": name, **body}
     )
