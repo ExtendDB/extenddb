@@ -324,8 +324,9 @@ Parentheses around one term or around the whole condition do not count.
 `ExpressionAttributeNames` and `ExpressionAttributeValues` do not count on a
 member with no expression. Beside an expression, the service and ExtendDB
 refuse a name or a value that it does not use. An `ExecuteTransaction`
-statement compares as the service reads it: the `WHERE` without its key
-equality and as written, a chain nested from the left and `NOT` as written.
+statement compares as the service reads it. Its `WHERE` compares without its
+key equality, with each chain nested from the left. `NOT` and a comparison
+with `TRUE` or `FALSE` compare as written.
 An `UPDATE` compares as `attribute_exists` of the partition key `AND` that,
 and a `DELETE` or an `EXISTS` as that alone. The terms of a condition keep
 their order.

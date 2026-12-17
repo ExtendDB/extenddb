@@ -9,16 +9,16 @@
 - `ReturnValuesOnConditionCheckFailure` `NONE` in place of no setting
 - `ExpressionAttributeNames` or `ExpressionAttributeValues` on a member with no expression. Beside an expression, DynamoDB and ExtendDB refuse a name or a value that the expression does not use.
 
-An ExecuteTransaction statement compares as DynamoDB reads it. The `WHERE` counts without its key equality and as written, with each `AND` and `OR` chain nested from the left and `NOT` as written. An `UPDATE` counts as `attribute_exists` of the partition key `AND` that, and a `DELETE` or an `EXISTS` as that alone. So these retries replay:
+An ExecuteTransaction statement compares as DynamoDB reads it. The `WHERE` counts without its key equality and as written, with each `AND` and `OR` chain nested from the left, and `NOT` and a comparison with `TRUE` or `FALSE` as written. An `UPDATE` counts as `attribute_exists` of the partition key `AND` that, and a `DELETE` or an `EXISTS` as that alone. So these retries replay:
 
 - `INSERT INTO t VALUE {'pk': 'k', 'a': 1}`, sent again as a `Put` of the item with `attribute_not_exists(pk)`
 - `UPDATE t SET c = 'z' WHERE pk = 'k' AND a = 'x' AND b = 'y' AND n = 5`, sent again as an `Update` with `attribute_exists(pk) AND ((a = :v AND b = :w) AND n = :o)`
 - `UPDATE ... WHERE pk = 'k' AND a IS NOT MISSING`, sent again as an `Update` with `attribute_exists(pk) AND NOT attribute_not_exists(a)`
 - `DELETE FROM t WHERE pk = 'k' AND a = 'x'`, sent again as a `Delete` with `a = :v`
 
-Before this change, each of these retries answered `IdempotentParameterMismatchException`. Other retries still answer `IdempotentParameterMismatchException`, as on DynamoDB. Examples are a retry with another value, and a retry with the terms of a condition in another order. Another example is a retry with the first terms of a chain in parentheses, as in `(a AND b) AND c`.
+Before this change, each of these retries answered `IdempotentParameterMismatchException`. Other retries still answer `IdempotentParameterMismatchException`, as on DynamoDB. Examples are a retry with another value, and a retry with the terms of a condition in another order. Another example is a retry with the first terms of a chain in parentheses, as in `(a AND b) AND c`. A statement with `(a = 'x') = TRUE` sent again as a member with `a = :v` gets it too.
 
-Some ExecuteTransaction retries replayed before this change and now answer `IdempotentParameterMismatchException`, as on DynamoDB (#2410). Examples are a retry with the `WHERE` of a statement grouped another way, as in `a = 'x' AND (b = 'y' AND n = 5)` for `a = 'x' AND b = 'y' AND n = 5`, and a retry with `NOT zz IS NOT MISSING` written as `zz IS MISSING`.
+Some ExecuteTransaction retries replayed before this change and now answer `IdempotentParameterMismatchException`, as on DynamoDB. Examples are a retry with the `WHERE` of a statement grouped another way, as in `a = 'x' AND (b = 'y' AND n = 5)` for `a = 'x' AND b = 'y' AND n = 5`, and a retry with `NOT zz IS NOT MISSING` written as `zz IS MISSING` (#2410). Another example is a retry with `(a = 'x') = TRUE` written as `a = 'x'`.
 
 **Who is affected.** A client or a test that expects `IdempotentParameterMismatchException` or a replay for one of these retries. During an upgrade or a downgrade, a token that the other version stored can answer `IdempotentParameterMismatchException` to an identical retry while the backend keeps the token. This applies to a request with any of these:
 

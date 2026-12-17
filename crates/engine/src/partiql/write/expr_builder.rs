@@ -6,7 +6,9 @@
 use serde_json::{Map, Value};
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::partiql::ast::{ArithOp, Operand, Path, PathStep, TypeName, WhereExpr};
+use extenddb_core::partiql::ast::{
+    ArithOp, BooleanComparison, Operand, Path, PathStep, TypeName, WhereExpr,
+};
 use extenddb_core::types::AttributeValue;
 
 use super::{av_type_label, to_json_value};
@@ -145,6 +147,17 @@ impl ExprBuilder {
     /// top `AND` chain that is not in it (a key equality) is left out, and
     /// its `AND` with it. `None` when nothing is left.
     ///
+    /// A comparison with `TRUE` or `FALSE` has no form in a condition
+    /// expression, so it is written as `(:equal_true = :equal_true AND c)`,
+    /// with `equal` or `not_equal` and the literal as the statement writes
+    /// them. Its placeholder has no value, which validation refuses in a
+    /// `TransactWriteItems` member, so only the same comparison compares
+    /// equal (measured 2026-12-17: `(a = 'x') = TRUE` against `a = :v`,
+    /// `a = 'x'` or `(a = 'x') <> FALSE` gets the mismatch, and against
+    /// `(a = 'x') = true` it replays). The text still parses, so a number
+    /// spelt another way or `SET` actions in another order beside it replay,
+    /// as on the service.
+    ///
     /// The walk keeps its own stack, as `expr_bridge::condition_text` does.
     pub(super) fn compared(
         &mut self,
@@ -157,6 +170,8 @@ impl ExprBuilder {
             Write(&'e WhereExpr, bool),
             Join(&'static str),
             Not,
+            /// The condition just written, compared with a boolean.
+            Compared(BooleanComparison),
         }
         let mut steps = vec![Step::Write(expr, terms.is_some())];
         let mut written: Vec<Option<String>> = Vec::new();
@@ -175,6 +190,13 @@ impl ExprBuilder {
                 Step::Not => {
                     let inner = written.pop().flatten();
                     written.push(inner.map(|inner| format!("NOT {inner}")));
+                    continue;
+                }
+                Step::Compared(BooleanComparison { equal, literal }) => {
+                    let marker =
+                        format!(":{}_{literal}", if equal { "equal" } else { "not_equal" });
+                    let inner = written.pop().flatten();
+                    written.push(inner.map(|inner| format!("({marker} = {marker} AND {inner})")));
                     continue;
                 }
             };
@@ -200,10 +222,7 @@ impl ExprBuilder {
                 }
                 WhereExpr::Not(inner) => steps.extend([Step::Not, Step::Write(inner, false)]),
                 WhereExpr::ComparedWithBoolean(inner, comparison) => {
-                    if comparison.negates() {
-                        steps.push(Step::Not);
-                    }
-                    steps.push(Step::Write(inner, false));
+                    steps.extend([Step::Compared(*comparison), Step::Write(inner, false)]);
                 }
                 WhereExpr::IsMissing(path, missing) => {
                     let test = format!("attribute_not_exists({})", self.path(path));

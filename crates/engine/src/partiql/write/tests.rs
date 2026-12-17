@@ -403,6 +403,14 @@ fn a_where_is_compared_without_its_key_and_as_written() {
         ("NOT a IS MISSING", "NOT attribute_not_exists(#n0)"),
         ("NOT zz IS NOT MISSING", "NOT NOT attribute_not_exists(#n0)"),
         ("NOT (a = 'x' AND b = 'y')", "NOT (#n0 = :v0 AND #n1 = :v1)"),
+        (
+            "(a = 'x') = TRUE",
+            "(:equal_true = :equal_true AND #n0 = :v0)",
+        ),
+        (
+            "(a = 'q') <> false",
+            "(:not_equal_false = :not_equal_false AND #n0 = :v0)",
+        ),
     ] {
         assert_eq!(compared(condition).as_deref(), Some(want), "{condition}");
     }

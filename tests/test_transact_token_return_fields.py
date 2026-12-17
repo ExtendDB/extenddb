@@ -29,13 +29,17 @@ test_changed_items_and_return_field_is_a_mismatch was measured on
 measured on 2026-11-10, two sends. The tests run against both Amazon
 DynamoDB and ExtendDB.
 
-A replay is compared by the meaning of the request, for TransactWriteItems
-and ExecuteTransaction alike: a second request that writes the same members
-in another form replays, and so does an ExecuteTransaction statement sent
-again as the TransactWriteItems member it runs as. An AND or OR chain
-compares as nested from the right. The rows of
-test_same_meaning_in_another_form were measured on 2026-12-17, two sends
-each.
+A replay is compared by the meaning of the request. A TransactWriteItems
+request that writes the same members in another form replays, and its AND
+and OR chains compare as nested from the right. An ExecuteTransaction
+statement compares as the service reads it: its WHERE without the key
+equality, each AND and OR chain nested from the left. NOT and a comparison
+with TRUE or FALSE count as written. An UPDATE compares as attribute_exists
+of the partition key AND that condition, a DELETE or an EXISTS as that
+condition alone. An INSERT compares as the Put it runs as. So a statement
+sent again as a TransactWriteItems member replays only when the member's
+condition has that form. The rows of test_same_meaning_in_another_form were
+measured on 2026-12-17, two sends each.
 """
 
 from __future__ import annotations
@@ -780,6 +784,32 @@ SAME_MEANING = [
         _twi(_delete(ConditionExpression="(a = :v AND b = :w) AND n = :o", ExpressionAttributeValues=XYN_VALUES)),
         True,
         id="et-delete-key-in-the-middle-then-residual",
+    ),
+    # A comparison with TRUE or FALSE compares as written: neither a
+    # TransactWriteItems member nor a statement without it replays it.
+    pytest.param(
+        XYN,
+        _et(_delete_where("(a = 'x') = TRUE")),
+        _twi(_delete(ConditionExpression="a = :v", ExpressionAttributeValues={":v": X})),
+        False,
+        id="et-delete-equal-true-then-delete",
+    ),
+    *(
+        pytest.param(XYN, _et(_set_c(where)), _twi(_set_c_where(cond, {":v": {"S": v}})), False, id=rid)
+        for rid, where, cond, v in (
+            ("et-update-equal-true-then-update", "(a = 'x') = TRUE", "attribute_exists(pk) AND a = :v", "x"),
+            ("et-update-equal-false-then-update-not", "(a = 'q') = FALSE", "attribute_exists(pk) AND NOT a = :v", "q"),
+            ("et-update-not-equal-true-then-update-not", "(a = 'q') <> TRUE", "attribute_exists(pk) AND NOT a = :v", "q"),
+            ("et-update-not-equal-false-then-update", "(a = 'x') <> FALSE", "attribute_exists(pk) AND a = :v", "x"),
+        )
+    ),
+    *(
+        pytest.param(XYN, _et(_set_c(first)), _et(_set_c(second)), False, id=rid)
+        for rid, first, second in (
+            ("et-update-equal-true-then-without", "(a = 'x') = TRUE", "a = 'x'"),
+            ("et-update-equal-false-then-not", "(a = 'q') = FALSE", "NOT a = 'q'"),
+            ("et-update-equal-true-then-not-equal-false", "(a = 'x') = TRUE", "(a = 'x') <> FALSE"),
+        )
     ),
     # One ExecuteTransaction statement against another, the WHERE grouped
     # another way or NOT written another way (#2410).
