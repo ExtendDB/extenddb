@@ -67,8 +67,8 @@ pub const GSI_BACKFILL_TEST_GATE: &str = "gsi_backfill_test_gate";
 /// MongoDB builds do not compile the hook.
 pub const UNKNOWN_COMMIT_TEST_GATE: &str = "unknown_commit_test_gate";
 
-/// Minimum milliseconds an UpdateTable-created vector index stays in `CREATING`
-/// before its `ACTIVE` flip.
+/// Minimum milliseconds an UpdateTable-created vector index reports `CREATING`
+/// with `Backfilling: true` before its `ACTIVE` flip.
 ///
 /// The service's online-index machinery never completes an added index
 /// instantly (~17 minutes observed for a 25-item table, eu-west-2, 2026-08-11),

@@ -126,10 +126,11 @@ async fn a_description_read_across_the_activation_reports_one_status() {
 
 /// A vector index that `UpdateTable` adds reports `CREATING` with
 /// `Backfilling` false for `control_plane_delay_seconds` when
-/// `vector_allocation_phase_delay_ms` is unset: the first of the two phases
-/// measured in us-east-1 on 2026-12-16.
+/// `vector_allocation_phase_delay_ms` is unset, then `Backfilling` true for
+/// `vector_index_min_creating_ms` (1 s by default): the two phases measured
+/// in us-east-1 on 2026-12-16.
 #[tokio::test]
-async fn an_added_vector_index_reports_backfilling_false_for_the_control_plane_delay() {
+async fn an_added_vector_index_reports_backfilling_false_then_true() {
     let (engine, _dir) = file_engine(0).await;
     let mut table = input();
     let update = UpdateTableInput {
@@ -153,20 +154,23 @@ async fn an_added_vector_index_reports_backfilling_false_for_the_control_plane_d
         .await
         .expect("add the vector index");
     // Read after a phase of 0 s would have ended, one task spawn after the
-    // UpdateTable, and well before this phase of 2 s ends.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let desc = engine
-        .describe_table(
-            ACCOUNT,
-            DescribeTableInput {
-                table_name: TABLE.to_owned(),
-            },
-        )
-        .await
-        .expect("describe");
-    let index = &desc.vector_indexes.expect("the vector index")[0];
-    assert_eq!(
-        (index.index_status, index.backfilling),
-        (IndexStatus::Creating, Some(false))
-    );
+    // UpdateTable, and well before this phase of 2 s ends. The second read
+    // is 0.5 s into the second phase, which lasts 1 s.
+    for (wait_ms, backfilling) in [(500, false), (2_000, true)] {
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        let desc = engine
+            .describe_table(
+                ACCOUNT,
+                DescribeTableInput {
+                    table_name: TABLE.to_owned(),
+                },
+            )
+            .await
+            .expect("describe");
+        let index = &desc.vector_indexes.expect("the vector index")[0];
+        assert_eq!(
+            (index.index_status, index.backfilling),
+            (IndexStatus::Creating, Some(backfilling))
+        );
+    }
 }

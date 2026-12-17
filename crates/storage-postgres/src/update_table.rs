@@ -1291,13 +1291,13 @@ impl PostgresEngine {
         // How long the index stays in the resource-allocation phase before the
         // flip below, inside the detached task this call spawns.
         let allocation_delay = self.vector_allocation_phase_delay().await;
-        // The floor on how long the index stays CREATING, captured with the
-        // creation instant here so the hold measures from when the caller could
-        // first observe the index. The wait itself lives in the shared driver,
-        // beside the flip it delays; the SQLite backend applies the same floor.
+        // The floor on how long the index reports `Backfilling: true` before it
+        // is ACTIVE, counted from the flip to backfilling below, so the second
+        // phase is observable however long the first one lasts. The wait itself
+        // lives in the shared driver, beside the flip it delays; the SQLite
+        // backend applies the same floor.
         let min_creating =
             std::time::Duration::from_millis(self.vector_index_min_creating_ms().await);
-        let created_at = tokio::time::Instant::now();
         let ownership_pool = self.data_pool.clone();
         let ownership_id = index_id.to_owned();
         let hold_table_id = table_id.to_owned();
@@ -1367,7 +1367,7 @@ impl PostgresEngine {
                 &index_name,
                 extenddb_storage::vector_lifecycle::BACKFILL_BATCH,
                 batch_delay,
-                Some(created_at + min_creating),
+                Some(tokio::time::Instant::now() + min_creating),
             )
             .await;
         });
