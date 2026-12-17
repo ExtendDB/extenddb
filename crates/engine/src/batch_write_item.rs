@@ -634,6 +634,11 @@ fn extract_write_key(wr: &WriteRequest, key_schema: &[KeySchemaElement]) -> Item
 }
 
 /// Collect `ItemCollectionMetrics` for a single item if requested and the table has an LSI.
+///
+/// The service lists each item collection of a table once, however many Puts
+/// and Deletes of the batch reach it (measured 2026-12-17 in us-east-1). The
+/// request parser stores a number in its shortest form, so `61` and `61.0`
+/// are one collection here too.
 fn collect_icm_if_needed(
     ricm: ReturnItemCollectionMetrics,
     key_info: &extenddb_core::types::TableKeyInfo,
@@ -644,7 +649,13 @@ fn collect_icm_if_needed(
     if let Some(m) =
         capacity_helpers::item_metrics(ricm, &key_info.key_schema, item_or_key, key_info.has_lsi)
     {
-        all_icm.entry(table_name.to_owned()).or_default().push(m);
+        let listed = all_icm.entry(table_name.to_owned()).or_default();
+        if !listed
+            .iter()
+            .any(|seen| seen.item_collection_key == m.item_collection_key)
+        {
+            listed.push(m);
+        }
     }
 }
 

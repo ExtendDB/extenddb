@@ -45,13 +45,15 @@ Key-shaped APIs (GetItem, DeleteItem, UpdateItem, the batch key paths, and a
 BatchWriteItem Put) refuse a key with a missing, mistyped, or extra attribute
 with `The provided key element does not match the schema`; PutItem names the
 attribute. BatchWriteItem returns `ItemCollectionMetrics: {}` when SIZE is
-requested and no written table has a local secondary index.
+requested and no written table has a local secondary index, and lists each
+item collection it writes once.
 
 Dual-target: runs against the service and against ExtendDB on every backend.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 
@@ -117,12 +119,11 @@ def range_table(dynamodb_client):
         yield name
 
 
-@pytest.fixture(scope="module")
-def lsi_table(dynamodb_client):
-    with scoped_table(
-        dynamodb_client,
+def _lsi_table(client, pk_type: str):
+    return scoped_table(
+        client,
         attribute_definitions=[
-            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "pk", "AttributeType": pk_type},
             {"AttributeName": "sk", "AttributeType": "S"},
             {"AttributeName": "alt", "AttributeType": "S"},
         ],
@@ -140,7 +141,18 @@ def lsi_table(dynamodb_client):
                 "Projection": {"ProjectionType": "ALL"},
             }
         ],
-    ) as name:
+    )
+
+
+@pytest.fixture(scope="module")
+def lsi_table(dynamodb_client):
+    with _lsi_table(dynamodb_client, "S") as name:
+        yield name
+
+
+@pytest.fixture(scope="module")
+def lsi_number_table(dynamodb_client):
+    with _lsi_table(dynamodb_client, "N") as name:
         yield name
 
 
@@ -720,7 +732,58 @@ class TestKeyShapeMessages:
                 "One or more parameter values were invalid: Size of hashkey has exceeded the maximum size limit of2048 bytes")
 
 
+# The item collections BatchWriteItem lists with ReturnItemCollectionMetrics
+# SIZE: each collection the batch writes, once for each table, however many of
+# its Puts and Deletes reach it, and also when a Delete leaves it empty. Each
+# entry has SizeEstimateRangeGB [0.0, 1.0], and the entries come in no fixed
+# order. A row gives the items put before the batch as (table, partition key,
+# sort key), the writes of the batch, and the partition keys listed for each
+# table. Table "s" is lsi_table (pk S) and "n" is lsi_number_table (pk N).
+# {p} is a number of the test's own. Measured in us-east-1 on 2026-12-17, each
+# request twice.
+COLLECTION_ROWS = [
+    pytest.param([], [("put", "s", "{p}a", "1"), ("put", "s", "{p}a", "2"), ("put", "s", "{p}b", "1")],
+                 {"s": ["{p}a", "{p}b"]}, id="two-puts-in-one-collection"),
+    pytest.param([("s", "{p}a", "2")], [("put", "s", "{p}a", "1"), ("delete", "s", "{p}a", "2")],
+                 {"s": ["{p}a"]}, id="a-put-and-a-delete-in-one-collection"),
+    pytest.param([], [("put", "s", "{p}a", "1"), ("put", "s", "{p}a", "2"),
+                      ("put", "n", "{p}", "1"), ("put", "n", "{p}", "2")],
+                 {"s": ["{p}a"], "n": ["{p}"]}, id="two-tables"),
+    pytest.param([("s", "{p}a", "1")], [("delete", "s", "{p}a", "1"), ("put", "s", "{p}b", "1")],
+                 {"s": ["{p}a", "{p}b"]}, id="a-delete-empties-its-collection"),
+    pytest.param([], [("put", "n", "{p}", "1"), ("put", "n", "{p}.0", "2")],
+                 {"n": ["{p}"]}, id="one-number-in-two-forms"),
+]
+
+
 class TestBatchWriteItemCollectionMetrics:
+    @pytest.mark.parametrize("before,writes,listed", COLLECTION_ROWS)
+    def test_each_collection_is_listed_once(self, dynamodb_client, lsi_table, lsi_number_table,
+                                            before, writes, listed):
+        p = str(10**8 + uuid.uuid4().int % (9 * 10**8))
+        tables = {"s": (lsi_table, "S"), "n": (lsi_number_table, "N")}
+
+        def key(t, pk, sk):
+            return {"pk": {tables[t][1]: pk.format(p=p)}, "sk": {"S": sk}}
+
+        def by_key(metrics):
+            return sorted(metrics, key=lambda m: json.dumps(m["ItemCollectionKey"], sort_keys=True))
+
+        for t, pk, sk in before:
+            dynamodb_client.put_item(TableName=tables[t][0], Item={**key(t, pk, sk), "alt": {"S": "l"}})
+        request_items: dict = {}
+        for op, t, pk, sk in writes:
+            write = ({"PutRequest": {"Item": {**key(t, pk, sk), "alt": {"S": "l"}}}} if op == "put"
+                     else {"DeleteRequest": {"Key": key(t, pk, sk)}})
+            request_items.setdefault(tables[t][0], []).append(write)
+        resp = dynamodb_client.batch_write_item(RequestItems=request_items, ReturnItemCollectionMetrics="SIZE")
+        assert resp["UnprocessedItems"] == {}
+        assert {t: by_key(m) for t, m in resp["ItemCollectionMetrics"].items()} == {
+            tables[t][0]: by_key([{"ItemCollectionKey": {"pk": {tables[t][1]: pk.format(p=p)}},
+                                   "SizeEstimateRangeGB": [0.0, 1.0]} for pk in pks])
+            for t, pks in listed.items()
+        }
+
     def test_empty_map_when_requested_without_an_lsi(self, dynamodb_client, table):
         resp = dynamodb_client.batch_write_item(RequestItems={table: [{"PutRequest": {"Item": {"pk": {"S": "icm"}}}}]},
                                                 ReturnItemCollectionMetrics="SIZE")
