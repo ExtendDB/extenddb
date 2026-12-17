@@ -177,8 +177,13 @@ fn merge_definitions(
 }
 
 /// Whether `item` has an entry in an index keyed by `key_schema`: every key
-/// attribute is present, of its declared scalar type, and not empty. An item
-/// that fails this has no entry, as the backfill gives it none.
+/// attribute is present, a scalar of its declared type, and not empty. An
+/// item that fails this has no entry, as the backfill gives it none.
+///
+/// A key attribute that `definitions` does not declare is checked as the
+/// backfill and the index key checks treat it: any non-empty scalar is
+/// indexed, under the type it has. Only a declared type can make a value the
+/// wrong type.
 pub(crate) fn indexable(
     item: &Item,
     key_schema: &[KeySchemaElement],
@@ -190,9 +195,9 @@ pub(crate) fn indexable(
             .find(|d| d.attribute_name == k.attribute_name)
             .map(|d| d.attribute_type);
         match (item.get(&k.attribute_name), declared) {
-            (Some(AttributeValue::S(s)), Some(ScalarAttributeType::S)) => !s.is_empty(),
-            (Some(AttributeValue::N(_)), Some(ScalarAttributeType::N)) => true,
-            (Some(AttributeValue::B(b)), Some(ScalarAttributeType::B)) => !b.is_empty(),
+            (Some(AttributeValue::S(s)), Some(ScalarAttributeType::S) | None) => !s.is_empty(),
+            (Some(AttributeValue::N(_)), Some(ScalarAttributeType::N) | None) => true,
+            (Some(AttributeValue::B(b)), Some(ScalarAttributeType::B) | None) => !b.is_empty(),
             _ => false,
         }
     })
@@ -533,5 +538,73 @@ pub(crate) async fn hold_repair(table_id: &str) {
     if let Some(hold) = hold {
         hold.reached.notify_one();
         hold.release.notified().await;
+    }
+}
+
+#[cfg(test)]
+mod indexable_tests {
+    use super::indexable;
+    use extenddb_core::types::{
+        AttributeDefinition, AttributeValue, Item, KeySchemaElement, KeyType, ScalarAttributeType,
+    };
+
+    fn gk_schema() -> Vec<KeySchemaElement> {
+        vec![KeySchemaElement {
+            attribute_name: "gk".to_owned(),
+            key_type: KeyType::Hash,
+        }]
+    }
+
+    fn with_gk(value: AttributeValue) -> Item {
+        Item::from([
+            ("pk".to_owned(), AttributeValue::S("p".to_owned())),
+            ("gk".to_owned(), value),
+        ])
+    }
+
+    /// With no definition of the key attribute, a non-empty scalar is
+    /// indexed and an empty or non-scalar value is not, as the backfill
+    /// indexes it. The index key checks do not type-check such an attribute,
+    /// so a write that stored the item expects its entry.
+    #[test]
+    fn an_undeclared_key_attribute_is_indexed_when_it_is_a_non_empty_scalar() {
+        let schema = gk_schema();
+        let none: &[AttributeDefinition] = &[];
+        for value in [
+            AttributeValue::S("g".to_owned()),
+            AttributeValue::N("1".to_owned()),
+            AttributeValue::B(vec![1]),
+        ] {
+            assert!(indexable(&with_gk(value.clone()), &schema, none), "{value:?}");
+        }
+        for value in [
+            AttributeValue::S(String::new()),
+            AttributeValue::B(Vec::new()),
+            AttributeValue::Bool(true),
+        ] {
+            assert!(!indexable(&with_gk(value.clone()), &schema, none), "{value:?}");
+        }
+        let pk_only = Item::from([("pk".to_owned(), AttributeValue::S("p".to_owned()))]);
+        assert!(!indexable(&pk_only, &schema, none));
+    }
+
+    /// A declared type admits only values of that type.
+    #[test]
+    fn a_declared_key_attribute_is_indexed_only_under_its_type() {
+        let schema = gk_schema();
+        let declared = [AttributeDefinition {
+            attribute_name: "gk".to_owned(),
+            attribute_type: ScalarAttributeType::S,
+        }];
+        assert!(indexable(
+            &with_gk(AttributeValue::S("g".to_owned())),
+            &schema,
+            &declared
+        ));
+        assert!(!indexable(
+            &with_gk(AttributeValue::N("1".to_owned())),
+            &schema,
+            &declared
+        ));
     }
 }
