@@ -61,6 +61,7 @@ pub use projection::{
     paths_meeting, render_path,
 };
 pub use reserved_words::validate_no_reserved_words;
+pub(crate) use resolver::number_value;
 pub use resolver::{
     ExpressionMaps, attribute_type_code, collect_value_placeholders, resolve_element_name,
     resolve_name_ref, resolve_path, validate_begins_with_operands, validate_expression_param_usage,

@@ -393,22 +393,48 @@ async fn fetch_session_data_and_tags_by_key(
         },
     )?;
 
-    // Merge: start from a clone of role tags (we need to mutate-and-overlay
-    // session tags). The clone happens once per request even if the session
-    // is absent — acceptable; merging into-place is the simplest semantics.
+    // A role session is evaluated with its own data or not at all.
+    let Some(data) = session_data else {
+        tracing::warn!(
+            account = account_id,
+            role = role_name,
+            access_key_id = access_key_id,
+            "Authorization: the role session is no longer stored; request refused"
+        );
+        return Err(session_gone());
+    };
     let mut tags: HashMap<String, String> = (*role_tags).clone();
-    let mut session_policy = None;
-    let mut token_issue_time = None;
-    if let Some(data) = session_data {
-        session_policy = data.session_policy.clone();
-        token_issue_time = data.token_issue_time.clone();
-        // Merge session tags (session wins on conflict). The session_data
-        // value is shared via Arc; iterate borrowed and clone-on-insert.
-        for (k, v) in &data.session_tags {
-            tags.insert(k.clone(), v.clone());
-        }
+    // Merge session tags (session wins on conflict). The session_data
+    // value is shared via Arc; iterate borrowed and clone-on-insert.
+    for (k, v) in &data.session_tags {
+        tags.insert(k.clone(), v.clone());
     }
-    Ok((session_policy, tags, token_issue_time))
+    Ok((
+        data.session_policy.clone(),
+        tags,
+        data.token_issue_time.clone(),
+    ))
+}
+
+/// The refusal of a request signed by a role session that is no longer
+/// stored.
+///
+/// `AssumeRole` returns credentials only after it has stored the session,
+/// and authentication reads a role session's key from that stored session
+/// (or from the credential cache, which holds what it read). The session's
+/// data is missing only when the session was removed between
+/// authentication's read and this one: by a DeleteRole, on this server or on
+/// another that shares the catalog, or by the `MongoDB` TTL index on a
+/// database clock ahead of the server's. Evaluating the request as the role
+/// alone would drop the session policy, the session tags and
+/// `aws:TokenIssueTime`, which grants more than the session holds. The
+/// request is refused with the answer authentication gives for a key it no
+/// longer finds, which is the service's answer for a session access key that
+/// does not resolve (measured 2026-12-10).
+fn session_gone() -> DynamoDbError {
+    DynamoDbError::UnrecognizedClientException(
+        "The security token included in the request is invalid.".to_owned(),
+    )
 }
 
 /// The value of `aws:SourceIp` for a request that arrived from `peer`.
@@ -502,9 +528,10 @@ mod resource_tag_tests {
         "Action":["dynamodb:DescribeTable","dynamodb:DescribeStream","dynamodb:DescribeBackup"],
         "Resource":"*","Condition":{"StringEquals":{"aws:ResourceTag/k":"v"}}}]}"#;
 
-    /// User `u` and role `r` are allowed DescribeTable, DescribeStream and
-    /// DescribeBackup only when `aws:ResourceTag/k` is `v`, with the table, the
-    /// stream and the backup ARN all carrying `k=v` in the store.
+    /// User `u` and role `r` (signed by session key `ASIAEXAMPLEKEY`) are
+    /// allowed DescribeTable, DescribeStream and DescribeBackup only when
+    /// `aws:ResourceTag/k` is `v`, with the table, the stream and the backup
+    /// ARN all carrying `k=v` in the store.
     fn store() -> Arc<CountingAuthzStore> {
         let s = CountingAuthzStore::default();
         s.user_policies.lock().unwrap().insert(
@@ -514,6 +541,16 @@ mod resource_tag_tests {
         s.role_policies.lock().unwrap().insert(
             (ACCOUNT.to_owned(), "r".to_owned()),
             vec![POLICY.to_owned()],
+        );
+        // The session of role `r` that signs the role's requests, with no
+        // session policy or tags.
+        s.session_data.lock().unwrap().insert(
+            "ASIAEXAMPLEKEY".to_owned(),
+            Some(extenddb_storage::authorization_store::SessionData {
+                session_policy: None,
+                session_tags: Vec::new(),
+                created_at: None,
+            }),
         );
         for arn in [TABLE, STREAM, BACKUP] {
             s.resource_tags
