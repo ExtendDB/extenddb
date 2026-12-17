@@ -626,6 +626,21 @@ mod tests {
         assert!((lower..=upper).contains(&-score), "[{lower}, {upper}]");
     }
 
+    /// A cosine query below 4 dimensions has no band where the scorer answers it by
+    /// rule, because the squared norm of its lanes overflows `f32`. Both queries lie
+    /// within one unit in the last place of `f32::MAX`. The lanes give `inf` for the
+    /// first and `f32::MAX` for the second. The `f32` squares added in double precision
+    /// give the other value for each.
+    #[test]
+    fn a_cosine_band_reads_the_squared_norm_of_the_scorer() {
+        let over = [1.402_323_2e19, 1.164_530_7e19, 2.831_634_4e18];
+        let under = [8.488_597_6e18, 6.577_469e17, 1.636_439_5e19];
+        assert!(vector_score::cosine_squared_norm(&over).is_infinite());
+        assert!(band(DistanceFunction::Cosine, &over).is_none());
+        assert!(vector_score::cosine_squared_norm(&under).is_finite());
+        assert!(band(DistanceFunction::Cosine, &under).is_some());
+    }
+
     /// `Band::bounds` gives an infinite band to a row that the read marks outside the
     /// stored-norm range, so the row always reaches the scorer. This test passes
     /// `inside = false` itself. The `t3c-top2` row of `tests/test_search_vectors_scores.py`
