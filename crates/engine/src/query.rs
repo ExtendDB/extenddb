@@ -478,25 +478,12 @@ pub async fn handle_query(
         count: result.count,
         scanned_count: result.scanned_count,
         last_evaluated_key: result.last_evaluated_key,
-        // On an index query with INDEXES, the index carries the read and the
-        // table's arm is zero, aggregate = sum; a base-table query keeps the
-        // plain table-arm shape. TOTAL keeps the aggregate-only shape either
-        // way.
-        consumed_capacity: match (&index_info, input.return_consumed_capacity) {
-            (Some(info), extenddb_core::types::ReturnConsumedCapacity::Indexes) => {
-                Some(extenddb_core::types::ConsumedCapacity::read_on_index(
-                    &input.table_name,
-                    &info.index_name,
-                    rcu,
-                    info.index_type == extenddb_core::types::IndexType::Gsi,
-                ))
-            }
-            _ => capacity_helpers::read_capacity(
-                input.return_consumed_capacity,
-                &input.table_name,
-                rcu,
-            ),
-        },
+        consumed_capacity: capacity_helpers::page_read_capacity(
+            input.return_consumed_capacity,
+            &input.table_name,
+            index_info.as_ref(),
+            rcu,
+        ),
     };
 
     let body = serialize_output(&output)?;
