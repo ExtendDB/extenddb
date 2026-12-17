@@ -651,6 +651,42 @@ fn a_bad_returning_clause_is_a_syntax_error() {
 }
 
 #[test]
+fn a_bad_tail_after_a_valid_returning_element_has_its_measured_text() {
+    // LJMart11's measurements on us-east-1 (#2226, #2240), UPDATE and DELETE.
+    let star = wf("Expected '*' after ( MODIFIED | ALL ) ( NEW | OLD ) in RETURNING clause");
+    let many = wf("Invalid syntax with multiple returning elements in RETURNING clause");
+    let infix = wf("Missing right-hand side expression of infix operator");
+    let element = wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.");
+    let leftover = wf("Unexpected token after expression");
+    for (tail, want) in [
+        ("RETURNING ALL NEW BOGUS", &star),
+        ("RETURNING ALL OLD \"*\"", &star),
+        ("RETURNING ALL OLD x", &star),
+        ("returning modified new x;", &star),
+        ("RETURNING ALL OLD * , ALL NEW *", &many),
+        ("RETURNING ALL OLD *, MODIFIED NEW *", &many),
+        ("RETURNING ALL NEW * *", &infix),
+        ("RETURNING ALL NEW * *;", &infix),
+        ("RETURNING ALL OLD * ,", &element),
+        ("RETURNING ALL OLD * ,;", &element),
+        // Not measured: the caller's text stays.
+        ("RETURNING ALL OLD * , x", &leftover),
+        ("RETURNING ALL OLD * * x", &leftover),
+        ("RETURNING ALL OLD 1", &leftover),
+        ("RETURNING ALL OLD LIMIT 1", &leftover),
+        ("RETURNING ALL OLD * LIMIT 1", &leftover),
+    ] {
+        for head in [
+            "DELETE FROM \"t\" WHERE pk = 'a'",
+            "UPDATE \"t\" SET x = 1 WHERE pk = 'a'",
+        ] {
+            let sql = format!("{head} {tail}");
+            assert_eq!(err(&sql), *want, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn a_returning_syntax_error_comes_ahead_of_an_alias_refusal() {
     let element = wf("Expected ( MODIFIED | ALL ) ( NEW | OLD ) in each returning element.");
     for sql in [

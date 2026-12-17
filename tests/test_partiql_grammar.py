@@ -2327,3 +2327,29 @@ def test_a_bad_returning_clause_is_a_syntax_error(dynamodb_client, stable, templ
     assert e.value.response["Error"]["Message"] == (
         f"Validation failed in TransactStatements[0]: {WF}{RETURNING_ELEMENT}"
     )
+
+
+RETURNING_TAILS = {
+    "RETURNING ALL NEW BOGUS": "Expected '*' after ( MODIFIED | ALL ) ( NEW | OLD ) in RETURNING clause",
+    'RETURNING ALL OLD "*"': "Expected '*' after ( MODIFIED | ALL ) ( NEW | OLD ) in RETURNING clause",
+    "RETURNING ALL OLD x": "Expected '*' after ( MODIFIED | ALL ) ( NEW | OLD ) in RETURNING clause",
+    "RETURNING ALL OLD * , ALL NEW *": "Invalid syntax with multiple returning elements in RETURNING clause",
+    "RETURNING ALL NEW * *": "Missing right-hand side expression of infix operator",
+    "RETURNING ALL OLD * ,": RETURNING_ELEMENT,
+}
+
+
+@pytest.mark.parametrize("tail", list(RETURNING_TAILS))
+@pytest.mark.parametrize("head", ["UPDATE \"{t}\" SET x = 1 WHERE pk = 'a'", "DELETE FROM \"{t}\" WHERE pk = 'a'"])
+def test_a_bad_tail_after_a_returning_element_has_its_own_text(dynamodb_client, stable, head, tail):
+    """Measured on us-east-1 (#2226 review) for UPDATE and DELETE in all three operations."""
+    statement = f"{head.format(t=stable)} {tail}"
+    text = WF + RETURNING_TAILS[tail]
+    assert _message(dynamodb_client, statement) == text
+    responses = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])[
+        "Responses"
+    ]
+    assert responses == [{"Error": {"Code": "ValidationError", "Message": text}}]
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == f"Validation failed in TransactStatements[0]: {text}"
