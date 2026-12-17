@@ -232,6 +232,42 @@ pub async fn classify_unresolved_index_read(
     ))
 }
 
+/// The vector indexes of `key_info` that allocate resources (`CREATING` with
+/// `Backfilling` false), for a write whose answer gives the per-index
+/// breakdown, the only answer that carries vector charges. A write charges
+/// such an index nothing (measured 2026-12-16 and 2026-12-17).
+///
+/// The phase is read from the catalog, as in
+/// [`classify_unresolved_index_read`], because the key-info cache does not
+/// follow the build task's flip. When the read fails, every index is charged.
+pub async fn allocating_vector_indexes(
+    ctx: &OperationContext,
+    key_info: &TableKeyInfo,
+    rcc: extenddb_core::types::ReturnConsumedCapacity,
+) -> Vec<String> {
+    if rcc != extenddb_core::types::ReturnConsumedCapacity::Indexes
+        || key_info.vector_indexes.is_empty()
+    {
+        return Vec::new();
+    }
+    let input = DescribeTableInput {
+        table_name: key_info.table_name.clone(),
+    };
+    let Ok(table) = ctx.storage.describe_table(&ctx.account_id, input).await else {
+        return Vec::new();
+    };
+    let described = table.vector_indexes.unwrap_or_default();
+    key_info
+        .vector_indexes
+        .iter()
+        .filter(|vi| {
+            classify_vector_index_read(described.iter().find(|d| d.index_name == vi.index_name))
+                == VectorIndexReadRefusal::NotFound
+        })
+        .map(|vi| vi.index_name.clone())
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
