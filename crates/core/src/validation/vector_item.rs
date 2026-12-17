@@ -861,12 +861,7 @@ mod tests {
         let vix = VectorIndexKeyInfo {
             index_name: "vix".to_owned(),
             dimensions: 3,
-            vector_attribute_name: "emb".to_owned(),
-            search_schema: Vec::new(),
-            projection: crate::types::Projection {
-                projection_type: crate::types::ProjectionType::All,
-                non_key_attributes: None,
-            },
+            ..probe_index()
         };
         let make_item = |vec_val: AttributeValue| {
             let mut item = Item::new();
