@@ -611,6 +611,21 @@ mod tests {
         assert!(!at(DistanceFunction::Euclidean, 63));
     }
 
+    /// A band holds the scorer's score where pgvector's sum loses the small terms:
+    /// `[16777216, 1, 1]` under `[1, 1, 1]` scores `16777218` (issue #2366), and
+    /// pgvector's value, the negated inner product of its `f32` sum, is `-16777216`.
+    #[test]
+    fn a_band_holds_a_score_that_pgvector_rounds_away() {
+        let query = [1.0, 1.0, 1.0];
+        let item = [16_777_216.0, 1.0, 1.0];
+        let band = band(DistanceFunction::DotProduct, &query).expect("a band");
+        let score = vector_score::score(DistanceFunction::DotProduct, &query, &item);
+        assert!((score - 16_777_218.0).abs() < f64::EPSILON, "{score}");
+        let nrm = vector_score::norm(&item);
+        let (lower, upper) = band.bounds(-16_777_216.0 - band.b2 * nrm, nrm, true);
+        assert!((lower..=upper).contains(&-score), "[{lower}, {upper}]");
+    }
+
     /// The server sorts the tied rows to a `LIMIT`, so the hit read returns at most `k`
     /// rows however many tie.
     #[test]

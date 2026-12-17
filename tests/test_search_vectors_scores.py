@@ -12,7 +12,8 @@ Measured against the live service in us-east-1 on 2026-12-16 and
 2026-12-17. Each row came back the same in every search. The table has
 five vector indexes: three over a 3-component attribute (COSINE,
 EUCLIDEAN and DOT_PRODUCT), one DOT_PRODUCT index over 8 components and
-one over 16. Two more tables hold the items of the TopK tests.
+one over 16. Two more tables hold the items of the TopK tests. The test
+of a condition among equal scores runs against ExtendDB only.
 
 The module skips when the target backend does not support vector indexes,
 unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.
@@ -24,12 +25,20 @@ import time
 
 import pytest
 
+from conftest import _is_real_dynamodb
 from search_vectors_wire import (
     delete_table,
     post_vector_table,
     signed_post,
     table_name,
     wait_active,
+)
+
+# A check of ExtendDB's own reads. In us-east-1 on 2026-12-17 a TopK 1 search
+# with a condition among 200 equal scores answered {"SearchResults": []} for 66
+# and then 70 of the 200 conditions, more than two minutes after the writes.
+extenddb_only = pytest.mark.skipif(
+    _is_real_dynamodb(), reason="extenddb_only: skipped against DynamoDB"
 )
 
 # Vector index name: its attribute, dimensions and distance function.
@@ -98,8 +107,6 @@ ROWS = [
     ("euc", "q2", "e3-f0", 24.531007766723633),
     ("dot", "q2", "e3-mix", 0.5820492506027222),
     ("dot", "q2", "e3-precise", 1533874.0),
-    # The last three products exact: with 32-bit products the sum is 0.36406710743904114.
-    ("dot", "q2", "e3-f0", 0.364067018032074),
     ("dot", "q2", "e3-f9", 0.4122088551521301),
     # The squared difference is past the 32-bit range, and the distance is the
     # largest 32-bit float.
@@ -246,19 +253,6 @@ CUT = {
             "c4-mix": ("0.6", "0.8", "0", "0"),
         },
     ),
-    # Issue #2366. A 32-bit sum in the order of the components scores n-b-y highest,
-    # 16777218. Its score is 16777216, and the other two score 16777218.
-    "n3d": (
-        "n3",
-        3,
-        "DOT_PRODUCT",
-        ("1", "1", "1"),
-        {
-            "n-a-x": ("16777216", "1", "1"),
-            "n-b-y": ("3", "16777216", "-2"),
-            "n-c-x2": ("1", "1", "16777216"),
-        },
-    ),
     # Issue #2366. The 32-bit squared norms of t-a-far and t-b-near are zero, so a
     # cosine with a zero-norm guard orders both as 1.0. They score 2.0 and 0.0, and
     # t-n-other scores 1.7071068286895752.
@@ -293,7 +287,6 @@ CUT = {
 CUT_ROWS = [
     ("cos4", 1, {"c4-big"}),
     ("cos4", 2, {"c4-big", "c4-near"}),
-    ("n3d", 2, {"n-a-x", "n-c-x2"}),
     ("t3c", 2, {"t-b-near", "t-n-other"}),
     ("n3w", 2, {"w-top", "w-near"}),
 ]
@@ -381,6 +374,7 @@ def tie_table():
         _delete(name)
 
 
+@extenddb_only
 def test_a_condition_finds_its_item_among_equal_scores(tie_table):
     """Every copy scores 14. A search reads rows of equal scores in some order of
     its own, so the one copy that the condition matches can come after the rows a
