@@ -52,7 +52,7 @@ pub use kind::{
 pub use operator_count::{MAX_EXPRESSION_OPERATORS, validate_operator_count};
 pub use parser::{
     ConditionFault, parse_condition, parse_condition_classified, parse_condition_from,
-    parse_condition_with_depth_limit,
+    parse_condition_right_nested, parse_condition_with_depth_limit,
 };
 pub use parser_common::list_index_out_of_range;
 #[cfg(feature = "partiql")]

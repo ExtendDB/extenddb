@@ -537,12 +537,14 @@ pub(crate) const IDEMPOTENT_MISMATCH_MESSAGE: &str = "Specified idempotent token
 /// The hashed array holds each member in the form of its meaning (see
 /// `canonical::canonical_member`), since the service replays a retry that
 /// writes the same members in another form, and an `ExecuteTransaction`
-/// statement sent again as the member it runs as (measured 2026-12-17). A
-/// member with no `ConditionExpression` or `UpdateExpression`, no number
-/// spelt other than as stored, no set out of order and no
-/// `ReturnValuesOnConditionCheckFailure` `NONE` hashes as in the versions
-/// that hashed each member as written. Any other member does not: a token
-/// that such a version stored for it answers
+/// statement sent again as the member it runs as (measured 2026-12-17). The
+/// expressions are parsed with `limits`, as validation parsed them. A member
+/// hashes as in the versions that hashed each member as written when it has
+/// none of these: a `ConditionExpression` or an `UpdateExpression`, an
+/// `ExpressionAttributeNames` or `ExpressionAttributeValues` map, a number
+/// spelt other than as stored, a `B` or `BS` value without its `=` padding,
+/// a set out of order and `ReturnValuesOnConditionCheckFailure` `NONE`. Any
+/// other member does not: a token that such a version stored for it answers
 /// `IdempotentParameterMismatchException` to an identical retry on this
 /// version, and the other way round.
 ///
@@ -573,6 +575,7 @@ pub(crate) fn compute_fingerprint(
     token: &str,
     return_consumed_capacity: ReturnConsumedCapacity,
     return_item_collection_metrics: ReturnItemCollectionMetrics,
+    limits: &LimitsConfig,
 ) -> String {
     let items = body.get("TransactItems").unwrap_or(&Value::Null);
     // The service replays a retry that writes the members of an object in
@@ -590,7 +593,7 @@ pub(crate) fn compute_fingerprint(
             action
                 .values_mut()
                 .filter_map(Value::as_object_mut)
-                .for_each(canonical::canonical_member);
+                .for_each(|member| canonical::canonical_member(member, limits));
         }
     }
     sorted.sort_all_objects();
@@ -654,6 +657,16 @@ pub(crate) fn validate_no_key_updates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fingerprint at the default limits.
+    fn compute_fingerprint(
+        body: &Value,
+        token: &str,
+        rcc: ReturnConsumedCapacity,
+        ricm: ReturnItemCollectionMetrics,
+    ) -> String {
+        super::compute_fingerprint(body, token, rcc, ricm, &LimitsConfig::default())
+    }
 
     /// Each row's fingerprint under token "tok-1" is the one a build without
     /// serde_json's `preserve_order` feature stored before every build kept
@@ -722,6 +735,14 @@ mod tests {
         let item = |a: Value| json!({"Item": {"pk": {"S": "k"}, "a": a}});
         let x = json!({":v": {"S": "x"}});
         let xy = json!({":v": {"S": "x"}, ":w": {"S": "y"}});
+        let one = json!({":v": {"N": "1"}});
+        let list = json!({":v": {"L": [{"N": "1"}]}});
+        let cond = |condition: &str| put(json!({ "ConditionExpression": condition }));
+        let cond_v = |condition: &str, values: &Value| {
+            put(json!({"ConditionExpression": condition, "ExpressionAttributeValues": values}))
+        };
+        let ne = |name: &str| format!("attribute_not_exists({name})");
+        let (ne_a, ne_b, ne_c, ne_d) = (ne("a"), ne("b"), ne("c"), ne("d"));
         let rows = [
             (
                 "number spelling",
@@ -913,10 +934,137 @@ mod tests {
                 ),
                 true,
             ),
+            (
+                "operands of + in another order",
+                update("SET n = n + :v", json!({"ExpressionAttributeValues": one})),
+                update("SET n = :v + n", json!({"ExpressionAttributeValues": one})),
+                false,
+            ),
+            (
+                "- in place of +",
+                update("SET n = n - :v", json!({"ExpressionAttributeValues": one})),
+                update("SET n = n + :v", json!({"ExpressionAttributeValues": one})),
+                false,
+            ),
+            (
+                "function arguments in another order",
+                update(
+                    "SET l = list_append(l, :v)",
+                    json!({"ExpressionAttributeValues": list}),
+                ),
+                update(
+                    "SET l = list_append(:v, l)",
+                    json!({"ExpressionAttributeValues": list}),
+                ),
+                false,
+            ),
+            (
+                "a list index and a map key 0",
+                cond("attribute_not_exists(a[0])"),
+                put(
+                    json!({"ConditionExpression": "attribute_not_exists(a.#z)", "ExpressionAttributeNames": {"#z": "0"}}),
+                ),
+                false,
+            ),
+            (
+                "NOT left out",
+                cond("NOT attribute_exists(a)"),
+                cond("attribute_exists(a)"),
+                false,
+            ),
+            (
+                "< in place of <=",
+                cond_v("attribute_not_exists(n) OR n <= :v", &one),
+                cond_v("attribute_not_exists(n) OR n < :v", &one),
+                false,
+            ),
+            (
+                "BETWEEN bounds in another order",
+                cond("attribute_not_exists(n) OR n BETWEEN lo AND hi"),
+                cond("attribute_not_exists(n) OR n BETWEEN hi AND lo"),
+                false,
+            ),
+            (
+                "an AND chain, the last terms in parentheses",
+                cond(&format!("{ne_a} AND {ne_b} AND {ne_c}")),
+                cond(&format!("{ne_a} AND ({ne_b} AND {ne_c})")),
+                true,
+            ),
+            (
+                "an AND chain of four, nested from the right in parentheses",
+                cond(&format!("{ne_a} AND {ne_b} AND {ne_c} AND {ne_d}")),
+                cond(&format!("{ne_a} AND ({ne_b} AND ({ne_c} AND {ne_d}))")),
+                true,
+            ),
+            (
+                "an AND chain, the first terms in parentheses",
+                cond(&format!("{ne_a} AND {ne_b} AND {ne_c}")),
+                cond(&format!("({ne_a} AND {ne_b}) AND {ne_c}")),
+                false,
+            ),
+            (
+                "an AND chain of four in two groups",
+                cond(&format!("{ne_a} AND {ne_b} AND {ne_c} AND {ne_d}")),
+                cond(&format!("({ne_a} AND {ne_b}) AND ({ne_c} AND {ne_d})")),
+                false,
+            ),
+            (
+                "an OR chain, the last terms in parentheses",
+                cond(&format!("{ne_a} OR {ne_b} OR {ne_c}")),
+                cond(&format!("{ne_a} OR ({ne_b} OR {ne_c})")),
+                true,
+            ),
+            (
+                "an OR chain of four in two groups",
+                cond(&format!("{ne_a} OR {ne_b} OR {ne_c} OR {ne_d}")),
+                cond(&format!("({ne_a} OR {ne_b}) OR ({ne_c} OR {ne_d})")),
+                false,
+            ),
+            (
+                "AND ahead of OR, in parentheses",
+                cond(&format!("{ne_a} OR {ne_b} AND {ne_c}")),
+                cond(&format!("{ne_a} OR ({ne_b} AND {ne_c})")),
+                true,
+            ),
+            (
+                "one term in parentheses",
+                cond(&format!("{ne_a} AND {ne_b}")),
+                cond(&format!("({ne_a}) AND {ne_b}")),
+                true,
+            ),
         ];
         for (id, first, second, same) in rows {
             assert_eq!(fp(&first, "tok-1") == fp(&second, "tok-1"), same, "{id}");
         }
+    }
+
+    /// A member whose expression does not parse keeps its maps, so two such
+    /// members with other values do not share a fingerprint. Validation
+    /// refuses the member before its token is looked up.
+    #[test]
+    fn a_member_whose_expression_does_not_parse_keeps_its_maps() {
+        let member = |value: &str| {
+            put(serde_json::json!({
+                "ConditionExpression": "attribute_not_exists(",
+                "ExpressionAttributeValues": {":v": {"S": value}}
+            }))
+        };
+        assert_ne!(fp(&member("x"), "tok-1"), fp(&member("y"), "tok-1"));
+    }
+
+    /// An AND chain of 100,000 terms, which a `max_expression_tokens` above
+    /// the default lets through, nests 100,000 levels from the right. It is
+    /// written and taken apart in a loop, so it fits a test thread's stack.
+    #[test]
+    fn a_long_chain_is_written_in_a_loop() {
+        let limits = LimitsConfig {
+            max_expression_tokens: 1_000_000,
+            ..LimitsConfig::default()
+        };
+        let condition = vec!["a = b"; 100_000].join(" AND ");
+        let body = put(serde_json::json!({ "ConditionExpression": condition }));
+        let long = super::compute_fingerprint(&body, "tok-1", NO_RCC, NO_RICM, &limits);
+        assert_ne!(long, fp(&put(serde_json::json!({})), "tok-1"));
     }
 
     #[test]

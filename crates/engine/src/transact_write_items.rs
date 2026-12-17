@@ -48,23 +48,6 @@ pub async fn handle_transact_write_items(
     let input: TransactWriteItemsInput =
         serde_json::from_value(body.clone()).map_err(crate::deserialize_error)?;
 
-    // Compute fingerprint keyed by the client request token for collision
-    // resistance. Must happen after parsing so the token is available. The
-    // two Return fields are part of the fingerprint: the service refuses a
-    // replay that changes either of them.
-    let fingerprint = input
-        .client_request_token
-        .as_deref()
-        .map(|t| {
-            compute_fingerprint(
-                &body,
-                t,
-                input.return_consumed_capacity,
-                input.return_item_collection_metrics,
-            )
-        })
-        .unwrap_or_default();
-
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
     request_limits::check_transact_count(input.transact_items.len(), "TransactWriteItem")?;
@@ -208,6 +191,25 @@ pub async fn handle_transact_write_items(
 
     let ops: Vec<extenddb_storage::TransactWriteOp<'_>> =
         prepared.iter().map(|p| p.to_storage_op()).collect();
+
+    // The fingerprint keyed by the client request token, computed once the
+    // request passed every check, so a refused request does not compute it.
+    // Nothing before this point looks up or stores the token. The two Return
+    // fields are part of the fingerprint: the service refuses a replay that
+    // changes either of them.
+    let fingerprint = input
+        .client_request_token
+        .as_deref()
+        .map(|t| {
+            compute_fingerprint(
+                &body,
+                t,
+                input.return_consumed_capacity,
+                input.return_item_collection_metrics,
+                &ctx.limits,
+            )
+        })
+        .unwrap_or_default();
 
     // Idempotency token validation (REQ-TRANSACT-003).
     // The token is passed to the storage layer and checked atomically within

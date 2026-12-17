@@ -32,7 +32,8 @@ DynamoDB and ExtendDB.
 A replay is compared by the meaning of the request, for TransactWriteItems
 and ExecuteTransaction alike: a second request that writes the same members
 in another form replays, and so does an ExecuteTransaction statement sent
-again as the TransactWriteItems member it runs as. The rows of
+again as the TransactWriteItems member it runs as. An AND or OR chain
+compares as nested from the right. The rows of
 test_same_meaning_in_another_form were measured on 2026-12-17, two sends
 each.
 """
@@ -394,6 +395,11 @@ X = {"S": "x"}
 Y = {"S": "y"}
 NOT_PK = "attribute_not_exists(pk)"
 NOT_A = "attribute_not_exists(a)"
+A, B, C, D = (f"attribute_not_exists({name})" for name in "abcd")
+
+
+def _cond(condition):
+    return _twi(_put(ConditionExpression=condition))
 
 
 def _set_a(placeholder="v", value=X, expression=None):
@@ -612,6 +618,48 @@ SAME_MEANING = [
     pytest.param(
         None, _twi(_put({"a": {"N": "1"}})), _twi(_put({"a": {"N": "2"}})), False, id="another-number"
     ),
+    pytest.param(
+        N0,
+        _twi(_update("SET n = n + :v", ExpressionAttributeValues={":v": {"N": "1"}})),
+        _twi(_update("SET n = :v + n", ExpressionAttributeValues={":v": {"N": "1"}})),
+        False,
+        id="plus-operands-in-another-order",
+    ),
+    # An AND or OR chain compares as nested from the right.
+    pytest.param(
+        None, _cond(f"{A} AND {B} AND {C}"), _cond(f"{A} AND ({B} AND {C})"), True, id="and-chain-last-terms-grouped"
+    ),
+    pytest.param(
+        None,
+        _cond(f"{A} AND {B} AND {C} AND {D}"),
+        _cond(f"{A} AND ({B} AND ({C} AND {D}))"),
+        True,
+        id="and-chain-nested-from-the-right",
+    ),
+    pytest.param(
+        None, _cond(f"{A} AND {B} AND {C}"), _cond(f"({A} AND {B}) AND {C}"), False, id="and-chain-first-terms-grouped"
+    ),
+    pytest.param(
+        None,
+        _cond(f"{A} AND {B} AND {C} AND {D}"),
+        _cond(f"({A} AND {B}) AND ({C} AND {D})"),
+        False,
+        id="and-chain-two-groups",
+    ),
+    pytest.param(
+        None, _cond(f"{A} OR {B} OR {C}"), _cond(f"{A} OR ({B} OR {C})"), True, id="or-chain-last-terms-grouped"
+    ),
+    pytest.param(
+        None,
+        _cond(f"{A} OR {B} OR {C} OR {D}"),
+        _cond(f"({A} OR {B}) OR ({C} OR {D})"),
+        False,
+        id="or-chain-two-groups",
+    ),
+    pytest.param(
+        None, _cond(f"{A} OR {B} AND {C}"), _cond(f"{A} OR ({B} AND {C})"), True, id="and-ahead-of-or-grouped"
+    ),
+    pytest.param(None, _cond(f"{A} AND {B}"), _cond(f"({A}) AND {B}"), True, id="one-term-grouped"),
 ]
 
 

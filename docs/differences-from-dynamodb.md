@@ -315,10 +315,14 @@ compares a fingerprint of the meaning of the `TransactItems`, with
 fingerprint stored for the token. For an `ExecuteTransaction` write, ExtendDB
 builds the `TransactItems` from the parsed statements. As on the service
 (measured 2026-12-17), a retry replays when it writes the same members in
-another form. A number can have another spelling. Set members, attributes, map
-entries or update actions can come in another order. An expression can have
-other spacing, keyword case, parentheses or placeholders.
-`ReturnValuesOnConditionCheckFailure` `NONE` counts as no setting. An
+another form. A number can have another spelling, and a binary value can come
+without its `=` padding. Set members, attributes, map entries or update actions
+can come in another order. An expression can have other spacing, keyword case
+or placeholders. An `AND` or `OR` chain compares as nested from the right:
+`a AND b AND c` and `a AND (b AND c)` replay each other, and `(a AND b) AND c`
+gets the mismatch. Parentheses around one term or around the whole condition
+do not count. `ReturnValuesOnConditionCheckFailure` `NONE` counts as no
+setting, and names and values that no expression uses do not count. An
 `ExecuteTransaction` statement sent again as the `TransactWriteItems` member
 it runs as replays too. The terms of a condition keep their order.
 
