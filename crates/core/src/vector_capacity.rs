@@ -140,19 +140,17 @@ pub fn in_vector_index(
 /// * setting the vector to a byte-identical value is NOT charged;
 /// * changing a non-indexed attribute IS charged under `ALL`, because the
 ///   projection includes it, and is NOT charged under `KEYS_ONLY`;
-/// * an item outside the index ([`in_vector_index`]) is not charged when it
-///   is written, updated or deleted.
+/// * an item with no vector attribute is never in the index, so neither
+///   writing nor deleting it is charged.
 #[must_use]
 pub fn projected_entry_changed(
     before: Option<&Item>,
     after: Option<&Item>,
     vector_attribute: &str,
-    search_schema_hash_attribute: Option<&str>,
     projected: ProjectedAttributes<'_>,
 ) -> bool {
-    let in_index = |image: Option<&Item>| -> bool {
-        image.is_some_and(|i| in_vector_index(i, vector_attribute, search_schema_hash_attribute))
-    };
+    let in_index =
+        |image: Option<&Item>| -> bool { image.is_some_and(|i| i.contains_key(vector_attribute)) };
     let (was, is) = (in_index(before), in_index(after));
     if !was && !is {
         // Never in the index: nothing is replicated either way.
@@ -340,7 +338,6 @@ mod tests {
             Some(&item),
             Some(&item),
             "emb",
-            None,
             all()
         ));
     }
@@ -349,20 +346,8 @@ mod tests {
     fn item_without_vector_is_never_charged() {
         let mut item = Item::new();
         item.insert("pk".to_owned(), AttributeValue::S("a3".to_owned()));
-        assert!(!projected_entry_changed(
-            None,
-            Some(&item),
-            "emb",
-            None,
-            all()
-        ));
-        assert!(!projected_entry_changed(
-            Some(&item),
-            None,
-            "emb",
-            None,
-            all()
-        ));
+        assert!(!projected_entry_changed(None, Some(&item), "emb", all()));
+        assert!(!projected_entry_changed(Some(&item), None, "emb", all()));
     }
 
     #[test]
@@ -370,25 +355,12 @@ mod tests {
         let with_vec = probe_item("a1", 8, None);
         let mut without = Item::new();
         without.insert("pk".to_owned(), AttributeValue::S("a1".to_owned()));
-        assert!(projected_entry_changed(
-            None,
-            Some(&with_vec),
-            "emb",
-            None,
-            all()
-        ));
-        assert!(projected_entry_changed(
-            Some(&with_vec),
-            None,
-            "emb",
-            None,
-            all()
-        ));
+        assert!(projected_entry_changed(None, Some(&with_vec), "emb", all()));
+        assert!(projected_entry_changed(Some(&with_vec), None, "emb", all()));
         assert!(projected_entry_changed(
             Some(&without),
             Some(&with_vec),
             "emb",
-            None,
             all()
         ));
     }
@@ -401,11 +373,11 @@ mod tests {
         let mut after = before.clone();
         after.insert("label".to_owned(), AttributeValue::S("zz".to_owned()));
         assert!(
-            projected_entry_changed(Some(&before), Some(&after), "emb", None, all()),
+            projected_entry_changed(Some(&before), Some(&after), "emb", all()),
             "ALL projects it, so it is charged"
         );
         assert!(
-            !projected_entry_changed(Some(&before), Some(&after), "emb", None, keys_only()),
+            !projected_entry_changed(Some(&before), Some(&after), "emb", keys_only()),
             "KEYS_ONLY does not project it, so it is not charged"
         );
     }

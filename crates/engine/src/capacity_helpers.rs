@@ -212,16 +212,16 @@ pub fn vector_write_charges(
             },
         };
 
+        if !projected_entry_changed(old_item, new_item, &vi.vector_attribute_name, projected) {
+            continue;
+        }
+
         let vector_attr = vi.vector_attribute_name.as_str();
         let hash_attr = vi
             .search_schema
             .iter()
             .find(|e| e.element_type == extenddb_core::types::SearchSchemaElementType::Hash)
             .map(|e| e.attribute_name.as_str());
-        if !projected_entry_changed(old_item, new_item, vector_attr, hash_attr, projected) {
-            continue;
-        }
-
         // A delete, or a write that takes the item out of the index, charges
         // the old image; everything else the written one.
         let charged_image = match (new_item, old_item) {
