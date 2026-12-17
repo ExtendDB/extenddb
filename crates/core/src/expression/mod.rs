@@ -39,7 +39,8 @@ pub(crate) use evaluator::between_bounds_fault;
 pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{
     KeyClauseOperand, KeyCondition, SortKeyCondition, has_duplicate_key_condition,
-    key_condition_clause_operands, parse_key_condition, parse_key_condition_with_maps,
+    key_condition_clause_count, key_condition_clause_operands, parse_key_condition,
+    parse_key_condition_with_maps,
 };
 pub use key_paths::{
     CONDITION_KEY_REFUSAL, deep_path_roots, expression_paths, refuse_operand_path_into_index_key,
