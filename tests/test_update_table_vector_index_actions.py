@@ -257,14 +257,14 @@ ON_A_MISSING_TABLE = {
 # The rows where ExtendDB gives the service's error type with another text.
 OTHER_TEXT = {
     "the-index-limit-after-a-table-warm-throughput": (
-        "#<WARM-THROUGHPUT-GSI-CREATE>: ExtendDB answers that WarmThroughput must be "
+        "#2382: ExtendDB answers that WarmThroughput must be "
         "the only operation"
     ),
     "the-index-limit-after-a-table-class-and-a-stream-enable": (
-        "#<TABLE-CLASS-STREAM-INDEX>: ExtendDB answers that TableClass must be the only operation"
+        "#2383: ExtendDB answers that TableClass must be the only operation"
     ),
     "the-index-limit-after-a-stream-disable-without-a-stream": (
-        "#<NO-STREAM-INDEX>: ExtendDB answers that the table has no stream to disable"
+        "#2384: ExtendDB answers that the table has no stream to disable"
     ),
     "the-index-limit-after-the-table-lookup": (
         "#1055: ExtendDB answers 'Requested resource not found' without the table name"
