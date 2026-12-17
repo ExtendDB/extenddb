@@ -17,6 +17,16 @@ in us-east-1 on 16 Dec 2026, each request twice with the same answer, under
 - An item with the HASH attribute and without the ``INLINE_FILTER``
   attribute is charged.
 
+Measured on 17 Dec 2026 the same way:
+
+- ExecuteStatement ``INSERT``, ``UPDATE`` and ``DELETE`` statements answer as
+  PutItem, UpdateItem and DeleteItem do.
+- On a table with the indexes ``keys`` (KEYS_ONLY, ``tenant`` HASH) and
+  ``incl`` (INCLUDE of ``note``, ``region`` HASH), an index charges a write
+  only when the write changes the entry that the index holds for the item.
+  The charge counts only the attributes that the index projects: 1,024 bytes
+  for an item with a 1,100-byte attribute that neither index projects.
+
 The module skips when the target backend does not support vector indexes,
 unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.
 """
@@ -30,18 +40,30 @@ from search_vectors_wire import create_vector_table, table_name
 V = {"L": [{"N": "1"}, {"N": "0"}, {"N": "0"}]}
 V2 = {"L": [{"N": "0"}, {"N": "1"}, {"N": "0"}]}
 T1 = {"S": "t1"}
+R1 = {"S": "r1"}
 # Over the 1,024-byte floor, so the charge tells the old image from the new one.
 BLOB = {"S": "x" * 1100}
-# The index name and the search schema of each table.
+
+
+def _index(name: str, projection: dict, *schema: tuple[str, str]) -> dict:
+    """A vector index on ``embedding``; ``schema`` holds (attribute, element type)."""
+    return {
+        "IndexName": name, "VectorAttribute": {"AttributeName": "embedding"},
+        "Dimensions": 3, "DistanceFunction": "COSINE", "Projection": projection,
+        "SearchSchema": [{"AttributeName": a, "SearchSchemaElementType": t} for a, t in schema],
+    }
+
+
+ALL = {"ProjectionType": "ALL"}
+# The vector indexes of each table.
 INDEXES = {
-    "hash": ("schema", [{"AttributeName": "tenant", "SearchSchemaElementType": "HASH"}]),
-    "filter": (
-        "filt",
-        [
-            {"AttributeName": "tenant", "SearchSchemaElementType": "HASH"},
-            {"AttributeName": "color", "SearchSchemaElementType": "INLINE_FILTER"},
-        ],
-    ),
+    "hash": [_index("schema", ALL, ("tenant", "HASH"))],
+    "filter": [_index("filt", ALL, ("tenant", "HASH"), ("color", "INLINE_FILTER"))],
+    "two": [
+        _index("keys", {"ProjectionType": "KEYS_ONLY"}, ("tenant", "HASH")),
+        _index("incl", {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["note"]},
+               ("region", "HASH")),
+    ],
 }
 
 
@@ -74,6 +96,11 @@ def outside(pk: str) -> dict:
 
 def inside(pk: str) -> dict:
     return {**outside(pk), "tenant": T1}
+
+
+def both(pk: str) -> dict:
+    """An item in the ``keys`` and the ``incl`` index of the two-index table."""
+    return {**inside(pk), "region": R1}
 
 
 # (id, table, item written first or None, operation, request, ConsumedCapacity)
@@ -123,36 +150,53 @@ ROWS = [
     ("put-filter-no-hash", "filter", None, "put_item",
      {"TableName": "<t>", "Item": {**key("f-filter-1"), "color": {"S": "red"}, "embedding": V}},
      charge(1.0)),
+    ("statement-insert-hash", "hash", None, "execute_statement",
+     {"Statement": "INSERT INTO \"<t>\" VALUE "
+                   "{'pk': 's-in-1', 'tenant': 't1', 'embedding': [1, 0, 0]}"},
+     charge(1.0, "schema", 1024.0)),
+    ("statement-insert-no-hash", "hash", None, "execute_statement",
+     {"Statement": "INSERT INTO \"<t>\" VALUE {'pk': 's-out-1', 'embedding': [1, 0, 0]}"},
+     charge(1.0)),
+    ("statement-update-no-hash", "hash", outside("s-upd-1"), "execute_statement",
+     {"Statement": "UPDATE \"<t>\" SET note = 'n' WHERE pk = 's-upd-1'"}, charge(2.0)),
+    ("statement-delete-no-hash", "hash", outside("s-del-1"), "execute_statement",
+     {"Statement": "DELETE FROM \"<t>\" WHERE pk = 's-del-1'"}, charge(2.0)),
+    ("two-put-keys-only", "two", None, "put_item",
+     {"TableName": "<t>", "Item": inside("k-put-1")}, charge(2.0, "keys", 1024.0)),
+    ("two-update-included", "two", both("k-note-1"), "update_item",
+     {"TableName": "<t>", "Key": key("k-note-1"), "UpdateExpression": "SET note = :n",
+      "ExpressionAttributeValues": {":n": {"S": "n"}}}, charge(2.0, "incl", 1024.0)),
+    ("two-update-not-projected", "two", both("k-extra-1"), "update_item",
+     {"TableName": "<t>", "Key": key("k-extra-1"), "UpdateExpression": "SET extra1 = :n",
+      "ExpressionAttributeValues": {":n": {"S": "n"}}}, charge(2.0)),
 ]
 
 
 def _fill(value, name: str):
-    """``value`` with every ``<t>``, as a key or a string, replaced by ``name``."""
+    """``value`` with every ``<t>``, as a key or in a string, replaced by ``name``."""
     if isinstance(value, dict):
         return {(name if k == "<t>" else k): _fill(v, name) for k, v in value.items()}
     if isinstance(value, list):
         return [_fill(v, name) for v in value]
-    return name if value == "<t>" else value
+    return value.replace("<t>", name) if isinstance(value, str) else value
 
 
 @pytest.fixture(scope="module")
 def tables(dynamodb_client):
-    """One table per search schema, each with one ACTIVE vector index. The
+    """One table per entry of ``INDEXES``, with its ACTIVE vector indexes. The
     tables are deleted afterwards through the SDK client."""
     names = {}
     try:
-        for kind, (index, schema) in INDEXES.items():
+        for kind, indexes in INDEXES.items():
             name = table_name()
-            defs = [{"AttributeName": e["AttributeName"], "AttributeType": "S"} for e in schema]
+            schema = [e["AttributeName"] for i in indexes for e in i["SearchSchema"]]
             create_vector_table(name, {
-                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, *defs],
+                "AttributeDefinitions": [
+                    {"AttributeName": a, "AttributeType": "S"} for a in ["pk", *schema]
+                ],
                 "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
                 "BillingMode": "PAY_PER_REQUEST",
-                "VectorIndexes": [{
-                    "IndexName": index, "VectorAttribute": {"AttributeName": "embedding"},
-                    "Dimensions": 3, "DistanceFunction": "COSINE",
-                    "Projection": {"ProjectionType": "ALL"}, "SearchSchema": schema,
-                }],
+                "VectorIndexes": indexes,
             })
             names[kind] = name
         yield names
