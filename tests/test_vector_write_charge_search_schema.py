@@ -193,6 +193,10 @@ ROWS = [
      {"TransactStatements": [{"Statement": INSERT % "et-in-1"}]}, [transact(2.0, "schema", 1024.0)]),
     ("batch-execute-insert-hash", "hash", None, "batch_execute_statement",
      {"Statements": [{"Statement": INSERT % "be-in-1"}]}, [charge(1.0)]),
+    ("transact-put-hash-total", "hash", None, "transact_write_items",
+     {"TransactItems": [{"Put": {"TableName": "<t>", "Item": member("tw-tot-1")}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [{"TableName": "<t>", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]),
 ]
 
 
@@ -253,6 +257,6 @@ def test_vector_write_charge(dynamodb_client, tables, table, setup, operation, r
     if setup is not None:
         dynamodb_client.put_item(TableName=names["<t>"], Item=setup)
     response = getattr(dynamodb_client, operation)(
-        **_fill(request_shape, names), ReturnConsumedCapacity="INDEXES"
+        **{"ReturnConsumedCapacity": "INDEXES", **_fill(request_shape, names)}
     )
     assert _by_table(response["ConsumedCapacity"]) == _by_table(_fill(expected, names))
