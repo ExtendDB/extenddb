@@ -28,6 +28,9 @@ use sqlx::Connection;
 
 const SECRET: &str = "SENTINEL7771441";
 
+/// The password of the first admin `init` creates.
+const ADMIN_PASSWORD: &str = "AdminThrowaway1784";
+
 /// A directory removed when the test ends, a failed test included.
 struct Dir(PathBuf);
 
@@ -244,6 +247,82 @@ fn migrate_does_not_log_a_query_value_the_driver_does_not_read() {
     }
 }
 
+/// `manage` loads its configuration for an `https` endpoint and connects
+/// to no database. Its stdout is the server's JSON answer, so the warning
+/// goes to stderr; with no server listening, stdout is empty.
+#[test]
+fn manage_logs_the_warning_on_stderr_and_not_on_stdout() {
+    let dir = Dir::new("manage-warning");
+    let config = dir.0.join("extenddb.toml");
+    let cs = "postgresql://u:PW@h.invalid/d?connect_timeout=5";
+    std::fs::write(
+        &config,
+        format!("[storage.postgres]\nconnection_string = {cs:?}\n"),
+    )
+    .unwrap();
+    let output = extenddb(&dir.0)
+        .args([
+            "manage",
+            "--endpoint",
+            "https://127.0.0.1:9",
+            "--user",
+            "admin",
+        ])
+        .args(["--password", "x", "--config"])
+        .arg(&config)
+        .arg("list-accounts")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(stdout, "", "stderr:\n{stderr}");
+    let warnings = stderr.lines().filter(|l| l.contains(UNREAD)).count();
+    assert_eq!(warnings, 1, "{stderr}");
+    assert!(
+        stderr.contains(&format!("{UNREAD}connect_timeout.")),
+        "{stderr}"
+    );
+}
+
+/// Only the warning moves to stderr: `destroy` (refused without `--yes`)
+/// still logs its other events, such as the backend line, on stdout.
+#[test]
+fn destroy_logs_its_other_events_on_stdout_and_the_warning_on_stderr() {
+    let dir = Dir::new("destroy-warning");
+    let config = dir.0.join("extenddb.toml");
+    let cs = "postgresql://u:PW@h.invalid/d?connect_timeout=5";
+    std::fs::write(
+        &config,
+        format!("[storage.postgres]\nconnection_string = {cs:?}\n"),
+    )
+    .unwrap();
+    let output = extenddb(&dir.0)
+        .args(["destroy", "--pg-user", "postgres", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(!output.status.success(), "destroy ran without --yes");
+    let backend = "extenddb_storage::bootstrapper";
+    assert_eq!(
+        stdout.lines().filter(|l| l.contains(backend)).count(),
+        1,
+        "{stdout}"
+    );
+    assert!(!stderr.contains(backend), "{stderr}");
+    assert!(!stdout.contains(UNREAD), "{stdout}");
+    assert_eq!(
+        stderr.lines().filter(|l| l.contains(UNREAD)).count(),
+        1,
+        "{stderr}"
+    );
+}
+
 #[test]
 fn migrate_does_not_show_a_string_of_neither_form_from_the_environment() {
     assert_eq!(catalog_line(SECRET, true), "***");
@@ -302,7 +381,9 @@ impl Deployment {
             .arg("--config")
             .arg(&config)
             .env("EXTENDDB_PG_PASSWORD", admin_password)
-            .env("EXTENDDB_APP_PASSWORD", SECRET);
+            .env("EXTENDDB_APP_PASSWORD", SECRET)
+            .env("EXTENDDB_ADMIN_USER", "admin")
+            .env("EXTENDDB_ADMIN_PASSWORD", ADMIN_PASSWORD);
         let all = printed(&mut init);
         assert!(all.contains("extenddb init complete"), "init:\n{all}");
         d.config = std::fs::read_to_string(&config).expect("the config init wrote");
@@ -607,4 +688,87 @@ fn serve_and_migrate_show_the_password_hidden_when_they_refuse_the_catalog() {
         "migrate"
     );
     assert_eq!(line_after(&all, "Error:"), refusal, "migrate");
+}
+
+/// With an unread parameter in the connection string, `manage` prints the
+/// server's JSON answer on stdout and nothing else; the warning it logs
+/// when it loads its configuration is on stderr.
+#[test]
+fn manage_stdout_is_json_with_an_unread_parameter() {
+    let Some(d) = Deployment::new() else {
+        return;
+    };
+    let config = d.config_with(&d.fill(&format!(
+        "postgresql://APP:{SECRET}@HOST/CATALOG?connect_timeout=5"
+    )));
+    let port = std::env::var("EXTENDDB_TEST_SERVE_PORT").unwrap_or_else(|_| "0".to_owned());
+    let mut server = extenddb(&d.dir.0)
+        .args(["serve", "--foreground", "-p", &port, "--config"])
+        .arg(&config)
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    for stream in [
+        Box::new(server.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+        Box::new(server.stderr.take().unwrap()),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+    }
+    drop(tx);
+    let mut bound = None;
+    while let Ok(line) = rx.recv_timeout(Duration::from_secs(60)) {
+        if let Some((_, addr)) = line.split_once(" starting on ") {
+            bound = Some(addr.trim().to_owned());
+        }
+        if line.contains(" catalog_db=") {
+            break;
+        }
+    }
+    let endpoint = format!("https://{}", bound.expect("a banner line"));
+    let mut answer = None;
+    for _ in 0..40 {
+        let output = extenddb(&d.dir.0)
+            .args([
+                "manage",
+                "--endpoint",
+                &endpoint,
+                "--user",
+                "admin",
+                "--config",
+            ])
+            .arg(&config)
+            .arg("list-accounts")
+            .env("EXTENDDB_PASSWORD", ADMIN_PASSWORD)
+            .output()
+            .unwrap();
+        if output.status.success() {
+            answer = Some(output);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    let output = answer.expect("manage list-accounts succeeds");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let accounts: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}):\n{stdout}"));
+    assert!(accounts.is_array(), "{stdout}");
+    assert_eq!(
+        stderr.lines().filter(|l| l.contains(UNREAD)).count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        !format!("{stdout}{stderr}").contains(SECRET),
+        "{stdout}{stderr}"
+    );
 }

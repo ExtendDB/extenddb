@@ -39,8 +39,8 @@ pub trait OperationsEngine: Send + Sync {
 
     /// Log at WARN, with no secret, what the backend's driver reports about
     /// `connection_string` when it connects and the binary does not print.
-    /// For a command that connects through its own driver pool rather than
-    /// a store of this backend. The default logs nothing.
+    /// For a command that connects before any read of this backend that
+    /// logs them. The default logs nothing.
     fn warn_before_connect(&self, _connection_string: &str) {}
 }
 

@@ -141,7 +141,7 @@ fn run_with(
 
 /// The other commands that connect with the configured connection string
 /// warn once before they connect; the host does not resolve, so each then
-/// fails to connect. `catalog-check` connects through a pool of its own,
+/// fails to connect. `catalog-check` connects through the diagnostics store,
 /// `settings` through the settings store, `encryption-key status` through
 /// the management store, `backup list` through the server components.
 #[test]

@@ -28,6 +28,8 @@ pub(crate) struct TableRow {
     pub provisioned_throughput: Option<serde_json::Value>,
     pub stream_specification: Option<serde_json::Value>,
     pub table_status: String,
+    /// The column keeps microseconds, and DynamoDB sends `CreationDateTime`
+    /// with at most three decimal places.
     pub creation_epoch: Option<f64>,
     pub table_size_bytes: i64,
     pub item_count: i64,
@@ -108,13 +110,14 @@ impl PostgresEngine {
         data::index_table_name(index_id)
     }
 
-    /// `DescribeTable`'s read of the definition, on a connection taken for the
-    /// four statements and nothing else: the table row and its index rows are
-    /// not read in one transaction, so a concurrent `UpdateTable` committing
-    /// between them can show a row with an index set from a moment later. That
-    /// is what the service's eventually consistent `DescribeTable` also allows.
-    /// The snapshot engine (`snapshot_engine.rs`) is the caller that needs one
-    /// instant and gets it: it calls [`Self::build_table_description_on`] on
+    /// `DescribeTable`'s read of the definition, in one `REPEATABLE READ READ
+    /// ONLY` transaction, so the table row and its index rows come from one
+    /// snapshot. The control-plane pass activates a table and the vector
+    /// indexes created with it in one statement; read in separate statements,
+    /// the table row could come from before it and the vector index rows from
+    /// after it, reporting the index `ACTIVE` on a `CREATING` table, which the
+    /// service never reports. The snapshot engine (`snapshot_engine.rs`)
+    /// calls [`Self::build_table_description_on`] instead, on
     /// the connection that holds the `tables` row `FOR SHARE` (separate data
     /// database) or inside its `REPEATABLE READ` transaction (one shared
     /// database). The end of `update_table` calls this one, after its own
@@ -124,13 +127,18 @@ impl PostgresEngine {
         account_id: &str,
         table_name: &str,
     ) -> Result<TableDescription, StorageError> {
-        let mut conn = self
+        let mut tx = self
             .pool
-            .acquire()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        self.build_table_description_on(&mut conn, account_id, table_name)
+        let desc = self
+            .build_table_description_on(&mut tx, account_id, table_name)
+            .await?;
+        tx.commit()
             .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(desc)
     }
 
     /// Build the description through one catalog connection, so a caller
@@ -145,7 +153,8 @@ impl PostgresEngine {
         let row: Option<TableRow> = sqlx::query_as(
             r"SELECT table_name, key_schema, attribute_definitions, billing_mode,
                       provisioned_throughput, stream_specification, table_status,
-                      EXTRACT(EPOCH FROM creation_date_time)::FLOAT8 as creation_epoch,
+                      EXTRACT(EPOCH FROM date_trunc('milliseconds', creation_date_time))::FLOAT8
+                          as creation_epoch,
                       table_size_bytes, item_count, table_arn, table_id,
                       deletion_protection_enabled, stream_label,
                       table_class, sse_specification, on_demand_throughput,

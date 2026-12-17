@@ -28,8 +28,8 @@ use extenddb_core::types::{
     DeleteTableInput, DeleteVectorIndexAction, DescribeTableInput, DistanceFunction,
     GlobalSecondaryIndexUpdate, GsiInput, IndexStatus, Item, KeySchemaElement, KeyType, Projection,
     ProjectionType, ProvisionedThroughput, ScalarAttributeType, SearchSchemaElement,
-    SearchSchemaElementType, UpdateTableInput, VectorAttribute, VectorIndexSpecification,
-    VectorIndexUpdate,
+    SearchSchemaElementType, TableStatus, UpdateTableInput, VectorAttribute,
+    VectorIndexSpecification, VectorIndexUpdate,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{
@@ -367,6 +367,7 @@ fn update_input(table: &str) -> UpdateTableInput {
         vector_index_updates: None,
         warm_throughput: None,
         sse_specification: None,
+        replica_updates: None,
     }
 }
 
@@ -511,6 +512,221 @@ async fn create_table_records_a_vector_index_as_active_and_echoes_it() {
     assert_eq!(row.2, 4);
     assert_eq!(row.3, "COSINE");
     assert!(!row.4.is_empty(), "the index id must be assigned");
+
+    s.cleanup().await;
+}
+
+/// `table` as `DescribeTable` reports it (the table's and `vidx`'s status), and
+/// `vidx`'s catalog status. Neither carries a `backfilling` value.
+async fn with_table_states(s: &Scratch, table: &str) -> (TableStatus, IndexStatus, String) {
+    let id = table_id(&s.catalog, table).await;
+    let desc = s
+        .engine
+        .describe_table(
+            ACCOUNT,
+            DescribeTableInput {
+                table_name: table.to_owned(),
+            },
+        )
+        .await
+        .expect("describe the table");
+    let index = &desc.vector_indexes.expect("the index is reported")[0];
+    assert_eq!(index.backfilling, None);
+    let (status, backfilling): (String, Option<bool>) =
+        sqlx::query_as("SELECT index_status, backfilling FROM vector_indexes WHERE table_id = $1")
+            .bind(&id)
+            .fetch_one(&s.catalog)
+            .await
+            .expect("read the vector index row");
+    assert_eq!(backfilling, None);
+    (desc.table_status, index.index_status, status)
+}
+
+/// At a control-plane delay above zero, a vector index created with its table
+/// is CREATING while the table is: in the `CreateTable` answer, in `DescribeTable`
+/// and in its catalog row, as the service reports it (measured in us-east-1 on
+/// 2026-12-12). The stuck-build sweep, at startup and at runtime, leaves it
+/// alone, and the pass that activates the table activates the index with it
+/// and leaves a table that is not due, and its index, CREATING.
+#[tokio::test]
+async fn a_vector_index_created_with_its_table_is_active_with_the_table() {
+    let test = "a_vector_index_created_with_its_table_is_active_with_the_table";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let Some(s) = vector_scratch(test).await else {
+        return;
+    };
+    sqlx::query("UPDATE settings SET value = '60' WHERE key = 'control_plane_delay_seconds'")
+        .execute(&s.catalog)
+        .await
+        .expect("set the control-plane delay");
+
+    let desc = s
+        .engine
+        .create_table(
+            ACCOUNT,
+            create_input("t_with", vec![vector_spec("vidx", 4, Some("pk"))]),
+        )
+        .await
+        .expect("create a table with a vector index");
+    let echoed = &desc.vector_indexes.expect("the index is echoed")[0];
+    assert_eq!(
+        (desc.table_status, echoed.index_status, echoed.backfilling),
+        (TableStatus::Creating, IndexStatus::Creating, None)
+    );
+    s.engine
+        .create_table(
+            ACCOUNT,
+            create_input("t_later", vec![vector_spec("vidx", 4, Some("pk"))]),
+        )
+        .await
+        .expect("create a second table with a vector index");
+    let id = table_id(&s.catalog, "t_with").await;
+    let creating = (
+        TableStatus::Creating,
+        IndexStatus::Creating,
+        "CREATING".to_owned(),
+    );
+    assert_eq!(with_table_states(&s, "t_with").await, creating);
+
+    for stale_after in [None, Some(std::time::Duration::from_mins(5))] {
+        let rebuilt =
+            extenddb_storage_postgres::rebuild_stuck_vector_indexes(&s.engine, stale_after)
+                .await
+                .expect("sweep");
+        assert_eq!(rebuilt, 0, "{stale_after:?}: the indexes have no build");
+        assert_eq!(
+            with_table_states(&s, "t_with").await,
+            creating,
+            "{stale_after:?}"
+        );
+    }
+
+    sqlx::query("UPDATE tables SET status_transition_at = NOW() WHERE table_id = $1")
+        .bind(&id)
+        .execute(&s.catalog)
+        .await
+        .expect("make the transition due");
+    s.engine
+        .process_control_plane_transitions()
+        .await
+        .expect("a control-plane pass");
+    assert_eq!(
+        with_table_states(&s, "t_with").await,
+        (
+            TableStatus::Active,
+            IndexStatus::Active,
+            "ACTIVE".to_owned()
+        )
+    );
+    assert_eq!(
+        with_table_states(&s, "t_later").await,
+        creating,
+        "the table that is not due"
+    );
+
+    s.cleanup().await;
+}
+
+/// A `DescribeTable` that has read the table row `CREATING` when the pass
+/// activating the table and its vector index commits reports the index
+/// `CREATING` too, as the service does (measured in us-east-1 on 2026-12-15:
+/// every answer while the table was `CREATING` reported the index `CREATING`).
+/// The description is held between its table read and its index read by a lock
+/// on `indexes`, which the activation does not touch.
+#[tokio::test]
+async fn a_description_read_across_the_activation_reports_one_status() {
+    let test = "a_description_read_across_the_activation_reports_one_status";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let Some(s) = vector_scratch(test).await else {
+        return;
+    };
+    sqlx::query("UPDATE settings SET value = '60' WHERE key = 'control_plane_delay_seconds'")
+        .execute(&s.catalog)
+        .await
+        .expect("set the control-plane delay");
+    s.engine
+        .create_table(
+            ACCOUNT,
+            create_input("t_held", vec![vector_spec("vidx", 4, Some("pk"))]),
+        )
+        .await
+        .expect("create a table with a vector index");
+    let id = table_id(&s.catalog, "t_held").await;
+    sqlx::query("UPDATE tables SET status_transition_at = NOW() WHERE table_id = $1")
+        .bind(&id)
+        .execute(&s.catalog)
+        .await
+        .expect("make the transition due");
+
+    let mut lock = s.catalog.begin().await.expect("begin the lock");
+    sqlx::query("LOCK TABLE indexes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("lock indexes");
+    let describe = s.engine.describe_table(
+        ACCOUNT,
+        DescribeTableInput {
+            table_name: "t_held".to_owned(),
+        },
+    );
+    let activate = async {
+        // Until the description has read `tables` and waits on `indexes`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE c.relname = 'indexes' AND NOT l.granted \
+                   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                   AND a.query LIKE 'SELECT index_name, index_id, index_type%')",
+            )
+            .fetch_one(&s.catalog)
+            .await
+            .expect("read pg_locks");
+            if waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the description never waited on indexes"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The pass runs while this test holds ACCESS EXCLUSIVE on `indexes`:
+        // a pass that came to write `indexes` would wait on that lock.
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            s.engine.process_control_plane_transitions(),
+        )
+        .await
+        .expect(
+            "the control-plane pass did not finish in 30 s while the test holds \
+             ACCESS EXCLUSIVE on indexes: it waits on the test's own lock",
+        )
+        .expect("a control-plane pass");
+        assert_eq!(done, [("t_held".to_owned(), "CREATING \u{2192} active")]);
+        lock.rollback().await.expect("release the lock");
+    };
+    let (held, ()) = tokio::join!(describe, activate);
+    let held = held.expect("describe the table");
+    let index = &held.vector_indexes.expect("the index is reported")[0];
+    assert_eq!(
+        (held.table_status, index.index_status),
+        (TableStatus::Creating, IndexStatus::Creating),
+        "the description held across the activation"
+    );
+    assert_eq!(
+        with_table_states(&s, "t_held").await,
+        (
+            TableStatus::Active,
+            IndexStatus::Active,
+            "ACTIVE".to_owned()
+        )
+    );
 
     s.cleanup().await;
 }

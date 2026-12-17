@@ -22,7 +22,8 @@ mod commands;
 // The copy taken before a migration, through `libsqlite3-sys`'s online backup.
 #[cfg(not(target_arch = "wasm32"))]
 mod copy;
-// Creates and opens database files, for `SqliteMigrations::open_with` only.
+// The error for a database that cannot be opened, for
+// `SqliteMigrations::open_with` only.
 #[cfg(not(target_arch = "wasm32"))]
 mod open;
 // Locks, reads and migrates a database file; wasm32 opens none.
@@ -218,6 +219,24 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "e5a0e4bc798a5ed148d1a8401c932604598f531c9817d6685c253c883fa97580",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "14e17763c4b7625f41dbe281ba92c2870748654077f2f6f22e6435e78b696ab6",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
@@ -319,6 +338,10 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
         MigrationId::EscapeControlChars => Migration::NotApplicable(
             "SQLite stores U+0000 in strings as written, so its stored form of strings does not \
              change",
+        ),
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the SQLite store reads the creation time of a user or role to the millisecond, as \
+             it stores it, so no aws:userid changes",
         ),
     }
 }

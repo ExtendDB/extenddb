@@ -23,7 +23,7 @@ async fn a_new_stream_starts_above_the_closed_streams_ending_numbers() {
         return;
     }
     let engine = setup_engine().await;
-    let account = crate::helpers::unique_test_account();
+    let (account, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account)
         .await
         .unwrap();
@@ -117,7 +117,7 @@ async fn a_late_close_keeps_the_ending_numbers_the_first_close_wrote() {
         return;
     }
     let engine = setup_engine().await;
-    let account = crate::helpers::unique_test_account();
+    let (account, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account)
         .await
         .unwrap();

@@ -699,7 +699,7 @@ jobs:
           # which grants nothing anywhere; it exists so SigV4 has a key to verify.
           AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
           AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-        run: python3 -m pytest tests/test_dev_mode_authorization.py tests/test_dev_mode_clock_skew.py -v
+        run: python3 -m pytest tests/test_dev_mode_authorization.py tests/test_dev_mode_clock_skew.py tests/test_dev_mode_admin_bootstrap.py -v
 
       - name: Run dev-mode clock skew tests with the check off
         env:
@@ -710,6 +710,17 @@ jobs:
           AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
           AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
         run: python3 -m pytest tests/test_dev_mode_clock_skew.py -v
+
+      # Starts and stops servers of its own from the dev-mode build, with no
+      # configuration file, on ports it picks.
+      - name: Run dev-mode foreground configuration tests
+        env:
+          EXTENDDB_TEST_ENDPOINT: http://127.0.0.1:18444
+          EXTENDDB_TEST_DEV_MODE: "1"
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
+          AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+        run: python3 -m pytest tests/test_dev_mode_foreground.py -v
 
   run-rust-integration:
     runs-on: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && vars.PR_RUNNER || 'ubuntu-24.04') || 'extenddb_ubuntu-2404_4-core' }}
@@ -884,6 +895,8 @@ jobs:
       # `extenddb catalog-check` run as the binary on the deployment the
       # catalog_check tests above build: the lines it prints, its exit code,
       # and its refusal of a catalog without the data database setting.
+      # catalog_check_catalog_rows: the lines it prints for an index row
+      # without its table row and a table stuck in CREATING.
       # serve_banner_redaction: the lines `serve` prints only once the catalog
       # check passes, on a deployment it builds with `extenddb init`.
       # pgpass_redaction: a malformed password file line as `serve`, `migrate`,
@@ -891,7 +904,7 @@ jobs:
       # `encryption-key` commands print it, on a deployment it builds the same
       # way.
       - name: Run the catalog-check and connection string command tests
-        run: cargo test --release -p extenddb --test catalog_check --test serve_banner_redaction --test pgpass_redaction
+        run: cargo test --release -p extenddb --test catalog_check --test catalog_check_catalog_rows --test serve_banner_redaction --test pgpass_redaction
 
   # The runtime-detection proof: the same binary, against a PostgreSQL with no
   # pgvector, must refuse vector indexes over the wire. Today the job above runs
