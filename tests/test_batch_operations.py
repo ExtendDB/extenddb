@@ -958,10 +958,13 @@ _TOTAL_ORDER_ROWS = [
 
 @pytest.fixture(scope="class")
 def number_table(dynamodb_client):
-    """A hash-only table keyed on pk (N)."""
+    """A hash-only table keyed on pk (N). Its name sorts ahead of the name of
+    hash_table, which the rows list first, so a read of the tables in name
+    order fails the rows that hold the request order."""
     with scoped_table(
         dynamodb_client,
         attribute_definitions=[{"AttributeName": "pk", "AttributeType": "N"}],
+        TableName=f"extenddb-n-{uuid.uuid4().hex[:12]}",
     ) as name:
         yield name
 
