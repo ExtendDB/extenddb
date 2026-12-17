@@ -150,8 +150,10 @@ pub fn index_write_units(
 /// the PROJECTED index entry changes (which is not the same rule the public
 /// docs state), and DOUBLED when the search-schema HASH value changes, because
 /// the entry moves partition and is billed as a delete plus an insert. Only an
-/// image in the index ([`in_vector_index`]) has an entry. The charged image is
-/// the written one, or the old one for a delete and for a write that takes the
+/// image that has the vector attribute, and the search-schema HASH attribute
+/// when the index declares one, is charged: [`in_vector_index`] checks that
+/// they are present, not their values (#2373). The charged image is the
+/// written one, or the old one for a delete and for a write that takes the
 /// item out of the index (measured 2026-12-16: an `UpdateItem` or `PutItem`
 /// that removes the search-schema HASH attribute is charged the old image).
 ///

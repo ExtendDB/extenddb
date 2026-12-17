@@ -79,7 +79,9 @@ pub struct VectorApplyContext {
 /// every other partition. Not an error, exactly as a GSI silently omits an item
 /// missing its index key.
 ///
-/// The rule is [`in_vector_index`], which the engine's write charge follows too.
+/// [`in_vector_index`] makes this check. It reads only whether the two
+/// attributes are present, not their values. The engine's write charge calls
+/// it too.
 #[must_use]
 pub fn item_is_indexable(item: &Item, meta: &VectorIndexMeta) -> bool {
     in_vector_index(

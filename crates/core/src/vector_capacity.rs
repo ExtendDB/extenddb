@@ -111,12 +111,15 @@ pub fn vector_write_request_bytes(
     unfloored.max(VECTOR_WRITE_FLOOR_BYTES)
 }
 
-/// Whether an item is in a vector index: it carries the vector attribute, and
-/// the search-schema HASH attribute when the index declares one. An
-/// `INLINE_FILTER` attribute is not needed.
+/// Whether an item has the attributes a vector index needs: the vector
+/// attribute, and the search-schema HASH attribute when the index declares
+/// one. An `INLINE_FILTER` attribute is not needed.
 ///
-/// The storage backends index items by this rule, and the write charge follows
-/// it. Measured in us-east-1 on 2026-12-16: a write, update or delete of an
+/// Only the presence of the attributes is checked, not their values. The
+/// storage backends and the write charge both call this check. A stored item
+/// with a malformed vector or an invalid HASH value passes it, so the write
+/// charge counts the item, though the index leaves it out (#2373). Measured in
+/// us-east-1 on 2026-12-16: a write, update or delete of an
 /// item that has the vector and lacks the HASH attribute before and after the
 /// write reports no `VectorIndexes`, and an item with the HASH attribute and
 /// without an `INLINE_FILTER` attribute is charged.
