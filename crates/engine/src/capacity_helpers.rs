@@ -770,6 +770,7 @@ mod tests {
 
     fn vector_index(name: &str, attribute: &str, dimensions: u32) -> VectorIndexKeyInfo {
         VectorIndexKeyInfo {
+            active: true,
             index_name: name.to_owned(),
             dimensions,
             vector_attribute_name: attribute.to_owned(),
