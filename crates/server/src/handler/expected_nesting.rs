@@ -231,7 +231,10 @@ mod tests {
             let depth = nesting_depth(body.to_string().as_bytes());
             for op in ["PutItem", "UpdateItem", "DeleteItem"] {
                 assert_eq!(older_form(op, depth, &body), older, "{name} {op}");
-                assert!(!expected_nesting_is_bare(older_form(op, depth, &body), &body), "{name} {op}");
+                assert!(
+                    !expected_nesting_is_bare(older_form(op, depth, &body), &body),
+                    "{name} {op}"
+                );
             }
             assert!(!older_form("TransactWriteItems", depth, &body), "{name}");
         }

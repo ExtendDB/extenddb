@@ -115,6 +115,9 @@ const ENUM_MEMBERS: &[&str] = &[
 
 const TABLE_NAME: &str = "tableName";
 
+/// The typed read of an operation's request body, for [`typed_read_body`].
+type TypedRead = fn(Value) -> serde_json::Result<()>;
+
 /// Check the members of a `PutItem`, `UpdateItem` or `DeleteItem` body that
 /// the service reads in its older form. Any other operation passes.
 ///
@@ -140,7 +143,7 @@ pub fn check_older_form_members(
     body: &Value,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    let (members, read): (&[Member], fn(Value) -> serde_json::Result<()>) = match operation {
+    let (members, read): (&[Member], TypedRead) = match operation {
         "PutItem" => (PUT_ITEM, |body| {
             serde_json::from_value::<PutItemInput>(body).map(drop)
         }),
@@ -173,8 +176,20 @@ pub fn check_older_form_members(
             Key if absent("Key") => found.null("key"),
             Item | Key => {}
             OnFailure => found.on_failure(body, "returnValuesOnConditionCheckFailure"),
-            ExpectedOperators => entries(&mut found, body, ("Expected", "expected"), ("ComparisonOperator", "comparisonOperator"), COMPARISON_OPERATORS),
-            UpdateActions => entries(&mut found, body, ("AttributeUpdates", "attributeUpdates"), ("Action", "action"), UPDATE_ACTIONS),
+            ExpectedOperators => entries(
+                &mut found,
+                body,
+                ("Expected", "expected"),
+                ("ComparisonOperator", "comparisonOperator"),
+                COMPARISON_OPERATORS,
+            ),
+            UpdateActions => entries(
+                &mut found,
+                body,
+                ("AttributeUpdates", "attributeUpdates"),
+                ("Action", "action"),
+                UPDATE_ACTIONS,
+            ),
             ConsumedCapacity => found.consumed_capacity(body),
             CollectionMetrics => found.one_of(
                 body.get("ReturnItemCollectionMetrics"),
@@ -226,7 +241,11 @@ fn entries(
     (field, field_path): (&str, &str),
     values: &[&str],
 ) {
-    let entries = body.get(map).and_then(Value::as_object).into_iter().flatten();
+    let entries = body
+        .get(map)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten();
     for (entry, value) in entries {
         found.one_of(
             value.get(field),
