@@ -1010,9 +1010,12 @@ pub fn validate_vector_index_actions(
 /// A request with a table `ProvisionedThroughput` is not counted. The service
 /// answers it with `You cannot create or delete index while updating table
 /// IOPS` before the limit, beside a GSI action and beside vector actions alone
-/// (measured 2026-12-17). The engine does not make that rule (#1742), and the
-/// rules of the table's billing mode refuse such a request with their own
-/// `ValidationException`.
+/// (measured 2026-12-17). The engine does not make that rule (#1742), so the
+/// later rules answer such a request. On a `PAY_PER_REQUEST` table the billing
+/// mode rules refuse the throughput. On a `PROVISIONED` table, which has no
+/// vector index, a vector `Delete` gets `ResourceNotFoundException` and a
+/// vector `Create` gets `Vector indexes are only supported for
+/// PAY_PER_REQUEST tables`.
 ///
 /// # Errors
 ///
