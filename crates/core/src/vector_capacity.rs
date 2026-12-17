@@ -117,9 +117,9 @@ pub fn vector_write_request_bytes(
 ///
 /// The storage backends index items by this rule, and the write charge follows
 /// it. Measured in us-east-1 on 2026-12-16: a write, update or delete of an
-/// item that has the vector and not the HASH attribute reports no
-/// `VectorIndexes`, and an item with the HASH attribute and without an
-/// `INLINE_FILTER` attribute is charged.
+/// item that has the vector and lacks the HASH attribute before and after the
+/// write reports no `VectorIndexes`, and an item with the HASH attribute and
+/// without an `INLINE_FILTER` attribute is charged.
 #[must_use]
 pub fn in_vector_index(
     item: &Item,

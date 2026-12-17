@@ -8,8 +8,9 @@ carry the vector attribute and the HASH attribute. Measured on Amazon DynamoDB
 in us-east-1 on 16 Dec 2026, each request twice with the same answer, under
 ``ReturnConsumedCapacity`` ``INDEXES``:
 
-- A write, update or delete of an item without the HASH attribute reports no
-  ``VectorIndexes`` member, in BatchWriteItem and TransactWriteItems too.
+- A write, update or delete of an item that lacks the HASH attribute before
+  and after the write reports no ``VectorIndexes`` member, in BatchWriteItem
+  and TransactWriteItems too.
 - A write that adds the HASH attribute is charged the new image, and one that
   removes it the old image: 1,146 bytes, where the image without the HASH
   attribute has 1,138.
