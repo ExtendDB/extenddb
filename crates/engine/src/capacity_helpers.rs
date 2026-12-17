@@ -35,6 +35,31 @@ pub fn read_capacity(
     }
 }
 
+/// Build the `ConsumedCapacity` of a `Query` or `Scan` page, or `None` if not
+/// requested. With `INDEXES`, a read of a secondary index puts the units on
+/// that index's arm and 0 on the `Table` arm, and the total repeats them. A
+/// read of the table, and `TOTAL`, keep the shape of [`read_capacity`].
+#[must_use]
+pub fn page_read_capacity(
+    rcc: ReturnConsumedCapacity,
+    table_name: &str,
+    index: Option<&extenddb_core::types::IndexInfo>,
+    cu: f64,
+) -> Option<ConsumedCapacity> {
+    match (index, rcc) {
+        (Some(info), ReturnConsumedCapacity::Indexes) => {
+            CAPACITY_REQUEST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(ConsumedCapacity::read_on_index(
+                table_name,
+                &info.index_name,
+                cu,
+                info.index_type == extenddb_core::types::IndexType::Gsi,
+            ))
+        }
+        _ => read_capacity(rcc, table_name, cu),
+    }
+}
+
 /// Build a `ConsumedCapacity` for a write operation with real CU, or `None` if not requested.
 #[must_use]
 pub fn write_capacity(
