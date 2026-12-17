@@ -12,10 +12,6 @@ in us-east-1 on 16 Dec 2026, each request twice with the same answer, under
 - A write, update or delete of an item that lacks the HASH attribute before
   and after the write reports no ``VectorIndexes`` member, in BatchWriteItem
   and TransactWriteItems too.
-- A BatchWriteItem, TransactWriteItems or ExecuteTransaction entry charges
-  each item as a single-item write charges it, and reports the sum for each
-  table and index. A ConditionCheck adds nothing. A BatchExecuteStatement
-  INSERT reports no ``VectorIndexes`` member. Measured on 17 Dec 2026, twice.
 - A write that adds the HASH attribute is charged the new image, and one that
   removes it the old image: 1,146 bytes, where the image without the HASH
   attribute has 1,138.
@@ -31,6 +27,13 @@ Measured on 17 Dec 2026 the same way:
   only when the write changes the entry that the index holds for the item.
   The charge counts only the attributes that the index projects: 1,024 bytes
   for an item with a 1,100-byte attribute that neither index projects.
+- A BatchWriteItem, TransactWriteItems or ExecuteTransaction entry charges
+  each item as a single-item write charges it, and reports the sum for each
+  table and index. A ConditionCheck adds nothing. A BatchExecuteStatement
+  INSERT reports no ``VectorIndexes`` member.
+- Under ``ReturnConsumedCapacity`` ``TOTAL``, a TransactWriteItems entry has
+  no ``VectorIndexes`` member. A row runs under ``INDEXES`` unless its request
+  names another level.
 
 The module skips when the target backend does not support vector indexes,
 unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.

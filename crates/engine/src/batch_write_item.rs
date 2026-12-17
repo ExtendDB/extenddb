@@ -243,8 +243,8 @@ async fn write_batch(
     let mut per_table_gsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
     let mut per_table_lsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
     // Per-table per-vector-index `VectorWriteRequestBytes`, the sum of each
-    // write's charge (measured 2026-12-17 on a table whose vector index has no
-    // search schema: three puts to the index report 1024 + 1132 + 1024 = 3180).
+    // write's charge (measured 2026-12-17: the three puts of the wire test
+    // row `batch-puts-sum` report 1024 + 1143 + 1024 = 3191).
     let mut per_table_vector: HashMap<String, HashMap<String, f64>> = HashMap::new();
 
     // Requests the batch did not apply: each write that failed because the
