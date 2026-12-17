@@ -360,3 +360,62 @@ fn a_write_key_with_two_values_is_refused_naming_the_key() {
         Err("Where clause does not contain a mandatory equality on all key attributes".to_owned())
     );
 }
+
+/// The condition a token retry compares an `UPDATE` statement's `WHERE` by:
+/// the key equality left out, the chain nested from the left as the
+/// statement nests it, `NOT` and `IS NOT MISSING` as written.
+#[test]
+fn a_where_is_compared_without_its_key_and_as_written() {
+    let compared = |condition: &str| {
+        let sql = format!("UPDATE \"t\" SET c = 'z' WHERE pk = 'k' AND {condition}");
+        let Statement::Update(update) = extenddb_core::partiql::parse(&sql).unwrap() else {
+            panic!("an UPDATE");
+        };
+        let where_clause = update.where_clause.as_ref().unwrap();
+        let common::WhereKey::Pinned { residual, .. } =
+            common::where_key(where_clause, "pk", None, &[])
+        else {
+            panic!("a pinned key");
+        };
+        ExprBuilder::default()
+            .compared(where_clause, Some(&residual), &[])
+            .unwrap()
+    };
+    for (condition, want) in [
+        (
+            "a = 'x' AND b = 'y' AND n = 5",
+            "((#n0 = :v0 AND #n1 = :v1) AND #n2 = :v2)",
+        ),
+        (
+            "a = 'x' AND (b = 'y' AND n = 5)",
+            "(#n0 = :v0 AND (#n1 = :v1 AND #n2 = :v2))",
+        ),
+        (
+            "(a = 'x' OR b = 'q' OR n = 1)",
+            "((#n0 = :v0 OR #n1 = :v1) OR #n2 = :v2)",
+        ),
+        ("a IS NOT MISSING", "NOT attribute_not_exists(#n0)"),
+        ("NOT a IS MISSING", "NOT attribute_not_exists(#n0)"),
+        ("NOT zz IS NOT MISSING", "NOT NOT attribute_not_exists(#n0)"),
+        ("NOT (a = 'x' AND b = 'y')", "NOT (#n0 = :v0 AND #n1 = :v1)"),
+    ] {
+        assert_eq!(compared(condition).as_deref(), Some(want), "{condition}");
+    }
+    let Statement::Update(update) =
+        extenddb_core::partiql::parse("UPDATE \"t\" SET c = 'z' WHERE pk = 'k'").unwrap()
+    else {
+        panic!("an UPDATE");
+    };
+    let where_clause = update.where_clause.as_ref().unwrap();
+    let common::WhereKey::Pinned { residual, .. } =
+        common::where_key(where_clause, "pk", None, &[])
+    else {
+        panic!("a pinned key");
+    };
+    assert_eq!(
+        ExprBuilder::default()
+            .compared(where_clause, Some(&residual), &[])
+            .unwrap(),
+        None
+    );
+}

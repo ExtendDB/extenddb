@@ -312,19 +312,23 @@ ExtendDB decides whether a `TransactWriteItems` request, or an
 `ExecuteTransaction` write, with a known `ClientRequestToken` is a replay. It
 compares a fingerprint of the meaning of the `TransactItems`, with
 `ReturnConsumedCapacity` and `ReturnItemCollectionMetrics`, with the
-fingerprint stored for the token. For an `ExecuteTransaction` write, ExtendDB
-builds the `TransactItems` from the parsed statements. As on the service
-(measured 2026-12-17), a retry replays when it writes the same members in
-another form. A number can have another spelling, and a binary value can come
-without its `=` padding. Set members, attributes, map entries or update actions
-can come in another order. An expression can have other spacing, keyword case
-or placeholders. An `AND` or `OR` chain compares as nested from the right:
-`a AND b AND c` and `a AND (b AND c)` replay each other, and `(a AND b) AND c`
-gets the mismatch. Parentheses around one term or around the whole condition
-do not count. `ReturnValuesOnConditionCheckFailure` `NONE` counts as no
-setting, and names and values that no expression uses do not count. An
-`ExecuteTransaction` statement sent again as the `TransactWriteItems` member
-it runs as replays too. The terms of a condition keep their order.
+fingerprint stored for the token. As on the service (measured 2026-12-17), a
+retry replays when it writes the same members in another form. A number can
+have another spelling, and a binary value can come without its `=` padding.
+Set members, attributes, map entries or update actions can come in another
+order. An expression can have other spacing, keyword case or placeholders. An
+`AND` or `OR` chain compares as nested from the right: `a AND b AND c` and
+`a AND (b AND c)` replay each other, and `(a AND b) AND c` gets the mismatch.
+Parentheses around one term or around the whole condition do not count.
+`ReturnValuesOnConditionCheckFailure` `NONE` counts as no setting.
+`ExpressionAttributeNames` and `ExpressionAttributeValues` do not count on a
+member with no expression. Beside an expression, the service and ExtendDB
+refuse a name or a value that it does not use. An `ExecuteTransaction`
+statement compares as the service reads it: the `WHERE` without its key
+equality and as written, a chain nested from the left and `NOT` as written.
+An `UPDATE` compares as `attribute_exists` of the partition key `AND` that,
+and a `DELETE` or an `EXISTS` as that alone. The terms of a condition keep
+their order.
 
 | Area | DynamoDB | ExtendDB |
 |------|----------|------|

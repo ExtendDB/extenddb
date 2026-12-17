@@ -47,6 +47,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
+from raw_signed_request import client_post
 
 MISMATCH = "IdempotentParameterMismatchException"
 MISMATCH_MESSAGE = (
@@ -396,10 +397,52 @@ Y = {"S": "y"}
 NOT_PK = "attribute_not_exists(pk)"
 NOT_A = "attribute_not_exists(a)"
 A, B, C, D = (f"attribute_not_exists({name})" for name in "abcd")
+XYN = {"a": {"S": "x"}, "b": {"S": "y"}, "n": {"N": "5"}}
+XYN_VALUES = {":v": {"S": "x"}, ":w": {"S": "y"}, ":o": {"N": "5"}}
+XQN_VALUES = {":v": {"S": "x"}, ":w": {"S": "q"}, ":o": {"N": "1"}}
+CHAIN = "a = 'x' AND b = 'y' AND n = 5"
+CHAIN_REGROUPED = "a = 'x' AND (b = 'y' AND n = 5)"
+OR_CHAIN = "(a = 'x' OR b = 'q' OR n = 1)"
+OR_CHAIN_REGROUPED = "(a = 'x' OR (b = 'q' OR n = 1))"
 
 
 def _cond(condition):
     return _twi(_put(ConditionExpression=condition))
+
+
+def _set_c(where):
+    return "UPDATE \"$t\" SET c = 'z' WHERE pk = '$pk' AND " + where
+
+
+def _delete_where(where):
+    return "DELETE FROM \"$t\" WHERE pk = '$pk' AND " + where
+
+
+def _set_c_where(condition, values):
+    return _update(
+        "SET c = :z",
+        ConditionExpression=condition,
+        ExpressionAttributeValues={":z": {"S": "z"}, **values},
+    )
+
+
+def _delete(**extra):
+    return lambda t, pk: {"Delete": {"TableName": t, "Key": {"pk": {"S": pk}}, **extra}}
+
+
+def _check(condition, **extra):
+    return lambda t, pk: {
+        "ConditionCheck": {
+            "TableName": t,
+            "Key": {"pk": {"S": pk}},
+            "ConditionExpression": condition,
+            **extra,
+        }
+    }
+
+
+def _put_b(t, pk):
+    return {"Put": {"TableName": t, "Item": {"pk": {"S": f"{pk}-b"}}, "ConditionExpression": NOT_PK}}
 
 
 def _set_a(placeholder="v", value=X, expression=None):
@@ -660,6 +703,75 @@ SAME_MEANING = [
         None, _cond(f"{A} OR {B} AND {C}"), _cond(f"{A} OR ({B} AND {C})"), True, id="and-ahead-of-or-grouped"
     ),
     pytest.param(None, _cond(f"{A} AND {B}"), _cond(f"({A}) AND {B}"), True, id="one-term-grouped"),
+    pytest.param(
+        None,
+        _twi(_put()),
+        _twi(_put(ExpressionAttributeNames={"#x": "a"})),
+        True,
+        id="names-with-no-expression",
+    ),
+    # An ExecuteTransaction statement compares as the service reads it: the
+    # WHERE without its key equality, as written, a chain nested from the
+    # left, an UPDATE as attribute_exists(pk) AND that, a DELETE and an EXISTS
+    # as that alone.
+    *(
+        pytest.param(XYN, _et(_set_c(CHAIN)), _twi(_set_c_where(cond, XYN_VALUES)), replays, id=rid)
+        for rid, cond, replays in (
+            ("et-update-chain-then-flat", "attribute_exists(pk) AND a = :v AND b = :w AND n = :o", False),
+            ("et-update-chain-then-last-terms-grouped", "attribute_exists(pk) AND (a = :v AND b = :w AND n = :o)", False),
+            ("et-update-chain-then-nested-from-the-left", "attribute_exists(pk) AND ((a = :v AND b = :w) AND n = :o)", True),
+        )
+    ),
+    *(
+        pytest.param(XYN, _et(_set_c(OR_CHAIN)), _twi(_set_c_where(cond, XQN_VALUES)), replays, id=rid)
+        for rid, cond, replays in (
+            ("et-update-or-chain-then-flat", "attribute_exists(pk) AND (a = :v OR b = :w OR n = :o)", False),
+            ("et-update-or-chain-then-nested-from-the-left", "attribute_exists(pk) AND ((a = :v OR b = :w) OR n = :o)", True),
+        )
+    ),
+    *(
+        pytest.param(XYN, _et(_set_c(where)), _twi(_set_c_where(cond, {})), replays, id=rid)
+        for rid, where, cond, replays in (
+            ("et-is-not-missing-then-exists", "a IS NOT MISSING", "attribute_exists(pk) AND attribute_exists(a)", False),
+            ("et-not-is-missing-then-exists", "NOT a IS MISSING", "attribute_exists(pk) AND attribute_exists(a)", False),
+            ("et-is-not-missing-then-not-not-exists", "a IS NOT MISSING", "attribute_exists(pk) AND NOT attribute_not_exists(a)", True),
+            ("et-not-is-not-missing-then-not-exists", "NOT zz IS NOT MISSING", "attribute_exists(pk) AND attribute_not_exists(zz)", False),
+        )
+    ),
+    *(
+        pytest.param(XYN, _et(_delete_where(where)), _twi(_delete(ConditionExpression=cond, **extra)), replays, id=rid)
+        for rid, where, cond, extra, replays in (
+            ("et-delete-then-key-or-residual", "a = 'x'", f"{NOT_PK} OR a = :v", {"ExpressionAttributeValues": {":v": X}}, False),
+            ("et-delete-then-residual", "a = 'x'", "a = :v", {"ExpressionAttributeValues": {":v": X}}, True),
+            ("et-delete-is-missing-then-key-or-residual", "zz IS MISSING", f"{NOT_PK} OR attribute_not_exists(zz)", {}, False),
+            ("et-delete-is-missing-then-residual", "zz IS MISSING", "attribute_not_exists(zz)", {}, True),
+        )
+    ),
+    *(
+        pytest.param(
+            XYN,
+            _et(f"EXISTS(SELECT * FROM \"$t\" WHERE pk = '$pk' AND {CHAIN})", INSERT_B),
+            _twi(_check(cond, ExpressionAttributeValues=XYN_VALUES), _put_b),
+            replays,
+            id=rid,
+        )
+        for rid, cond, replays in (
+            ("et-exists-chain-then-flat", "a = :v AND b = :w AND n = :o", False),
+            ("et-exists-chain-then-nested-from-the-left", "(a = :v AND b = :w) AND n = :o", True),
+        )
+    ),
+    # One ExecuteTransaction statement against another, the WHERE grouped
+    # another way or NOT written another way (#2410).
+    pytest.param(XYN, _et(_set_c(CHAIN)), _et(_set_c(CHAIN_REGROUPED)), False, id="et-update-chain-regrouped"),
+    pytest.param(
+        XYN, _et(_set_c(OR_CHAIN)), _et(_set_c(OR_CHAIN_REGROUPED)), False, id="et-update-or-chain-regrouped"
+    ),
+    pytest.param(
+        XYN, _et(_set_c("NOT zz IS NOT MISSING")), _et(_set_c("zz IS MISSING")), False, id="et-not-is-not-missing-then-is-missing"
+    ),
+    pytest.param(
+        XYN, _et(_delete_where(CHAIN)), _et(_delete_where(CHAIN_REGROUPED)), False, id="et-delete-chain-regrouped"
+    ),
 ]
 
 
@@ -689,3 +801,25 @@ def test_same_meaning_in_another_form(dynamodb_client, table, seed, first, secon
             _send(dynamodb_client, second, table, pk, token)
         _assert_mismatch(exc)
     assert _read(dynamodb_client, table, pk) == before
+
+
+def test_binary_value_without_its_padding_replays(dynamodb_client, table):
+    """A Put sent again with its B value written without the `=` padding
+    replays (measured 2026-12-17, three sends). boto3 always pads, so the
+    second request is posted as written."""
+    pk, token = _fresh()
+    first = dynamodb_client.transact_write_items(
+        TransactItems=[{"Put": {"TableName": table, "Item": {"pk": {"S": pk}, "b": {"B": b"a"}}}}],
+        ClientRequestToken=token,
+        ReturnConsumedCapacity="TOTAL",
+    )
+    assert first["ConsumedCapacity"][0]["WriteCapacityUnits"] == 2.0
+    body = {
+        "TransactItems": [{"Put": {"TableName": table, "Item": {"pk": {"S": pk}, "b": {"B": "YQ"}}}}],
+        "ClientRequestToken": token,
+        "ReturnConsumedCapacity": "TOTAL",
+    }
+    assert client_post(dynamodb_client, "TransactWriteItems", body) == (
+        200,
+        {"ConsumedCapacity": [{"TableName": table, "CapacityUnits": 2.0, "ReadCapacityUnits": 2.0}]},
+    )

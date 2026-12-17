@@ -127,6 +127,98 @@ impl ExprBuilder {
         })
     }
 
+    /// A builder whose placeholders follow those of `names` and `values`, so
+    /// that its maps can be added to theirs.
+    pub(super) fn following(names: &Map<String, Value>, values: &Map<String, Value>) -> Self {
+        Self {
+            next_name: names.len(),
+            next_value: values.len(),
+            ..Self::default()
+        }
+    }
+
+    /// The text of `expr` as the service compares an `ExecuteTransaction`
+    /// statement on a token retry (measured 2026-12-17): each `AND` and `OR`
+    /// in parentheses as the statement nests it (a chain from the left),
+    /// `NOT` as written, `IS MISSING` as `attribute_not_exists` and
+    /// `IS NOT MISSING` as its `NOT`. When `terms` is given, a term of the
+    /// top `AND` chain that is not in it (a key equality) is left out, and
+    /// its `AND` with it. `None` when nothing is left.
+    ///
+    /// The walk keeps its own stack, as `expr_bridge::condition_text` does.
+    pub(super) fn compared(
+        &mut self,
+        expr: &WhereExpr,
+        terms: Option<&[&WhereExpr]>,
+        params: &[AttributeValue],
+    ) -> Result<Option<String>, DynamoDbError> {
+        enum Step<'e> {
+            /// A condition to write, and whether it is in the top `AND` chain.
+            Write(&'e WhereExpr, bool),
+            Join(&'static str),
+            Not,
+        }
+        let mut steps = vec![Step::Write(expr, terms.is_some())];
+        let mut written: Vec<Option<String>> = Vec::new();
+        while let Some(step) = steps.pop() {
+            let (expr, top) = match step {
+                Step::Write(expr, top) => (expr, top),
+                Step::Join(op) => {
+                    let right = written.pop().flatten();
+                    let left = written.pop().flatten();
+                    written.push(match (left, right) {
+                        (Some(left), Some(right)) => Some(format!("({left}{op}{right})")),
+                        (side, None) | (None, side) => side,
+                    });
+                    continue;
+                }
+                Step::Not => {
+                    let inner = written.pop().flatten();
+                    written.push(inner.map(|inner| format!("NOT {inner}")));
+                    continue;
+                }
+            };
+            if let WhereExpr::And(left, right) = expr {
+                steps.extend([
+                    Step::Join(" AND "),
+                    Step::Write(right, top),
+                    Step::Write(left, top),
+                ]);
+                continue;
+            }
+            if top && !terms.is_some_and(|terms| terms.iter().any(|t| std::ptr::eq(*t, expr))) {
+                written.push(None);
+                continue;
+            }
+            match expr {
+                WhereExpr::Or(left, right) => {
+                    steps.extend([
+                        Step::Join(" OR "),
+                        Step::Write(right, false),
+                        Step::Write(left, false),
+                    ]);
+                }
+                WhereExpr::Not(inner) => steps.extend([Step::Not, Step::Write(inner, false)]),
+                WhereExpr::ComparedWithBoolean(inner, comparison) => {
+                    if comparison.negates() {
+                        steps.push(Step::Not);
+                    }
+                    steps.push(Step::Write(inner, false));
+                }
+                WhereExpr::IsMissing(path, missing) => {
+                    let test = format!("attribute_not_exists({})", self.path(path));
+                    written.push(Some(if *missing {
+                        test
+                    } else {
+                        format!("NOT {test}")
+                    }));
+                }
+                other => written.push(Some(self.predicate(other, false, params)?)),
+            }
+        }
+        Ok(written.pop().flatten())
+    }
+
     /// Translate a boolean WHERE/condition expression to expression text,
     /// written by `expr_bridge::condition_text`. An OR at the top is not in
     /// parentheses: the callers put each term in parentheses themselves.

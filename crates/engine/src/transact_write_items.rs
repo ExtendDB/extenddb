@@ -45,6 +45,23 @@ pub async fn handle_transact_write_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    handle_compared_transact_write_items(body, None, ctx).await
+}
+
+/// [`handle_transact_write_items`] with the `ClientRequestToken` compared by
+/// `compared` when it is given: a body whose `TransactItems` are the members
+/// in the form a token retry is compared in. An `ExecuteTransaction` write
+/// passes the members in the form the service compares its statements in
+/// (see `partiql::write::compared_member`).
+///
+/// # Errors
+///
+/// The errors of [`handle_transact_write_items`].
+pub(crate) async fn handle_compared_transact_write_items(
+    body: Value,
+    compared: Option<Value>,
+    ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
     let input: TransactWriteItemsInput =
         serde_json::from_value(body.clone()).map_err(crate::deserialize_error)?;
 
@@ -202,7 +219,7 @@ pub async fn handle_transact_write_items(
         .as_deref()
         .map(|t| {
             compute_fingerprint(
-                &body,
+                compared.as_ref().unwrap_or(&body),
                 t,
                 input.return_consumed_capacity,
                 input.return_item_collection_metrics,
