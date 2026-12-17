@@ -6,7 +6,7 @@
 use super::*;
 use crate::partiql::ast::{Operand, WhereExpr};
 use crate::partiql::parse;
-use crate::partiql::parser::parse_with_full_caps;
+use crate::partiql::parser::{IN_OPERANDS, parse_with_full_caps};
 use crate::types::AttributeValue;
 
 const WF: &str = "Statement wasn't well formed, can't be processed: ";
@@ -349,6 +349,17 @@ fn nesting_forms() -> Vec<(&'static str, String, Result<(), String>)> {
         fill(&format!("UPDATE \"t\" SET {head}"), open, inner, close, KEY)
     };
     vec![
+        (
+            "queries after IN",
+            fill(
+                "SELECT * FROM \"t\" WHERE ",
+                "a IN (SELECT a FROM \"t\" WHERE ",
+                "a = 1   ",
+                ")",
+                "",
+            ),
+            Err(IN_OPERANDS.to_owned()),
+        ),
         (
             "brackets",
             keyed("m[", "k[", "k", "]", "] = 1"),
