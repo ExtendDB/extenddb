@@ -133,13 +133,13 @@ const TABLE_NAME: &str = "tableName";
 /// member outside its value set, at its member path and with the value set in
 /// the order it lists there, the entries of `Expected` and `AttributeUpdates`
 /// in the order of [`hash_map_order`]; a missing or null `Item` or `Key`; and
-/// a missing or null `TableName`, or one of 0 or more than 1024 UTF-16 code
-/// units. When every member passes, it checks a `TableName` that is not a
-/// table ARN against the name bounds, counted in UTF-16 code units, and the
-/// name pattern. A request with a fault here and a value of the wrong JSON
-/// type gets the `SerializationException` of [`type_fault`] instead. Measured
-/// in us-east-1 on 2026-12-17, each request twice, on table names that no
-/// table carries.
+/// a missing or null `TableName`, or one of 0 or more than 1024 code points.
+/// When every member passes, it checks a `TableName` of more than 1024 UTF-16
+/// code units, and then a `TableName` that is not a table ARN against the
+/// name bounds, counted in UTF-16 code units, and the name pattern. A request
+/// with a fault here and a value of the wrong JSON type gets the
+/// `SerializationException` of [`type_fault`] instead. Measured in us-east-1
+/// on 2026-12-17, each request twice, on table names that no table carries.
 ///
 /// # Errors
 ///
@@ -201,25 +201,30 @@ pub fn check_older_form_members(
             TableName if absent("TableName") => found.null(TABLE_NAME),
             TableName => match name {
                 Some(name) if units == 0 => found.add(name, TABLE_NAME, MEMBER_TOO_SHORT),
-                Some(name) if units > MEMBER_MAX.max(bounds.1) => {
+                Some(name) if name.chars().count() > MEMBER_MAX.max(bounds.1) => {
                     found.add(name, TABLE_NAME, MEMBER_TOO_LONG);
                 }
                 _ => {}
             },
         }
     }
-    let answer = found.into_result().and_then(|()| match name {
-        Some(name) if !name.starts_with("arn:") => {
-            let mut found = Found::default();
-            if let Some(clause) = count_clause(units, bounds) {
-                found.add(name, TABLE_NAME, clause);
+    let answer = found.into_result().and_then(|()| {
+        let mut found = Found::default();
+        match name {
+            Some(name) if units > MEMBER_MAX.max(bounds.1) => {
+                found.add(name, TABLE_NAME, MEMBER_TOO_LONG);
             }
-            if validate_table_name_chars(name).is_err() {
-                found.add(name, TABLE_NAME, PATTERN_CLAUSE);
+            Some(name) if !name.starts_with("arn:") => {
+                if let Some(clause) = count_clause(units, bounds) {
+                    found.add(name, TABLE_NAME, clause);
+                }
+                if validate_table_name_chars(name).is_err() {
+                    found.add(name, TABLE_NAME, PATTERN_CLAUSE);
+                }
             }
-            found.into_result()
+            _ => {}
         }
-        _ => Ok(()),
+        found.into_result()
     });
     if answer.is_err() {
         let fault = match operation {

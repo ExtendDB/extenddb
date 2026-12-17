@@ -539,10 +539,10 @@ OTHER_ACCOUNT = object()
 # `{"data": {"Value": <100 maps>}, "other": {"Value": {"S": "a"}}}` (204 JSON
 # levels), with the row's members on top; LEFT_OUT leaves a member out. The
 # service lists every member fault in one message, in a fixed order for each
-# operation. A missing or empty table name, and one over 1024 UTF-16 code
-# units, is a member fault in that order. Any other fault of the name is
-# checked only when every member passes, with the length in UTF-16 code
-# units. The rows of 61 maps (126 levels) are read in the newer form.
+# operation. A missing or empty table name, and one over 1024 code points,
+# is a member fault in that order. Any other fault of the name is checked
+# only when every member passes, with the length in UTF-16 code units. The
+# rows of 61 maps (126 levels) are read in the newer form.
 # Measured in us-east-1 on 2026-12-17, 2 of 2 sends per row.
 OLDER_FORM_ROWS = [
     pytest.param("PutItem", {**XOR, **BAD_RV}, _faults(RV, CO), id="put-xor-rv"),
@@ -780,6 +780,32 @@ OLDER_FORM_ROWS = [
         {"TableName": EMOJI * 600},
         _faults(_name(EMOJI * 600, MEMBER_LONG)),
         id="put-name-600-emoji",
+    ),
+    # Beside a member fault the bound of 1024 counts code points. When every
+    # member passes, it counts UTF-16 code units.
+    *(
+        pytest.param(op, {"TableName": name, **BAD_RV}, _faults(RV), id=f"{op}-rv-name-{label}")
+        for op in OPS
+        for label, name in (
+            ("513-emoji", EMOJI * 513),
+            ("600-emoji", EMOJI * 600),
+            ("1000-emoji", EMOJI * 1000),
+            ("1024-emoji", EMOJI * 1024),
+            ("1000-x-13-emoji", "x" * 1000 + EMOJI * 13),
+        )
+    ),
+    *(
+        pytest.param(op, {"TableName": EMOJI * 1025, **BAD_RV}, _faults(*faults), id=f"{op}-rv-name-1025-emoji")
+        for op, faults in (
+            ("PutItem", (RV, _name(EMOJI * 1025, MEMBER_LONG))),
+            ("UpdateItem", (_name(EMOJI * 1025, MEMBER_LONG), RV)),
+            ("DeleteItem", (RV, _name(EMOJI * 1025, MEMBER_LONG))),
+        )
+    ),
+    *(
+        pytest.param(op, {"TableName": name}, _faults(_name(name, MEMBER_LONG)), id=f"{op}-name-{label}")
+        for op in OPS
+        for label, name in (("513-emoji", EMOJI * 513), ("1000-x-13-emoji", "x" * 1000 + EMOJI * 13))
     ),
     *(
         pytest.param(

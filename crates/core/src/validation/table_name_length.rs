@@ -69,7 +69,11 @@ pub(crate) const TOO_LONG: &str = "Member must have length less than or equal to
 /// The clause of a name outside the table name pattern.
 pub const PATTERN_CLAUSE: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
 
-/// The bound of the `TableName` member, in characters.
+/// The bound of the `TableName` member, in characters (code points), as the
+/// checks of this module count it. The older form of `PutItem`, `UpdateItem`
+/// and `DeleteItem` counts it in code points in its list of member faults.
+/// When every member passes, that form counts it in UTF-16 code units
+/// (measured 2026-12-17).
 pub const MEMBER_MAX: usize = 1024;
 
 /// The clauses of the `TableName` member's bounds.
