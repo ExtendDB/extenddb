@@ -273,18 +273,18 @@ CUT = {
             "t-n-other": ("-1", "1", "0"),
         },
     ),
-    # The items n-a-x and n-b-y of issue #2366 next to one that scores far higher, so
-    # an answer of two hits holds n-a-x only when the search reads on past the best
-    # hit to the second.
+    # w-far scores 10 and w-near 11, but a bound on the inner product that grows with
+    # the stored norm puts w-far first. Next to w-top, which scores 100, an answer of
+    # two hits holds w-near only when the search reads on past the best hit's bound.
     "n3w": (
         "n3w",
         3,
         "DOT_PRODUCT",
-        ("1", "1", "1"),
+        ("1", "0", "0"),
         {
-            "w-a-x": ("16777216", "1", "1"),
-            "w-b-y": ("3", "16777216", "-2"),
-            "w-top": ("33554432", "1", "1"),
+            "w-top": ("100", "0", "0"),
+            "w-far": ("10", "0", "10000000"),
+            "w-near": ("11", "0", "0"),
         },
     ),
 }
@@ -295,7 +295,7 @@ CUT_ROWS = [
     ("cos4", 2, {"c4-big", "c4-near"}),
     ("n3d", 2, {"n-a-x", "n-c-x2"}),
     ("t3c", 2, {"t-b-near", "t-n-other"}),
-    ("n3w", 2, {"w-top", "w-a-x"}),
+    ("n3w", 2, {"w-top", "w-near"}),
 ]
 
 
