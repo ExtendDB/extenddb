@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use extenddb_core::types::DistanceFunction;
 use extenddb_storage::VectorItemFilter;
 use extenddb_storage::error::StorageError;
+use futures::TryStreamExt;
 use pgvector::Vector;
 
 use crate::vector_search_scan::ScanConnection;
@@ -80,7 +81,11 @@ impl Band {
     /// The band for a query, or `None` when the query's norm is outside the range the
     /// bound covers.
     #[allow(clippy::cast_precision_loss)] // a dimension count, far below 2^52
-    pub(crate) fn new(function: DistanceFunction, dimensions: usize, query_norm: f64) -> Option<Self> {
+    pub(crate) fn new(
+        function: DistanceFunction,
+        dimensions: usize,
+        query_norm: f64,
+    ) -> Option<Self> {
         if !(QUERY_NORM_MIN..=QUERY_NORM_MAX).contains(&query_norm) {
             return None;
         }
@@ -138,7 +143,10 @@ impl Statement<'_> {
     /// before stopped. The statement orders by the key it selects, so the server
     /// computes pgvector's value once per row and can scan the partition in parallel,
     /// as for one `ORDER BY ... LIMIT`.
-    fn band_sql(&self, band: &Band, after: bool) -> String {
+    ///
+    /// With `rest`, every row after that one, in no order and with its stored item, and
+    /// no `LIMIT`: the server then sorts nothing.
+    fn band_sql(&self, band: &Band, after: bool, rest: bool) -> String {
         let mut next = 5 + 2 * self.filters.len();
         let key = if band.b2 > 0.0 {
             next += 1;
@@ -156,10 +164,15 @@ impl Statement<'_> {
         } else {
             String::new()
         };
+        let (item, order) = if rest {
+            (", item_data", "")
+        } else {
+            ("", " ORDER BY inside, k, rid LIMIT $3")
+        };
         format!(
-            "SELECT rid::text, k, nrm, inside FROM (SELECT ctid AS rid, {key} AS k, nrm, \
-             nrm BETWEEN {NORM_MIN:e} AND {NORM_MAX:e} AS inside FROM {} WHERE part = $2{}) \
-             AS rows{after} ORDER BY inside, k, rid LIMIT $3",
+            "SELECT rid::text, k, nrm, inside{item} FROM (SELECT ctid AS rid, {key} AS k, nrm, \
+             nrm BETWEEN {NORM_MIN:e} AND {NORM_MAX:e} AS inside{item} FROM {} WHERE part = $2{}) \
+             AS rows{after}{order}",
             self.vec_table, self.predicates
         )
     }
@@ -188,10 +201,14 @@ impl Statement<'_> {
 
 /// The addresses of the rows the scorer must see for the best `k`: every row before
 /// the first whose lower bound passes the `k`-th smallest upper bound of the rows
-/// kept, keeping only the rows whose item matches `filter`. The reads go on, each
-/// after the last row of the one before and at most [`MAX_LIMIT`] rows, until such a
-/// row or the end of the partition: a partition of `N` rows takes at most
-/// `4 + N / MAX_LIMIT` reads, and each row is read once.
+/// kept, keeping only the rows whose item matches `filter`. Each read takes up after
+/// the last row of the one before, with eight times its rows, up to [`MAX_LIMIT`]. When
+/// a read of [`MAX_LIMIT`] rows does not reach such a row, one last statement reads the
+/// rest of the partition in no order. A row of it is kept unless its lower bound passes
+/// the `k`-th smallest upper bound of the rows kept so far. That bound only falls as
+/// rows are kept, so a row it rules out scores worse than `k` kept rows in any order.
+/// A search takes at most five statements by lower bound, reads each row once, and
+/// keeps in memory the addresses of the rows it keeps.
 pub(crate) async fn band_rows(
     scan: &mut ScanConnection,
     statement: &Statement<'_>,
@@ -217,7 +234,7 @@ pub(crate) async fn band_rows(
     // The last row read: `(inside, key, address)`.
     let mut after: Option<(bool, f64, String)> = None;
     loop {
-        let sql = statement.band_sql(band, after.is_some());
+        let sql = statement.band_sql(band, after.is_some(), false);
         let mut query = statement.bind(
             sqlx::query_as::<_, (String, f64, f64, bool)>(sqlx::AssertSqlSafe(sql.as_str())),
             limit,
@@ -277,6 +294,43 @@ pub(crate) async fn band_rows(
         after = rows
             .last()
             .map(|(rid, key, _, inside)| (*inside, *key, rid.clone()));
+        if limit == MAX_LIMIT {
+            break;
+        }
         limit = limit.saturating_mul(8).min(MAX_LIMIT);
     }
+    let sql = statement.band_sql(band, true, true);
+    let mut query = statement.bind(
+        sqlx::query_as::<_, (String, f64, f64, bool, serde_json::Value)>(sqlx::AssertSqlSafe(
+            sql.as_str(),
+        )),
+        limit,
+    );
+    if band.b2 > 0.0 {
+        query = query.bind(band.b2);
+    }
+    if let Some((inside, key, rid)) = &after {
+        query = query.bind(*inside).bind(*key).bind(rid.clone());
+    }
+    let mut rows = query.fetch(scan.connection());
+    while let Some((rid, key, nrm, inside, stored)) = rows.try_next().await.map_err(map_sql)? {
+        let (lower, upper_bound) = if inside {
+            band.bounds(key, nrm)
+        } else {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        };
+        if upper.len() == k && lower > upper[k - 1] {
+            continue;
+        }
+        if let Some(filter) = filter
+            && !filter.matches(&crate::data::json_to_item(stored)?)?
+        {
+            continue;
+        }
+        kept.push(rid);
+        let at = upper.partition_point(|u| *u <= upper_bound);
+        upper.insert(at, upper_bound);
+        upper.truncate(k);
+    }
+    Ok(kept)
 }

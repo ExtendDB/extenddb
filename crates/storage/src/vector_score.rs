@@ -99,7 +99,8 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
     // The cosine's sums round every product to `f32`.
-    let sum = |a: &[f32], b: &[f32]| sum_of_products(n, |i| (a[i], b[i]), |i| f64::from(a[i] * b[i]));
+    let sum =
+        |a: &[f32], b: &[f32]| sum_of_products(n, |i| (a[i], b[i]), |i| f64::from(a[i] * b[i]));
     let qq = sum(query, query);
     let cc = sum(candidate, candidate);
     let qc = sum(query, candidate);
