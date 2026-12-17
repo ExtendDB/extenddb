@@ -114,9 +114,9 @@ pub enum VectorIndexReadRefusal {
 ///
 /// Mirrors the measured lifecycle: ACTIVE and CREATING-while-backfilling are
 /// recognized as vector indexes; every other state reads as index-not-found,
-/// as `SearchVectors` answers for it too. The
-/// backfilling arm requires CREATING so a stale `Backfilling` member on any
-/// other status cannot resurrect the backfilling wording.
+/// as `SearchVectors` answers for it too. The backfilling arm requires
+/// CREATING so a stale `Backfilling` member on any other status cannot
+/// resurrect the backfilling wording.
 pub fn classify_vector_index_read(
     vector_index: Option<&VectorIndexDescription>,
 ) -> VectorIndexReadRefusal {

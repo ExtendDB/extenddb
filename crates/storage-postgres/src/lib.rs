@@ -767,16 +767,10 @@ impl PostgresEngine {
                 None
             });
         let control_plane = match self.pool.acquire().await {
-            Ok(mut conn) => Self::control_plane_delay_secs(&mut conn).await,
-            Err(e) => Err(StorageError::Internal(e.to_string())),
+            Ok(mut conn) => Self::control_plane_delay_secs(&mut conn).await.ok(),
+            Err(_) => None,
         }
-        .unwrap_or_else(|e| {
-            tracing::debug!(
-                "vector_allocation_phase_delay: control-plane delay read failed, using the \
-                 default: {e:?}"
-            );
-            DEFAULT_CONTROL_PLANE_DELAY_SECONDS
-        });
+        .unwrap_or(DEFAULT_CONTROL_PLANE_DELAY_SECONDS);
         extenddb_storage::vector_lifecycle::allocation_phase(
             lever.as_ref().map(|(v,)| v.as_str()),
             control_plane,
