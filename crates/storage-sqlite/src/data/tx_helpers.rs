@@ -419,8 +419,9 @@ mod replay_time_tests {
         (0..10_000)
             .map(|n| OffsetDateTime::from_unix_timestamp_nanos(now - n).expect("instant"))
             .find(|t| {
-                t.unix_timestamp_nanos() as f64 / 1e9
-                    != t.unix_timestamp() as f64 + f64::from(t.nanosecond()) / 1e9
+                let nanos = t.unix_timestamp_nanos() as f64 / 1e9;
+                let parts = t.unix_timestamp() as f64 + f64::from(t.nanosecond()) / 1e9;
+                nanos.to_bits() != parts.to_bits()
             })
             .map(format_timestamp)
             .expect("an instant where the two conversions differ")
