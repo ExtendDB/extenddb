@@ -61,7 +61,7 @@ pub(crate) fn check_request(
             (DynamoDbError::SerializationException(text), Err(count))
                 if text.is_empty() && reads_binary =>
             {
-                request_limits::counted(&bounds, count)
+                bounds.clone().err().unwrap_or_else(|| count.clone())
             }
             _ => fault,
         })?;

@@ -337,12 +337,6 @@ pub(crate) fn raw_checks(
     (check_batch_counts(operation, &tables), total)
 }
 
-/// The refusal of a batch over its total `count`: the bounds of
-/// [`raw_checks`] when they fail, else the count.
-pub(crate) fn counted(bounds: &Result<(), DynamoDbError>, count: &DynamoDbError) -> DynamoDbError {
-    bounds.clone().err().unwrap_or_else(|| count.clone())
-}
-
 /// `body` read as `T`: an owned body is moved into it, and a borrowed one is
 /// read in place.
 pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, DynamoDbError> {

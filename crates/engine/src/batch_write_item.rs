@@ -81,13 +81,13 @@ pub(crate) fn check_request(
         };
         match fault {
             DynamoDbError::SerializationException(text) if text.is_empty() && reads_binary => {
-                request_limits::counted(&bounds, count)
+                bounds.clone().err().unwrap_or_else(|| count.clone())
             }
             _ if padding.is_some() => {
                 crate::serialization_exception(padding.clone().unwrap_or_default())
             }
             DynamoDbError::ValidationException(text) if text.contains(MULTI_ATTRIBUTE_VALUE) => {
-                request_limits::counted(&bounds, count)
+                bounds.clone().err().unwrap_or_else(|| count.clone())
             }
             fault => fault,
         }
