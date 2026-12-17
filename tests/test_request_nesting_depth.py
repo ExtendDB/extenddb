@@ -1032,6 +1032,113 @@ OLDER_FORM_ROWS = [
     # A table ARN of another account gets the cross-account refusal first.
     pytest.param("PutItem", {"TableName": OTHER_ACCOUNT, **BAD_RV}, ACCESS_DENIED, id="put-other-account-rv"),
     pytest.param("PutItem", {"TableName": OTHER_ACCOUNT}, ACCESS_DENIED, id="put-other-account"),
+    # The entries come in the order of a Java HashMap of the entries, whose
+    # table holds the smallest power of two of buckets at or above 4/3 of the
+    # entry count, and the entries of one bucket in the order of the request.
+    pytest.param(
+        "PutItem",
+        {"Expected": _entries_bad_operator("mid", "zeta", "alpha")},
+        _faults(_operator("zeta"), _operator("mid"), _operator("alpha")),
+        id="put-three-entry-operators",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": _bad_actions("mid", "zeta", "alpha")},
+        _faults(_action("zeta"), _action("mid"), _action("alpha")),
+        id="update-three-entry-actions",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": _entries_bad_operator("alpha", "zeta")},
+        _faults(_operator("zeta"), _operator("alpha")),
+        id="put-entry-operators-alpha-zeta",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": _bad_actions("alpha", "zeta")},
+        _faults(_action("zeta"), _action("alpha")),
+        id="update-entry-actions-alpha-zeta",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": _entries_bad_operator("echo", "alpha", "zeta", "mid")},
+        _faults(*map(_operator, ("zeta", "mid", "echo", "alpha"))),
+        id="put-four-entry-operators",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": _bad_actions("delta", "echo", "alpha", "zeta", "mid")},
+        _faults(*map(_action, ("delta", "zeta", "mid", "echo", "alpha"))),
+        id="update-five-entry-actions",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": _bad_actions("b", "z", "y", "a", "x", "c", "i")},
+        _faults(*map(_action, ("a", "b", "c", "x", "y", "i", "z"))),
+        id="update-seven-entry-actions",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": _bad_actions("q", "a")},
+        _faults(_action("q"), _action("a")),
+        id="update-entry-actions-sharing-a-bucket",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": _entries_bad_operator("q", "a")},
+        _faults(_operator("q"), _operator("a")),
+        id="put-entry-operators-sharing-a-bucket",
+    ),
+    # A value of the wrong JSON type inside a member, beside an operator fault.
+    pytest.param(
+        "PutItem",
+        {
+            "Expected": {"a": {"Value": {"S": "x"}}, "b": {"Value": {"S": "y"}}},
+            "Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "d": _deep(100, {"S": 5})},
+            **XOR,
+        },
+        NOT_A_STRING,
+        id="put-item-deep-leaf-number",
+    ),
+    pytest.param(
+        "PutItem",
+        {"ExpressionAttributeValues": {":v": {"S": 5}}, **XOR},
+        NOT_A_STRING,
+        id="put-values-number",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": {"c": {"Action": "PUT", "Value": {"N": 5}}}, **XOR},
+        NOT_A_STRING,
+        id="update-entry-value-number",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "b": {"B": "!!"}}, **XOR},
+        ("SerializationException", "Base64 encoded length is expected a multiple of 4 bytes but found: 2"),
+        id="put-item-bad-base64",
+    ),
+    pytest.param("PutItem", {"TableName": LEFT_OUT, "ReturnValues": 5}, NOT_A_STRING, id="put-no-name-return-values-number"),
+    pytest.param(
+        "PutItem",
+        {"Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "x": {"X": "a"}}, "ReturnValues": 5, **XOR},
+        NOT_A_STRING,
+        id="put-unknown-descriptor-then-return-values-number",
+    ),
+    # An unknown type descriptor and an unknown member are not such values.
+    pytest.param(
+        "PutItem",
+        {"Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "x": {"X": "a"}}, **XOR},
+        _faults(CO),
+        id="put-item-unknown-descriptor",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": {"data": {"Value": _deep(100, {"X": "a"})}, "other": {"Value": {"S": "a"}}}, **XOR},
+        _faults(CO),
+        id="put-deep-value-unknown-descriptor",
+    ),
+    pytest.param("PutItem", {"Bogus": 5, **XOR}, _faults(CO), id="put-unknown-member"),
 ]
 
 
@@ -1047,10 +1154,9 @@ def test_the_older_form_lists_the_member_faults(dynamodb_client, operation, memb
     body.update(members)
     body = {member: value for member, value in body.items() if value is not LEFT_OUT}
     if body.get("TableName") is OTHER_ACCOUNT:
-        # An account that neither the service nor the server knows.
-        account = f"{uuid.uuid4().int % 10**12:012d}"
+        # An account that neither the service nor the test server holds.
         region = dynamodb_client.meta.region_name
-        body["TableName"] = f"arn:aws:dynamodb:{region}:{account}:table/{table}"
+        body["TableName"] = f"arn:aws:dynamodb:{region}:999999999999:table/{table}"
     status, answer = client_post(dynamodb_client, operation, body)
     code, text = message if isinstance(message, tuple) else ("ValidationException", message)
     got = (answer.get("__type", "").split("#")[-1], answer.get("message", answer.get("Message")))

@@ -185,10 +185,12 @@ pub(crate) async fn handle_request(
     // A PutItem, UpdateItem or DeleteItem that the service reads in its older
     // form gets the member checks of that form ahead of the table name gate in
     // `authorize_request` (see `extenddb_engine::check_older_form_members`).
-    // A table ARN of another account gets the cross-account refusal of
-    // `authorize_request` first (measured 2026-12-17, us-east-1: PutItem with
-    // such an ARN and a `ReturnValues` fault, at 204 JSON levels, gets
-    // `AccessDeniedException`).
+    // A request that `cross_account::find` names another account's table in
+    // skips them, so `authorize_request` answers it as main does: with the
+    // cross-account refusal when the ARN passes the table name gate. The
+    // service refuses such an ARN with `AccessDeniedException` ahead of the
+    // member faults (measured 2026-12-17, us-east-1, PutItem at 204 JSON
+    // levels with a `ReturnValues` fault).
     let older = older_form(&operation, depth, &input);
     if older
         && crate::authz_resource::cross_account::find(&operation, &input, &account_id).is_none()

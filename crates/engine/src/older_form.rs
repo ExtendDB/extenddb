@@ -8,11 +8,18 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::types::{DeleteItemInput, PutItemInput, UpdateItemInput};
+use extenddb_core::map_order::hash_map_order;
+use extenddb_core::types::{
+    AttributeValue, AttributeValueUpdate, DeleteItemInput, ExpectedAttributeValue, PutItemInput,
+    UNKNOWN_DESCRIPTOR, UpdateItemInput,
+};
 use extenddb_core::validation::table_name_length::{
     MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT, PATTERN_CLAUSE, count_clause, table_name_bounds,
 };
 use extenddb_core::validation::validate_table_name_chars;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::de::value::MapDeserializer;
 use serde_json::{Map, Value};
 
 use crate::request_limits::Found;
@@ -115,9 +122,6 @@ const ENUM_MEMBERS: &[&str] = &[
 
 const TABLE_NAME: &str = "tableName";
 
-/// The typed read of an operation's request body, for [`typed_read_body`].
-type TypedRead = fn(Value) -> serde_json::Result<()>;
-
 /// Check the members of a `PutItem`, `UpdateItem` or `DeleteItem` body that
 /// the service reads in its older form. Any other operation passes.
 ///
@@ -125,34 +129,29 @@ type TypedRead = fn(Value) -> serde_json::Result<()>;
 /// each operation ([`PUT_ITEM`], [`UPDATE_ITEM`] and [`DELETE_ITEM`]): an enum
 /// member outside its value set, at its member path and with the value set in
 /// the order it lists there, the entries of `Expected` and `AttributeUpdates`
-/// in the order the request lists them; a missing or null `Item` or `Key`; and
+/// in the order of [`hash_map_order`]; a missing or null `Item` or `Key`; and
 /// a missing or null `TableName`, or one of 0 or more than 1024 UTF-16 code
 /// units. When every member passes, it checks a `TableName` that is not a
 /// table ARN against the name bounds, counted in UTF-16 code units, and the
-/// name pattern. A member of the wrong JSON type, anywhere in the request,
-/// gets the `SerializationException` of the typed read instead, so such a
-/// request passes here. Measured in us-east-1 on 2026-12-17, each request
-/// twice, on table names that no table carries.
+/// name pattern. A request with a fault here and a value of the wrong JSON
+/// type gets the `SerializationException` of [`type_fault`] instead. Measured
+/// in us-east-1 on 2026-12-17, each request twice, on table names that no
+/// table carries.
 ///
 /// # Errors
 ///
 /// `ValidationException` that lists each member fault, or else each fault
-/// of a table name that is not a table ARN.
+/// of a table name that is not a table ARN, or the `SerializationException`
+/// of [`type_fault`].
 pub fn check_older_form_members(
     operation: &str,
     body: &Value,
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
-    let (members, read): (&[Member], TypedRead) = match operation {
-        "PutItem" => (PUT_ITEM, |body| {
-            serde_json::from_value::<PutItemInput>(body).map(drop)
-        }),
-        "UpdateItem" => (UPDATE_ITEM, |body| {
-            serde_json::from_value::<UpdateItemInput>(body).map(drop)
-        }),
-        "DeleteItem" => (DELETE_ITEM, |body| {
-            serde_json::from_value::<DeleteItemInput>(body).map(drop)
-        }),
+    let members = match operation {
+        "PutItem" => PUT_ITEM,
+        "UpdateItem" => UPDATE_ITEM,
+        "DeleteItem" => DELETE_ITEM,
         _ => return Ok(()),
     };
     let absent = |member: &str| body.get(member).is_none_or(Value::is_null);
@@ -219,21 +218,24 @@ pub fn check_older_form_members(
         }
         _ => Ok(()),
     });
-    if answer.is_err()
-        && let Err(e) = read(typed_read_body(body))
-        && matches!(
-            crate::deserialize_error(e),
-            DynamoDbError::SerializationException(_)
-        )
-    {
-        return Ok(());
+    if answer.is_err() {
+        let fault = match operation {
+            "PutItem" => type_fault::<PutItemInput>(body, "Item"),
+            "UpdateItem" => type_fault::<UpdateItemInput>(body, "Key"),
+            _ => type_fault::<DeleteItemInput>(body, "Key"),
+        };
+        if let Some(fault) = fault {
+            return Err(fault);
+        }
     }
     answer
 }
 
 /// The fault of the `field` of each entry of the map member `map`, as
-/// [`Found::one_of`] reads it, at `<map>.<entry>.member.<field>`. Each pair
-/// holds the member's name in the request and in the fault.
+/// [`Found::one_of`] reads it, at `<map>.<entry>.member.<field>`, in the order
+/// of [`hash_map_order`] (measured 2026-12-17 on maps of 2, 3, 4, 5 and 7
+/// entries). Each pair holds the member's name in the request and in the
+/// fault.
 fn entries(
     found: &mut Found,
     body: &Value,
@@ -241,12 +243,8 @@ fn entries(
     (field, field_path): (&str, &str),
     values: &[&str],
 ) {
-    let entries = body
-        .get(map)
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten();
-    for (entry, value) in entries {
+    let entries = body.get(map).and_then(Value::as_object);
+    for (entry, value) in entries.map(hash_map_order).unwrap_or_default() {
         found.one_of(
             value.get(field),
             &format!("{map_path}.{entry}.member.{field_path}"),
@@ -255,26 +253,56 @@ fn entries(
     }
 }
 
-/// `body` for the typed read that tells a member of the wrong JSON type: the
-/// [`ENUM_MEMBERS`] whose values are strings or null are left out, and a
-/// missing or null `TableName`, `Item` or `Key` is filled in. The typed read
-/// refuses those values with the texts of the newer form, and this check
-/// lists them itself.
-fn typed_read_body(body: &Value) -> Value {
-    let mut members = body.as_object().cloned().unwrap_or_default();
-    members.retain(|member, value| {
-        !(ENUM_MEMBERS.contains(&member.as_str()) && (value.is_string() || value.is_null()))
-    });
-    for (member, filler) in [
-        ("TableName", Value::String("t".to_owned())),
-        ("Item", Value::Object(Map::new())),
-        ("Key", Value::Object(Map::new())),
-    ] {
-        if members.get(member).is_none_or(Value::is_null) {
-            members.insert(member.to_owned(), filler);
+/// The `SerializationException` of the typed read of `body` as `T`, the
+/// request of an operation whose `values` member (`Item` or `Key`) holds
+/// attribute values, or `None` when the read finds no value of the wrong JSON
+/// type. The service gives that exception ahead of the member faults (measured
+/// 2026-12-17 for a number or a string in place of a string or a map, at the
+/// top level and in an attribute value, and for a `B` value that does not
+/// decode). An attribute value with an unknown type descriptor is not such a
+/// value: the service lists the member faults beside it.
+///
+/// The read takes one member at a time, and the entries of a map of attribute
+/// values, `Expected` or `AttributeUpdates` one at a time, from the parsed
+/// body, so it holds the typed value of one entry at most. The enum members
+/// this check lists are left out when they are strings, and a null member is
+/// left out, as a missing one is. A `TableName`, `Item` or `Key` that the
+/// member read needs is an empty one.
+fn type_fault<T: DeserializeOwned>(body: &Value, values: &str) -> Option<DynamoDbError> {
+    let name = Value::String(String::new());
+    let empty = Value::Object(Map::new());
+    let fillers = [("TableName", &name), ("Item", &empty), ("Key", &empty)];
+    let fault = |read: Result<(), serde_json::Error>| match read.map_err(crate::deserialize_error) {
+        Err(fault @ DynamoDbError::SerializationException(_))
+            if !fault.to_string().contains(UNKNOWN_DESCRIPTOR) =>
+        {
+            Some(fault)
         }
-    }
-    Value::Object(members)
+        _ => None,
+    };
+    let entries = |entries: &Map<String, Value>, read: fn(&Value) -> serde_json::Result<()>| {
+        entries.values().find_map(|value| fault(read(value)))
+    };
+    body.as_object()?.iter().find_map(|(member, value)| {
+        let member = member.as_str();
+        match (member, value.as_object()) {
+            _ if value.is_null() || (ENUM_MEMBERS.contains(&member) && value.is_string()) => None,
+            (_, Some(map)) if member == values || member == "ExpressionAttributeValues" => {
+                entries(map, |value| AttributeValue::deserialize(value).map(drop))
+            }
+            ("Expected", Some(map)) => entries(map, |value| {
+                ExpectedAttributeValue::deserialize(value).map(drop)
+            }),
+            ("AttributeUpdates", Some(map)) if values == "Key" => entries(map, |value| {
+                AttributeValueUpdate::deserialize(value).map(drop)
+            }),
+            _ => {
+                let others = fillers.into_iter().filter(|(filler, _)| *filler != member);
+                let one = std::iter::once((member, value)).chain(others);
+                fault(T::deserialize(MapDeserializer::new(one)).map(drop))
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -285,15 +313,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_table_arn_and_a_member_of_another_kind_pass() {
-        // `PutItem` bodies, and the answer of the checks. The service answered
-        // the ARN row with the nesting text of the request's deep value, and
-        // a `ReturnValues` number beside an operator fault with
-        // `SerializationException` (measured 2026-12-17, us-east-1).
+    fn a_table_arn_passes_and_a_value_of_another_kind_comes_first() {
+        // `PutItem` bodies, and the answer of the checks: no fault, the
+        // `ValidationException` text, or a `SerializationException`. The
+        // service answered the ARN row with the nesting text of the request's
+        // deep value, and the rows with a number in place of a string, and
+        // without a `TableName`, with `SerializationException` (measured
+        // 2026-12-17, us-east-1). An unknown type descriptor beside an
+        // operator fault got the operator fault.
         let refused = "2 validation errors detected: Value 'a!' at 'tableName' failed to \
              satisfy constraint: Member must have length greater than or equal to 3; \
              Value 'a!' at 'tableName' failed to satisfy constraint: Member must satisfy \
              regular expression pattern: [a-zA-Z0-9_.-]+";
+        let operator = "1 validation error detected: Value 'XOR' at 'conditionalOperator' \
+             failed to satisfy constraint: Member must satisfy enum value set: [OR, AND]";
         let key = json!({"pk": {"S": "a"}});
         let rows = [
             (
@@ -303,13 +336,18 @@ mod tests {
             (json!({"TableName": "a!", "Item": key}), Some(refused)),
             (
                 json!({"TableName": "t", "Item": key, "ReturnValues": 5, "ConditionalOperator": "XOR"}),
-                None,
+                Some(""),
+            ),
+            (json!({"Item": key, "ReturnValues": 5}), Some("")),
+            (
+                json!({"TableName": "t", "Item": {"pk": {"X": "a"}}, "ConditionalOperator": "XOR"}),
+                Some(operator),
             ),
         ];
         for (body, refusal) in rows {
             let answer = check_older_form_members("PutItem", &body, &LimitsConfig::default());
             match (answer, refusal) {
-                (Ok(()), None) => {}
+                (Ok(()), None) | (Err(DynamoDbError::SerializationException(_)), Some("")) => {}
                 (Err(DynamoDbError::ValidationException(message)), Some(refusal)) => {
                     assert_eq!(message, refusal, "{body}");
                 }
