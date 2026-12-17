@@ -351,7 +351,7 @@ pub(crate) async fn refuse(
     let Some(other) = find(operation, input, account_id) else {
         return Ok(());
     };
-    extenddb_engine::check_request_item_counts(operation, input)?;
+    extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
     let OtherAccount::Resource {
         action,
         resource,

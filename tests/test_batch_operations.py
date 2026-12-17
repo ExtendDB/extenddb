@@ -14,7 +14,8 @@ import uuid
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import wait_for_active, scoped_table
+from conftest import _is_real_dynamodb, wait_for_active, scoped_table
+from raw_signed_request import client_post
 @pytest.fixture(scope="class")
 def hash_table(dynamodb_client):
     """Create a hash-only table for the class, delete on teardown."""
@@ -674,3 +675,218 @@ class TestBatchGetItemExpressionParamMix:
         )
         assert resp["Responses"][hash_table] == [{"pk": {"S": "a"}}]
         assert resp["Responses"][second_table] == [{"id": {"S": "b"}}]
+
+
+# ── Total count against the other faults of a batch ───────────────────
+
+# A table that is never created.
+_ABSENT_TABLE = f"extenddb-absent-{uuid.uuid4().hex[:12]}"
+
+
+def _s_keys(k: int) -> list[dict]:
+    return [{"pk": {"S": f"bg-spread-{i}"}} for i in range(k)]
+
+
+def _n_keys(k: int) -> list[dict]:
+    return [{"pk": {"N": str(7100000 + i)}} for i in range(k)]
+
+
+def _s_puts(k: int) -> list[dict]:
+    return [{"PutRequest": {"Item": {"pk": {"S": f"bw-spread-{i}"}}}} for i in range(k)]
+
+
+def _n_puts(k: int) -> list[dict]:
+    return [{"PutRequest": {"Item": {"pk": {"N": str(7200000 + i)}}}} for i in range(k)]
+
+
+def _enum(member: str, values: str) -> tuple[str, str]:
+    return (
+        "ValidationException",
+        f"1 validation error detected: Value 'BOGUS' at '{member}' failed to satisfy "
+        f"constraint: Member must satisfy enum value set: [{values}]",
+    )
+
+
+def _invalid(message: str) -> tuple[str, str]:
+    return ("ValidationException", message)
+
+
+_GET_COUNT = _invalid("Too many items requested for the BatchGetItem call")
+_WRITE_COUNT = _invalid("Too many items requested for the BatchWriteItem call")
+_RCC = _enum("returnConsumedCapacity", "INDEXES, TOTAL, NONE")
+_SYNTAX = _invalid('Invalid ProjectionExpression: Syntax error; token: ",", near: ",,b"')
+_NUMBER = _invalid("The parameter cannot be converted to a numeric value: abc")
+
+
+def _type_fault(service: str, extenddb: str) -> tuple[str, str]:
+    """A value of another JSON type: the service's text, or ExtendDB's, which
+    words it otherwise (#1012)."""
+    text = service if _is_real_dynamodb() else (
+        f"Start of structure or map found where not expected: {extenddb}"
+    )
+    return ("SerializationException", text)
+
+
+_CONSISTENT_READ = _type_fault(
+    "Unexpected token received from parser", 'invalid type: string "x", expected a boolean'
+)
+_NUMBER_FOR_STRING = _type_fault(
+    "NUMBER_VALUE cannot be converted to String", "S value must be a string"
+)
+_TWO_TYPES = _invalid(
+    "Supplied AttributeValue has more than one datatypes set, must contain exactly one "
+    "of the supported datatypes"
+)
+
+
+def _value_put(**values) -> dict:
+    return {"PutRequest": {"Item": {"pk": {"S": "bw-v"}, **values}}}
+
+
+def _row(name, operation, first, second, answer, absent=False, raw=False, **extra):
+    """One request: `first` on the table keyed on pk (S), `second` on the one
+    keyed on pk (N), or on a table that does not exist when `absent`. A `raw`
+    request goes out as written: boto3 encodes a B value itself."""
+    return pytest.param(operation, first, second, absent, raw, extra, answer, id=name)
+
+
+# Every row but the two at the bound holds 101 keys or 26 write requests
+# across two tables, each table under its own bound. The service answers
+# each check of the request body ahead of the total, and the total ahead of
+# a missing table and a key that does not match the schema. A BatchWriteItem
+# sent as written with a B value without its padding (the raw rows) gets the
+# total, in the first and in the last request of a table, and a B value that
+# does not decode gets its base64 text ahead of the total. The service reads
+# a value with two type descriptors one request at a time while it counts
+# them, in a table order of its own, and a fault past the limit in that walk
+# gets the count. That row puts the fault first in a table, which is within
+# the limit whichever table the service reads first. A BatchGetItem key with
+# a number the service cannot read got the number text or the count from one
+# set of table names to the next, so no row pins it. Measured in us-east-1 on
+# 2026-12-09 and 2026-12-17, each body twice.
+_TOTAL_ORDER_ROWS = [
+    _row("get_projection_syntax", "BatchGetItem",
+         {"Keys": _s_keys(51), "ProjectionExpression": "a,,b"}, {"Keys": _n_keys(50)}, _SYNTAX),
+    _row("get_duplicate_key", "BatchGetItem",
+         {"Keys": _s_keys(50) + _s_keys(1)}, {"Keys": _n_keys(50)},
+         _invalid("Provided list of item keys contains duplicates")),
+    _row("get_rcc_bogus", "BatchGetItem", {"Keys": _s_keys(51)}, {"Keys": _n_keys(50)}, _RCC,
+         ReturnConsumedCapacity="BOGUS"),
+    _row("get_rcc_bogus_and_projection_syntax", "BatchGetItem",
+         {"Keys": _s_keys(51), "ProjectionExpression": "a,,b"}, {"Keys": _n_keys(50)}, _RCC,
+         ReturnConsumedCapacity="BOGUS"),
+    _row("get_unused_name", "BatchGetItem",
+         {"Keys": _s_keys(51), "ProjectionExpression": "a",
+          "ExpressionAttributeNames": {"#x": "x"}},
+         {"Keys": _n_keys(50)},
+         _invalid("Value provided in ExpressionAttributeNames unused in expressions: keys: {#x}")),
+    _row("get_names_without_expression", "BatchGetItem",
+         {"Keys": _s_keys(51), "ExpressionAttributeNames": {"#x": "x"}}, {"Keys": _n_keys(50)},
+         _invalid(_NAMES_WITHOUT_EXPR_MSG)),
+    _row("get_undefined_name", "BatchGetItem",
+         {"Keys": _s_keys(51), "ProjectionExpression": "#y"}, {"Keys": _n_keys(50)},
+         _invalid("Invalid ProjectionExpression: An expression attribute name used in the "
+                  "document path is not defined; attribute name: #y")),
+    _row("get_consistent_read_string", "BatchGetItem",
+         {"Keys": _s_keys(51), "ConsistentRead": "x"}, {"Keys": _n_keys(50)}, _CONSISTENT_READ),
+    _row("get_expression_mix", "BatchGetItem",
+         {"Keys": _s_keys(51), "ProjectionExpression": "a"},
+         {"Keys": _n_keys(50), "AttributesToGet": ["a"]}, _invalid(_MIXED_PARAMS_MSG)),
+    _row("get_key_without_key_attribute", "BatchGetItem",
+         {"Keys": _s_keys(50) + [{"other": {"S": "z"}}]}, {"Keys": _n_keys(50)}, _GET_COUNT),
+    _row("get_key_with_non_key_attribute", "BatchGetItem",
+         {"Keys": _s_keys(50) + [{"pk": {"S": "z"}, "extra": {"S": "e"}}]},
+         {"Keys": _n_keys(50)}, _GET_COUNT),
+    _row("get_key_type_mismatch", "BatchGetItem",
+         {"Keys": _s_keys(50) + [{"pk": {"N": "1"}}]}, {"Keys": _n_keys(50)}, _GET_COUNT),
+    _row("get_absent_table", "BatchGetItem",
+         {"Keys": _s_keys(51)}, {"Keys": _n_keys(50)}, _GET_COUNT, absent=True),
+    _row("get_100_keys_projection_syntax", "BatchGetItem",
+         {"Keys": _s_keys(50), "ProjectionExpression": "a,,b"}, {"Keys": _n_keys(50)}, _SYNTAX),
+    _row("write_rcc_bogus", "BatchWriteItem", _s_puts(13), _n_puts(13), _RCC,
+         ReturnConsumedCapacity="BOGUS"),
+    _row("write_ricm_bogus", "BatchWriteItem", _s_puts(13), _n_puts(13),
+         _enum("returnItemCollectionMetrics", "SIZE, NONE"),
+         ReturnItemCollectionMetrics="BOGUS"),
+    _row("write_empty_set", "BatchWriteItem",
+         _s_puts(12) + [{"PutRequest": {"Item": {"pk": {"S": "bw-empty"}, "s": {"SS": []}}}}],
+         _n_puts(13),
+         _invalid("One or more parameter values were invalid: An string set  may not be empty")),
+    _row("write_malformed_number", "BatchWriteItem",
+         _s_puts(13), [{"PutRequest": {"Item": {"pk": {"N": "abc"}}}}] + _n_puts(12), _NUMBER),
+    _row("write_duplicate_put", "BatchWriteItem", _s_puts(12) + _s_puts(1), _n_puts(13),
+         _WRITE_COUNT),
+    _row("write_put_and_delete_same_key", "BatchWriteItem",
+         _s_puts(12) + [{"DeleteRequest": {"Key": {"pk": {"S": "bw-spread-0"}}}}],
+         _n_puts(13), _WRITE_COUNT),
+    _row("write_item_without_key_attribute", "BatchWriteItem",
+         _s_puts(12) + [{"PutRequest": {"Item": {"other": {"S": "z"}}}}], _n_puts(13),
+         _WRITE_COUNT),
+    _row("write_absent_table", "BatchWriteItem", _s_puts(13), _n_puts(13), _WRITE_COUNT,
+         absent=True),
+    _row("write_25_requests_rcc_bogus", "BatchWriteItem", _s_puts(13), _n_puts(12), _RCC,
+         ReturnConsumedCapacity="BOGUS"),
+    _row("get_key_two_type_descriptors", "BatchGetItem",
+         {"Keys": _s_keys(50) + [{"pk": {"S": "z", "N": "1"}}]}, {"Keys": _n_keys(50)},
+         _TWO_TYPES),
+    _row("get_key_number_for_string", "BatchGetItem",
+         {"Keys": _s_keys(50) + [{"pk": {"S": 1}}]}, {"Keys": _n_keys(50)}, _NUMBER_FOR_STRING),
+    _row("write_attribute_name_over_limit", "BatchWriteItem",
+         _s_puts(12) + [_value_put(**{"a" * 65536: {"S": "v"}})], _n_puts(13),
+         _invalid("Attribute name is too large, must be less than 65536 bytes")),
+    _row("write_number_for_string", "BatchWriteItem",
+         _s_puts(12) + [_value_put(v={"S": 1})], _n_puts(13), _NUMBER_FOR_STRING),
+    _row("write_binary_without_padding_first", "BatchWriteItem",
+         [_value_put(b={"B": "YQ"})] + _s_puts(12), _n_puts(13), _WRITE_COUNT, raw=True),
+    _row("write_binary_without_padding_last", "BatchWriteItem",
+         _s_puts(12) + [_value_put(b={"B": "YQ"})], _n_puts(13), _WRITE_COUNT, raw=True),
+    _row("write_binary_not_base64", "BatchWriteItem",
+         _s_puts(12) + [_value_put(b={"B": "!"})], _n_puts(13),
+         ("SerializationException", "Buffer is too short for base64 encoding"), raw=True),
+    _row("write_binary_invalid_last_character", "BatchWriteItem",
+         _s_puts(12) + [_value_put(b={"B": "YR=="})], _n_puts(13),
+         ("SerializationException", "Invalid last non-pad Base64 character dectected"),
+         raw=True),
+    _row("write_two_type_descriptors", "BatchWriteItem",
+         [_value_put(v={"S": "a", "N": "1"})] + _s_puts(12), _n_puts(13), _TWO_TYPES),
+]
+
+
+@pytest.fixture(scope="class")
+def number_table(dynamodb_client):
+    """A hash-only table keyed on pk (N)."""
+    with scoped_table(
+        dynamodb_client,
+        attribute_definitions=[{"AttributeName": "pk", "AttributeType": "N"}],
+    ) as name:
+        yield name
+
+
+class TestBatchTotalCountOrder:
+    """The total key or request count of a batch against its other faults."""
+
+    @pytest.mark.parametrize(
+        ("operation", "first", "second", "absent", "raw", "extra", "answer"), _TOTAL_ORDER_ROWS
+    )
+    def test_total_count_order(
+        self, dynamodb_client_no_validation, hash_table, number_table,
+        operation, first, second, absent, raw, extra, answer,
+    ):
+        client = dynamodb_client_no_validation
+        second_table = _ABSENT_TABLE if absent else number_table
+        request = {"RequestItems": {hash_table: first, second_table: second}, **extra}
+        if raw:
+            status, payload = client_post(client, operation, request)
+            code = payload.get("__type", "").rsplit("#", 1)[-1]
+            got = (status, code, payload.get("message", payload.get("Message")))
+        else:
+            send = client.batch_get_item if operation == "BatchGetItem" else client.batch_write_item
+            with pytest.raises(ClientError) as exc_info:
+                send(**request)
+            response = exc_info.value.response
+            got = (
+                response["ResponseMetadata"]["HTTPStatusCode"],
+                response["Error"]["Code"],
+                response["Error"]["Message"],
+            )
+        assert got == (400, *answer)

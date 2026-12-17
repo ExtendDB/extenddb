@@ -24,8 +24,25 @@
 //! or more tables names them in the order its caller lists them. The server
 //! lists the keys of the raw JSON object, and the handler the keys of a
 //! `HashMap`, so the two paths can name the same tables in another order.
+//!
+//! The total count of a batch comes after every check of the body and ahead
+//! of every check that reads a table: the service answers a type or enum
+//! fault, a projection or name fault, the expression mix, a key listed twice
+//! in a `BatchGetItem` table, a number it cannot read and an empty set ahead
+//! of it, and the count ahead of a missing table and a key that does not
+//! match the schema (measured 2026-12-09 and 2026-12-17). An empty set in the
+//! last request of the third of three tables got the count on one of four
+//! sends (2026-12-17). So
+//! [`check_batch_total`] is the last of the handler's request checks
+//! (`check_request` of each batch handler), and for a body over the total
+//! the server runs those checks before authorization. The service reads a
+//! number, and two type descriptors in a `BatchWriteItem` value, while it
+//! counts, in a table order of its own, and answers the count for such a
+//! fault past the limit in that order. Here the fault gets its own text
+//! wherever it sits.
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use serde_json::Value;
 
 /// Maximum number of keys across all tables in one `BatchGetItem` request,
@@ -140,8 +157,8 @@ fn quoted_refusal(tables: &[(&str, Option<usize>)], constraints: &[&str]) -> Dyn
 /// the entry is not the expected shape; the handler's deserialization rejects
 /// such an entry, so it counts towards the number of tables only. The checks
 /// run in this order: an empty `RequestItems`, then too many tables and the
-/// tables with too many items or none, in one refusal, then too many items in
-/// total.
+/// tables with too many items or none, in one refusal. The total is checked
+/// later, by [`check_batch_total`].
 ///
 /// # Errors
 ///
@@ -151,11 +168,7 @@ pub(crate) fn check_batch_counts(
     tables: &[(&str, Option<usize>)],
 ) -> Result<(), DynamoDbError> {
     let get = operation == "BatchGetItem";
-    let limit = if get {
-        MAX_BATCH_GET_KEYS
-    } else {
-        MAX_BATCH_WRITE_ITEMS
-    };
+    let limit = batch_limit(operation);
 
     if tables.is_empty() {
         return Err(DynamoDbError::ValidationException(if get {
@@ -214,9 +227,31 @@ pub(crate) fn check_batch_counts(
             return Err(quoted_refusal(&quoted, &failed));
         }
     }
+    Ok(())
+}
 
-    let total: usize = tables.iter().filter_map(|(_, n)| *n).sum();
-    if total > limit {
+/// The most keys (`BatchGetItem`) or write requests (`BatchWriteItem`) one
+/// batch holds in all its tables, which is also its most tables.
+fn batch_limit(operation: &str) -> usize {
+    if operation == "BatchGetItem" {
+        MAX_BATCH_GET_KEYS
+    } else {
+        MAX_BATCH_WRITE_ITEMS
+    }
+}
+
+/// Check the total of the key or write-request `counts` of a `BatchGetItem`
+/// or `BatchWriteItem`, after every other check of the body (see the module
+/// docs).
+///
+/// # Errors
+///
+/// `ValidationException` when the total is over the operation's limit.
+pub(crate) fn check_batch_total(
+    operation: &str,
+    counts: impl IntoIterator<Item = usize>,
+) -> Result<(), DynamoDbError> {
+    if counts.into_iter().sum::<usize>() > batch_limit(operation) {
         return Err(DynamoDbError::ValidationException(format!(
             "Too many items requested for the {operation} call"
         )));
@@ -228,15 +263,21 @@ pub(crate) fn check_batch_counts(
 /// operation's limits, reading the counts from the raw request body.
 ///
 /// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
-/// handlers run on the parsed request. A body whose top-level container is
-/// missing or not the expected type is left to the handler, which rejects it
-/// when it parses the request. Any other operation passes.
+/// handlers run on the parsed request. A batch over its total gets the
+/// handler's request checks, which end with [`check_batch_total`], so it is
+/// refused with the first fault the handler finds in the body. A body whose
+/// top-level container is missing or not the expected type is left to the
+/// handler, which rejects it when it parses the request. Any other operation
+/// passes.
 ///
 /// # Errors
 ///
-/// Returns the `ValidationException` the operation's handler returns for the
-/// same request.
-pub fn check_request_item_counts(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
+/// Returns the error the operation's handler returns for the same request.
+pub fn check_request_item_counts(
+    operation: &str,
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
     match operation {
         "TransactGetItems" | "TransactWriteItems" => {
             let member = if operation == "TransactGetItems" {
@@ -249,22 +290,17 @@ pub fn check_request_item_counts(operation: &str, body: &Value) -> Result<(), Dy
             }
         }
         "BatchGetItem" | "BatchWriteItem" => {
-            if let Some(map) = body.get("RequestItems").and_then(Value::as_object) {
-                let tables: Vec<(&str, Option<usize>)> = map
-                    .iter()
-                    .map(|(table_name, entry)| {
-                        let items = if operation == "BatchGetItem" {
-                            entry.get("Keys")
-                        } else {
-                            Some(entry)
-                        };
-                        (
-                            table_name.as_str(),
-                            items.and_then(Value::as_array).map(Vec::len),
-                        )
-                    })
-                    .collect();
+            if let Some(tables) = raw_counts(operation, body) {
                 check_batch_counts(operation, &tables)?;
+                if let Err(count) = check_batch_total(operation, tables.iter().filter_map(|t| t.1))
+                {
+                    let checked = if operation == "BatchGetItem" {
+                        crate::batch_get_item::check_request(body.clone(), limits).map(drop)
+                    } else {
+                        crate::batch_write_item::check_request(body.clone(), limits).map(drop)
+                    };
+                    return Err(checked.err().unwrap_or(count));
+                }
             }
         }
         _ => {}
@@ -272,10 +308,39 @@ pub fn check_request_item_counts(operation: &str, body: &Value) -> Result<(), Dy
     Ok(())
 }
 
+/// Each entry of the `RequestItems` of a raw batch `body`, with the length
+/// of its `Keys` (`BatchGetItem`) or of its list (`BatchWriteItem`), or `None`
+/// when that is not an array. `None` when `RequestItems` is not an object.
+pub(crate) fn raw_counts<'a>(
+    operation: &str,
+    body: &'a Value,
+) -> Option<Vec<(&'a str, Option<usize>)>> {
+    let map = body.get("RequestItems")?.as_object()?;
+    Some(
+        map.iter()
+            .map(|(table_name, entry)| {
+                let items = if operation == "BatchGetItem" {
+                    entry.get("Keys")
+                } else {
+                    Some(entry)
+                };
+                (
+                    table_name.as_str(),
+                    items.and_then(Value::as_array).map(Vec::len),
+                )
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn check(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
+        check_request_item_counts(operation, body, &LimitsConfig::default())
+    }
 
     fn message(result: Result<(), DynamoDbError>) -> String {
         match result {
@@ -295,10 +360,14 @@ mod tests {
     }
 
     fn bgi(tables: &[(&str, usize)]) -> Value {
-        let key = json!({"pk": {"S": "a"}});
+        let keys = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| json!({"pk": {"S": format!("k{i}")}}))
+                .collect()
+        };
         let map: serde_json::Map<String, Value> = tables
             .iter()
-            .map(|(t, n)| ((*t).to_owned(), json!({"Keys": vec![key.clone(); *n]})))
+            .map(|(t, n)| ((*t).to_owned(), json!({"Keys": keys(*n)})))
             .collect();
         json!({ "RequestItems": map })
     }
@@ -322,14 +391,14 @@ mod tests {
             ("TransactGetItems", "TransactGetItem"),
             ("TransactWriteItems", "TransactWriteItem"),
         ] {
-            assert!(check_request_item_counts(op, &transact(op, 1)).is_ok());
-            assert!(check_request_item_counts(op, &transact(op, 100)).is_ok());
-            let m = message(check_request_item_counts(op, &transact(op, 101)));
+            assert!(check(op, &transact(op, 1)).is_ok());
+            assert!(check(op, &transact(op, 100)).is_ok());
+            let m = message(check(op, &transact(op, 101)));
             assert!(m.starts_with(&format!("1 validation error detected: Value '[{member}, ")));
             assert!(m.ends_with("Member must have length less than or equal to 100"));
             assert_eq!(m.matches(member).count(), 101);
             assert_eq!(
-                message(check_request_item_counts(op, &transact(op, 0))),
+                message(check(op, &transact(op, 0))),
                 "1 validation error detected: Value '[]' at 'transactItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
             );
         }
@@ -337,40 +406,48 @@ mod tests {
 
     #[test]
     fn batch_get_limits_in_order() {
-        assert!(check_request_item_counts("BatchGetItem", &bgi(&[("a", 100)])).is_ok());
+        assert!(check("BatchGetItem", &bgi(&[("a", 100)])).is_ok());
         assert_eq!(
-            message(check_request_item_counts("BatchGetItem", &bgi(&[]))),
+            message(check("BatchGetItem", &bgi(&[]))),
             "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
         );
         // 101 tables of one key each: the table count is reported, not the total.
         let many = names(101);
         let tables: Vec<(&str, usize)> = many.iter().map(|t| (t.as_str(), 1)).collect();
         assert_eq!(
-            message(check_request_item_counts("BatchGetItem", &bgi(&tables))),
+            message(check("BatchGetItem", &bgi(&tables))),
             "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length less than or equal to 100"
         );
         assert_eq!(
-            message(check_request_item_counts(
-                "BatchGetItem",
-                &bgi(&[("a", 60), ("b", 41)])
-            )),
+            message(check("BatchGetItem", &bgi(&[("t-a", 60), ("t-b", 41)]))),
             "Too many items requested for the BatchGetItem call"
+        );
+        // A fault of the body comes ahead of the total (measured 2026-12-09).
+        let mut body = bgi(&[("t-a", 60), ("t-b", 41)]);
+        body["RequestItems"]["t-a"]["ProjectionExpression"] = json!("a,,b");
+        assert_eq!(
+            message(check("BatchGetItem", &body)),
+            "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\""
         );
     }
 
     #[test]
     fn batch_write_limits_in_order() {
-        assert!(check_request_item_counts("BatchWriteItem", &bwi(&[("a", 25)])).is_ok());
+        assert!(check("BatchWriteItem", &bwi(&[("a", 25)])).is_ok());
         assert_eq!(
-            message(check_request_item_counts("BatchWriteItem", &bwi(&[]))),
+            message(check("BatchWriteItem", &bwi(&[]))),
             "The requestItems parameter is required for BatchWriteItem"
         );
         assert_eq!(
-            message(check_request_item_counts(
-                "BatchWriteItem",
-                &bwi(&[("a", 13), ("b", 13)])
-            )),
+            message(check("BatchWriteItem", &bwi(&[("t-a", 13), ("t-b", 13)]))),
             "Too many items requested for the BatchWriteItem call"
+        );
+        let mut body = bwi(&[("t-a", 13), ("t-b", 13)]);
+        body["ReturnConsumedCapacity"] = json!("BOGUS");
+        assert!(
+            message(check("BatchWriteItem", &body)).starts_with(
+                "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity'"
+            )
         );
     }
 
@@ -495,7 +572,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .filter_map(|(row, (op, body, expected))| {
-                let got = message(check_request_item_counts(op, &body));
+                let got = message(check(op, &body));
                 (got != expected).then(|| format!("row {row}: {got}"))
             })
             .collect();
@@ -511,22 +588,15 @@ mod tests {
     fn malformed_entries_count_as_tables_only() {
         // A table entry of the wrong shape is left to the handler, but it still
         // counts towards the number of tables.
-        assert!(
-            check_request_item_counts("BatchWriteItem", &json!({"RequestItems": {"a": 1}})).is_ok()
-        );
-        assert!(
-            check_request_item_counts("BatchGetItem", &json!({"RequestItems": {"a": {}}})).is_ok()
-        );
+        assert!(check("BatchWriteItem", &json!({"RequestItems": {"a": 1}})).is_ok());
+        assert!(check("BatchGetItem", &json!({"RequestItems": {"a": {}}})).is_ok());
         let map: serde_json::Map<String, Value> =
             names(101).into_iter().map(|t| (t, json!({}))).collect();
         assert!(
-            message(check_request_item_counts(
-                "BatchGetItem",
-                &json!({ "RequestItems": map })
-            ))
-            .ends_with("Member must have length less than or equal to 100")
+            message(check("BatchGetItem", &json!({ "RequestItems": map })))
+                .ends_with("Member must have length less than or equal to 100")
         );
-        assert!(check_request_item_counts("TransactWriteItems", &json!({})).is_ok());
-        assert!(check_request_item_counts("Query", &transact("TransactGetItems", 101)).is_ok());
+        assert!(check("TransactWriteItems", &json!({})).is_ok());
+        assert!(check("Query", &transact("TransactGetItems", 101)).is_ok());
     }
 }

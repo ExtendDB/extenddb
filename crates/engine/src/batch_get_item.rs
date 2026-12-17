@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
 use extenddb_storage::ReadOptions;
@@ -21,25 +22,29 @@ use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
-/// Handle a `BatchGetItem` request.
-///
-/// Reads items from one or more tables by primary key. Each table's keys are
-/// fetched individually via `get_item`. `DynamoDB` limits: max 100 keys total,
-/// max 16 MB response size.
+/// Each table's compiled projection, if any, and the roots of its paths.
+type TableProjections = HashMap<String, (Option<Projection>, Vec<String>)>;
+
+/// The checks of a `BatchGetItem` body, which come ahead of every table
+/// lookup, in the service's order. The last one is the total key count (see
+/// `request_limits`), and the server runs them all before authorization for
+/// a body over that total. Returns the typed input and each table's
+/// projection.
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
-pub async fn handle_batch_get_item(
+/// Returns `DynamoDbError` for the first check that fails.
+pub(crate) fn check_request(
     body: Value,
-    ctx: &OperationContext,
-) -> Result<DispatchResult, DynamoDbError> {
+    limits: &LimitsConfig,
+) -> Result<(BatchGetItemInput, TableProjections), DynamoDbError> {
     let input: BatchGetItemInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     // Validate the table and key counts: RequestItems not empty, at most 100
-    // tables, at most 100 keys per table and in total, at least one key per
-    // table. The server runs the same checks before authorization.
+    // tables, at most 100 keys per table, at least one key per table. The
+    // server runs the same checks before authorization. The total comes last,
+    // below.
     let counts: Vec<(&str, Option<usize>)> = input
         .request_items
         .iter()
@@ -69,7 +74,7 @@ pub async fn handle_batch_get_item(
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
     // Compiled projections are reused below; per-key schema check stays in the loop.
-    let mut table_projections: HashMap<String, (Option<Projection>, Vec<String>)> = HashMap::new();
+    let mut table_projections = TableProjections::new();
     for (table_name, ka) in &input.request_items {
         extenddb_core::expression::validate_expression_param_usage(
             ka.expression_attribute_names.as_ref(),
@@ -81,28 +86,11 @@ pub async fn handle_batch_get_item(
             &[],
         )?;
 
-        let (effective_proj_str, extra_proj_names) = if ka.projection_expression.is_some() {
-            (ka.projection_expression.clone(), HashMap::new())
-        } else if let Some(attrs) = &ka.attributes_to_get {
-            let mut names_map = HashMap::new();
-            let placeholders: Vec<String> = attrs
-                .iter()
-                .enumerate()
-                .map(|(i, attr)| {
-                    let placeholder = format!("#_ag{i}");
-                    names_map.insert(placeholder.clone(), attr.clone());
-                    placeholder
-                })
-                .collect();
-            (Some(placeholders.join(", ")), names_map)
-        } else {
-            (None, HashMap::new())
-        };
+        let (effective_proj_str, extra_proj_names) = effective_projection(ka);
 
         let parsed_projection = if let Some(ref proj_str) = effective_proj_str {
             Some(crate::expression_helpers::parse_projection_expr(
-                proj_str,
-                &ctx.limits,
+                proj_str, limits,
             )?)
         } else {
             None
@@ -174,8 +162,30 @@ pub async fn handle_batch_get_item(
     extenddb_core::validation::table_name_length::validate_request_items_keys(
         "BatchGetItem",
         input.request_items.keys(),
-        &ctx.limits,
+        limits,
     )?;
+
+    request_limits::check_batch_total(
+        "BatchGetItem",
+        input.request_items.values().map(|ka| ka.keys.len()),
+    )?;
+    Ok((input, table_projections))
+}
+
+/// Handle a `BatchGetItem` request.
+///
+/// Reads items from one or more tables by primary key. Each table's keys are
+/// fetched individually via `get_item`. `DynamoDB` limits: max 100 keys total,
+/// max 16 MB response size.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
+pub async fn handle_batch_get_item(
+    body: Value,
+    ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    let (input, table_projections) = check_request(body, &ctx.limits)?;
 
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
     let mut total_rcu: f64 = 0.0;
@@ -272,4 +282,29 @@ pub async fn handle_batch_get_item(
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
     serde_json::to_vec(key).unwrap_or_default()
+}
+
+/// The projection of one table: its `ProjectionExpression`, or its
+/// `AttributesToGet` as an expression of `#_ag<i>` placeholders with the
+/// names they stand for.
+fn effective_projection(
+    ka: &extenddb_core::types::KeysAndAttributes,
+) -> (Option<String>, HashMap<String, String>) {
+    if ka.projection_expression.is_some() {
+        (ka.projection_expression.clone(), HashMap::new())
+    } else if let Some(attrs) = &ka.attributes_to_get {
+        let mut names_map = HashMap::new();
+        let placeholders: Vec<String> = attrs
+            .iter()
+            .enumerate()
+            .map(|(i, attr)| {
+                let placeholder = format!("#_ag{i}");
+                names_map.insert(placeholder.clone(), attr.clone());
+                placeholder
+            })
+            .collect();
+        (Some(placeholders.join(", ")), names_map)
+    } else {
+        (None, HashMap::new())
+    }
 }
