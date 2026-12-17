@@ -231,9 +231,9 @@ pub async fn handle_update_table(
                 })
             })
         })
-        || extenddb_core::validation::vector_projected_attribute_count(created_vector_indexes(
-            &input,
-        )) > 0;
+        || extenddb_core::validation::vector_projected_attribute_count(
+            crate::index_budget::created_vector_indexes(&input),
+        ) > 0;
     // WarmThroughput may not go below the current values, a created index's
     // follows the table's billing mode, and an index Update carrying nothing
     // answers a sentence that names the mode: all need the table as it is.
@@ -282,7 +282,7 @@ pub async fn handle_update_table(
         index_limit?;
         if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
-                projected_after_index_updates(&existing, &input),
+                crate::index_budget::projected_after_index_updates(&existing, &input),
             )?;
         }
         if bare_update {
@@ -482,82 +482,6 @@ fn refuse_ahead_of_the_maxima(
         )),
         None => Ok(()),
     }
-}
-
-/// The vector indexes the `Create` actions of `input` add, each as its
-/// projection, vector attribute and search schema.
-fn created_vector_indexes(
-    input: &UpdateTableInput,
-) -> impl Iterator<
-    Item = (
-        Option<&extenddb_core::types::Projection>,
-        &str,
-        Option<&[extenddb_core::types::SearchSchemaElement]>,
-    ),
-> {
-    input
-        .vector_index_updates
-        .iter()
-        .flatten()
-        .filter_map(|u| u.create.as_ref())
-        .map(|c| {
-            (
-                c.projection.as_ref(),
-                c.vector_attribute.attribute_name.as_str(),
-                c.search_schema.as_deref(),
-            )
-        })
-}
-
-/// The table's projected attributes once the index updates of `input` apply:
-/// the `NonKeyAttributes` of its LSIs, of its GSIs that are not deleted and
-/// of the GSIs created, and what its vector indexes and the vector indexes
-/// created add. A vector index `Delete` beside a `Create` is refused before
-/// this, by the one online index limit.
-fn projected_after_index_updates(
-    existing: &extenddb_core::types::TableDescription,
-    input: &UpdateTableInput,
-) -> usize {
-    let updates = input
-        .global_secondary_index_updates
-        .as_deref()
-        .unwrap_or_default();
-    let deleted = |name: &str| {
-        updates
-            .iter()
-            .filter_map(|u| u.delete.as_ref())
-            .any(|d| d.index_name == name)
-    };
-    let table_vector_indexes = existing.vector_indexes.iter().flatten().map(|v| {
-        (
-            v.projection.as_ref(),
-            v.vector_attribute.attribute_name.as_str(),
-            v.search_schema.as_deref(),
-        )
-    });
-    extenddb_core::validation::projected_non_key_attribute_count(
-        existing
-            .global_secondary_indexes
-            .iter()
-            .flatten()
-            .filter(|g| !deleted(&g.index_name))
-            .map(|g| &g.projection)
-            .chain(
-                existing
-                    .local_secondary_indexes
-                    .iter()
-                    .flatten()
-                    .map(|l| &l.projection),
-            )
-            .chain(
-                updates
-                    .iter()
-                    .filter_map(|u| u.create.as_ref())
-                    .map(|c| &c.projection),
-            ),
-    ) + extenddb_core::validation::vector_projected_attribute_count(
-        table_vector_indexes.chain(created_vector_indexes(input)),
-    )
 }
 
 /// Map a backend failure from `update_table` onto the wire error.

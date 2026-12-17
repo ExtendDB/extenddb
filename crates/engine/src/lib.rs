@@ -65,6 +65,7 @@ mod import_export;
 // filesystem, and `import_export` keeps its file I/O off that target.
 #[cfg(not(target_arch = "wasm32"))]
 mod import_export_io;
+mod index_budget;
 mod index_helpers;
 mod index_name_length;
 pub use index_name_length::{check_index_name_length, check_read_index_name};
