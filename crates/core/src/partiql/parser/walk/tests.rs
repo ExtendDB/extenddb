@@ -262,4 +262,5 @@ fn a_refusal_that_stops_the_parse_comes_after_those_ahead_of_its_part() {
     );
 }
 
+mod exists;
 mod statement;

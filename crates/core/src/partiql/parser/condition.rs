@@ -209,8 +209,11 @@ impl Parser {
                 if let Err(refusal) = forms::check_presence_operands(&lname, &args) {
                     // A later syntax error comes first in a refused EXISTS
                     // statement (measured 2026-11-18, see `walk`), so the
-                    // parse reads on.
-                    if !self.refuse_exists {
+                    // parse reads on. In an EXISTS outside a transaction the
+                    // same holds for a nested one (measured 2026-12-15); a
+                    // transaction keeps its answer, where the parse stops at
+                    // a comparison after a call (measured 2026-12-24).
+                    if !(self.refuse_exists || (self.outside_transaction && self.in_exists)) {
                         return Err(refusal);
                     }
                     self.defer(&refusal.message);

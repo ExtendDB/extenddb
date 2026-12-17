@@ -197,6 +197,15 @@ fn parse_attempt(
 
 /// [`parse_attempt`] that also leaves the number sets the statement wrote in
 /// `sets` (see [`written_number_sets`]).
+///
+/// Outside a transaction a statement is first read as one that holds an
+/// EXISTS in any position (see [`Parser::bare_term`]). That reading answers
+/// the EXISTS refusal, or an EXISTS left unclosed at the end of the statement,
+/// both measured. Any other failure of it stands for a construct this parser
+/// does not read inside the EXISTS, so the statement is read again as `main`
+/// read it, and that answer is the one given: the service's answer for such a
+/// statement is not known (measured 2026-12-24: `main` answered the cases
+/// measured).
 fn parse_attempt_into(
     input: &str,
     parameters: Option<&[AttributeValue]>,
@@ -204,9 +213,34 @@ fn parse_attempt_into(
     inline: bool,
     sets: &std::sync::Mutex<Vec<(bool, Vec<String>)>>,
 ) -> Option<PResult<Statement>> {
+    let (result, kept) = parse_once(input, parameters, refuse_exists, inline, sets, true)?;
+    if refuse_exists
+        && !kept
+        && result
+            .as_ref()
+            .is_err_and(|e| e.message != EXISTS_OUTSIDE_TRANSACTION)
+    {
+        return parse_once(input, parameters, refuse_exists, inline, sets, false)
+            .map(|(result, _)| result);
+    }
+    Some(result)
+}
+
+/// One reading of the statement. `new_reading` is the reading of an EXISTS in
+/// any position outside a transaction. The flag is true when the answer is
+/// to be kept whatever it is, since the statement holds no EXISTS the reading
+/// would change, or it ends in an unclosed one.
+fn parse_once(
+    input: &str,
+    parameters: Option<&[AttributeValue]>,
+    refuse_exists: bool,
+    inline: bool,
+    sets: &std::sync::Mutex<Vec<(bool, Vec<String>)>>,
+    new_reading: bool,
+) -> Option<(PResult<Statement>, bool)> {
     // A lexing failure carries nothing after the prefix (see the lexer).
     let Ok(tokens) = lex(input) else {
-        return Some(Err(ParseError::well_formed("")));
+        return Some((Err(ParseError::well_formed("")), true));
     };
     let mut p = Parser {
         lists: predicates::lists(&tokens),
@@ -226,6 +260,11 @@ fn parse_attempt_into(
             })
             .unwrap_or_default(),
         refuse_exists: false,
+        outside_transaction: refuse_exists && new_reading,
+        in_exists: false,
+        exists_seen: false,
+        exists_operand: false,
+        unclosed: false,
         // `parse_for_request` alone parses for a request and lets EXISTS by.
         refuse_call_faults: parameters.is_some() && !refuse_exists,
         found: Findings::default(),
@@ -251,7 +290,7 @@ fn parse_attempt_into(
     // A number literal that cannot be converted fails the whole statement
     // before parsing starts.
     if let Err(e) = super::number::check_number_tokens(&p.tokens) {
-        return Some(Err(e));
+        return Some((Err(e), true));
     }
 
     let result = p.statement().and_then(|stmt| p.finish(stmt));
@@ -268,7 +307,9 @@ fn parse_attempt_into(
     // (measured 2026-11-02: `... t WHERE` is "Unexpected term",
     // `DELETE FROM "t" t WHERE pk = 'x'` is the alias refusal). See [`walk`]
     // for the order around the operator count.
-    Some(p.resolve(result))
+    let result = p.resolve(result);
+    let kept = p.unclosed || result.is_ok() || !(0..p.tokens.len()).any(|at| p.exists_at(at));
+    Some((result, kept))
 }
 
 // Each flag records one independent fact about the request or the parse so far.
@@ -294,6 +335,20 @@ struct Parser {
     /// Whether the statement is an `EXISTS(SELECT ...)` that the request
     /// refuses (ExecuteStatement and BatchExecuteStatement).
     refuse_exists: bool,
+    /// Whether the request is an ExecuteStatement or BatchExecuteStatement,
+    /// where an EXISTS in any position is refused (see [`Parser::bare_term`]).
+    outside_transaction: bool,
+    /// Set while the query of an `EXISTS(SELECT ...)` is read.
+    in_exists: bool,
+    /// Set once a bare expression holds an EXISTS, so a group after it is read
+    /// as part of that expression.
+    exists_seen: bool,
+    /// Set while the first operand of a bare term is read, which may be an
+    /// EXISTS (see [`Parser::bare_term`]).
+    exists_operand: bool,
+    /// Set when an EXISTS or a group around one is left unclosed at the end
+    /// of the statement.
+    unclosed: bool,
     /// Whether a call with a fault of its own in the WHERE condition is the
     /// statement's refusal (see `Parser::call_fault`): for a member of an
     /// `ExecuteTransaction` request, which [`parse_for_request`] parses.

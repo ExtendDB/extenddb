@@ -16,6 +16,7 @@
 //! (`SELECT <w> FROM ...`). Where such a form reads to its end, the answer is
 //! not measured and the word keeps the term error of its class.
 
+use super::limits::Nest;
 use super::{Brackets, PResult, ParseError, Parser};
 use crate::partiql::ast::{Operand, Path, Statement};
 use crate::partiql::lexer::{TokenKind, WordClass, word_class};
@@ -44,7 +45,7 @@ const PAREN_UNNAMED: [&str; 5] = ["date_add", "date_diff", "extract", "substring
 const SIMPLE_PATH: &str = "Expected identifier for simple path";
 
 /// How a bare expression statement is refused: by the kind of expression it is.
-enum BareForm {
+pub(super) enum BareForm {
     /// An operator expression (`x = 1`, `NOT x`, `x IS NOT INT4`) or a call
     /// (`size(x)`): the service takes it for a condition check, which only a
     /// transaction runs.
@@ -281,6 +282,11 @@ impl Parser {
     /// semicolon is accepted.
     pub(super) fn bare_statement(&mut self) -> PResult<Statement> {
         let form = self.bare_expression()?;
+        self.refuse_bare(form)
+    }
+
+    /// The refusal of the bare expression `form`, once it is read.
+    pub(super) fn refuse_bare(&mut self, form: BareForm) -> PResult<Statement> {
         self.eat_final_semicolon();
         if !matches!(self.peek().kind, TokenKind::Eof) {
             return Err(self.trailing_error());
@@ -296,7 +302,42 @@ impl Parser {
     }
 
     fn bare_expression(&mut self) -> PResult<BareForm> {
-        let mut form = self.bare_unit()?;
+        let form = self.bare_unit()?;
+        self.bare_rest(form)
+    }
+
+    /// An EXISTS of a bare expression. The operators inside it do not count
+    /// towards the statement's limit: the service refuses it first.
+    pub(super) fn bare_exists(&mut self) -> PResult<crate::partiql::ast::SelectStatement> {
+        let operators = self.operators;
+        let select = self.exists_statement()?;
+        self.operators = operators;
+        self.exists_seen = true;
+        Ok(select)
+    }
+
+    /// Whether the group that opens at the current `(` holds an EXISTS. One
+    /// in a bracket or a call is not read, and the statement keeps its answer
+    /// (see `parse_attempt_into`).
+    fn group_holds_exists(&self) -> bool {
+        let mut depth = 0usize;
+        for (at, token) in self.tokens[self.pos..].iter().enumerate() {
+            match token.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                _ if self.exists_ahead(at) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn bare_rest(&mut self, mut form: BareForm) -> PResult<BareForm> {
         while self.eat_keyword("AND") || self.eat_keyword("OR") {
             self.require_rhs()?;
             self.bare_unit()?;
@@ -316,7 +357,33 @@ impl Parser {
     }
 
     fn bare_term(&mut self) -> PResult<BareForm> {
-        let operand = self.operand()?;
+        // Outside a transaction, an EXISTS in a bare expression is read as the
+        // operator expression it is, in any group and before a comparison
+        // (measured 2026-11-30 and 2026-12-15: `(EXISTS(...))`, `((E))`,
+        // `NOT EXISTS(...)`, `(E) = true` and `E AND (1 = 1)` are refused as
+        // an EXISTS).
+        let exists;
+        let operand = if self.outside_transaction
+            && matches!(self.peek().kind, TokenKind::LParen)
+            && (self.exists_seen || self.group_holds_exists())
+        {
+            self.bump();
+            self.nested(Nest::Group, Self::bare_expression)?;
+            if !self.eat(&TokenKind::RParen) {
+                self.unclosed = matches!(self.peek().kind, TokenKind::Eof);
+                return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
+            }
+            exists = true;
+            Operand::Literal(AttributeValue::Bool(true))
+        } else {
+            let seen = std::mem::replace(&mut self.exists_seen, false);
+            self.exists_operand = self.outside_transaction;
+            let operand = self.operand();
+            self.exists_operand = false;
+            exists = self.exists_seen;
+            self.exists_seen |= seen;
+            operand?
+        };
         // `*` outside a condition is left to the caller (see `operand`).
         if self.eat(&TokenKind::Star) {
             self.require_rhs()?;
@@ -344,7 +411,13 @@ impl Parser {
         if comparison || self.is_keyword("LIKE") || self.is_keyword("IN") {
             self.bump();
             self.require_rhs()?;
-            self.operand()?;
+            // After an EXISTS the right side of a comparison may be one
+            // (measured 2026-12-24: `E AND 1 = E`); elsewhere it is not
+            // measured.
+            self.exists_operand = comparison && self.outside_transaction && self.exists_seen;
+            let right = self.operand();
+            self.exists_operand = false;
+            right?;
             return Ok(BareForm::Operator);
         }
         if self.eat_keyword("BETWEEN") {
@@ -357,6 +430,7 @@ impl Parser {
             return Ok(BareForm::Operator);
         }
         Ok(match operand {
+            _ if exists => BareForm::Operator,
             Operand::Path(path) if path.steps.is_empty() => BareForm::Term("Id"),
             Operand::Path(_) => BareForm::Term("Path"),
             Operand::Literal(AttributeValue::M(_)) => BareForm::Term("Struct"),
