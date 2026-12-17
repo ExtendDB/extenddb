@@ -12,7 +12,7 @@ Measured against the live service in us-east-1 on 2026-12-16 and
 2026-12-17. Each row came back the same in every search. The table has
 five vector indexes: three over a 3-component attribute (COSINE,
 EUCLIDEAN and DOT_PRODUCT), one DOT_PRODUCT index over 8 components and
-one over 16.
+one over 16. A second table holds the items of the TopK test.
 
 The module skips when the target backend does not support vector indexes,
 unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.
@@ -116,6 +116,44 @@ ROWS = [
 ]
 
 
+def _delete(name: str) -> None:
+    """Delete the table once it has left CREATING, waiting at most 30 minutes.
+
+    DeleteTable answers ResourceInUseException for a table that is still being
+    created, so a fixture that failed while waiting for the table would leave it.
+    """
+    deadline = time.monotonic() + 1800
+    while time.monotonic() < deadline:
+        resp = signed_post("DescribeTable", {"TableName": name})
+        if resp.status_code != 200:
+            return
+        if resp.json()["Table"]["TableStatus"] != "CREATING":
+            break
+        time.sleep(5)
+    delete_table(name)
+
+
+def _served(table: str, index: str, query: tuple[str, ...], count: int) -> list[tuple[str, float]]:
+    """The hits of a TopK ``count`` search, once the index serves ``count`` items
+    (a vector index can take its writes after PutItem returns)."""
+    deadline = time.monotonic() + 120
+    while True:
+        resp = signed_post(
+            "SearchVectors",
+            {
+                "TableName": table,
+                "IndexName": index,
+                "SearchVector": [{"N": n} for n in query],
+                "TopK": count,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        hits = [(h["Item"]["pk"]["S"], h["Score"]) for h in resp.json()["SearchResults"]]
+        if len(hits) == count or time.monotonic() > deadline:
+            return hits
+        time.sleep(1)
+
+
 def _search(table: str, index: str, query: str) -> dict[str, float]:
     attribute = INDEXES[index][0]
     resp = signed_post(
@@ -179,7 +217,7 @@ def scores():
             for query in ("q1", "q2")
         }
     finally:
-        delete_table(name)
+        _delete(name)
 
 
 @pytest.mark.parametrize(
@@ -187,3 +225,64 @@ def scores():
 )
 def test_a_score_is_the_single_precision_result(scores, index, query, pk, score):
     assert scores[(index, query)][pk] == score, scores[(index, query)]
+
+
+# A 4-component COSINE index whose nearest item has squared norms past the 32-bit
+# range: the service answers its true distance, 0. An order by a cosine computed
+# from 32-bit squared norms puts it last, so a TopK cut by that order leaves it out.
+CUT_QUERY = ("1", "0", "0", "0")
+CUT_ITEMS = {
+    "c4-big": ("30000000000000000000", "0", "0", "0"),
+    "c4-near": ("1", "1", "0", "0"),
+    "c4-mix": ("0.6", "0.8", "0", "0"),
+}
+
+
+@pytest.fixture(scope="module")
+def cut_table():
+    """A table with the items of CUT_ITEMS, deleted afterwards."""
+    name = table_name()
+    post_vector_table(
+        name,
+        {
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [
+                {
+                    "IndexName": "cos4",
+                    "VectorAttribute": {"AttributeName": "e4"},
+                    "Dimensions": 4,
+                    "DistanceFunction": "COSINE",
+                    "Projection": {"ProjectionType": "ALL"},
+                }
+            ],
+        },
+    )
+    try:
+        wait_active(name)
+        for pk, vector in CUT_ITEMS.items():
+            item = {"pk": {"S": pk}, "e4": {"L": [{"N": n} for n in vector]}}
+            put = signed_post("PutItem", {"TableName": name, "Item": item})
+            assert put.status_code == 200, put.text
+        yield name
+    finally:
+        _delete(name)
+
+
+@pytest.mark.parametrize("k", [1, 2])
+def test_top_k_holds_the_items_that_score_best(cut_table, k):
+    every = _served(cut_table, "cos4", CUT_QUERY, len(CUT_ITEMS))
+    assert [pk for pk, _ in every] == ["c4-big", "c4-near", "c4-mix"], every
+    top = signed_post(
+        "SearchVectors",
+        {
+            "TableName": cut_table,
+            "IndexName": "cos4",
+            "SearchVector": [{"N": n} for n in CUT_QUERY],
+            "TopK": k,
+        },
+    )
+    assert top.status_code == 200, top.text
+    hits = [h["Item"]["pk"]["S"] for h in top.json()["SearchResults"]]
+    assert hits == [pk for pk, _ in every[:k]], top.json()
