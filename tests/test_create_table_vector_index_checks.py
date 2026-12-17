@@ -1,0 +1,417 @@
+# Copyright 2026 ExtendDB contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CreateTable refusals for an empty ``VectorIndexes`` list, an unused
+attribute definition and the budget of 100 projected attributes, and their
+order beside the other CreateTable checks.
+
+Each row is a CreateTable request that Amazon DynamoDB refused in us-east-1
+on 17 Dec 2026, twice, with the same answer both times. No row creates a
+table. The budget counts the ``NonKeyAttributes`` of each global and local
+secondary index, and for each vector index the names of its
+``NonKeyAttributes``, its vector attribute and its ``INLINE_FILTER``
+elements, each name once. The unused definition text lists both sets in the
+order the service lists them.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from search_vectors_wire import message, signed_post, table_name
+
+PREFIX = "One or more parameter values were invalid: "
+EMPTY = PREFIX + "List of VectorIndexes is empty"
+INCLUDE_EMPTY = PREFIX + "ProjectionType is INCLUDE, but NonKeyAttributes is not specified"
+DIMENSIONS = PREFIX + "Number of dimensions must be between 1 and 4096 inclusive."
+SEARCH_SCHEMA_UNDEFINED = PREFIX + "One element in SearchSchema is not defined in attribute definitions"
+LSI_RANGE = (
+    PREFIX + "Table KeySchema does not have a range key, which is required when specifying "
+    "a LocalSecondaryIndex"
+)
+
+
+def unused(defs: str, keys: str) -> str:
+    return (
+        f"{PREFIX}Some AttributeDefinitions are not used. AttributeDefinitions: [{defs}], "
+        f"keys used: [{keys}]"
+    )
+
+
+def budget(count: int) -> str:
+    return (
+        f"{PREFIX}Number of projected attributes in all indexes exceeds limit of 100, "
+        f"number of projected attributes:{count}"
+    )
+
+
+def undefined_keys(keys: str, defs: str) -> str:
+    return (
+        f"{PREFIX}Some index key attributes are not defined in AttributeDefinitions. "
+        f"Keys: [{keys}], AttributeDefinitions: [{defs}]"
+    )
+
+
+def same_dimensions(attr: str) -> str:
+    return (
+        f"{PREFIX}Conflicting attribute definition for '{attr}'. All VectorIndexes on the same "
+        "vector attribute must use the same dimensions."
+    )
+
+
+def defined_vector_attribute(attr: str) -> str:
+    return (
+        f"{PREFIX}Conflicting attribute definition for '{attr}'. An attribute cannot be "
+        "defined in AttributeDefinitions when used as a VectorAttribute."
+    )
+
+
+def ad(name: str, kind: str = "S") -> dict:
+    return {"AttributeName": name, "AttributeType": kind}
+
+
+def vi(name, attr, dims=4, proj=None, ss=None, df="COSINE") -> dict:
+    index = {
+        "IndexName": name,
+        "VectorAttribute": {"AttributeName": attr},
+        "Dimensions": dims,
+        "DistanceFunction": df,
+        "Projection": proj or {"ProjectionType": "KEYS_ONLY"},
+    }
+    if ss is not None:
+        index["SearchSchema"] = [
+            {"AttributeName": a, "SearchSchemaElementType": t} for a, t in ss
+        ]
+    return index
+
+
+def inc(names: list[str]) -> dict:
+    return {"ProjectionType": "INCLUDE", "NonKeyAttributes": names}
+
+
+def gsi(name: str, key: str, proj: dict | None = None) -> dict:
+    return {
+        "IndexName": name,
+        "KeySchema": [{"AttributeName": key, "KeyType": "HASH"}],
+        "Projection": proj or {"ProjectionType": "KEYS_ONLY"},
+    }
+
+
+def lsi(key: str) -> dict:
+    return {
+        "IndexName": "lix",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": key, "KeyType": "RANGE"},
+        ],
+        "Projection": {"ProjectionType": "KEYS_ONLY"},
+    }
+
+
+def names(prefix: str, n: int) -> list[str]:
+    return [f"{prefix}{i}" for i in range(n)]
+
+
+def five(per: int = 19, first: dict | None = None) -> list[dict]:
+    """``vectors-0`` to ``vectors-4`` on ``emb0`` to ``emb4``, each ``INCLUDE``
+    with ``per`` names: each counts ``per`` + 1. ``first`` replaces index 0."""
+    out = [vi(f"vectors-{p}", f"emb{p}", proj=inc(names(f"v{p}-", per))) for p in range(5)]
+    if first is not None:
+        out[0] = first
+    return out
+
+
+def body(defs: list[dict], **members) -> dict:
+    return {
+        "AttributeDefinitions": defs,
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "BillingMode": "PAY_PER_REQUEST",
+        **members,
+    }
+
+
+PK = ad("pk")
+SPARE = [PK, ad("spare")]
+PK_SK = [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}]
+ONE_VECTOR = [vi("idx.search", "emb")]
+GSI_ONE_NAME = [gsi("idx", "gsi", inc(["g0"]))]
+# 101 projected attributes: five vector indexes that count 20 each, and one name.
+OVER = {"VectorIndexes": five(), "GlobalSecondaryIndexes": GSI_ONE_NAME}
+STREAM_FAULT = {"StreamEnabled": True}
+ONE = {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+SIX_GSIS = [gsi(f"idx{i}", "gsi", inc(names(f"x{i}-", 17))) for i in range(6)]
+GSIS_21 = [gsi(f"gix{i:02d}", "g") for i in range(21)]
+TIER_FILTER = [("tier", "INLINE_FILTER")]
+DIFFERENT_DIMENSIONS = [vi("vix0", "emb"), vi("vix1", "emb", dims=8)]
+
+ROWS = [
+    # An empty list, an unused definition and the budget.
+    ("empty-list", body(SPARE, VectorIndexes=[]), EMPTY),
+    (
+        "unused-beside-search-schema-hash",
+        body(
+            [PK, ad("tenant"), ad("unused", "N")],
+            VectorIndexes=[vi("idx.search", "emb", dims=8, ss=[("tenant", "HASH")])],
+        ),
+        unused("tenant, unused, pk", "pk, tenant"),
+    ),
+    (
+        "unused-binary",
+        body(
+            [PK, ad("orphan", "B")],
+            VectorIndexes=[
+                vi("idx.search", "emb", dims=2, df="DOT_PRODUCT", proj={"ProjectionType": "ALL"})
+            ],
+        ),
+        unused("orphan, pk", "pk"),
+    ),
+    ("budget-101", body([PK, ad("gsi")], **OVER), budget(101)),
+    (
+        "budget-102",
+        body([PK, ad("gsi")], VectorIndexes=five(), GlobalSecondaryIndexes=[gsi("idx", "gsi", inc(["g0", "g1"]))]),
+        budget(102),
+    ),
+    (
+        "budget-inline-filter",
+        body(
+            [PK, ad("gsi"), ad("tier")],
+            VectorIndexes=five(18, vi("vectors-0", "emb0", proj=inc(names("v0-", 18)), ss=TIER_FILTER)),
+            GlobalSecondaryIndexes=[gsi("idx", "gsi", inc(names("g", 5)))],
+        ),
+        budget(101),
+    ),
+    # The order of the two lists of the unused definition text.
+    ("unused-order-1", body([ad("orphan", "B"), PK], VectorIndexes=ONE_VECTOR), unused("orphan, pk", "pk")),
+    ("unused-order-2", body([ad("a"), PK, ad("b")], VectorIndexes=ONE_VECTOR), unused("a, b, pk", "pk")),
+    (
+        "unused-order-range-key",
+        body([PK, ad("sk"), ad("x")], VectorIndexes=ONE_VECTOR, KeySchema=PK_SK),
+        unused("sk, x, pk", "sk, pk"),
+    ),
+    (
+        "unused-gsi-hash-and-inline-filter",
+        body(
+            [PK, ad("g"), ad("tenant"), ad("tier"), ad("zz")],
+            GlobalSecondaryIndexes=[gsi("gix", "g")],
+            VectorIndexes=[vi("idx.search", "emb", ss=[("tenant", "HASH"), ("tier", "INLINE_FILTER")])],
+        ),
+        unused("zz, pk, tier, tenant, g", "tier, g, pk, tenant"),
+    ),
+    (
+        "unused-order-4",
+        body([ad("zeta"), PK, ad("alpha"), ad("mid")], VectorIndexes=ONE_VECTOR),
+        unused("zeta, mid, pk, alpha", "pk"),
+    ),
+    (
+        "unused-shared-bucket",
+        body([PK, ad("sk"), ad("x"), ad("spare")], KeySchema=PK_SK, GlobalSecondaryIndexes=[gsi("gix", "x")]),
+        unused("sk, x, pk, spare", "sk, x, pk"),
+    ),
+    # A table with a GSI or an LSI and no vector index gets the same text.
+    (
+        "unused-gsi-table",
+        body([PK, ad("g"), ad("extra")], GlobalSecondaryIndexes=[gsi("gix", "g")]),
+        unused("pk, g, extra", "g, pk"),
+    ),
+    (
+        "unused-lsi-table",
+        body([PK, ad("sk"), ad("l"), ad("extra")], KeySchema=PK_SK, LocalSecondaryIndexes=[lsi("l")]),
+        unused("sk, pk, l, extra", "sk, pk, l"),
+    ),
+    # What the budget counts.
+    (
+        "budget-shared-vector-attribute",
+        body(
+            [PK, ad("gsi")],
+            VectorIndexes=[vi(f"vectors-{p}", "emb", proj=inc(names(f"v{p}-", 19))) for p in range(5)],
+            GlobalSecondaryIndexes=[gsi("idx", "gsi", inc(names("g", 6)))],
+        ),
+        budget(106),
+    ),
+    (
+        "budget-no-hash-element",
+        body(
+            [PK, ad("gsi"), ad("tenant")],
+            VectorIndexes=five(19, vi("vectors-0", "emb0", proj=inc(names("v0-", 19)), ss=[("tenant", "HASH")])),
+            GlobalSecondaryIndexes=[gsi("idx", "gsi", inc(["g0", "g1"]))],
+        ),
+        budget(102),
+    ),
+    (
+        "budget-name-once-per-index",
+        body(
+            [PK, ad("gsi"), ad("tier")],
+            VectorIndexes=five(19, vi("vectors-0", "emb0", proj=inc(names("v0-", 18) + ["tier"]), ss=TIER_FILTER)),
+            GlobalSecondaryIndexes=[gsi("idx", "gsi", inc(["g0", "g1"]))],
+        ),
+        budget(102),
+    ),
+    (
+        "budget-table-key-name",
+        body(
+            [PK, ad("gsi")],
+            VectorIndexes=five(19, vi("vectors-0", "emb0", proj=inc(names("v0-", 18) + ["pk"]))),
+            GlobalSecondaryIndexes=[gsi("idx", "gsi", inc(["g0", "g1"]))],
+        ),
+        budget(102),
+    ),
+    # An empty list beside another fault.
+    ("empty-beside-empty-gsis", body([PK], VectorIndexes=[], GlobalSecondaryIndexes=[]),
+     PREFIX + "List of GlobalSecondaryIndexes is empty"),
+    ("empty-beside-empty-lsis", body([PK], VectorIndexes=[], LocalSecondaryIndexes=[]),
+     PREFIX + "List of LocalSecondaryIndexes is empty"),
+    (
+        "empty-beside-gsi-projection",
+        body([PK, ad("g")], VectorIndexes=[], GlobalSecondaryIndexes=[gsi("gix", "g", {"ProjectionType": "INCLUDE"})]),
+        INCLUDE_EMPTY,
+    ),
+    ("empty-beside-gsi-key", body([PK], VectorIndexes=[], GlobalSecondaryIndexes=[gsi("gix", "g")]),
+     undefined_keys("g", "pk")),
+    ("empty-beside-lsi", body([PK, ad("l")], VectorIndexes=[], LocalSecondaryIndexes=[lsi("l")]), LSI_RANGE),
+    ("empty-beside-budget", body([PK, ad("gsi")], VectorIndexes=[], GlobalSecondaryIndexes=SIX_GSIS), EMPTY),
+    ("empty-provisioned", body([PK], VectorIndexes=[], BillingMode="PROVISIONED", ProvisionedThroughput=ONE), EMPTY),
+    ("empty-beside-stream", body([PK], VectorIndexes=[], StreamSpecification=STREAM_FAULT), EMPTY),
+    ("empty-beside-table-key", body([ad("x")], VectorIndexes=[]), undefined_keys("pk", "x")),
+    ("empty-beside-gsi-count", body([PK, ad("g")], VectorIndexes=[], GlobalSecondaryIndexes=GSIS_21), EMPTY),
+    (
+        "empty-beside-duplicate-name",
+        body([PK, ad("g")], VectorIndexes=[], GlobalSecondaryIndexes=[gsi("gix", "g"), gsi("gix", "g")]),
+        PREFIX + "Duplicate index name: gix",
+    ),
+    # An unused definition of a vector table beside another fault.
+    (
+        "unused-beside-gsi-projection",
+        body([PK, ad("g"), ad("spare")], VectorIndexes=ONE_VECTOR,
+             GlobalSecondaryIndexes=[gsi("gix", "g", {"ProjectionType": "INCLUDE"})]),
+        INCLUDE_EMPTY,
+    ),
+    ("unused-beside-gsi-key", body(SPARE, VectorIndexes=ONE_VECTOR, GlobalSecondaryIndexes=[gsi("gix", "g")]),
+     undefined_keys("g", "pk, spare")),
+    ("unused-beside-search-schema", body(SPARE, VectorIndexes=[vi("idx.search", "emb", ss=TIER_FILTER)]),
+     SEARCH_SCHEMA_UNDEFINED),
+    ("unused-beside-vector-attribute", body([PK, ad("emb"), ad("spare")], VectorIndexes=ONE_VECTOR),
+     defined_vector_attribute("emb")),
+    ("unused-beside-budget", body([PK, ad("gsi"), ad("spare")], **OVER), budget(101)),
+    (
+        "unused-beside-billing",
+        body(SPARE, VectorIndexes=ONE_VECTOR, BillingMode="PROVISIONED", ProvisionedThroughput=ONE),
+        unused("pk, spare", "pk"),
+    ),
+    ("unused-beside-dimensions", body(SPARE, VectorIndexes=[vi("idx.search", "emb", dims=4097)]), DIMENSIONS),
+    (
+        "unused-beside-six-vector-indexes",
+        body(SPARE, VectorIndexes=[vi(f"vix{i}", f"e{i}") for i in range(6)]),
+        unused("pk, spare", "pk"),
+    ),
+    ("unused-beside-stream", body(SPARE, VectorIndexes=ONE_VECTOR, StreamSpecification=STREAM_FAULT),
+     unused("pk, spare", "pk")),
+    ("unused-beside-same-dimensions", body(SPARE, VectorIndexes=DIFFERENT_DIMENSIONS), same_dimensions("emb")),
+    ("unused-beside-lsi", body([PK, ad("l"), ad("spare")], VectorIndexes=ONE_VECTOR, LocalSecondaryIndexes=[lsi("l")]),
+     LSI_RANGE),
+    ("unused-beside-table-key", body([ad("spare")], VectorIndexes=ONE_VECTOR), undefined_keys("pk", "spare")),
+    (
+        "unused-beside-gsi-count",
+        body([PK, ad("g"), ad("spare")], VectorIndexes=ONE_VECTOR, GlobalSecondaryIndexes=GSIS_21),
+        unused("pk, g, spare", "g, pk"),
+    ),
+    # The budget beside another fault.
+    (
+        "budget-beside-search-schema",
+        body([PK, ad("gsi")], GlobalSecondaryIndexes=GSI_ONE_NAME,
+             VectorIndexes=five(19, vi("vectors-0", "emb0", proj=inc(names("v0-", 19)), ss=[("tenant", "HASH")]))),
+        SEARCH_SCHEMA_UNDEFINED,
+    ),
+    ("budget-beside-vector-attribute", body([PK, ad("gsi"), ad("emb0")], **OVER), defined_vector_attribute("emb0")),
+    (
+        "budget-beside-gsi-projection",
+        body([PK, ad("gsi")], VectorIndexes=five(),
+             GlobalSecondaryIndexes=GSI_ONE_NAME + [gsi("idx2", "gsi", {"ProjectionType": "INCLUDE"})]),
+        INCLUDE_EMPTY,
+    ),
+    (
+        "budget-beside-billing",
+        body([PK, ad("gsi")], VectorIndexes=five(), BillingMode="PROVISIONED", ProvisionedThroughput=ONE,
+             GlobalSecondaryIndexes=[dict(GSI_ONE_NAME[0], ProvisionedThroughput=ONE)]),
+        budget(101),
+    ),
+    (
+        "budget-beside-dimensions",
+        body([PK, ad("gsi")], GlobalSecondaryIndexes=GSI_ONE_NAME,
+             VectorIndexes=five()[:4] + [vi("vectors-4", "emb4", dims=4097, proj=inc(names("v4-", 19)))]),
+        DIMENSIONS,
+    ),
+    (
+        "budget-beside-six-vector-indexes",
+        body([PK, ad("gsi")], GlobalSecondaryIndexes=GSI_ONE_NAME, VectorIndexes=five() + [vi("vectors-5", "emb5")]),
+        budget(102),
+    ),
+    ("budget-beside-stream", body([PK, ad("gsi")], StreamSpecification=STREAM_FAULT, **OVER), budget(101)),
+    (
+        "budget-beside-same-dimensions",
+        body([PK, ad("gsi")], GlobalSecondaryIndexes=GSI_ONE_NAME,
+             VectorIndexes=five()[:4] + [vi("vectors-4", "emb0", dims=8, proj=inc(names("v4-", 19)))]),
+        same_dimensions("emb0"),
+    ),
+    ("budget-beside-gsi-key", body([PK], **OVER), undefined_keys("gsi", "pk")),
+    # Conflicting dimensions, a defined vector attribute and an undefined
+    # SearchSchema attribute beside other faults.
+    (
+        "same-dimensions-beside-billing",
+        body([PK], VectorIndexes=DIFFERENT_DIMENSIONS, BillingMode="PROVISIONED", ProvisionedThroughput=ONE),
+        same_dimensions("emb"),
+    ),
+    (
+        "same-dimensions-beside-six-vector-indexes",
+        body([PK], VectorIndexes=DIFFERENT_DIMENSIONS + [vi(f"vix{i}", f"e{i}") for i in range(2, 6)]),
+        same_dimensions("emb"),
+    ),
+    (
+        "vector-attribute-beside-later-dimensions",
+        body([PK, ad("emb0")], VectorIndexes=[vi("vectors-0", "emb0"), vi("vectors-1", "emb1", dims=4097)]),
+        DIMENSIONS,
+    ),
+    ("vector-attribute-beside-dimensions", body([PK, ad("emb0")], VectorIndexes=[vi("vectors-0", "emb0", dims=4097)]),
+     DIMENSIONS),
+    ("vector-attribute-beside-same-dimensions", body([PK, ad("emb")], VectorIndexes=DIFFERENT_DIMENSIONS),
+     same_dimensions("emb")),
+    (
+        "vector-attribute-beside-search-schema",
+        body([PK, ad("emb0")], VectorIndexes=[vi("vectors-0", "emb0", ss=TIER_FILTER)]),
+        SEARCH_SCHEMA_UNDEFINED,
+    ),
+    (
+        "later-vector-attribute-beside-search-schema",
+        body([PK, ad("emb1")], VectorIndexes=[vi("vectors-0", "emb0", ss=TIER_FILTER), vi("vectors-1", "emb1")]),
+        SEARCH_SCHEMA_UNDEFINED,
+    ),
+    (
+        "search-schema-beside-earlier-dimensions",
+        body([PK], VectorIndexes=[vi("vectors-0", "emb0", dims=4097), vi("vectors-1", "emb1", ss=TIER_FILTER)]),
+        DIMENSIONS,
+    ),
+    ("search-schema-beside-dimensions", body([PK], VectorIndexes=[vi("vectors-0", "emb0", dims=4097, ss=TIER_FILTER)]),
+     DIMENSIONS),
+    (
+        "search-schema-beside-same-dimensions",
+        body([PK], VectorIndexes=[vi("vectors-0", "emb0", ss=TIER_FILTER), vi("vectors-1", "emb0", dims=8)]),
+        SEARCH_SCHEMA_UNDEFINED,
+    ),
+    (
+        "search-schema-beside-gsi-key",
+        body([PK], GlobalSecondaryIndexes=[gsi("gix", "g")], VectorIndexes=[vi("vectors-0", "emb0", ss=TIER_FILTER)]),
+        undefined_keys("g", "pk"),
+    ),
+    (
+        "search-schema-beside-gsi-projection",
+        body([PK, ad("g")], GlobalSecondaryIndexes=[gsi("gix", "g", {"ProjectionType": "INCLUDE"})],
+             VectorIndexes=[vi("vectors-0", "emb0", ss=TIER_FILTER)]),
+        INCLUDE_EMPTY,
+    ),
+]
+
+
+@pytest.mark.parametrize(("request_body", "expected"), [r[1:] for r in ROWS], ids=[r[0] for r in ROWS])
+def test_create_table_gets_the_answer_dynamodb_gives(request_body, expected):
+    resp = signed_post("CreateTable", {"TableName": table_name(), **request_body})
+    answer = (resp.status_code, resp.json().get("__type", "").rsplit("#", 1)[-1], message(resp))
+    assert answer == (400, "ValidationException", expected), resp.text

@@ -1,0 +1,194 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `CreateTable` with an empty `VectorIndexes` list, an unused definition or
+//! more than 100 projected attributes, beside the checks the service answers
+//! before or after them. The service refused each row of `rows` in us-east-1
+//! on 2026-12-17.
+
+use serde_json::{Value, json};
+
+use super::{validate_create_table, validate_recorded_table};
+use crate::limits::LimitsConfig;
+use crate::types::CreateTableInput;
+
+const BUDGET: &str = "One or more parameter values were invalid: Number of projected \
+                      attributes in all indexes exceeds limit of 100, number of projected \
+                      attributes:101";
+const UNUSED: &str = "One or more parameter values were invalid: Some AttributeDefinitions are \
+                      not used. AttributeDefinitions: [pk, spare], keys used: [pk]";
+const EMPTY: &str = "One or more parameter values were invalid: List of VectorIndexes is empty";
+const DIMENSIONS: &str = "One or more parameter values were invalid: Number of dimensions must \
+                          be between 1 and 4096 inclusive.";
+const INCLUDE: &str = "One or more parameter values were invalid: ProjectionType is INCLUDE, but \
+                       NonKeyAttributes is not specified";
+const SAME_DIMENSIONS: &str = "One or more parameter values were invalid: Conflicting attribute \
+                               definition for 'emb'. All VectorIndexes on the same vector \
+                               attribute must use the same dimensions.";
+
+fn input(defs: &[&str], members: &Value) -> CreateTableInput {
+    let defs: Vec<Value> = defs
+        .iter()
+        .map(|name| json!({"AttributeName": name, "AttributeType": "S"}))
+        .collect();
+    let mut body = json!({
+        "TableName": "vector-create-order",
+        "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": defs,
+    });
+    let Value::Object(members) = members.clone() else {
+        unreachable!("members is an object")
+    };
+    body.as_object_mut().expect("an object").extend(members);
+    serde_json::from_value(body).expect("the body reads")
+}
+
+/// A vector index on `attr` with 4 dimensions. `names` > 0 projects
+/// `INCLUDE` with that many names, which counts `names` + 1.
+fn vector(name: &str, attr: &str, dims: u32, names: usize) -> Value {
+    let projection = if names == 0 {
+        json!({"ProjectionType": "KEYS_ONLY"})
+    } else {
+        let names: Vec<String> = (0..names).map(|i| format!("{name}-{i}")).collect();
+        json!({"ProjectionType": "INCLUDE", "NonKeyAttributes": names})
+    };
+    json!({
+        "IndexName": name,
+        "VectorAttribute": {"AttributeName": attr},
+        "Dimensions": dims,
+        "DistanceFunction": "COSINE",
+        "Projection": projection,
+    })
+}
+
+fn gsi(name: &str, projection: &Value) -> Value {
+    json!({
+        "IndexName": name,
+        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+        "Projection": projection,
+    })
+}
+
+/// Five vector indexes that count 20 each, and a GSI on `g` with one name:
+/// 101 projected attributes.
+fn over_budget() -> (Value, Value) {
+    let vectors: Vec<Value> = (0..5)
+        .map(|p| vector(&format!("vectors-{p}"), &format!("emb{p}"), 4, 19))
+        .collect();
+    let gsis = json!([gsi(
+        "idx",
+        &json!({"ProjectionType": "INCLUDE", "NonKeyAttributes": ["g0"]})
+    )]);
+    (Value::Array(vectors), gsis)
+}
+
+#[test]
+fn the_vector_index_create_checks_answer_in_the_order_dynamodb_gives() {
+    let (vectors, gsis) = over_budget();
+    let one = json!([vector("vix", "emb", 4, 0)]);
+    let include_empty = json!({"ProjectionType": "INCLUDE"});
+    let gsis_21: Vec<Value> = (0..21)
+        .map(|i| {
+            gsi(
+                &format!("gix{i:02}"),
+                &json!({"ProjectionType": "KEYS_ONLY"}),
+            )
+        })
+        .collect();
+    let different = json!([vector("vix0", "emb", 4, 0), vector("vix1", "emb", 8, 0)]);
+    let mut dims_4097 = vectors.clone();
+    dims_4097[4]["Dimensions"] = json!(4097);
+    let mut provisioned_gsis = gsis.clone();
+    provisioned_gsis[0]["ProvisionedThroughput"] =
+        json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+    let one_throughput = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+    let rows: [(&[&str], Value, &str); 13] = [
+        (&["pk", "spare"], json!({"VectorIndexes": []}), EMPTY),
+        (
+            &["pk", "g"],
+            json!({"VectorIndexes": [], "GlobalSecondaryIndexes": gsis_21}),
+            EMPTY,
+        ),
+        (
+            &["pk", "g"],
+            json!({"VectorIndexes": [], "GlobalSecondaryIndexes": [gsi("gix", &include_empty)]}),
+            INCLUDE,
+        ),
+        (
+            &["pk", "g"],
+            json!({"VectorIndexes": vectors, "GlobalSecondaryIndexes": gsis}),
+            BUDGET,
+        ),
+        (
+            &["pk", "g", "spare"],
+            json!({"VectorIndexes": vectors, "GlobalSecondaryIndexes": gsis}),
+            BUDGET,
+        ),
+        (
+            &["pk", "g"],
+            json!({"VectorIndexes": dims_4097, "GlobalSecondaryIndexes": gsis}),
+            DIMENSIONS,
+        ),
+        (
+            &["pk", "g"],
+            json!({
+                "VectorIndexes": vectors, "GlobalSecondaryIndexes": provisioned_gsis,
+                "BillingMode": "PROVISIONED", "ProvisionedThroughput": one_throughput,
+            }),
+            BUDGET,
+        ),
+        (
+            &["pk", "g", "spare"],
+            json!({"VectorIndexes": one, "GlobalSecondaryIndexes": [gsi("gix", &include_empty)]}),
+            INCLUDE,
+        ),
+        (
+            &["pk", "spare"],
+            json!({"VectorIndexes": different}),
+            SAME_DIMENSIONS,
+        ),
+        (
+            &["pk", "g", "spare"],
+            json!({"VectorIndexes": one, "GlobalSecondaryIndexes": gsis_21}),
+            "One or more parameter values were invalid: Some AttributeDefinitions are not used. \
+             AttributeDefinitions: [pk, g, spare], keys used: [g, pk]",
+        ),
+        (
+            &["pk", "spare"],
+            json!({"VectorIndexes": one, "StreamSpecification": {"StreamEnabled": true}}),
+            UNUSED,
+        ),
+        (
+            &["pk"],
+            json!({
+                "VectorIndexes": different, "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": one_throughput,
+            }),
+            SAME_DIMENSIONS,
+        ),
+        (
+            &["pk", "emb"],
+            json!({"VectorIndexes": different}),
+            SAME_DIMENSIONS,
+        ),
+    ];
+    for (defs, members, want) in rows {
+        let got = validate_create_table(&input(defs, &members), &LimitsConfig::default())
+            .map_err(|e| e.to_string());
+        assert_eq!(got, Err(want.to_owned()), "{members}");
+    }
+}
+
+/// A recorded table counts as 1.2.0 counted, without its vector indexes, so
+/// the backup of a table 1.2.0 created restores.
+#[test]
+fn a_restore_leaves_the_vector_indexes_out_of_the_budget() {
+    let (vectors, gsis) = over_budget();
+    let table = input(
+        &["pk", "g"],
+        &json!({"VectorIndexes": vectors, "GlobalSecondaryIndexes": gsis}),
+    );
+    validate_create_table(&table, &LimitsConfig::default()).expect_err("101 projected attributes");
+    validate_recorded_table(&table, &LimitsConfig::default()).expect("a recorded table restores");
+}

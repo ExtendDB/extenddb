@@ -7,6 +7,7 @@ pub mod number;
 pub mod provisioned_limits;
 pub mod restorable_item;
 pub mod tag;
+mod unused_definitions;
 pub mod vector_item;
 mod vector_members;
 pub mod warm_throughput;
@@ -278,7 +279,9 @@ pub fn validate_create_table(
 /// refuses a key schema naming an attribute twice: 1.0.0's CreateTable
 /// accepted three such global secondary index rows and an UpdateTable index
 /// `Create` accepted them too, so the backup of such a table must restore.
-/// The table's own repeated-name rule is skipped as well.
+/// The table's own repeated-name rule is skipped as well, and its vector
+/// indexes stay out of the budget of projected attributes, which 1.2.0 did
+/// not count them in.
 ///
 /// # Errors
 ///
@@ -389,26 +392,47 @@ fn validate_create_table_definition_with(
     validate_lsi_key_schemas(input, refuse_repeated_key_attribute)?;
     validate_gsi_provisioned_throughput(input)?;
     validate_attribute_definitions(input)?;
-    validate_gsi_count(input, limits)?;
     validate_lsi_count(input, limits)?;
     validate_lsi_requires_range_key(input)?;
     validate_unique_index_names(input)?;
     validate_index_projections(input)?;
-    validate_projected_attribute_total(projected_non_key_attribute_count(
+    // The service answers the faults of the vector indexes, then the budget
+    // of projected attributes, then an unused definition, then the GSI count,
+    // then the billing mode and count of the vector indexes (measured
+    // 2026-12-17).
+    validate_vector_indexes(input)?;
+    // `refuse_repeated_key_attribute` is `false` only for a recorded table
+    // (`validate_recorded_table`). Its vector indexes stay out of the budget,
+    // as 1.2.0 counted, so the backup of a table 1.2.0 created restores.
+    let vector_projected: usize = if refuse_repeated_key_attribute {
         input
-            .global_secondary_indexes
+            .vector_indexes
             .iter()
             .flatten()
-            .map(|i| &i.projection)
-            .chain(
-                input
-                    .local_secondary_indexes
-                    .iter()
-                    .flatten()
-                    .map(|i| &i.projection),
-            ),
-    ))?;
-    validate_vector_indexes(input)?;
+            .map(vector_index_projected_attributes)
+            .sum()
+    } else {
+        0
+    };
+    validate_projected_attribute_total(
+        projected_non_key_attribute_count(
+            input
+                .global_secondary_indexes
+                .iter()
+                .flatten()
+                .map(|i| &i.projection)
+                .chain(
+                    input
+                        .local_secondary_indexes
+                        .iter()
+                        .flatten()
+                        .map(|i| &i.projection),
+                ),
+        ) + vector_projected,
+    )?;
+    unused_definitions::validate_attribute_definitions_used(input)?;
+    validate_gsi_count(input, limits)?;
+    validate_vector_index_table_rules(input)?;
     validate_stream_specification(input)?;
     validate_create_table_warm_throughput(input)?;
     Ok(())
@@ -462,6 +486,8 @@ fn validate_index_lists_not_empty(
 
 #[cfg(test)]
 mod empty_index_list_tests;
+#[cfg(test)]
+mod vector_create_order_tests;
 
 /// The table's key definitions, then the faults of the local secondary
 /// indexes in the order the service reports them before a provisioned GSI
@@ -488,10 +514,33 @@ fn validate_local_index_faults(
         .try_for_each(|lsi| check_projection(&lsi.projection))
 }
 
-/// Most `NonKeyAttributes` a table may project across all of its global and
-/// local secondary indexes (the documented DynamoDB limit). An attribute
-/// projected into two indexes counts twice.
+/// Most attributes a table may project across all of its indexes: the
+/// `NonKeyAttributes` of its global and local secondary indexes, and what
+/// [`vector_index_projected_attributes`] counts for each vector index. An
+/// attribute projected into two indexes counts twice.
 pub const MAX_PROJECTED_NON_KEY_ATTRIBUTES: usize = 100;
+
+/// The attributes one vector index projects, as the service counts them in
+/// [`MAX_PROJECTED_NON_KEY_ATTRIBUTES`]: the names of its `NonKeyAttributes`,
+/// its vector attribute and its `INLINE_FILTER` elements, each name once, and
+/// no `HASH` element (measured in us-east-1 on 2026-12-17).
+fn vector_index_projected_attributes(vi: &crate::types::VectorIndexSpecification) -> usize {
+    let mut names: std::collections::HashSet<&str> = vi
+        .projection
+        .iter()
+        .flat_map(|p| p.non_key_attributes.iter().flatten())
+        .map(String::as_str)
+        .collect();
+    names.insert(vi.vector_attribute.attribute_name.as_str());
+    names.extend(
+        vi.search_schema
+            .iter()
+            .flatten()
+            .filter(|e| e.element_type == crate::types::SearchSchemaElementType::InlineFilter)
+            .map(|e| e.attribute_name.as_str()),
+    );
+    names.len()
+}
 
 /// The number of `NonKeyAttributes` the given projections name, counted the
 /// way [`MAX_PROJECTED_NON_KEY_ATTRIBUTES`] counts them.
@@ -504,11 +553,11 @@ pub fn projected_non_key_attribute_count<'a>(
         .sum()
 }
 
-/// Refuse a table whose secondary indexes project more than
-/// [`MAX_PROJECTED_NON_KEY_ATTRIBUTES`] non-key attributes in total. Used by
-/// CreateTable (and so by RestoreTableFromBackup, which validates its target
-/// as a CreateTable) and by UpdateTable's GSI creation. The service's exact
-/// text for this case was not captured.
+/// Refuse a table whose indexes project more than
+/// [`MAX_PROJECTED_NON_KEY_ATTRIBUTES`] attributes in total. Used by
+/// `CreateTable` (and so by `RestoreTableFromBackup`, which validates its
+/// target as a `CreateTable`) and by the GSI creation of `UpdateTable`. The
+/// service answers both with this text (measured in us-east-1 on 2026-12-17).
 ///
 /// # Errors
 ///
@@ -517,7 +566,8 @@ pub fn validate_projected_attribute_total(projected: usize) -> Result<(), Dynamo
     if projected > MAX_PROJECTED_NON_KEY_ATTRIBUTES {
         return Err(DynamoDbError::ValidationException(format!(
             "One or more parameter values were invalid: Number of projected attributes in all \
-             indexes exceeds limit of {MAX_PROJECTED_NON_KEY_ATTRIBUTES}, projected: {projected}"
+             indexes exceeds limit of {MAX_PROJECTED_NON_KEY_ATTRIBUTES}, number of projected \
+             attributes:{projected}"
         )));
     }
     Ok(())
@@ -788,19 +838,35 @@ fn validate_vector_index_attribute_definitions(
     vi: &crate::types::VectorIndexSpecification,
     attribute_definitions: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
-    let declared = |name: &str| {
-        attribute_definitions
-            .iter()
-            .any(|ad| ad.attribute_name == name)
-    };
+    refuse_declared_vector_attribute(vi, attribute_definitions)?;
+    refuse_undeclared_search_schema(vi, attribute_definitions)
+}
+
+fn refuse_declared_vector_attribute(
+    vi: &crate::types::VectorIndexSpecification,
+    attribute_definitions: &[AttributeDefinition],
+) -> Result<(), DynamoDbError> {
     let vector_attr = &vi.vector_attribute.attribute_name;
-    if declared(vector_attr) {
+    if attribute_definitions
+        .iter()
+        .any(|ad| &ad.attribute_name == vector_attr)
+    {
         return Err(DynamoDbError::ValidationException(
             crate::types::vector_attribute_conflicting_definition(vector_attr),
         ));
     }
+    Ok(())
+}
+
+fn refuse_undeclared_search_schema(
+    vi: &crate::types::VectorIndexSpecification,
+    attribute_definitions: &[AttributeDefinition],
+) -> Result<(), DynamoDbError> {
     for element in vi.search_schema.iter().flatten() {
-        if !declared(&element.attribute_name) {
+        if !attribute_definitions
+            .iter()
+            .any(|ad| ad.attribute_name == element.attribute_name)
+        {
             return Err(DynamoDbError::ValidationException(
                 crate::types::VECTOR_SEARCH_SCHEMA_UNDECLARED.to_owned(),
             ));
@@ -841,18 +907,60 @@ fn validate_one_vector_index(
     validate_vector_attribute_named(vi)
 }
 
+/// The vector index checks of `CreateTable` that the service makes before the
+/// budget of projected attributes: an empty list, then for each index its
+/// shape and its undefined `SearchSchema` attribute, then conflicting
+/// dimensions, then a vector attribute in `AttributeDefinitions` (measured in
+/// us-east-1 on 2026-12-17).
 fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError> {
     let Some(vis) = input.vector_indexes.as_ref() else {
         return Ok(());
     };
-
-    // Per-index shape first, then the table-level constraints. Which the service
-    // reports first is unobservable from outside, because botocore rejects a
-    // malformed index client-side before the request is sent, so the order that
-    // preserves the already-measured per-index messages is the right one to keep.
+    if vis.is_empty() {
+        return Err(DynamoDbError::ValidationException(error_message(
+            ErrorMessageKey::IndexListEmpty,
+            &["VectorIndexes"],
+        )));
+    }
     for (position, vi) in vis.iter().enumerate() {
         validate_one_vector_index(vi, &format!("vectorIndexes.{}.member", position + 1))?;
+        refuse_undeclared_search_schema(vi, &input.attribute_definitions)?;
     }
+
+    // Several indexes may share one vector attribute, but they must agree on its
+    // Dimensions: the attribute stores one vector, so two indexes declaring
+    // different sizes for it contradict each other. The service rejects the
+    // create naming the attribute; wording pinned by the ground-truth runs of
+    // 2026-08-24 (us-east-1 and eu-west-2 both answer exactly this).
+    for (i, vi) in vis.iter().enumerate() {
+        let conflicting = vis[..i].iter().any(|prior| {
+            prior.vector_attribute.attribute_name == vi.vector_attribute.attribute_name
+                && prior.dimensions != vi.dimensions
+        });
+        if conflicting {
+            return Err(DynamoDbError::ValidationException(format!(
+                "One or more parameter values were invalid: Conflicting attribute \
+                 definition for '{}'. All VectorIndexes on the same vector attribute \
+                 must use the same dimensions.",
+                vi.vector_attribute.attribute_name
+            )));
+        }
+    }
+
+    // A vector attribute must NOT be declared in AttributeDefinitions, even
+    // when it is also a key attribute: `VectorAttributeDefinition` carries no
+    // type. Measured against the service on 2026-08-11.
+    vis.iter()
+        .try_for_each(|vi| refuse_declared_vector_attribute(vi, &input.attribute_definitions))
+}
+
+/// The billing mode and the count of a table's vector indexes, which the
+/// service checks after the budget of projected attributes, an unused
+/// definition and the GSI count (measured in us-east-1 on 2026-12-17).
+fn validate_vector_index_table_rules(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    let Some(vis) = input.vector_indexes.as_ref() else {
+        return Ok(());
+    };
 
     // Vector indexes are supported only on on-demand tables. Documented under
     // "Requirements and limitations" and again in the quota table, which lists
@@ -878,27 +986,6 @@ fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError
             VECTOR_INDEX_COUNT_LIMIT_CREATE.to_owned(),
         ));
     }
-
-    // Several indexes may share one vector attribute, but they must agree on its
-    // Dimensions: the attribute stores one vector, so two indexes declaring
-    // different sizes for it contradict each other. The service rejects the
-    // create naming the attribute; wording pinned by the ground-truth runs of
-    // 2026-08-24 (us-east-1 and eu-west-2 both answer exactly this).
-    for (i, vi) in vis.iter().enumerate() {
-        let conflicting = vis[..i].iter().any(|prior| {
-            prior.vector_attribute.attribute_name == vi.vector_attribute.attribute_name
-                && prior.dimensions != vi.dimensions
-        });
-        if conflicting {
-            return Err(DynamoDbError::ValidationException(format!(
-                "One or more parameter values were invalid: Conflicting attribute \
-                 definition for '{}'. All VectorIndexes on the same vector attribute \
-                 must use the same dimensions.",
-                vi.vector_attribute.attribute_name
-            )));
-        }
-    }
-
     Ok(())
 }
 
@@ -1303,105 +1390,30 @@ fn validate_table_key_definitions(input: &CreateTableInput) -> Result<(), Dynamo
     )
 }
 
+/// Every key attribute of the table and of its global and local secondary
+/// indexes has a definition. The service checks the vector index attributes
+/// in `validate_vector_indexes` and an unused definition in
+/// `unused_definitions` later (measured 2026-12-17).
 fn validate_attribute_definitions(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    // A vector attribute must NOT be declared in AttributeDefinitions, and this is
-    // checked before anything else here because the attribute may simultaneously be
-    // a legitimate key attribute: without this, naming the table's own partition key
-    // as the VectorAttribute was accepted, since `pk` satisfied both the
-    // definition-exists and the definition-is-used checks below.
-    //
-    // The rule follows from the shape: `VectorAttributeDefinition` carries only
-    // `AttributeName` and no type, because a vector is not a scalar type that
-    // AttributeDefinitions can express. Measured against the service on 2026-08-11.
-    if let Some(vis) = &input.vector_indexes {
-        for vi in vis {
-            let vec_attr = vi.vector_attribute.attribute_name.as_str();
-            if input
-                .attribute_definitions
-                .iter()
-                .any(|ad| ad.attribute_name == vec_attr)
-            {
-                return Err(DynamoDbError::ValidationException(format!(
-                    "One or more parameter values were invalid: Conflicting attribute \
-                     definition for '{vec_attr}'. An attribute cannot be defined in \
-                     AttributeDefinitions when used as a VectorAttribute."
-                )));
-            }
-        }
-    }
-
-    // Collect all key attribute names from table + GSIs + LSIs
-    let mut key_attrs: Vec<&str> = input
-        .key_schema
+    let gsi_keys = input
+        .global_secondary_indexes
         .iter()
-        .map(|ks| ks.attribute_name.as_str())
-        .collect();
-
-    if let Some(gsis) = &input.global_secondary_indexes {
-        for gsi in gsis {
-            for ks in &gsi.key_schema {
-                if !key_attrs.contains(&ks.attribute_name.as_str()) {
-                    key_attrs.push(&ks.attribute_name);
-                }
-            }
-        }
-    }
-    if let Some(lsis) = &input.local_secondary_indexes {
-        for lsi in lsis {
-            for ks in &lsi.key_schema {
-                if !key_attrs.contains(&ks.attribute_name.as_str()) {
-                    key_attrs.push(&ks.attribute_name);
-                }
-            }
-        }
-    }
-    // Vector-index search-schema attributes are declared in AttributeDefinitions
-    // but are not part of the base or secondary-index key schema, so count them
-    // as used to satisfy the definition/key correspondence check.
-    //
-    // They are checked for existence HERE, with their own message, rather than
-    // being folded into `key_attrs` and reported by the loop below. The service
-    // distinguishes the two cases and this previously reused the GSI key wording,
-    // naming the attribute and listing every definition where the service says only
-    // that one element is undefined. Measured on 2026-08-11.
-    let def_names: Vec<&str> = input
-        .attribute_definitions
+        .flatten()
+        .flat_map(|g| &g.key_schema);
+    let lsi_keys = input
+        .local_secondary_indexes
         .iter()
-        .map(|ad| ad.attribute_name.as_str())
-        .collect();
-    if let Some(vis) = &input.vector_indexes {
-        for vi in vis {
-            if let Some(schema) = &vi.search_schema {
-                for element in schema {
-                    if !def_names.contains(&element.attribute_name.as_str()) {
-                        return Err(DynamoDbError::ValidationException(
-                            "One or more parameter values were invalid: One element in \
-                             SearchSchema is not defined in attribute definitions"
-                                .to_owned(),
-                        ));
-                    }
-                    if !key_attrs.contains(&element.attribute_name.as_str()) {
-                        key_attrs.push(&element.attribute_name);
-                    }
-                }
-            }
-        }
-    }
-
-    // Every key attribute must have a definition
-    validate_keys_defined(key_attrs.iter().copied(), &input.attribute_definitions)?;
-
-    // Every definition must be used by a key
-    for def in &def_names {
-        if !key_attrs.contains(def) {
-            return Err(DynamoDbError::ValidationException(error_message(
-                ErrorMessageKey::AttrDefNotInKey,
-                &[&input.table_name],
-            )));
-        }
-    }
-
-    Ok(())
+        .flatten()
+        .flat_map(|l| &l.key_schema);
+    validate_keys_defined(
+        input
+            .key_schema
+            .iter()
+            .chain(gsi_keys)
+            .chain(lsi_keys)
+            .map(|k| k.attribute_name.as_str()),
+        &input.attribute_definitions,
+    )
 }
 
 /// Every attribute `keys` names has a definition in `defs`; the first that
@@ -3282,7 +3294,7 @@ mod tests {
             ],
         );
         input.vector_indexes = Some(vec![vi_spec("vidx")]);
-        let err = validate_attribute_definitions(&input)
+        let err = validate_create_table(&input, &LimitsConfig::default())
             .expect_err("a declared vector attribute must be refused");
         assert_eq!(format!("{err}"), expected);
 
@@ -3295,7 +3307,7 @@ mod tests {
         let mut spec = vi_spec("vidx");
         spec.vector_attribute.attribute_name = "pk".to_owned();
         input.vector_indexes = Some(vec![spec]);
-        let err = validate_attribute_definitions(&input)
+        let err = validate_create_table(&input, &LimitsConfig::default())
             .expect_err("the partition key must not double as the vector attribute");
         assert!(
             format!("{err}").contains("Conflicting attribute definition for 'pk'"),
@@ -3357,7 +3369,7 @@ mod tests {
             element_type: crate::types::SearchSchemaElementType::Hash,
         }]);
         input.vector_indexes = Some(vec![spec]);
-        let err = validate_attribute_definitions(&input)
+        let err = validate_create_table(&input, &LimitsConfig::default())
             .expect_err("an undefined SearchSchema attribute must be refused");
         assert_eq!(
             format!("{err}"),
@@ -3378,7 +3390,7 @@ mod tests {
             );
             input.billing_mode = billing;
             input.vector_indexes = Some(vec![vi_spec("vidx")]);
-            let err = validate_vector_indexes(&input)
+            let err = validate_vector_index_table_rules(&input)
                 .expect_err("a vector index requires PAY_PER_REQUEST");
             assert_eq!(
                 format!("{err}"),
@@ -3396,13 +3408,14 @@ mod tests {
             .map(|i| vi_spec(&format!("idx{i}")))
             .collect();
         input.vector_indexes = Some(at_cap);
-        validate_vector_indexes(&input).expect("the cap itself is allowed");
+        validate_vector_index_table_rules(&input).expect("the cap itself is allowed");
 
         let over_cap: Vec<_> = (0..=MAX_VECTOR_INDEXES_PER_TABLE)
             .map(|i| vi_spec(&format!("idx{i}")))
             .collect();
         input.vector_indexes = Some(over_cap);
-        let err = validate_vector_indexes(&input).expect_err("one over the cap is refused");
+        let err =
+            validate_vector_index_table_rules(&input).expect_err("one over the cap is refused");
         assert_eq!(
             format!("{err}"),
             format!(
@@ -3987,7 +4000,7 @@ mod tests {
         let err = validate_create_table(&input, &limits).unwrap_err();
         assert!(
             err.to_string()
-                .contains("exceeds limit of 100, projected: 101"),
+                .contains("exceeds limit of 100, number of projected attributes:101"),
             "{err}"
         );
     }
