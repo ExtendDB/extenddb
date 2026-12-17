@@ -267,8 +267,11 @@ pub async fn handle_transact_write_items(
                     )
                 }
             };
-            // The item collections of the replay's write members. When there are none,
-            // the member is left out, where the first send answers `{}` (measured 2026-12-17).
+            // The item collections of the replay's write members, from the tables as they
+            // are now. When there are none, the member is left out, where the first send
+            // answers `{}` (measured 2026-12-17). After a table is deleted and created
+            // again under its name, this lists the new table's collections, where the
+            // service answers the first send's (#<RECREATED>).
             let output = TransactWriteItemsOutput {
                 consumed_capacity,
                 item_collection_metrics: (!all_icm.is_empty()).then_some(all_icm),
@@ -335,10 +338,9 @@ pub async fn handle_transact_write_items(
         }),
     );
 
-    // Collect ItemCollectionMetrics per table for write operations. When SIZE
-    // was requested the member is present even with nothing to report (no
-    // table has a local secondary index): the service returns `{}` there
-    // (measured 2026-10-14), and omits the member only when it was not asked for.
+    // With SIZE, a request that is not a replay answers the map, and `{}` when no
+    // table has a local secondary index (measured 2026-10-14). The member is left
+    // out only when SIZE was not asked for.
     let item_collection_metrics = match input.return_item_collection_metrics {
         extenddb_core::types::ReturnItemCollectionMetrics::None => None,
         extenddb_core::types::ReturnItemCollectionMetrics::Size => Some(all_icm),

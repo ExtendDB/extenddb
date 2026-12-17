@@ -320,6 +320,7 @@ parsed statements. The service compares the parsed request.
 | `TransactWriteItems` token retry that changes only the spelling of a number (`1` and `1.0`) or the spacing of an expression | Replays it (measured 2026-10-24) | Answers `IdempotentParameterMismatchException`, because the fingerprint hashes the `TransactItems` JSON as the request writes it (measured on SQLite) |
 | `TransactWriteItems` token retry that names an attribute through an `ExpressionAttributeNames` alias, or adds `ReturnValuesOnConditionCheckFailure: NONE` inside an item | Replays it (measured 2026-10-24) | Answers `IdempotentParameterMismatchException`, for the same reason (measured on SQLite) |
 | `TransactWriteItems` token retry whose item lists the same attributes in another key order | Answers 200, as it does to an identical retry (measured 2026-11-10) | Replays in a build without the MongoDB backend, where serde_json writes map keys in sorted order. A build with the MongoDB backend keeps map keys in request order (bson enables serde_json's `preserve_order`), so the retry answers `IdempotentParameterMismatchException` *(from the code)* |
+| `TransactWriteItems` replay with `ReturnItemCollectionMetrics: SIZE` after a table of the request was deleted and created again under its name | Answers the item collections of the first answer, whatever the new table has (measured 2026-12-17) | Lists the item collections of the tables as they are at the replay. A table that has a local secondary index now gets an entry, and a table without one gets none (#<RECREATED>) |
 
 ## PartiQL
 
