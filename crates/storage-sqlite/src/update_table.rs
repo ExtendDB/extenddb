@@ -1037,17 +1037,16 @@ impl SqliteEngine {
 
         let batch_delay =
             std::time::Duration::from_millis(self.vector_backfill_batch_delay().await);
-        // The floor on how long the index stays CREATING. Captured with the
-        // creation instant here rather than inside the task, so the hold
-        // measures from when the caller could first observe the index, and a
-        // live settings change mid-build does not move an in-flight deadline.
-        // The wait itself lives in the shared driver, beside the flip it delays.
+        // The floor on how long the index reports `Backfilling: true` before it
+        // is ACTIVE. Read here rather than inside the task, so a live settings
+        // change mid-build does not move an in-flight deadline. It counts from
+        // the flip to backfilling below, so the second phase is observable
+        // however long the first one lasts. The wait itself lives in the
+        // shared driver, beside the flip it delays.
         let min_creating =
             std::time::Duration::from_millis(self.vector_index_min_creating_ms().await);
-        let created_at = tokio::time::Instant::now();
 
-        let allocation_delay =
-            std::time::Duration::from_millis(self.vector_allocation_phase_delay().await);
+        let allocation_delay = self.vector_allocation_phase_delay().await;
         let owned_index_id = index_id.to_owned();
         let owned_index_name = create.index_name.clone();
 
@@ -1089,8 +1088,9 @@ impl SqliteEngine {
             }
             let _deregister = Deregister(registry, owned_index_id);
 
-            // Nothing waits and no branch is taken when the lever is unset, which is
-            // the same shape the shared driver uses for its own inter-batch pause.
+            // The resource-allocation phase, `Backfilling: false`. Nothing waits when
+            // the delay is zero, which is the same shape the shared driver uses for
+            // its own inter-batch pause.
             if !allocation_delay.is_zero() {
                 tokio::time::sleep(allocation_delay).await;
             }
@@ -1124,7 +1124,7 @@ impl SqliteEngine {
                 &owned_index_name,
                 extenddb_storage::vector_lifecycle::BACKFILL_BATCH,
                 batch_delay,
-                Some(created_at + min_creating),
+                Some(tokio::time::Instant::now() + min_creating),
             )
             .await;
         });

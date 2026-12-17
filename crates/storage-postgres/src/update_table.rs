@@ -1329,19 +1329,16 @@ impl PostgresEngine {
         let index_name = create.index_name.clone();
         let batch_delay =
             std::time::Duration::from_millis(self.vector_backfill_batch_delay().await);
-        // Zero in production. A test sets it to hold the index in the
-        // resource-allocation phase, which is the only way a client can observe that
-        // phase: it otherwise exists only between the catalog row's insert and the
-        // flip below, the second inside the detached task this call spawns.
-        let allocation_delay =
-            std::time::Duration::from_millis(self.vector_allocation_phase_delay().await);
-        // The floor on how long the index stays CREATING, captured with the
-        // creation instant here so the hold measures from when the caller could
-        // first observe the index. The wait itself lives in the shared driver,
-        // beside the flip it delays; the SQLite backend applies the same floor.
+        // How long the index stays in the resource-allocation phase before the
+        // flip below, inside the detached task this call spawns.
+        let allocation_delay = self.vector_allocation_phase_delay().await;
+        // The floor on how long the index reports `Backfilling: true` before it
+        // is ACTIVE, counted from the flip to backfilling below, so the second
+        // phase is observable however long the first one lasts. The wait itself
+        // lives in the shared driver, beside the flip it delays; the SQLite
+        // backend applies the same floor.
         let min_creating =
             std::time::Duration::from_millis(self.vector_index_min_creating_ms().await);
-        let created_at = tokio::time::Instant::now();
         let ownership_pool = self.data_pool.clone();
         let ownership_id = index_id.to_owned();
         let hold_table_id = table_id.to_owned();
@@ -1360,8 +1357,9 @@ impl PostgresEngine {
                 );
                 return;
             };
-            // Nothing waits and no branch is taken when the lever is unset, which is
-            // the same shape the shared driver uses for its own inter-batch pause.
+            // The resource-allocation phase, `Backfilling: false`. Nothing waits when
+            // the delay is zero, which is the same shape the shared driver uses for
+            // its own inter-batch pause.
             if !allocation_delay.is_zero() {
                 tokio::time::sleep(allocation_delay).await;
             }
@@ -1410,7 +1408,7 @@ impl PostgresEngine {
                 &index_name,
                 extenddb_storage::vector_lifecycle::BACKFILL_BATCH,
                 batch_delay,
-                Some(created_at + min_creating),
+                Some(tokio::time::Instant::now() + min_creating),
             )
             .await;
         });
