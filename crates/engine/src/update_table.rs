@@ -222,8 +222,11 @@ pub async fn handle_update_table(
     let index_limit = extenddb_core::validation::online_index_limit(&input);
 
     // A created GSI's projected attributes count toward the table's limit
-    // together with the indexes it already has: the total CreateTable checks,
-    // and so the total a restore of this table's backups checks.
+    // together with the indexes it already has, its vector indexes included
+    // (measured 2026-12-17): the total CreateTable checks, and so the total a
+    // restore of this table's backups checks. The SQLite and PostgreSQL
+    // stores check a vector index Create against the same total, after their
+    // own checks of it, which the service answers first (measured 2026-12-17).
     let projects_attributes = input
         .global_secondary_index_updates
         .as_ref()
@@ -283,11 +286,11 @@ pub async fn handle_update_table(
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
         index_limit?;
-        if let Some(updates) = &input.global_secondary_index_updates
-            && projects_attributes
-        {
+        if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
-                projected_after_gsi_updates(&existing, updates),
+                extenddb_core::validation::index_budget::projected_after_index_updates(
+                    &existing, &input,
+                ),
             )?;
         }
         if bare_update {
@@ -487,41 +490,6 @@ fn refuse_ahead_of_the_maxima(
         )),
         None => Ok(()),
     }
-}
-
-/// The table's projected `NonKeyAttributes` once `updates` apply: its LSIs,
-/// its GSIs that are not deleted, and the GSIs created.
-fn projected_after_gsi_updates(
-    existing: &extenddb_core::types::TableDescription,
-    updates: &[extenddb_core::types::GlobalSecondaryIndexUpdate],
-) -> usize {
-    let deleted = |name: &str| {
-        updates
-            .iter()
-            .filter_map(|u| u.delete.as_ref())
-            .any(|d| d.index_name == name)
-    };
-    extenddb_core::validation::projected_non_key_attribute_count(
-        existing
-            .global_secondary_indexes
-            .iter()
-            .flatten()
-            .filter(|g| !deleted(&g.index_name))
-            .map(|g| &g.projection)
-            .chain(
-                existing
-                    .local_secondary_indexes
-                    .iter()
-                    .flatten()
-                    .map(|l| &l.projection),
-            )
-            .chain(
-                updates
-                    .iter()
-                    .filter_map(|u| u.create.as_ref())
-                    .map(|c| &c.projection),
-            ),
-    )
 }
 
 /// Map a backend failure from `update_table` onto the wire error.

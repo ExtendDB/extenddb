@@ -223,9 +223,21 @@ pub async fn handle_transact_write_items(
         fingerprint: fingerprint.as_str(),
     });
 
+    // Built before the storage call, so that a replay answers this map too.
+    let mut all_icm: HashMap<String, Vec<extenddb_core::types::ItemCollectionMetrics>> =
+        HashMap::new();
+    for p in &prepared {
+        if let Some(m) = p.item_collection_metric(input.return_item_collection_metrics) {
+            all_icm
+                .entry(p.table_name().to_owned())
+                .or_default()
+                .push(m);
+        }
+    }
+
     let images = match ctx.storage.transact_write_items(&ops, idempotency).await {
         Ok(images) => images,
-        Err(extenddb_storage::error::StorageError::IdempotentReplay) => {
+        Err(extenddb_storage::error::StorageError::IdempotentReplay { created_at }) => {
             // A same-token replay re-reads the stored result rather than
             // writing, and its capacity says so: a transactional READ
             // recomputed against each item's size (2 x ceil(size/4KB)), not
@@ -255,9 +267,22 @@ pub async fn handle_transact_write_items(
                     )
                 }
             };
+            // The item collections of the replay's write members. A table whose
+            // catalog row is newer than the token was deleted and created again
+            // since the first send, and is left out: the first answer listed
+            // none of its collections. A table with the same time as the token
+            // is kept. The service answers the first send's collections, so a
+            // table that had a local secondary index then differs (#2405).
+            for p in &prepared {
+                if created_after_token(p.key_info().creation_date_time, created_at) {
+                    all_icm.remove(p.table_name());
+                }
+            }
+            // When none are left, the member is left out, where the first send
+            // answers `{}` (measured 2026-12-17).
             let output = TransactWriteItemsOutput {
                 consumed_capacity,
-                item_collection_metrics: None,
+                item_collection_metrics: (!all_icm.is_empty()).then_some(all_icm),
             };
             return Ok(DispatchResult::body_only(serialize_output(&output)?));
         }
@@ -286,7 +311,10 @@ pub async fn handle_transact_write_items(
         .sum();
 
     // Each member's index writes are rated as a single-item write rates them,
-    // from the member's old and new image, and added to the table's units.
+    // from the member's old and new image. The units of its global and local
+    // indexes are added to the table's units, and the bytes of its vector
+    // indexes to the table's `VectorIndexes` map (measured 2026-12-17: a Put
+    // and an Update of two items in one index report the sum of the two).
     //
     // The write has committed by now, so a backend that returns the wrong
     // number of images (a bug) cannot fail the request: the client would be
@@ -303,38 +331,46 @@ pub async fn handle_transact_write_items(
         );
     }
     debug_assert!(images_match, "one image pair per member");
-    let mut per_table_indexes =
-        if !images_match
-            || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
-        {
-            HashMap::new()
-        } else {
-            capacity_helpers::transact_index_units(prepared.iter().zip(&images).map(
-                |(op, (old, new))| (op.table_name(), op.key_info(), old.as_ref(), new.as_ref()),
-            ))
-        };
+    let mut per_table_indexes = if !images_match
+        || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
+    {
+        HashMap::new()
+    } else {
+        // The vector indexes that allocate resources, read once for each
+        // table: a member's write charges them nothing.
+        let mut allocating = HashMap::new();
+        for op in &prepared {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                allocating.entry(op.table_name())
+            {
+                entry.insert(
+                    crate::index_helpers::allocating_vector_indexes(
+                        ctx,
+                        op.key_info(),
+                        input.return_consumed_capacity,
+                    )
+                    .await,
+                );
+            }
+        }
+        capacity_helpers::transact_index_units(
+            prepared.iter().zip(&images).map(|(op, (old, new))| {
+                (op.table_name(), op.key_info(), old.as_ref(), new.as_ref())
+            }),
+            &allocating,
+        )
+    };
     let consumed_capacity = capacity_helpers::transact_write_capacity(
         input.return_consumed_capacity,
         per_table_wcu.ordered().into_iter().map(|(t, cu)| {
-            let (g, l) = per_table_indexes.remove(t).unwrap_or_default();
-            (t, cu, g, l)
+            let (g, l, v) = per_table_indexes.remove(t).unwrap_or_default();
+            (t, cu, g, l, v)
         }),
     );
 
-    // Collect ItemCollectionMetrics per table for write operations. When SIZE
-    // was requested the member is present even with nothing to report (no
-    // table has a local secondary index): the service returns `{}` there
-    // (measured 2026-10-14), and omits the member only when it was not asked for.
-    let mut all_icm: HashMap<String, Vec<extenddb_core::types::ItemCollectionMetrics>> =
-        HashMap::new();
-    for p in &prepared {
-        if let Some(m) = p.item_collection_metric(input.return_item_collection_metrics) {
-            all_icm
-                .entry(p.table_name().to_owned())
-                .or_default()
-                .push(m);
-        }
-    }
+    // With SIZE, a request that is not a replay answers the map, and `{}` when no
+    // table has a local secondary index (measured 2026-10-14). The member is left
+    // out only when SIZE was not asked for.
     let item_collection_metrics = match input.return_item_collection_metrics {
         extenddb_core::types::ReturnItemCollectionMetrics::None => None,
         extenddb_core::types::ReturnItemCollectionMetrics::Size => Some(all_icm),
@@ -352,6 +388,14 @@ pub async fn handle_transact_write_items(
             ..Default::default()
         },
     })
+}
+
+/// Whether a replay leaves out a table: its catalog row is newer than the
+/// token, so it was deleted and created again since the first send. A table
+/// with the same time as the token is kept, and a token without a time
+/// leaves out no table.
+fn created_after_token(table_created: f64, token_created: Option<f64>) -> bool {
+    token_created.is_some_and(|token| table_created > token)
 }
 
 /// Validate the vector-valued and search-schema attributes of each prepared
@@ -736,4 +780,29 @@ async fn prepare_write_op(
     Err(DynamoDbError::ValidationException(
         "TransactWriteItem must contain exactly one operation".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::created_after_token;
+
+    #[test]
+    fn a_replay_leaves_out_only_a_table_created_after_the_token() {
+        let token = 1_794_436_420.760_211;
+        // (the table's time, the token's time, whether the replay leaves it out)
+        let rows = [
+            (token, Some(token), false),
+            (token + 0.001, Some(token), true),
+            (token - 0.001, Some(token), false),
+            (token, None, false),
+            (0.0, Some(token), false),
+        ];
+        for (table, token, left_out) in rows {
+            assert_eq!(
+                created_after_token(table, token),
+                left_out,
+                "table {table}, token {token:?}"
+            );
+        }
+    }
 }

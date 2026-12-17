@@ -21,7 +21,10 @@ use super::syntax_error::{is_operator_or_keyword, syntax_error};
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
+mod clause_count;
 mod no_hash_equality;
+
+pub use clause_count::key_condition_clause_count;
 
 /// Parsed key condition: partition key value expression(s) and optional sort key condition.
 ///
