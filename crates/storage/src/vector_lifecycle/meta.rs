@@ -71,7 +71,7 @@ pub struct VectorApplyContext {
     pub vector: VectorIndexMeta,
 }
 
-/// Whether an item belongs in a vector index.
+/// Whether an item has the attributes a vector index needs.
 ///
 /// It must carry the vector attribute, and the HASH attribute when the index
 /// declares one: without the latter the row could not be placed in a partition,
@@ -79,7 +79,7 @@ pub struct VectorApplyContext {
 /// every other partition. Not an error, exactly as a GSI silently omits an item
 /// missing its index key.
 ///
-/// [`in_vector_index`] makes this check. It reads only whether the two
+/// [`in_vector_index`] makes this check. It reads only whether these
 /// attributes are present, not their values. The engine's write charge calls
 /// it too.
 #[must_use]
