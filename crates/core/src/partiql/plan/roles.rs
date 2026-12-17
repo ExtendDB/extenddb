@@ -346,7 +346,12 @@ fn mirror(op: CompareOp) -> CompareOp {
 fn size_of_key<'a>(operands: &[&'a Operand], keys: KeyNames<'_>) -> Option<&'a str> {
     operands.iter().find_map(|op| match op {
         Operand::Function(name, args) if name == "size" => {
-            args.first().and_then(|arg| bare_key(arg, keys))
+            args.first().and_then(|arg| match arg {
+                // A path into a key names the key too (measured 2026-12-16:
+                // `size(sk.x) IN [1]` and `size(sk[0]) IN [1]`).
+                Operand::Path(path) if keys.is_key(&path.root) => Some(path.root.as_str()),
+                _ => None,
+            })
         }
         _ => None,
     })
