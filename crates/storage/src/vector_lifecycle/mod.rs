@@ -79,7 +79,7 @@ mod payload;
 pub use backfill::{
     BACKFILL_BATCH, BackfillOutcome, BackfillRow, BatchOutcome, classify_backfill_row,
 };
-pub use build::{VectorIndexBuild, complete_build, rebuild_index, run_backfill};
+pub use build::{VectorIndexBuild, allocation_phase, complete_build, rebuild_index, run_backfill};
 pub use meta::{VectorApplyContext, VectorIndexMeta, item_is_indexable, item_partition};
 pub use partition::{UNSCOPED_PARTITION, partition_value};
 pub use payload::projected_payload;

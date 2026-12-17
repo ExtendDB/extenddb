@@ -125,6 +125,7 @@ async fn a_request_that_lost_to_a_transaction_is_left_unprocessed() {
 fn vector_table(name: &str) -> TableKeyInfo {
     TableKeyInfo {
         vector_indexes: vec![VectorIndexKeyInfo {
+            active: true,
             index_name: "v".to_owned(),
             dimensions: 3,
             vector_attribute_name: "vec".to_owned(),

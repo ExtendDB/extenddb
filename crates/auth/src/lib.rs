@@ -5,12 +5,14 @@
 //!
 //! Defines the `AuthProvider` trait for pluggable auth backends. Ships with
 //! `BuiltinAuthProvider` (full `SigV4` verification over the signing-key
-//! cache of a local credential store) and the locked key store (`secmem`).
+//! cache of a local credential store), the locked key store (`secmem`) and
+//! the rule for a file that holds a secret (`secret_file`).
 
 pub mod cache_registry;
 pub mod credential_cache;
 pub mod policy;
 pub mod secmem;
+pub mod secret_file;
 pub mod sigv4;
 
 pub use cache_registry::{AuthCacheRegistry, AuthzCacheInvalidator, TableKeyInfoCacheInvalidator};
@@ -162,24 +164,7 @@ impl AuthProvider for BuiltinAuthProvider {
         // on the other operations. The body is not checked here, so these
         // operations read the parts by position whatever the body holds (see
         // docs/differences-from-dynamodb.md).
-        let by_position = headers
-            .get("x-amz-target")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
-            .is_some_and(|operation| {
-                matches!(
-                    operation,
-                    "PutItem"
-                        | "GetItem"
-                        | "DeleteItem"
-                        | "UpdateItem"
-                        | "Query"
-                        | "Scan"
-                        | "BatchGetItem"
-                        | "TransactGetItems"
-                        | "TransactWriteItems"
-                )
-            });
+        let by_position = sigv4::parse::reads_parts_by_position(headers);
         let parsed = sigv4::parse::parse_authorization(auth_header, by_position)?;
 
         // The service checks the request timestamp, then the credential

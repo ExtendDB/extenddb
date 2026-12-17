@@ -5,7 +5,7 @@
 //! [`CassandraStorageConfig`](crate::config::CassandraStorageConfig). The other sections are pinned by
 //! `extenddb-config`; `docs/configuration.md` is generated from the sample.
 
-use crate::config::CassandraStorageConfig;
+use crate::config::{CassandraStorageConfig, CassandraTlsConfig};
 use crate::sample_toml_support as support;
 
 #[test]
@@ -18,5 +18,16 @@ fn storage_cassandra_section_matches_the_struct() {
         &root,
         "storage.cassandra",
         &["contact_points", "username", "password"],
+    );
+    // Every key but `enabled` is an `Option<String>` shown as an example.
+    support::pin_with_default::<CassandraTlsConfig>(
+        &root,
+        "storage.cassandra.tls",
+        &[
+            "ca_path",
+            "server_name",
+            "client_cert_path",
+            "client_key_path",
+        ],
     );
 }

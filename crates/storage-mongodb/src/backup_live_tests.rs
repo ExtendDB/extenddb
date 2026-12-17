@@ -56,6 +56,9 @@ use crate::restore_engine::INSERT_MANY_DOCUMENTS;
 #[path = "backup_live_tests_control_chars.rs"]
 mod control_chars;
 
+#[path = "backup_live_tests_extjson_names.rs"]
+mod extjson_names;
+
 #[path = "backup_live_tests_side_by_side.rs"]
 mod side_by_side;
 
