@@ -17,8 +17,11 @@ use crate::vector_search_scan::ScanConnection;
 /// Rows of the first read by lower bound, at least.
 const FIRST_LIMIT_MIN: i64 = 64;
 /// Rows of a read by lower bound, at most. Each read after the first takes eight
-/// times the rows of the one before, up to this.
-const MAX_LIMIT: i64 = 65_536;
+/// times the rows of the one before, up to this. The server sorts this many rows of
+/// the read within the default `work_mem` of 4 MB, so no read writes temporary files:
+/// at 128 dimensions a read of 32,768 rows after a given row sorted on disk (2,592 kB),
+/// and one of 16,384 rows in memory (pgvector 0.8.7, PostgreSQL 16).
+const MAX_LIMIT: i64 = 16_384;
 /// Items read per statement while a condition is evaluated during the read.
 const ITEM_BATCH: usize = 1024;
 /// The stored norms inside which a [`Band`] holds.
@@ -188,7 +191,7 @@ impl Statement<'_> {
 /// kept, keeping only the rows whose item matches `filter`. The reads go on, each
 /// after the last row of the one before and at most [`MAX_LIMIT`] rows, until such a
 /// row or the end of the partition: a partition of `N` rows takes at most
-/// `5 + N / MAX_LIMIT` reads, and each row is read once.
+/// `4 + N / MAX_LIMIT` reads, and each row is read once.
 pub(crate) async fn band_rows(
     scan: &mut ScanConnection,
     statement: &Statement<'_>,
