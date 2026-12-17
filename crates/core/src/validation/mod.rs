@@ -275,8 +275,9 @@ pub fn validate_create_table(
 
 /// Validate the `CreateTable` input a restore builds from a recorded table.
 /// It applies the rules of [`validate_create_table`] except three. The
-/// projection limit of a vector index is skipped: 1.1.0's `CreateTable` and
-/// `UpdateTable` accepted a vector index over it. So is the rule that refuses
+/// projection limit of a vector index is skipped: `CreateTable` and
+/// `UpdateTable` of 1.2.0 and earlier releases accepted a vector index over
+/// it. So is the rule that refuses
 /// a key schema naming an attribute twice: 1.0.0's `CreateTable`
 /// accepted three such global secondary index rows and an UpdateTable index
 /// `Create` accepted them too, so the backup of such a table must restore.
