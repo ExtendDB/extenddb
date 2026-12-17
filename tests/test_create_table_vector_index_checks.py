@@ -4,12 +4,13 @@
 """CreateTable refusals for an empty ``VectorIndexes`` list, an unused
 attribute definition and the budget of 100 projected attributes, and their
 order beside the other CreateTable checks. UpdateTable refusals of an index
-Create over the budget, on a table whose vector index counts.
+Create over the budget, on a table whose vector index counts, and the
+refusals of a vector index Create that come ahead of the budget.
 
 Each row is a CreateTable or UpdateTable request that Amazon DynamoDB refused
 in us-east-1 on 17 Dec 2026, twice, with the same answer both times. No
-CreateTable row creates a table, and the UpdateTable rows go to one table of
-``AT_THE_BUDGET``, which keeps its indexes. The budget counts the
+CreateTable row creates a table, and the UpdateTable rows go to three tables
+at the budget, which keep their indexes. The budget counts the
 ``NonKeyAttributes`` of each global and local
 secondary index, and for each vector index that projects ``INCLUDE`` or
 ``KEYS_ONLY`` the names of its ``NonKeyAttributes``, its vector attribute
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import pytest
 
+from conftest import _is_real_dynamodb
 from search_vectors_wire import message, post_vector_table, signed_post, table_name, wait_active
 
 PREFIX = "One or more parameter values were invalid: "
@@ -519,28 +521,84 @@ AT_THE_BUDGET = body(
     GlobalSecondaryIndexes=[gsi(f"idx{i}", "gsi", inc(names(f"g{i}-", 20))) for i in range(4)],
     VectorIndexes=[vi("vectors-0", "emb0", proj=inc(names("v0-", 19)))],
 )
+# Two more tables at the budget: a PROVISIONED one with five GSIs of 20
+# names, and one with five vector indexes that count 20 each.
+PROVISIONED_AT_THE_BUDGET = {
+    **body(
+        [PK, ad("gsi")],
+        GlobalSecondaryIndexes=[
+            {**gsi(f"idx{i}", "gsi", inc(names(f"g{i}-", 20))), "ProvisionedThroughput": ONE}
+            for i in range(5)
+        ],
+    ),
+    "BillingMode": "PROVISIONED",
+    "ProvisionedThroughput": ONE,
+}
+FIVE_VECTORS_AT_THE_BUDGET = body([PK], VectorIndexes=five())
+SIXTH_VECTOR_INDEX = "Subscriber limit exceeded: Number of vector secondary indexes exceeds per-table limit of 5"
+REDEFINED = PREFIX + (
+    "Attributes cannot be redefined. Please check that your attribute has the same type as "
+    "previously defined. Existing schema: "
+)
+ON_EXTENDDB = not _is_real_dynamodb()
+VALIDATION = "ValidationException"
 UPDATE_ROWS = [
     (
         "gsi-create-over-the-budget",
+        "table_at_the_budget",
         {"AttributeDefinitions": [ad("gsi")], "GlobalSecondaryIndexUpdates": [{"Create": gsi("idx4", "gsi", inc(["g4-0"]))}]},
+        VALIDATION,
         budget(101),
     ),
-    ("keys-only-vector-create-over-the-budget", {"VectorIndexUpdates": [{"Create": vi("vectors-1", "emb1")}]},
-     budget(101)),
+    ("keys-only-vector-create-over-the-budget", "table_at_the_budget",
+     {"VectorIndexUpdates": [{"Create": vi("vectors-1", "emb1")}]}, VALIDATION, budget(101)),
     (
         "include-vector-create-over-the-budget",
+        "table_at_the_budget",
         {"VectorIndexUpdates": [{"Create": vi("vectors-1", "emb1", proj=inc(["v1-0"]))}]},
+        VALIDATION,
         budget(102),
+    ),
+    # A vector index Create over the budget that the table refuses for another
+    # reason gets that refusal.
+    ("billing-before-the-budget", "provisioned_at_the_budget",
+     {"VectorIndexUpdates": [{"Create": vi("vectors-0", "emb0")}]}, VALIDATION, BILLING),
+    ("sixth-vector-index-before-the-budget", "five_vectors_at_the_budget",
+     {"VectorIndexUpdates": [{"Create": vi("vectors-5", "emb5")}]}, "LimitExceededException", SIXTH_VECTOR_INDEX),
+    (
+        "other-dimensions-before-the-budget",
+        "table_at_the_budget",
+        {"VectorIndexUpdates": [{"Create": vi("vectors-1", "emb0", dims=8)}]},
+        VALIDATION,
+        REDEFINED + "VectorIndexSchema:[VectorAttribute: key{emb0:L:4}] New schema: "
+        "VectorIndexSchema:[VectorAttribute: key{emb0:L:8}]",
+    ),
+    (
+        "table-key-before-the-budget",
+        "table_at_the_budget",
+        {"VectorIndexUpdates": [{"Create": vi("vectors-1", "pk")}]},
+        VALIDATION,
+        REDEFINED + "Schema:[SchemaElement: key{pk:S:HASH}] New schema: "
+        "VectorIndexSchema:[VectorAttribute: key{pk:L:4}]",
+    ),
+    # ExtendDB words a taken index name otherwise (#2113).
+    (
+        "taken-name-before-the-budget",
+        "table_at_the_budget",
+        {"VectorIndexUpdates": [{"Create": vi("vectors-0", "emb1")}]},
+        VALIDATION,
+        (PREFIX + "Index already exists: vectors-0")
+        if ON_EXTENDDB
+        else "Attempting to create an index which already exists",
     ),
 ]
 
 
-@pytest.fixture(scope="module")
-def table_at_the_budget(dynamodb_client):
-    """A table of AT_THE_BUDGET, or a skip on a backend that refuses vector
-    indexes. The table is deleted afterwards."""
+def _table_at(spec: dict, dynamodb_client):
+    """A table of ``spec``, or a skip on a backend that refuses vector indexes.
+    The table is deleted afterwards."""
     name = table_name()
-    post_vector_table(name, AT_THE_BUDGET)
+    post_vector_table(name, spec)
     try:
         wait_active(name)
         yield name
@@ -552,8 +610,27 @@ def table_at_the_budget(dynamodb_client):
             pass
 
 
-@pytest.mark.parametrize(("members", "expected"), [r[1:] for r in UPDATE_ROWS], ids=[r[0] for r in UPDATE_ROWS])
-def test_update_table_gets_the_answer_dynamodb_gives(table_at_the_budget, members, expected):
-    resp = signed_post("UpdateTable", {"TableName": table_at_the_budget, **members})
+@pytest.fixture(scope="module")
+def table_at_the_budget(dynamodb_client):
+    yield from _table_at(AT_THE_BUDGET, dynamodb_client)
+
+
+@pytest.fixture(scope="module")
+def five_vectors_at_the_budget(dynamodb_client):
+    yield from _table_at(FIVE_VECTORS_AT_THE_BUDGET, dynamodb_client)
+
+
+@pytest.fixture(scope="module")
+def provisioned_at_the_budget(table_at_the_budget, dynamodb_client):
+    """Skipped where ``table_at_the_budget`` is, since the row creates a
+    vector index."""
+    yield from _table_at(PROVISIONED_AT_THE_BUDGET, dynamodb_client)
+
+
+@pytest.mark.parametrize(
+    ("table", "members", "code", "expected"), [r[1:] for r in UPDATE_ROWS], ids=[r[0] for r in UPDATE_ROWS]
+)
+def test_update_table_gets_the_answer_dynamodb_gives(request, table, members, code, expected):
+    resp = signed_post("UpdateTable", {"TableName": request.getfixturevalue(table), **members})
     answer = (resp.status_code, resp.json().get("__type", "").rsplit("#", 1)[-1], message(resp))
-    assert answer == (400, "ValidationException", expected), resp.text
+    assert answer == (400, code, expected), resp.text

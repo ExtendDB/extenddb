@@ -280,10 +280,16 @@ pub async fn handle_update_table(
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
         index_limit?;
-        if projects_attributes {
-            extenddb_core::validation::validate_projected_attribute_total(
+        if projects_attributes
+            && let Err(budget) = extenddb_core::validation::validate_projected_attribute_total(
                 crate::index_budget::projected_after_index_updates(&existing, &input),
-            )?;
+            )
+        {
+            // A vector index Create that the store refuses gets the store's
+            // answer, not the budget (measured 2026-12-17).
+            crate::index_budget::vector_create_refusal(&input, &existing)
+                .map_err(|e| update_table_err_to_dynamo(e, &input.table_name))?;
+            return Err(budget);
         }
         if bare_update {
             let pay_per_request = crate::gsi_updates::pay_per_request_after(
