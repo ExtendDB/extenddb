@@ -306,16 +306,35 @@ pub async fn handle_transact_write_items(
         );
     }
     debug_assert!(images_match, "one image pair per member");
-    let mut per_table_indexes =
-        if !images_match
-            || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
-        {
-            HashMap::new()
-        } else {
-            capacity_helpers::transact_index_units(prepared.iter().zip(&images).map(
-                |(op, (old, new))| (op.table_name(), op.key_info(), old.as_ref(), new.as_ref()),
-            ))
-        };
+    let mut per_table_indexes = if !images_match
+        || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
+    {
+        HashMap::new()
+    } else {
+        // The vector indexes that allocate resources, read once for each
+        // table: a member's write charges them nothing.
+        let mut allocating = HashMap::new();
+        for op in &prepared {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                allocating.entry(op.table_name())
+            {
+                entry.insert(
+                    crate::index_helpers::allocating_vector_indexes(
+                        ctx,
+                        op.key_info(),
+                        input.return_consumed_capacity,
+                    )
+                    .await,
+                );
+            }
+        }
+        capacity_helpers::transact_index_units(
+            prepared.iter().zip(&images).map(|(op, (old, new))| {
+                (op.table_name(), op.key_info(), old.as_ref(), new.as_ref())
+            }),
+            &allocating,
+        )
+    };
     let consumed_capacity = capacity_helpers::transact_write_capacity(
         input.return_consumed_capacity,
         per_table_wcu.ordered().into_iter().map(|(t, cu)| {

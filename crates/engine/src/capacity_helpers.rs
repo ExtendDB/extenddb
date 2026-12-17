@@ -425,7 +425,8 @@ pub type IndexUnits = std::collections::HashMap<String, f64>;
 
 /// Sum the index writes of a transaction's members per table: the units of
 /// each global and local index, and the bytes of each vector index
-/// ([`vector_write_charges`]).
+/// ([`vector_write_charges`]). `allocating` names, per table, the vector
+/// indexes that allocate resources, which are charged nothing.
 ///
 /// Each member is `(table name, table metadata, old image, new image)`; a
 /// member that wrote nothing (a `ConditionCheck`, a `Delete` of a missing item)
@@ -440,6 +441,7 @@ pub fn transact_index_units<'a>(
             Option<&'a Item>,
         ),
     >,
+    allocating: &std::collections::HashMap<&str, Vec<String>>,
 ) -> std::collections::HashMap<&'a str, (IndexUnits, IndexUnits, IndexUnits)> {
     let mut per_table: std::collections::HashMap<&str, (IndexUnits, IndexUnits, IndexUnits)> =
         std::collections::HashMap::new();
@@ -452,7 +454,8 @@ pub fn transact_index_units<'a>(
         for (name, cu) in lsi {
             *local.entry(name).or_default() += cu;
         }
-        for (name, bytes) in vector_write_charges(old, new, key_info) {
+        let allocating = allocating.get(table).map(Vec::as_slice).unwrap_or_default();
+        for (name, bytes) in vector_write_charges(old, new, key_info, allocating) {
             *vector.entry(name).or_default() += bytes;
         }
     }
@@ -620,12 +623,15 @@ mod tests {
                 ("t2", &t2, Some(&new), None),       // leaves gsi: 1
             ]
             .into_iter(),
+            &std::collections::HashMap::new(),
         );
         assert_eq!(units["t1"].0["gsi"], 4.0);
         assert_eq!(units["t1"].1["lsi"], 2.0);
         assert_eq!(units["t2"].0["gsi"], 1.0);
         assert!(units["t2"].1.is_empty());
-        assert!(transact_index_units(std::iter::empty()).is_empty());
+        assert!(
+            transact_index_units(std::iter::empty(), &std::collections::HashMap::new()).is_empty()
+        );
     }
 
     /// An Update that leaves the index key and the projected entry alone is
@@ -634,19 +640,24 @@ mod tests {
     fn a_transaction_member_that_leaves_its_index_entry_alone_costs_nothing() {
         let t = indexed_table("t");
         let same = item("a", Some("k"));
-        let units = transact_index_units([("t", &t, Some(&same), Some(&same))].into_iter());
+        let units = transact_index_units(
+            [("t", &t, Some(&same), Some(&same))].into_iter(),
+            &std::collections::HashMap::new(),
+        );
         assert!(units["t"].0.is_empty() && units["t"].1.is_empty() && units["t"].2.is_empty());
     }
 
     /// A transaction's vector index bytes are its members' charges summed per
     /// table and index, measured in us-east-1 on 2026-12-17: a `Put` of a new
     /// item and an `Update` of the vector of another, both in the index,
-    /// report 2048, and a `ConditionCheck` adds nothing.
+    /// report 2048, and a `ConditionCheck` adds nothing. An index that
+    /// allocates resources is charged nothing.
     #[test]
     fn a_transaction_sums_vector_bytes_per_index() {
         let mut t = indexed_table("t");
         t.vector_indexes
             .push(extenddb_core::types::VectorIndexKeyInfo {
+                active: true,
                 index_name: "vix".to_owned(),
                 dimensions: 3,
                 vector_attribute_name: "embedding".to_owned(),
@@ -664,15 +675,16 @@ mod tests {
         };
         let put = with_vector("p", "1");
         let (old, new) = (with_vector("u", "1"), with_vector("u", "0"));
-        let units = transact_index_units(
-            [
-                ("t", &t, None, Some(&put)),
-                ("t", &t, Some(&old), Some(&new)),
-                ("t", &t, None, None), // ConditionCheck
-            ]
-            .into_iter(),
-        );
+        let members = [
+            ("t", &t, None, Some(&put)),
+            ("t", &t, Some(&old), Some(&new)),
+            ("t", &t, None, None), // ConditionCheck
+        ];
+        let units = transact_index_units(members.into_iter(), &std::collections::HashMap::new());
         assert_eq!(units["t"].2, IndexUnits::from([("vix".to_owned(), 2048.0)]));
+        let allocating = std::collections::HashMap::from([("t", vec!["vix".to_owned()])]);
+        let units = transact_index_units(members.into_iter(), &allocating);
+        assert!(units["t"].2.is_empty());
     }
 
     fn keys_only() -> Projection {
