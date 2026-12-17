@@ -468,7 +468,7 @@ fn an_edited_token_is_invalid_and_an_earlier_releases_token_is_expired() {
         // base64 of the same length that fails only the checksum.
         (
             "a byte of the third segment changed",
-            flip_last_random_byte(third),
+            format!("{stream}|1|{}", flip_last_random_byte(third)),
             "Invalid",
         ),
         ("four segments", format!("{token}|x"), "Invalid"),
