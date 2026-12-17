@@ -339,12 +339,12 @@ async fn band_rows(
                     break 'read;
                 }
                 if filter.is_some() {
-                    let matches = matched.get(rid).copied().ok_or_else(|| {
+                    let passes = matched.get(rid).copied().ok_or_else(|| {
                         StorageError::Internal(format!(
                             "vector row {rid} vanished inside one snapshot"
                         ))
                     })?;
-                    if !matches {
+                    if !passes {
                         continue;
                     }
                 }
