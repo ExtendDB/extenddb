@@ -89,6 +89,7 @@ fn table_order<T>(items: Vec<T>, key: impl Fn(&T) -> &str, mut buckets: usize) -
 
 /// `size / 0.75` rounded up, in whole numbers, then the next power of two:
 /// the buckets of a table sized up front for `size` keys.
+#[must_use]
 pub fn presized_buckets(size: usize) -> usize {
     (size * 4).div_ceil(3).next_power_of_two()
 }
