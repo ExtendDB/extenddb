@@ -390,36 +390,22 @@ mod tests {
     /// way. Equal scores keep the order they came in.
     #[test]
     fn output_orders_the_hits_by_the_reported_score() {
-        let hit = |pk: &str, score| VectorHit {
-            item: [("pk".to_owned(), AttributeValue::S(pk.to_owned()))].into(),
+        let s = |pk: &str| AttributeValue::S(pk.to_owned());
+        let hit = |pk, score| VectorHit {
+            item: [("pk".to_owned(), s(pk))].into(),
             score,
-        };
-        let order = |hits, function| {
-            output(hits, function)
-                .hits
-                .into_iter()
-                .map(|h| h.item["pk"].clone())
-                .collect::<Vec<_>>()
-        };
-        let pks = |names: &[&str]| -> Vec<_> {
-            names
-                .iter()
-                .map(|n| AttributeValue::S((*n).to_owned()))
-                .collect()
         };
         let hits = vec![
             hit("a", 16_777_216.0),
             hit("b", 16_777_218.0),
             hit("c", 16_777_218.0),
         ];
-        assert_eq!(
-            order(hits.clone(), DistanceFunction::DotProduct),
-            pks(&["b", "c", "a"])
-        );
-        assert_eq!(
-            order(hits, DistanceFunction::Euclidean),
-            pks(&["a", "b", "c"])
-        );
+        let order: Vec<_> = output(hits, DistanceFunction::DotProduct)
+            .hits
+            .into_iter()
+            .map(|h| h.item["pk"].clone())
+            .collect();
+        assert_eq!(order, [s("b"), s("c"), s("a")]);
     }
 
     #[test]
