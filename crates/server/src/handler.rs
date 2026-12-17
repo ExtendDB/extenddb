@@ -502,16 +502,25 @@ async fn serve_request(
 
     // The body is parsed now, on a thread whose stack
     // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let mut input: Value = match crate::request_parse::parse_request_value(body, depth) {
-        Ok(input) => input,
-        Err(error) => {
-            return Err(Refused {
-                error,
-                account_id: Some(account_id.to_string()),
-                table_name: None,
-            });
-        }
-    };
+    // A PartiQL request's parameters are read with their integer tokens marked
+    // (see `mark_integer_tokens`).
+    let marked = matches!(
+        operation,
+        "ExecuteStatement" | "BatchExecuteStatement" | "ExecuteTransaction"
+    )
+    .then(|| crate::request_parse::mark_integer_tokens(body))
+    .flatten();
+    let mut input: Value =
+        match crate::request_parse::parse_request_value(marked.as_deref().unwrap_or(body), depth) {
+            Ok(input) => input,
+            Err(error) => {
+                return Err(Refused {
+                    error,
+                    account_id: Some(account_id.to_string()),
+                    table_name: None,
+                });
+            }
+        };
     if operation == "ExecuteStatement" {
         crate::request_parse::mark_integer_members(body, &mut input);
     }

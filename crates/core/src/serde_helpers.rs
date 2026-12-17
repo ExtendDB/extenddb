@@ -255,9 +255,96 @@ where
 /// model cannot read: a value that is not a JSON object, or a member with a
 /// payload of the wrong JSON type.
 pub fn check_parameter_types(parameters: &[Value]) -> Result<(), String> {
-    parameters
-        .iter()
-        .try_for_each(|parameter| check_types(parameter, decode_padded_base64))
+    parameters.iter().try_for_each(|parameter| {
+        type_fault(parameter, decode_padded_base64).map_err(TypeFault::service_text)
+    })
+}
+
+/// The service's text for a value the model cannot read: it picks the text
+/// from the JSON token it found and the type the member takes (measured
+/// 2026-12-10, us-east-1, in all three PartiQL operations).
+const NOT_EXPECTED: &str = "Start of structure or map found where not expected";
+const UNEXPECTED_FIELD: &str = "Unexpected field type";
+const UNEXPECTED_VALUE: &str = "Unexpected value type in payload";
+const UNEXPECTED_TOKEN: &str = "Unexpected token received from parser";
+/// What the service says of a `B` value or a `BS` member that is a number or
+/// a boolean (a decimal there is not measured).
+const BYTES_FAULT: &str = "only base-64-encoded strings are convertible to bytes";
+
+/// The type a member of an attribute value takes.
+#[derive(Clone, Copy)]
+enum Takes {
+    Text,
+    Boolean,
+    Bytes,
+    Set,
+    List,
+    Map,
+}
+
+/// The fault of a value: the refusal of the decoder of a `B` text or `BS`
+/// member, or a payload of the wrong JSON type with the service's text for
+/// it and the classic one. A type text of the service can be empty, as a
+/// base64 refusal with no message is, so the classic paths, which tell the
+/// two apart by text, keep the classic text.
+enum TypeFault {
+    Base64(String),
+    Type { service: String, classic: String },
+}
+
+impl TypeFault {
+    fn service_text(self) -> String {
+        match self {
+            Self::Base64(text) | Self::Type { service: text, .. } => text,
+        }
+    }
+
+    fn classic_text(self) -> String {
+        match self {
+            Self::Base64(text) | Self::Type { classic: text, .. } => text,
+        }
+    }
+}
+
+/// The service's text for the JSON token `found`, which a member that takes
+/// `takes` does not accept. An accepted token never gets here.
+fn wrong_token(takes: Takes, found: &Value) -> String {
+    let name = match found {
+        // The server reads the integer tokens that `serde_json` would parse as `f64` (above
+        // u64::MAX, below i64::MIN, `-0`) as integers in a PartiQL request, so `is_f64` is
+        // `is_decimal_token` of the token as written (see `mark_integer_tokens`).
+        Value::Number(n) if n.is_f64() => "DECIMAL_VALUE",
+        Value::Number(_) => "NUMBER_VALUE",
+        Value::Bool(true) => "TRUE_VALUE",
+        Value::Bool(false) => "FALSE_VALUE",
+        Value::Array(_) => return String::new(),
+        Value::Object(_) => return NOT_EXPECTED.to_owned(),
+        _ => "",
+    };
+    match (takes, found) {
+        (Takes::Text, _) => format!("{name} cannot be converted to String"),
+        (Takes::Boolean, Value::String(_)) => UNEXPECTED_TOKEN.to_owned(),
+        (Takes::Boolean, _) => format!("{name} cannot be converted to Boolean"),
+        (Takes::Bytes, _) => BYTES_FAULT.to_owned(),
+        (Takes::Set | Takes::List | Takes::Map, _) => UNEXPECTED_FIELD.to_owned(),
+    }
+}
+
+/// The text for a parameter, an `L` element or an `M` value that is not an
+/// object. A null is refused as the deserializer refuses it, after the
+/// classic prefix (not measured, #1432).
+fn not_an_object(value: &Value) -> String {
+    match value {
+        Value::Array(_) => String::new(),
+        Value::Null => format!(
+            "{NOT_EXPECTED}: {}",
+            AttributeValue::deserialize(value).err().map_or_else(
+                || "an attribute value must be a JSON object".to_owned(),
+                |e| e.to_string(),
+            )
+        ),
+        _ => UNEXPECTED_VALUE.to_owned(),
+    }
 }
 
 /// [`check_parameter_types`] of one wire attribute value, with `decode` for
@@ -271,49 +358,77 @@ pub fn check_parameter_types(parameters: &[Value]) -> Result<(), String> {
 /// # Errors
 ///
 /// The refusal of `decode`, or the description of the first payload of the
-/// wrong JSON type.
+/// wrong JSON type, in the attribute value deserializer's words.
 pub fn check_types(
     value: &Value,
     decode: fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
+    type_fault(value, decode).map_err(TypeFault::classic_text)
+}
+
+/// [`check_types`] with both texts of a type fault.
+fn type_fault(value: &Value, decode: fn(&str) -> Result<Vec<u8>, String>) -> Result<(), TypeFault> {
     let Value::Object(members) = value else {
-        return Err(AttributeValue::deserialize(value).err().map_or_else(
-            || "an attribute value must be a JSON object".to_owned(),
-            |e| e.to_string(),
-        ));
+        return Err(TypeFault::Type {
+            service: not_an_object(value),
+            classic: AttributeValue::deserialize(value).err().map_or_else(
+                || "an attribute value must be a JSON object".to_owned(),
+                |e| e.to_string(),
+            ),
+        });
+    };
+    let wrong = |takes, found: &Value, classic: String| TypeFault::Type {
+        service: wrong_token(takes, found),
+        classic,
     };
     for (tag, payload) in typed_members(members) {
         match (tag, payload) {
             ("S" | "N", Value::String(_)) | ("NULL" | "BOOL", Value::Bool(_)) => {}
-            ("B", Value::String(text)) => drop(decode(text)?),
+            ("S" | "N", found) => return Err(wrong(Takes::Text, found, wrong_payload(tag))),
+            ("NULL" | "BOOL", found) => {
+                return Err(wrong(Takes::Boolean, found, wrong_payload(tag)));
+            }
+            ("B", Value::String(text)) => drop(decode(text).map_err(TypeFault::Base64)?),
+            ("B", found) => return Err(wrong(Takes::Bytes, found, wrong_payload(tag))),
             ("SS" | "NS", Value::Array(items)) => {
-                if items
+                if let Some(item) = items
                     .iter()
-                    .any(|item| !item.is_string() && !item.is_null())
+                    .find(|item| !item.is_string() && !item.is_null())
                 {
-                    return Err(format!("{tag} member must be a string"));
+                    return Err(wrong(
+                        Takes::Text,
+                        item,
+                        format!("{tag} member must be a string"),
+                    ));
                 }
             }
             ("BS", Value::Array(items)) => {
                 for item in items {
                     match item {
-                        Value::String(text) => drop(decode(text)?),
+                        Value::String(text) => drop(decode(text).map_err(TypeFault::Base64)?),
                         Value::Null => {}
-                        _ => return Err("BS member must be a base64 string".to_owned()),
+                        _ => {
+                            let classic = "BS member must be a base64 string".to_owned();
+                            return Err(wrong(Takes::Bytes, item, classic));
+                        }
                     }
                 }
             }
             ("M", Value::Object(entries)) => {
                 for member in entries.values().filter(|member| !member.is_null()) {
-                    check_types(member, decode)?;
+                    type_fault(member, decode)?;
                 }
             }
             ("L", Value::Array(items)) => {
                 for item in items.iter().filter(|item| !item.is_null()) {
-                    check_types(item, decode)?;
+                    type_fault(item, decode)?;
                 }
             }
-            (tag, _) => return Err(wrong_payload(tag)),
+            ("SS" | "NS" | "BS", found) => {
+                return Err(wrong(Takes::Set, found, wrong_payload(tag)));
+            }
+            ("L", found) => return Err(wrong(Takes::List, found, wrong_payload(tag))),
+            (_, found) => return Err(wrong(Takes::Map, found, wrong_payload(tag))),
         }
     }
     Ok(())
