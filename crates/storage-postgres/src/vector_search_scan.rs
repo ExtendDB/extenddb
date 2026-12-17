@@ -1,11 +1,10 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The connection a filtered vector search reads through.
+//! The connection a vector search reads through.
 //!
-//! The search runs several statements, and they have to agree on which rows
-//! exist and in which order, so they share one `REPEATABLE READ READ ONLY`
-//! transaction and therefore one snapshot. A read-only transaction at that
+//! The search reads every candidate row of a partition in one statement, inside
+//! one `REPEATABLE READ READ ONLY` transaction. A read-only transaction at that
 //! level never fails to serialize.
 //!
 //! A connection that leaves this type normally has committed. Every other

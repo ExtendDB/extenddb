@@ -3,14 +3,13 @@
 
 //! `SearchVectors` for the PostgreSQL backend: exact nearest-neighbour scan.
 //!
-//! The whole search is one query. Distance, partition scoping, inline filters,
-//! ordering and the row limit all evaluate in the server, so the wire carries the
-//! `top_k` hits rather than every candidate row. A search with a condition that
-//! this process evaluates reads the ordering in bounded pages instead, as
-//! `vector_search_filtered` describes. Scoring in the server is the reason the embedding
-//! is stored in pgvector's own column type: the SQLite backend has to stream every
-//! row of a partition and compute distances in process, which is the cost
-//! ADR-0004 accepted for a backend that cannot load an extension.
+//! One statement reads every candidate row of the partition, with the partition
+//! scope and the inline equality filters evaluated in the server, ordered by
+//! pgvector's distance and then the base key. This process scores each row with the
+//! shared scorer, evaluates a condition on the decoded item, and keeps the best
+//! `top_k`, as the SQLite backend does: pgvector's operators do not give the service's
+//! single-precision scores, and a cut by pgvector's value can leave out a row that
+//! scores better than one it keeps (issue #2366).
 //!
 //! Exact scan only, per ADR-0004 and the port plan. An approximate index is a
 //! later `CREATE INDEX ... USING hnsw` against this same column, with no table
@@ -19,23 +18,26 @@
 use extenddb_core::types::{AttributeValue, DistanceFunction};
 use extenddb_storage::error::StorageError;
 use extenddb_storage::vector_lifecycle::partition_value;
-use extenddb_storage::vector_score;
+use extenddb_storage::vector_score::{self, TopK};
 use extenddb_storage::{
     BoxedFuture, VectorHit, VectorSearch, VectorSearchEngine, VectorSearchOutput,
     VectorSearchResult,
 };
+use futures::TryStreamExt;
 use pgvector::Vector;
 
 use crate::PostgresEngine;
 use crate::catalog_json::from_catalog_json;
 use crate::data::vector_table_name;
+use crate::vector_search_scan::ScanConnection;
 
 /// The SQL scoring expression for one distance function.
 ///
 /// Every metric is ordered **ascending**, which is what lets one `ORDER BY` serve
 /// all three: pgvector's `<#>` returns the negated inner product, so the most
 /// similar row has the smallest value under each operator. The value only orders
-/// the rows: the score a hit reports is computed by [`hit`].
+/// the rows, which fixes the order of equal scores: each row is scored again in this
+/// process.
 ///
 /// `$1` is the query vector and `${norm_param}` the caller's precomputed norm, bound
 /// rather than interpolated: a norm formatted into the statement can render as `inf`
@@ -61,9 +63,9 @@ use crate::data::vector_table_name;
 /// A NaN orders unpredictably, so the cosine expression filters it. `1e308` bounds an
 /// overflowed distance at the end it overflows towards, so the farthest row stays
 /// farthest and the most similar stays most similar. Neither value reaches a client:
-/// [`hit`] scores each returned row again, and [`output`] orders the hits by that
-/// score. The order of the rows that make the `top_k` cut is recorded in
-/// `docs/differences-from-dynamodb.md`.
+/// each row is scored again and the best `top_k` are kept by that score. The SQL value
+/// decides only the order of equal scores, which `docs/differences-from-dynamodb.md`
+/// records.
 fn score_expression(function: DistanceFunction, norm_param: usize) -> String {
     match function {
         // The CASE is a conformance requirement, not a nicety. pgvector's cosine
@@ -128,18 +130,16 @@ fn map_search_error(e: sqlx::Error, index_name: &str) -> StorageError {
 
 /// One hit: the stored item with its vector attribute, and its score.
 ///
-/// The score is computed from the returned embedding by the scorer the `SQLite`
-/// backend uses, in the single-precision arithmetic of the service, rather than
-/// taken from the SQL value. pgvector 0.8.7 returns cosine and Euclidean results that
-/// differ from the service's in the last places, and an infinity where the service
-/// answers `f32::MAX` (issue #1952). The SQL value still orders the rows and makes the
-/// `top_k` cut.
+/// The score is computed from the stored embedding by the scorer the `SQLite` backend
+/// uses, in the single-precision arithmetic of the service, rather than taken from the
+/// SQL value. pgvector 0.8.7 returns cosine and Euclidean results that differ from the
+/// service's in the last places, and an infinity where the service answers
+/// `f32::MAX` (issue #1952).
 fn hit(
     mut item: extenddb_core::types::Item,
     vector_attribute_name: &str,
     embedding: &Vector,
-    function: DistanceFunction,
-    query: &[f32],
+    score: f64,
 ) -> VectorHit {
     // Reinstated from the stored f32s rather than from a second copy in the
     // payload, so what comes back is the narrowed value that was actually
@@ -149,35 +149,14 @@ fn hit(
         vector_attribute_name.to_owned(),
         extenddb_core::validation::vector_item::vector_attribute(embedding.as_slice()),
     );
-    VectorHit {
-        item,
-        score: vector_score::score(function, query, embedding.as_slice()),
-    }
+    VectorHit { item, score }
 }
 
-/// The hits ordered by their reported scores, most similar first.
-///
-/// The SQL value and the reported score can order two hits differently by a unit
-/// in the last place. A stable sort keeps the SQL order for equal scores, so tied
-/// hits come in the order of pgvector's values, and the base key orders only hits
-/// whose pgvector values are equal too. shortcut: the `top_k` cut still follows the
-/// SQL order, so an answer can leave out a row that scores better than one it
-/// returns; scoring every candidate in Rust would close it at the cost of the
-/// in-server scan.
-fn output(mut hits: Vec<VectorHit>, function: DistanceFunction) -> VectorSearchOutput {
-    hits.sort_by(|a, b| {
-        if function.ranks_before(a.score, b.score) {
-            std::cmp::Ordering::Less
-        } else if function.ranks_before(b.score, a.score) {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Equal
-        }
-    });
-    VectorSearchOutput {
-        hits,
-        distance_function: function,
-    }
+/// A kept row's stored item: decoded when a condition read it, else as stored, so an
+/// unfiltered search decodes only the items it returns.
+enum Stored {
+    Item(extenddb_core::types::Item),
+    Json(serde_json::Value),
 }
 
 impl VectorSearchEngine for PostgresEngine {
@@ -303,51 +282,25 @@ impl VectorSearchEngine for PostgresEngine {
                 })
                 .collect::<Result<Vec<_>, StorageError>>()?;
 
+            // Every candidate is scored here and the best `top_k` are kept, so an answer
+            // never leaves out a candidate that scores better than a hit it holds. The
+            // SQL value orders the rows only to fix the order of equal scores: pgvector's
+            // value, then the base key. A condition is evaluated here, on the decoded
+            // item, with the semantics FilterExpression uses; translating it to SQL would
+            // give a second implementation of them. The statement runs in one read-only
+            // transaction, and dropping the search cancels it in the server.
             let score = score_expression(function, 4);
-            if let Some(condition) = &item_filter {
-                let statement = crate::vector_search_filtered::ScanStatement {
-                    score,
-                    from: format!("FROM {vec_table} WHERE part = $2{predicates}"),
-                    key_columns,
-                    vec_table,
-                    vector: Vector::from(query_vector),
-                    partition: partition.into_bytes(),
-                    norm: query_norm,
-                    filters,
-                };
-                let rows = crate::vector_search_filtered::fetch_matching(
-                    &statement,
-                    &self.data_pool,
-                    condition.as_ref(),
-                    top_k,
-                    &|e| map_search_error(e, &index_name),
-                )
-                .await?;
-                let hits = rows
-                    .into_iter()
-                    .map(|(_, embedding, item)| {
-                        hit(
-                            item,
-                            &vector_attribute_name,
-                            &embedding,
-                            function,
-                            &search_vector,
-                        )
-                    })
-                    .collect();
-                return Ok(output(hits, function));
-            }
-
             let sql = format!(
-                "SELECT {score} AS score, embedding, item_data \
-                 FROM {vec_table} WHERE part = $2{predicates} \
-                 ORDER BY score ASC, {tie_break} LIMIT $3"
+                "SELECT embedding, item_data FROM {vec_table} WHERE part = $2{predicates} \
+                 ORDER BY {score} ASC, {tie_break}"
             );
 
             // Bound as a typed vector rather than a text literal, so the value that
-            // reaches the server is the same f32 sequence the engine validated.
+            // reaches the server is the same f32 sequence the engine validated. `$3`,
+            // the limit, is bound and not read, so the parameters keep the numbering
+            // above.
             let mut query =
-                sqlx::query_as::<_, (f64, Vector, serde_json::Value)>(sqlx::AssertSqlSafe(sql))
+                sqlx::query_as::<_, (Vector, serde_json::Value)>(sqlx::AssertSqlSafe(sql))
                     .bind(Vector::from(query_vector))
                     // Bytes, matching the BYTEA column: the unscoped sentinel contains
                     // a NUL, so a text comparison would not even be storable.
@@ -358,25 +311,45 @@ impl VectorSearchEngine for PostgresEngine {
                 query = query.bind(name).bind(value_json);
             }
 
-            let rows = query
-                .fetch_all(&self.data_pool)
+            let map_sql = |e: sqlx::Error| map_search_error(e, &index_name);
+            let mut top = TopK::new(usize::try_from(top_k.max(0)).unwrap_or(0), function);
+            let mut scan = ScanConnection::begin(&self.data_pool)
                 .await
-                .map_err(|e| map_search_error(e, &index_name))?;
-
-            let mut hits = Vec::with_capacity(rows.len());
-            for (_, embedding, item_json) in rows {
-                let item: extenddb_core::types::Item = crate::data::json_to_item(item_json)
-                    .map_err(|e| StorageError::Internal(format!("stored item: {e}")))?;
-                hits.push(hit(
-                    item,
-                    &vector_attribute_name,
-                    &embedding,
-                    function,
-                    &search_vector,
-                ));
+                .map_err(map_sql)?;
+            {
+                let mut rows = query.fetch(scan.connection());
+                while let Some((embedding, stored)) = rows.try_next().await.map_err(map_sql)? {
+                    let stored = match &item_filter {
+                        Some(condition) => {
+                            // The condition reads the item as the client wrote it, so
+                            // the stored strings are decoded first.
+                            let item = crate::data::json_to_item(stored)?;
+                            if !condition.matches(&item)? {
+                                continue;
+                            }
+                            Stored::Item(item)
+                        }
+                        None => Stored::Json(stored),
+                    };
+                    let score = vector_score::score(function, &search_vector, embedding.as_slice());
+                    top.offer(score, (embedding, stored));
+                }
             }
+            scan.commit().await.map_err(map_sql)?;
 
-            Ok(output(hits, function))
+            let mut hits = Vec::new();
+            for (score, (embedding, stored)) in top.into_hits() {
+                let item = match stored {
+                    Stored::Item(item) => item,
+                    Stored::Json(json) => crate::data::json_to_item(json)
+                        .map_err(|e| StorageError::Internal(format!("stored item: {e}")))?,
+                };
+                hits.push(hit(item, &vector_attribute_name, &embedding, score));
+            }
+            Ok(VectorSearchOutput {
+                hits,
+                distance_function: function,
+            })
         })
     }
 }
@@ -384,29 +357,6 @@ impl VectorSearchEngine for PostgresEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// pgvector's own values order `a` before `b` under the dot product at 3
-    /// dimensions near `16777216`, where the reported scores order them the other
-    /// way. Equal scores keep the order they came in.
-    #[test]
-    fn output_orders_the_hits_by_the_reported_score() {
-        let s = |pk: &str| AttributeValue::S(pk.to_owned());
-        let hit = |pk, score| VectorHit {
-            item: [("pk".to_owned(), s(pk))].into(),
-            score,
-        };
-        let hits = vec![
-            hit("a", 16_777_216.0),
-            hit("b", 16_777_218.0),
-            hit("c", 16_777_218.0),
-        ];
-        let order: Vec<_> = output(hits, DistanceFunction::DotProduct)
-            .hits
-            .into_iter()
-            .map(|h| h.item["pk"].clone())
-            .collect();
-        assert_eq!(order, [s("b"), s("c"), s("a")]);
-    }
 
     #[test]
     fn cosine_guards_a_zero_norm_on_either_side() {
