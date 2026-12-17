@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The bound read of a PostgreSQL `SearchVectors`: the rows of a partition that a
+//! The bound read of `SearchVectors` on `PostgreSQL`: the rows of a partition that a
 //! [`Band`] around pgvector's value cannot rule out, read by the band's lower bound
 //! with a `LIMIT`.
 
@@ -21,7 +21,7 @@ const FIRST_LIMIT_MIN: i64 = 64;
 /// times the rows of the one before, up to this. The server sorts this many rows of
 /// the read within the default `work_mem` of 4 MB, so no read writes temporary files:
 /// at 128 dimensions a read of 32,768 rows after a given row sorted on disk (2,592 kB),
-/// and one of 16,384 rows in memory (pgvector 0.8.7, PostgreSQL 16).
+/// and one of 16,384 rows in memory (pgvector 0.8.7, `PostgreSQL` 16).
 const MAX_LIMIT: i64 = 16_384;
 /// Items read per statement while a condition is evaluated during the read.
 const ITEM_BATCH: usize = 1024;
@@ -209,6 +209,7 @@ impl Statement<'_> {
 /// rows are kept, so a row it rules out scores worse than `k` kept rows in any order.
 /// A search takes at most five statements by lower bound, reads each row once, and
 /// keeps in memory the addresses of the rows it keeps.
+#[allow(clippy::too_many_lines)] // the reads by lower bound and of the rest share `kept` and `upper`
 pub(crate) async fn band_rows(
     scan: &mut ScanConnection,
     statement: &Statement<'_>,
