@@ -488,48 +488,114 @@ mod tests {
             }
             format!("[{v}]")
         };
+        const UNEXPECTED_TOKEN: &str = "Unexpected token received from parser";
+        const NUMBER_TO_STRING: &str = "NUMBER_VALUE cannot be converted to String";
+        const DECIMAL_TO_STRING: &str = "DECIMAL_VALUE cannot be converted to String";
+        const NOT_EXPECTED: &str = "Start of structure or map found where not expected";
+        const BYTES: &str = "only base-64-encoded strings are convertible to bytes";
+        const UNEXPECTED_VALUE: &str = "Unexpected value type in payload";
         const LENGTH_3: &str =
             "Base64 encoded length is expected a multiple of 4 bytes but found: 3";
         for (json, message) in [
-            ("[{\"BOOL\":\"x\"}]", "BOOL value must be a boolean"),
-            ("[{\"NULL\":\"x\"}]", "NULL value must be a boolean"),
-            ("[{\"BOOL\":1}]", "BOOL value must be a boolean"),
-            ("[{\"S\":1}]", "S value must be a string"),
-            ("[{\"N\":true}]", "N value must be a string"),
-            ("[{\"B\":1}]", "B value must be a base64 string"),
-            ("[{\"SS\":\"a\"}]", "SS value must be an array"),
-            ("[{\"L\":\"x\"}]", "L value must be an array"),
-            ("[{\"M\":\"x\"}]", "M value must be an object"),
-            ("[{\"M\":[]}]", "M value must be an object"),
-            ("[{\"SS\":[1]}]", "SS member must be a string"),
-            ("[{\"SS\":[\"a\",null,1]}]", "SS member must be a string"),
-            ("[{\"SS\":[{\"S\":\"a\"}]}]", "SS member must be a string"),
-            ("[{\"NS\":[1]}]", "NS member must be a string"),
-            ("[{\"NS\":[true]}]", "NS member must be a string"),
-            ("[{\"BS\":[1]}]", "BS member must be a base64 string"),
+            // The service's texts (measured 2026-11-06 in all three
+            // operations).
+            ("[{\"BOOL\":\"x\"}]", UNEXPECTED_TOKEN),
+            ("[{\"NULL\":\"x\"}]", UNEXPECTED_TOKEN),
             (
-                "[{\"M\":{\"x\":{\"SS\":[1]}}}]",
-                "SS member must be a string",
+                "[{\"BOOL\":1}]",
+                "NUMBER_VALUE cannot be converted to Boolean",
+            ),
+            ("[{\"S\":1}]", NUMBER_TO_STRING),
+            ("[{\"N\":1}]", NUMBER_TO_STRING),
+            ("[{\"SS\":[1]}]", NUMBER_TO_STRING),
+            ("[{\"NS\":[1]}]", NUMBER_TO_STRING),
+            ("[{\"SS\":[\"a\",null,1]}]", NUMBER_TO_STRING),
+            (
+                "[{\"SS\":[true]}]",
+                "TRUE_VALUE cannot be converted to String",
+            ),
+            ("[{\"SS\":[{\"S\":\"a\"}]}]", NOT_EXPECTED),
+            ("[{\"SS\":\"a\"}]", "Unexpected field type"),
+            ("[{\"L\":\"x\"}]", "Unexpected field type"),
+            ("[{\"M\":[]}]", ""),
+            ("[{\"S\":[]}]", ""),
+            ("[{\"BS\":[1]}]", BYTES),
+            ("[\"a\"]", "Unexpected value type in payload"),
+            // A value inside an `M` or an `L` gets the answer it gets alone.
+            ("[{\"M\":{\"x\":{\"SS\":[1]}}}]", NUMBER_TO_STRING),
+            ("[{\"L\":[{\"S\":1}]}]", NUMBER_TO_STRING),
+            // The service picks the text from the token it found and the type
+            // the member takes (measured 2026-12-10, us-east-1).
+            ("[{\"S\":true}]", "TRUE_VALUE cannot be converted to String"),
+            ("[{\"N\":true}]", "TRUE_VALUE cannot be converted to String"),
+            (
+                "[{\"SS\":[false]}]",
+                "FALSE_VALUE cannot be converted to String",
             ),
             (
-                "[{\"L\":[{\"BS\":[1]}]}]",
-                "BS member must be a base64 string",
+                "[{\"NS\":[false]}]",
+                "FALSE_VALUE cannot be converted to String",
             ),
+            ("[{\"S\":1.5}]", DECIMAL_TO_STRING),
+            // A fraction or an exponent makes a decimal, however the value
+            // reads (measured 2026-12-14). An integer token the parse turns
+            // into a double is read as an integer where the request is read
+            // (see `mark_integer_tokens`), so it is not a row here.
+            ("[{\"S\":-0.0}]", DECIMAL_TO_STRING),
+            ("[{\"S\":1e20}]", DECIMAL_TO_STRING),
+            ("[{\"S\":18446744073709551616.0}]", DECIMAL_TO_STRING),
+            ("[{\"S\":9223372036854775808}]", NUMBER_TO_STRING),
+            ("[{\"SS\":[1.5]}]", DECIMAL_TO_STRING),
+            (
+                "[{\"BOOL\":1.5}]",
+                "DECIMAL_VALUE cannot be converted to Boolean",
+            ),
+            (
+                "[{\"NULL\":1}]",
+                "NUMBER_VALUE cannot be converted to Boolean",
+            ),
+            ("[{\"S\":{}}]", NOT_EXPECTED),
+            ("[{\"N\":{}}]", NOT_EXPECTED),
+            ("[{\"BOOL\":{}}]", NOT_EXPECTED),
+            ("[{\"NULL\":{}}]", NOT_EXPECTED),
+            ("[{\"SS\":{}}]", NOT_EXPECTED),
+            ("[{\"NS\":{}}]", NOT_EXPECTED),
+            ("[{\"BS\":{}}]", NOT_EXPECTED),
+            ("[{\"L\":{}}]", NOT_EXPECTED),
+            ("[{\"B\":{}}]", NOT_EXPECTED),
+            ("[{\"BS\":[{}]}]", NOT_EXPECTED),
+            ("[{\"BOOL\":[]}]", ""),
+            ("[{\"NULL\":[]}]", ""),
+            ("[{\"N\":[]}]", ""),
+            ("[{\"B\":[]}]", ""),
+            ("[{\"BS\":[[]]}]", ""),
+            ("[{\"SS\":[[1]]}]", ""),
+            ("[[]]", ""),
+            ("[{\"L\":[[]]}]", ""),
+            ("[{\"B\":1}]", BYTES),
+            ("[{\"B\":true}]", BYTES),
+            ("[{\"BS\":[true]}]", BYTES),
+            ("[{\"SS\":1}]", "Unexpected field type"),
+            ("[{\"NS\":true}]", "Unexpected field type"),
+            ("[{\"BS\":1}]", "Unexpected field type"),
+            ("[{\"L\":1}]", "Unexpected field type"),
+            ("[{\"L\":true}]", "Unexpected field type"),
+            ("[{\"M\":1}]", "Unexpected field type"),
+            ("[{\"M\":true}]", "Unexpected field type"),
+            ("[{\"M\":\"x\"}]", "Unexpected field type"),
+            ("[{\"NS\":\"1\"}]", "Unexpected field type"),
+            ("[{\"BS\":\"YQ==\"}]", "Unexpected field type"),
+            ("[1]", UNEXPECTED_VALUE),
+            ("[true]", UNEXPECTED_VALUE),
+            ("[1.5]", UNEXPECTED_VALUE),
+            ("[{\"L\":[1]}]", UNEXPECTED_VALUE),
+            ("[{\"M\":{\"x\":1}}]", UNEXPECTED_VALUE),
             // The content and the nesting of a value come after its JSON
             // types, in every parameter (measured 2026-11-06).
-            (
-                "[{\"SS\":[]},{\"BOOL\":\"x\"}]",
-                "BOOL value must be a boolean",
-            ),
-            (
-                "[{\"N\":\"abc\"},{\"BOOL\":\"x\"}]",
-                "BOOL value must be a boolean",
-            ),
-            (
-                "[{\"L\":[{\"SS\":[]},{\"BOOL\":\"x\"}]}]",
-                "BOOL value must be a boolean",
-            ),
-            (deep_bool.as_str(), "BOOL value must be a boolean"),
+            ("[{\"SS\":[]},{\"BOOL\":\"x\"}]", UNEXPECTED_TOKEN),
+            ("[{\"N\":\"abc\"},{\"BOOL\":\"x\"}]", UNEXPECTED_TOKEN),
+            ("[{\"L\":[{\"SS\":[]},{\"BOOL\":\"x\"}]}]", UNEXPECTED_TOKEN),
+            (deep_bool.as_str(), UNEXPECTED_TOKEN),
             // A `B` value or a `BS` member the service cannot decode, with
             // its text (measured 2026-11-20, 2026-11-21 and 2026-11-25). A
             // parameter must carry its `=` padding, where an item may leave
@@ -549,8 +615,6 @@ mod tests {
                 "{json}"
             );
         }
-        let refusal = check_parameter_types(&doc("[\"a\"]")).unwrap_err();
-        assert!(refusal.starts_with("invalid type: string"), "{refusal}");
     }
 
     #[test]

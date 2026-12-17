@@ -151,7 +151,18 @@ pub(crate) async fn handle_request(
 
     // The body is parsed now, on a thread whose stack
     // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = match crate::request_parse::parse_request_value(&body, depth) {
+    // A PartiQL request's parameters are read with their integer tokens marked
+    // (see `mark_integer_tokens`).
+    let marked = matches!(
+        operation.as_str(),
+        "ExecuteStatement" | "BatchExecuteStatement" | "ExecuteTransaction"
+    )
+    .then(|| crate::request_parse::mark_integer_tokens(&body))
+    .flatten();
+    let input: Value = match crate::request_parse::parse_request_value(
+        marked.as_deref().unwrap_or(&body),
+        depth,
+    ) {
         Ok(v) => v,
         Err(e) => return error_response(&e, &request_id),
     };

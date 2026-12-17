@@ -463,6 +463,85 @@ fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
     out
 }
 
+/// `body` with each integer token of a PartiQL request's parameters that
+/// `serde_json` would read as an `f64` written as `0`, or `None` when there is
+/// none. Those tokens are an integer above `u64::MAX`, one below `i64::MIN` and
+/// `-0`. The service reads each as an integer (`NUMBER_VALUE`), and a parsed
+/// `Number` no longer says so: `18446744073709551616` and
+/// `18446744073709551616.0` both parse to the same `f64`. A number in a
+/// parameter is always refused for its JSON type, whatever its value, so the
+/// value is not needed and the integer `Number` that `0` parses to carries the
+/// token's kind to `serde_helpers::wrong_token`.
+/// A number at nesting depth 2 or deeper is a parameter's, or a member the
+/// service ignores: the members of the three requests that hold a number
+/// (`Limit`) are at depth 1. A decimal token (see
+/// [`extenddb_core::serde_helpers::is_decimal_token`]) stays as sent.
+pub(crate) fn mark_integer_tokens(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut strings = StringScan::default();
+    let mut depth: usize = 0;
+    let mut i = 0;
+    while i < body.len() {
+        let b = body[i];
+        if !strings.outside(b) {
+            if let Some(out) = out.as_mut() {
+                out.push(b);
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth >= 2 && (b == b'-' || b.is_ascii_digit()) {
+            let end = body[i..]
+                .iter()
+                .position(|&n| !number_byte(n))
+                .map_or(body.len(), |n| i + n);
+            let token = &body[i..end];
+            if reads_as_float(token) {
+                out.get_or_insert_with(|| body[..i].to_vec()).push(b'0');
+            } else if let Some(out) = out.as_mut() {
+                out.extend_from_slice(token);
+            }
+            i = end;
+            continue;
+        }
+        if let Some(out) = out.as_mut() {
+            out.push(b);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether `token`, a run of number bytes, is an integer that `serde_json`
+/// reads as an `f64`: `-0`, or digits outside the `i64`/`u64` range.
+fn reads_as_float(token: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(token) else {
+        return false;
+    };
+    let negative = text.starts_with('-');
+    let digits = text.trim_start_matches('-');
+    if digits.is_empty()
+        || !digits.bytes().all(|d| d.is_ascii_digit())
+        || extenddb_core::serde_helpers::is_decimal_token(text)
+    {
+        return false;
+    }
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return negative;
+    }
+    if negative {
+        format!("-{significant}").parse::<i64>().is_err()
+    } else {
+        significant.parse::<u64>().is_err()
+    }
+}
+
 /// Check the JSON syntax of a request body without building it, so the handler
 /// can refuse a malformed body nested past [`UNAUTHENTICATED_PARSE_DEPTH`]
 /// before authentication, as the service does.
@@ -501,6 +580,54 @@ fn serialization_refusal() -> DynamoDbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The integer a PartiQL request's parameter number parses to once
+    /// [`mark_integer_tokens`] has read the body, or `None` for a decimal.
+    fn parameter_number_is_integer(token: &str) -> bool {
+        let body = format!(r#"{{"Parameters":[{{"S":{token}}}]}}"#);
+        let marked = mark_integer_tokens(body.as_bytes());
+        let value = parse_request_value(marked.as_deref().unwrap_or(body.as_bytes()), 3).unwrap();
+        !value["Parameters"][0]["S"].as_number().unwrap().is_f64()
+    }
+
+    #[test]
+    fn a_parameter_integer_token_stays_an_integer_however_large() {
+        for token in [
+            "1",
+            "9223372036854775808",
+            "18446744073709551615",
+            "18446744073709551616",
+            "123456789012345678901234567890",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "-0",
+            "-00",
+        ] {
+            assert!(parameter_number_is_integer(token), "{token}");
+        }
+        for token in [
+            "-0.0",
+            "1.0",
+            "1e5",
+            "1E5",
+            "1e20",
+            "18446744073709551616.0",
+            "1.5",
+        ] {
+            assert!(!parameter_number_is_integer(token), "{token}");
+        }
+    }
+
+    #[test]
+    fn only_numbers_at_depth_two_or_more_are_marked() {
+        let top = br#"{"Limit":18446744073709551616,"Statement":"-0 18446744073709551616"}"#;
+        assert_eq!(mark_integer_tokens(top), None);
+        let nested = br#"{"Parameters":[-0,"-0",{"S":18446744073709551616}]}"#;
+        assert_eq!(
+            mark_integer_tokens(nested).as_deref(),
+            Some(br#"{"Parameters":[0,"-0",{"S":0}]}"#.as_slice())
+        );
+    }
 
     /// A PutItem-shaped body whose `data` attribute is `wrappers` single-key
     /// maps around a string leaf: `{"M":{"n": ... {"S":"leaf"} ... }}`. Its

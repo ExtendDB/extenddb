@@ -11,10 +11,10 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::partiql::params::check_parameter_types;
+use extenddb_core::serde_helpers::padding_refusal as value_padding_refusal;
 use extenddb_core::types::{
     BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
-    TableKeyInfo, WriteRequest, extract_key, is_base64_refusal, item_size_bytes,
+    TableKeyInfo, WriteRequest, extract_key, item_size_bytes,
 };
 use extenddb_core::validation::{
     AttributeNameRequestForm, IndexKeyRef, validate_attribute_name_sizes, validate_batch_item_keys,
@@ -183,7 +183,7 @@ fn written_values(request_items: &Value) -> impl Iterator<Item = &Value> {
 /// of the wrong JSON type comes first, which the deserializer reports. The
 /// service reads the items and keys in request order, inside a value too,
 /// as it reads PartiQL parameters in its first pass, so
-/// [`check_parameter_types`] reads them. Measured 2026-12-02 and 2026-12-03,
+/// [`value_padding_refusal`] reads them. Measured 2026-12-02 and 2026-12-03,
 /// each body twice, on a table that does not exist: `{"S": 1}` ahead of
 /// `{"B": "YQ"}` answers `NUMBER_VALUE cannot be converted to String`, in an
 /// item, an `M` and an `L`, and so does `{"SS": [1]}`. A `BS` member that is
@@ -191,9 +191,7 @@ fn written_values(request_items: &Value) -> impl Iterator<Item = &Value> {
 /// descriptor, a second type descriptor, a null payload and a null member of
 /// a `BS` or an `L` are not: the length text of `YQ` comes first.
 fn padding_refusal(request_items: &Value) -> Option<String> {
-    written_values(request_items)
-        .find_map(|value| check_parameter_types(std::slice::from_ref(value)).err())
-        .filter(|text| is_base64_refusal(text))
+    value_padding_refusal(written_values(request_items))
 }
 
 /// Check the whole batch, then write it.
