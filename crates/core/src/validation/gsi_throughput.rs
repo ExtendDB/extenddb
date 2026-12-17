@@ -27,9 +27,31 @@
 //!   before this one.
 //! - After the faults of the local secondary indexes, in this order: their
 //!   key schema, their count, a table without a range key, an undefined key,
-//!   and their projection.
+//!   and their projection. A key attribute named twice in an LSI answers
+//!   before its key schema checks (measured on 2026-12-08, recorded in
+//!   `tests/test_key_schema_repeated_attribute.py`). On 2026-12-10, beside a
+//!   GSI without throughput, an LSI `[pk HASH, pk HASH]` got the repeated-name
+//!   sentence (recorded in `tests/test_provisioned_gsi_throughput.py`). Its
+//!   second element is not RANGE, so that LSI also breaks the LSI key schema
+//!   rule: on 2026-12-16 (2 of 2 each), `[pk HASH, g HASH]` without the repeat
+//!   got the sentence for a second element that is not RANGE, and with the
+//!   repeat the request got the repeated-name sentence. So the repeat answers
+//!   before the LSI key schema check as well as before the throughput
+//!   sentence. Its place against the other faults in this list is not
+//!   measured.
 //! - After the faults of each GSI listed before it, index by index: its key
-//!   schema shape, an undefined key, and its projection.
+//!   schema shape, an undefined key, and its projection. A key attribute named
+//!   twice in such a GSI answers before this sentence (measured on 2026-12-10,
+//!   with a GSI whose key schema is two HASH elements of one name, a valid GSI
+//!   key shape, recorded in `tests/test_provisioned_gsi_throughput.py`) and
+//!   before its own shape checks (measured on 2026-12-08, recorded in
+//!   `tests/test_key_schema_repeated_attribute.py`, and on 2026-12-13 beside a
+//!   GSI without throughput, for `[g RANGE, g RANGE]` and
+//!   `[a HASH, b RANGE, a HASH]`, 2 of 2 each); its place against the other
+//!   faults in this list is not measured. With a first GSI `[g HASH, h HASH]`
+//!   that has throughput, listed before the GSI without throughput, the
+//!   request gets the throughput sentence for the GSI without throughput
+//!   (measured on 2026-12-13, 2 of 2).
 //! - Before the faults of the index it names: its key schema shape, a key
 //!   attribute with no definition, a key attribute named twice, and its
 //!   projection.
@@ -111,7 +133,7 @@ mod tests {
 
     use crate::error::DynamoDbError;
     use crate::limits::LimitsConfig;
-    use crate::validation::validate_create_table;
+    use crate::validation::{DUPLICATE_KEY_ATTRIBUTE, validate_create_table};
 
     const MISSING: &str = "One or more parameter values were invalid: ProvisionedThroughput is not specified for index: ";
 
@@ -198,22 +220,86 @@ mod tests {
         .unwrap();
     }
 
+    fn repeated(name: &str) -> Value {
+        json!([
+            { "AttributeName": name, "KeyType": "HASH" },
+            { "AttributeName": name, "KeyType": "HASH" },
+        ])
+    }
+
     #[test]
     fn the_index_s_own_faults_come_after() {
         let range_only = json!([{ "AttributeName": "g", "KeyType": "RANGE" }]);
         for (what, keys) in [
             ("range only", range_only),
             ("undefined", hash("q")),
-            (
-                "repeated",
-                json!([{ "AttributeName": "g", "KeyType": "HASH" }, { "AttributeName": "g", "KeyType": "HASH" }]),
-            ),
+            ("repeated", repeated("g")),
         ] {
             let body = table(json!([
                 gsi("gsi1", keys, false),
                 gsi("gsi2", hash("h"), true)
             ]));
             assert_eq!(message(body), format!("{MISSING}gsi1"), "{what}");
+        }
+    }
+
+    // The first three rows were measured on DynamoDB in us-east-1 on
+    // 2026-12-10, twice each, and are recorded in
+    // `tests/test_provisioned_gsi_throughput.py`. An index that names an
+    // attribute twice answers its own sentence when it comes before the GSI
+    // without throughput, and so does an LSI that does. The GSI that repeats a
+    // name in the two GSI rows has two HASH elements of one name, a valid GSI
+    // key shape, so those rows place the repeat against the throughput
+    // sentence only. The LSI row, `[pk HASH, pk HASH]`, breaks the LSI key
+    // schema rule too, because its second element is not RANGE, so that row
+    // also places the repeat before that rule (2 of 2 on 2026-12-16). When the
+    // GSI without throughput comes first and the repeat is in `gsi2`, the
+    // throughput sentence answers (`the_index_s_own_faults_come_after` covers
+    // the repeat in the GSI without throughput itself). The last row has no
+    // GSI without throughput, and `h` is defined but not used: the
+    // repeated-name sentence answers (measured on 2026-12-13, twice).
+    #[test]
+    fn a_repeated_name_is_answered_by_its_place_in_the_order() {
+        let mut lsi = table(json!([gsi("gsi1", hash("g"), false)]));
+        lsi["KeySchema"] = json!([
+            { "AttributeName": "pk", "KeyType": "HASH" },
+            { "AttributeName": "h", "KeyType": "RANGE" },
+        ]);
+        lsi["LocalSecondaryIndexes"] = json!([{
+            "IndexName": "lsi1",
+            "KeySchema": repeated("pk"),
+            "Projection": { "ProjectionType": "KEYS_ONLY" },
+        }]);
+        let rows = [
+            (
+                "a repeat in an earlier GSI",
+                table(json!([
+                    gsi("gsi1", repeated("g"), true),
+                    gsi("gsi2", hash("h"), false)
+                ])),
+                DUPLICATE_KEY_ATTRIBUTE.to_owned(),
+            ),
+            (
+                "a repeat in a later GSI",
+                table(json!([
+                    gsi("gsi1", hash("g"), false),
+                    gsi("gsi2", repeated("h"), true)
+                ])),
+                format!("{MISSING}gsi1"),
+            ),
+            (
+                "a repeat in an LSI",
+                lsi,
+                DUPLICATE_KEY_ATTRIBUTE.to_owned(),
+            ),
+            (
+                "a GSI with throughput that names an attribute twice",
+                table(json!([gsi("gsi1", repeated("g"), true)])),
+                DUPLICATE_KEY_ATTRIBUTE.to_owned(),
+            ),
+        ];
+        for (what, body, expected) in rows {
+            assert_eq!(message(body), expected, "{what}");
         }
     }
 

@@ -127,11 +127,20 @@ pub(crate) fn validate_create_key_schema(
             extenddb_core::validation::format_key_schema_value(&create.key_schema)
         )));
     }
-    // A repeated name answers before the definitions' names are read. An absent
-    // member answers first (measured by a reviewer on 2026-12-08). A key schema
-    // over the length limit (above) also answers first; #1801 measured that
-    // limit with distinct names only, so its order against a repeat is not
-    // measured. The definition count answers before the repeated name.
+    // A repeated name answers after the definition count and before the
+    // check that each key attribute is defined, so a repeat with too few
+    // definitions gets the count sentence. The repeat answers before the
+    // definitions' names are read. An absent `AttributeDefinitions` answers
+    // first. A reviewer measured the count order and the absent member on
+    // 2026-12-08, and the order against an undefined key was measured on
+    // 2026-11-25 (the rows of #1509). A key schema over the length limit
+    // (above) also answers first. #1801 measured that limit with distinct
+    // names only. Its order against a repeat was measured on DynamoDB in
+    // us-east-1 on 2026-12-10, twice each, on a table name that does not
+    // exist: a `Create` of `[g HASH, g HASH]` before a 9-element `Create`
+    // answers the repeated-name sentence. With the 9-element `Create` first,
+    // and with one 9-element `Create` that names `a0000000` twice, the
+    // service answers the length sentence, as this function does.
     extenddb_core::validation::validate_definition_count(&create.key_schema, definitions)?;
     extenddb_core::validation::validate_distinct_key_attributes(&create.key_schema)?;
     extenddb_core::validation::validate_hash_and_range_differ(&create.key_schema)?;

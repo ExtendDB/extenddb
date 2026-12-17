@@ -527,6 +527,49 @@ fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
 }
 
 #[test]
+fn refused_between_bounds_written_before_the_repeat_are_reported() {
+    // The parse passes the statement on to the operand type check, which
+    // names the bounds.
+    let reversed = [
+        AttributeValue::N("9".to_owned()),
+        AttributeValue::N("1".to_owned()),
+    ];
+    for (sql, parameters) in [
+        ("score BETWEEN 9 AND 1 AND a = a", &[][..]),
+        ("y BETWEEN 1 AND 'b' AND a = a", &[][..]),
+        ("y NOT BETWEEN 9 AND 1 AND a = a", &[][..]),
+        ("y BETWEEN ? AND ? AND a = a", &reversed[..]),
+        (
+            "begins_with(z, 'z') AND score BETWEEN 9 AND 1 AND a = a",
+            &[][..],
+        ),
+        ("size(z) = 2 AND score BETWEEN 9 AND 1 AND a = a", &[][..]),
+        (
+            "attribute_exists(z) AND score BETWEEN 9 AND 1 AND a = a",
+            &[][..],
+        ),
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
+        let statement = request_with(&sql, parameters).unwrap();
+        let message =
+            crate::partiql::operand_types::check_ordering_operands(&statement, parameters)
+                .unwrap_err();
+        assert!(
+            message.starts_with("The BETWEEN operator requires"),
+            "{sql}: {message}"
+        );
+    }
+    // A repeat written first keeps the repeat.
+    for sql in [
+        "a = a AND score BETWEEN 9 AND 1",
+        "a = a AND y BETWEEN 1 AND 'b'",
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
+        assert_eq!(request_err(&sql), refusal("=", "[a]"), "{sql}");
+    }
+}
+
+#[test]
 fn an_equality_with_a_bool_parameter_is_not_refused_for_its_type() {
     // `x = ?` accepts every type, so the repeat is the first fault.
     let sql = "SELECT pk FROM \"tbl\" WHERE pk = 'a' AND x = ? AND a = a";
