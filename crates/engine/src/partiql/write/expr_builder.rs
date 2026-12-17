@@ -200,16 +200,17 @@ impl ExprBuilder {
                     continue;
                 }
                 Step::Compared(run) => {
-                    let markers: String = run
+                    let markers: Vec<String> = run
                         .into_iter()
                         .map(|BooleanComparison { equal, literal }| {
                             let marker =
                                 format!(":{}_{literal}", if equal { "equal" } else { "not_equal" });
-                            format!("{marker} = {marker} AND ")
+                            format!("{marker} = {marker}")
                         })
                         .collect();
+                    let markers = markers.join(" AND ");
                     let inner = written.pop().flatten();
-                    written.push(inner.map(|inner| format!("({markers}{inner})")));
+                    written.push(inner.map(|inner| format!("({markers} AND {inner})")));
                     continue;
                 }
             };
