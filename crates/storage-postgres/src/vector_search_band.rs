@@ -77,7 +77,9 @@ type BandRow = (String, f64, f64, bool, Option<serde_json::Value>);
 /// norm is zero or, below 4 dimensions, overflows: it then answers 1, 0 or 2 by rule.
 /// So outside the range the reads bind the query scaled to a norm in `[1, 2)`, and the
 /// scorer keeps the original. A row outside the stored range gets an infinite band and
-/// always reaches the scorer. A query without a band scores every candidate.
+/// always reaches the scorer. A query without a band scores every candidate. The
+/// absolute terms are about `2^-69` at 128 dimensions, so the band of a dot product
+/// query whose scores differ by less than that rules out no row.
 ///
 /// With each row's score within its band, take the `k` rows with the smallest upper
 /// bound `v + b`, and let `m` be the largest of those bounds: `k` rows score `m` or
@@ -200,11 +202,6 @@ impl Statement<'_> {
         } else {
             String::new()
         };
-        let (item, item_data) = if item {
-            ("item_data", ", item_data")
-        } else {
-            ("NULL::jsonb", "")
-        };
         // `rows.rid` is the address; a bare `rid` would name the text column.
         let order = if rest {
             ""
@@ -212,9 +209,12 @@ impl Statement<'_> {
             " ORDER BY inside, k, rows.rid LIMIT $3"
         };
         format!(
-            "SELECT rid::text, k, nrm, inside, {item} FROM (SELECT ctid AS rid, {key} AS k, nrm, \
-             {} AS inside{item_data} FROM {} WHERE part = $2{}) AS rows{after}{order}",
-            band.inside, self.vec_table, self.predicates
+            "SELECT rid::text, k, nrm, inside, item FROM (SELECT ctid AS rid, {key} AS k, nrm, \
+             {} AS inside, {} AS item FROM {} WHERE part = $2{}) AS rows{after}{order}",
+            band.inside,
+            item_column(item),
+            self.vec_table,
+            self.predicates
         )
     }
 
@@ -335,10 +335,11 @@ impl Best {
 /// every row of the partition whose item matches `filter`. A first statement reads
 /// each candidate's vector in no order, and each is scored. A row that scores better
 /// than the `k`-th best score is a hit; of the rows that score the same as the `k`-th,
-/// the hits are the first in `tie_order`, which a second statement reads with a
-/// `LIMIT`. A third reads the hits in `tie_order`. The server sorts only the tied rows,
-/// to the `LIMIT`, and the hits, so it writes no temporary files; the client keeps the
-/// score and address of the rows tied with the `k`-th best score.
+/// the hits are the first in `tie_order`. A second statement, [`hit_sql`], reads the
+/// hits in `tie_order`: the server reads the tied rows again by address and sorts
+/// them to a `LIMIT`, so it writes no temporary files. The client keeps the score and
+/// address of the rows tied with the `k`-th best score. Where every candidate ties, as
+/// when the scorer answers by rule, the second statement reads every candidate again.
 #[allow(clippy::too_many_arguments)] // the parts of one search
 pub(crate) async fn hit_rows(
     scan: &mut ScanConnection,
@@ -362,14 +363,11 @@ pub(crate) async fn hit_rows(
         String::new()
     };
     let filter = if kept.is_some() { None } else { filter };
-    let item = if filter.is_some() {
-        "item_data"
-    } else {
-        "NULL::jsonb"
-    };
     let sql = format!(
-        "SELECT ctid::text, embedding, {item} FROM {} WHERE part = $2{}{restrict}",
-        statement.vec_table, statement.predicates
+        "SELECT ctid::text, embedding, {} FROM {} WHERE part = $2{}{restrict}",
+        item_column(filter.is_some()),
+        statement.vec_table,
+        statement.predicates
     );
     let mut best = Best {
         k,
@@ -390,13 +388,10 @@ pub(crate) async fn hit_rows(
         }
         let mut rows = read.fetch(scan.connection());
         while let Some((rid, embedding, stored)) = rows.try_next().await.map_err(map_sql)? {
-            if let Some(filter) = filter {
-                let stored = stored.ok_or_else(|| {
-                    StorageError::Internal(format!("vector row {rid} was read without its item"))
-                })?;
-                if !filter.matches(&crate::data::json_to_item(stored)?)? {
-                    continue;
-                }
+            if let Some(filter) = filter
+                && !item_matches(filter, &rid, stored)?
+            {
+                continue;
             }
             best.offer(
                 vector_score::score(function, query, embedding.as_slice()),
@@ -418,33 +413,42 @@ pub(crate) async fn hit_rows(
         }
     }
     let rest = k - hits.len().min(k);
-    if tied.len() > rest {
-        let sql = format!(
-            "SELECT ctid::text FROM {} WHERE ctid = ANY(${rids_param}::text[]::tid[]) \
-             ORDER BY {tie_order} LIMIT {rest}",
-            statement.vec_table
-        );
-        let first: Vec<(String,)> = statement
-            .bind(sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str())), 0)
-            .bind(tied)
-            .fetch_all(scan.connection())
-            .await
-            .map_err(map_sql)?;
-        hits.extend(first.into_iter().map(|(rid,)| rid));
-    } else {
-        hits.extend(tied);
-    }
-    let sql = format!(
-        "SELECT embedding, item_data FROM {} WHERE ctid = ANY(${rids_param}::text[]::tid[]) \
-         ORDER BY {tie_order}",
-        statement.vec_table
-    );
+    let sql = hit_sql(statement.vec_table, rids_param, tie_order, rest);
     statement
         .bind(sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str())), 0)
         .bind(hits)
+        .bind(tied)
         .fetch_all(scan.connection())
         .await
         .map_err(map_sql)
+}
+
+/// The read of the hits in `tie_order`: the rows whose addresses `$p` gives, and the
+/// first `rest` in `tie_order` of the rows whose addresses `$p + 1` gives.
+fn hit_sql(vec_table: &str, p: usize, tie_order: &str, rest: usize) -> String {
+    format!(
+        "SELECT embedding, item_data FROM {vec_table} WHERE ctid = ANY(${p}::text[]::tid[] || \
+         ARRAY(SELECT ctid FROM {vec_table} WHERE ctid = ANY(${}::text[]::tid[]) \
+         ORDER BY {tie_order} LIMIT {rest})) ORDER BY {tie_order}",
+        p + 1
+    )
+}
+
+/// The column a read selects for the stored item: the item, or a null in its place.
+fn item_column(item: bool) -> &'static str {
+    if item { "item_data" } else { "NULL::jsonb" }
+}
+
+/// Whether the stored item that a read selected for the row `rid` matches `filter`.
+fn item_matches(
+    filter: &dyn VectorItemFilter,
+    rid: &str,
+    stored: Option<serde_json::Value>,
+) -> Result<bool, StorageError> {
+    let stored = stored.ok_or_else(|| {
+        StorageError::Internal(format!("vector row {rid} was read without its item"))
+    })?;
+    filter.matches(&crate::data::json_to_item(stored)?)
 }
 
 /// The addresses of the rows the scorer must see for the best `k`: every row before
@@ -555,15 +559,66 @@ pub(crate) async fn band_rows(
         if kept.rules_out(lower) {
             continue;
         }
-        if let Some(filter) = filter {
-            let stored = stored.ok_or_else(|| {
-                StorageError::Internal(format!("vector row {rid} was read without its item"))
-            })?;
-            if !filter.matches(&crate::data::json_to_item(stored)?)? {
-                continue;
-            }
+        if let Some(filter) = filter
+            && !item_matches(filter, &rid, stored)?
+        {
+            continue;
         }
         kept.keep(rid, upper_bound);
     }
     Ok(kept.rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use extenddb_core::types::DistanceFunction;
+    use extenddb_storage::vector_score;
+
+    use super::{Band, hit_sql};
+
+    fn band(function: DistanceFunction, query: &[f32]) -> Option<Band> {
+        Band::new(function, query, vector_score::norm(query))
+    }
+
+    /// A cosine query outside `[2^-60, 2^62]` is read scaled to a norm in `[1, 2)`.
+    /// pgvector's value of `[1e19, 0, 0]` as it is would be NaN for every row, and its
+    /// band would rule out none.
+    #[test]
+    fn a_cosine_query_outside_the_range_is_read_scaled() {
+        for query in [[1e19, 0.0, -1.0], [1e-20, -1e-20, 1e-20]] {
+            let band = band(DistanceFunction::Cosine, &query).expect("a band");
+            let (vector, norm) = band.scaled.expect("a scaled query");
+            assert!((1.0..2.0).contains(&norm), "{query:?}: {norm}");
+            assert!(
+                vector.as_slice()[0] > 0.0,
+                "{query:?}: {:?}",
+                vector.as_slice()
+            );
+        }
+        let inside = band(DistanceFunction::Cosine, &[1.0, 2.0, 3.0]).expect("a band");
+        assert!(inside.scaled.is_none());
+    }
+
+    /// A dot product has a band up to a query norm of `2^76`, a Euclidean distance up to
+    /// `2^62`.
+    #[test]
+    fn each_function_has_a_band_up_to_its_query_norm() {
+        let at = |function, exponent| band(function, &[2f32.powi(exponent), 0.0, 0.0]).is_some();
+        assert!(at(DistanceFunction::DotProduct, 70));
+        assert!(at(DistanceFunction::DotProduct, 76));
+        assert!(!at(DistanceFunction::DotProduct, 77));
+        assert!(at(DistanceFunction::Euclidean, 62));
+        assert!(!at(DistanceFunction::Euclidean, 63));
+    }
+
+    /// The server sorts the tied rows to a `LIMIT`, so the hit read returns at most `k`
+    /// rows however many tie.
+    #[test]
+    fn the_hit_read_takes_the_first_tied_rows_to_a_limit() {
+        let sql = hit_sql("v", 5, "s ASC, pk ASC", 3);
+        assert!(
+            sql.contains("ANY($6::text[]::tid[]) ORDER BY s ASC, pk ASC LIMIT 3)"),
+            "{sql}"
+        );
+    }
 }
