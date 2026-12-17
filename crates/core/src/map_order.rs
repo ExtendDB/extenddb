@@ -149,6 +149,17 @@ mod tests {
         );
     }
 
+    /// Nine keys in bucket 0 of the 16 a map of ten starts with double the
+    /// table to 32 (the echo of a statement list past its limit, measured in
+    /// us-east-1 on 2026-12-17).
+    #[test]
+    fn a_ninth_key_in_one_bucket_doubles_a_map_under_64() {
+        assert_eq!(
+            visited(["aq", "aa", "br", "bb", "cs", "cc", "dt", "dd", "eu", "pk"]),
+            ["aa", "bb", "cc", "dd", "aq", "br", "cs", "dt", "eu", "pk"]
+        );
+    }
+
     #[test]
     fn keys_that_share_a_bucket_keep_the_order_they_come_in() {
         // q and a share bucket 1 of 4.
