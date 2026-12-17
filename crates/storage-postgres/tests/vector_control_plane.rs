@@ -2294,6 +2294,64 @@ async fn a_real_build_holds_the_allocation_phase_and_the_delete_rule_follows_it(
     s.cleanup().await;
 }
 
+/// A vector index that `UpdateTable` adds reports `CREATING` with
+/// `Backfilling` false for `control_plane_delay_seconds` when
+/// `vector_allocation_phase_delay_ms` is unset: the first of the two phases
+/// measured in us-east-1 on 2026-12-16.
+#[tokio::test]
+async fn an_added_vector_index_reports_backfilling_false_for_the_control_plane_delay() {
+    let test = "an_added_vector_index_reports_backfilling_false_for_the_control_plane_delay";
+    if base_conn().is_none() {
+        return skip(test);
+    }
+    let Some(s) = vector_scratch(test).await else {
+        return;
+    };
+
+    s.engine
+        .create_table(ACCOUNT, create_input("t_allocating", vec![]))
+        .await
+        .expect("create a table with no vector index");
+    // Set after the CreateTable, which completes inline only with a delay of 0.
+    sqlx::query("UPDATE settings SET value = '2' WHERE key = 'control_plane_delay_seconds'")
+        .execute(&s.catalog)
+        .await
+        .expect("a control-plane delay of 2 s");
+    s.engine
+        .update_table(
+            ACCOUNT,
+            UpdateTableInput {
+                vector_index_updates: Some(vec![VectorIndexUpdate {
+                    create: Some(vector_spec("vidx", 2, Some("pk"))),
+                    delete: None,
+                }]),
+                ..update_input("t_allocating")
+            },
+        )
+        .await
+        .expect("add a vector index");
+    // Read after a phase of 0 s would have ended, one task spawn after the
+    // UpdateTable, and well before this phase of 2 s ends.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let desc = s
+        .engine
+        .describe_table(
+            ACCOUNT,
+            DescribeTableInput {
+                table_name: "t_allocating".to_owned(),
+            },
+        )
+        .await
+        .expect("describe");
+    let index = &desc.vector_indexes.expect("the index must be reported")[0];
+    assert_eq!(
+        (index.index_status, index.backfilling),
+        (IndexStatus::Creating, Some(false))
+    );
+
+    s.cleanup().await;
+}
+
 #[tokio::test]
 async fn a_queued_row_whose_index_table_is_gone_is_consumed_not_retried_forever() {
     let test = "a_queued_row_whose_index_table_is_gone_is_consumed_not_retried_forever";

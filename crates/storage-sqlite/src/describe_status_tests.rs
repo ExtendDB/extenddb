@@ -5,11 +5,13 @@
 //! table's status while the control-plane pass activates both. Measured in
 //! us-east-1 on 2026-12-15, two tables polled every 0.5 s: every answer while
 //! the table was `CREATING` reported the index `CREATING`, and the first
-//! answer with the index `ACTIVE` reported the table `ACTIVE`.
+//! answer with the index `ACTIVE` reported the table `ACTIVE`. A vector index
+//! that `UpdateTable` adds reports `Backfilling` false first.
 
 use extenddb_core::types::{
     CreateTableInput, DescribeTableInput, DistanceFunction, IndexStatus, Projection,
-    ProjectionType, TableStatus, VectorAttribute, VectorIndexSpecification,
+    ProjectionType, TableStatus, UpdateTableInput, VectorAttribute, VectorIndexSpecification,
+    VectorIndexUpdate,
 };
 use extenddb_storage::TableEngine;
 
@@ -21,8 +23,8 @@ const TABLE: &str = "describe_pause_vector";
 
 /// A file-backed engine (a pool of four connections reading WAL snapshots, as
 /// a server's is) on a scratch database under the cargo target directory,
-/// with a control-plane delay that leaves a new table `CREATING`.
-async fn file_engine() -> (SqliteEngine, tempfile::TempDir) {
+/// with a control-plane delay of `delay_seconds`.
+async fn file_engine(delay_seconds: u32) -> (SqliteEngine, tempfile::TempDir) {
     let exe = std::env::current_exe().expect("the test binary's path");
     let target = exe
         .ancestors()
@@ -32,7 +34,7 @@ async fn file_engine() -> (SqliteEngine, tempfile::TempDir) {
     std::fs::create_dir_all(&parent).expect("create the scratch parent");
     let dir = tempfile::tempdir_in(&parent).expect("scratch directory");
     let path = dir.path().join("catalog.sqlite");
-    let engine = crate::test_engine::file_engine(&path, 4, 60, ACCOUNT).await;
+    let engine = crate::test_engine::file_engine(&path, 4, delay_seconds, ACCOUNT).await;
     (engine, dir)
 }
 
@@ -79,7 +81,7 @@ async fn states(engine: &SqliteEngine) -> (TableStatus, IndexStatus) {
 /// `CREATING` too: it reads every catalog row from one snapshot.
 #[tokio::test]
 async fn a_description_read_across_the_activation_reports_one_status() {
-    let (engine, _dir) = file_engine().await;
+    let (engine, _dir) = file_engine(60).await;
     let created = engine
         .create_table_impl(ACCOUNT, input(), false)
         .await
@@ -119,5 +121,52 @@ async fn a_description_read_across_the_activation_reports_one_status() {
     assert_eq!(
         states(&engine).await,
         (TableStatus::Active, IndexStatus::Active)
+    );
+}
+
+/// A vector index that `UpdateTable` adds reports `CREATING` with
+/// `Backfilling` false for `control_plane_delay_seconds` when
+/// `vector_allocation_phase_delay_ms` is unset: the first of the two phases
+/// measured in us-east-1 on 2026-12-16.
+#[tokio::test]
+async fn an_added_vector_index_reports_backfilling_false_for_the_control_plane_delay() {
+    let (engine, _dir) = file_engine(0).await;
+    let mut table = input();
+    let update = UpdateTableInput {
+        vector_index_updates: Some(vec![VectorIndexUpdate {
+            create: table.vector_indexes.take().map(|mut v| v.remove(0)),
+            delete: None,
+        }]),
+        ..serde_json::from_value(serde_json::json!({ "TableName": TABLE })).expect("update")
+    };
+    engine
+        .create_table_impl(ACCOUNT, table, false)
+        .await
+        .expect("create");
+    // Set after the CreateTable, which is ACTIVE at once only with a delay of 0.
+    sqlx::query("UPDATE settings SET value = '2' WHERE key = 'control_plane_delay_seconds'")
+        .execute(&engine.pool)
+        .await
+        .expect("a control-plane delay of 2 s");
+    engine
+        .update_table(ACCOUNT, update)
+        .await
+        .expect("add the vector index");
+    // Read after a phase of 0 s would have ended, one task spawn after the
+    // UpdateTable, and well before this phase of 2 s ends.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let desc = engine
+        .describe_table(
+            ACCOUNT,
+            DescribeTableInput {
+                table_name: TABLE.to_owned(),
+            },
+        )
+        .await
+        .expect("describe");
+    let index = &desc.vector_indexes.expect("the vector index")[0];
+    assert_eq!(
+        (index.index_status, index.backfilling),
+        (IndexStatus::Creating, Some(false))
     );
 }
