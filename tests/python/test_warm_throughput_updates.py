@@ -539,13 +539,15 @@ class TestWarmThroughputAcrossBillingChanges:
         throughput the table reports, and the answers during a change report the
         pair from before it. On ExtendDB a window lasts EXTENDDB_WINDOW_SECONDS:
         an answer is compared only when it came back sooner, and a later request
-        of a step that arrived after the window may be refused as a decrease."""
+        of a step that arrived after the window may be refused as a decrease. A
+        row that compared no answer is skipped after its settled values pass."""
         name, _ = _create(dynamodb_client, tables, **create)
         assert _settled_warm(dynamodb_client, name) == created
 
         def late(start: float) -> bool:
             return is_extenddb and time.monotonic() - start >= EXTENDDB_WINDOW_SECONDS
 
+        compared = 0
         for requests, during, expected in steps:
             if isinstance(expected, str):
                 _refused(dynamodb_client, expected, TableName=name, **requests)
@@ -563,9 +565,16 @@ class TestWarmThroughputAcrossBillingChanges:
             described = dynamodb_client.describe_table(TableName=name)["Table"]
             if during is not None and not answered_late:
                 assert answer["TableDescription"]["WarmThroughput"] == during, requests
+                compared += 1
             if during is not None and not late(start):
                 assert described["WarmThroughput"] == during, requests
+                compared += 1
             assert _settled_warm(dynamodb_client, name) == expected, requests
+        if not compared:
+            pytest.skip(
+                "no answer came back within EXTENDDB_WINDOW_SECONDS "
+                f"({EXTENDDB_WINDOW_SECONDS} s): only the settled values were compared"
+            )
 
 
 class TestWarmThroughputConcurrentUpdates:
