@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import _is_real_dynamodb
+from conftest import _is_real_dynamodb, configured_backend
 from search_vectors_wire import message, post_vector_table, signed_post, table_name, wait_active
 
 PREFIX = "One or more parameter values were invalid: "
@@ -548,6 +548,15 @@ REDEFINED = PREFIX + (
 )
 ON_EXTENDDB = not _is_real_dynamodb()
 VALIDATION = "ValidationException"
+THROUGHPUT_ON_DEMAND = (
+    PREFIX + "Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST"
+)
+IOPS = PREFIX + "You cannot create or delete index while updating table IOPS"
+NO_DIMENSIONS_CHECK = pytest.mark.xfail(
+    configured_backend() == "postgres",
+    strict=True,
+    reason="the PostgreSQL store does not check the dimensions of a vector attribute that an index uses (#2299)",
+)
 UPDATE_ROWS = [
     (
         "gsi-create-over-the-budget",
@@ -578,6 +587,7 @@ UPDATE_ROWS = [
         VALIDATION,
         REDEFINED + "VectorIndexSchema:[VectorAttribute: key{emb0:L:4}] New schema: "
         "VectorIndexSchema:[VectorAttribute: key{emb0:L:8}]",
+        NO_DIMENSIONS_CHECK,
     ),
     (
         "table-key-before-the-budget",
@@ -596,6 +606,22 @@ UPDATE_ROWS = [
         (PREFIX + "Index already exists: vectors-0")
         if ON_EXTENDDB
         else "Attempting to create an index which already exists",
+    ),
+    # ExtendDB answers the store's throughput rule ahead of the vector index
+    # checks, where DynamoDB answers the IOPS sentence (#1742).
+    (
+        "throughput-beside-a-sixth-vector-index",
+        "five_vectors_at_the_budget",
+        {"ProvisionedThroughput": ONE, "VectorIndexUpdates": [{"Create": vi("vectors-5", "emb5")}]},
+        VALIDATION,
+        THROUGHPUT_ON_DEMAND if ON_EXTENDDB else IOPS,
+    ),
+    (
+        "throughput-beside-a-table-key",
+        "table_at_the_budget",
+        {"ProvisionedThroughput": ONE, "VectorIndexUpdates": [{"Create": vi("vectors-1", "pk")}]},
+        VALIDATION,
+        THROUGHPUT_ON_DEMAND if ON_EXTENDDB else IOPS,
     ),
 ]
 
@@ -634,7 +660,7 @@ def provisioned_at_the_budget(table_at_the_budget, dynamodb_client):
 
 
 @pytest.mark.parametrize(
-    ("table", "members", "code", "expected"), [r[1:] for r in UPDATE_ROWS], ids=[r[0] for r in UPDATE_ROWS]
+    ("table", "members", "code", "expected"), [pytest.param(*r[1:5], marks=r[5:], id=r[0]) for r in UPDATE_ROWS]
 )
 def test_update_table_gets_the_answer_dynamodb_gives(request, table, members, code, expected):
     resp = signed_post("UpdateTable", {"TableName": request.getfixturevalue(table), **members})

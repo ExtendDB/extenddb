@@ -213,11 +213,12 @@ pub async fn handle_update_table(
     // the table lookup and the stream change sentence (measured 2026-12-17).
     let index_limit = extenddb_core::validation::online_index_limit(&input);
 
-    // A created GSI's projected attributes, and a created vector index's,
-    // count toward the table's limit together with the indexes it already
-    // has, its vector indexes included (measured 2026-12-17): the total
-    // CreateTable checks, and so the total a restore of this table's backups
-    // checks.
+    // A created GSI's projected attributes count toward the table's limit
+    // together with the indexes it already has, its vector indexes included
+    // (measured 2026-12-17): the total CreateTable checks, and so the total a
+    // restore of this table's backups checks. The SQLite and PostgreSQL
+    // stores check a vector index Create against the same total, after their
+    // own checks of it, which the service answers first (measured 2026-12-17).
     let projects_attributes = input
         .global_secondary_index_updates
         .as_ref()
@@ -230,10 +231,7 @@ pub async fn handle_update_table(
                         .is_some_and(|a| !a.is_empty())
                 })
             })
-        })
-        || extenddb_core::validation::vector_projected_attribute_count(
-            crate::index_budget::created_vector_indexes(&input),
-        ) > 0;
+        });
     // WarmThroughput may not go below the current values, a created index's
     // follows the table's billing mode, and an index Update carrying nothing
     // answers a sentence that names the mode: all need the table as it is.
@@ -280,16 +278,10 @@ pub async fn handle_update_table(
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
         index_limit?;
-        if projects_attributes
-            && let Err(budget) = extenddb_core::validation::validate_projected_attribute_total(
-                crate::index_budget::projected_after_index_updates(&existing, &input),
-            )
-        {
-            // A vector index Create that the store refuses gets the store's
-            // answer, not the budget (measured 2026-12-17).
-            crate::index_budget::vector_create_refusal(&input, &existing)
-                .map_err(|e| update_table_err_to_dynamo(e, &input.table_name))?;
-            return Err(budget);
+        if projects_attributes {
+            extenddb_core::validation::validate_projected_attribute_total(
+                extenddb_core::validation::projected_after_index_updates(&existing, &input),
+            )?;
         }
         if bare_update {
             let pay_per_request = crate::gsi_updates::pay_per_request_after(

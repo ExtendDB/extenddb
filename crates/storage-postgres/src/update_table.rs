@@ -534,6 +534,22 @@ impl PostgresEngine {
         // nothing acts on it. Validated by the engine against the current values.
         Self::store_warm_throughput_updates(&mut tx, account_id, &table_id, &input).await?;
 
+        // A vector index Create that projects attributes is checked against
+        // the budget of 100 after the index checks below, which the service
+        // answers first (measured 2026-12-17). The count starts from the
+        // indexes the table has before this request changes them.
+        let before_index_changes = if extenddb_core::validation::vector_projected_attribute_count(
+            extenddb_core::validation::created_vector_indexes(&input),
+        ) > 0
+        {
+            Some(
+                self.build_table_description_on(&mut tx, account_id, &input.table_name)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
         // Apply GSI updates (create/delete).
         // The WarmThroughput record each created GSI was inserted with, so the
         // restart before the response leaves a later Update's record alone.
@@ -878,6 +894,12 @@ impl PostgresEngine {
                         deleted_vector_index_ids.push(del_index_id);
                     }
                 }
+            }
+            if let Some(before) = &before_index_changes {
+                extenddb_core::validation::validate_projected_attribute_total(
+                    extenddb_core::validation::projected_after_index_updates(before, &input),
+                )
+                .map_err(|e| StorageError::Validation(e.message().to_owned()))?;
             }
             Ok(())
         }
