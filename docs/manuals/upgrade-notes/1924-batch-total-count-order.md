@@ -20,7 +20,8 @@ body has none of these faults:
 - a number that cannot be read
 - an empty set
 - an attribute name over the size limit
-- a `B` value that does not decode as base64, such as `!` or `YR==`
+- a `B` value that Amazon DynamoDB does not read, such as `!`, `YR==` or
+  `!!!!`
 
 Amazon DynamoDB finds three faults while it counts the keys or write requests,
 in a table order of its own. They are a number that cannot be read, an empty
@@ -33,11 +34,17 @@ sit. It gives the count to two type descriptors in a `BatchWriteItem`, as
 The count still comes ahead of a table that does not exist and a key that
 does not match the schema. It also comes ahead of a `BatchWriteItem` key listed
 twice. A `B` value that Amazon DynamoDB reads and ExtendDB refuses, such as
-`_w==` or `Y=Q=` (#1307, #2414), gets the count. A `BatchWriteItem` `B` value
-that leaves out its `=` padding, such as `YQ`, gets the count when the body
-has no other fault. With another fault, such as a value of another JSON type
-or two type descriptors, it gets `Base64 encoded length is expected a multiple
-of 4 bytes but found: 2`. The server gives these answers before
+`_w==` or `Y=Q=` (#1307, #2414), gets the count. Amazon DynamoDB reads such a
+value when it ends in `=` and holds only bytes from `(` to DEL. The value
+must also decode once each byte outside the base64 alphabet in its last group
+of four reads as `/`. A `B` value that leaves out its `=` padding, such as
+`YQ`, gets the count when the body has no other fault. Some later faults get
+`Base64 encoded length is expected a multiple of 4 bytes but found: 2`
+instead. They are a value of another JSON type and two type descriptors.
+A value with no type descriptor and a `B` value that Amazon DynamoDB does not
+read are two more.
+An unknown enum value, an empty set, a `NULL` of false and a set member
+listed twice keep their own text. The server gives these answers before
 authorization, where it gave the count. 1.2.0 answered the count first.
 
 A dev-mode build of 1.2.0 answered the faults that its request deserializer
