@@ -626,9 +626,10 @@ mod tests {
         assert!((lower..=upper).contains(&-score), "[{lower}, {upper}]");
     }
 
-    /// A row outside the stored-norm range gets an infinite band, so it always reaches
-    /// the scorer: under cosine, `[-1e-23, 0, 0]` has a stored norm below `2^-50`, and
-    /// the scorer gives it `2` against `[1, 0, 0]` where pgvector's value is `1`.
+    /// `Band::bounds` gives an infinite band to a row that the read marks outside the
+    /// stored-norm range, so the row always reaches the scorer. This test passes
+    /// `inside = false` itself. The `t3c-top2` row of `tests/test_search_vectors_scores.py`
+    /// holds the SQL predicate that sets `inside`.
     #[test]
     fn a_row_outside_the_stored_range_always_reaches_the_scorer() {
         let band = band(DistanceFunction::Cosine, &[1.0, 0.0, 0.0]).expect("a band");

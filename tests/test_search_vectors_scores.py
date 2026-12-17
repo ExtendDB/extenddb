@@ -13,7 +13,8 @@ Measured against the live service in us-east-1 on 2026-12-16 and
 five vector indexes: three over a 3-component attribute (COSINE,
 EUCLIDEAN and DOT_PRODUCT), one DOT_PRODUCT index over 8 components and
 one over 16. Two more tables hold the items of the TopK tests. The test
-of a condition among equal scores runs against ExtendDB only.
+of a condition among equal scores and the t3c TopK row run against
+ExtendDB only. Each skip reason gives the service's answer.
 
 The module skips when the target backend does not support vector indexes,
 unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.
@@ -32,13 +33,6 @@ from search_vectors_wire import (
     signed_post,
     table_name,
     wait_active,
-)
-
-# A check of ExtendDB's own reads. In us-east-1 on 2026-12-17 a TopK 1 search
-# with a condition among 200 equal scores answered {"SearchResults": []} for 66
-# and then 70 of the 200 conditions, more than two minutes after the writes.
-extenddb_only = pytest.mark.skipif(
-    _is_real_dynamodb(), reason="extenddb_only: skipped against DynamoDB"
 )
 
 # Vector index name: its attribute, dimensions and distance function.
@@ -253,6 +247,20 @@ CUT = {
             "c4-mix": ("0.6", "0.8", "0", "0"),
         },
     ),
+    # Issue #2366. The 32-bit squared norms of t-a-far and t-b-near are zero, so a
+    # cosine with a zero-norm guard orders both as 1.0. ExtendDB scores them 2.0 and
+    # 0.0, and t-n-other 1.7071068286895752.
+    "t3c": (
+        "t3",
+        3,
+        "COSINE",
+        ("1", "0", "0"),
+        {
+            "t-a-far": ("-1e-23", "0", "0"),
+            "t-b-near": ("1e-23", "0", "0"),
+            "t-n-other": ("-1", "1", "0"),
+        },
+    ),
     # w-far scores 10 and w-near 11, but a bound on the inner product that grows with
     # the stored norm puts w-far first. Next to w-top, which scores 100, an answer of
     # two hits holds w-near only when the search reads on past the best hit's bound.
@@ -271,9 +279,20 @@ CUT = {
 
 # Index, TopK, and the items that score best, which the answer holds.
 CUT_ROWS = [
-    ("cos4", 1, {"c4-big"}),
-    ("cos4", 2, {"c4-big", "c4-near"}),
-    ("n3w", 2, {"w-top", "w-near"}),
+    pytest.param("cos4", 1, {"c4-big"}, id="cos4-top1"),
+    pytest.param("cos4", 2, {"c4-big", "c4-near"}, id="cos4-top2"),
+    pytest.param(
+        "t3c",
+        2,
+        {"t-b-near", "t-n-other"},
+        id="t3c-top2",
+        marks=pytest.mark.skipif(
+            _is_real_dynamodb(),
+            reason="extenddb_only: in us-east-1 on 2026-12-17 the service scored t-a-far 1 "
+            "in one run, and the row passed in the runs before it",
+        ),
+    ),
+    pytest.param("n3w", 2, {"w-top", "w-near"}, id="n3w-top2"),
 ]
 
 
@@ -359,7 +378,11 @@ def tie_table():
         _delete(name)
 
 
-@extenddb_only
+@pytest.mark.skipif(
+    _is_real_dynamodb(),
+    reason="extenddb_only: in us-east-1 on 2026-12-17 a TopK 1 search gave no hit for 66 and "
+    "then 70 of the 200 conditions, more than two minutes after the writes",
+)
 def test_a_condition_finds_its_item_among_equal_scores(tie_table):
     """Every copy scores 14. A search reads rows of equal scores in some order of
     its own, so the one copy that the condition matches can come after the rows a
@@ -393,9 +416,7 @@ def test_a_condition_finds_its_item_among_equal_scores(tie_table):
     assert not wrong, wrong
 
 
-@pytest.mark.parametrize(
-    ("index", "k", "best"), CUT_ROWS, ids=[f"{r[0]}-top{r[1]}" for r in CUT_ROWS]
-)
+@pytest.mark.parametrize(("index", "k", "best"), CUT_ROWS)
 def test_top_k_holds_the_items_that_score_best(cut_table, index, k, best):
     _, _, _, query, items = CUT[index]
     every = _served(cut_table, index, query, len(items))
