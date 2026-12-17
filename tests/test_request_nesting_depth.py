@@ -1234,6 +1234,52 @@ OLDER_FORM_ROWS = [
             ("null-in-map-after-unknown", {"M": {"u": UNKNOWN, "a": None}}),
         )
     ),
+    # Nor is a null attribute value of `Item`, `Key` or
+    # `ExpressionAttributeValues`, a null item of an `AttributeValueList`, or a
+    # null `Expected` or `AttributeUpdates` entry.
+    *(
+        pytest.param(op, {**members, **XOR}, _faults(CO), id=name)
+        for op, name, members in (
+            ("PutItem", "put-null-attribute", {"Item": _item_x(None)}),
+            ("DeleteItem", "delete-null-key-attribute", {"Key": _item_x(None)}),
+            ("UpdateItem", "update-null-key-attribute", {"Key": _item_x(None)}),
+            ("PutItem", "put-null-expression-value", {"ExpressionAttributeValues": {":v": None}}),
+            (
+                "PutItem",
+                "put-null-in-entry-list",
+                {"Expected": _expected_e({"ComparisonOperator": "EQ", "AttributeValueList": [None]})},
+            ),
+            ("PutItem", "put-null-expected-entry", {"Expected": _expected_e(None)}),
+            ("UpdateItem", "update-null-attribute-updates-entry", {"AttributeUpdates": {"u": None}}),
+        )
+    ),
+    # A value of the wrong JSON type after such a null is still the answer.
+    pytest.param(
+        "PutItem",
+        {"Item": {**_item_x(None), "y": {"S": 5}}, **XOR},
+        NOT_A_STRING,
+        id="put-number-after-null-attribute",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": _expected_e({"ComparisonOperator": "EQ", "AttributeValueList": [None, {"S": 5}]}), **XOR},
+        NOT_A_STRING,
+        id="put-number-after-null-in-entry-list",
+    ),
+    # A `B` text or `BS` member whose `=` padding is left out or cut short.
+    *(
+        pytest.param(
+            "PutItem",
+            {"Item": _item_x(value), **XOR},
+            ("SerializationException", f"Base64 encoded length is expected a multiple of 4 bytes but found: {found}"),
+            id=f"put-{name}",
+        )
+        for name, value, found in (
+            ("unpadded-binary", {"B": "YQ"}, 2),
+            ("binary-with-one-pad", {"B": "YQ="}, 3),
+            ("unpadded-binary-set-member", {"BS": ["YQ"]}, 2),
+        )
+    ),
     pytest.param(
         "PutItem",
         {"Expected": _expected_e({"Value": {"M": {"a": UNKNOWN, "b": {"S": 5}}}}), **XOR},

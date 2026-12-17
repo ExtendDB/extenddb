@@ -14,7 +14,7 @@ use extenddb_core::map_order::hash_map_order;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
     AttributeValueUpdate, DeleteItemInput, ExpectedAttributeValue, PutItemInput, UpdateItemInput,
-    decode_base64,
+    decode_padded_base64,
 };
 use extenddb_core::validation::table_name_length::{
     MEMBER_MAX, MEMBER_TOO_LONG, MEMBER_TOO_SHORT, PATTERN_CLAUSE, count_clause, table_name_bounds,
@@ -312,16 +312,21 @@ fn read_fault<'de, T: Deserialize<'de>>(
 }
 
 /// The `SerializationException` of [`check_types`] for the attribute value
-/// `value`, with the `B` decoder of an item, or `None`. It finds a payload of
-/// the wrong JSON type anywhere in `value`, the first in the order of the
-/// body. It reads a type descriptor with a null payload as absent, and a null
-/// value of an `M` or item of an `L` as no fault, and passes over a type
-/// descriptor that it does not know. The service lists the member faults
-/// beside these, and gives the exception for a payload of the wrong JSON type
-/// before or after them in one value, in a list, in a set, or two maps deep
-/// (measured 2026-12-17).
+/// `value`, or `None`. It decodes a `B` text or `BS` member with its `=`
+/// padding, as for a PartiQL parameter: the service refuses `YQ` and `YQ=`
+/// in this form (measured 2026-12-17). It finds a payload of the wrong JSON
+/// type anywhere in `value`, the first in the order of the body. It reads a
+/// null `value`, a null value of an `M` and a null item of an `L` as no
+/// fault, and a type descriptor with a null payload as absent, and passes
+/// over a type descriptor that it does not know. The service lists the
+/// member faults beside these, and gives the exception for a payload of the
+/// wrong JSON type before or after them in one value, in a list, in a set,
+/// or two maps deep (measured 2026-12-17).
 fn value_fault(value: &Value) -> Option<DynamoDbError> {
-    check_types(value, decode_base64)
+    if value.is_null() {
+        return None;
+    }
+    check_types(value, decode_padded_base64)
         .err()
         .map(crate::serialization_exception)
 }
@@ -329,8 +334,12 @@ fn value_fault(value: &Value) -> Option<DynamoDbError> {
 /// The `SerializationException` of an entry of `Expected` or
 /// `AttributeUpdates` read as `E`, or `None`. Its `Value` and each item of its
 /// `AttributeValueList` go through [`value_fault`], and each other field is
-/// read alone. A null field is left out, as a missing one is.
+/// read alone. A null entry or field is left out, as a missing one is
+/// (measured 2026-12-17).
 fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
+    if entry.is_null() {
+        return None;
+    }
     let Value::Object(fields) = entry else {
         return read_fault::<E>(entry);
     };
