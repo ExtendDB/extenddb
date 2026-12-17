@@ -48,14 +48,12 @@ from __future__ import annotations
 import time
 
 import pytest
-from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import REPEATED_NAME, refused, scoped_table
 
 NEVER_CREATED = "never-created-key-definitions"
 INVALID = "Invalid KeySchema: Some index key attribute have no definition"
 SAME_NAME = "Both the Hash Key and the Range Key element in the KeySchema have the same name"
-REPEATED = "The KeySchema contains multiple key attributes with the same name"
 
 
 def listed(keys: str, names: str) -> str:
@@ -70,15 +68,6 @@ def defs(spec: str) -> list[dict]:
 def keys(spec: str) -> list[dict]:
     """A key schema in any order, as ``name:HASH name:RANGE``."""
     return [{"AttributeName": p.split(":")[0], "KeyType": p.split(":")[1]} for p in spec.split()]
-
-
-def _message(call) -> str:
-    with pytest.raises(ClientError) as exc_info:
-        call()
-    err = exc_info.value.response["Error"]
-    assert err["Code"] == "ValidationException", err
-    assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400, err
-    return err["Message"]
 
 
 def _update(client, spec, key_schema):
@@ -149,7 +138,7 @@ UPDATE_TABLE = [
                          ids=[c[0] for c in UPDATE_TABLE])
 def test_update_table_gsi_create_answers_the_measured_sentence(dynamodb_client, case, spec, key_schema,
                                                                expected):
-    assert _message(_update(dynamodb_client, spec, key_schema)) == expected
+    assert refused(_update(dynamodb_client, spec, key_schema)) == expected
 
 
 KEY_SCHEMA_LENGTH = ("1 validation error detected: Value '[KeySchemaElement(attributeName=a, keyType={}), "
@@ -176,16 +165,17 @@ CREATE_TABLE = [
      listed("r, g", "h, pk, g")),
     # A GSI that names its undefined key twice gets the #1509 sentence, not
     # the listing (measured 2026-12-13).
-    ("gsi_repeated_key_before_listing", "pk:S x:S y:S", keys("pk:HASH"), [keys("g:HASH g:HASH")], [], REPEATED),
+    ("gsi_repeated_key_before_listing", "pk:S x:S y:S", keys("pk:HASH"), [keys("g:HASH g:HASH")], [],
+     REPEATED_NAME),
     ("gsi_repeated_key_of_three_before_listing", "pk:S x:S y:S z:S", keys("pk:HASH"),
-     [keys("g:HASH g:HASH g:RANGE")], [], REPEATED),
+     [keys("g:HASH g:HASH g:RANGE")], [], REPEATED_NAME),
     # A name defined twice, naming the name whose second definition comes first.
     ("duplicate_table_key", "pk:S pk:S", keys("pk:HASH"), [], [], "Attribute Name is duplicated: pk"),
     # A table key schema that repeats a name answers ahead of a name defined
     # twice (measured 2026-12-13).
-    ("table_repeated_key_before_duplicate", "pk:S pk:S", keys("pk:HASH pk:HASH"), [], [], REPEATED),
-    ("table_repeated_range_before_duplicate", "pk:S pk:S", keys("pk:RANGE pk:RANGE"), [], [], REPEATED),
-    ("table_repeated_range_before_shape", "pk:S x:S", keys("pk:RANGE pk:RANGE"), [], [], REPEATED),
+    ("table_repeated_key_before_duplicate", "pk:S pk:S", keys("pk:HASH pk:HASH"), [], [], REPEATED_NAME),
+    ("table_repeated_range_before_duplicate", "pk:S pk:S", keys("pk:RANGE pk:RANGE"), [], [], REPEATED_NAME),
+    ("table_repeated_range_before_shape", "pk:S x:S", keys("pk:RANGE pk:RANGE"), [], [], REPEATED_NAME),
     ("duplicate_two_types", "pk:S pk:N", keys("pk:HASH"), [], [], "Attribute Name is duplicated: pk"),
     ("duplicate_and_a_missing_key", "pk:S pk:S", keys("pk:HASH sk:RANGE"), [], [], "Attribute Name is duplicated: pk"),
     ("duplicate_index_key", "pk:S g:S g:S", keys("pk:HASH"), [keys("g:HASH")], [], "Attribute Name is duplicated: g"),
@@ -222,7 +212,7 @@ CREATE_TABLE = [
                          ids=[c[0] for c in CREATE_TABLE])
 def test_create_table_answers_the_measured_sentence(dynamodb_client, case, spec, table_keys, gsis, lsis,
                                                     expected):
-    assert _message(_create(dynamodb_client, spec, table_keys, gsis, lsis)) == expected
+    assert refused(_create(dynamodb_client, spec, table_keys, gsis, lsis)) == expected
 
 
 BILLING = ("One or more parameter values were invalid: Neither ReadCapacityUnits nor WriteCapacityUnits "
@@ -240,7 +230,7 @@ def test_create_table_reports_a_billing_fault_first(dynamodb_client, spec, table
         dynamodb_client.create_table(
             TableName=NEVER_CREATED, AttributeDefinitions=defs(spec), KeySchema=table_keys,
             BillingMode="PAY_PER_REQUEST", ProvisionedThroughput={"ReadCapacityUnits": 1, "WriteCapacityUnits": 1})
-    assert _message(call) == BILLING
+    assert refused(call) == BILLING
 
 
 def _wait_for_index(client, table, index, timeout=1800.0):
