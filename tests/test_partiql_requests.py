@@ -585,8 +585,11 @@ def test_an_empty_client_request_token_is_too_short(client, table):
 # --- the order of a map's members in the echo ---------------------------------
 #
 # The service prints a map's members in the order of the buckets a Java
-# HashMap sorts them into. These maps have no two keys in one bucket, so the
-# order does not depend on the order the request lists them in.
+# HashMap sorts them into. The first four maps have no two keys in one
+# bucket, so the order does not depend on the order the request lists them
+# in. The ten keys of the last one put nine keys in bucket 0 of 16: the ninth
+# doubles the table to 32, and the keys of one bucket keep the order the
+# request lists them in (measured 2026-12-17).
 
 
 def _map(*names: str) -> dict:
@@ -603,8 +606,11 @@ def _echoed_map(*names: str) -> str:
     [(("c", "a", "p"), ("p", "a", "c")),
      (("zeta", "alpha", "mid", "beta"), ("zeta", "mid", "beta", "alpha")),
      (("m0", "m1", "m2"), ("m1", "m2", "m0")),
-     (("k0", "k1", "k2", "k3", "k4", "k5"), ("k3", "k4", "k5", "k0", "k1", "k2"))],
-    ids=["three keys", "four keys", "three keys in four buckets", "six keys in eight buckets"],
+     (("k0", "k1", "k2", "k3", "k4", "k5"), ("k3", "k4", "k5", "k0", "k1", "k2")),
+     (("aq", "aa", "br", "bb", "cs", "cc", "dt", "dd", "eu", "pk"),
+      ("aa", "bb", "cc", "dd", "aq", "br", "cs", "dt", "eu", "pk"))],
+    ids=["three keys", "four keys", "three keys in four buckets", "six keys in eight buckets",
+         "nine keys in one bucket of sixteen"],
 )
 def test_a_batch_past_its_limit_echoes_a_map_in_the_service_order(client, table, sent, printed):
     plain = _select(table)
