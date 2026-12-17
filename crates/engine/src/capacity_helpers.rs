@@ -432,7 +432,7 @@ pub type IndexUnits = std::collections::HashMap<String, f64>;
 /// member that wrote nothing (a `ConditionCheck`, a `Delete` of a missing item)
 /// has no image and adds nothing.
 #[must_use]
-pub fn transact_index_units<'a>(
+pub fn transact_index_units<'a, S: std::hash::BuildHasher>(
     members: impl Iterator<
         Item = (
             &'a str,
@@ -441,7 +441,7 @@ pub fn transact_index_units<'a>(
             Option<&'a Item>,
         ),
     >,
-    allocating: &std::collections::HashMap<&str, Vec<String>>,
+    allocating: &std::collections::HashMap<&str, Vec<String>, S>,
 ) -> std::collections::HashMap<&'a str, (IndexUnits, IndexUnits, IndexUnits)> {
     let mut per_table: std::collections::HashMap<&str, (IndexUnits, IndexUnits, IndexUnits)> =
         std::collections::HashMap::new();
