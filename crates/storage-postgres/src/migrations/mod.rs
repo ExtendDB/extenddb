@@ -231,6 +231,33 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "7b608fee64fc6c8d065d418f858287ba45e1cbc42748238974592fcae215893d",
+        fingerprint: Some("0013_escape_control_chars/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Data,
+        checksum: "7b608fee64fc6c8d065d418f858287ba45e1cbc42748238974592fcae215893d",
+        fingerprint: Some("0013_escape_control_chars/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "12965f0eee05fa5e0e4b86446425ad57c61265efc666a982ccae62d6ddd76a1c",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print

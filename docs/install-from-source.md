@@ -217,7 +217,7 @@ Check the build:
 
 <!-- x-release-please-start-version -->
 ```
-extenddb 1.1.0
+extenddb 1.2.0
 catalog migration 15 (postgres)
 commit ceb6a63a
 built 2026-10-24T08:37:05Z
@@ -437,7 +437,7 @@ The banner follows an ASCII wordmark:
 
 <!-- x-release-please-start-version -->
 ```
-extenddb 1.1.0 (catalog migration 15) starting on 127.0.0.1:18443
+extenddb 1.2.0 (catalog migration 15) starting on 127.0.0.1:18443
   storage: postgres (postgresql://extenddb:***@localhost:5432/extenddb_catalog)
   backup store: none ([backup.store] is absent); CreateBackup writes in-catalog backups
 ```

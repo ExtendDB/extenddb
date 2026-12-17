@@ -211,6 +211,24 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "9543662e439593cede6ee1d70a7e03135eaba09fa23d9aa58ad3233fcf0796c0",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "00ca078e1219fa28488341ab024ae6e553be9b67b171d7e9d88acf93373c5b1d",
+        fingerprint: Some("0014_principal_creation_seconds/cassandra/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
