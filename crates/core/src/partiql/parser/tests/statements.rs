@@ -698,6 +698,38 @@ fn a_bare_count_star_is_an_unsupported_call_agg() {
         );
     }
     assert_eq!(err("count(*) IS MISSING"), "Unsupported operation: IsType");
+    // Head answers, not measured on the service: they pin the guard of
+    // `count_star_operator_follows` (each token of the shape, `NOT` only
+    // before `IN`, case, spacing, a comment, a trailing `;` or `?`).
+    for sql in [
+        "count(1) = 1",
+        "count(x) = 1",
+        "COUNT(*) = 1",
+        "count ( * ) <> 1",
+        "count(*) IS NOT MISSING",
+        "count(*) = 1;",
+        "count(*) -- c\n= 1",
+        "count(*) = ?",
+    ] {
+        assert_eq!(
+            err(sql),
+            crate::partiql::parser::EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+    }
+    for sql in [
+        "sum(*) = 1",
+        "count(* 1) = 1",
+        "count(* 1 = 1",
+        "count(*) NOT LIKE 'a'",
+        "count(*) NOT BETWEEN 1 AND 2",
+    ] {
+        assert_eq!(err(sql), wf("Unexpected term"), "{sql}");
+    }
+    assert_eq!(
+        err("count(*) +"),
+        wf("Missing right-hand side expression of infix operator")
+    );
     // `(count(*) OR x)` answers the EXISTS text on the service; a group is
     // read as an operand here, not a condition, so it keeps main's answer.
     assert_eq!(err("(count(*) OR x)"), wf("Unexpected term"));
