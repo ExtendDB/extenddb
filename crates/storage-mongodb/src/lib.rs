@@ -345,11 +345,17 @@ static CATALOG_MIGRATIONS: migrations::MongoCatalogMigrations =
 ///
 /// The GSI cache is per-process. When multiple ExtendDB instances share a
 /// catalog, an admin creating or dropping a GSI on instance A does not
-/// invalidate instance B's cache. Bounding cache entries by wall-clock age
-/// gives eventual convergence at a small cost (one catalog `find` per table
-/// per TTL window), which is far cheaper than the cost of silently skipping
-/// index updates on tables where GSIs were added out-of-band.
-const GSI_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// invalidate instance B's cache, so entries are bounded by age: one catalog
+/// `find` per table per TTL window. A "no indexes" entry is not what keeps
+/// B's writes in the index after A adds one: every write B routes through a
+/// sessionless path checks the catalog after it lands
+/// (`data_engine::index_recheck`), and the index's reconcile pass, which runs
+/// once this TTL and a margin have passed since the index row appeared,
+/// repairs a write whose process stopped before that check
+/// (`data_engine::index_reconcile`). That pass relies on an entry's age being
+/// counted from before the catalog read that produced it
+/// ([`GsiObservation`]).
+pub(crate) const GSI_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Per-process cache of whether a table has any GSIs.
 ///
@@ -392,15 +398,21 @@ impl GsiCache {
     }
 
     /// Publish a catalog observation only if no newer local mutation occurred
-    /// while the observation was in flight.
-    fn set_if_generation(&self, table_id: &str, expected_generation: u64, has_gsi: bool) -> bool {
+    /// while the observation was in flight. The entry's age counts from when
+    /// the observation started, before its catalog read, not from now.
+    fn set_if_generation(
+        &self,
+        table_id: &str,
+        observation: GsiObservation,
+        has_gsi: bool,
+    ) -> bool {
         let generation = self.generations.entry(table_id.to_owned()).or_insert(0);
-        if *generation != expected_generation {
+        if *generation != observation.generation {
             return false;
         }
 
         self.entries
-            .insert(table_id.to_owned(), (has_gsi, std::time::Instant::now()));
+            .insert(table_id.to_owned(), (has_gsi, observation.started));
         true
     }
 
@@ -413,6 +425,22 @@ impl GsiCache {
     }
 }
 
+/// A catalog observation of whether a table has indexes, taken before the
+/// transaction that reads the catalog starts: the cache generation it must
+/// still match to publish, and the instant it started.
+///
+/// The instant is what a published entry's age counts from. A transaction
+/// can read the catalog as of its snapshot, which is established at its first
+/// operation, so counting from the publish would let an entry outlive, by the
+/// length of the transaction, the moment an index row it did not see was
+/// inserted; the reconcile pass of a new index relies on no "no indexes"
+/// entry living longer than [`GSI_CACHE_TTL`] past that moment.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GsiObservation {
+    generation: u64,
+    started: std::time::Instant,
+}
+
 /// `MongoDB` storage backend.
 ///
 /// Cloning is cheap and shares the connection pool and the GSI cache; a
@@ -423,11 +451,12 @@ pub struct MongoEngine {
     pub(crate) catalog_db: mongodb::Database,
     data_db: mongodb::Database,
     region: String,
-    /// Cache of `table_id` -> (`has_gsi`, insertion time). Avoids catalog
+    /// Cache of `table_id` -> (`has_gsi`, observation start). Avoids catalog
     /// queries on every write for tables with no GSIs. Entries older than
-    /// [`GSI_CACHE_TTL`] are treated as misses and re-read from the catalog,
-    /// so GSI additions/removals on other ExtendDB instances converge within
-    /// the TTL window.
+    /// [`GSI_CACHE_TTL`] are treated as misses and re-read from the catalog.
+    /// A GSI another instance adds is maintained by this process's writes
+    /// before its entry expires through the checks described at
+    /// [`GSI_CACHE_TTL`].
     gsi_cache: Arc<GsiCache>,
     /// Read concern applied to every multi-document transaction this engine
     /// opens. Defaults to `snapshot` (real MongoDB); configurable via
@@ -698,9 +727,12 @@ impl MongoEngine {
         self.gsi_cache.get_fresh(table_id)
     }
 
-    /// Return the generation for an in-flight catalog observation.
-    pub(crate) fn gsi_cache_generation(&self, table_id: &str) -> u64 {
-        self.gsi_cache.generation(table_id)
+    /// Start a catalog observation: its generation and its start instant.
+    pub(crate) fn gsi_cache_generation(&self, table_id: &str) -> GsiObservation {
+        GsiObservation {
+            generation: self.gsi_cache.generation(table_id),
+            started: std::time::Instant::now(),
+        }
     }
 
     /// Record a fresh GSI-cache observation for `table_id`.
@@ -712,11 +744,11 @@ impl MongoEngine {
     pub(crate) fn gsi_cache_set_if_generation(
         &self,
         table_id: &str,
-        expected_generation: u64,
+        observation: GsiObservation,
         has_gsi: bool,
     ) -> bool {
         self.gsi_cache
-            .set_if_generation(table_id, expected_generation, has_gsi)
+            .set_if_generation(table_id, observation, has_gsi)
     }
 
     /// Remove a GSI-cache entry (e.g., on GSI drop or table delete).
@@ -741,8 +773,8 @@ impl MongoEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::GsiCache;
     use super::client_options_with_pool_size;
+    use super::{GSI_CACHE_TTL, GsiCache, GsiObservation};
     use std::time::Duration;
 
     #[tokio::test]
@@ -765,10 +797,37 @@ mod tests {
         assert_eq!(options.max_pool_size, Some(20));
     }
 
+    fn observe(cache: &GsiCache, table_id: &str) -> GsiObservation {
+        GsiObservation {
+            generation: cache.generation(table_id),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_published_observation_ages_from_its_start() {
+        let cache = GsiCache::default();
+        let Some(started) = std::time::Instant::now()
+            .checked_sub(GSI_CACHE_TTL + std::time::Duration::from_secs(1))
+        else {
+            return;
+        };
+        let observation = GsiObservation {
+            generation: cache.generation("table-1"),
+            started,
+        };
+        assert!(cache.set_if_generation("table-1", observation, false));
+        assert_eq!(cache.get_fresh("table-1"), None);
+
+        let observation = observe(&cache, "table-1");
+        assert!(cache.set_if_generation("table-1", observation, false));
+        assert_eq!(cache.get_fresh("table-1"), Some(false));
+    }
+
     #[test]
     fn stale_observation_cannot_overwrite_newer_mutation() {
         let cache = GsiCache::default();
-        let observed_generation = cache.generation("table-1");
+        let observed_generation = observe(&cache, "table-1");
 
         cache.set("table-1", true);
 
@@ -781,7 +840,7 @@ mod tests {
         let cache = GsiCache::default();
 
         cache.set("table-1", true);
-        let observed_generation = cache.generation("table-1");
+        let observed_generation = observe(&cache, "table-1");
         cache.invalidate("table-1");
 
         assert!(!cache.set_if_generation("table-1", observed_generation, true));
