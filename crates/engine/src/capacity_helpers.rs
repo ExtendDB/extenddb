@@ -150,8 +150,10 @@ pub fn index_write_units(
 /// the PROJECTED index entry changes (which is not the same rule the public
 /// docs state), and DOUBLED when the search-schema HASH value changes, because
 /// the entry moves partition and is billed as a delete plus an insert. Only an
-/// image in the index ([`in_vector_index`]) has an entry. The charged image is
-/// the written one, or the old one for a delete and for a write that takes the
+/// image that has the vector attribute, and the search-schema HASH attribute
+/// when the index declares one, is charged: [`in_vector_index`] checks that
+/// they are present, not their values (#2373). The charged image is the
+/// written one, or the old one for a delete and for a write that takes the
 /// item out of the index (measured 2026-12-16: an `UpdateItem` or `PutItem`
 /// that removes the search-schema HASH attribute is charged the old image).
 ///
@@ -689,15 +691,18 @@ mod tests {
     }
 
     /// The vector charge of items in and out of a search schema, measured in
-    /// us-east-1 on 2026-12-16, each request twice with the same answer. The
-    /// index covers `embedding` (3 dimensions, `ALL`) with the search schema
-    /// `tenant` HASH, and `color` `INLINE_FILTER` where a row says so. `None`
-    /// is an answer with no `VectorIndexes`.
+    /// us-east-1, each request twice with the same answer. On 2026-12-16 the
+    /// index `schema` covers `embedding` (3 dimensions, `ALL`) with the search
+    /// schema `tenant` HASH, and `color` `INLINE_FILTER` where a row says so.
+    /// On 2026-12-17 a table has two indexes on `embedding`: `keys`
+    /// (`KEYS_ONLY`, `tenant` HASH) and `incl` (`INCLUDE` of `note`, `region`
+    /// HASH). Its rows with `blob` are charged the 1,024-byte floor, because
+    /// neither index projects `blob`. An empty list of charges is an answer
+    /// with no `VectorIndexes`.
     #[test]
     fn a_vector_index_charges_only_the_items_its_search_schema_takes() {
-        use extenddb_core::types::{
-            SearchSchemaElement, SearchSchemaElementType, VectorIndexKeyInfo,
-        };
+        use extenddb_core::types::SearchSchemaElementType::{self, Hash, InlineFilter};
+        use extenddb_core::types::{SearchSchemaElement, VectorIndexKeyInfo};
         let s = |text: &str| AttributeValue::S(text.to_owned());
         let vector = |first: &str| {
             let numbers = [first, "0", "0"].map(|n| AttributeValue::N(n.to_owned()));
@@ -726,47 +731,81 @@ mod tests {
         no_vector.remove("embedding");
         let no_color = item("f-hash-1", vec![t1.clone()]);
         let no_tenant = item("f-filter-1", vec![("color", s("red"))]);
-        // (what, `color` INLINE_FILTER, old item, new item, charge). A write
-        // that drops `tenant` is charged the old item.
+        let region = item("opt-x2-1", vec![("region", s("r1"))]);
+        let new_vector_two = item("opt-x4-1", vec![blob.clone(), ("embedding", vector("0"))]);
+        // In both indexes of the two-index table, with `blob`, which neither
+        // index projects.
+        let both = |pk: &str| item(pk, vec![blob.clone(), t1.clone(), ("region", s("r1"))]);
+        let mut noted_two = both("p-k2-1");
+        noted_two.insert("note".to_owned(), s("n"));
+        let mut extra_two = both("p-k4-1");
+        extra_two.insert("extra1".to_owned(), s("n"));
+        // A vector index on `embedding`, 3 dimensions.
+        let index = |name: &str,
+                     schema: &[(&str, SearchSchemaElementType)],
+                     projection_type: ProjectionType,
+                     non_key: Option<&str>| VectorIndexKeyInfo {
+            index_name: name.to_owned(),
+            dimensions: 3,
+            vector_attribute_name: "embedding".to_owned(),
+            search_schema: schema
+                .iter()
+                .map(|&(attribute, element_type)| SearchSchemaElement {
+                    attribute_name: attribute.to_owned(),
+                    element_type,
+                })
+                .collect(),
+            projection: Projection {
+                projection_type,
+                non_key_attributes: non_key.map(|name| vec![name.to_owned()]),
+            },
+        };
+        #[rustfmt::skip]
+        let (hash, filter, two) = (
+            vec![index("schema", &[("tenant", Hash)], ProjectionType::All, None)],
+            vec![index("schema", &[("tenant", Hash), ("color", InlineFilter)], ProjectionType::All, None)],
+            vec![
+                index("keys", &[("tenant", Hash)], ProjectionType::KeysOnly, None),
+                index("incl", &[("region", Hash)], ProjectionType::Include, Some("note")),
+            ],
+        );
+        // (what, indexes, old item, new item, charges). A write that drops
+        // `tenant` is charged the old item.
         #[rustfmt::skip]
         let rows = [
-            ("put, no tenant", false, None, Some(item("no-tenant-1", vec![])), None),
-            ("put, tenant", false, None, Some(item("with-tenant-1", vec![t1.clone()])), Some(1024.0)),
-            ("update of the vector", false, out("upd-out-1"), Some(new_vector), None),
-            ("update of another attribute", false, out("upd-oth-1"), Some(noted), None),
-            ("delete", false, out("del-out-1"), None, None),
-            ("update adds tenant", false, out("upd-enter-1"), inside("upd-enter-1"), Some(1146.0)),
-            ("update drops tenant", false, inside("upd-leave-1"), out("upd-leave-1"), Some(1146.0)),
-            ("put, tenant and no vector", false, None, Some(no_vector), None),
-            ("put, tenant and no color", true, None, Some(no_color), Some(1024.0)),
-            ("put, color and no tenant", true, None, Some(no_tenant), None),
+            ("put, no tenant", &hash, None, Some(item("no-tenant-1", vec![])), vec![]),
+            ("put, tenant", &hash, None, Some(item("with-tenant-1", vec![t1.clone()])), vec![("schema", 1024.0)]),
+            ("update of the vector", &hash, out("upd-out-1"), Some(new_vector), vec![]),
+            ("update of another attribute", &hash, out("upd-oth-1"), Some(noted), vec![]),
+            ("delete", &hash, out("del-out-1"), None, vec![]),
+            ("update adds tenant", &hash, out("upd-enter-1"), inside("upd-enter-1"), vec![("schema", 1146.0)]),
+            ("update drops tenant", &hash, inside("upd-leave-1"), out("upd-leave-1"), vec![("schema", 1146.0)]),
+            ("put, tenant and no vector", &hash, None, Some(no_vector), vec![]),
+            ("put, tenant and no color", &filter, None, Some(no_color), vec![("schema", 1024.0)]),
+            ("put, color and no tenant", &filter, None, Some(no_tenant), vec![]),
+            ("two indexes, put with tenant", &two, None, Some(item("opt-x1-1", vec![t1.clone()])), vec![("keys", 1024.0)]),
+            ("two indexes, put with region", &two, None, Some(region), vec![("incl", 1024.0)]),
+            ("two indexes, put with neither", &two, None, Some(item("opt-x3-1", vec![])), vec![]),
+            ("two indexes, update of the vector", &two, out("opt-x4-1"), Some(new_vector_two), vec![]),
+            ("two indexes, put with tenant and blob", &two, None, Some(item("p-k1-1", vec![blob.clone(), t1.clone()])), vec![("keys", 1024.0)]),
+            ("two indexes, update of the INCLUDE attribute", &two, Some(both("p-k2-1")), Some(noted_two), vec![("incl", 1024.0)]),
+            ("two indexes, update of an attribute no index projects", &two, Some(both("p-k4-1")), Some(extra_two), vec![]),
         ];
-        for (what, filter, old, new, expected) in rows {
-            let element = |name: &str, element_type| SearchSchemaElement {
-                attribute_name: name.to_owned(),
-                element_type,
-            };
-            let mut search_schema = vec![element("tenant", SearchSchemaElementType::Hash)];
-            if filter {
-                search_schema.push(element("color", SearchSchemaElementType::InlineFilter));
-            }
+        let mut wrong = Vec::new();
+        for (what, indexes, old, new, expected) in rows {
             let mut info = indexed_table("t");
-            info.vector_indexes.push(VectorIndexKeyInfo {
-                index_name: "schema".to_owned(),
-                dimensions: 3,
-                vector_attribute_name: "embedding".to_owned(),
-                search_schema,
-                projection: Projection {
-                    projection_type: ProjectionType::All,
-                    non_key_attributes: None,
-                },
-            });
+            info.vector_indexes.clone_from(indexes);
             let expected: Vec<(String, f64)> = expected
-                .map(|b| ("schema".to_owned(), b))
                 .into_iter()
+                .map(|(name, bytes)| (name.to_owned(), bytes))
                 .collect();
             let charged = vector_write_charges(old.as_ref(), new.as_ref(), &info);
-            assert_eq!(charged, expected, "{what}");
+            if charged != expected {
+                wrong.push(format!(
+                    "{what}: charged {charged:?}, measured {expected:?}"
+                ));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
