@@ -4,7 +4,7 @@
 //! Error message templates captured from real `DynamoDB`.
 //! These are the exact messages `DynamoDB` returns — tenet 4 (errors are contracts).
 
-use crate::validation::table_name_length::{TOO_LONG, TOO_SHORT};
+use crate::validation::table_name_length::{PATTERN_CLAUSE, TOO_LONG, TOO_SHORT};
 
 /// Format a single validation constraint error in `DynamoDB`'s exact format.
 #[must_use]
@@ -120,11 +120,7 @@ pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
             "1 validation error detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 1".to_owned()
         }
         ErrorMessageKey::TableNameInvalidChars => {
-            format!(
-                "1 validation error detected: Value '{}' at 'tableName' failed to satisfy constraint: \
-                 Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
-                args[0]
-            )
+            validation_error(args[0], "tableName", PATTERN_CLAUSE)
         }
         ErrorMessageKey::TableNotFound => {
             "Requested resource not found".to_owned()

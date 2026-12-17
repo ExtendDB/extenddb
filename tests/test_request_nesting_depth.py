@@ -43,7 +43,7 @@ import pytest
 import requests
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 from raw_signed_request import client_post, signed_post
 
 NEST = "Nesting Levels have exceeded supported limits"
@@ -488,6 +488,38 @@ def _two_entries(wrappers: int) -> dict:
     return {"a": {"Value": _deep(wrappers)}, "b": {"Value": {"S": "x"}}}
 
 
+def _operator(entry: str) -> str:
+    return _value_set(
+        "BOGUS",
+        f"expected.{entry}.member.comparisonOperator",
+        ["IN", "NULL", "BETWEEN", "LT", "NOT_CONTAINS", "EQ", "GT", "NOT_NULL", "NE", "LE"]
+        + ["BEGINS_WITH", "GE", "CONTAINS"],
+    )
+
+
+def _action(entry: str) -> str:
+    return _value_set("BOGUS", f"attributeUpdates.{entry}.member.action", ["ADD", "DELETE", "PUT"])
+
+
+def _entries_bad_operator(*entries: str) -> dict:
+    """The deep value in `data`, then entries whose operator is `BOGUS`."""
+    bad = {"ComparisonOperator": "BOGUS", "AttributeValueList": [{"S": "a"}]}
+    return {"data": {"Value": _deep(100)}, **{entry: dict(bad) for entry in entries}}
+
+
+def _bad_actions(*entries: str) -> dict:
+    return {entry: {"Action": "BOGUS", "Value": {"S": "x"}} for entry in entries}
+
+
+# The service's texts for a member of the wrong JSON type.
+NOT_A_STRING = ("SerializationException", "NUMBER_VALUE cannot be converted to String")
+FIELD_TYPE = ("SerializationException", "Unexpected field type")
+VALUE_TYPE = ("SerializationException", "Unexpected value type in payload")
+ACCESS_DENIED = ("AccessDeniedException", "Access is denied")
+# Replaced with a table ARN of an account that no one holds.
+OTHER_ACCOUNT = object()
+
+
 # PutItem, UpdateItem and DeleteItem bodies that the service reads in its older
 # form, and its answer. Each body names a table that no table carries, holds
 # the key as its `Item` or `Key` and the `Expected` value
@@ -853,22 +885,179 @@ OLDER_FORM_ROWS = [
         _faults(RCC, RV),
         id="update-value-maps-62-rv-rcc",
     ),
+    # Names at the bounds, which pass to the nesting text of the deep value.
+    pytest.param(
+        "PutItem", {"TableName": "x" * 1024}, _faults(_name("x" * 1024, LONG)), id="put-name-1024"
+    ),
+    pytest.param("PutItem", {"TableName": "abc"}, NEST_FULL, id="put-name-3"),
+    pytest.param("PutItem", {"TableName": "x" * 255}, NEST_FULL, id="put-name-255"),
+    *(
+        pytest.param(
+            op,
+            {"TableName": "a" + EMOJI},
+            _faults(_name("a" + EMOJI, PATTERN)),
+            id=f"{op}-name-letter-and-emoji",
+        )
+        for op in ("PutItem", "UpdateItem")
+    ),
+    # The operator of an `Expected` entry and the action of an
+    # `AttributeUpdates` entry, in the order the request lists the entries.
+    pytest.param(
+        "PutItem",
+        {"Expected": _entries_bad_operator("other"), **BAD_RV},
+        _faults(RV, _operator("other")),
+        id="put-entry-operator-rv",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": _bad_actions("c"), **BAD_RV},
+        _faults(RV, _action("c")),
+        id="update-entry-action-rv",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": _entries_bad_operator("other"), **ALL_BAD},
+        _faults(RV, CO, RVOCCF, _operator("other"), RCC, RICM),
+        id="put-entry-operator-all-bad",
+    ),
+    pytest.param(
+        "PutItem",
+        {
+            "Expected": _entries_bad_operator("other"),
+            "Item": LEFT_OUT,
+            "TableName": LEFT_OUT,
+            **ALL_BAD,
+        },
+        _faults(RV, CO, _null("item"), RVOCCF, _operator("other"), RCC, RICM, _null("tableName")),
+        id="put-entry-operator-all-bad-no-item-no-name",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": _bad_actions("c"), **ALL_BAD},
+        _faults(RCC, RV, CO, RVOCCF, _action("c"), RICM),
+        id="update-entry-action-all-bad",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {
+            "Expected": _entries_bad_operator("other"),
+            "AttributeUpdates": _bad_actions("c"),
+            "Key": LEFT_OUT,
+            "TableName": LEFT_OUT,
+            **ALL_BAD,
+        },
+        _faults(
+            _operator("other"),
+            RCC,
+            _null("tableName"),
+            RV,
+            CO,
+            RVOCCF,
+            _action("c"),
+            RICM,
+            _null("key"),
+        ),
+        id="update-entry-operator-and-action-all-bad-no-key-no-name",
+    ),
+    pytest.param(
+        "DeleteItem",
+        {
+            "Expected": _entries_bad_operator("other"),
+            "Key": LEFT_OUT,
+            "TableName": LEFT_OUT,
+            **ALL_BAD,
+        },
+        _faults(RV, CO, RVOCCF, _operator("other"), RCC, RICM, _null("key"), _null("tableName")),
+        id="delete-entry-operator-all-bad-no-key-no-name",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": _entries_bad_operator("zeta", "alpha")},
+        _faults(_operator("zeta"), _operator("alpha")),
+        id="put-two-entry-operators",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": _bad_actions("zeta", "alpha")},
+        _faults(_action("zeta"), _action("alpha")),
+        id="update-two-entry-actions",
+    ),
+    # A member of the wrong JSON type gets the typed read's answer (the
+    # texts differ, #1012).
+    *(
+        pytest.param(op, {"ReturnValues": 5, **XOR}, NOT_A_STRING, id=f"{op}-return-values-number")
+        for op in ("PutItem", "UpdateItem")
+    ),
+    pytest.param("PutItem", {"TableName": 5, **XOR}, NOT_A_STRING, id="put-name-number"),
+    pytest.param("PutItem", {"Item": "x", **XOR}, FIELD_TYPE, id="put-item-string"),
+    pytest.param(
+        "PutItem",
+        {"Expected": "x", "Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "d": _deep(63)}, **XOR},
+        FIELD_TYPE,
+        id="put-expected-string-item-maps-63",
+    ),
+    pytest.param(
+        "PutItem", {"ConditionExpression": 5, **XOR}, NOT_A_STRING, id="put-condition-number"
+    ),
+    pytest.param(
+        "PutItem",
+        {"Expected": {"data": {"Value": _deep(100)}, "other": "x"}, **XOR},
+        VALUE_TYPE,
+        id="put-entry-string",
+    ),
+    pytest.param(
+        "PutItem",
+        {
+            "Expected": {
+                "data": {"Value": _deep(100)},
+                "other": {"ComparisonOperator": 5, "AttributeValueList": [{"S": "a"}]},
+            },
+            **XOR,
+        },
+        NOT_A_STRING,
+        id="put-entry-operator-number",
+    ),
+    pytest.param(
+        "UpdateItem",
+        {"AttributeUpdates": {"c": {"Action": 5, "Value": {"S": "x"}}}, **XOR},
+        NOT_A_STRING,
+        id="update-entry-action-number",
+    ),
+    pytest.param(
+        "PutItem",
+        {"Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "n": {"S": 5}}, **XOR},
+        NOT_A_STRING,
+        id="put-item-attribute-number",
+    ),
+    # A table ARN of another account gets the cross-account refusal first.
+    pytest.param("PutItem", {"TableName": OTHER_ACCOUNT, **BAD_RV}, ACCESS_DENIED, id="put-other-account-rv"),
+    pytest.param("PutItem", {"TableName": OTHER_ACCOUNT}, ACCESS_DENIED, id="put-other-account"),
 ]
 
 
 @pytest.mark.parametrize(("operation", "members", "message"), OLDER_FORM_ROWS)
 def test_the_older_form_lists_the_member_faults(dynamodb_client, operation, members, message):
     # Sent as a raw body: the rows carry members that no client library sends.
+    table = "extenddb-test-missing-" + uuid.uuid4().hex[:12]
     body = {
-        "TableName": "extenddb-test-missing-" + uuid.uuid4().hex[:12],
+        "TableName": table,
         ("Item" if operation == "PutItem" else "Key"): {"pk": {"S": "a"}, "sk": {"S": "1"}},
         "Expected": {"data": {"Value": _deep(100)}, "other": {"Value": {"S": "a"}}},
     }
     body.update(members)
     body = {member: value for member, value in body.items() if value is not LEFT_OUT}
+    if body.get("TableName") is OTHER_ACCOUNT:
+        # An account that neither the service nor the server knows.
+        account = f"{uuid.uuid4().int % 10**12:012d}"
+        region = dynamodb_client.meta.region_name
+        body["TableName"] = f"arn:aws:dynamodb:{region}:{account}:table/{table}"
     status, answer = client_post(dynamodb_client, operation, body)
+    code, text = message if isinstance(message, tuple) else ("ValidationException", message)
+    got = (answer.get("__type", "").split("#")[-1], answer.get("message", answer.get("Message")))
+    if code in ("SerializationException", "AccessDeniedException") and not _is_real_dynamodb():
+        # ExtendDB words a type fault with serde_json's text (#1012), and the
+        # cross-account refusal with the text of the newer form, which the
+        # service gives below 128 levels.
+        text = got[1]
     assert status == 400, answer
-    assert (
-        answer.get("__type", "").split("#")[-1],
-        answer.get("message", answer.get("Message")),
-    ) == ("ValidationException", message), answer
+    assert got == (code, text), answer

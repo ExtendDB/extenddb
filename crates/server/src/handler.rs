@@ -183,9 +183,15 @@ pub(crate) async fn handle_request(
     };
 
     // A PutItem, UpdateItem or DeleteItem that the service reads in its older
-    // form gets the member checks of that form first, ahead of the table name
-    // gate in `authorize_request` (see `extenddb_engine::check_older_form_members`).
-    if older_form(&operation, depth, &input)
+    // form gets the member checks of that form ahead of the table name gate in
+    // `authorize_request` (see `extenddb_engine::check_older_form_members`).
+    // A table ARN of another account gets the cross-account refusal of
+    // `authorize_request` first (measured 2026-12-17, us-east-1: PutItem with
+    // such an ARN and a `ReturnValues` fault, at 204 JSON levels, gets
+    // `AccessDeniedException`).
+    let older = older_form(&operation, depth, &input);
+    if older
+        && crate::authz_resource::cross_account::find(&operation, &input, &account_id).is_none()
         && let Err(e) = extenddb_engine::check_older_form_members(&operation, &input, &state.limits)
     {
         record_refused_request(&state.metrics, &e, &account_id, &operation);
@@ -431,7 +437,7 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
-    let bare_nesting = expected_nesting_is_bare(&operation, depth, &input);
+    let bare_nesting = expected_nesting_is_bare(older, &input);
 
     // --- Dispatch segment ---
     let dispatch_start = std::time::Instant::now();

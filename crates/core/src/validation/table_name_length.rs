@@ -60,11 +60,11 @@ pub const MAP_KEYS_NAME: &str = "Map keys must satisfy constraint: \
 /// The clause of a table name under the minimum length. It names the
 /// service's minimum, 3, whatever the deployment's is, as the sentence of
 /// [`validate_table_name`] does.
-pub const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
+pub(crate) const TOO_SHORT: &str = "Member must have length greater than or equal to 3";
 
 /// The clause of a table name over the maximum length, which names the
 /// service's maximum, 255, in the same way.
-pub const TOO_LONG: &str = "Member must have length less than or equal to 255";
+pub(crate) const TOO_LONG: &str = "Member must have length less than or equal to 255";
 
 /// The clause of a name outside the table name pattern.
 pub const PATTERN_CLAUSE: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
@@ -145,8 +145,15 @@ pub fn validate_table_arn_length(name: &str) -> Result<(), DynamoDbError> {
 /// The length clause a table name fails under the bounds `(min, max)`, in
 /// characters, or `None` for a name within them.
 #[must_use]
-pub fn length_clause(name: &str, (min, max): (usize, usize)) -> Option<&'static str> {
-    match name.chars().count() {
+pub fn length_clause(name: &str, bounds: (usize, usize)) -> Option<&'static str> {
+    count_clause(name.chars().count(), bounds)
+}
+
+/// [`length_clause`] for a name `count` units long, for an operation that
+/// counts a name in a unit other than characters.
+#[must_use]
+pub fn count_clause(count: usize, (min, max): (usize, usize)) -> Option<&'static str> {
+    match count {
         n if n < min => Some(TOO_SHORT),
         n if n > max => Some(TOO_LONG),
         _ => None,

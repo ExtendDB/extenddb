@@ -29,12 +29,12 @@ pub(super) fn older_form(operation: &str, depth: usize, input: &Value) -> bool {
 }
 
 /// Whether the texts of [`bare_nesting_text`] go without
-/// `1 validation error detected: `: a request in the [`older_form`] with no
-/// `ExpressionAttributeValues`. Beside those values the service answers an
-/// `Expected` value with its usage text, and a value nested past the limit
-/// in them with a text that names its key (#1858).
-pub(super) fn expected_nesting_is_bare(operation: &str, depth: usize, input: &Value) -> bool {
-    older_form(operation, depth, input)
+/// `1 validation error detected: `: a request in the [`older_form`] (`older`)
+/// with no `ExpressionAttributeValues`. Beside those values the service
+/// answers an `Expected` value with its usage text, and a value nested past
+/// the limit in them with a text that names its key (#1858).
+pub(super) fn expected_nesting_is_bare(older: bool, input: &Value) -> bool {
+    older
         && input
             .get("ExpressionAttributeValues")
             .is_none_or(Value::is_null)
@@ -191,13 +191,13 @@ mod tests {
                 .zip(bare)
             {
                 assert_eq!(
-                    expected_nesting_is_bare(op, depth, &body),
+                    expected_nesting_is_bare(older_form(op, depth, &body), &body),
                     bare,
                     "{name} {op}"
                 );
             }
             assert!(
-                !expected_nesting_is_bare("TransactWriteItems", depth, &body),
+                !expected_nesting_is_bare(older_form("TransactWriteItems", depth, &body), &body),
                 "{name}"
             );
         }
@@ -231,7 +231,7 @@ mod tests {
             let depth = nesting_depth(body.to_string().as_bytes());
             for op in ["PutItem", "UpdateItem", "DeleteItem"] {
                 assert_eq!(older_form(op, depth, &body), older, "{name} {op}");
-                assert!(!expected_nesting_is_bare(op, depth, &body), "{name} {op}");
+                assert!(!expected_nesting_is_bare(older_form(op, depth, &body), &body), "{name} {op}");
             }
             assert!(!older_form("TransactWriteItems", depth, &body), "{name}");
         }
