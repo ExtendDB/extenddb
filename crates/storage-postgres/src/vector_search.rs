@@ -7,7 +7,7 @@
 //! scope and the inline equality filters evaluated in the server, ordered by
 //! pgvector's distance and then the base key. This process scores each row with the
 //! shared scorer, evaluates a condition on the decoded item, and keeps the best
-//! `top_k`, as the SQLite backend does: pgvector's operators do not give the service's
+//! `top_k`, as the `SQLite` backend does: pgvector's operators do not give the service's
 //! single-precision scores, and a cut by pgvector's value can leave out a row that
 //! scores better than one it keeps (issue #2366).
 //!
