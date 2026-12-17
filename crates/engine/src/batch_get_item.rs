@@ -292,31 +292,25 @@ pub async fn handle_batch_get_item(
 /// `body` with each key value `{"NULL": false}` made `{"NULL": true}`, so the
 /// duplicate key loop refuses it as a key value of type NULL. The service
 /// answers the two values with the same text, at the same step (measured
-/// 2026-12-13). That step comes ahead of the set checks of the table's keys
-/// (measured 2026-12-17). So beside a key value of type NULL, each set that is
-/// empty or holds a member twice, in a key value or in an `L` or `M` it holds,
-/// becomes an `S` of its JSON text. The deserializer reads that `S`, and it
-/// equals only the same set, so the duplicate key loop compares the keys as
-/// written. The service takes the tables one at a time, in an order that
-/// changes between requests, so a set in another table gets the NULL text
-/// here, one of the two texts the service gives for it.
-/// The service answers otherwise when a key value of any table, or a value
-/// an `L` or `M` in it holds, is one it cannot read as one type, when a key is
-/// a JSON null, and when a `NULL` or `BOOL` is a string (measured 2026-12-15).
-/// Then it gives the deserializer's text for the first of the values it
-/// cannot read, the sets it refuses and the `{"NULL": false}` values, in the
-/// order it reads them: the tables and the members of a key in
-/// [`hash_map_order`], the keys in list order. So that first value stays as
-/// it is, the other sets become `S` values, and the other values become
-/// `{"NULL": true}`. A body with no key value of type NULL stays as it is, as
-/// on `main`. The deserializer reads the rest of the body as written, so a value
-/// of the wrong JSON type is refused where the body writes it, as the service
-/// refuses it while it reads the JSON. The deserializer also refuses a null
-/// key and a string `NULL` or `BOOL` where the body writes them, as on `main`:
-/// the service answers a null key with a text of its own, and reads the
-/// string as a boolean (#984). Inside an `L` or `M`, `{"NULL": false}` stays
-/// as it is, and the deserializer refuses it. #2143 covers its order against
-/// the other key faults.
+/// 2026-12-13), ahead of its refusal of an empty set or a set member given
+/// twice (measured 2026-12-17). So beside a key value of type NULL, each such
+/// set, also in an `L` or `M`, becomes an `S` of its JSON text. For a set in
+/// another table the service gives either text, and this gives the NULL text.
+/// shortcut: the `S` equals a string key value with the same text, so
+/// `[{"pk": {"SS": []}}, {"pk": {"S": "{\"SS\":[]}"}}, {"pk": {"NULL": true}}]`
+/// answers the duplicate key text where the service answers the NULL text
+/// (measured 2026-12-17). An exact answer needs the duplicate key loop to know
+/// which values this rewrote.
+/// The faults are the `{"NULL": false}` values, the refused sets, the values
+/// the service cannot read as one type and the sets with a null member.
+/// Beside one of the last two, a null key, or a `NULL` or `BOOL` string, the
+/// first fault in the order the service reads the key values
+/// ([`hash_map_order`] for tables and key members) stays as it is and the
+/// others become readable, as the service answers that fault (measured
+/// 2026-12-15 and 2026-12-17). The deserializer reads the body as written, so
+/// it refuses a value of the wrong JSON type, a null key and a string `NULL`
+/// or `BOOL` (#984) where the body writes them. Inside an `L` or `M`,
+/// `{"NULL": false}` stays (#2143).
 fn null_false_keys_as_null(mut body: Value) -> Value {
     let null_false = |value: &Value| value.get("NULL") == Some(&Value::Bool(false));
     // A shallow scan, which reads no `L` or `M`, finds a body with no top-level
@@ -334,10 +328,9 @@ fn null_false_keys_as_null(mut body: Value) -> Value {
     if !any_null {
         return body;
     }
-    // One walk classifies each key value once. `faults` holds the values that
-    // are `{"NULL": false}`, that `unreadable` marks or that hold a set the
-    // deserializer refuses, in the order the service reads them, each with
-    // whether such a set is its only fault.
+    // One walk classifies each key value once. `faults` holds the faults in
+    // the order the service reads them, each with whether a refused set is
+    // its only fault.
     let mut faults = Vec::new();
     let mut keep_first = false;
     if let Some(tables) = body.get_mut("RequestItems").and_then(Value::as_object_mut) {
@@ -351,9 +344,9 @@ fn null_false_keys_as_null(mut body: Value) -> Value {
                 let mut members = Vec::with_capacity(key.len());
                 let mut key_fault = false;
                 for (name, value) in key.iter_mut() {
-                    let is_unreadable = unreadable(value);
-                    keep_first = keep_first || is_unreadable || boolean_string(value);
-                    let set = !is_unreadable && holds_refused_set(value);
+                    let is_unreadable = unreadable(value) || holds(value, null_member);
+                    keep_first = keep_first || is_unreadable || holds(value, boolean_string);
+                    let set = !is_unreadable && holds(value, refused_set);
                     let fault = null_false(value) || is_unreadable || set;
                     key_fault |= fault;
                     members.push((name, (fault, set, value)));
@@ -381,23 +374,40 @@ fn null_false_keys_as_null(mut body: Value) -> Value {
     body
 }
 
-/// Whether `value`, or a value an `L` or `M` in it holds, is a set the
-/// deserializer refuses: an empty `SS`, `NS` or `BS`, or one that holds a
-/// member twice.
-fn holds_refused_set(value: &Value) -> bool {
+/// Whether `leaf` holds for a type descriptor and its payload in `value`, or
+/// in a value an `L` or `M` in it holds.
+fn holds(value: &Value, leaf: fn(&str, &Value) -> bool) -> bool {
     value
         .as_object()
         .into_iter()
         .flatten()
         .any(|(tag, payload)| match (tag.as_str(), payload) {
-            ("SS" | "NS" | "BS", Value::Array(members)) => is_set_fault(tag, members),
-            ("L", Value::Array(items)) => items.iter().any(holds_refused_set),
-            ("M", Value::Object(members)) => members.values().any(holds_refused_set),
-            _ => false,
+            ("L", Value::Array(items)) => items.iter().any(|item| holds(item, leaf)),
+            ("M", Value::Object(members)) => members.values().any(|member| holds(member, leaf)),
+            _ => leaf(tag, payload),
         })
 }
 
-/// `value` with each set [`holds_refused_set`] finds made an `S` of the set's
+/// An empty `SS`, `NS` or `BS`, or one that holds a member twice.
+fn refused_set(tag: &str, payload: &Value) -> bool {
+    matches!(tag, "SS" | "NS" | "BS")
+        && payload.as_array().is_some_and(|set| is_set_fault(tag, set))
+}
+
+/// A set with a JSON null member.
+fn null_member(tag: &str, payload: &Value) -> bool {
+    matches!(tag, "SS" | "NS" | "BS")
+        && payload
+            .as_array()
+            .is_some_and(|set| set.iter().any(Value::is_null))
+}
+
+/// A `NULL` or `BOOL` given as a JSON string.
+fn boolean_string(tag: &str, payload: &Value) -> bool {
+    matches!((tag, payload), ("NULL" | "BOOL", Value::String(_)))
+}
+
+/// `value` with each set that [`refused_set`] marks made an `S` of the set's
 /// JSON text. A value of the wrong JSON type beside the set stays as it is.
 fn make_sets_readable(value: &mut Value) {
     let Some(map) = value.as_object_mut() else {
@@ -407,24 +417,9 @@ fn make_sets_readable(value: &mut Value) {
         items.iter_mut().for_each(make_sets_readable);
     } else if let Some(Value::Object(members)) = map.get_mut("M") {
         members.values_mut().for_each(make_sets_readable);
-    } else if holds_refused_set(value) {
+    } else if holds(value, refused_set) {
         *value = serde_json::json!({ "S": value.to_string() });
     }
-}
-
-/// Whether `value`, or a value an `L` or `M` in it holds, gives `NULL` or
-/// `BOOL` as a JSON string.
-fn boolean_string(value: &Value) -> bool {
-    value
-        .as_object()
-        .into_iter()
-        .flatten()
-        .any(|(tag, payload)| match (tag.as_str(), payload) {
-            ("NULL" | "BOOL", Value::String(_)) => true,
-            ("L", Value::Array(items)) => items.iter().any(boolean_string),
-            ("M", Value::Object(members)) => members.values().any(boolean_string),
-            _ => false,
-        })
 }
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {

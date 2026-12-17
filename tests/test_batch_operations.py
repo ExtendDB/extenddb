@@ -693,6 +693,10 @@ _TWO_TYPES = (
     "must contain exactly one of the supported datatypes"
 )
 _EMPTY_NUMBER_SET = "One or more parameter values were invalid: An number set  may not be empty"
+_SS_NULL_MEMBER = (
+    "One or more parameter values were invalid: "
+    "An string set may not have a null string as a member"
+)
 _NUL = {"NULL": True}
 _NUL_FALSE = {"NULL": False}
 _ABC = {"N": "abc"}
@@ -787,6 +791,8 @@ _NULL_KEY_ROWS = [
     pytest.param([{"pk": _A}, {"pk": {"NS": []}}, {"pk": _A}, {"pk": _NUL_FALSE}], False,
                  "ValidationException", _DUPLICATES, {},
                  id="duplicate_around_an_empty_set_then_null_false"),
+    pytest.param([{"pk": {"NS": []}}], False, "ValidationException", _EMPTY_NUMBER_SET,
+                 {}, id="empty_set_alone"),
 ]
 
 # Tables that do not exist. The service reads the tables of RequestItems, and
@@ -802,7 +808,8 @@ _E, _H = "extenddb-test-absent-e", "extenddb-test-absent-h"
 # and in any table: the service answers the first of the two in the order it
 # reads them, with the text of that value. A set that is empty or holds a
 # member twice is one of these values too, and beside {"NULL": true} the
-# first of such a set and such a value answers. Beside a NULL or BOOL given as a
+# first of such a set and such a value answers. A set with a null member is
+# one of these values too. Beside a NULL or BOOL given as a
 # string (#984), and ahead of a key that is a JSON null, {"NULL": false} gets
 # its own text too. A key that is a string, and a value of the wrong JSON
 # type, are refused while the body is read. Each body is posted as written,
@@ -880,6 +887,22 @@ _NULL_FALSE_BESIDE_UNREADABLE_ROWS = [
     pytest.param({_F: [{"pk": _NUL}, {"pk": {"L": [{"NS": []}, {"S": 5}]}}]},
                  "SerializationException", None,
                  id="null_then_an_empty_set_beside_a_wrong_type_in_a_list"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"SS": ["a", None]}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_a_null_string_set_member"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"NS": [None]}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_a_null_number_set_member"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"BS": [None]}}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_false_then_a_null_binary_set_member"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"L": [{"SS": ["a", None]}]}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_a_null_set_member_in_a_list"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"M": {"a": {"NS": [None]}}}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="null_false_then_a_null_set_member_in_a_map"),
+    pytest.param({_F: [{"pk": {"SS": ["a", None]}, "x": _NUL_FALSE}]}, "ValidationException",
+                 _NULL_NOT_TRUE, id="null_set_member_pk_then_null_false_x"),
+    pytest.param({_F: [{"pk": _NUL_FALSE, "x": {"SS": ["a", None]}}]}, "ValidationException",
+                 _SS_NULL_MEMBER, id="null_false_pk_then_null_set_member_x"),
 ]
 
 
