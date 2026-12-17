@@ -326,6 +326,19 @@ impl PostgresEngine {
             }
         }
 
+        // An index Create's throughput against the billing mode read here.
+        // The engine checks it against the table it read before this
+        // transaction; checked again here so that a billing mode switch that
+        // commits in between cannot store an index against the table's mode.
+        if let Some(refusal) =
+            extenddb_core::validation::gsi_create_billing::create_throughput_refusal(
+                &input,
+                stored_billing_mode.as_deref() == Some("PAY_PER_REQUEST"),
+            )
+        {
+            return Err(StorageError::Validation(refusal));
+        }
+
         // The description parses the same value. A value it cannot parse
         // stops the request here, before any write.
         let stored_throughput: Option<TableThroughputRecord> = stored_throughput

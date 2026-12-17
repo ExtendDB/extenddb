@@ -1083,6 +1083,23 @@ impl MongoEngine {
             }
         }
 
+        // An index Create's throughput against the billing mode of the table
+        // document read above, with the sentences the engine uses. This backend
+        // has no transaction around UpdateTable, and the index insert below is
+        // not conditioned on the billing mode, so this does not close the race
+        // with a concurrent billing mode switch: a switch that commits after
+        // this read still lets the index be stored against the table's new
+        // mode, and under concurrent requests that happens about as often as
+        // without this check.
+        if let Some(refusal) =
+            extenddb_core::validation::gsi_create_billing::create_throughput_refusal(
+                &input,
+                stored.pay_per_request,
+            )
+        {
+            return Err(StorageError::Validation(refusal));
+        }
+
         // An index Delete naming no index of the table, or a Create naming
         // one, is refused before the first write, in the order of the index
         // loop below. This backend has no transaction around UpdateTable, so

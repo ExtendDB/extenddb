@@ -1,5 +1,6 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
+pub mod gsi_create_billing;
 mod gsi_throughput;
 pub mod index_budget;
 mod key_attribute_names;

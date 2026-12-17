@@ -1,0 +1,249 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The throughput of an `UpdateTable` `GlobalSecondaryIndexUpdates` `Create`
+//! against the table's billing mode, checked once the table is read.
+//!
+//! Measured against Amazon DynamoDB in us-east-1 on 2026-12-17, on a
+//! PROVISIONED table and a PAY_PER_REQUEST table, each keyed on `pk` and
+//! holding one GSI, with requests that carry no `BillingMode`. Each request
+//! was sent twice, and the two answers matched except where this list says
+//! otherwise:
+//!
+//! - A `Create` without `ProvisionedThroughput` on the PROVISIONED table
+//!   answers `ValidationException` "One or more parameter values were invalid:
+//!   Both ReadCapacityUnits and WriteCapacityUnits must be specified for index:
+//!   <name>". An `OnDemandThroughput` or `WarmThroughput` on the `Create` does
+//!   not stand in for it.
+//! - A `Create` with `ProvisionedThroughput` on the PAY_PER_REQUEST table
+//!   answers "One or more parameter values were invalid: Neither
+//!   ReadCapacityUnits nor WriteCapacityUnits can be specified for index:
+//!   <name> when BillingMode is PAY_PER_REQUEST".
+//! - Both come after the member constraints (an index name, an empty key
+//!   schema, a throughput below 1 or missing one of its two units, in any
+//!   element), the rule of one update per index, the table lookup (a missing
+//!   table answers `ResourceNotFoundException`), a missing
+//!   `AttributeDefinitions`, an undefined key attribute and a stream change
+//!   beside the `Create` ("You cannot create or delete index while changing
+//!   stream status").
+//! - Both come after the status of a table that is CREATING or DELETING
+//!   (`ResourceInUseException`). On a PROVISIONED table that is UPDATING, the
+//!   PROVISIONED sentence answers first: inside a throughput change (where a
+//!   `Create` with throughput answers "Can't create or delete indexes while
+//!   table IOPS are being updated"), inside a stream change, and while a GSI
+//!   builds (before the online index limit).
+//! - The PROVISIONED sentence answers before a `Create` of an index the table
+//!   has and before the online index limit (a `Create` beside a `Delete`).
+//!   With two `Create` elements without throughput, the service names one of
+//!   them, not always the same one for the same request and not always the
+//!   first in request order. ExtendDB names the first in request order.
+//! - The PAY_PER_REQUEST sentence answers after a `Create` of an index the
+//!   table has ("Attempting to create an index which already exists") and
+//!   after the online index limit (two `Create` elements, or a `Create`
+//!   beside a `Delete`). ExtendDB names the first `Create` with throughput.
+//! - A `Create` with throughput and three HASH keys on the PROVISIONED table
+//!   was accepted on the first send; the second send met the index the first
+//!   created.
+//!
+//! In `handle_update_table` the PROVISIONED rule runs after the stream state
+//! refusals and the companion sentences (a stream change beside the `Create`),
+//! after a CREATING or DELETING status (checked only when the rule would
+//! refuse), and before the held index, the projected attribute total, the bare
+//! index Update and the `WarmThroughput` rules. The PAY_PER_REQUEST rule runs inside the capacity
+//! branch, after the table status and held index refusals of
+//! `refuse_ahead_of_the_maxima` and before the provisioned maxima.
+//!
+//! A request that carries `BillingMode` is not checked here: the service
+//! answers other sentences for it (measured on 2026-12-17, not reproduced by
+//! ExtendDB), and the unit test
+//! `a_request_with_billing_mode_is_left_to_the_other_rules` pins that both
+//! rules leave it.
+//!
+//! The stores check the same two rules again, with the same functions from
+//! `extenddb_core::validation::gsi_create_billing`, against the billing mode
+//! they read under their own lock or transaction.
+
+use extenddb_core::error::DynamoDbError;
+use extenddb_core::types::{BillingModeSummary, UpdateTableInput};
+use extenddb_core::validation::gsi_create_billing as rule;
+#[cfg(test)]
+use extenddb_core::validation::gsi_create_billing::{throughput_forbidden, throughput_required};
+
+/// Whether the request carries no `BillingMode` and a `Create` without
+/// `ProvisionedThroughput`, so the table must be read to know whether the
+/// `Create` needs one.
+#[must_use]
+pub(crate) fn has_create_without_throughput(input: &UpdateTableInput) -> bool {
+    input.billing_mode.is_none()
+        && input
+            .global_secondary_index_updates
+            .iter()
+            .flatten()
+            .filter_map(|u| u.create.as_ref())
+            .any(|c| c.provisioned_throughput.is_none())
+}
+
+/// Refuse a `Create` without `ProvisionedThroughput` on a table whose stored
+/// billing mode `stored` is PROVISIONED, when the request carries no `BillingMode`.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first such `Create`.
+pub(crate) fn refuse_create_without_throughput(
+    input: &UpdateTableInput,
+    stored: Option<&BillingModeSummary>,
+) -> Result<(), DynamoDbError> {
+    let pay_per_request = crate::gsi_updates::pay_per_request_after(input, stored);
+    match rule::create_without_throughput_refusal(input, pay_per_request) {
+        Some(message) => Err(DynamoDbError::ValidationException(message)),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a `Create` with `ProvisionedThroughput` on a table whose stored
+/// billing mode `stored` is PAY_PER_REQUEST, when the request carries no `BillingMode`.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first such `Create`.
+pub(crate) fn refuse_create_with_throughput(
+    input: &UpdateTableInput,
+    stored: Option<&BillingModeSummary>,
+) -> Result<(), DynamoDbError> {
+    let pay_per_request = crate::gsi_updates::pay_per_request_after(input, stored);
+    match rule::create_with_throughput_refusal(input, pay_per_request) {
+        Some(message) => Err(DynamoDbError::ValidationException(message)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn input(updates: Value, billing_mode: Option<&str>) -> UpdateTableInput {
+        let mut body = json!({
+            "TableName": "t",
+            "AttributeDefinitions": [
+                { "AttributeName": "h", "AttributeType": "S" },
+                { "AttributeName": "i", "AttributeType": "S" },
+            ],
+            "GlobalSecondaryIndexUpdates": updates,
+        });
+        if let Some(mode) = billing_mode {
+            body["BillingMode"] = json!(mode);
+        }
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn table(billing_mode: Option<&str>) -> Option<BillingModeSummary> {
+        billing_mode.map(|mode| serde_json::from_value(json!({ "BillingMode": mode })).unwrap())
+    }
+
+    fn create(name: &str, key: &str, throughput: bool) -> Value {
+        let mut c = json!({
+            "IndexName": name,
+            "KeySchema": [{ "AttributeName": key, "KeyType": "HASH" }],
+            "Projection": { "ProjectionType": "KEYS_ONLY" },
+        });
+        if throughput {
+            c["ProvisionedThroughput"] = json!({ "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 });
+        }
+        json!({ "Create": c })
+    }
+
+    fn message(result: Result<(), DynamoDbError>) -> String {
+        match result.expect_err("refused") {
+            DynamoDbError::ValidationException(m) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_provisioned_table_needs_the_create_s_throughput() {
+        for stored in [None, Some("PROVISIONED")] {
+            let r = input(json!([create("gsin", "h", false)]), None);
+            assert!(has_create_without_throughput(&r));
+            assert_eq!(
+                message(refuse_create_without_throughput(&r, table(stored).as_ref())),
+                throughput_required("gsin"),
+                "{stored:?}"
+            );
+            refuse_create_with_throughput(&r, table(stored).as_ref()).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_first_create_without_throughput_is_named() {
+        let r = input(
+            json!([create("gsia", "h", true), create("gsib", "i", false)]),
+            None,
+        );
+        assert_eq!(
+            message(refuse_create_without_throughput(&r, None)),
+            throughput_required("gsib")
+        );
+        let r = input(
+            json!([create("gsia", "h", false), create("gsiz", "i", false)]),
+            None,
+        );
+        assert_eq!(
+            message(refuse_create_without_throughput(&r, None)),
+            throughput_required("gsia")
+        );
+    }
+
+    #[test]
+    fn an_on_demand_table_refuses_the_create_s_throughput() {
+        let stored = table(Some("PAY_PER_REQUEST"));
+        let stored = stored.as_ref();
+        let r = input(
+            json!([create("gsia", "h", false), create("gsin", "i", true)]),
+            None,
+        );
+        assert_eq!(
+            message(refuse_create_with_throughput(&r, stored)),
+            throughput_forbidden("gsin")
+        );
+        refuse_create_without_throughput(&r, stored).unwrap();
+        let several = input(
+            json!([
+                create("gsia", "h", false),
+                create("gsib", "h", true),
+                create("gsic", "i", true),
+            ]),
+            None,
+        );
+        assert_eq!(
+            message(refuse_create_with_throughput(&several, stored)),
+            throughput_forbidden("gsib")
+        );
+        let bare = input(json!([create("gsin", "h", false)]), None);
+        refuse_create_with_throughput(&bare, stored).unwrap();
+        refuse_create_without_throughput(&bare, stored).unwrap();
+    }
+
+    #[test]
+    fn a_provisioned_create_with_throughput_passes() {
+        let r = input(json!([create("gsin", "h", true)]), None);
+        assert!(!has_create_without_throughput(&r));
+        refuse_create_without_throughput(&r, None).unwrap();
+        refuse_create_with_throughput(&r, None).unwrap();
+    }
+
+    #[test]
+    fn a_request_with_billing_mode_is_left_to_the_other_rules() {
+        for mode in ["PROVISIONED", "PAY_PER_REQUEST"] {
+            let r = input(
+                json!([create("gsia", "h", false), create("gsin", "i", true)]),
+                Some(mode),
+            );
+            assert!(!has_create_without_throughput(&r));
+            for stored in [None, Some("PAY_PER_REQUEST")] {
+                refuse_create_without_throughput(&r, table(stored).as_ref()).unwrap();
+                refuse_create_with_throughput(&r, table(stored).as_ref()).unwrap();
+            }
+        }
+    }
+}
