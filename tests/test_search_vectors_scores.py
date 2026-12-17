@@ -98,6 +98,8 @@ ROWS = [
     ("euc", "q2", "e3-f0", 24.531007766723633),
     ("dot", "q2", "e3-mix", 0.5820492506027222),
     ("dot", "q2", "e3-precise", 1533874.0),
+    # The last three products exact: with 32-bit products the sum is 0.36406710743904114.
+    ("dot", "q2", "e3-f0", 0.364067018032074),
     ("dot", "q2", "e3-f9", 0.4122088551521301),
     # The squared difference is past the 32-bit range, and the distance is the
     # largest 32-bit float.
@@ -227,20 +229,79 @@ def test_a_score_is_the_single_precision_result(scores, index, query, pk, score)
     assert scores[(index, query)][pk] == score, scores[(index, query)]
 
 
-# A 4-component COSINE index whose nearest item has squared norms past the 32-bit
-# range: the service answers its true distance, 0. An order by a cosine computed
-# from 32-bit squared norms puts it last, so a TopK cut by that order leaves it out.
-CUT_QUERY = ("1", "0", "0", "0")
-CUT_ITEMS = {
-    "c4-big": ("30000000000000000000", "0", "0", "0"),
-    "c4-near": ("1", "1", "0", "0"),
-    "c4-mix": ("0.6", "0.8", "0", "0"),
+# Index name: its attribute, dimensions, distance function, query and items, for
+# searches whose order by pgvector's value differs from the order by score.
+CUT = {
+    # The nearest item has squared norms past the 32-bit range: the service answers
+    # its true distance, 0. An order by a cosine computed from 32-bit squared norms
+    # puts it last, so a TopK cut by that order leaves it out.
+    "cos4": (
+        "e4",
+        4,
+        "COSINE",
+        ("1", "0", "0", "0"),
+        {
+            "c4-big": ("30000000000000000000", "0", "0", "0"),
+            "c4-near": ("1", "1", "0", "0"),
+            "c4-mix": ("0.6", "0.8", "0", "0"),
+        },
+    ),
+    # Issue #2366. A 32-bit sum in the order of the components scores n-b-y highest,
+    # 16777218. Its score is 16777216, and the other two score 16777218.
+    "n3d": (
+        "n3",
+        3,
+        "DOT_PRODUCT",
+        ("1", "1", "1"),
+        {
+            "n-a-x": ("16777216", "1", "1"),
+            "n-b-y": ("3", "16777216", "-2"),
+            "n-c-x2": ("1", "1", "16777216"),
+        },
+    ),
+    # Issue #2366. The 32-bit squared norms of t-a-far and t-b-near are zero, so a
+    # cosine with a zero-norm guard orders both as 1.0. They score 2.0 and 0.0, and
+    # t-n-other scores 1.7071068286895752.
+    "t3c": (
+        "t3",
+        3,
+        "COSINE",
+        ("1", "0", "0"),
+        {
+            "t-a-far": ("-1e-23", "0", "0"),
+            "t-b-near": ("1e-23", "0", "0"),
+            "t-n-other": ("-1", "1", "0"),
+        },
+    ),
+    # The items n-a-x and n-b-y of issue #2366 next to one that scores far higher, so
+    # an answer of two hits holds n-a-x only when the search reads on past the best
+    # hit to the second.
+    "n3w": (
+        "n3w",
+        3,
+        "DOT_PRODUCT",
+        ("1", "1", "1"),
+        {
+            "w-a-x": ("16777216", "1", "1"),
+            "w-b-y": ("3", "16777216", "-2"),
+            "w-top": ("33554432", "1", "1"),
+        },
+    ),
 }
+
+# Index, TopK, and the items that score best, which the answer holds.
+CUT_ROWS = [
+    ("cos4", 1, {"c4-big"}),
+    ("cos4", 2, {"c4-big", "c4-near"}),
+    ("n3d", 2, {"n-a-x", "n-c-x2"}),
+    ("t3c", 2, {"t-b-near", "t-n-other"}),
+    ("n3w", 2, {"w-top", "w-a-x"}),
+]
 
 
 @pytest.fixture(scope="module")
 def cut_table():
-    """A table with the items of CUT_ITEMS, deleted afterwards."""
+    """A table with the items of CUT, deleted afterwards."""
     name = table_name()
     post_vector_table(
         name,
@@ -250,39 +311,44 @@ def cut_table():
             "BillingMode": "PAY_PER_REQUEST",
             "VectorIndexes": [
                 {
-                    "IndexName": "cos4",
-                    "VectorAttribute": {"AttributeName": "e4"},
-                    "Dimensions": 4,
-                    "DistanceFunction": "COSINE",
+                    "IndexName": index,
+                    "VectorAttribute": {"AttributeName": attribute},
+                    "Dimensions": dimensions,
+                    "DistanceFunction": function,
                     "Projection": {"ProjectionType": "ALL"},
                 }
+                for index, (attribute, dimensions, function, _, _) in CUT.items()
             ],
         },
     )
     try:
         wait_active(name)
-        for pk, vector in CUT_ITEMS.items():
-            item = {"pk": {"S": pk}, "e4": {"L": [{"N": n} for n in vector]}}
-            put = signed_post("PutItem", {"TableName": name, "Item": item})
-            assert put.status_code == 200, put.text
+        for attribute, _, _, _, items in CUT.values():
+            for pk, vector in items.items():
+                item = {"pk": {"S": pk}, attribute: {"L": [{"N": n} for n in vector]}}
+                put = signed_post("PutItem", {"TableName": name, "Item": item})
+                assert put.status_code == 200, put.text
         yield name
     finally:
         _delete(name)
 
 
-@pytest.mark.parametrize("k", [1, 2])
-def test_top_k_holds_the_items_that_score_best(cut_table, k):
-    every = _served(cut_table, "cos4", CUT_QUERY, len(CUT_ITEMS))
-    assert [pk for pk, _ in every] == ["c4-big", "c4-near", "c4-mix"], every
+@pytest.mark.parametrize(
+    ("index", "k", "best"), CUT_ROWS, ids=[f"{r[0]}-top{r[1]}" for r in CUT_ROWS]
+)
+def test_top_k_holds_the_items_that_score_best(cut_table, index, k, best):
+    _, _, _, query, items = CUT[index]
+    every = _served(cut_table, index, query, len(items))
+    assert len(every) == len(items), every
     top = signed_post(
         "SearchVectors",
         {
             "TableName": cut_table,
-            "IndexName": "cos4",
-            "SearchVector": [{"N": n} for n in CUT_QUERY],
+            "IndexName": index,
+            "SearchVector": [{"N": n} for n in query],
             "TopK": k,
         },
     )
     assert top.status_code == 200, top.text
-    hits = [h["Item"]["pk"]["S"] for h in top.json()["SearchResults"]]
-    assert hits == [pk for pk, _ in every[:k]], top.json()
+    hits = {h["Item"]["pk"]["S"] for h in top.json()["SearchResults"]}
+    assert hits == best, (top.json(), every)
