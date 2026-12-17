@@ -237,16 +237,19 @@ pub async fn classify_unresolved_index_read(
 /// breakdown, the only answer that carries vector charges. A write charges
 /// such an index nothing (measured 2026-12-16 and 2026-12-17).
 ///
-/// The phase is read from the catalog, as in
-/// [`classify_unresolved_index_read`], because the key-info cache does not
-/// follow the build task's flip. When the read fails, every index is charged.
+/// An index the key info read `ACTIVE` is charged without a catalog read: an
+/// index only moves from `CREATING` to `ACTIVE`, and an `UpdateTable` that adds
+/// one drops the cached key info. For any other index the phase is read from
+/// the catalog, as in [`classify_unresolved_index_read`], because the key-info
+/// cache does not follow the build task's flip. When the read fails, every
+/// index is charged.
 pub async fn allocating_vector_indexes(
     ctx: &OperationContext,
     key_info: &TableKeyInfo,
     rcc: extenddb_core::types::ReturnConsumedCapacity,
 ) -> Vec<String> {
     if rcc != extenddb_core::types::ReturnConsumedCapacity::Indexes
-        || key_info.vector_indexes.is_empty()
+        || key_info.vector_indexes.iter().all(|vi| vi.active)
     {
         return Vec::new();
     }
@@ -260,6 +263,7 @@ pub async fn allocating_vector_indexes(
     key_info
         .vector_indexes
         .iter()
+        .filter(|vi| !vi.active)
         .filter(|vi| {
             classify_vector_index_read(described.iter().find(|d| d.index_name == vi.index_name))
                 == VectorIndexReadRefusal::NotFound

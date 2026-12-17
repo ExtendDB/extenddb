@@ -383,6 +383,7 @@ mod tests {
 
     fn index() -> VectorIndexKeyInfo {
         VectorIndexKeyInfo {
+            active: true,
             index_name: "ProductIndex".to_owned(),
             dimensions: 5,
             vector_attribute_name: "ProductEmbedding".to_owned(),
@@ -597,6 +598,7 @@ mod tests {
     /// wire strings byte for byte rather than against a re-templated form of them.
     fn probe_index() -> VectorIndexKeyInfo {
         VectorIndexKeyInfo {
+            active: true,
             index_name: "vidx".to_owned(),
             dimensions: 4,
             vector_attribute_name: "emb".to_owned(),

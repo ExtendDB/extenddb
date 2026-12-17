@@ -763,6 +763,7 @@ mod tests {
             }
             let mut info = indexed_table("t");
             info.vector_indexes.push(VectorIndexKeyInfo {
+                active: true,
                 index_name: "schema".to_owned(),
                 dimensions: 3,
                 vector_attribute_name: "embedding".to_owned(),
