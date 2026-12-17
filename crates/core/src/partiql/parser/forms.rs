@@ -66,6 +66,7 @@ impl Parser {
             where_clause,
             returning,
             operator_count_refused: false,
+            set_call_refusal: None,
         })
     }
 
@@ -177,6 +178,18 @@ impl Parser {
         if !self.eat(&TokenKind::RParen) {
             return Err(ParseError::well_formed("Expected ) to close function call"));
         }
+        // After a call whose first argument is not its target, the service
+        // names that call ahead of the checks of a later one (see `walk`),
+        // so a later call is not checked. The action stands for it and never
+        // runs.
+        if self.found.values_is_set_call {
+            return Ok(SetMembersAction {
+                path: target,
+                op,
+                members: Operand::Literal(AttributeValue::Null),
+                first_argument_at: at,
+            });
+        }
         let [(first, first_argument_at), (members, _)]: [(Operand, String); 2] =
             args.try_into().map_err(|_| {
                 ParseError::new(format!(
@@ -184,9 +197,15 @@ impl Parser {
                 ))
             })?;
         if !matches!(&first, Operand::Path(path) if *path == target) {
-            return Err(ParseError::new(format!(
+            self.defer_set_call(format!(
                 "The first argument to {function} must equal the assignment value at {at}"
-            )));
+            ));
+            return Ok(SetMembersAction {
+                path: target,
+                op,
+                members,
+                first_argument_at,
+            });
         }
         match &members {
             Operand::Literal(AttributeValue::SS(set)) if set.is_empty() => {

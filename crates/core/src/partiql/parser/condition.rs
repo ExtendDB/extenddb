@@ -468,7 +468,7 @@ impl Parser {
 }
 
 /// Whether `token` is the unquoted word `word`, in any case.
-fn is_word(token: Option<&Token>, word: &str) -> bool {
+pub(super) fn is_word(token: Option<&Token>, word: &str) -> bool {
     matches!(
         token.map(|t| &t.kind),
         Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case(word)

@@ -200,6 +200,8 @@ pub async fn handle_put_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
     // A condition path into a key attribute comes after the vector and
     // search schema checks and the item's index key checks, which the storage
@@ -297,6 +299,12 @@ pub async fn handle_put_item(
 
     let old_item_bytes = old_item.as_ref().map_or(0, item_size_bytes);
     let wcu = capacity_helpers::write_capacity_units(new_item_bytes.max(old_item_bytes));
+    let allocating = crate::index_helpers::allocating_vector_indexes(
+        ctx,
+        &key_info,
+        input.return_consumed_capacity,
+    )
+    .await;
     let consumed_capacity = match new_item_for_capacity.as_ref() {
         Some(new_item) => capacity_helpers::write_capacity_indexed(
             input.return_consumed_capacity,
@@ -311,6 +319,7 @@ pub async fn handle_put_item(
             // regardless, which is no longer what the service does).
             false,
             &key_info,
+            &allocating,
         ),
         None => {
             capacity_helpers::write_capacity(input.return_consumed_capacity, &input.table_name, wcu)

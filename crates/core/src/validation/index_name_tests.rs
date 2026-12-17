@@ -94,7 +94,7 @@ fn refusal(member: Member, name: &str) -> String {
         ),
         Some(updates) => {
             let updates: Vec<VectorIndexUpdate> = serde_json::from_value(updates).unwrap();
-            validate_vector_index_updates(Some(&updates), &[])
+            validate_vector_index_updates(Some(&updates))
         }
     };
     match result {

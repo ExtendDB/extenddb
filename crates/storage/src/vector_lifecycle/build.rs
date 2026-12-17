@@ -263,10 +263,41 @@ pub async fn rebuild_index<B: VectorIndexBuild>(
     Ok(outcome.written)
 }
 
+/// How long a vector index that `UpdateTable` adds stays in the
+/// resource-allocation phase (`CREATING` with `Backfilling: false`) before
+/// its backfill starts: `control_plane_delay_secs`, or the stored value of the
+/// `vector_allocation_phase_delay_ms` test lever (`lever_ms`) when that is
+/// longer. An absent or unreadable lever is zero.
+#[must_use]
+pub fn allocation_phase(lever_ms: Option<&str>, control_plane_delay_secs: f64) -> Duration {
+    let lever = Duration::from_millis(lever_ms.and_then(|v| v.parse().ok()).unwrap_or(0));
+    lever.max(Duration::try_from_secs_f64(control_plane_delay_secs).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn the_allocation_phase_is_the_control_plane_delay_or_a_longer_lever() {
+        let ms = Duration::from_millis;
+        for (lever, control_plane, expected) in [
+            (None, 0.25, ms(250)),
+            (Some("0"), 0.05, ms(50)),
+            (Some("4000"), 0.25, ms(4000)),
+            (Some("100"), 2.0, ms(2000)),
+            (Some("x"), 0.25, ms(250)),
+            (None, 0.0, Duration::ZERO),
+            (Some("30"), -1.0, ms(30)),
+        ] {
+            assert_eq!(
+                allocation_phase(lever, control_plane),
+                expected,
+                "lever {lever:?}, control plane {control_plane}"
+            );
+        }
+    }
 
     /// A scripted backend: each entry is one batch's outcome, and every
     /// primitive call is recorded so the tests assert the driver's ordering

@@ -566,9 +566,9 @@ async fn the_vector_attribute_is_returned_only_when_named() {
 ///
 /// The service's own validation is the evidence for the width: it rejects a
 /// component outside `[-3.4028235E38, 3.4028235E38]`, which is exactly `f32::MAX`,
-/// and names the expected type "32-bit floating point number". Reading the narrowed
-/// value back could not be measured directly, because `SearchVectors` is not served
-/// by the standard DynamoDB endpoint.
+/// and names the expected type "32-bit floating point number". A search of the
+/// service measured on 2026-12-16 returned `1.2345678901234567` as `1.2345679` and
+/// `0` as `0.0`.
 ///
 /// Both halves are asserted deliberately. Without the base-table half this would
 /// also pass against an implementation that had simply corrupted the item on write.
@@ -629,12 +629,12 @@ async fn the_index_narrows_a_vector_to_f32_but_the_item_keeps_its_own_precision(
         Some("0.12345679"),
         "the index must return the narrowed f32: {json}"
     );
-    // The exactly-representable component must not acquire a decimal point.
+    // An integral component reads back with one fraction digit, as on the service.
     assert_eq!(
         json.pointer("/SearchResults/0/Item/emb/L/1/N")
             .and_then(|v| v.as_str()),
-        Some("0"),
-        "an exact component must round-trip unchanged: {json}"
+        Some("0.0"),
+        "an integral component must read back as the service returns it: {json}"
     );
 
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
@@ -1091,9 +1091,9 @@ async fn an_empty_search_schema_is_reported_as_absent() {
 /// a client that retries exactly as the message tells it to.
 ///
 /// The allocation phase is held open by a test-only settings lever. Without it that
-/// phase exists only between the catalog row's insert and the flip to backfilling,
-/// both inside one UpdateTable call, so a client could only race it, and a race
-/// asserting a whole measured string fails for reasons unrelated to the rule.
+/// phase lasts `control_plane_delay_seconds` (0.05 s in the test runs), so a client
+/// could only race it, and a race asserting a whole measured string fails for
+/// reasons unrelated to the rule.
 #[tokio::test]
 async fn deleting_a_vector_index_is_refused_while_allocating_and_accepted_while_backfilling() {
     if skip_unless_supported().await {
@@ -2026,9 +2026,9 @@ async fn a_hash_scoped_index_requires_a_search_condition() {
 /// SearchVectors, and must serve once it is ACTIVE.
 ///
 /// The backfill is detached and commits per batch, so a search can now arrive while
-/// the index holds only part of the data. The service refuses that, and reports it by
-/// saying the table does not have the index at all rather than naming the status:
-/// measured four times against DynamoDB on 2026-08-11 against an index in CREATING.
+/// the index holds only part of the data. The service refuses that. Once the index
+/// reports `Backfilling: true`, the refusal names the backfill: measured against
+/// DynamoDB on 2026-12-16, on four tables.
 ///
 /// Both halves matter. Asserting only the refusal would also pass if the index never
 /// became usable, and asserting only the success would also pass if it were searchable
@@ -2084,7 +2084,9 @@ async fn a_building_vector_index_is_visible_but_not_searchable() {
         "a building index must remain visible in DescribeTable: {text}"
     );
 
-    // But it must not serve.
+    // But it must not serve. Searched in the backfill, which the batch delay holds
+    // open for at least 3 s, so the search cannot race the allocation phase.
+    wait_past_allocation_phase(&name, "vidx").await;
     let (status, text) = call(
         "SearchVectors",
         &format!(
@@ -2098,8 +2100,10 @@ async fn a_building_vector_index_is_visible_but_not_searchable() {
         "a search against a building index must be refused, not answered from partial \
          data: {text}"
     );
-    assert!(
-        text.contains("The table does not have the specified index"),
+    let json: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(
+        json.pointer("/message").and_then(|v| v.as_str()),
+        Some("Cannot search backfilling vector index: vidx"),
         "expected the measured service message: {text}"
     );
 
@@ -3022,9 +3026,9 @@ async fn query_and_scan_on_a_vector_index_are_refused() {
 /// ("Cannot read from backfilling global secondary index: vidx") while Query
 /// keeps the ordinary type refusal, trailing period included. The window is
 /// held open with the backfill batch delay, the same mechanism
-/// `a_building_vector_index_is_visible_but_not_searchable` uses; the CREATING
-/// phase before the backfill starts is too short to pin at the wire and is
-/// covered by the classifier unit tests instead.
+/// `a_building_vector_index_is_visible_but_not_searchable` uses. The CREATING
+/// phase before the backfill starts is pinned at the wire by
+/// `tests/test_vector_index_create_status.py`.
 #[tokio::test]
 async fn scan_during_backfill_gets_the_backfilling_wording() {
     if skip_unless_supported().await {
