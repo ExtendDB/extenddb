@@ -3,6 +3,7 @@
 mod gsi_throughput;
 mod key_attribute_names;
 mod key_size;
+mod member_faults;
 pub mod number;
 pub mod provisioned_limits;
 pub mod restorable_item;
@@ -10,6 +11,8 @@ pub mod tag;
 pub mod vector_item;
 mod vector_members;
 pub mod warm_throughput;
+
+pub use member_faults::{MemberFaults, capacity_figure};
 
 pub use key_attribute_names::{
     DUPLICATE_KEY_ATTRIBUTE, TOO_FEW_DEFINITIONS, repeats_a_key_attribute,
@@ -146,37 +149,14 @@ pub fn validate_name_members<P: AsRef<str>>(
 /// is `true`.
 fn validate_members<P: AsRef<str>>(
     members: &[(&str, P)],
-    (min, max): (usize, usize),
+    bounds: (usize, usize),
     pattern: bool,
 ) -> Result<(), DynamoDbError> {
-    let too_short = format!("Member must have length greater than or equal to {min}");
-    let too_long = format!("Member must have length less than or equal to {max}");
-    let mut failed = Vec::new();
+    let mut faults = MemberFaults::default();
     for (value, path) in members {
-        if failed.len() >= CLAUSE_LIMIT {
-            break;
-        }
-        let (value, path) = (*value, path.as_ref());
-        let length = value.chars().count();
-        if length < min {
-            failed.push((value, path, too_short.as_str()));
-        } else if length > max {
-            failed.push((value, path, too_long.as_str()));
-        }
-        if pattern && (value.is_empty() || validate_table_name_chars(value).is_err()) {
-            failed.push((
-                value,
-                path,
-                "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
-            ));
-        }
+        faults.name(value, path.as_ref(), bounds, pattern);
     }
-    if failed.is_empty() {
-        return Ok(());
-    }
-    Err(DynamoDbError::ValidationException(
-        crate::error::validation_errors(&failed),
-    ))
+    faults.into_result()
 }
 
 /// Validate an index name: 3 to 255 characters of `[a-zA-Z0-9_.-]`. Each

@@ -109,6 +109,11 @@ pub async fn handle_update_table(
         ));
     }
 
+    // The member constraints of the table throughput and the index updates
+    // (a figure below 1, an index name of a bad length or pattern) answer in
+    // one message before the billing mode rules (measured 2026-12-17).
+    crate::gsi_update_members::refuse_member_faults(&input)?;
+
     // Switching to PROVISIONED requires explicit throughput values.
     if matches!(input.billing_mode, Some(BillingMode::Provisioned))
         && input.provisioned_throughput.is_none()
@@ -127,21 +132,10 @@ pub async fn handle_update_table(
         ));
     }
 
-    // Validate throughput values (must be >= 1).
-    if let Some(ref tp) = input.provisioned_throughput
-        && let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
-            tp.read_capacity_units,
-            tp.write_capacity_units,
-            "provisionedThroughput",
-        )
-    {
-        return Err(e);
-    }
-    // An index name answers before the capacity bound, and the bound before
-    // an empty index update (measured on a missing table). The order of a
-    // name against the other element rules beside the bound is not measured.
+    // The index names answer before the capacity bound (checked above with
+    // the member constraints), and the bound before an empty index update
+    // (measured on a missing table).
     if let Some(tp) = &input.provisioned_throughput {
-        crate::gsi_updates::validate_gsi_update_names(&input)?;
         extenddb_core::validation::provisioned_limits::check_table_capacity_bounds(tp)?;
     }
 
