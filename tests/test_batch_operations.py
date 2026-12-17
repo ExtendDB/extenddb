@@ -688,6 +688,11 @@ _NULL_NOT_TRUE = (
 _EMPTY_VALUE = (
     "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes"
 )
+_TWO_TYPES = (
+    "Supplied AttributeValue has more than one datatypes set, "
+    "must contain exactly one of the supported datatypes"
+)
+_EMPTY_NUMBER_SET = "One or more parameter values were invalid: An number set  may not be empty"
 _NUL = {"NULL": True}
 _NUL_FALSE = {"NULL": False}
 _ABC = {"N": "abc"}
@@ -699,7 +704,10 @@ _A = {"S": "a"}
 # row the suffix "-a" sorts ahead of "-absent", so the table with the valid key
 # is first in the body and in name order: a {"NULL": false} rewrite that reads
 # only the first table fails the row. Measured in us-east-1 on 2026-12-13, each
-# body twice with the same answer both times.
+# body twice with the same answer both times. The rows with a set that is empty
+# or holds a member twice were measured the same way on 2026-12-17: the NULL
+# check comes ahead of the set checks, and the duplicate check compares such a
+# set as written.
 _NULL_KEY_ROWS = [
     pytest.param([{"pk": _ABC}, {"pk": _NUL}], False, "ValidationException", _NULL_AV,
                  {}, id="number_then_null"),
@@ -739,6 +747,46 @@ _NULL_KEY_ROWS = [
                  {}, id="null_in_an_attribute_outside_the_key"),
     pytest.param([{"pk": _NUL_FALSE}], False, "ValidationException", _NULL_AV,
                  {"-a": [{"pk": _A}]}, id="null_false_in_the_second_table"),
+    pytest.param([{"pk": _NUL_FALSE}, {"pk": {"NS": []}}], False, "ValidationException",
+                 _NULL_AV, {}, id="null_false_then_an_empty_number_set"),
+    pytest.param([{"pk": _NUL_FALSE}, {"pk": {"SS": []}}], False, "ValidationException",
+                 _NULL_AV, {}, id="null_false_then_an_empty_string_set"),
+    pytest.param([{"pk": _NUL_FALSE}, {"pk": {"BS": []}}], False, "ValidationException",
+                 _NULL_AV, {}, id="null_false_then_an_empty_binary_set"),
+    pytest.param([{"pk": _NUL_FALSE}, {"pk": {"SS": ["a", "a"]}}], False,
+                 "ValidationException", _NULL_AV, {},
+                 id="null_false_then_a_string_set_member_twice"),
+    pytest.param([{"pk": _NUL_FALSE}, {"pk": {"NS": ["1", "1"]}}], False,
+                 "ValidationException", _NULL_AV, {},
+                 id="null_false_then_a_number_set_member_twice"),
+    pytest.param([{"pk": _NUL_FALSE}, {"pk": {"BS": [b"a", b"a"]}}], False,
+                 "ValidationException", _NULL_AV, {},
+                 id="null_false_then_a_binary_set_member_twice"),
+    pytest.param([{"pk": _NUL}, {"pk": {"NS": []}}], False, "ValidationException", _NULL_AV,
+                 {}, id="null_then_an_empty_number_set"),
+    pytest.param([{"pk": _NUL}, {"pk": {"SS": []}}], False, "ValidationException", _NULL_AV,
+                 {}, id="null_then_an_empty_string_set"),
+    pytest.param([{"pk": {"NS": []}}, {"pk": _NUL}], False, "ValidationException", _NULL_AV,
+                 {}, id="empty_set_then_null"),
+    pytest.param([{"pk": {"NS": []}}, {"pk": _NUL_FALSE}], False, "ValidationException",
+                 _NULL_AV, {}, id="empty_set_then_null_false"),
+    pytest.param([{"pk": _NUL_FALSE, "x": {"NS": []}}], False, "ValidationException",
+                 _NULL_AV, {}, id="null_false_and_an_empty_set_in_one_key"),
+    pytest.param([{"pk": {"NS": []}, "x": _NUL_FALSE}], False, "ValidationException",
+                 _NULL_AV, {}, id="empty_set_and_null_false_in_one_key"),
+    pytest.param([{"pk": _NUL_FALSE}, {"pk": {"L": [{"NS": []}]}}], False,
+                 "ValidationException", _NULL_AV, {}, id="null_false_then_an_empty_set_in_a_list"),
+    pytest.param([{"pk": {"M": {"a": {"SS": ["a", "a"]}}}}, {"pk": _NUL}], False,
+                 "ValidationException", _NULL_AV, {}, id="a_set_member_twice_in_a_map_then_null"),
+    pytest.param([{"pk": {"NS": []}}, {"pk": _A}, {"pk": _A}, {"pk": _NUL}], False,
+                 "ValidationException", _DUPLICATES, {}, id="empty_set_then_duplicate_then_null"),
+    pytest.param([{"pk": {"NS": []}}, {"pk": {"NS": []}}, {"pk": _NUL}], False,
+                 "ValidationException", _DUPLICATES, {}, id="empty_set_twice_then_null"),
+    pytest.param([{"pk": {"NS": []}}, {"pk": {"SS": []}}, {"pk": _NUL}], False,
+                 "ValidationException", _NULL_AV, {}, id="two_empty_sets_then_null"),
+    pytest.param([{"pk": _A}, {"pk": {"NS": []}}, {"pk": _A}, {"pk": _NUL_FALSE}], False,
+                 "ValidationException", _DUPLICATES, {},
+                 id="duplicate_around_an_empty_set_then_null_false"),
 ]
 
 # Tables that do not exist. The service reads the tables of RequestItems, and
@@ -752,13 +800,15 @@ _E, _H = "extenddb-test-absent-e", "extenddb-test-absent-h"
 # (keys of each table, error code, message). A {"NULL": false} key value
 # beside a value the service cannot read as one type, in any key, at any depth
 # and in any table: the service answers the first of the two in the order it
-# reads them, with the text of that value. Beside a NULL or BOOL given as a
+# reads them, with the text of that value. A set that is empty or holds a
+# member twice is one of these values too, and beside {"NULL": true} the
+# first of such a set and such a value answers. Beside a NULL or BOOL given as a
 # string (#984), and ahead of a key that is a JSON null, {"NULL": false} gets
 # its own text too. A key that is a string, and a value of the wrong JSON
 # type, are refused while the body is read. Each body is posted as written,
 # since boto3 cannot send these values. A None message is not compared
-# (#1012). Measured in us-east-1 on 2026-12-15, each body twice with the same
-# answer both times.
+# (#1012). Measured in us-east-1 on 2026-12-15, and the rows with a set on
+# 2026-12-17, each body twice with the same answer both times.
 _NULL_FALSE_BESIDE_UNREADABLE_ROWS = [
     pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {}}]}, "ValidationException",
                  _NULL_NOT_TRUE, id="null_false_then_empty"),
@@ -813,14 +863,32 @@ _NULL_FALSE_BESIDE_UNREADABLE_ROWS = [
     pytest.param({_E: [{"pk": {"S": 5}}], _H: [{"pk": _NUL_FALSE}, {"pk": {}}]},
                  "SerializationException", None,
                  id="wrong_type_written_ahead_of_null_false_in_a_table_read_first"),
+    pytest.param({_F: [{"pk": _NUL_FALSE, "x": {"NS": []}}, {"pk": {"S": "a", "N": "1"}}]},
+                 "ValidationException", _EMPTY_NUMBER_SET,
+                 id="null_false_pk_then_empty_set_x_then_two_types"),
+    pytest.param({_F: [{"pk": {"NS": []}, "x": _NUL_FALSE}, {"pk": {"S": "a", "N": "1"}}]},
+                 "ValidationException", _NULL_NOT_TRUE,
+                 id="empty_set_pk_then_null_false_x_then_two_types"),
+    pytest.param({_F: [{"pk": {"S": "a", "N": "1"}, "x": {"NS": []}}, {"pk": _NUL}]},
+                 "ValidationException", _EMPTY_NUMBER_SET,
+                 id="two_types_pk_then_empty_set_x_then_null"),
+    pytest.param({_F: [{"pk": {"NS": []}, "x": {"S": "a", "N": "1"}}, {"pk": _NUL}]},
+                 "ValidationException", _TWO_TYPES, id="empty_set_pk_then_two_types_x_then_null"),
+    pytest.param({_F: [{"pk": _NUL_FALSE}, {"pk": {"NS": []}}, {"pk": {"B": "!!"}}]},
+                 "SerializationException", None,
+                 id="null_false_then_empty_set_then_a_binary_that_does_not_decode"),
+    pytest.param({_F: [{"pk": _NUL}, {"pk": {"L": [{"NS": []}, {"S": 5}]}}]},
+                 "SerializationException", None,
+                 id="null_then_an_empty_set_beside_a_wrong_type_in_a_list"),
 ]
 
 
 class TestBatchGetItemNullKeyValue:
     """BatchGetItem refuses a key value of type NULL as it compares a table's
     keys: after a duplicate earlier in the list, and ahead of a malformed
-    number in any key of the table and of the table lookup. The check does not
-    read a NULL inside an L or M key value."""
+    number or a set that is empty or holds a member twice in any key of the
+    table, and of the table lookup. The check does not read a NULL inside an L
+    or M key value."""
 
     @pytest.mark.parametrize(("keys", "exists", "code", "message", "ahead"), _NULL_KEY_ROWS)
     def test_null_key_value(

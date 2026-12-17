@@ -562,6 +562,11 @@ fn set_fault<'a>(descriptor: &str, members: &[Value]) -> Option<Fault<'a>> {
     }
 }
 
+/// Whether [`set_fault`] refuses a set of type `descriptor` with `members`.
+pub(crate) fn is_set_fault(descriptor: &str, members: &[Value]) -> bool {
+    set_fault(descriptor, members).is_some()
+}
+
 /// `text` against the number rules, with Unicode decimal digits folded for the
 /// check; see [`crate::decimal_digits`].
 fn number_fault(text: &str) -> Option<Fault<'_>> {
