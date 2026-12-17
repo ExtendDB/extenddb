@@ -286,7 +286,10 @@ pub async fn handle_transact_write_items(
         .sum();
 
     // Each member's index writes are rated as a single-item write rates them,
-    // from the member's old and new image, and added to the table's units.
+    // from the member's old and new image. The units of its global and local
+    // indexes are added to the table's units, and the bytes of its vector
+    // indexes to the table's `VectorIndexes` map (measured 2026-12-17: a Put
+    // and an Update of two items in one index report the sum of the two).
     //
     // The write has committed by now, so a backend that returns the wrong
     // number of images (a bug) cannot fail the request: the client would be
@@ -303,21 +306,40 @@ pub async fn handle_transact_write_items(
         );
     }
     debug_assert!(images_match, "one image pair per member");
-    let mut per_table_indexes =
-        if !images_match
-            || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
-        {
-            HashMap::new()
-        } else {
-            capacity_helpers::transact_index_units(prepared.iter().zip(&images).map(
-                |(op, (old, new))| (op.table_name(), op.key_info(), old.as_ref(), new.as_ref()),
-            ))
-        };
+    let mut per_table_indexes = if !images_match
+        || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
+    {
+        HashMap::new()
+    } else {
+        // The vector indexes that allocate resources, read once for each
+        // table: a member's write charges them nothing.
+        let mut allocating = HashMap::new();
+        for op in &prepared {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                allocating.entry(op.table_name())
+            {
+                entry.insert(
+                    crate::index_helpers::allocating_vector_indexes(
+                        ctx,
+                        op.key_info(),
+                        input.return_consumed_capacity,
+                    )
+                    .await,
+                );
+            }
+        }
+        capacity_helpers::transact_index_units(
+            prepared.iter().zip(&images).map(|(op, (old, new))| {
+                (op.table_name(), op.key_info(), old.as_ref(), new.as_ref())
+            }),
+            &allocating,
+        )
+    };
     let consumed_capacity = capacity_helpers::transact_write_capacity(
         input.return_consumed_capacity,
         per_table_wcu.ordered().into_iter().map(|(t, cu)| {
-            let (g, l) = per_table_indexes.remove(t).unwrap_or_default();
-            (t, cu, g, l)
+            let (g, l, v) = per_table_indexes.remove(t).unwrap_or_default();
+            (t, cu, g, l, v)
         }),
     );
 
