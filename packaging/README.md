@@ -318,9 +318,10 @@ crates changes), the four license notices, and the migration freeze
 "Adding a catalog migration"). The second job, `assemble-notes`, runs
 `devtools/upgrade-notes assemble X.Y.Z` for the PR's version (the upgrade
 manual, below). It runs on the parent of release-please's commit, and first
-checks that the parent is among the last 200 commits of `main`. Then it runs
-the parent's `devtools/upgrade-notes` and no other code, and reads the PR's
-branch as data. Its `GITHUB_TOKEN` has no permission. Like
+checks that `main`, fetched to a depth of 200, reaches the parent. Then it
+runs the parent's `devtools/upgrade-notes`, and reads the PR's branch as
+data. The only other code it runs is the pinned `actions/upload-artifact`.
+Its `GITHUB_TOKEN` has no permission. Like
 every job, it has the Actions runtime token, with which a step can write
 artifacts and caches in `main`'s scope. It gives the SHA-256 digest of its
 patch as its output. The third job,

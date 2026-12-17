@@ -59,10 +59,11 @@
 #                    makes the edits of
 #                    docs/manuals/upgrade-notes/manual-edits.toml, moves the
 #                    note files into the upgrade manual and deletes them. It
-#                    first checks that the parent is among the last 200
-#                    commits of main, and refuses otherwise. Then it runs
-#                    the parent's devtools/upgrade-notes and no other code,
-#                    and reads the release PR's branch as data. Its
+#                    first checks that main, fetched to a depth of 200,
+#                    reaches the parent, and refuses otherwise. Then it runs
+#                    the parent's devtools/upgrade-notes, and reads the
+#                    release PR's branch as data. The only other code it
+#                    runs is the pinned actions/upload-artifact. Its
 #                    GITHUB_TOKEN has no permission. The result leaves the
 #                    job as a patch artifact, and the patch's SHA-256
 #                    digest as the job's output.
@@ -450,13 +451,14 @@ jobs:
     outputs:
       digest: ${{ steps.assemble.outputs.digest }}
     steps:
-      # The job runs code of commits on main only: this workflow file, and
-      # devtools/upgrade-notes of the release PR's parent once the next step
-      # finds that parent on main. Of the release PR's branch it reads the
-      # recorded commit's manifest, parent and tree as data. release-please
-      # bases the branch on main's head when it runs, so the parent is this
-      # run's commit, or a newer one when main moved during the run, and the
-      # last 200 commits of main hold it.
+      # Besides the pinned actions/upload-artifact, the job runs code of
+      # commits on main only: this workflow file, and devtools/upgrade-notes
+      # of the release PR's parent once the next step finds that parent on
+      # main. Of the release PR's branch it reads the recorded commit's
+      # manifest, parent and tree as data. release-please bases the branch on
+      # main's head when it runs, so the parent is this run's commit, or a
+      # newer one when main moved during the run, and a fetch of main to a
+      # depth of 200 holds it.
       - name: Fetch main and the release PR's head
         env:
           PR_HEAD: ${{ needs.release-please.outputs.pr_head }}
@@ -480,7 +482,7 @@ jobs:
           set -euo pipefail
           PARENT=$(git rev-parse "${PR_HEAD}^")
           git merge-base --is-ancestor "$PARENT" refs/remotes/origin/main \
-            || { echo "::error::the parent ${PARENT} of the release PR's commit is not among the last 200 commits of main, so its code does not run here"; exit 1; }
+            || { echo "::error::main, fetched to a depth of 200, does not reach the parent ${PARENT} of the release PR's commit, so its code does not run here"; exit 1; }
           git checkout -q --detach "$PARENT"
           VERSION=$(git show "${PR_HEAD}:.release-please-manifest.json" | jq -r '."."')
           python3 -I devtools/upgrade-notes assemble "$VERSION"
