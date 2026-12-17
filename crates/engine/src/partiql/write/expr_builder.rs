@@ -149,14 +149,20 @@ impl ExprBuilder {
     ///
     /// A comparison with `TRUE` or `FALSE` has no form in a condition
     /// expression, so it is written as `(:equal_true = :equal_true AND c)`,
-    /// with `equal` or `not_equal` and the literal as the statement writes
-    /// them. Its placeholder has no value, which validation refuses in a
-    /// `TransactWriteItems` member, so only the same comparison compares
-    /// equal (measured 2026-12-17: `(a = 'x') = TRUE` against `a = :v`,
-    /// `a = 'x'` or `(a = 'x') <> FALSE` gets the mismatch, and against
-    /// `(a = 'x') = true` it replays). The text still parses, so a number
-    /// spelt another way or `SET` actions in another order beside it replay,
-    /// as on the service.
+    /// with `equal` or `not_equal` and the literal in lower case, so `= TRUE`
+    /// and `= true` write the same text. Its placeholder has no value, which
+    /// validation refuses in a `TransactWriteItems` member, so only the same
+    /// comparison compares equal (measured 2026-12-17: `(a = 'x') = TRUE`
+    /// against `a = :v`, `a = 'x'` or `(a = 'x') <> FALSE` gets the mismatch,
+    /// and against `(a = 'x') = true` it replays). A run of comparisons over
+    /// one condition is written in one parenthesis, the outermost first:
+    /// `(:equal_false = :equal_false AND :equal_true = :equal_true AND c)`
+    /// for `(c) = TRUE = FALSE`. That parses to the tree of one parenthesis
+    /// for each comparison and nests one level for the whole run, so a run of
+    /// 155 comparisons still parses within `max_expression_depth`. A number
+    /// spelt another way or `SET` actions in another order beside the run
+    /// then replay, as on the service (measured 2026-12-17 with one
+    /// comparison and with 155).
     ///
     /// The walk keeps its own stack, as `expr_bridge::condition_text` does.
     pub(super) fn compared(
@@ -170,8 +176,9 @@ impl ExprBuilder {
             Write(&'e WhereExpr, bool),
             Join(&'static str),
             Not,
-            /// The condition just written, compared with a boolean.
-            Compared(BooleanComparison),
+            /// The condition just written, under a run of comparisons with a
+            /// boolean, the outermost first.
+            Compared(Vec<BooleanComparison>),
         }
         let mut steps = vec![Step::Write(expr, terms.is_some())];
         let mut written: Vec<Option<String>> = Vec::new();
@@ -192,11 +199,17 @@ impl ExprBuilder {
                     written.push(inner.map(|inner| format!("NOT {inner}")));
                     continue;
                 }
-                Step::Compared(BooleanComparison { equal, literal }) => {
-                    let marker =
-                        format!(":{}_{literal}", if equal { "equal" } else { "not_equal" });
+                Step::Compared(run) => {
+                    let markers: String = run
+                        .into_iter()
+                        .map(|BooleanComparison { equal, literal }| {
+                            let marker =
+                                format!(":{}_{literal}", if equal { "equal" } else { "not_equal" });
+                            format!("{marker} = {marker} AND ")
+                        })
+                        .collect();
                     let inner = written.pop().flatten();
-                    written.push(inner.map(|inner| format!("({marker} = {marker} AND {inner})")));
+                    written.push(inner.map(|inner| format!("({markers}{inner})")));
                     continue;
                 }
             };
@@ -221,8 +234,14 @@ impl ExprBuilder {
                     ]);
                 }
                 WhereExpr::Not(inner) => steps.extend([Step::Not, Step::Write(inner, false)]),
-                WhereExpr::ComparedWithBoolean(inner, comparison) => {
-                    steps.extend([Step::Compared(*comparison), Step::Write(inner, false)]);
+                WhereExpr::ComparedWithBoolean(..) => {
+                    let mut run = Vec::new();
+                    let mut inner = expr;
+                    while let WhereExpr::ComparedWithBoolean(next, comparison) = inner {
+                        run.push(*comparison);
+                        inner = next;
+                    }
+                    steps.extend([Step::Compared(run), Step::Write(inner, false)]);
                 }
                 WhereExpr::IsMissing(path, missing) => {
                     let test = format!("attribute_not_exists({})", self.path(path));

@@ -811,6 +811,14 @@ SAME_MEANING = [
             ("et-update-equal-true-then-not-equal-false", "(a = 'x') = TRUE", "(a = 'x') <> FALSE"),
         )
     ),
+    # A run of 155 comparisons with TRUE, sent again with 1.0 for 1, replays.
+    pytest.param(
+        XYN,
+        _et("UPDATE \"$t\" SET n = n + 1 WHERE pk = '$pk' AND a = 'x'" + " = TRUE" * 155),
+        _et("UPDATE \"$t\" SET n = n + 1.0 WHERE pk = '$pk' AND a = 'x'" + " = TRUE" * 155),
+        True,
+        id="et-update-155-equal-true-then-number-1.0",
+    ),
     # One ExecuteTransaction statement against another, the WHERE grouped
     # another way or NOT written another way (#2410).
     pytest.param(XYN, _et(_set_c(CHAIN)), _et(_set_c(CHAIN_REGROUPED)), False, id="et-update-chain-regrouped"),

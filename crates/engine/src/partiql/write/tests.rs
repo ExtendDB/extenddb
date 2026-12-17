@@ -411,6 +411,10 @@ fn a_where_is_compared_without_its_key_and_as_written() {
             "(a = 'q') <> false",
             "(:not_equal_false = :not_equal_false AND #n0 = :v0)",
         ),
+        (
+            "(a = 'x') = TRUE = FALSE",
+            "(:equal_false = :equal_false AND :equal_true = :equal_true AND #n0 = :v0)",
+        ),
     ] {
         assert_eq!(compared(condition).as_deref(), Some(want), "{condition}");
     }
