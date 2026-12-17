@@ -760,6 +760,27 @@ SAME_MEANING = [
             ("et-exists-chain-then-nested-from-the-left", "(a = :v AND b = :w) AND n = :o", True),
         )
     ),
+    # The key equality left out from between the other terms.
+    *(
+        pytest.param(
+            XYN,
+            _et("UPDATE \"$t\" SET c = 'z' WHERE a = 'x' AND pk = '$pk' AND b = 'y' AND n = 5"),
+            _twi(_set_c_where(cond, XYN_VALUES)),
+            replays,
+            id=rid,
+        )
+        for rid, cond, replays in (
+            ("et-update-key-in-the-middle-then-nested-from-the-left", "attribute_exists(pk) AND ((a = :v AND b = :w) AND n = :o)", True),
+            ("et-update-key-in-the-middle-then-nested-from-the-right", "attribute_exists(pk) AND (a = :v AND (b = :w AND n = :o))", False),
+        )
+    ),
+    pytest.param(
+        XYN,
+        _et("DELETE FROM \"$t\" WHERE a = 'x' AND pk = '$pk' AND b = 'y' AND n = 5"),
+        _twi(_delete(ConditionExpression="(a = :v AND b = :w) AND n = :o", ExpressionAttributeValues=XYN_VALUES)),
+        True,
+        id="et-delete-key-in-the-middle-then-residual",
+    ),
     # One ExecuteTransaction statement against another, the WHERE grouped
     # another way or NOT written another way (#2410).
     pytest.param(XYN, _et(_set_c(CHAIN)), _et(_set_c(CHAIN_REGROUPED)), False, id="et-update-chain-regrouped"),

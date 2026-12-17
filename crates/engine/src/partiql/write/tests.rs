@@ -366,8 +366,10 @@ fn a_write_key_with_two_values_is_refused_naming_the_key() {
 /// statement nests it, `NOT` and `IS NOT MISSING` as written.
 #[test]
 fn a_where_is_compared_without_its_key_and_as_written() {
-    let compared = |condition: &str| {
-        let sql = format!("UPDATE \"t\" SET c = 'z' WHERE pk = 'k' AND {condition}");
+    // The compared form of `WHERE <where_text>`, and the attribute that each
+    // of its name placeholders names.
+    let compared_where = |where_text: &str| {
+        let sql = format!("UPDATE \"t\" SET c = 'z' WHERE {where_text}");
         let Statement::Update(update) = extenddb_core::partiql::parse(&sql).unwrap() else {
             panic!("an UPDATE");
         };
@@ -377,10 +379,13 @@ fn a_where_is_compared_without_its_key_and_as_written() {
         else {
             panic!("a pinned key");
         };
-        ExprBuilder::default()
+        let mut builder = ExprBuilder::default();
+        let compared = builder
             .compared(where_clause, Some(&residual), &[])
-            .unwrap()
+            .unwrap();
+        (compared, Value::Object(builder.names))
     };
+    let compared = |condition: &str| compared_where(&format!("pk = 'k' AND {condition}")).0;
     for (condition, want) in [
         (
             "a = 'x' AND b = 'y' AND n = 5",
@@ -401,21 +406,16 @@ fn a_where_is_compared_without_its_key_and_as_written() {
     ] {
         assert_eq!(compared(condition).as_deref(), Some(want), "{condition}");
     }
-    let Statement::Update(update) =
-        extenddb_core::partiql::parse("UPDATE \"t\" SET c = 'z' WHERE pk = 'k'").unwrap()
-    else {
-        panic!("an UPDATE");
-    };
-    let where_clause = update.where_clause.as_ref().unwrap();
-    let common::WhereKey::Pinned { residual, .. } =
-        common::where_key(where_clause, "pk", None, &[])
-    else {
-        panic!("a pinned key");
-    };
+    // The key equality between other terms is left out, and not the first
+    // term in its place.
+    let (text, names) = compared_where("a = 'x' AND pk = 'k' AND b = 'y' AND n = 5");
     assert_eq!(
-        ExprBuilder::default()
-            .compared(where_clause, Some(&residual), &[])
-            .unwrap(),
-        None
+        text.as_deref(),
+        Some("((#n0 = :v0 AND #n1 = :v1) AND #n2 = :v2)")
     );
+    assert_eq!(
+        names,
+        serde_json::json!({"#n0": "a", "#n1": "b", "#n2": "n"})
+    );
+    assert_eq!(compared_where("pk = 'k'").0, None);
 }
