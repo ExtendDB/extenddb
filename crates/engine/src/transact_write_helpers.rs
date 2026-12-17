@@ -33,6 +33,8 @@ use sha2::Sha256;
 use crate::capacity_helpers;
 use crate::request_limits::{MAX_CLIENT_REQUEST_TOKEN, length_constraint};
 
+mod canonical;
+
 /// Pre-processed write operation with parsed expressions and resolved table info.
 pub(crate) enum PreparedOp {
     Put {
@@ -532,6 +534,18 @@ pub(crate) const IDEMPOTENT_MISMATCH_MESSAGE: &str = "Specified idempotent token
 /// `ExecuteTransaction` write calls `handle_transact_write_items` with its
 /// `ReturnConsumedCapacity`, so this fingerprint decides its replays too.
 ///
+/// The hashed array holds each member in the form of its meaning (see
+/// `canonical::canonical_member`), since the service replays a retry that
+/// writes the same members in another form, and an `ExecuteTransaction`
+/// statement sent again as the member it runs as (measured 2026-12-17). A
+/// member with no `ConditionExpression` or `UpdateExpression`, no number
+/// spelt other than as stored, no set out of order and no
+/// `ReturnValuesOnConditionCheckFailure` `NONE` hashes as in the versions
+/// that hashed each member as written. Any other member does not: a token
+/// that such a version stored for it answers
+/// `IdempotentParameterMismatchException` to an identical retry on this
+/// version, and the other way round.
+///
 /// Versions before this change hashed the items alone. A retry replays only
 /// when its fingerprint equals the stored one. A token stored before an
 /// upgrade or a downgrade therefore answers as follows while the backend
@@ -571,6 +585,14 @@ pub(crate) fn compute_fingerprint(
     // client's order: its token for a request whose members were not in name
     // order no longer matches.
     let mut sorted = items.clone();
+    if let Value::Array(actions) = &mut sorted {
+        for action in actions.iter_mut().filter_map(Value::as_object_mut) {
+            action
+                .values_mut()
+                .filter_map(Value::as_object_mut)
+                .for_each(canonical::canonical_member);
+        }
+    }
     sorted.sort_all_objects();
     // serde_json::to_string on a Value is infallible — all Value variants
     // are representable as JSON. Using unwrap_or_default as a defensive fallback.
@@ -660,6 +682,240 @@ mod tests {
         ] {
             let body: Value = serde_json::from_str(body).unwrap();
             assert_eq!(fp(&body, "tok-1"), stored, "{body}");
+        }
+    }
+
+    /// A `Put` of the item `{pk: "k"}` on table `t`, with `extra` members
+    /// added or replaced.
+    fn put(extra: Value) -> Value {
+        member(
+            "Put",
+            serde_json::json!({"TableName": "t", "Item": {"pk": {"S": "k"}}}),
+            extra,
+        )
+    }
+
+    /// An `Update` of the key `{pk: "k"}` on table `t` by `expression`.
+    fn update(expression: &str, extra: Value) -> Value {
+        let base = serde_json::json!({
+            "TableName": "t", "Key": {"pk": {"S": "k"}}, "UpdateExpression": expression
+        });
+        member("Update", base, extra)
+    }
+
+    fn member(action: &str, mut base: Value, extra: Value) -> Value {
+        if let (Value::Object(base), Value::Object(extra)) = (&mut base, extra) {
+            base.extend(extra);
+        }
+        serde_json::json!({ "TransactItems": [{ action: base }] })
+    }
+
+    /// The pairs measured against the service on 2026-12-17, two sends each:
+    /// `true` where the service replays the second request under the first
+    /// one's token, `false` where it answers
+    /// `IdempotentParameterMismatchException`. The `INSERT` and `UPDATE` rows
+    /// hold the member an `ExecuteTransaction` statement is translated into.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fingerprint_hashes_the_meaning_of_each_member() {
+        use serde_json::json;
+        let item = |a: Value| json!({"Item": {"pk": {"S": "k"}, "a": a}});
+        let x = json!({":v": {"S": "x"}});
+        let xy = json!({":v": {"S": "x"}, ":w": {"S": "y"}});
+        let rows = [
+            (
+                "number spelling",
+                put(item(json!({"N": "1"}))),
+                put(item(json!({"N": "1.0"}))),
+                true,
+            ),
+            (
+                "number exponent",
+                put(item(json!({"N": "1"}))),
+                put(item(json!({"N": "1e0"}))),
+                true,
+            ),
+            (
+                "numbers in a map and a list",
+                put(item(
+                    json!({"L": [{"N": "1.0"}, {"M": {"x": {"N": "1.0"}}}]}),
+                )),
+                put(item(json!({"L": [{"N": "1"}, {"M": {"x": {"N": "1"}}}]}))),
+                true,
+            ),
+            (
+                "string set order",
+                put(item(json!({"SS": ["x", "y"]}))),
+                put(item(json!({"SS": ["y", "x"]}))),
+                true,
+            ),
+            (
+                "number set order",
+                put(item(json!({"NS": ["1", "2"]}))),
+                put(item(json!({"NS": ["2", "1"]}))),
+                true,
+            ),
+            (
+                "binary set order",
+                put(item(json!({"BS": ["YQ==", "Yg=="]}))),
+                put(item(json!({"BS": ["Yg==", "YQ=="]}))),
+                true,
+            ),
+            (
+                "another set member",
+                put(item(json!({"SS": ["x", "y"]}))),
+                put(item(json!({"SS": ["x", "z"]}))),
+                false,
+            ),
+            (
+                "another value",
+                put(item(json!({"N": "1"}))),
+                put(item(json!({"N": "2"}))),
+                false,
+            ),
+            (
+                "NONE",
+                put(json!({})),
+                put(json!({"ReturnValuesOnConditionCheckFailure": "NONE"})),
+                true,
+            ),
+            (
+                "ALL_OLD",
+                put(json!({})),
+                put(json!({"ReturnValuesOnConditionCheckFailure": "ALL_OLD"})),
+                false,
+            ),
+            (
+                "a name alias",
+                put(json!({"ConditionExpression": "attribute_not_exists(pk)"})),
+                put(
+                    json!({"ConditionExpression": "attribute_not_exists(#k)", "ExpressionAttributeNames": {"#k": "pk"}}),
+                ),
+                true,
+            ),
+            (
+                "an alias of another attribute",
+                put(json!({"ConditionExpression": "attribute_not_exists(pk)"})),
+                put(
+                    json!({"ConditionExpression": "attribute_not_exists(#k)", "ExpressionAttributeNames": {"#k": "a"}}),
+                ),
+                false,
+            ),
+            (
+                "spacing and parentheses",
+                put(json!({"ConditionExpression": "attribute_not_exists(pk)"})),
+                put(json!({"ConditionExpression": " ( attribute_not_exists( pk ) )"})),
+                true,
+            ),
+            (
+                "an INSERT statement",
+                put(
+                    json!({"ConditionExpression": "attribute_not_exists(#n0)", "ExpressionAttributeNames": {"#n0": "pk"}}),
+                ),
+                put(json!({"ConditionExpression": "attribute_not_exists(pk)"})),
+                true,
+            ),
+            (
+                "an INSERT statement without its condition",
+                put(
+                    json!({"ConditionExpression": "attribute_not_exists(#n0)", "ExpressionAttributeNames": {"#n0": "pk"}}),
+                ),
+                put(json!({})),
+                false,
+            ),
+            (
+                "terms in another order",
+                put(
+                    json!({"ConditionExpression": "attribute_not_exists(pk) AND attribute_not_exists(a)"}),
+                ),
+                put(
+                    json!({"ConditionExpression": "attribute_not_exists(a) AND attribute_not_exists(pk)"}),
+                ),
+                false,
+            ),
+            (
+                "IN operands in another order",
+                put(
+                    json!({"ConditionExpression": "a IN (:v, :w)", "ExpressionAttributeValues": xy}),
+                ),
+                put(
+                    json!({"ConditionExpression": "a IN (:w, :v)", "ExpressionAttributeValues": xy}),
+                ),
+                false,
+            ),
+            (
+                "renamed placeholders",
+                update(
+                    "SET #x = :v",
+                    json!({"ExpressionAttributeNames": {"#x": "a"}, "ExpressionAttributeValues": x}),
+                ),
+                update(
+                    "SET #y = :w",
+                    json!({"ExpressionAttributeNames": {"#y": "a"}, "ExpressionAttributeValues": {":w": {"S": "x"}}}),
+                ),
+                true,
+            ),
+            (
+                "keyword case",
+                update("SET a = :v", json!({"ExpressionAttributeValues": x})),
+                update("set a=:v", json!({"ExpressionAttributeValues": x})),
+                true,
+            ),
+            (
+                "actions in another order",
+                update(
+                    "SET a = :v, b = :w REMOVE c",
+                    json!({"ExpressionAttributeValues": xy}),
+                ),
+                update(
+                    "REMOVE c SET b = :w, a = :v",
+                    json!({"ExpressionAttributeValues": xy}),
+                ),
+                true,
+            ),
+            (
+                "one value under two placeholders",
+                update(
+                    "SET a = :v, b = :v",
+                    json!({"ExpressionAttributeValues": x}),
+                ),
+                update(
+                    "SET a = :v, b = :w",
+                    json!({"ExpressionAttributeValues": {":v": {"S": "x"}, ":w": {"S": "x"}}}),
+                ),
+                true,
+            ),
+            (
+                "another value under a renamed placeholder",
+                update("SET a = :v", json!({"ExpressionAttributeValues": x})),
+                update(
+                    "SET a = :w",
+                    json!({"ExpressionAttributeValues": {":w": {"S": "y"}}}),
+                ),
+                false,
+            ),
+            (
+                "an UPDATE statement",
+                update(
+                    "SET #n0 = #n1 + :v0",
+                    json!({
+                        "ConditionExpression": "attribute_exists(#n2)",
+                        "ExpressionAttributeNames": {"#n0": "n", "#n1": "n", "#n2": "pk"},
+                        "ExpressionAttributeValues": {":v0": {"N": "1.0"}}
+                    }),
+                ),
+                update(
+                    "SET n = n + :v",
+                    json!({
+                        "ConditionExpression": "attribute_exists(pk)",
+                        "ExpressionAttributeValues": {":v": {"N": "1"}}
+                    }),
+                ),
+                true,
+            ),
+        ];
+        for (id, first, second, same) in rows {
+            assert_eq!(fp(&first, "tok-1") == fp(&second, "tok-1"), same, "{id}");
         }
     }
 

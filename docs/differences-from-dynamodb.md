@@ -310,16 +310,20 @@ and 2026-12-12). ExtendDB checks only the finished item there (#937).
 
 ExtendDB decides whether a `TransactWriteItems` request, or an
 `ExecuteTransaction` write, with a known `ClientRequestToken` is a replay. It
-compares a fingerprint of the `TransactItems` JSON, `ReturnConsumedCapacity`
-and `ReturnItemCollectionMetrics` with the fingerprint stored for the token.
-For an `ExecuteTransaction` write, ExtendDB builds the `TransactItems` from the
-parsed statements. The service compares the parsed request.
+compares a fingerprint of the meaning of the `TransactItems`, with
+`ReturnConsumedCapacity` and `ReturnItemCollectionMetrics`, with the
+fingerprint stored for the token. For an `ExecuteTransaction` write, ExtendDB
+builds the `TransactItems` from the parsed statements. As on the service
+(measured 2026-12-17), a retry replays when it writes the same members in
+another form. A number can have another spelling. Set members, attributes, map
+entries or update actions can come in another order. An expression can have
+other spacing, keyword case, parentheses or placeholders.
+`ReturnValuesOnConditionCheckFailure` `NONE` counts as no setting. An
+`ExecuteTransaction` statement sent again as the `TransactWriteItems` member
+it runs as replays too. The terms of a condition keep their order.
 
 | Area | DynamoDB | ExtendDB |
 |------|----------|------|
-| `TransactWriteItems` token retry that changes only the spelling of a number (`1` and `1.0`) or the spacing of an expression | Replays it (measured 2026-10-24) | Answers `IdempotentParameterMismatchException`, because the fingerprint hashes the `TransactItems` JSON as the request writes it (measured on SQLite) |
-| `TransactWriteItems` token retry that names an attribute through an `ExpressionAttributeNames` alias, or adds `ReturnValuesOnConditionCheckFailure: NONE` inside an item | Replays it (measured 2026-10-24) | Answers `IdempotentParameterMismatchException`, for the same reason (measured on SQLite) |
-| `TransactWriteItems` token retry whose item lists the same attributes in another key order | Answers 200, as it does to an identical retry (measured 2026-11-10) | Replays in a build without the MongoDB backend, where serde_json writes map keys in sorted order. A build with the MongoDB backend keeps map keys in request order (bson enables serde_json's `preserve_order`), so the retry answers `IdempotentParameterMismatchException` *(from the code)* |
 | `ReturnItemCollectionMetrics: SIZE` on the first call, table without a local secondary index | `{"ItemCollectionMetrics": {}}` (measured 2026-11-10) | `{}`, without the key (measured on SQLite) |
 
 ## PartiQL

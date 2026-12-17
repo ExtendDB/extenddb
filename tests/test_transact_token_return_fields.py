@@ -28,11 +28,19 @@ test_changed_items_and_return_field_is_a_mismatch was measured on
 2026-10-24. The read in test_changed_items_alone_is_a_mismatch was
 measured on 2026-11-10, two sends. The tests run against both Amazon
 DynamoDB and ExtendDB.
+
+A replay is compared by the meaning of the request, for TransactWriteItems
+and ExecuteTransaction alike: a second request that writes the same members
+in another form replays, and so does an ExecuteTransaction statement sent
+again as the TransactWriteItems member it runs as. The rows of
+test_same_meaning_in_another_form were measured on 2026-12-17, two sends
+each.
 """
 
 from __future__ import annotations
 
 import uuid
+from string import Template
 
 import pytest
 from botocore.exceptions import ClientError
@@ -311,3 +319,325 @@ def test_invalid_return_value_without_token(dynamodb_client_no_validation, table
         )
     assert exc.value.response["Error"]["Code"] == "ValidationException"
     assert exc.value.response["Error"]["Message"] == RCC_ENUM_MESSAGE.format(value="total")
+
+
+# ---------------------------------------------------------------------------
+# A retry with the same meaning in another form
+# ---------------------------------------------------------------------------
+
+
+def _et(*statements):
+    """ExecuteTransaction statements, each a string or a (string,
+    ReturnValuesOnConditionCheckFailure) pair, $t naming the table and $pk
+    the key."""
+    return ("execute_transaction", statements)
+
+
+def _twi(*members):
+    """TransactWriteItems members, each a function of the table and the key."""
+    return ("transact_write_items", members)
+
+
+def _put(item=None, **extra):
+    return lambda t, pk: {
+        "Put": {"TableName": t, "Item": {"pk": {"S": pk}, **(item or {})}, **extra}
+    }
+
+
+def _update(expression, **extra):
+    return lambda t, pk: {
+        "Update": {
+            "TableName": t,
+            "Key": {"pk": {"S": pk}},
+            "UpdateExpression": expression,
+            **extra,
+        }
+    }
+
+
+def _send(client, call, t, pk, token):
+    operation, members = call
+    if operation == "execute_transaction":
+        statements = []
+        for member in members:
+            text, mode = member if isinstance(member, tuple) else (member, None)
+            statement = {"Statement": Template(text).substitute(t=t, pk=pk)}
+            if mode:
+                statement["ReturnValuesOnConditionCheckFailure"] = mode
+            statements.append(statement)
+        resp = client.execute_transaction(
+            TransactStatements=statements,
+            ClientRequestToken=token,
+            ReturnConsumedCapacity="TOTAL",
+        )
+    else:
+        resp = client.transact_write_items(
+            TransactItems=[member(t, pk) for member in members],
+            ClientRequestToken=token,
+            ReturnConsumedCapacity="TOTAL",
+        )
+    resp.pop("ResponseMetadata", None)
+    return resp
+
+
+def _add_n(number):
+    return "UPDATE \"$t\" SET n = n + " + number + " WHERE pk = '$pk'"
+
+
+INSERT = "INSERT INTO \"$t\" VALUE {'pk': '$pk'}"
+INSERT_A = "INSERT INTO \"$t\" VALUE {'pk': '$pk', 'a': 1}"
+SET_N = "UPDATE \"$t\" SET n = 1 WHERE pk = '$pk' AND n = 0"
+EXISTS = "EXISTS(SELECT * FROM \"$t\" WHERE pk = '$pk' AND n = 0)"
+INSERT_B = "INSERT INTO \"$t\" VALUE {'pk': '$pk-b'}"
+N0 = {"n": {"N": "0"}}
+X = {"S": "x"}
+Y = {"S": "y"}
+NOT_PK = "attribute_not_exists(pk)"
+NOT_A = "attribute_not_exists(a)"
+
+
+def _set_a(placeholder="v", value=X, expression=None):
+    expression = expression or f"SET a = :{placeholder}"
+    return _update(expression, ExpressionAttributeValues={f":{placeholder}": value})
+
+
+# (seed attributes, first request, second request, whether it replays)
+SAME_MEANING = [
+    pytest.param(N0, _et(_add_n("1")), _et(_add_n("1.0")), True, id="et-number-1-then-1.0"),
+    pytest.param(N0, _et(_add_n("1.0")), _et(_add_n("1")), True, id="et-number-1.0-then-1"),
+    pytest.param(N0, _et(_add_n("1")), _et(_add_n("1e0")), True, id="et-number-1-then-1e0"),
+    pytest.param(
+        None,
+        _et(INSERT_A),
+        _twi(_put({"a": {"N": "1"}}, ConditionExpression=NOT_PK)),
+        True,
+        id="et-insert-then-twi-put",
+    ),
+    pytest.param(None, _et(INSERT), _et((INSERT, "NONE")), True, id="et-insert-then-none"),
+    pytest.param(None, _et(INSERT), _et((INSERT, "ALL_OLD")), False, id="et-insert-then-all-old"),
+    pytest.param(None, _et((INSERT, "ALL_OLD")), _et(INSERT), False, id="et-all-old-then-insert"),
+    pytest.param(N0, _et(SET_N), _et((SET_N, "ALL_OLD")), False, id="et-conditional-update-then-all-old"),
+    pytest.param(
+        N0, _et(EXISTS, INSERT_B), _et((EXISTS, "ALL_OLD"), INSERT_B), True, id="et-exists-then-all-old"
+    ),
+    pytest.param(
+        N0, _et(EXISTS, INSERT_B), _et((EXISTS, "NONE"), INSERT_B), True, id="et-exists-then-none"
+    ),
+    pytest.param(
+        N0,
+        _et(_add_n("1")),
+        _twi(
+            _update(
+                "SET n = n + :v",
+                ConditionExpression="attribute_exists(pk)",
+                ExpressionAttributeValues={":v": {"N": "1"}},
+            )
+        ),
+        True,
+        id="et-update-then-twi-update",
+    ),
+    pytest.param(N0, _et(_add_n("1")), _et(_add_n("2")), False, id="et-another-number"),
+    pytest.param(None, _et(INSERT_A), _twi(_put({"a": {"N": "1"}})), False, id="et-insert-then-put-without-condition"),
+    pytest.param(
+        None,
+        _et("INSERT INTO \"$t\" VALUE {'pk': '$pk', 'm': {'x': 1.0}}"),
+        _et("INSERT INTO \"$t\" VALUE {'pk': '$pk', 'm': {'x': 1}}"),
+        True,
+        id="et-insert-nested-number-1.0-then-1",
+    ),
+    pytest.param(
+        None,
+        _twi(_put({"a": {"N": "1"}})),
+        _twi(_put({"a": {"N": "1.0"}})),
+        True,
+        id="number-1-then-1.0",
+    ),
+    pytest.param(
+        None,
+        _twi(_put({"m": {"M": {"x": {"N": "1.0"}}}, "l": {"L": [{"N": "1.0"}]}})),
+        _twi(_put({"m": {"M": {"x": {"N": "1"}}}, "l": {"L": [{"N": "1"}]}})),
+        True,
+        id="numbers-in-a-map-and-a-list",
+    ),
+    pytest.param(
+        None,
+        _twi(_put()),
+        _twi(_put(ReturnValuesOnConditionCheckFailure="NONE")),
+        True,
+        id="return-values-none",
+    ),
+    pytest.param(
+        None,
+        _twi(_put({"a": X, "b": Y})),
+        _twi(lambda t, pk: {"Put": {"TableName": t, "Item": {"b": Y, "a": X, "pk": {"S": pk}}}}),
+        True,
+        id="attributes-in-another-order",
+    ),
+    pytest.param(
+        None,
+        _twi(
+            _update(
+                "SET #a = :a, #b = :b",
+                ExpressionAttributeNames={"#a": "a", "#b": "b"},
+                ExpressionAttributeValues={":a": X, ":b": Y},
+            )
+        ),
+        _twi(
+            _update(
+                "SET #a = :a, #b = :b",
+                ExpressionAttributeNames={"#b": "b", "#a": "a"},
+                ExpressionAttributeValues={":b": Y, ":a": X},
+            )
+        ),
+        True,
+        id="maps-in-another-order",
+    ),
+    pytest.param(
+        None,
+        _twi(_update("SET #x = :v", ExpressionAttributeNames={"#x": "a"}, ExpressionAttributeValues={":v": X})),
+        _twi(_update("SET #y = :v", ExpressionAttributeNames={"#y": "a"}, ExpressionAttributeValues={":v": X})),
+        True,
+        id="name-placeholder-renamed",
+    ),
+    pytest.param(None, _twi(_set_a()), _twi(_set_a("w")), True, id="value-placeholder-renamed"),
+    pytest.param(None, _twi(_set_a()), _twi(_set_a("w", Y)), False, id="value-placeholder-renamed-another-value"),
+    pytest.param(
+        None,
+        _twi(_update("SET a = :v, b = :v", ExpressionAttributeValues={":v": X})),
+        _twi(_update("SET a = :v, b = :w", ExpressionAttributeValues={":v": X, ":w": X})),
+        True,
+        id="one-value-under-two-placeholders",
+    ),
+    pytest.param(None, _twi(_set_a()), _twi(_set_a(expression="SET a=:v")), True, id="spacing"),
+    pytest.param(None, _twi(_set_a()), _twi(_set_a(expression="set a = :v")), True, id="keyword-case"),
+    pytest.param(
+        None,
+        _twi(_put(ConditionExpression=NOT_PK)),
+        _twi(_put(ConditionExpression=f"({NOT_PK})")),
+        True,
+        id="parentheses",
+    ),
+    pytest.param(
+        None,
+        _twi(_put(ConditionExpression=NOT_PK)),
+        _twi(_put(ConditionExpression="attribute_not_exists(#k)", ExpressionAttributeNames={"#k": "pk"})),
+        True,
+        id="name-alias",
+    ),
+    pytest.param(
+        None,
+        _twi(_put(ConditionExpression=NOT_PK)),
+        _twi(_put(ConditionExpression="attribute_not_exists(#k)", ExpressionAttributeNames={"#k": "a"})),
+        False,
+        id="alias-of-another-attribute",
+    ),
+    pytest.param(
+        None,
+        _twi(_put(ConditionExpression=f"{NOT_PK} AND {NOT_A}")),
+        _twi(_put(ConditionExpression=f"{NOT_A} AND {NOT_PK}")),
+        False,
+        id="and-terms-in-another-order",
+    ),
+    pytest.param(
+        None,
+        _twi(_put(ConditionExpression=f"{NOT_PK} OR {NOT_A}")),
+        _twi(_put(ConditionExpression=f"{NOT_A} OR {NOT_PK}")),
+        False,
+        id="or-terms-in-another-order",
+    ),
+    pytest.param(
+        None,
+        _twi(
+            _put(
+                ConditionExpression=f"{NOT_A} OR a IN (:x, :y)",
+                ExpressionAttributeValues={":x": X, ":y": Y},
+            )
+        ),
+        _twi(
+            _put(
+                ConditionExpression=f"{NOT_A} OR a IN (:y, :x)",
+                ExpressionAttributeValues={":x": X, ":y": Y},
+            )
+        ),
+        False,
+        id="in-operands-in-another-order",
+    ),
+    pytest.param(
+        None,
+        _twi(_update("SET a = :v, b = :w", ExpressionAttributeValues={":v": X, ":w": Y})),
+        _twi(_update("SET b = :w, a = :v", ExpressionAttributeValues={":v": X, ":w": Y})),
+        True,
+        id="set-actions-in-another-order",
+    ),
+    pytest.param(
+        {"b": {"S": "old"}},
+        _twi(_update("SET a = :v REMOVE b", ExpressionAttributeValues={":v": X})),
+        _twi(_update("REMOVE b SET a = :v", ExpressionAttributeValues={":v": X})),
+        True,
+        id="clauses-in-another-order",
+    ),
+    pytest.param(
+        {"a": {"S": "old"}, "b": {"S": "old"}},
+        _twi(_update("REMOVE a, b")),
+        _twi(_update("REMOVE b, a")),
+        True,
+        id="remove-paths-in-another-order",
+    ),
+    pytest.param(
+        {"n": {"N": "0"}, "m": {"N": "0"}},
+        _twi(_update("ADD n :one, m :two", ExpressionAttributeValues={":one": {"N": "1"}, ":two": {"N": "2"}})),
+        _twi(_update("ADD m :two, n :one", ExpressionAttributeValues={":one": {"N": "1"}, ":two": {"N": "2"}})),
+        True,
+        id="add-actions-in-another-order",
+    ),
+    pytest.param(
+        {"s": {"SS": ["x", "q"]}, "t": {"SS": ["y", "q"]}},
+        _twi(_update("DELETE s :x, t :y", ExpressionAttributeValues={":x": {"SS": ["x"]}, ":y": {"SS": ["y"]}})),
+        _twi(_update("DELETE t :y, s :x", ExpressionAttributeValues={":x": {"SS": ["x"]}, ":y": {"SS": ["y"]}})),
+        True,
+        id="delete-actions-in-another-order",
+    ),
+    pytest.param(
+        None, _twi(_put({"s": {"SS": ["x", "y"]}})), _twi(_put({"s": {"SS": ["y", "x"]}})), True, id="string-set-order"
+    ),
+    pytest.param(
+        None, _twi(_put({"s": {"NS": ["1", "2"]}})), _twi(_put({"s": {"NS": ["2", "1"]}})), True, id="number-set-order"
+    ),
+    pytest.param(
+        None, _twi(_put({"s": {"BS": [b"a", b"b"]}})), _twi(_put({"s": {"BS": [b"b", b"a"]}})), True, id="binary-set-order"
+    ),
+    pytest.param(
+        None, _twi(_put({"s": {"SS": ["x", "y"]}})), _twi(_put({"s": {"SS": ["x", "z"]}})), False, id="another-set-member"
+    ),
+    pytest.param(
+        None, _twi(_put({"a": {"N": "1"}})), _twi(_put({"a": {"N": "2"}})), False, id="another-number"
+    ),
+]
+
+
+def _read(client, table: str, pk: str):
+    return client.get_item(TableName=table, Key={"pk": {"S": pk}}, ConsistentRead=True).get("Item")
+
+
+@pytest.mark.parametrize(("seed", "first", "second", "replays"), SAME_MEANING)
+def test_same_meaning_in_another_form(dynamodb_client, table, seed, first, second, replays):
+    pk, token = _fresh()
+    if seed is not None:
+        dynamodb_client.put_item(TableName=table, Item={"pk": {"S": pk}, **seed})
+    _send(dynamodb_client, first, table, pk, token)
+    before = _read(dynamodb_client, table, pk)
+    if replays:
+        units = 2.0 * len(second[1])
+        want = {
+            "ConsumedCapacity": [
+                {"TableName": table, "CapacityUnits": units, "ReadCapacityUnits": units}
+            ]
+        }
+        if second[0] == "execute_transaction":
+            want["Responses"] = []
+        assert _send(dynamodb_client, second, table, pk, token) == want
+    else:
+        with pytest.raises(ClientError) as exc:
+            _send(dynamodb_client, second, table, pk, token)
+        _assert_mismatch(exc)
+    assert _read(dynamodb_client, table, pk) == before
