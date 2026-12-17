@@ -341,7 +341,25 @@ impl Parser {
             }
             return Ok(BareForm::Term("CallAgg"));
         }
-        let operand = self.operand()?;
+        // `count(*)` followed by a measured operator is read as an operand
+        // here and the operator below decides the answer.
+        let call = self.count_star_operator_follows();
+        let operand = if call {
+            for _ in 0..4 {
+                self.bump();
+            }
+            if self.is_keyword("NOT") {
+                self.bump();
+            }
+            if self.eat(&TokenKind::Plus) {
+                self.require_rhs()?;
+                self.operand()?;
+                return Ok(BareForm::Operator);
+            }
+            Operand::Literal(AttributeValue::Null)
+        } else {
+            self.operand()?
+        };
         // `*` outside a condition is left to the caller (see `operand`).
         if self.eat(&TokenKind::Star) {
             self.require_rhs()?;
@@ -397,11 +415,28 @@ impl Parser {
         })
     }
 
+    /// Whether a `count(*)` starts here and an operator the service answers
+    /// follows it (measured 2026-12-17: `=`, `<>`, `+`, `*`, `IN`, `NOT IN`,
+    /// `BETWEEN`, `LIKE`, `IS`). The other operators are not measured and
+    /// keep their answer.
+    fn count_star_operator_follows(&self) -> bool {
+        let word = |n: usize, w: &str| matches!(self.nth_kind(n), Some(TokenKind::Ident(x)) if x.eq_ignore_ascii_case(w));
+        word(0, "count")
+            && matches!(self.nth_kind(1), Some(TokenKind::LParen))
+            && matches!(self.nth_kind(2), Some(TokenKind::Star))
+            && matches!(self.nth_kind(3), Some(TokenKind::RParen))
+            && (matches!(
+                self.nth_kind(4),
+                Some(TokenKind::Eq | TokenKind::Ne | TokenKind::Plus | TokenKind::Star)
+            ) || ["IS", "IN", "BETWEEN", "LIKE"].iter().any(|w| word(4, w))
+                || (word(4, "NOT") && word(5, "IN")))
+    }
+
     /// Whether the token at `n`, after a `count(*)`, leaves the call to be
     /// refused as `CallAgg`: the end, a `;`, `,`, `?`, or a word other than an
     /// operator keyword (measured 2026-12-16: `count(*)x`, `count(*), 1`,
-    /// `count(*) FROM "t"`, `count(*) AND x`). An operator after it
-    /// (`count(*) = 1`) is not measured and keeps its answer.
+    /// `count(*) FROM "t"`, `count(*) AND x`). An operator after it is read
+    /// by [`Self::count_star_operator_follows`].
     fn count_star_ends(&self, n: usize) -> bool {
         match self.nth_kind(n) {
             Some(TokenKind::Eof | TokenKind::Semicolon | TokenKind::Comma | TokenKind::Param) => {

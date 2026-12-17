@@ -678,14 +678,31 @@ fn a_bare_count_star_is_an_unsupported_call_agg() {
     ] {
         assert_eq!(err(sql), wf("Unexpected token after expression"), "{sql}");
     }
-    // The parentheses must close one for one, and `count(*)` with an
-    // operator after it is not measured and keeps its answer.
+    // An operator after the call is read as an operator expression: the EXISTS
+    // text, and the IsType text for IS (measured 2026-12-17).
     for sql in [
-        "((count(*))",
-        "(count(*)))",
         "count(*) = 1",
-        "count(*) IS MISSING",
+        "count(*) <> 1",
+        "count(*) + 1",
+        "count(*) * 1",
+        "count(*) IN [1]",
+        "count(*) NOT IN [1]",
+        "count(*) BETWEEN 1 AND 2",
+        "count(*) LIKE 'a'",
+        "x AND count(*) = 1",
     ] {
+        assert_eq!(
+            err(sql),
+            crate::partiql::parser::EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+    }
+    assert_eq!(err("count(*) IS MISSING"), "Unsupported operation: IsType");
+    // `(count(*) OR x)` answers the EXISTS text on the service; a group is
+    // read as an operand here, not a condition, so it keeps main's answer.
+    assert_eq!(err("(count(*) OR x)"), wf("Unexpected term"));
+    // The parentheses must close one for one.
+    for sql in ["((count(*))", "(count(*)))"] {
         assert_ne!(err(sql), "Unsupported operation: CallAgg", "{sql}");
     }
     // The call inside more than MAX_GROUP_DEPTH groups keeps the nesting
