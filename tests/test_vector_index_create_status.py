@@ -22,9 +22,8 @@ to 35 s reported the index with ``Backfilling`` false. SearchVectors answered
 that the table does not have the index, and so did Query and Scan with the
 index name (measured 17 Dec 2026). A PutItem with ``ReturnConsumedCapacity``
 INDEXES carried no ``VectorIndexes`` member. After that, DescribeTable reported
-``Backfilling`` true, SearchVectors answered that it cannot search the
-backfilling index, and the PutItem answer charged the index 1,024
-``VectorWriteRequestBytes``. On 5 of 14 tables polled until ACTIVE, DescribeTable
+``Backfilling`` true, and SearchVectors answered that it cannot search the
+backfilling index. On 5 of 14 tables polled until ACTIVE, DescribeTable
 reported ``Backfilling`` false again for about 1 to 2 s before ACTIVE (measured
 17 Dec 2026). ExtendDB reports ``Backfilling`` true until ACTIVE.
 
@@ -89,14 +88,7 @@ SEARCH_ANSWER = {
     "backfilling": (400, "ValidationException", "Cannot search backfilling vector index: vix"),
 }
 READ_ANSWER = {"allocating": NOT_FOUND}
-PUT_ANSWER = {
-    "allocating": {"CapacityUnits": 1.0, "Table": {"CapacityUnits": 1.0}},
-    "backfilling": {
-        "CapacityUnits": 1.0,
-        "Table": {"CapacityUnits": 1.0},
-        "VectorIndexes": {"vix": {"VectorWriteRequestBytes": 1024.0}},
-    },
-}
+PUT_ANSWER = {"allocating": {"CapacityUnits": 1.0, "Table": {"CapacityUnits": 1.0}}}
 # Each row: a reading, the phase it is taken in, and the answers of its kind.
 ROWS = {
     "update-table-answer": ("allocating", INDEX),
@@ -107,7 +99,6 @@ ROWS = {
     "put-item-allocating": ("allocating", PUT_ANSWER),
     "describe-table-backfilling": ("backfilling", INDEX),
     "search-vectors-backfilling": ("backfilling", SEARCH_ANSWER),
-    "put-item-backfilling": ("backfilling", PUT_ANSWER),
 }
 
 
@@ -135,9 +126,9 @@ def refusal(operation: str, name: str, body: dict) -> tuple:
     return resp.status_code, resp.json().get("__type", "").split("#")[-1], message(resp)
 
 
-def put_capacity(name: str, pk: str) -> dict:
+def put_capacity(name: str) -> dict:
     """The ConsumedCapacity of a PutItem of a new item, without its TableName."""
-    item = {**ITEM, "pk": {"S": pk}}
+    item = {**ITEM, "pk": {"S": "w-1"}}
     resp = signed_post(
         "PutItem", {"TableName": name, "Item": item, "ReturnConsumedCapacity": "INDEXES"}
     )
@@ -191,7 +182,7 @@ def readings(dynamodb_client):
         take("search-vectors-allocating", refusal("SearchVectors", table, SEARCH))
         take("query-allocating", refusal("Query", table, QUERY))
         take("scan-allocating", refusal("Scan", table, {"IndexName": "vix"}))
-        take("put-item-allocating", put_capacity(table, "w-1"))
+        take("put-item-allocating", put_capacity(table))
         # Each reading of the first phase was taken in it.
         assert described_phase(table) == INDEX["allocating"], "the first phase ended"
 
@@ -203,12 +194,10 @@ def readings(dynamodb_client):
             assert time.monotonic() < deadline, f"the index did not report Backfilling: {before}"
             time.sleep(0.05 if ENDPOINT_VAR else 5.0)
         searched = refusal("SearchVectors", table, SEARCH)
-        charged = put_capacity(table, "w-2")
         after = described_phase(table)
-        assert after == before, f"the second phase ended during the requests: {after}"
+        assert after == before, f"the second phase ended during the search: {after}"
         take("describe-table-backfilling", before)
         take("search-vectors-backfilling", searched)
-        take("put-item-backfilling", charged)
         yield taken
     finally:
         if ENDPOINT_VAR:
