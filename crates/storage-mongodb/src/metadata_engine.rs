@@ -8,9 +8,7 @@
 use crate::data::stored::StoredDoc;
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
-use mongodb::IndexModel;
 use mongodb::bson::{Document, doc};
-use mongodb::options::IndexOptions;
 
 use extenddb_core::types::{Item, Tag, TimeToLiveDescription, TimeToLiveStatus};
 use extenddb_storage::MetadataEngine;
@@ -20,6 +18,8 @@ use extenddb_storage::error::StorageError;
 use crate::MongoEngine;
 use crate::data::data_collection_name;
 
+#[path = "ddl_after_delete.rs"]
+pub(crate) mod ddl_after_delete;
 #[path = "metadata_engine_ttl_query.rs"]
 mod ttl_query;
 #[cfg(test)]
@@ -323,34 +323,12 @@ impl MetadataEngine for MongoEngine {
             let table_id = table_doc
                 .get_str("table_id")
                 .map_err(|_| StorageError::Internal("missing table_id".to_string()))?;
-
-            let coll_name = data_collection_name(table_id);
-            let data_coll = self.data_db.collection::<StoredDoc>(&coll_name);
-
-            let index_name = format!("idx_ttl_{ttl_attribute}");
-            let index_key = format!("item_data.{ttl_attribute}.N");
-
-            let index = IndexModel::builder()
-                .keys(doc! { &index_key: 1 })
-                .options(
-                    IndexOptions::builder()
-                        .name(index_name)
-                        .sparse(true)
-                        .build(),
-                )
-                .build();
-
-            data_coll
-                .create_index(index)
+            // A delete that marks the document after the read above can still
+            // drop the collection before create_index runs, so the build reads
+            // the document again after it (`ddl_after_delete.rs`).
+            ddl_after_delete::test_hold(ddl_after_delete::HoldPoint::TtlRead, &table_name).await;
+            self.build_ttl_index(&account_id, &table_name, table_id, &ttl_attribute)
                 .await
-                .map_err(|e| StorageError::Internal(format!("TTL index creation failed: {e}")))?;
-
-            tables_coll
-                .update_one(id_filter, doc! { "$set": { "ttl_index_ready": true } })
-                .await
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-            Ok(())
         })
     }
 
