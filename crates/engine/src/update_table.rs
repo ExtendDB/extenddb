@@ -280,7 +280,9 @@ pub async fn handle_update_table(
         index_limit?;
         if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
-                extenddb_core::validation::projected_after_index_updates(&existing, &input),
+                extenddb_core::validation::index_budget::projected_after_index_updates(
+                    &existing, &input,
+                ),
             )?;
         }
         if bare_update {

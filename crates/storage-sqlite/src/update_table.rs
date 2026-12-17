@@ -443,7 +443,7 @@ impl SqliteEngine {
         // answers first (measured 2026-12-17). The count starts from the
         // indexes the table has before this request changes them.
         let before_index_changes = if extenddb_core::validation::vector_projected_attribute_count(
-            extenddb_core::validation::created_vector_indexes(&input),
+            extenddb_core::validation::index_budget::created_vector_indexes(&input),
         ) > 0
         {
             Some(
@@ -800,7 +800,9 @@ impl SqliteEngine {
         }
         if let Some(before) = &before_index_changes {
             extenddb_core::validation::validate_projected_attribute_total(
-                extenddb_core::validation::projected_after_index_updates(before, &input),
+                extenddb_core::validation::index_budget::projected_after_index_updates(
+                    before, &input,
+                ),
             )
             .map_err(|e| StorageError::Validation(e.message().to_owned()))?;
         }

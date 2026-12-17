@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 mod gsi_throughput;
-mod index_budget;
+pub mod index_budget;
 mod key_attribute_names;
 mod key_size;
 pub mod number;
@@ -13,7 +13,6 @@ pub mod vector_item;
 mod vector_members;
 pub mod warm_throughput;
 
-pub use index_budget::{created_vector_indexes, projected_after_index_updates};
 pub use key_attribute_names::{
     DUPLICATE_KEY_ATTRIBUTE, TOO_FEW_DEFINITIONS, repeats_a_key_attribute,
     validate_distinct_key_attributes, validate_distinct_key_attributes_defined,

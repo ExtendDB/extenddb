@@ -4,7 +4,7 @@
 //! Unit tests for the `UpdateTable` request checks.
 
 use super::*;
-use extenddb_core::validation::projected_after_index_updates;
+use extenddb_core::validation::index_budget::projected_after_index_updates;
 use extenddb_storage::error::StorageError;
 
 /// Enabling a stream without a view type is refused with the service's

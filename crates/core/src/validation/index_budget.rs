@@ -3,8 +3,8 @@
 
 //! The budget of 100 projected attributes on `UpdateTable`: what a table
 //! projects once the index updates of a request apply. The engine checks a
-//! GSI `Create` against it, and the SQLite and PostgreSQL stores check a
-//! vector index `Create` against it after their own checks of that `Create`.
+//! GSI `Create` against it, and each store that holds vector indexes checks
+//! a vector index `Create` against it after its own checks of that `Create`.
 
 use crate::types::{Projection, SearchSchemaElement, TableDescription, UpdateTableInput};
 
@@ -33,6 +33,7 @@ pub fn created_vector_indexes(
 /// created add. A vector index `Delete` is not subtracted. The one online
 /// index limit refuses one beside a `Create`, unless the request also sets a
 /// table `ProvisionedThroughput` (see [`super::online_index_limit`]).
+#[must_use]
 pub fn projected_after_index_updates(
     existing: &TableDescription,
     input: &UpdateTableInput,
