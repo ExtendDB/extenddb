@@ -58,8 +58,10 @@ pub fn write_capacity(
 /// `base_cu` is the base-table write capacity. `old_item` and `new_item`
 /// describe the index transition: inserts provide only the new item, deletes
 /// only the old item, and replacements/updates provide both. Index metadata
-/// comes from the cached `TableKeyInfo`.
+/// comes from the cached `TableKeyInfo`. The vector indexes named in
+/// `allocating` are charged nothing ([`vector_write_charges`]).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn write_capacity_indexed(
     rcc: ReturnConsumedCapacity,
     table_name: &str,
@@ -68,6 +70,7 @@ pub fn write_capacity_indexed(
     new_item: Option<&Item>,
     charge_unchanged_projection: bool,
     key_info: &TableKeyInfo,
+    allocating: &[String],
 ) -> Option<ConsumedCapacity> {
     match rcc {
         ReturnConsumedCapacity::None => None,
@@ -76,7 +79,7 @@ pub fn write_capacity_indexed(
             let (gsi, lsi) =
                 index_write_units(old_item, new_item, charge_unchanged_projection, key_info);
             let breakdown = rcc == ReturnConsumedCapacity::Indexes;
-            let vector = vector_write_charges(old_item, new_item, key_info);
+            let vector = vector_write_charges(old_item, new_item, key_info, allocating);
             Some(
                 ConsumedCapacity::write_indexed(table_name, base_cu, gsi, lsi, breakdown)
                     .with_vector_writes(vector, breakdown),
@@ -159,6 +162,10 @@ pub fn index_write_units(
 ///
 /// [`in_vector_index`]: extenddb_core::vector_capacity::in_vector_index
 ///
+/// An index named in `allocating` is charged nothing: a write while the index
+/// reports `CREATING` with `Backfilling` false carries no `VectorIndexes`
+/// member (measured 2026-12-16 and 2026-12-17).
+///
 /// Returns an empty map when nothing is charged; callers pass the result to
 /// [`ConsumedCapacity::with_vector_writes`], which omits empty maps to match
 /// the service's omit-rather-than-zero-fill behaviour.
@@ -167,6 +174,7 @@ pub fn vector_write_charges(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
     key_info: &TableKeyInfo,
+    allocating: &[String],
 ) -> Vec<(String, f64)> {
     use extenddb_core::vector_capacity::{
         ProjectedAttributes, in_vector_index, projected_entry_changed,
@@ -181,6 +189,9 @@ pub fn vector_write_charges(
 
     let mut charges = Vec::new();
     for vi in &key_info.vector_indexes {
+        if allocating.contains(&vi.index_name) {
+            continue;
+        }
         let search_attrs: Vec<&str> = vi
             .search_schema
             .iter()
@@ -745,6 +756,7 @@ mod tests {
                      schema: &[(&str, SearchSchemaElementType)],
                      projection_type: ProjectionType,
                      non_key: Option<&str>| VectorIndexKeyInfo {
+            active: true,
             index_name: name.to_owned(),
             dimensions: 3,
             vector_attribute_name: "embedding".to_owned(),
@@ -799,11 +811,17 @@ mod tests {
                 .into_iter()
                 .map(|(name, bytes)| (name.to_owned(), bytes))
                 .collect();
-            let charged = vector_write_charges(old.as_ref(), new.as_ref(), &info);
+            let charged = vector_write_charges(old.as_ref(), new.as_ref(), &info, &[]);
             if charged != expected {
                 wrong.push(format!(
                     "{what}: charged {charged:?}, measured {expected:?}"
                 ));
+            }
+            // While every index allocates resources, a write charges nothing.
+            let allocating: Vec<String> = indexes.iter().map(|vi| vi.index_name.clone()).collect();
+            let charged = vector_write_charges(old.as_ref(), new.as_ref(), &info, &allocating);
+            if !charged.is_empty() {
+                wrong.push(format!("{what}, while allocating: charged {charged:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

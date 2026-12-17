@@ -99,8 +99,8 @@ to crates.io.
       request (see "What it refuses"). The server adds the index and builds it
       after it has answered, so from then on its table has an index that this
       build's does not. Its `DescribeTable` and `UpdateTable` answers list the
-      index with `IndexStatus` `CREATING` for at least 1 s (the default of the
-      `vector_index_min_creating_ms` setting) and while it is built; until then
+      index with `IndexStatus` `CREATING` for at least 1 s and while it is
+      built; until then
       it answers `DeleteTable` with `ResourceInUseException` "Attempt to change
       a resource which is still in use: Cannot delete table while indexes are
       being created, updated, or deleted."; and, as for

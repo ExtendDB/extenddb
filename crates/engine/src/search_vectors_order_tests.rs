@@ -9,7 +9,8 @@
 //! "<map> must not be empty" against a missing table and with a two-element
 //! `SearchVector` on a four-dimension index; with valid maps the same
 //! requests answer ResourceNotFoundException and the dimension message. The
-//! combined size check answers ahead of a missing table too.
+//! combined size check answers ahead of a missing table too. A search of an
+//! index that reports `Backfilling` true answers the backfilling refusal.
 
 use std::time::Duration;
 
@@ -451,4 +452,58 @@ async fn a_bad_return_consumed_capacity_answers_before_the_later_checks() {
         let refused = answer(&ctx, body).await;
         assert!(!enum_error(&refused), "{changes}: {refused:?}");
     }
+}
+
+/// A search of a vector index that `UpdateTable` adds, once the index reports
+/// `Backfilling` true, answers `ValidationException` "Cannot search
+/// backfilling vector index: vix" (measured in us-east-1 on 2026-12-16). The
+/// phase lasts `vector_index_min_creating_ms` (1 s by default) here.
+#[tokio::test]
+async fn a_search_of_a_backfilling_index_names_the_backfill() {
+    let dir = TempDir::new().unwrap();
+    let ctx = catalog_context(&dir).await;
+    crate::handle_create_table(
+        json!({
+            "TableName": "tbl",
+            "BillingMode": "PAY_PER_REQUEST",
+            "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}]
+        }),
+        &ctx,
+    )
+    .await
+    .expect("CreateTable");
+    crate::handle_update_table(
+        json!({"TableName": "tbl", "VectorIndexUpdates": [{"Create": {
+            "IndexName": "vix",
+            "Dimensions": 4,
+            "DistanceFunction": "COSINE",
+            "VectorAttribute": {"AttributeName": "emb"},
+            "Projection": {"ProjectionType": "ALL"}
+        }}]}),
+        &ctx,
+    )
+    .await
+    .expect("UpdateTable");
+    let describe = json!({"TableName": "tbl"});
+    for _ in 0..100 {
+        let table = crate::handle_describe_table(describe.clone(), &ctx)
+            .await
+            .expect("DescribeTable");
+        if table["Table"]["VectorIndexes"][0]["Backfilling"] == json!(true) {
+            let mut search = request("tbl", 4, None, None);
+            search
+                .as_object_mut()
+                .unwrap()
+                .remove("SearchConditionExpression");
+            let refused = answer(&ctx, search).await;
+            assert!(
+                validation("Cannot search backfilling vector index: vix")(&refused),
+                "{refused:?}"
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the vector index did not report Backfilling true");
 }
