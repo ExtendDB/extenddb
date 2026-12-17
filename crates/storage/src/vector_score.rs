@@ -206,6 +206,13 @@ fn sum_of_products(
     lanes[0]
 }
 
+/// The squared norm of a vector as the cosine sums it: the `f32` products `x * x`,
+/// added as [`sum_of_products`] adds them.
+#[must_use]
+pub fn cosine_squared_norm(v: &[f32]) -> f32 {
+    sum_of_products(v.len(), |i| (v[i], v[i]), |i| f64::from(v[i] * v[i]))
+}
+
 /// The Euclidean norm of a vector, in double precision.
 ///
 /// Not the shared `vector_norm`, which returns an `f32` and is what the stored `nrm`
@@ -372,12 +379,19 @@ mod tests {
             218.141_174_316_406_25,
         ),
         // The differences of the last `n % 4` places in double precision: with `f32`
-        // differences and products this is `19.758438110351562`.
+        // differences and products this is `19.758438110351562`, and with `f32`
+        // differences and exact products the second row is `1.3947715759277344`.
         (
             Euclidean,
             &[1.0, 0.0, 0.0],
             &[0.048_929_024, -0.212_856_44, 19.734_388],
             19.758_440_017_700_195,
+        ),
+        (
+            Euclidean,
+            &[0.848_180_7, 0.091_426_01, 0.034_545_07],
+            &[-0.504_023_2, 0.413_495_63, 0.149_452_78],
+            1.394_771_695_137_024,
         ),
         // Four terms: the products rounded to `f32` first. With exact products, and in
         // sixteen `f32` lanes, the sum is `0.09300269186496735`.
