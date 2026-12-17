@@ -688,6 +688,21 @@ fn the_size_of_a_key_before_in_or_between_is_a_filter_on_the_key() {
     ] {
         assert_eq!(refusal(condition), named("sk"), "{condition}");
     }
+    // An OR that holds a path into a key keeps the path-into-key text (as
+    // `sk.x = 1` in an OR does): no filter-on-key refusal here, see
+    // `path_into_key_refusal`.
+    for condition in [
+        "(size(sk.x) IN [1] OR a = 1)",
+        "(a = 1 OR size(sk.x) IN [1])",
+    ] {
+        assert_eq!(refusal(condition), None, "{condition}");
+        let w = where_of(&select(&format!("pk = 'p' AND {condition}")));
+        assert_eq!(
+            WhereAnalysis::new(&w, KEYS, &literal).path_into_key_refusal(KEYS),
+            Some(scalar_message("sk")),
+            "{condition}"
+        );
+    }
     for condition in [
         "size(sk) NOT IN [1]",
         "NOT size(sk) BETWEEN 2 AND 3",
