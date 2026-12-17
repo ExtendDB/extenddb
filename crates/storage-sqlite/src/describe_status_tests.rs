@@ -127,10 +127,14 @@ async fn a_description_read_across_the_activation_reports_one_status() {
 /// A vector index that `UpdateTable` adds reports `CREATING` with
 /// `Backfilling` false for `control_plane_delay_seconds` when
 /// `vector_allocation_phase_delay_ms` is unset, then `Backfilling` true for
-/// `vector_index_min_creating_ms` (1 s by default): the two phases measured
-/// in us-east-1 on 2026-12-16.
+/// `vector_index_min_creating_ms`, then `ACTIVE`: the phases measured in
+/// us-east-1 on 2026-12-16.
+///
+/// A poll every 50 ms reads the three states in this order. The times have
+/// lower bounds only, so a slow host shifts them and cannot reorder them.
 #[tokio::test]
 async fn an_added_vector_index_reports_backfilling_false_then_true() {
+    use std::time::Duration;
     let (engine, _dir) = file_engine(0).await;
     let mut table = input();
     let update = UpdateTableInput {
@@ -144,20 +148,36 @@ async fn an_added_vector_index_reports_backfilling_false_then_true() {
         .create_table_impl(ACCOUNT, table, false)
         .await
         .expect("create");
-    // Set after the CreateTable, which is ACTIVE at once only with a delay of 0.
-    sqlx::query("UPDATE settings SET value = '2' WHERE key = 'control_plane_delay_seconds'")
+    // Set after the CreateTable, which is ACTIVE at once only with a delay of
+    // 0: a first phase of 2 s and a second phase of at least 3 s.
+    for (key, value) in [
+        ("control_plane_delay_seconds", "2"),
+        ("vector_index_min_creating_ms", "3000"),
+    ] {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
         .execute(&engine.pool)
         .await
-        .expect("a control-plane delay of 2 s");
+        .expect("setting");
+    }
+    let start = tokio::time::Instant::now();
     engine
         .update_table(ACCOUNT, update)
         .await
         .expect("add the vector index");
-    // Read after a phase of 0 s would have ended, one task spawn after the
-    // UpdateTable, and well before this phase of 2 s ends. The second read
-    // is 0.5 s into the second phase, which lasts 1 s.
-    for (wait_ms, backfilling) in [(500, false), (2_000, true)] {
-        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+    // Each state in the order read, when its first answer arrived, and when
+    // its last request was sent, as times since the UpdateTable.
+    let mut states: Vec<((IndexStatus, Option<bool>), Duration, Duration)> = Vec::new();
+    while states
+        .last()
+        .is_none_or(|(state, ..)| state.0 != IndexStatus::Active)
+    {
+        assert!(start.elapsed() < Duration::from_secs(30), "{states:?}");
+        let sent = start.elapsed();
         let desc = engine
             .describe_table(
                 ACCOUNT,
@@ -168,9 +188,28 @@ async fn an_added_vector_index_reports_backfilling_false_then_true() {
             .await
             .expect("describe");
         let index = &desc.vector_indexes.expect("the vector index")[0];
-        assert_eq!(
-            (index.index_status, index.backfilling),
-            (IndexStatus::Creating, Some(backfilling))
-        );
+        let state = (index.index_status, index.backfilling);
+        if states.last().is_some_and(|(last, ..)| *last == state) {
+            states.last_mut().expect("a state").2 = sent;
+        } else {
+            states.push((state, start.elapsed(), sent));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let read: Vec<_> = states.iter().map(|(state, ..)| *state).collect();
+    assert_eq!(
+        read,
+        [
+            (IndexStatus::Creating, Some(false)),
+            (IndexStatus::Creating, Some(true)),
+            (IndexStatus::Active, None),
+        ]
+    );
+    // The flip waits out the first phase. ACTIVE waits out the floor after
+    // the flip, which came after the last request that read `false`.
+    assert!(states[1].1 >= Duration::from_millis(1_950), "{states:?}");
+    assert!(
+        states[2].1 >= states[0].2 + Duration::from_millis(2_950),
+        "{states:?}"
+    );
 }
