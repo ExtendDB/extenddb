@@ -320,9 +320,10 @@ impl Parser {
         // `count(*)` as a whole statement, with any matching parentheses
         // around it, is refused as an aggregate call (measured 2026-11-16 and
         // 2026-12-15). It is read wherever a term starts, so `NOT count(*)`
-        // and `x OR count(*)` reach it too. shortcut: only `count`; other
-        // aggregates and `*` elsewhere are not measured and keep their
-        // current answers.
+        // and `x OR count(*)` reach it too. shortcut: only `count`, and after it only the
+        // operators listed at `count_star_operator_follows`; other aggregates,
+        // `*` elsewhere and the unlisted operators are not measured and keep
+        // their current answers. Extend the list when one is measured.
         // The count stops one past MAX_GROUP_DEPTH, so a deeper statement
         // keeps the nesting refusal (the service answers it with a 500).
         let depth = (0..=MAX_GROUP_DEPTH)
