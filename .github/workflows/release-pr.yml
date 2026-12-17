@@ -123,7 +123,7 @@ jobs:
           # release-crates build with --locked, so a tag on a commit that
           # fails here could not be released.
           cargo metadata --locked --format-version 1 > /dev/null \
-            || { echo "::error::Cargo.lock does not match Cargo.toml; wait for push-release-pr's commit"; exit 1; }
+            || { echo "::error::Cargo.lock does not match Cargo.toml: push-release-pr's commit has not landed. Wait for it. If the release.yml run of the last push to main has ended without it, the log of its prepare-release-pr or assemble-notes job gives the cause"; exit 1; }
 
       - name: The release freezes the catalog migrations it ships
         if: env.IS_RELEASE_PR == 'true'
