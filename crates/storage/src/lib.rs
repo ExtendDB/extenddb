@@ -135,7 +135,7 @@ use extenddb_core::types::{
 use error::StorageError;
 
 /// Default fixed width for stream record sequence numbers in characters (left-padded).
-pub(crate) const DEFAULT_SEQ_NUMBER_WIDTH: usize = 21;
+pub const DEFAULT_SEQ_NUMBER_WIDTH: usize = 21;
 
 // Type aliases for complex return types used in trait methods.
 /// Result of an update/put/delete that may return old and/or new item images.

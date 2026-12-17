@@ -210,6 +210,48 @@ fn a_name_that_starts_with_an_underscore_is_refused_at_the_underscore() {
 }
 
 #[test]
+fn an_expression_of_whitespace_only_is_a_syntax_error_at_its_end() {
+    // Amazon DynamoDB answers the end of the expression and puts the whole
+    // input in `near` (#1817 for one space; the comment of 2026-12-10 on #839
+    // and a comparison with us-east-1 on 2026-12-12 for the other inputs).
+    // `tokenize_for` writes the `Invalid <member>:` label, the condition
+    // tokenizers leave it to their caller.
+    use super::super::ExpressionKind::{Filter, Projection};
+    let long = " ".repeat(4096);
+    for input in [" ", "  ", "\t", "\n", "\r", " \t\n\r ", long.as_str()] {
+        let bare = format!("Syntax error; token: \"<EOF>\", near: \"{input}\"");
+        for err in [tokenize(input), tokenize_with_limit(input, 4096)] {
+            assert!(
+                matches!(&err, Err(DynamoDbError::ValidationException(m)) if *m == bare),
+                "{input:?}: {err:?}"
+            );
+        }
+        for kind in [Projection, Filter] {
+            let err = tokenize_for(input, 4096, kind);
+            let expected = format!("Invalid {kind}: {bare}");
+            assert!(
+                matches!(&err, Err(DynamoDbError::ValidationException(m)) if *m == expected),
+                "{input:?}: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_empty_string_is_not_a_whitespace_only_expression() {
+    // Callers give `""` its own message first, or pass an absent expression
+    // as `""`, so the condition tokenizers return an empty list for it.
+    assert!(tokenize("").unwrap().is_empty());
+    assert!(tokenize_with_limit("", 1).unwrap().is_empty());
+    let err = tokenize_for("", 4096, super::super::ExpressionKind::Filter);
+    assert!(matches!(
+        &err,
+        Err(DynamoDbError::ValidationException(m))
+            if m == "Invalid FilterExpression: The expression can not be empty;"
+    ));
+}
+
+#[test]
 fn tokenize_multibyte_utf8_near_an_invalid_byte_does_not_panic() {
     // Each input has a character outside the grammar near a two-, three- or
     // four-byte character. The window runs from the start of the previous

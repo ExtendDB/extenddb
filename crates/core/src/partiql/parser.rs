@@ -9,7 +9,6 @@
 
 use super::ast::{Operand, Statement};
 use super::lexer::{Token, TokenKind, WordClass, lex, word_class};
-use super::operand_types::unorderable_types;
 use super::{PARSE_ERROR_PREFIX, parse_error};
 use crate::types::AttributeValue;
 
@@ -217,7 +216,6 @@ fn parse_attempt_into(
         parameter_values: parameters
             .map(<[AttributeValue]>::to_vec)
             .unwrap_or_default(),
-        parameter_types: parameters.map(unorderable_types).unwrap_or_default(),
         parameter_not_numbers: parameters
             .map(|values| {
                 (0..values.len())
@@ -288,9 +286,6 @@ struct Parser {
     parameters: Option<usize>,
     /// The values of the parameters the request gives, by position.
     parameter_values: Vec<AttributeValue>,
-    /// For each parameter the request gives, its type code when an ordering
-    /// operator refuses it (see [`operand_types::ordering_fault`]).
-    parameter_types: Vec<Option<&'static str>>,
     /// For each parameter the request gives, whether `+` and `-` refuse it
     /// for its type (see [`Operand::not_a_number`]).
     parameter_not_numbers: Vec<bool>,
