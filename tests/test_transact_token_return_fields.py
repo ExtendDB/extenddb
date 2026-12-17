@@ -390,6 +390,12 @@ def _add_n(number):
     return "UPDATE \"$t\" SET n = n + " + number + " WHERE pk = '$pk'"
 
 
+def _nested_in_and(levels):
+    """`AND` and `levels` levels of `(c AND a = 'x') = TRUE`, each `c` the
+    level below and the last `a = 'x'`."""
+    return " AND " + "(" * levels + "a = 'x'" + " AND a = 'x') = TRUE" * levels
+
+
 INSERT = "INSERT INTO \"$t\" VALUE {'pk': '$pk'}"
 INSERT_A = "INSERT INTO \"$t\" VALUE {'pk': '$pk', 'a': 1}"
 SET_N = "UPDATE \"$t\" SET n = 1 WHERE pk = '$pk' AND n = 0"
@@ -818,6 +824,19 @@ SAME_MEANING = [
         _et("UPDATE \"$t\" SET n = n + 1.0 WHERE pk = '$pk' AND a = 'x'" + " = TRUE" * 155),
         True,
         id="et-update-155-equal-true-then-number-1.0",
+    ),
+    # An AND compared with TRUE that holds the one below, 74 to 99 levels
+    # deep, sent again with 1.0 for 1, replays. 99 levels hold the 300
+    # operators a WHERE may hold.
+    *(
+        pytest.param(
+            XYN,
+            _et(_add_n("1") + _nested_in_and(levels)),
+            _et(_add_n("1.0") + _nested_in_and(levels)),
+            True,
+            id=f"et-update-{levels}-nested-equal-true-then-number-1.0",
+        )
+        for levels in (74, 75, 98, 99)
     ),
     # One ExecuteTransaction statement against another, the WHERE grouped
     # another way or NOT written another way (#2410).

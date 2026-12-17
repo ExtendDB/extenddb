@@ -16,6 +16,7 @@ use extenddb_core::expression::{
     Expr, ExpressionMaps, PathElement, UpdateAction, parse_condition_right_nested, resolve_name_ref,
 };
 use extenddb_core::limits::LimitsConfig;
+use extenddb_core::partiql::parser::MAX_OPERATORS;
 use extenddb_core::types::AttributeValue;
 
 use crate::expression_helpers::{build_expression_maps, parse_update_expr, tokenize_expression};
@@ -23,6 +24,24 @@ use crate::expression_helpers::{build_expression_maps, parse_update_expr, tokeni
 const RVOCCF: &str = "ReturnValuesOnConditionCheckFailure";
 const NAMES: &str = "ExpressionAttributeNames";
 const VALUES: &str = "ExpressionAttributeValues";
+
+/// The fewest levels a condition is parsed to here. The member an
+/// `ExecuteTransaction` statement is compared as has the condition that
+/// `ExprBuilder::compared` writes, which nests deeper than the statement: a
+/// level of `(c AND a = 'x') = TRUE` takes two. It nests at most one level
+/// for each `AND`, `OR`, `NOT` and `IS` of the statement's `WHERE`, for each
+/// call that is an operand and for each run of comparisons with a boolean,
+/// and one more for an `UPDATE`. Each of these is an operator of the
+/// `WHERE`, and the statement parse refuses more than [`MAX_OPERATORS`], so
+/// the condition nests at most one level more than that. The deepest
+/// `UPDATE` of that form, 99 levels, nests 199 (measured 2026-12-17: it
+/// replays when sent again with `1.0` for `1`). The member is hashed and
+/// never evaluated. Its text is tokenized with the token limit of a
+/// translated statement (see `partiql::translation_limits`), and the parse
+/// applies no length or operator limit. A member that validation parsed
+/// within `max_expression_depth` gives the same tree at a larger limit, so
+/// its fingerprint does not change.
+const COMPARED_DEPTH: usize = MAX_OPERATORS + 1;
 
 /// The two sides of a node of one chain's operator, or the node itself when
 /// it is another kind: the last term of the chain.
@@ -48,8 +67,9 @@ type Split = fn(Expr) -> Result<(Expr, Expr), Expr>;
 ///   of `BETWEEN`, of a function and of `+`.
 ///
 /// The fingerprint is computed after validation, which parsed the member's
-/// expressions with `limits`, so they parse here too. A member whose
-/// expression does not parse keeps its text and its maps.
+/// expressions with `limits`, so they parse here too. A condition is parsed
+/// to [`COMPARED_DEPTH`] levels when `max_expression_depth` is lower. A
+/// member whose expression does not parse keeps its text and its maps.
 pub(super) fn canonical_member(member: &mut Map<String, Value>, limits: &LimitsConfig) {
     if member.get(RVOCCF).and_then(Value::as_str) == Some("NONE") {
         member.remove(RVOCCF);
@@ -64,7 +84,8 @@ pub(super) fn canonical_member(member: &mut Map<String, Value>, limits: &LimitsC
         .and_then(Value::as_str)
         .map(|text| {
             tokenize_expression(text, limits).and_then(|tokens| {
-                parse_condition_right_nested(&tokens, text, limits.max_expression_depth)
+                let depth = limits.max_expression_depth.max(COMPARED_DEPTH);
+                parse_condition_right_nested(&tokens, text, depth)
             })
         });
     let update = member
@@ -197,7 +218,8 @@ impl Writer {
     /// Write `expr`, taking it apart as it goes. The right side of an `AND`
     /// or `OR` chain is walked in a loop, so the recursion follows only the
     /// nesting of parentheses, `NOT` and function calls, which the parser
-    /// bounds by `max_expression_depth`.
+    /// bounds by `max_expression_depth` or [`COMPARED_DEPTH`], whichever is
+    /// larger.
     fn expr(&mut self, expr: Expr) {
         match expr {
             Expr::Path(path) => self.path(&path),
