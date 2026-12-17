@@ -13,12 +13,13 @@
 # packaging/npm/package.json. Every release is a minor release unless a
 # commit's `Release-As: X.Y.Z` footer names another version
 # (`always-bump-minor`). Every push to main rebuilds the PR on the new main
-# (`always-update`), and two more jobs then finish it with the changes
-# release-please cannot make: Cargo.lock, the four license notices, and the
-# migration freeze (devtools/freeze-migrations). When the release PR merges,
-# release-please creates the tag vX.Y.Z on the merge commit and a draft
-# release, and the publish job dispatches release-publish.yml with the tag;
-# packaging/README.md, "Publishing with release-publish.yml".
+# (`always-update`), and three more jobs then finish it with the changes
+# release-please cannot make: Cargo.lock, the four license notices, the
+# migration freeze (devtools/freeze-migrations), and the upgrade manual with
+# the release's notes (devtools/upgrade-notes assemble). When the release PR
+# merges, release-please creates the tag vX.Y.Z on the merge commit and a
+# draft release, and the publish job dispatches release-publish.yml with the
+# tag; packaging/README.md, "Publishing with release-publish.yml".
 #
 # Jobs, and why they are split:
 #
@@ -52,14 +53,25 @@
 #                    that workflow_run starts, so the publish run is a
 #                    dispatch.
 #
+#   assemble-notes   Runs devtools/upgrade-notes assemble for the release
+#                    PR's version on main, the parent of the recorded
+#                    commit: it makes the edits of
+#                    docs/manuals/upgrade-notes/manual-edits.toml, moves the
+#                    note files into the upgrade manual and deletes them. It
+#                    runs no other code and holds no credential. The result
+#                    leaves the job as a patch artifact, and the patch's
+#                    SHA-256 digest as the job's output.
+#
 #   push-release-pr  Applies that patch, refuses it unless the index then
 #                    holds only content changes to the files that
 #                    .github/release-pr-files.txt lists and
 #                    the content changes are workspace versions in
 #                    Cargo.lock and the license notices and the migration
-#                    freeze, and pushes one commit to the release PR's
-#                    branch. It runs no project code, and it mints the App
-#                    token only after the checks, for the push.
+#                    freeze. Then it applies the patch of assemble-notes,
+#                    whose digest must match that job's output, and pushes
+#                    one commit to the release PR's branch. It runs no
+#                    project code, and it mints the App token only after
+#                    the checks, for the push.
 #
 # Off until configured. The App's client id is the repository variable
 # RELEASE_APP_CLIENT_ID. Its private key is in AWS Secrets Manager, read
@@ -418,8 +430,48 @@ jobs:
           path: ${{ runner.temp }}/release-pr.patch
           retention-days: 1
 
+  assemble-notes:
+    needs: release-please
+    if: needs.release-please.outputs.prs_created == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      digest: ${{ steps.assemble.outputs.digest }}
+    steps:
+      - name: Check out the commit release-please wrote, and its parent
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.release-please.outputs.pr_head }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      # assemble refuses a version that is not above the workspace version,
+      # and release-please's commit raises that version, so the command runs
+      # on the commit's parent, a commit on main (prepare-release-pr checks
+      # the branch's shape). release-please changes no file under
+      # docs/manuals, so the patch applies to its commit.
+      - name: Assemble the upgrade notes for the release PR's version
+        id: assemble
+        run: |
+          set -euo pipefail
+          VERSION=$(jq -r '."."' .release-please-manifest.json)
+          git worktree add --quiet --detach "$RUNNER_TEMP/main" HEAD^
+          python3 -I "$RUNNER_TEMP/main/devtools/upgrade-notes" assemble "$VERSION"
+          git -C "$RUNNER_TEMP/main" add --all docs/manuals
+          git -C "$RUNNER_TEMP/main" diff --cached --stat
+          git -C "$RUNNER_TEMP/main" diff --cached --binary --no-renames > "$RUNNER_TEMP/upgrade-notes.patch"
+          git apply --check "$RUNNER_TEMP/upgrade-notes.patch"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/upgrade-notes.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the patch
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upgrade-notes-patch
+          path: ${{ runner.temp }}/upgrade-notes.patch
+          retention-days: 1
+
   push-release-pr:
-    needs: [release-please, prepare-release-pr]
+    needs: [release-please, prepare-release-pr, assemble-notes]
     if: needs.prepare-release-pr.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -445,6 +497,12 @@ jobs:
         with:
           name: release-pr-patch
           path: ${{ runner.temp }}/patch
+
+      - name: Download the upgrade notes patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upgrade-notes-patch
+          path: ${{ runner.temp }}/notes
 
       - name: Apply the patch; refuse anything but content changes to the allowed files
         run: |
@@ -566,6 +624,24 @@ jobs:
           sys.exit(1 if errors else 0)
           EOF
 
+      # assemble-notes runs only devtools/upgrade-notes of main and holds no
+      # credential, so its patch needs no content check here. Its job output
+      # pins the patch: another job of this run, such as a build script in
+      # prepare-release-pr, could replace the artifact. release-pr.yml checks
+      # the files of the commit.
+      - name: Apply the upgrade notes patch that assemble-notes made
+        env:
+          DIGEST: ${{ needs.assemble-notes.outputs.digest }}
+        run: |
+          set -euo pipefail
+          PATCH="$RUNNER_TEMP/notes/upgrade-notes.patch"
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "::error::assemble-notes gave no patch digest"; exit 1; }
+          echo "${DIGEST}  ${PATCH}" | sha256sum --check --quiet --strict - \
+            || { echo "::error::the upgrade notes patch is not the one that assemble-notes made"; exit 1; }
+          git apply --index "$PATCH"
+          git diff --cached --stat
+
       - name: Assume the App-key role via OIDC
         uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
         with:
@@ -616,7 +692,7 @@ jobs:
           BOT_ID=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git commit -q -s -m "chore(release): update Cargo.lock, license notices and the migration freeze" \
+          git commit -q -s -m "chore(release): update Cargo.lock, license notices, the migration freeze and the upgrade manual" \
             -m "Made by the release workflow's push-release-pr job."
           # The token is used here only, not stored in .git/config. Not
           # forced: if the branch moved after the check above, the push

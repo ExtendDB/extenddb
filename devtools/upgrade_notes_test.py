@@ -39,6 +39,19 @@ The old body.
 """
 # A `#### ` heading is allowed in a body.
 NOTE = "### A change\n\nThe body.\n\n#### Details\n\n- An item.\n"
+# The second edit changes text that the first wrote.
+EDITS = """\
+[[edit]]
+old = 'The intro.'
+new = '''
+The intro, edited.
+
+A paragraph that names v1.2.0.'''
+
+[[edit]]
+old = 'edited'
+new = 'changed'
+"""
 
 
 class UpgradeNotesTest(unittest.TestCase):
@@ -120,42 +133,32 @@ class UpgradeNotesTest(unittest.TestCase):
             (root / un.ASSEMBLED).write_text(assembled, encoding="utf-8")
         return root
 
-    def test_check_accepts_the_entries_of_the_assembled_version_when_no_note_is_left(self):
-        # A maintainer's PR assembles the release's notes before the release
-        # PR bumps the workspace version; assemble deletes every note file.
-        self.assertEqual(self.run_check(self.assembled_tree({}, ["1.2.0", "1.2.0"], "1.2.0\n")), (0, []))
-
-    def test_check_refuses_an_entry_of_another_version_than_the_assembled_one(self):
+    def test_check_refuses_every_entry_above_the_workspace_version(self):
+        # The release PR adds the release's entries after the commit that
+        # bumps the workspace version, so check accepts no entry above it,
+        # whatever the assembled version file names.
         cases = [
+            # (notes, entries added above v1.1.0, the assembled version file, the workspace version)
+            # An assembly merged on main before its release, as for 1.2.0.
+            ({}, ["1.2.0", "1.2.0"], "1.2.0\n", "1.1.0"),
+            # A note merged on main after that assembly.
+            ({"1500-third.md": NOTE}, ["1.2.0", "1.2.0", "1.2.0"], "1.2.0\n", "1.1.0"),
             # A hand-written entry after the release of 1.2.0.
-            (["1.3.0"], "1.2.0\n", "1.2.0"),
-            # No assemble has run.
-            (["1.2.0"], None, "1.1.0"),
-            # The entries of a redo that assemble did not rename.
-            (["1.2.0"], "2.0.0\n", "1.1.0"),
-            (["1.3.0", "1.2.0"], "1.2.0\n", "1.1.0"),
+            ({}, ["1.3.0"], "1.2.0\n", "1.2.0"),
+            ({}, ["1.2.0"], None, "1.1.0"),
+            ({}, ["1.2.0"], "2.0.0\n", "1.1.0"),
+            ({}, ["1.3.0", "1.2.0"], "1.2.0\n", "1.1.0"),
+            # MANUAL's own v1.1.0 entry.
+            ({}, [], None, "1.0.0"),
         ]
-        for entries, assembled, workspace in cases:
-            with self.subTest(entries=entries, assembled=assembled):
-                code, lines = self.run_check(self.assembled_tree({}, entries, assembled, workspace))
-                self.assertEqual(code, 1)
-                self.assertEqual(len(lines), len(entries), lines)
-                for line, version in zip(lines, entries):
+        for notes, entries, assembled, workspace in cases:
+            with self.subTest(notes=notes, entries=entries, assembled=assembled, workspace=workspace):
+                code, lines = self.run_check(self.assembled_tree(notes, entries, assembled, workspace))
+                above = [v for v in [*entries, "1.1.0"] if un.numbers(v) > un.numbers(workspace)]
+                self.assertEqual((code, len(lines)), (1, len(above)), lines)
+                for line, version in zip(lines, above):
                     self.assertRegex(line, rf"^FAIL: {un.MANUAL}:[0-9]+: the v{version} entry is above "
                                      rf"the workspace version {workspace}; move it into a note file in {un.NOTES}$")
-
-    def test_check_without_the_file_refuses_every_entry_above_the_workspace_version(self):
-        # MANUAL's own v1.1.0 entry, with the workspace at 1.0.0 and no assemble run.
-        code, lines = self.run_check(self.assembled_tree({}, [], None, "1.0.0"))
-        self.assertEqual((code, len(lines)), (1, 1), lines)
-        self.assertIn("the v1.1.0 entry is above the workspace version 1.0.0", lines[0])
-
-    def test_check_tells_a_note_pr_to_merge_after_the_release_pr(self):
-        root = self.assembled_tree({"1500-third.md": NOTE}, ["1.2.0", "1.2.0", "1.2.0"], "1.2.0\n")
-        self.assertEqual(self.run_check(root), (1, [
-            f"FAIL: {un.MANUAL}: the v1.2.0 entries are the release being assembled, above the "
-            "workspace version 1.1.0; merge this PR after the release PR for v1.2.0"
-        ]))
 
     def test_check_refuses_a_malformed_assembled_version_file(self):
         for text in ["1.2.0", "1.2.01", "1.2.0\n\n", "v1.2.0\n", "1.2\n", ""]:
@@ -187,40 +190,17 @@ class UpgradeNotesTest(unittest.TestCase):
                 self.assertEqual((root / un.MANUAL).read_text(encoding="utf-8"), manual)
                 self.assertEqual((root / un.ASSEMBLED).read_text(encoding="utf-8"), "1.1.0\n")
 
-    def test_assemble_after_a_release_that_skipped_it(self):
-        # The file names a version below the workspace version: no unreleased
-        # entries, so the next version assembles.
-        root = self.assembled_tree({"1087-first.md": NOTE}, [], "1.2.0\n", "1.3.0")
-        self.assertEqual(un.assemble(root, "1.4.0")[1], [])
-        self.assertEqual((root / un.ASSEMBLED).read_text(encoding="utf-8"), "1.4.0\n")
-
-    def test_assemble_records_the_version_for_check(self):
+    def test_check_accepts_the_assembled_entries_once_the_workspace_version_is_the_release(self):
+        # The release PR: assemble-notes assembles on main, and release-please's
+        # commit bumps the workspace version.
         root = self.tree({"1087-first.md": "### First\n\nA.\n"})
         self.assertEqual(un.assemble(root, "1.2.0")[1], [])
         self.assertEqual((root / un.ASSEMBLED).read_text(encoding="utf-8"), "1.2.0\n")
-        self.assertEqual(self.run_check(root), (0, []))
-
-    def test_assemble_refuses_another_version_while_the_assembled_one_is_unreleased(self):
-        root = self.assembled_tree({"1500-third.md": NOTE}, ["1.2.0"], "1.2.0\n")
-        manual = (root / un.MANUAL).read_text(encoding="utf-8")
-        _, problems = un.assemble(root, "2.0.0")
-        self.assertEqual(problems, [
-            f"{un.ASSEMBLED} names v1.2.0, which is above the workspace version 1.1.0, so the manual "
-            f"holds its entries; to release v2.0.0 instead, rename them and write v2.0.0 into "
-            f"{un.ASSEMBLED} (packaging/README.md, \"The release PR\")"
-        ])
-        self.assertEqual((root / un.MANUAL).read_text(encoding="utf-8"), manual)
-        self.assertEqual((root / un.ASSEMBLED).read_text(encoding="utf-8"), "1.2.0\n")
-        self.assertTrue((root / un.NOTES / "1500-third.md").exists())
-
-        # The same version is refused once, for its entries.
-        _, problems = un.assemble(root, "1.2.0")
-        self.assertEqual(problems, [f"{un.MANUAL} already has `### v1.2.0:` entries"])
-
-        # Once 1.2.0 is released, the next version assembles.
+        code, lines = self.run_check(root)
+        self.assertEqual((code, len(lines)), (1, 1), lines)
+        self.assertIn("the v1.2.0 entry is above the workspace version 1.1.0", lines[0])
         (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.0"\n', encoding="utf-8")
-        self.assertEqual(un.assemble(root, "1.3.0")[1], [])
-        self.assertEqual((root / un.ASSEMBLED).read_text(encoding="utf-8"), "1.3.0\n")
+        self.assertEqual(self.run_check(root), (0, []))
 
     def test_assemble_inserts_the_notes_and_deletes_them_once(self):
         root = self.tree({"1446-second.md": "### Second\n\nB.\n", "1087-first.md": "### First\n\nA.\n"})
@@ -264,6 +244,55 @@ class UpgradeNotesTest(unittest.TestCase):
                     sorted(path.name for path in (root / un.NOTES).iterdir()),
                     sorted([*notes, "README.md"]),
                 )
+
+    def test_assemble_makes_the_edits_in_order_then_adds_the_notes(self):
+        root = self.tree({"1087-first.md": "### First\n\nA.\n"})
+        (root / un.EDITS).write_text(EDITS, encoding="utf-8")
+        self.assertEqual(self.run_check(root), (0, []))
+        self.assertEqual(un.assemble(root, "1.2.0")[1], [])
+        self.assertEqual((root / un.MANUAL).read_text(encoding="utf-8"), MANUAL.replace(
+            "The intro.", "The intro, changed.\n\nA paragraph that names v1.2.0."
+        ).replace("### v1.1.0:", "### v1.2.0: First\n\nA.\n\n### v1.1.0:"))
+        self.assertEqual([path.name for path in (root / un.NOTES).iterdir()], ["README.md"])
+
+    def test_check_and_assemble_refuse_each_malformed_edit(self):
+        tables = "the file is not one or more `[[edit]]` tables"
+        shape = "edit 1 does not hold exactly an `old` text, which is not empty, and a `new` text"
+        cases = [
+            (b"[[edit]\n", "Expected"),
+            (b"[[edit]]\nold = '\xff'\nnew = ''\n", "'utf-8' codec can't decode"),
+            (b"", tables),
+            (b"old = 'The intro.'\nnew = ''\n", tables),
+            (b"[edit]\nold = 'The intro.'\nnew = ''\n", tables),
+            (b"edit = []\n", tables),
+            (b"edit = [1]\n", shape),
+            (b"[[edit]]\nold = 'The intro.'\n", shape),
+            (b"[[edit]]\nold = 'The intro.'\nnew = ''\nwhy = ''\n", shape),
+            (b"[[edit]]\nold = ''\nnew = 'x'\n", shape),
+            (b"[[edit]]\nold = 1\nnew = 'x'\n", shape),
+            (b"[[edit]]\nold = 'Not there.'\nnew = ''\n", f"the `old` text of edit 1 is not in {un.MANUAL}"),
+            (b"[[edit]]\nold = 'old '\nnew = ''\n",
+             f"the `old` text of edit 1 occurs more than once in {un.MANUAL}"),
+            # The second edit reads the text that the first one left.
+            (b"[[edit]]\nold = 'The intro.'\nnew = 'x'\n\n[[edit]]\nold = 'The intro.'\nnew = 'y'\n",
+             f"the `old` text of edit 2 is not in {un.MANUAL}"),
+            # Two places that overlap, which str.count counts once.
+            (b"[[edit]]\nold = 'The intro.'\nnew = 'aaa'\n\n[[edit]]\nold = 'aa'\nnew = 'b'\n",
+             f"the `old` text of edit 2 occurs more than once in {un.MANUAL}"),
+        ]
+        for text, reason in cases:
+            with self.subTest(text=text):
+                root = self.tree({"1087-first.md": NOTE})
+                (root / un.EDITS).write_bytes(text)
+                code, lines = self.run_check(root)
+                self.assertEqual((code, len(lines)), (1, 1), lines)
+                self.assertTrue(lines[0].startswith(f"FAIL: {un.EDITS}: {reason}"), lines)
+                _, problems = un.assemble(root, "1.2.0")
+                self.assertEqual(problems, [lines[0].removeprefix("FAIL: ")])
+                self.assertEqual((root / un.MANUAL).read_text(encoding="utf-8"), MANUAL)
+                self.assertEqual(sorted(path.name for path in (root / un.NOTES).iterdir()),
+                                 ["1087-first.md", "README.md", un.EDITS.name])
+                self.assertFalse((root / un.ASSEMBLED).exists())
 
     def test_the_repository_notes_pass_the_check(self):
         # The Scripts test workflow checks out devtools, the notes, and the files
