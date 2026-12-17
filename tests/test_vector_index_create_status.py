@@ -72,8 +72,11 @@ QUERY = {
     "KeyConditionExpression": "pk = :p",
     "ExpressionAttributeValues": {":p": ITEM["pk"]},
 }
-# The milliseconds the first phase is held open on ExtendDB.
-HELD_MS = "3000"
+# The milliseconds the first phase is held open on ExtendDB. The first-phase
+# readings took 1.1 to 1.2 s on a loaded host, so a stall of 3 s and a slower
+# host still leave them inside the phase. The fixture checks that the phase
+# has not ended after them.
+HELD_MS = "8000"
 
 # The service's answers in each phase of an index that UpdateTable adds: the
 # index's status members, the status, code and message of a refused read, and
