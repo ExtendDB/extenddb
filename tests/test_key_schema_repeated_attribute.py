@@ -69,9 +69,10 @@ def gsi(keys):
 def refused(call):
     with pytest.raises(ClientError) as ei:
         call()
-    err = ei.value.response["Error"]
-    assert err["Code"] == "ValidationException"
-    return err["Message"]
+    answer = ei.value.response
+    status = answer["ResponseMetadata"]["HTTPStatusCode"]
+    assert (status, answer["Error"]["Code"]) == (400, "ValidationException")
+    return answer["Error"]["Message"]
 
 
 def refused_create(client, table_name, **kwargs):

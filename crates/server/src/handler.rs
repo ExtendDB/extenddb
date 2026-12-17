@@ -127,6 +127,17 @@ pub(crate) async fn handle_request(
         return error_response(&e, &request_id);
     }
 
+    // A request signed in the Authorization header that also carries the
+    // X-Amz-Algorithm query parameter is refused here, after the checks above
+    // and before the header is verified (measured 2026-12-12, see
+    // extenddb_auth::sigv4::presigned_query).
+    if let Err(e) = extenddb_auth::sigv4::presigned_query::refuse_header_with_presigned_query(
+        uri.query(),
+        &headers,
+    ) {
+        return error_response(&e, &request_id);
+    }
+
     // --- Authentication through dispatch, inside the request scope ---
     // The scope carries the request id and operation (and the two SDK
     // correlation headers when the client sent them) to every storage read
@@ -167,7 +178,7 @@ pub(crate) async fn handle_request(
     let response_start = std::time::Instant::now();
     let mut succeeded = false;
     let response = match dispatch_result {
-        Ok(result) => {
+        Ok(mut result) => {
             update_throttle_buckets(
                 &state.throttle,
                 &operation,
@@ -236,6 +247,7 @@ pub(crate) async fn handle_request(
             }
 
             succeeded = true;
+            extenddb_core::types::order_answer(&operation, &mut result.body);
             success_response(&result.body, &request_id)
         }
         Err(e) => {
@@ -263,7 +275,7 @@ pub(crate) async fn handle_request(
                     &batch_throttle_events,
                 );
             }
-            error_response(&e, &request_id)
+            extenddb_core::types::in_answer_order(&operation, || error_response(&e, &request_id))
         }
     };
     #[allow(clippy::cast_precision_loss)]
@@ -388,7 +400,9 @@ async fn serve_request(
     // that lacks a required member, which the service names before it refuses
     // a name. Otherwise a table name outside its pattern answers first, from
     // `authorize_request`, and no length check applies to the table name here
-    // (#1462). The checked request goes to the engine at dispatch, so the
+    // (#1462). An `IndexName` of fewer than 3 or more than 255 characters
+    // answers ahead of that pattern check, as the gate passes it on to these
+    // checks. The checked request goes to the engine at dispatch, so the
     // checks run once. A failure is recorded in the request metrics as an
     // engine error is: the error, the request count and the latency segments,
     // the checks' time as the dispatch segment.

@@ -135,3 +135,15 @@ pub enum StorageError {
     #[error(transparent)]
     Service(extenddb_core::error::DynamoDbError),
 }
+
+/// The error of a request that has already written: `Transient` becomes
+/// `Internal`, because the request can have applied. BatchWriteItem reports a
+/// `Transient` request in UnprocessedItems (`is_deferrable`) as not applied,
+/// and the engine answers 503.
+#[must_use]
+pub fn written(error: StorageError) -> StorageError {
+    match error {
+        StorageError::Transient(text) => StorageError::Internal(text),
+        other => other,
+    }
+}
