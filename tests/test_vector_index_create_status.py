@@ -18,11 +18,19 @@ an ACTIVE table.
 A vector index that UpdateTable adds has two CREATING phases. Measured on
 Amazon DynamoDB in us-east-1 on 16 Dec 2026, on four tables, two of them
 holding one item. The UpdateTable answer and each DescribeTable of the first 25
-to 35 s reported the index with ``Backfilling`` false, and SearchVectors
-answered that the table does not have the index. After that, DescribeTable
-reported ``Backfilling`` true, and SearchVectors answered that it cannot search
-the backfilling index. On ExtendDB the first phase lasts
-``control_plane_delay_seconds``.
+to 35 s reported the index with ``Backfilling`` false. SearchVectors answered
+that the table does not have the index, and so did Query and Scan with the
+index name (measured 17 Dec 2026). A PutItem with ``ReturnConsumedCapacity``
+INDEXES carried no ``VectorIndexes`` member. After that, DescribeTable reported
+``Backfilling`` true, SearchVectors answered that it cannot search the
+backfilling index, and the PutItem answer charged the index 1,024
+``VectorWriteRequestBytes``. On 5 of 14 tables polled until ACTIVE, DescribeTable
+reported ``Backfilling`` false again for about 1 to 2 s before ACTIVE (measured
+17 Dec 2026). ExtendDB reports ``Backfilling`` true until ACTIVE.
+
+On ExtendDB the first phase lasts ``control_plane_delay_seconds``. The module
+holds it open with ``vector_allocation_phase_delay_ms``, so each reading of the
+first phase is taken in it.
 
 The tests skip when the target backend does not support vector indexes.
 """
@@ -32,12 +40,12 @@ from __future__ import annotations
 import time
 
 import pytest
-from conftest import scoped_table
 
 from search_vectors_wire import (
     ENDPOINT_VAR,
     message,
     post_vector_table,
+    put_setting,
     signed_post,
     table_name,
     wait_active,
@@ -60,26 +68,46 @@ CREATE = {
 ITEM = {"pk": {"S": "a"}, "embedding": {"L": [{"N": "1"}, {"N": "0"}, {"N": "0"}]}}
 ADD = {"VectorIndexUpdates": [{"Create": CREATE["VectorIndexes"][0]}]}
 SEARCH = {"IndexName": "vix", "SearchVector": ITEM["embedding"]["L"], "TopK": 3}
-# devtools/run-tests sets control_plane_delay_seconds to 0.05.
-EXTENDDB_WINDOW_SECONDS = 0.05
+QUERY = {
+    "IndexName": "vix",
+    "KeyConditionExpression": "pk = :p",
+    "ExpressionAttributeValues": {":p": ITEM["pk"]},
+}
+# The milliseconds the first phase is held open on ExtendDB.
+HELD_MS = "3000"
 
 # The service's answers in each phase of an index that UpdateTable adds: the
-# index's status members, and the SearchVectors status, code and message.
+# index's status members, the status, code and message of a refused read, and
+# the ConsumedCapacity of a PutItem of a new item, without its TableName.
+NOT_FOUND = (400, "ValidationException", "The table does not have the specified index: vix")
 INDEX = {
     "allocating": {"IndexStatus": "CREATING", "Backfilling": False},
     "backfilling": {"IndexStatus": "CREATING", "Backfilling": True},
 }
 SEARCH_ANSWER = {
-    "allocating": (400, "ValidationException", "The table does not have the specified index: vix"),
+    "allocating": NOT_FOUND,
     "backfilling": (400, "ValidationException", "Cannot search backfilling vector index: vix"),
+}
+READ_ANSWER = {"allocating": NOT_FOUND}
+PUT_ANSWER = {
+    "allocating": {"CapacityUnits": 1.0, "Table": {"CapacityUnits": 1.0}},
+    "backfilling": {
+        "CapacityUnits": 1.0,
+        "Table": {"CapacityUnits": 1.0},
+        "VectorIndexes": {"vix": {"VectorWriteRequestBytes": 1024.0}},
+    },
 }
 # Each row: a reading, the phase it is taken in, and the answers of its kind.
 ROWS = {
     "update-table-answer": ("allocating", INDEX),
     "describe-table-allocating": ("allocating", INDEX),
     "search-vectors-allocating": ("allocating", SEARCH_ANSWER),
+    "query-allocating": ("allocating", READ_ANSWER),
+    "scan-allocating": ("allocating", READ_ANSWER),
+    "put-item-allocating": ("allocating", PUT_ANSWER),
     "describe-table-backfilling": ("backfilling", INDEX),
     "search-vectors-backfilling": ("backfilling", SEARCH_ANSWER),
+    "put-item-backfilling": ("backfilling", PUT_ANSWER),
 }
 
 
@@ -102,9 +130,21 @@ def described_phase(name: str) -> dict:
     return index_phase(resp.json()["Table"])
 
 
-def search_answer(name: str) -> tuple:
-    resp = signed_post("SearchVectors", {"TableName": name, **SEARCH})
+def refusal(operation: str, name: str, body: dict) -> tuple:
+    resp = signed_post(operation, {"TableName": name, **body})
     return resp.status_code, resp.json().get("__type", "").split("#")[-1], message(resp)
+
+
+def put_capacity(name: str, pk: str) -> dict:
+    """The ConsumedCapacity of a PutItem of a new item, without its TableName."""
+    item = {**ITEM, "pk": {"S": pk}}
+    resp = signed_post(
+        "PutItem", {"TableName": name, "Item": item, "ReturnConsumedCapacity": "INDEXES"}
+    )
+    assert resp.status_code == 200, resp.text
+    capacity = resp.json()["ConsumedCapacity"]
+    assert capacity.pop("TableName") == name, resp.text
+    return capacity
 
 
 @pytest.fixture()
@@ -124,34 +164,60 @@ def name(dynamodb_client):
 def readings(dynamodb_client):
     """Add the index to a table holding ITEM, and take the reading of each row
     of ROWS once, with the seconds since the UpdateTable was sent."""
-    with scoped_table(dynamodb_client) as table:
+    table = table_name()
+    base = {key: value for key, value in CREATE.items() if key != "VectorIndexes"}
+    created = signed_post("CreateTable", {"TableName": table, **base})
+    assert created.status_code == 200, created.text
+    try:
+        wait_active(table)
         put = signed_post("PutItem", {"TableName": table, "Item": ITEM})
         assert put.status_code == 200, put.text
+        # The build reads the setting when the UpdateTable starts it.
+        if ENDPOINT_VAR:
+            put_setting("vector_allocation_phase_delay_ms", HELD_MS)
+        try:
+            start = time.monotonic()
+            answer = post_vector_table(table, ADD, "UpdateTable").json()["TableDescription"]
+        finally:
+            if ENDPOINT_VAR:
+                put_setting("vector_allocation_phase_delay_ms", "0")
         taken = {}
-        start = time.monotonic()
-        answer = post_vector_table(table, ADD, "UpdateTable").json()["TableDescription"]
-        taken["update-table-answer"] = (time.monotonic() - start, index_phase(answer))
-        phase = described_phase(table)
-        taken["describe-table-allocating"] = (time.monotonic() - start, phase)
-        searched = search_answer(table)
-        taken["search-vectors-allocating"] = (time.monotonic() - start, searched)
+
+        def take(row: str, reading) -> None:
+            taken[row] = (time.monotonic() - start, reading)
+
+        take("update-table-answer", index_phase(answer))
+        take("describe-table-allocating", described_phase(table))
+        take("search-vectors-allocating", refusal("SearchVectors", table, SEARCH))
+        take("query-allocating", refusal("Query", table, QUERY))
+        take("scan-allocating", refusal("Scan", table, {"IndexName": "vix"}))
+        take("put-item-allocating", put_capacity(table, "w-1"))
+        # Each reading of the first phase was taken in it.
+        assert described_phase(table) == INDEX["allocating"], "the first phase ended"
 
         # The second phase, between two DescribeTables that report it, so the
-        # SearchVectors between them is answered in it.
+        # requests between them are answered in it.
         deadline = time.monotonic() + (30.0 if ENDPOINT_VAR else 120.0)
         while (before := described_phase(table)) != INDEX["backfilling"]:
             assert before == INDEX["allocating"], f"no second phase was read: {before}"
             assert time.monotonic() < deadline, f"the index did not report Backfilling: {before}"
             time.sleep(0.05 if ENDPOINT_VAR else 5.0)
-        searched = search_answer(table)
+        searched = refusal("SearchVectors", table, SEARCH)
+        charged = put_capacity(table, "w-2")
         after = described_phase(table)
-        assert after == before, f"the second phase ended during the search: {after}"
-        taken["describe-table-backfilling"] = (time.monotonic() - start, before)
-        taken["search-vectors-backfilling"] = (time.monotonic() - start, searched)
+        assert after == before, f"the second phase ended during the requests: {after}"
+        take("describe-table-backfilling", before)
+        take("search-vectors-backfilling", searched)
+        take("put-item-backfilling", charged)
         yield taken
+    finally:
         if ENDPOINT_VAR:
             # ExtendDB refuses DeleteTable while the index is CREATING.
             wait_active(table)
+        try:
+            dynamodb_client.delete_table(TableName=table)
+        except dynamodb_client.exceptions.ResourceNotFoundException:
+            pass
 
 
 def test_the_first_requests_after_the_index_reports_active_are_served(name):
@@ -175,9 +241,4 @@ def test_the_first_requests_after_the_index_reports_active_are_served(name):
 def test_each_phase_of_an_index_that_update_table_adds(readings, row):
     phase, answers = ROWS[row]
     elapsed, answer = readings[row]
-    expected = [answers[phase]]
-    # On ExtendDB the first phase lasts control_plane_delay_seconds, so a
-    # reading that ended after EXTENDDB_WINDOW_SECONDS can be of the second.
-    if phase == "allocating" and ENDPOINT_VAR and elapsed >= EXTENDDB_WINDOW_SECONDS:
-        expected.append(answers["backfilling"])
-    assert answer in expected, (row, round(elapsed, 3), answer)
+    assert answer == answers[phase], (row, round(elapsed, 3), answer)

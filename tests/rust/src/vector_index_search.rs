@@ -1091,9 +1091,9 @@ async fn an_empty_search_schema_is_reported_as_absent() {
 /// a client that retries exactly as the message tells it to.
 ///
 /// The allocation phase is held open by a test-only settings lever. Without it that
-/// phase exists only between the catalog row's insert and the flip to backfilling,
-/// both inside one UpdateTable call, so a client could only race it, and a race
-/// asserting a whole measured string fails for reasons unrelated to the rule.
+/// phase lasts `control_plane_delay_seconds` (0.05 s in the test runs), so a client
+/// could only race it, and a race asserting a whole measured string fails for
+/// reasons unrelated to the rule.
 #[tokio::test]
 async fn deleting_a_vector_index_is_refused_while_allocating_and_accepted_while_backfilling() {
     if skip_unless_supported().await {
@@ -3026,9 +3026,9 @@ async fn query_and_scan_on_a_vector_index_are_refused() {
 /// ("Cannot read from backfilling global secondary index: vidx") while Query
 /// keeps the ordinary type refusal, trailing period included. The window is
 /// held open with the backfill batch delay, the same mechanism
-/// `a_building_vector_index_is_visible_but_not_searchable` uses; the CREATING
-/// phase before the backfill starts is too short to pin at the wire and is
-/// covered by the classifier unit tests instead.
+/// `a_building_vector_index_is_visible_but_not_searchable` uses. The CREATING
+/// phase before the backfill starts is pinned at the wire by
+/// `tests/test_vector_index_create_status.py`.
 #[tokio::test]
 async fn scan_during_backfill_gets_the_backfilling_wording() {
     if skip_unless_supported().await {
