@@ -6,7 +6,7 @@
 //! Shared test helpers.
 
 use extenddb_core::types::{
-    AttributeDefinition, KeySchemaElement, KeyType, ScalarAttributeType, TableKeyInfo,
+    AttributeDefinition, Item, KeySchemaElement, KeyType, ScalarAttributeType, TableKeyInfo,
 };
 use extenddb_storage::{ReadOptions, TableEngine};
 use extenddb_storage_cassandra::{
@@ -1302,11 +1302,16 @@ pub async fn prepare_row(
             cdrs_tokio::query_values!(txn_id, pk),
         ),
     };
-    let applied = extenddb_storage_cassandra::cassandra_util::apply_lwt::<
+    // `query_lwt` keeps the driver's error in its text, where `apply_lwt`
+    // answers "Database error". The flag is read as `apply_lwt` reads it.
+    let answer =
+        extenddb_storage_cassandra::cassandra_util::query_lwt(engine.session(), &cql, values)
+            .await
+            .expect("prepare row");
+    let applied = extenddb_storage_cassandra::cassandra_util::lwt_applied_flag::<
         extenddb_storage::error::StorageError,
-    >(&engine.session_arc(), &cql, values, "prepare row")
-    .await
-    .expect("prepare row");
+    >(&answer, "prepare row")
+    .expect("prepare row [applied]");
     assert!(applied, "the marker of {txn_id} applied to {pk}");
 }
 
@@ -1405,6 +1410,47 @@ where
         .and_then(|row| IntoRustByName::<T>::get_by_name(row, column).expect(column))
 }
 
+/// One Scan page of `table` (or of one `(segment, total segments)` of it)
+/// from `start`, with `arm` run before each read. On a node with a short
+/// range timeout a read can time out at one row, so a page that answers a
+/// read timeout is read again, up to five reads. The `Transient` error
+/// carries only the driver's text, which names the error type.
+pub async fn scan_page(
+    engine: &CassandraEngine,
+    table: &TestTable,
+    limit: Option<i64>,
+    start: Option<&Item>,
+    segment: Option<(i64, i64)>,
+    arm: impl Fn(),
+) -> Result<(Vec<Item>, Option<Item>), extenddb_storage::error::StorageError> {
+    use extenddb_storage::DataEngine;
+    use extenddb_storage::error::StorageError;
+
+    let mut read = 1;
+    loop {
+        arm();
+        match engine
+            .scan(
+                &table.key_info,
+                limit,
+                start,
+                segment.map(|(s, _)| s),
+                segment.map(|(_, t)| t),
+                None,
+                ReadOptions::default(),
+            )
+            .await
+        {
+            Err(StorageError::Transient(text)) if read < 5 && text.contains("ReadTimeout(") => {
+                eprintln!("scan read {read} of a page timed out ({text}); reading it again");
+                tokio::time::sleep(std::time::Duration::from_millis(200 * read)).await;
+                read += 1;
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// Pages a Scan of `table` (or of one `(segment, total segments)` of it)
 /// with `limit` to the end, and returns the items in the order read.
 pub async fn scan_all(
@@ -1412,21 +1458,10 @@ pub async fn scan_all(
     table: &TestTable,
     limit: Option<i64>,
     segment: Option<(i64, i64)>,
-) -> Vec<extenddb_core::types::Item> {
-    use extenddb_storage::DataEngine;
-
+) -> Vec<Item> {
     let (mut all, mut start) = (Vec::new(), None);
     for _ in 0..3000 {
-        let (items, last_key) = engine
-            .scan(
-                &table.key_info,
-                limit,
-                start.as_ref(),
-                segment.map(|(s, _)| s),
-                segment.map(|(_, t)| t),
-                None,
-                ReadOptions::default(),
-            )
+        let (items, last_key) = scan_page(engine, table, limit, start.as_ref(), segment, || {})
             .await
             .expect("scan");
         all.extend(items);

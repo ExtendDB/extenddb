@@ -217,8 +217,8 @@ Check the build:
 
 <!-- x-release-please-start-version -->
 ```
-extenddb 1.1.0
-catalog migration 13 (postgres)
+extenddb 1.2.0
+catalog migration 14 (postgres)
 commit ceb6a63a
 built 2026-10-24T08:37:05Z
 test-hooks disabled
@@ -350,6 +350,7 @@ What `init` prints, abridged (the full output also names the certificate files i
     Recorded migration 12 unique_access_key_ids in extenddb_catalog as not applicable
     Applied migration 13 escape_control_chars in extenddb_catalog
     Applied migration 13 escape_control_chars in extenddb
+    Recorded migration 14 principal_creation_seconds in extenddb_catalog as not applicable
 --- Generating AES-256-GCM encryption key...
     Encryption key stored.
 --- Creating default account '123456789012'...
@@ -413,7 +414,7 @@ Config:           extenddb.toml
 Catalog database: extenddb_catalog
 
 --- Checking catalog migrations...
-  OK: Current: the catalog is at migration 13
+  OK: Current: the catalog is at migration 14
 --- Checking catalog connection...
   OK: Connected to catalog.
 --- Checking data database...
@@ -435,7 +436,7 @@ The banner follows an ASCII wordmark:
 
 <!-- x-release-please-start-version -->
 ```
-extenddb 1.1.0 (catalog migration 13) starting on 127.0.0.1:18443
+extenddb 1.2.0 (catalog migration 14) starting on 127.0.0.1:18443
   storage: postgres (postgresql://extenddb:***@localhost:5432/extenddb_catalog)
   backup store: none ([backup.store] is absent); CreateBackup writes in-catalog backups
 ```
