@@ -10,6 +10,7 @@ use std::fmt::{Display, Write as _};
 
 use serde::Deserialize as _;
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use extenddb_core::expression::{
     Expr, ExpressionMaps, PathElement, UpdateAction, parse_condition_right_nested, resolve_name_ref,
@@ -103,13 +104,15 @@ fn canonical_value(value: &mut Value) {
 }
 
 /// Writes a parsed expression as text, each `#name` replaced by the
-/// attribute it names and each `:value` by the value it holds, each node as
-/// `(<tag> <operand> ...)`. A name is a JSON string and a value a JSON
-/// object, so the text of two different expressions differs.
+/// attribute it names and each `:value` by the digest of the value it holds,
+/// each node as `(<tag> <operand> ...)`. A name is a JSON string and a value
+/// `{<digest>}`, so the text of two different expressions differs.
 struct Writer {
     names: ExpressionMaps,
-    /// Each value of the member's `ExpressionAttributeValues`, written once,
-    /// by its placeholder without the `:`.
+    /// The digest of each value of the member's `ExpressionAttributeValues`,
+    /// by its placeholder without the `:`: the SHA-256 of the value's JSON as
+    /// `AttributeValue` writes it, computed once. A value used many times
+    /// then adds 66 bytes to the text at each use, whatever its size.
     values: HashMap<String, String>,
     out: String,
 }
@@ -126,7 +129,11 @@ impl Writer {
         if let Some(map) = member.get(VALUES) {
             for (placeholder, value) in HashMap::<String, AttributeValue>::deserialize(map).ok()? {
                 let name = placeholder.strip_prefix(':').unwrap_or(&placeholder);
-                values.insert(name.to_owned(), serde_json::to_string(&value).ok()?);
+                let json = serde_json::to_vec(&value).ok()?;
+                values.insert(
+                    name.to_owned(),
+                    format!("{{{}}}", hex::encode(Sha256::digest(json))),
+                );
             }
         }
         Some(Self {
@@ -141,8 +148,11 @@ impl Writer {
         Value::String(std::mem::take(&mut self.out))
     }
 
-    /// The actions of an `UpdateExpression`, sorted: no two actions write
-    /// one path, so their order does not change the write.
+    /// The actions of an `UpdateExpression`, sorted, since the service
+    /// replays a retry with its actions in another order (measured
+    /// 2026-12-17). The order can change what ExtendDB writes: `SET l[11] =
+    /// :b, l[10] = :a` on a list of one element appends the two in written
+    /// order, where the service appends them in index order (#1935).
     fn actions(&mut self, actions: Vec<UpdateAction>) -> Value {
         let mut written: Vec<String> = actions
             .into_iter()
@@ -265,3 +275,6 @@ impl Writer {
         self.out.push(')');
     }
 }
+
+#[cfg(test)]
+mod tests;
