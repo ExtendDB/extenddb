@@ -420,6 +420,41 @@ mod tests {
     }
 
     #[test]
+    fn a_long_table_arn_gets_the_1024_fault_when_every_member_passes() {
+        // A table ARN with 600 U+1F600 after `table/`: 646 code points and
+        // 1246 UTF-16 code units. On a table ARN of the caller's account, the
+        // service listed a member fault alone, and with no member fault it
+        // answered the 1024 fault alone (measured 2026-12-17, us-east-1).
+        let name = format!(
+            "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
+            "\u{1F600}".repeat(600)
+        );
+        let member = "1 validation error detected: Value 'BOGUS' at 'returnValues' failed to \
+             satisfy constraint: Member must satisfy enum value set: [ALL_NEW, UPDATED_OLD, \
+             ALL_OLD, NONE, UPDATED_NEW]"
+            .to_owned();
+        let length = format!(
+            "1 validation error detected: Value '{name}' at 'tableName' failed to satisfy \
+             constraint: Member must have length less than or equal to 1024"
+        );
+        let key = json!({"pk": {"S": "a"}});
+        let rows = [
+            (
+                json!({"TableName": name, "Item": key, "ReturnValues": "BOGUS"}),
+                member,
+            ),
+            (json!({"TableName": name, "Item": key}), length),
+        ];
+        for (body, refusal) in rows {
+            let answer = check_older_form_members("PutItem", &body, &LimitsConfig::default());
+            let Err(DynamoDbError::ValidationException(message)) = answer else {
+                panic!("{answer:?}");
+            };
+            assert_eq!(message, refusal);
+        }
+    }
+
+    #[test]
     fn the_first_type_fault_in_the_body_is_the_answer() {
         // `PutItem` bodies with a number for a string and a string for a
         // number set. The service answered the one written first, in the
