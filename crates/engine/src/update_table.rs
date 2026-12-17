@@ -213,9 +213,11 @@ pub async fn handle_update_table(
     // the table lookup and the stream change sentence (measured 2026-12-17).
     let index_limit = extenddb_core::validation::online_index_limit(&input);
 
-    // A created GSI's projected attributes count toward the table's limit
-    // together with the indexes it already has: the total CreateTable checks,
-    // and so the total a restore of this table's backups checks.
+    // A created GSI's projected attributes, and a created vector index's,
+    // count toward the table's limit together with the indexes it already
+    // has, its vector indexes included (measured 2026-12-17): the total
+    // CreateTable checks, and so the total a restore of this table's backups
+    // checks.
     let projects_attributes = input
         .global_secondary_index_updates
         .as_ref()
@@ -228,7 +230,10 @@ pub async fn handle_update_table(
                         .is_some_and(|a| !a.is_empty())
                 })
             })
-        });
+        })
+        || extenddb_core::validation::vector_projected_attribute_count(created_vector_indexes(
+            &input,
+        )) > 0;
     // WarmThroughput may not go below the current values, a created index's
     // follows the table's billing mode, and an index Update carrying nothing
     // answers a sentence that names the mode: all need the table as it is.
@@ -275,11 +280,9 @@ pub async fn handle_update_table(
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
         index_limit?;
-        if let Some(updates) = &input.global_secondary_index_updates
-            && projects_attributes
-        {
+        if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
-                projected_after_gsi_updates(&existing, updates),
+                projected_after_index_updates(&existing, &input),
             )?;
         }
         if bare_update {
@@ -481,18 +484,57 @@ fn refuse_ahead_of_the_maxima(
     }
 }
 
-/// The table's projected `NonKeyAttributes` once `updates` apply: its LSIs,
-/// its GSIs that are not deleted, and the GSIs created.
-fn projected_after_gsi_updates(
+/// The vector indexes the `Create` actions of `input` add, each as its
+/// projection, vector attribute and search schema.
+fn created_vector_indexes(
+    input: &UpdateTableInput,
+) -> impl Iterator<
+    Item = (
+        Option<&extenddb_core::types::Projection>,
+        &str,
+        Option<&[extenddb_core::types::SearchSchemaElement]>,
+    ),
+> {
+    input
+        .vector_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.create.as_ref())
+        .map(|c| {
+            (
+                c.projection.as_ref(),
+                c.vector_attribute.attribute_name.as_str(),
+                c.search_schema.as_deref(),
+            )
+        })
+}
+
+/// The table's projected attributes once the index updates of `input` apply:
+/// the `NonKeyAttributes` of its LSIs, of its GSIs that are not deleted and
+/// of the GSIs created, and what its vector indexes and the vector indexes
+/// created add. A vector index `Delete` beside a `Create` is refused before
+/// this, by the one online index limit.
+fn projected_after_index_updates(
     existing: &extenddb_core::types::TableDescription,
-    updates: &[extenddb_core::types::GlobalSecondaryIndexUpdate],
+    input: &UpdateTableInput,
 ) -> usize {
+    let updates = input
+        .global_secondary_index_updates
+        .as_deref()
+        .unwrap_or_default();
     let deleted = |name: &str| {
         updates
             .iter()
             .filter_map(|u| u.delete.as_ref())
             .any(|d| d.index_name == name)
     };
+    let table_vector_indexes = existing.vector_indexes.iter().flatten().map(|v| {
+        (
+            v.projection.as_ref(),
+            v.vector_attribute.attribute_name.as_str(),
+            v.search_schema.as_deref(),
+        )
+    });
     extenddb_core::validation::projected_non_key_attribute_count(
         existing
             .global_secondary_indexes
@@ -513,6 +555,8 @@ fn projected_after_gsi_updates(
                     .filter_map(|u| u.create.as_ref())
                     .map(|c| &c.projection),
             ),
+    ) + extenddb_core::validation::vector_projected_attribute_count(
+        table_vector_indexes.chain(created_vector_indexes(input)),
     )
 }
 

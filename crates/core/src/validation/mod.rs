@@ -353,9 +353,10 @@ pub fn validate_create_table_definition(
     validate_create_table_definition_with(input, limits, true)
 }
 
-/// [`validate_create_table_definition`], with the rule that refuses a key
-/// schema naming an attribute twice switched on or off. A restore switches it
-/// off for a recorded table.
+/// [`validate_create_table_definition`], with two rules switched on or off by
+/// `refuse_repeated_key_attribute`: the rule that refuses a key schema naming
+/// an attribute twice, and the count of the vector indexes in the budget of
+/// projected attributes. A restore switches both off for a recorded table.
 fn validate_create_table_definition_with(
     input: &CreateTableInput,
     limits: &LimitsConfig,
@@ -397,28 +398,26 @@ fn validate_create_table_definition_with(
     validate_unique_index_names(input)?;
     validate_index_projections(input)?;
     // The service answers the faults of the vector indexes, then the budget
-    // of projected attributes, then an unused definition, then the GSI count,
-    // then the billing mode and count of the vector indexes (measured
+    // of projected attributes, then an unused definition (measured
     // 2026-12-17).
     validate_vector_indexes(input)?;
-    // A vector index that projects `ALL` adds nothing to the budget (measured
-    // 2026-12-17). `refuse_repeated_key_attribute` is `false` only for a
-    // recorded table (`validate_recorded_table`). Its vector indexes stay out
-    // of the budget, as 1.2.0 counted, so the backup of a table 1.2.0 created
-    // restores.
-    let vector_projected: usize = input
-        .vector_indexes
-        .iter()
-        .flatten()
-        .filter(|vi| {
-            refuse_repeated_key_attribute
-                && !vi
-                    .projection
-                    .as_ref()
-                    .is_some_and(|p| p.projection_type == crate::types::ProjectionType::All)
-        })
-        .map(vector_index_projected_attributes)
-        .sum();
+    // `refuse_repeated_key_attribute` is `false` only for a recorded table
+    // (`validate_recorded_table`). Its vector indexes stay out of the budget,
+    // as 1.2.0 counted, so the backup of a table 1.2.0 created restores.
+    let vector_projected = vector_projected_attribute_count(
+        input
+            .vector_indexes
+            .iter()
+            .flatten()
+            .filter(|_| refuse_repeated_key_attribute)
+            .map(|vi| {
+                (
+                    vi.projection.as_ref(),
+                    vi.vector_attribute.attribute_name.as_str(),
+                    vi.search_schema.as_deref(),
+                )
+            }),
+    );
     validate_projected_attribute_total(
         projected_non_key_attribute_count(
             input
@@ -436,9 +435,12 @@ fn validate_create_table_definition_with(
         ) + vector_projected,
     )?;
     unused_definitions::validate_attribute_definitions_used(input)?;
-    validate_gsi_count(input, limits)?;
-    validate_vector_index_table_rules(input)?;
+    // Then the stream rule, the billing mode of the vector indexes, the GSI
+    // count and the vector index count (measured 2026-12-17).
     validate_stream_specification(input)?;
+    validate_vector_index_billing(input)?;
+    validate_gsi_count(input, limits)?;
+    validate_vector_index_count(input)?;
     validate_create_table_warm_throughput(input)?;
     Ok(())
 }
@@ -527,27 +529,58 @@ fn validate_local_index_faults(
 pub const MAX_PROJECTED_NON_KEY_ATTRIBUTES: usize = 100;
 
 /// The attributes the service counts in [`MAX_PROJECTED_NON_KEY_ATTRIBUTES`]
-/// for one vector index that projects `INCLUDE` or `KEYS_ONLY`: the names of
-/// its `NonKeyAttributes`, its vector attribute and its `INLINE_FILTER`
-/// elements, each name once, and no `HASH` element (measured in us-east-1 on
-/// 2026-12-17). A vector index that projects `ALL` adds nothing, and the
-/// caller leaves it out.
-fn vector_index_projected_attributes(vi: &crate::types::VectorIndexSpecification) -> usize {
-    let mut names: std::collections::HashSet<&str> = vi
-        .projection
+/// for one vector index that projects `INCLUDE` or `KEYS_ONLY`, given its
+/// projection, its vector attribute and its search schema: the names of its
+/// `NonKeyAttributes`, its vector attribute and its `INLINE_FILTER` elements,
+/// each name once, and no `HASH` element (measured in us-east-1 on
+/// 2026-12-17). [`vector_projected_attribute_count`] leaves out a vector index
+/// that projects `ALL`.
+fn vector_index_projected_attributes(
+    projection: Option<&crate::types::Projection>,
+    vector_attribute: &str,
+    search_schema: Option<&[crate::types::SearchSchemaElement]>,
+) -> usize {
+    let mut names: std::collections::HashSet<&str> = projection
         .iter()
         .flat_map(|p| p.non_key_attributes.iter().flatten())
         .map(String::as_str)
         .collect();
-    names.insert(vi.vector_attribute.attribute_name.as_str());
+    names.insert(vector_attribute);
     names.extend(
-        vi.search_schema
+        search_schema
             .iter()
+            .copied()
             .flatten()
             .filter(|e| e.element_type == crate::types::SearchSchemaElementType::InlineFilter)
             .map(|e| e.attribute_name.as_str()),
     );
     names.len()
+}
+
+/// What the given vector indexes add to [`MAX_PROJECTED_NON_KEY_ATTRIBUTES`],
+/// each given by its projection, its vector attribute and its search schema:
+/// [`vector_index_projected_attributes`] for each one, and nothing for one
+/// that projects `ALL` (measured in us-east-1 on 2026-12-17). `CreateTable`
+/// counts the request's vector indexes, and the index `Create` actions of
+/// `UpdateTable` count the table's and the created one.
+pub fn vector_projected_attribute_count<'a>(
+    indexes: impl IntoIterator<
+        Item = (
+            Option<&'a crate::types::Projection>,
+            &'a str,
+            Option<&'a [crate::types::SearchSchemaElement]>,
+        ),
+    >,
+) -> usize {
+    indexes
+        .into_iter()
+        .filter(|(projection, _, _)| {
+            !projection.is_some_and(|p| p.projection_type == crate::types::ProjectionType::All)
+        })
+        .map(|(projection, attribute, schema)| {
+            vector_index_projected_attributes(projection, attribute, schema)
+        })
+        .sum()
 }
 
 /// The number of `NonKeyAttributes` the given projections name, counted the
@@ -939,13 +972,14 @@ fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError
     // Dimensions: the attribute stores one vector, so two indexes declaring
     // different sizes for it contradict each other. The service rejects the
     // create naming the attribute; wording pinned by the ground-truth runs of
-    // 2026-08-24 (us-east-1 and eu-west-2 both answer exactly this).
-    for (i, vi) in vis.iter().enumerate() {
-        let conflicting = vis[..i].iter().any(|prior| {
-            prior.vector_attribute.attribute_name == vi.vector_attribute.attribute_name
-                && prior.dimensions != vi.dimensions
-        });
-        if conflicting {
+    // 2026-08-24 (us-east-1 and eu-west-2 both answer exactly this). The first
+    // index that differs from the first one on its attribute answers.
+    let mut first_dimensions = std::collections::HashMap::new();
+    for vi in vis {
+        let first = *first_dimensions
+            .entry(vi.vector_attribute.attribute_name.as_str())
+            .or_insert(vi.dimensions);
+        if first != vi.dimensions {
             return Err(DynamoDbError::ValidationException(format!(
                 "One or more parameter values were invalid: Conflicting attribute \
                  definition for '{}'. All VectorIndexes on the same vector attribute \
@@ -962,13 +996,13 @@ fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError
         .try_for_each(|vi| refuse_declared_vector_attribute(vi, &input.attribute_definitions))
 }
 
-/// The billing mode and the count of a table's vector indexes, which the
-/// service checks after the budget of projected attributes, an unused
-/// definition and the GSI count (measured in us-east-1 on 2026-12-17).
-fn validate_vector_index_table_rules(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    let Some(vis) = input.vector_indexes.as_ref() else {
+/// The billing mode of a table with vector indexes, which the service checks
+/// after the stream rule and before the GSI count (measured in us-east-1 on
+/// 2026-12-17).
+fn validate_vector_index_billing(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    if input.vector_indexes.is_none() {
         return Ok(());
-    };
+    }
 
     // Vector indexes are supported only on on-demand tables. Documented under
     // "Requirements and limitations" and again in the quota table, which lists
@@ -984,11 +1018,16 @@ fn validate_vector_index_table_rules(input: &CreateTableInput) -> Result<(), Dyn
             VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST.to_owned(),
         ));
     }
+    Ok(())
+}
 
+/// The count of a table's vector indexes, which the service checks after the
+/// GSI count (measured in us-east-1 on 2026-12-17).
+fn validate_vector_index_count(input: &CreateTableInput) -> Result<(), DynamoDbError> {
     // Wording measured against the service on 2026-08-11. Note the service does not
     // echo the offending count here, unlike its SearchSchema messages, so neither
     // does this.
-    if vis.len() > MAX_VECTOR_INDEXES_PER_TABLE {
+    if input.vector_indexes.as_ref().map_or(0, Vec::len) > MAX_VECTOR_INDEXES_PER_TABLE {
         return Err(DynamoDbError::ValidationException(
             VECTOR_INDEX_COUNT_LIMIT_CREATE.to_owned(),
         ));
@@ -3581,7 +3620,7 @@ mod tests {
             );
             input.billing_mode = billing;
             input.vector_indexes = Some(vec![vi_spec("vidx")]);
-            let err = validate_vector_index_table_rules(&input)
+            let err = validate_vector_index_billing(&input)
                 .expect_err("a vector index requires PAY_PER_REQUEST");
             assert_eq!(
                 format!("{err}"),
@@ -3599,14 +3638,13 @@ mod tests {
             .map(|i| vi_spec(&format!("idx{i}")))
             .collect();
         input.vector_indexes = Some(at_cap);
-        validate_vector_index_table_rules(&input).expect("the cap itself is allowed");
+        validate_vector_index_count(&input).expect("the cap itself is allowed");
 
         let over_cap: Vec<_> = (0..=MAX_VECTOR_INDEXES_PER_TABLE)
             .map(|i| vi_spec(&format!("idx{i}")))
             .collect();
         input.vector_indexes = Some(over_cap);
-        let err =
-            validate_vector_index_table_rules(&input).expect_err("one over the cap is refused");
+        let err = validate_vector_index_count(&input).expect_err("one over the cap is refused");
         assert_eq!(
             format!("{err}"),
             format!(

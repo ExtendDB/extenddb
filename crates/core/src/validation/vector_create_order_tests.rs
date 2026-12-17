@@ -266,6 +266,33 @@ fn lsi_keys_come_before_gsi_keys_and_an_all_projection_adds_nothing() {
     }
 }
 
+/// What one vector index adds to the budget: each name once, its vector
+/// attribute, its `INLINE_FILTER` elements and no `HASH` element (measured
+/// 2026-12-17).
+#[test]
+fn a_vector_index_counts_each_name_once_and_no_hash_element() {
+    use crate::types::{Projection, ProjectionType, SearchSchemaElement};
+    let include = Projection {
+        projection_type: ProjectionType::Include,
+        non_key_attributes: Some(vec!["a".to_owned(), "tier".to_owned()]),
+    };
+    let element = |name: &str, element_type: &str| json!({"AttributeName": name, "SearchSchemaElementType": element_type});
+    let rows = [
+        (json!([]), "emb", 3),
+        (json!([element("tenant", "HASH")]), "emb", 3),
+        (json!([element("tier", "INLINE_FILTER")]), "emb", 3),
+        (json!([element("zone", "INLINE_FILTER")]), "emb", 4),
+        (json!([]), "a", 2),
+    ];
+    for (elements, attribute, want) in rows {
+        let schema: Vec<SearchSchemaElement> =
+            serde_json::from_value(elements.clone()).expect("the elements read");
+        let got =
+            super::vector_index_projected_attributes(Some(&include), attribute, Some(&schema));
+        assert_eq!(got, want, "{attribute} {elements}");
+    }
+}
+
 /// A recorded table counts as 1.2.0 counted, without its vector indexes, so
 /// the backup of a table 1.2.0 created restores.
 #[test]

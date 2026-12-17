@@ -3,11 +3,14 @@
 
 """CreateTable refusals for an empty ``VectorIndexes`` list, an unused
 attribute definition and the budget of 100 projected attributes, and their
-order beside the other CreateTable checks.
+order beside the other CreateTable checks. UpdateTable refusals of an index
+Create over the budget, on a table whose vector index counts.
 
-Each row is a CreateTable request that Amazon DynamoDB refused in us-east-1
-on 17 Dec 2026, twice, with the same answer both times. No row creates a
-table. The budget counts the ``NonKeyAttributes`` of each global and local
+Each row is a CreateTable or UpdateTable request that Amazon DynamoDB refused
+in us-east-1 on 17 Dec 2026, twice, with the same answer both times. No
+CreateTable row creates a table, and the UpdateTable rows go to one table of
+``AT_THE_BUDGET``, which keeps its indexes. The budget counts the
+``NonKeyAttributes`` of each global and local
 secondary index, and for each vector index that projects ``INCLUDE`` or
 ``KEYS_ONLY`` the names of its ``NonKeyAttributes``, its vector attribute
 and its ``INLINE_FILTER`` elements, each name once. A vector index that
@@ -19,7 +22,7 @@ from __future__ import annotations
 
 import pytest
 
-from search_vectors_wire import message, signed_post, table_name
+from search_vectors_wire import message, post_vector_table, signed_post, table_name, wait_active
 
 PREFIX = "One or more parameter values were invalid: "
 EMPTY = PREFIX + "List of VectorIndexes is empty"
@@ -31,6 +34,7 @@ LSI_RANGE = (
     "a LocalSecondaryIndex"
 )
 STREAM_VIEW = PREFIX + "Table is being created with a stream enabled, UpdateViewType is required"
+BILLING = PREFIX + "Vector indexes are only supported for PAY_PER_REQUEST tables"
 
 
 def unused(defs: str, keys: str) -> str:
@@ -148,6 +152,16 @@ DIFFERENT_DIMENSIONS = [vi("vix0", "emb"), vi("vix1", "emb", dims=8)]
 # Five GSIs that project 96 names (20, 20, 20, 20 and 16).
 GSIS_96 = [gsi(f"idx{i}", "gsi", inc(names(f"g{i}-", n))) for i, n in enumerate([20, 20, 20, 20, 16])]
 ALL = {"ProjectionType": "ALL"}
+SIX_VECTORS = [vi(f"vix{i}", f"e{i}") for i in range(6)]
+TWELVE = [f"g{i:02d}" for i in range(1, 13)]
+# Nine names in one bucket of 16, which split in 32; nine names in one bucket
+# of 32, which split in 64.
+NINE_16 = ["av", "af", "bw", "bg", "cx", "ch", "dy", "di", "ez"]
+NINE_32 = ["aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "ii"]
+
+
+def gsis_on(keys: list[str]) -> list[dict]:
+    return [gsi(f"gix{i:02d}", key) for i, key in enumerate(keys)]
 
 ROWS = [
     # An empty list, an unused definition and the budget.
@@ -440,11 +454,106 @@ ROWS = [
              VectorIndexes=[vi("vectors-0", "emb0", ss=TIER_FILTER)]),
         INCLUDE_EMPTY,
     ),
+    (
+        "search-schema-before-later-dimensions",
+        body([PK], VectorIndexes=[vi("vectors-0", "emb0", ss=TIER_FILTER), vi("vectors-1", "emb1", dims=4097)]),
+        SEARCH_SCHEMA_UNDEFINED,
+    ),
+    # After an unused definition: the stream rule, then the billing mode of
+    # the vector indexes, then the GSI count, then the vector index count.
+    ("stream-before-gsi-count", body([PK, ad("g")], GlobalSecondaryIndexes=GSIS_21, StreamSpecification=STREAM_FAULT),
+     STREAM_VIEW),
+    (
+        "billing-before-gsi-count",
+        body([PK, ad("g")], VectorIndexes=ONE_VECTOR, BillingMode="PROVISIONED", ProvisionedThroughput=ONE,
+             GlobalSecondaryIndexes=[dict(g, ProvisionedThroughput=ONE) for g in GSIS_21]),
+        BILLING,
+    ),
+    (
+        "stream-before-billing",
+        body([PK], VectorIndexes=ONE_VECTOR, BillingMode="PROVISIONED", ProvisionedThroughput=ONE,
+             StreamSpecification=STREAM_FAULT),
+        STREAM_VIEW,
+    ),
+    ("stream-before-six-vector-indexes", body([PK], VectorIndexes=SIX_VECTORS, StreamSpecification=STREAM_FAULT),
+     STREAM_VIEW),
+    (
+        "billing-before-six-vector-indexes",
+        body([PK], VectorIndexes=SIX_VECTORS, BillingMode="PROVISIONED", ProvisionedThroughput=ONE),
+        BILLING,
+    ),
+    # The lists of the unused definition text: the keys used grow past 12 of
+    # 16 buckets, a ninth name in one bucket of a table under 64 buckets
+    # doubles it, and the definitions start in a table sized for them.
+    (
+        "unused-twelve-gsi-keys",
+        body([PK] + [ad(k) for k in TWELVE] + [ad("spare")], GlobalSecondaryIndexes=gsis_on(TWELVE)),
+        unused("g11, g10, g02, g01, g12, g04, g03, g06, g05, g08, g07, g09, pk, spare",
+               "g11, g10, g02, g01, g12, g04, g03, g06, g05, g08, g07, g09, pk"),
+    ),
+    (
+        "unused-nine-keys-in-one-bucket",
+        body([ad(k) for k in NINE_16] + [PK, ad("spare")], GlobalSecondaryIndexes=gsis_on(NINE_16)),
+        unused("af, bg, ch, di, av, bw, cx, dy, ez, pk, spare", "af, bg, ch, di, av, bw, cx, dy, ez, pk"),
+    ),
+    (
+        "unused-definitions-sized-up-front",
+        body([ad(k) for k in NINE_32 + ["pk", "x1", "x2", "x3", "spare"]], GlobalSecondaryIndexes=gsis_on(NINE_32)),
+        unused("bb, dd, ff, hh, spare, aa, cc, ee, gg, ii, x1, x2, pk, x3", "aa, bb, cc, dd, ee, ff, gg, hh, ii, pk"),
+    ),
 ]
 
 
 @pytest.mark.parametrize(("request_body", "expected"), [r[1:] for r in ROWS], ids=[r[0] for r in ROWS])
 def test_create_table_gets_the_answer_dynamodb_gives(request_body, expected):
     resp = signed_post("CreateTable", {"TableName": table_name(), **request_body})
+    answer = (resp.status_code, resp.json().get("__type", "").rsplit("#", 1)[-1], message(resp))
+    assert answer == (400, "ValidationException", expected), resp.text
+
+
+# UpdateTable on a table at the budget of 100: four GSIs of 20 names and an
+# INCLUDE vector index of 19 names, which counts 20. An index Create over the
+# budget is refused, and the table keeps its indexes.
+AT_THE_BUDGET = body(
+    [PK, ad("gsi")],
+    GlobalSecondaryIndexes=[gsi(f"idx{i}", "gsi", inc(names(f"g{i}-", 20))) for i in range(4)],
+    VectorIndexes=[vi("vectors-0", "emb0", proj=inc(names("v0-", 19)))],
+)
+UPDATE_ROWS = [
+    (
+        "gsi-create-over-the-budget",
+        {"AttributeDefinitions": [ad("gsi")], "GlobalSecondaryIndexUpdates": [{"Create": gsi("idx4", "gsi", inc(["g4-0"]))}]},
+        budget(101),
+    ),
+    ("keys-only-vector-create-over-the-budget", {"VectorIndexUpdates": [{"Create": vi("vectors-1", "emb1")}]},
+     budget(101)),
+    (
+        "include-vector-create-over-the-budget",
+        {"VectorIndexUpdates": [{"Create": vi("vectors-1", "emb1", proj=inc(["v1-0"]))}]},
+        budget(102),
+    ),
+]
+
+
+@pytest.fixture(scope="module")
+def table_at_the_budget(dynamodb_client):
+    """A table of AT_THE_BUDGET, or a skip on a backend that refuses vector
+    indexes. The table is deleted afterwards."""
+    name = table_name()
+    post_vector_table(name, AT_THE_BUDGET)
+    try:
+        wait_active(name)
+        yield name
+    finally:
+        wait_active(name)
+        try:
+            dynamodb_client.delete_table(TableName=name)
+        except dynamodb_client.exceptions.ResourceNotFoundException:
+            pass
+
+
+@pytest.mark.parametrize(("members", "expected"), [r[1:] for r in UPDATE_ROWS], ids=[r[0] for r in UPDATE_ROWS])
+def test_update_table_gets_the_answer_dynamodb_gives(table_at_the_budget, members, expected):
+    resp = signed_post("UpdateTable", {"TableName": table_at_the_budget, **members})
     answer = (resp.status_code, resp.json().get("__type", "").rsplit("#", 1)[-1], message(resp))
     assert answer == (400, "ValidationException", expected), resp.text
