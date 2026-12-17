@@ -1004,7 +1004,7 @@ pub fn validate_vector_index_actions(
 /// its vector index and global secondary index actions together. The service
 /// checks it after the stream rules and the table lookup (measured
 /// 2026-12-17). The caller has checked that each `GlobalSecondaryIndexUpdates`
-/// element carries one action.
+/// element carries one action, as `validate_gsi_updates` of the engine does.
 ///
 /// # Errors
 ///

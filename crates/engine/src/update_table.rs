@@ -203,8 +203,6 @@ pub async fn handle_update_table(
     let companion = stream_change_companion(&input);
     // The service answers the one online index limit after the stream rules,
     // the table lookup and the stream change sentence (measured 2026-12-17).
-    // `validate_gsi_updates` above has refused an index element with no
-    // action or two, as `online_index_limit` needs.
     let index_limit = extenddb_core::validation::online_index_limit(&input);
 
     // A created GSI's projected attributes count toward the table's limit
