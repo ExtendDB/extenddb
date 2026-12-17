@@ -298,8 +298,8 @@ pub(super) async fn check_idempotency_token_in_tx(
     fingerprint: &str,
 ) -> Result<(), StorageError> {
     let cutoff = format_timestamp(time::OffsetDateTime::now_utc() - time::Duration::minutes(10));
-    let existing: Option<(String,)> = sqlx::query_as(
-        "SELECT fingerprint FROM idempotency_tokens \
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT fingerprint, created_at FROM idempotency_tokens \
          WHERE account_id = ? AND token = ? AND created_at > ?",
     )
     .bind(account_id)
@@ -309,9 +309,13 @@ pub(super) async fn check_idempotency_token_in_tx(
     .await
     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-    if let Some((stored_fp,)) = existing {
+    if let Some((stored_fp, created_at)) = existing {
         return if stored_fp == fingerprint {
-            Err(StorageError::IdempotentReplay)
+            // Read as `TableKeyInfo::creation_date_time` is read (`ddl.rs`).
+            let created_at = crate::sqlite_util::parse_timestamp(&created_at)
+                .ok()
+                .map(|dt| dt.unix_timestamp_nanos() as f64 / 1e9);
+            Err(StorageError::IdempotentReplay { created_at })
         } else {
             Err(StorageError::IdempotentMismatch)
         };
@@ -379,7 +383,7 @@ mod idempotency_tests {
         // Same account + token + fingerprint = idempotent replay.
         assert!(matches!(
             check(&pool, "acctA", "tok", "fpX").await,
-            Err(StorageError::IdempotentReplay)
+            Err(StorageError::IdempotentReplay { created_at: Some(_) })
         ));
 
         // Same account + token, different fingerprint = mismatch.

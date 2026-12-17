@@ -237,7 +237,7 @@ pub async fn handle_transact_write_items(
 
     let images = match ctx.storage.transact_write_items(&ops, idempotency).await {
         Ok(images) => images,
-        Err(extenddb_storage::error::StorageError::IdempotentReplay) => {
+        Err(extenddb_storage::error::StorageError::IdempotentReplay { created_at }) => {
             // A same-token replay re-reads the stored result rather than
             // writing, and its capacity says so: a transactional READ
             // recomputed against each item's size (2 x ceil(size/4KB)), not
@@ -267,11 +267,21 @@ pub async fn handle_transact_write_items(
                     )
                 }
             };
-            // The item collections of the replay's write members, from the tables as they
-            // are now. When there are none, the member is left out, where the first send
-            // answers `{}` (measured 2026-12-17). After a table is deleted and created
-            // again under its name, this lists the new table's collections, where the
-            // service answers the first send's (#2405).
+            // The item collections of the replay's write members. A table whose
+            // catalog row is newer than the token was deleted and created again
+            // since the first send, and is left out: the first answer listed
+            // none of its collections. A table with the same time as the token
+            // is kept. The service answers the first send's collections, so a
+            // table that had a local secondary index then differs (#2405).
+            if let Some(token_time) = created_at {
+                for p in &prepared {
+                    if p.key_info().creation_date_time > token_time {
+                        all_icm.remove(p.table_name());
+                    }
+                }
+            }
+            // When none are left, the member is left out, where the first send
+            // answers `{}` (measured 2026-12-17).
             let output = TransactWriteItemsOutput {
                 consumed_capacity,
                 item_collection_metrics: (!all_icm.is_empty()).then_some(all_icm),

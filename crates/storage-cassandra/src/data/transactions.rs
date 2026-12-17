@@ -1231,6 +1231,14 @@ fn eval_condition(
 }
 
 /// Extract `account_id` from a `TransactWriteOp`.
+/// The `created_at` of a token row, read as `TableKeyInfo::creation_date_time`
+/// is read (`ddl.rs`): epoch milliseconds, as seconds. `None` when the column
+/// is null.
+fn token_created_at(row: &cdrs_tokio::types::rows::Row) -> Option<f64> {
+    let millis: Option<i64> = row.get_by_name("created_at").ok().flatten();
+    millis.map(crate::cassandra_util::millis_to_seconds_f64)
+}
+
 fn transact_write_op_account_id<'a>(op: &'a TransactWriteOp<'_>) -> &'a str {
     match op {
         TransactWriteOp::Put { key_info, .. }
@@ -1324,7 +1332,7 @@ impl CassandraEngine {
         fingerprint: &str,
     ) -> Result<(), StorageError> {
         let select_query = format!(
-            "SELECT fingerprint FROM {keyspace}.idempotency_tokens_by_account \
+            "SELECT fingerprint, created_at FROM {keyspace}.idempotency_tokens_by_account \
              WHERE account_id = ? AND \"token\" = ?"
         );
 
@@ -1339,7 +1347,9 @@ impl CassandraEngine {
         {
             let stored_fp: String = get_column(&row, "fingerprint", "check_idempotency_token")?;
             return if stored_fp == fingerprint {
-                Err(StorageError::IdempotentReplay)
+                Err(StorageError::IdempotentReplay {
+                    created_at: token_created_at(&row),
+                })
             } else {
                 Err(StorageError::IdempotentMismatch)
             };
@@ -1372,7 +1382,9 @@ impl CassandraEngine {
                 let stored_fp: String =
                     get_column(&row, "fingerprint", "check_idempotency_token recheck")?;
                 return if stored_fp == fingerprint {
-                    Err(StorageError::IdempotentReplay)
+                    Err(StorageError::IdempotentReplay {
+                        created_at: token_created_at(&row),
+                    })
                 } else {
                     Err(StorageError::IdempotentMismatch)
                 };

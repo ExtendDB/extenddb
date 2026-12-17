@@ -40,7 +40,7 @@ import uuid
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table, wait_for_deleted
 
 MISMATCH = "IdempotentParameterMismatchException"
 MISMATCH_MESSAGE = (
@@ -388,7 +388,9 @@ def test_matching_replay_size_lists_the_item_collections(
     if replay_capacity:
         expected["ConsumedCapacity"] = [{"TableName": lsi_table, **replay_capacity}]
     assert replay == expected
-    # Each write applied once: an Update or a Put leaves `n` at 1, a Delete no item.
+    # The items after the replay. An Update member's `n` is 1, so the replay
+    # did not apply it again. A Put member's `n` is 1 and a Delete member
+    # leaves no item, which a second Put or Delete would leave too.
     for i in listed:
         item = dynamodb_client.get_item(
             TableName=tables[TABLE_OF[members[i]]],
@@ -396,6 +398,36 @@ def test_matching_replay_size_lists_the_item_collections(
             ConsistentRead=True,
         ).get("Item", {})
         assert item.get("n") == (None if members[i] == "delete" else {"N": "1"})
+
+
+# DynamoDB answers this replay with no ItemCollectionMetrics and writes
+# nothing (measured 2026-12-17, twice). The test deletes a table, so it runs
+# against ExtendDB only.
+@pytest.mark.skipif(_is_real_dynamodb(), reason="deletes a table: ExtendDB only")
+def test_replay_leaves_out_a_table_created_again_with_an_lsi(dynamodb_client):
+    pk = uuid.uuid4().hex[:32]
+    plain = {
+        "attribute_definitions": LSI_TABLE["attribute_definitions"][:2],
+        "key_schema": LSI_TABLE["key_schema"],
+    }
+    with scoped_table(dynamodb_client, **plain) as name:
+        request = {
+            "TransactItems": [_member("lsi", {"lsi": name}, pk)],
+            "ClientRequestToken": f"tok-{uuid.uuid4().hex}",
+            "ReturnItemCollectionMetrics": "SIZE",
+        }
+        first = dynamodb_client.transact_write_items(**request)
+        assert first["ItemCollectionMetrics"] == {}
+    wait_for_deleted(dynamodb_client, name)
+    with scoped_table(dynamodb_client, TableName=name, **LSI_TABLE):
+        replay = dynamodb_client.transact_write_items(**request)
+        replay.pop("ResponseMetadata", None)
+        assert replay == {}
+        assert "Item" not in dynamodb_client.get_item(
+            TableName=name,
+            Key={"pk": {"S": pk}, "sk": {"S": "x"}},
+            ConsistentRead=True,
+        )
 
 
 # ---------------------------------------------------------------------------

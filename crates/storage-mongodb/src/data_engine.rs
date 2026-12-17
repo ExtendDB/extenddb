@@ -2549,7 +2549,9 @@ impl MongoEngine {
                     if let Some(existing_doc) = existing {
                         let stored_fp = existing_doc.get_str("fingerprint").unwrap_or_default();
                         return Err(if stored_fp == key.fingerprint {
-                            StorageError::IdempotentReplay
+                            StorageError::IdempotentReplay {
+                                created_at: token_created_at(&existing_doc),
+                            }
                         } else {
                             StorageError::IdempotentMismatch
                         });
@@ -2603,7 +2605,9 @@ impl MongoEngine {
                             return Err(
                                 match winner.as_ref().and_then(|d| d.get_str("fingerprint").ok()) {
                                     Some(fp) if fp == key.fingerprint => {
-                                        StorageError::IdempotentReplay
+                                        StorageError::IdempotentReplay {
+                                            created_at: winner.as_ref().and_then(token_created_at),
+                                        }
                                     }
                                     _ => StorageError::IdempotentMismatch,
                                 },
@@ -4138,6 +4142,13 @@ pub(crate) enum CommitOutcome {
 /// `ConditionalCheckFailedException` rather than a 500. At unconditional
 /// upsert sites it means another put created the item first, and the put
 /// is retried so that it replaces that item.
+/// The `created_at` of a token document, read as `TableKeyInfo::creation_date_time`
+/// is read (`table_engine.rs`): epoch milliseconds, as seconds.
+fn token_created_at(doc: &Document) -> Option<f64> {
+    let created_at = doc.get_datetime("created_at").ok()?;
+    Some(created_at.timestamp_millis() as f64 / 1000.0)
+}
+
 pub(crate) fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
     matches!(*e.kind, mongodb::error::ErrorKind::Command(ref c) if c.code == 11000)
         || matches!(
