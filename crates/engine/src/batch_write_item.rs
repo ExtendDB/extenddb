@@ -12,11 +12,9 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::partiql::params::check_parameter_types;
 use extenddb_core::types::{
     BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, MULTI_ATTRIBUTE_VALUE,
-    ReturnItemCollectionMetrics, TableKeyInfo, WriteRequest, extract_key, is_base64_refusal,
-    item_size_bytes,
+    ReturnItemCollectionMetrics, TableKeyInfo, WriteRequest, extract_key, item_size_bytes,
 };
 use extenddb_core::validation::{
     AttributeNameRequestForm, IndexKeyRef, validate_attribute_name_sizes, validate_batch_item_keys,
@@ -59,35 +57,28 @@ pub(crate) fn check_request(
     // checked with the decoder that requires the padding first. The service
     // now stores `YQ` in a batch within the total (#2312), which this check
     // still refuses.
-    let padding = padding_refusal(&body["RequestItems"]);
+    let padding = request_limits::padding_refusal(written_values(&body["RequestItems"]));
     if total.is_ok()
         && let Some(text) = &padding
     {
         return Err(crate::serialization_exception(text.clone()));
     }
-    let reads_binary = total.is_err()
-        && request_limits::reads_first_refused_binary(written_values(&body["RequestItems"]));
-    // Over the total, measured 2026-12-17 on bodies sent as written, each
-    // twice: a text the decoder refuses that the service reads (`_w==`, see
-    // `request_limits::reads_first_refused_binary`) gets the count, and so
-    // does `YQ` with no other fault. `YQ` and then a value of another type,
-    // two type descriptors or an `SS` member of another type get the padding
-    // text. Two type descriptors alone get the count, as before this check
-    // moved: the service answers the count for them past the limit in its
-    // table order and their text ahead of it (#2406).
+    let unread = total
+        .is_err()
+        .then(|| request_limits::unread_binary(written_values(&body["RequestItems"])))
+        .flatten();
+    // Over the total, see `request_limits::over_total`. Two type descriptors
+    // with no `B` text without its padding ahead of them get the count, as
+    // before this check moved: the service answers the count for them past
+    // the limit in its table order and their text ahead of it (#2406).
     let input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| {
         let Err(count) = &total else {
             return fault;
         };
-        match fault {
-            DynamoDbError::SerializationException(text) if text.is_empty() && reads_binary => {
-                bounds.clone().err().unwrap_or_else(|| count.clone())
-            }
-            _ if padding.is_some() => {
-                crate::serialization_exception(padding.clone().unwrap_or_default())
-            }
+        let count = bounds.clone().err().unwrap_or_else(|| count.clone());
+        match request_limits::over_total(fault, &count, unread, padding) {
             DynamoDbError::ValidationException(text) if text.contains(MULTI_ATTRIBUTE_VALUE) => {
-                bounds.clone().err().unwrap_or_else(|| count.clone())
+                count
             }
             fault => fault,
         }
@@ -208,24 +199,6 @@ fn written_values(request_items: &Value) -> impl Iterator<Item = &Value> {
         })
         .filter_map(Value::as_object)
         .flat_map(serde_json::Map::values)
-}
-
-/// The refusal of the first `B` value or `BS` member of the
-/// [`written_values`] that does not decode with its padding, unless a fault
-/// of the wrong JSON type comes first, which the deserializer reports. The
-/// service reads the items and keys in request order, inside a value too,
-/// as it reads PartiQL parameters in its first pass, so
-/// [`check_parameter_types`] reads them. Measured 2026-12-02 and 2026-12-03,
-/// each body twice, on a table that does not exist: `{"S": 1}` ahead of
-/// `{"B": "YQ"}` answers `NUMBER_VALUE cannot be converted to String`, in an
-/// item, an `M` and an `L`, and so does `{"SS": [1]}`. A `BS` member that is
-/// an object or a number is a fault at its place. An unknown type
-/// descriptor, a second type descriptor, a null payload and a null member of
-/// a `BS` or an `L` are not: the length text of `YQ` comes first.
-fn padding_refusal(request_items: &Value) -> Option<String> {
-    written_values(request_items)
-        .find_map(|value| check_parameter_types(std::slice::from_ref(value)).err())
-        .filter(|text| is_base64_refusal(text))
 }
 
 /// Check the whole batch, then write it.

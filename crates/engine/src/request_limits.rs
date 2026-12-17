@@ -41,7 +41,11 @@ use std::borrow::Cow;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::types::{check_binaries, decode_base64};
+use extenddb_core::partiql::params::check_parameter_types;
+use extenddb_core::types::{
+    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, check_binaries, decode_base64,
+    decode_padded_base64, is_base64_refusal,
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -347,19 +351,114 @@ pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, Dynam
     .map_err(crate::deserialize_error)
 }
 
-/// Whether the first `B` text or `BS` member of `values` that the decoder
-/// refuses is one that the service reads in a batch over its total count:
-/// a text that the decoder refuses with no message, other than `==` (#1307,
-/// #2414). Over the total the service answered the count to `_w==`, `-w==`,
-/// `Y.Q=` and `Y=Q=` in an item, a key and a `BS` member, and no message to
-/// `==` (2026-12-17).
-pub(crate) fn reads_first_refused_binary<'a>(values: impl IntoIterator<Item = &'a Value>) -> bool {
+/// The answer to `fault`, the deserializer's refusal of a batch body over its
+/// total count, where `count` is the bounds or the count refusal. The service
+/// reads the values in request order ahead of the count (measured 2026-12-17,
+/// each body twice). A `B` text that the decoder refuses gets the count when
+/// the service reads every such text, and else the refusal `unread` of the
+/// first one it does not read (see [`unread_binary`]). A fault it finds while
+/// it reads ([`read_fault`]) gets the length text of a `B` text ahead of it
+/// without its padding, which `padding`, the [`padding_refusal`] of the
+/// values, holds then.
+pub(crate) fn over_total(
+    fault: DynamoDbError,
+    count: &DynamoDbError,
+    unread: Option<String>,
+    padding: Option<String>,
+) -> DynamoDbError {
+    match (fault, padding.filter(|text| !text.is_empty())) {
+        (DynamoDbError::SerializationException(text), padding) if text.is_empty() => match unread {
+            None => count.clone(),
+            Some(text) => crate::serialization_exception(padding.unwrap_or(text)),
+        },
+        (fault, Some(text)) if read_fault(&fault) => crate::serialization_exception(text),
+        (fault, _) => fault,
+    }
+}
+
+/// Whether the service finds `fault`, a refusal of the deserializer, while it
+/// reads the request: a payload of another JSON type, an unknown or second
+/// type descriptor, no type descriptor or an `SS` member that is not a string.
+/// An unknown enum value, an empty set, a `NULL` of false and a set member
+/// listed twice keep their own text after a `B` text without its padding
+/// (measured 2026-12-17, each body twice).
+fn read_fault(fault: &DynamoDbError) -> bool {
+    match fault {
+        DynamoDbError::SerializationException(_) => true,
+        DynamoDbError::ValidationException(text) => [
+            EMPTY_ATTRIBUTE_VALUE,
+            MULTI_ATTRIBUTE_VALUE,
+            NULL_SET_MEMBER,
+        ]
+        .iter()
+        .any(|known| text.contains(known)),
+        _ => false,
+    }
+}
+
+/// The refusal of the first `B` text or `BS` member of `values` that the
+/// service does not read in a batch over its total count, or `None` when it
+/// reads every one: the decoder's refusal, except for a text that
+/// [`service_reads`].
+pub(crate) fn unread_binary<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
     values.into_iter().find_map(|value| {
-        check_binaries(value, |text| {
-            decode_base64(text).map_err(|e| e.is_empty() && text != "==")
+        check_binaries(value, |text| match decode_base64(text) {
+            Err(_) if service_reads(text) => Ok(Vec::new()),
+            decoded => decoded,
         })
         .err()
-    }) == Some(true)
+    })
+}
+
+/// Whether the service reads `text`, which the decoder refuses, in a batch
+/// over its total count (#1307, #2414). It reads a text that ends in `=`,
+/// whose length is a multiple of 4 and whose bytes are each from `(` to DEL,
+/// when the text decodes once each character outside the base64 alphabet
+/// ahead of the padding of its last group of four reads as `/`. Measured
+/// 2026-12-17, each body twice, in an item, a `BS` member and a
+/// `BatchGetItem` key: the count for `_w==`, `-w==`, `Y=Q=`, `YWJjY,Q=` and
+/// `Y.Q=` with each character from `(` to DEL in place of the `.`. No message
+/// for `==`, `-_-_`, `YQ=A`, `YQ==YQ==`, `Y,QjYQ==`, `!!!!`, `Y Q=`, `YQé`
+/// and each character below `(` in place of the `.`. The last-character
+/// text for `w_==`, `YQ,=` and `,,==`.
+fn service_reads(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0
+        || !text.ends_with('=')
+        || !bytes.iter().all(|b| (b'('..=0x7f).contains(b))
+    {
+        return false;
+    }
+    let data = bytes.len() - 4..bytes.len() - if text.ends_with("==") { 2 } else { 1 };
+    let read: String = bytes
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => char::from(b),
+            _ if data.contains(&i) => '/',
+            _ => char::from(b),
+        })
+        .collect();
+    decode_padded_base64(&read).is_ok()
+}
+
+/// The refusal of the first `B` value or `BS` member of `values` that does
+/// not decode with its padding, unless a fault of the wrong JSON type comes
+/// first, which the deserializer reports. The service reads the items and
+/// keys in request order, inside a value too, as it reads PartiQL parameters
+/// in its first pass, so [`check_parameter_types`] reads them. Measured
+/// 2026-12-02 and 2026-12-03, each body twice, on a table that does not
+/// exist: `{"S": 1}` ahead of `{"B": "YQ"}` answers `NUMBER_VALUE cannot be
+/// converted to String`, in an item, an `M` and an `L`, and so does
+/// `{"SS": [1]}`. A `BS` member that is an object or a number is a fault at
+/// its place. An unknown type descriptor, a second type descriptor, a null
+/// payload and a null member of a `BS` or an `L` are not: the length text of
+/// `YQ` comes first.
+pub(crate) fn padding_refusal<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
+    values
+        .into_iter()
+        .find_map(|value| check_parameter_types(std::slice::from_ref(value)).err())
+        .filter(|text| is_base64_refusal(text))
 }
 
 #[cfg(test)]
@@ -505,6 +604,35 @@ mod tests {
             message(write.map(drop)),
             "Too many items requested for the BatchWriteItem call"
         );
+    }
+
+    #[test]
+    fn the_service_reads_these_refused_texts() {
+        // Measured 2026-12-17 in a batch over the total, each body twice.
+        for text in [
+            "_w==",
+            "-w==",
+            "Y=Q=",
+            "=YQ=",
+            "Y(Q=",
+            "Y{Q=",
+            "Y\u{7f}Q=",
+            "YWJjY,Q=",
+        ] {
+            assert!(
+                decode_base64(text).is_err() && service_reads(text),
+                "{text}"
+            );
+        }
+        for text in [
+            "==", "-_-_", "YQ=A", "YQ==YQ==", "Y,QjYQ==", "!!!!", "Y Q=", "Y'Q=", "YQ\u{e9}",
+            "w_==", "YQ,=", ",,==",
+        ] {
+            assert!(
+                decode_base64(text).is_err() && !service_reads(text),
+                "{text}"
+            );
+        }
     }
 
     #[test]

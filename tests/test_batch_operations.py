@@ -739,6 +739,10 @@ _TWO_TYPES = _invalid(
 )
 _PADDING = ("SerializationException",
             "Base64 encoded length is expected a multiple of 4 bytes but found: 2")
+_NO_MESSAGE = ("SerializationException", None)
+# B texts that the service refuses with no message over the total.
+_REFUSED_TEXTS = [("two_pad_characters", "=="), ("refused_character", "!!!!"),
+                  ("padding_inside", "YQ==YQ=="), ("space", "Y Q="), ("non_ascii", "YQ\u00e9")]
 
 
 def _value_put(**values) -> dict:
@@ -757,9 +761,11 @@ def _row(name, operation, first, second, answer, absent=False, raw=False, **extr
 # each check of the request body ahead of the total, and the total ahead of
 # a missing table and a key that does not match the schema. The raw rows go
 # out as written. A B value without its padding gets the count when the body
-# holds no other fault, and the padding text when it does. A B value that the
-# service reads and ExtendDB does not (#1307, #2414), such as _w==, gets the
-# count, and one that does not decode gets its base64 text. The service reads
+# holds no other fault, and the padding text ahead of a value of another JSON
+# type or two type descriptors, but not ahead of an enum value or an empty
+# set. A B value that the service reads and ExtendDB does not (#1307, #2414),
+# such as _w==, gets the count, and one that it does not read gets its base64
+# text or no message. The service reads
 # a value with two type descriptors one request at a time while it counts
 # them, in a table order of its own, and gives the count for one past the
 # limit in that walk and its text otherwise (#2406). ExtendDB gives the count,
@@ -854,6 +860,25 @@ _TOTAL_ORDER_ROWS = [
          _s_puts(12) + [_value_put(b={"B": "_w=="})], _n_puts(13), _WRITE_COUNT, raw=True),
     _row("get_key_binary_url_safe", "BatchGetItem",
          {"Keys": _s_keys(50) + [{"pk": {"B": "_w=="}}]}, {"Keys": _n_keys(50)}, _GET_COUNT,
+         raw=True),
+    *[_row(f"write_binary_{name}", "BatchWriteItem",
+           _s_puts(12) + [_value_put(b={"B": text})], _n_puts(13), _NO_MESSAGE, raw=True)
+      for name, text in _REFUSED_TEXTS],
+    *[_row(f"get_key_binary_{name}", "BatchGetItem",
+           {"Keys": _s_keys(50) + [{"pk": {"B": text}}]}, {"Keys": _n_keys(50)}, _NO_MESSAGE,
+           raw=True)
+      for name, text in _REFUSED_TEXTS[1:]],
+    _row("get_key_binary_without_padding_then_number_for_string", "BatchGetItem",
+         {"Keys": _s_keys(49) + [{"pk": {"B": "YQ"}}, {"pk": {"S": 1}}]}, {"Keys": _n_keys(50)},
+         _PADDING, raw=True),
+    _row("write_binary_without_padding_then_rcc_bogus", "BatchWriteItem",
+         _s_puts(12) + [_value_put(b={"B": "YQ"})], _n_puts(13), _RCC, raw=True,
+         ReturnConsumedCapacity="BOGUS"),
+    _row("write_binary_without_padding_then_empty_set", "BatchWriteItem",
+         _s_puts(11) + [_value_put(b={"B": "YQ"}),
+                        {"PutRequest": {"Item": {"pk": {"S": "bw-empty"}, "s": {"SS": []}}}}],
+         _n_puts(13),
+         _invalid("One or more parameter values were invalid: An string set  may not be empty"),
          raw=True),
     _row("write_binary_without_padding_then_number_for_string", "BatchWriteItem",
          _s_puts(12) + [_value_put(b={"B": "YQ"}, v={"S": 1})], _n_puts(13), _PADDING, raw=True),

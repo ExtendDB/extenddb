@@ -43,19 +43,25 @@ pub(crate) fn check_request(
     // at most 100 keys per table, at least one key per table, and the total,
     // which comes last, below. The server runs them before authorization.
     let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body);
-    // Over the total, a key text that the service reads and the decoder
-    // refuses gets the count (see `request_limits::reads_first_refused_binary`).
-    let reads_binary = total.is_err()
-        && request_limits::reads_first_refused_binary(key_values(&body["RequestItems"]));
-    let input: BatchGetItemInput =
-        request_limits::read(body).map_err(|fault| match (&fault, &total) {
-            (DynamoDbError::SerializationException(text), Err(count))
-                if text.is_empty() && reads_binary =>
-            {
-                bounds.clone().err().unwrap_or_else(|| count.clone())
-            }
-            _ => fault,
-        })?;
+    // Over the total, the key texts the decoder refuses and a key without its
+    // padding answer as `request_limits::over_total` says. Within the total
+    // the service reads a key without its padding.
+    let (unread, padding) = if total.is_err() {
+        let keys = || key_values(&body["RequestItems"]);
+        (
+            request_limits::unread_binary(keys()),
+            request_limits::padding_refusal(keys()),
+        )
+    } else {
+        (None, None)
+    };
+    let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
+        Err(count) => {
+            let count = bounds.clone().err().unwrap_or_else(|| count.clone());
+            request_limits::over_total(fault, &count, unread, padding)
+        }
+        Ok(()) => fault,
+    })?;
     bounds?;
 
     // Reject mixing expression and non-expression parameters anywhere in the
