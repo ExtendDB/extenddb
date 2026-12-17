@@ -749,8 +749,12 @@ class TestKeyShapeMessages:
 COLLECTION_ROWS = [
     pytest.param([], [("put", "s", "{p}a", "1"), ("put", "s", "{p}a", "2"), ("put", "s", "{p}b", "1")],
                  {"s": ["{p}a", "{p}b"]}, id="two-puts-in-one-collection"),
+    pytest.param([], [("put", "s", "{p}a", "1"), ("put", "s", "{p}b", "1"), ("put", "s", "{p}a", "2")],
+                 {"s": ["{p}a", "{p}b"]}, id="another-collection-between-two-puts"),
     pytest.param([("s", "{p}a", "2")], [("put", "s", "{p}a", "1"), ("delete", "s", "{p}a", "2")],
                  {"s": ["{p}a"]}, id="a-put-and-a-delete-in-one-collection"),
+    pytest.param([("s", "{p}a", "2")], [("delete", "s", "{p}a", "2"), ("put", "s", "{p}a", "1")],
+                 {"s": ["{p}a"]}, id="a-delete-and-a-put-in-one-collection"),
     pytest.param([], [("put", "s", "{p}a", "1"), ("put", "s", "{p}a", "2"),
                       ("put", "n", "{p}", "1"), ("put", "n", "{p}", "2")],
                  {"s": ["{p}a"], "n": ["{p}"]}, id="two-tables"),
