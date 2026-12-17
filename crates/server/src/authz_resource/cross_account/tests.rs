@@ -50,7 +50,8 @@ fn every_resource_arn_field_is_read() {
     }
     // A shard iterator names its stream in its first segment, whatever
     // follows, when that segment is a well-formed stream ARN. On the service
-    // the table names `T` and `TT` and the label `x` are not, and `Tab` and a
+    // the table names `T`, `TT`, `Ta$b` and `Ta b`, the label `x` and an
+    // empty partition, service or account field are not, and `Tab` and a
     // made-up label are (measured 2026-12-17). An iterator with no `|`, a
     // first segment that is not a stream ARN, or one in the caller's account
     // names no stream here.
@@ -74,6 +75,11 @@ fn every_resource_arn_field_is_read() {
         format!("{}|1|AAAA", stream.replace(OTHER, A)),
         format!("{STREAM}|1|garbage"),
         format!("{}|1|garbage", STREAM.replace("table/t/", "table/TT/")),
+        format!("{}|1|garbage", STREAM.replace("table/t/", "table/Ta$b/")),
+        format!("{}|1|garbage", STREAM.replace("table/t/", "table/Ta b/")),
+        format!("{}|1|garbage", stream.replace("arn:aws:", "arn::")),
+        format!("{}|1|garbage", stream.replace(":dynamodb:", "::")),
+        format!("{}|1|garbage", stream.replace(OTHER, "")),
         format!(
             "{}|1|garbage",
             stream.replace("2026-10-20T16:17:40.188", "x")
