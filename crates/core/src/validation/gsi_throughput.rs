@@ -16,7 +16,8 @@
 //!
 //! - After the checks `validate_create_table_constraints` makes (the table's
 //!   own throughput, a throughput below 1, an index name), after a tag key
-//!   prefixed `aws:`, and after the table's own key schema shape.
+//!   prefixed `aws:`, after a name defined twice in `AttributeDefinitions`,
+//!   and after the table's own key schema shape.
 //! - After an empty key schema of any GSI, and after the member constraints of
 //!   a vector index (a missing `Projection`, its name, `Dimensions` below 1,
 //!   an empty vector attribute name). Its other rules (`Dimensions` above
@@ -60,10 +61,9 @@
 //!
 //! The service also reports some faults first that ExtendDB does not check at
 //! all, so ExtendDB answers this sentence for them: a table
-//! `OnDemandThroughput` on a PROVISIONED table, an attribute defined twice, a
-//! `ResourcePolicy` that is not JSON, an unknown `TableClass`, an
-//! `SSESpecification` disabled with a `KMSMasterKeyId`, and more than 20
-//! `NonKeyAttributes` on one index.
+//! `OnDemandThroughput` on a PROVISIONED table, a `ResourcePolicy` that is
+//! not JSON, an unknown `TableClass`, an `SSESpecification` disabled with a
+//! `KMSMasterKeyId`, and more than 20 `NonKeyAttributes` on one index.
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{
