@@ -34,8 +34,12 @@
 //! number, an empty set and two type descriptors in a `BatchWriteItem` value
 //! while it counts, in a table order of its own, and answers the count for
 //! such a fault past the limit in that order (#2406). Here a number and an
-//! empty set get their own text wherever they sit, and two type descriptors
-//! in a `BatchWriteItem` get the count, as before this check moved.
+//! empty set get their own text wherever they sit in that order. Two type
+//! descriptors in a `BatchWriteItem` get the count, as before this check
+//! moved. The deserializer stops at a `B` text that the service reads and the
+//! decoder refuses, such as `Y,Q=` (#1307, #2414). So in a body with such a
+//! text, a number anywhere and an empty set after the text get the count. The
+//! service answers either fault after the text (#2437).
 
 use std::borrow::Cow;
 
