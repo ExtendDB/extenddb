@@ -22,7 +22,9 @@ to 35 s reported the index with ``Backfilling`` false. SearchVectors answered
 that the table does not have the index, and so did Query and Scan with the
 index name (measured 17 Dec 2026). A PutItem, an UpdateItem that sets the
 vector and a DeleteItem with ``ReturnConsumedCapacity`` INDEXES carried no
-``VectorIndexes`` member (measured 16 and 17 Dec 2026). After that, DescribeTable reported
+``VectorIndexes`` member (measured 16 and 17 Dec 2026), and neither did a
+BatchWriteItem or a TransactWriteItems that puts a new item (measured 17 Dec
+2026). After that, DescribeTable reported
 ``Backfilling`` true, and SearchVectors answered that it cannot search the
 backfilling index. On 5 of 14 tables polled until ACTIVE, DescribeTable
 reported ``Backfilling`` false again for about 1 to 2 s before ACTIVE (measured
@@ -81,7 +83,8 @@ HELD_MS = "8000"
 
 # The service's answers in each phase of an index that UpdateTable adds: the
 # index's status members, the status, code and message of a refused read, and
-# the ConsumedCapacity of a PutItem of a new item, without its TableName.
+# the ConsumedCapacity of a PutItem of a new item (the entry of a BatchWriteItem
+# of one is the same), and of a TransactWriteItems of one, without TableName.
 NOT_FOUND = (400, "ValidationException", "The table does not have the specified index: vix")
 INDEX = {
     "allocating": {"IndexStatus": "CREATING", "Backfilling": False},
@@ -93,6 +96,8 @@ SEARCH_ANSWER = {
 }
 READ_ANSWER = {"allocating": NOT_FOUND}
 WRITE_ANSWER = {"allocating": {"CapacityUnits": 1.0, "Table": {"CapacityUnits": 1.0}}}
+TRANSACT_UNITS = {"CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}
+TRANSACT_ANSWER = {"allocating": {**TRANSACT_UNITS, "Table": TRANSACT_UNITS}}
 # Each row: a reading, the phase it is taken in, and the answers of its kind.
 ROWS = {
     "update-table-answer": ("allocating", INDEX),
@@ -103,6 +108,8 @@ ROWS = {
     "put-item-allocating": ("allocating", WRITE_ANSWER),
     "update-item-allocating": ("allocating", WRITE_ANSWER),
     "delete-item-allocating": ("allocating", WRITE_ANSWER),
+    "batch-write-item-allocating": ("allocating", WRITE_ANSWER),
+    "transact-write-items-allocating": ("allocating", TRANSACT_ANSWER),
     "describe-table-backfilling": ("backfilling", INDEX),
     "search-vectors-backfilling": ("backfilling", SEARCH_ANSWER),
 }
@@ -133,12 +140,17 @@ def refusal(operation: str, name: str, body: dict) -> tuple:
 
 
 def write_capacity(name: str, operation: str, body: dict) -> dict:
-    """The ConsumedCapacity of a write with INDEXES, without its TableName."""
-    resp = signed_post(
-        operation, {"TableName": name, **body, "ReturnConsumedCapacity": "INDEXES"}
-    )
+    """The ConsumedCapacity of a write with INDEXES, without its TableName. The
+    body of a BatchWriteItem or a TransactWriteItems names the table itself,
+    and the answer holds one entry, for that table."""
+    if operation not in ("BatchWriteItem", "TransactWriteItems"):
+        body = {"TableName": name, **body}
+    resp = signed_post(operation, {**body, "ReturnConsumedCapacity": "INDEXES"})
     assert resp.status_code == 200, resp.text
     capacity = resp.json()["ConsumedCapacity"]
+    if isinstance(capacity, list):
+        assert len(capacity) == 1, resp.text
+        capacity = capacity[0]
     assert capacity.pop("TableName") == name, resp.text
     return capacity
 
@@ -198,6 +210,12 @@ def readings(dynamodb_client):
         take("update-item-allocating", write_capacity(table, "UpdateItem", set_vector))
         removed = {"Key": {"pk": written["pk"]}}
         take("delete-item-allocating", write_capacity(table, "DeleteItem", removed))
+        batched = {**ITEM, "pk": {"S": "w-2"}}
+        batch = {"RequestItems": {table: [{"PutRequest": {"Item": batched}}]}}
+        take("batch-write-item-allocating", write_capacity(table, "BatchWriteItem", batch))
+        put_in_transaction = {"Put": {"TableName": table, "Item": {**ITEM, "pk": {"S": "w-3"}}}}
+        transact = {"TransactItems": [put_in_transaction]}
+        take("transact-write-items-allocating", write_capacity(table, "TransactWriteItems", transact))
         # Each reading of the first phase was taken in it.
         assert described_phase(table) == INDEX["allocating"], "the first phase ended"
 

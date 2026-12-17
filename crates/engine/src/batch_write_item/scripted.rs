@@ -248,6 +248,7 @@ pub(super) async fn run_body(
         &input,
         &tables,
         lookups,
+        &HashMap::new(),
     )
     .await
 }
