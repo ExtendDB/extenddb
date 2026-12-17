@@ -42,9 +42,10 @@
 #                    `Release-As:` footer of a commit on main since that
 #                    tag names. Then
 #                    regenerates Cargo.lock and the license notices and runs
-#                    devtools/freeze-migrations. It holds no credential:
-#                    cargo runs build scripts and installs cargo-about, so
-#                    the result leaves the job as a patch artifact.
+#                    devtools/freeze-migrations. It holds no secret, and its
+#                    GITHUB_TOKEN only reads contents: cargo runs build
+#                    scripts and installs cargo-about, so the result leaves
+#                    the job as a patch artifact.
 #
 #   publish          After a release, dispatches release-publish.yml from
 #                    main with the tag, with GITHUB_TOKEN: a dispatch is
@@ -54,13 +55,17 @@
 #                    dispatch.
 #
 #   assemble-notes   Runs devtools/upgrade-notes assemble for the release
-#                    PR's version on main, the parent of the recorded
-#                    commit: it makes the edits of
+#                    PR's version on the parent of the recorded commit: it
+#                    makes the edits of
 #                    docs/manuals/upgrade-notes/manual-edits.toml, moves the
 #                    note files into the upgrade manual and deletes them. It
-#                    runs no other code and holds no credential. The result
-#                    leaves the job as a patch artifact, and the patch's
-#                    SHA-256 digest as the job's output.
+#                    first checks that the parent is among the last 200
+#                    commits of main, and refuses otherwise. Then it runs
+#                    the parent's devtools/upgrade-notes and no other code,
+#                    and reads the release PR's branch as data. Its
+#                    GITHUB_TOKEN has no permission. The result leaves the
+#                    job as a patch artifact, and the patch's SHA-256
+#                    digest as the job's output.
 #
 #   push-release-pr  Applies that patch, refuses it unless the index then
 #                    holds only content changes to the files that
@@ -72,6 +77,10 @@
 #                    one commit to the release PR's branch. It runs no
 #                    project code, and it mints the App token only after
 #                    the checks, for the push.
+#
+# Every job also has the token of the Actions runtime, which the permissions
+# of GITHUB_TOKEN do not limit. With it a step can upload artifacts to the run
+# and write cache entries in main's scope.
 #
 # Off until configured. The App's client id is the repository variable
 # RELEASE_APP_CLIENT_ID. Its private key is in AWS Secrets Manager, read
@@ -435,32 +444,51 @@ jobs:
     if: needs.release-please.outputs.prs_created == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # The repository is public, so git fetches it with no token, and the job
+    # needs no actions/checkout.
+    permissions: {}
     outputs:
       digest: ${{ steps.assemble.outputs.digest }}
     steps:
-      - name: Check out the commit release-please wrote, and its parent
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ needs.release-please.outputs.pr_head }}
-          fetch-depth: 2
-          persist-credentials: false
+      # The job runs code of commits on main only: this workflow file, and
+      # devtools/upgrade-notes of the release PR's parent once the next step
+      # finds that parent on main. Of the release PR's branch it reads the
+      # recorded commit's manifest, parent and tree as data. release-please
+      # bases the branch on main's head when it runs, so the parent is this
+      # run's commit, or a newer one when main moved during the run, and the
+      # last 200 commits of main hold it.
+      - name: Fetch main and the release PR's head
+        env:
+          PR_HEAD: ${{ needs.release-please.outputs.pr_head }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --no-tags --depth=200 "https://github.com/${GITHUB_REPOSITORY}.git" \
+            "$PR_HEAD" "+refs/heads/main:refs/remotes/origin/main"
 
       # assemble refuses a version that is not above the workspace version,
       # and release-please's commit raises that version, so the command runs
-      # on the commit's parent, a commit on main (prepare-release-pr checks
-      # the branch's shape). release-please changes no file under
-      # docs/manuals, so the patch applies to its commit.
+      # on that commit's parent, with the parent's own devtools/upgrade-notes,
+      # whose ROOT is then the parent's tree. release-please changes no file
+      # under docs/manuals, so the patch applies to its commit, which the last
+      # lines check.
       - name: Assemble the upgrade notes for the release PR's version
         id: assemble
+        env:
+          PR_HEAD: ${{ needs.release-please.outputs.pr_head }}
         run: |
           set -euo pipefail
-          VERSION=$(jq -r '."."' .release-please-manifest.json)
-          git worktree add --quiet --detach "$RUNNER_TEMP/main" HEAD^
-          python3 -I "$RUNNER_TEMP/main/devtools/upgrade-notes" assemble "$VERSION"
-          git -C "$RUNNER_TEMP/main" add --all docs/manuals
-          git -C "$RUNNER_TEMP/main" diff --cached --stat
-          git -C "$RUNNER_TEMP/main" diff --cached --binary --no-renames > "$RUNNER_TEMP/upgrade-notes.patch"
-          git apply --check "$RUNNER_TEMP/upgrade-notes.patch"
+          PARENT=$(git rev-parse "${PR_HEAD}^")
+          git merge-base --is-ancestor "$PARENT" refs/remotes/origin/main \
+            || { echo "::error::the parent ${PARENT} of the release PR's commit is not among the last 200 commits of main, so its code does not run here"; exit 1; }
+          git checkout -q --detach "$PARENT"
+          VERSION=$(git show "${PR_HEAD}:.release-please-manifest.json" | jq -r '."."')
+          python3 -I devtools/upgrade-notes assemble "$VERSION"
+          git add --all docs/manuals
+          git diff --cached --stat
+          git diff --cached --binary --no-renames > "$RUNNER_TEMP/upgrade-notes.patch"
+          GIT_INDEX_FILE="$RUNNER_TEMP/release-pr.index" git read-tree "$PR_HEAD"
+          GIT_INDEX_FILE="$RUNNER_TEMP/release-pr.index" git apply --cached --check "$RUNNER_TEMP/upgrade-notes.patch"
           echo "digest=$(sha256sum "$RUNNER_TEMP/upgrade-notes.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload the patch
@@ -624,11 +652,11 @@ jobs:
           sys.exit(1 if errors else 0)
           EOF
 
-      # assemble-notes runs only devtools/upgrade-notes of main and holds no
-      # credential, so its patch needs no content check here. Its job output
-      # pins the patch: another job of this run, such as a build script in
-      # prepare-release-pr, could replace the artifact. release-pr.yml checks
-      # the files of the commit.
+      # assemble-notes runs only the code of a commit on main, so its patch
+      # needs no content check here. Its job output pins the patch:
+      # another job of this run, such as a build script in
+      # prepare-release-pr, could replace the artifact with the runtime
+      # token. release-pr.yml checks the files of the commit.
       - name: Apply the upgrade notes patch that assemble-notes made
         env:
           DIGEST: ${{ needs.assemble-notes.outputs.digest }}

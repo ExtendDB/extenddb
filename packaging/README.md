@@ -316,9 +316,14 @@ next push to `main` rebuilds the branch. The job then makes `Cargo.lock`
 crates changes), the four license notices, and the migration freeze
 (`devtools/freeze-migrations --release-version X.Y.Z`, CONTRIBUTING.md
 "Adding a catalog migration"). The second job, `assemble-notes`, runs
-`devtools/upgrade-notes assemble X.Y.Z` on `main` for the PR's version (the
-upgrade manual, below). It holds no credential and runs no other code, and
-it gives the SHA-256 digest of its patch as its output. The third job,
+`devtools/upgrade-notes assemble X.Y.Z` for the PR's version (the upgrade
+manual, below). It runs on the parent of release-please's commit, and first
+checks that the parent is among the last 200 commits of `main`. Then it runs
+the parent's `devtools/upgrade-notes` and no other code, and reads the PR's
+branch as data. Its `GITHUB_TOKEN` has no permission. Like
+every job, it has the Actions runtime token, with which a step can write
+artifacts and caches in `main`'s scope. It gives the SHA-256 digest of its
+patch as its output. The third job,
 `push-release-pr`, refuses a change to any file that
 `.github/release-pr-files.txt` does not list, and checks the content again:
 in `Cargo.lock` only the workspace crates' versions may change, and in the
