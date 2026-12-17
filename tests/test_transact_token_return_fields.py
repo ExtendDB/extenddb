@@ -815,6 +815,8 @@ SAME_MEANING = [
             ("et-update-equal-true-then-without", "(a = 'x') = TRUE", "a = 'x'"),
             ("et-update-equal-false-then-not", "(a = 'q') = FALSE", "NOT a = 'q'"),
             ("et-update-equal-true-then-not-equal-false", "(a = 'x') = TRUE", "(a = 'x') <> FALSE"),
+            ("et-update-equal-true-then-not-equal-true", "(a = 'x') = TRUE", "(a = 'x') <> TRUE"),
+            ("et-update-equal-true-then-equal-false", "(a = 'x') = TRUE", "(a = 'x') = FALSE"),
         )
     ),
     # A run of 155 comparisons with TRUE, sent again with 1.0 for 1, replays.
