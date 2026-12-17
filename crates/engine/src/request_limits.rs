@@ -403,8 +403,8 @@ fn read_fault(fault: &DynamoDbError) -> bool {
 /// The first fault of the service's second read of `values`, the values of a
 /// batch body over its total count, in request order, or `None`. A `B` text
 /// or `BS` member that decodes with its padding, or that [`service_reads`],
-/// passes, and any other gets the refusal of [`decode_padded_base64`]: the
-/// length text for `YQ`, `Buffer is too short for base64 encoding` for one
+/// passes, and any other gets the refusal of [`decode_padded_base64`], such as
+/// the length text for `YQ`, `Buffer is too short for base64 encoding` for one
 /// byte and no message for `==`. A payload of the wrong JSON type gets its
 /// text, as [`check_types`] words it. Measured 2026-12-17, each body twice
 /// (the rows of `TestBatchTotalCountOrder`).
