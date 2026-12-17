@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use extenddb_core::types::{AttributeDefinition, Item, KeySchemaElement};
+use extenddb_core::vector_capacity::in_vector_index;
 
 use super::partition::partition_value;
 use crate::error::StorageError;
@@ -70,22 +71,24 @@ pub struct VectorApplyContext {
     pub vector: VectorIndexMeta,
 }
 
-/// Whether an item belongs in a vector index.
+/// Whether an item has the attributes a vector index needs.
 ///
 /// It must carry the vector attribute, and the HASH attribute when the index
 /// declares one: without the latter the row could not be placed in a partition,
 /// and putting it in the unscoped partition would make it visible to searches of
 /// every other partition. Not an error, exactly as a GSI silently omits an item
 /// missing its index key.
+///
+/// [`in_vector_index`] makes this check. It reads only whether these
+/// attributes are present, not their values. The engine's write charge calls
+/// it too.
 #[must_use]
 pub fn item_is_indexable(item: &Item, meta: &VectorIndexMeta) -> bool {
-    if !item.contains_key(&meta.vector_attribute_name) {
-        return false;
-    }
-    match &meta.hash_attribute_name {
-        Some(name) => item.contains_key(name),
-        None => true,
-    }
+    in_vector_index(
+        item,
+        &meta.vector_attribute_name,
+        meta.hash_attribute_name.as_deref(),
+    )
 }
 
 /// The partition column value for an item under one index.

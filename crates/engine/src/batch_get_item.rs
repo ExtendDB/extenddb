@@ -12,6 +12,7 @@ use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_in
 use extenddb_core::map_order::hash_map_order;
 use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
+use extenddb_storage::ReadOptions;
 
 use crate::OperationContext;
 use crate::capacity_helpers;
@@ -223,16 +224,19 @@ pub async fn handle_batch_get_item(
         // A projection path into a key attribute comes ahead of the key
         // checks (measured 2026-12-12).
         refuse_read_path_into_key(roots, key_info, false)?;
+        // Each table carries its own ConsistentRead; one derivation serves both
+        // the read that reaches storage and the capacity it is charged.
+        let strongly_consistent = ka.consistent_read == Some(true);
+        let read_opts = ReadOptions::new(strongly_consistent);
 
         let mut table_items: Vec<Item> = Vec::new();
-        let strongly_consistent = ka.consistent_read == Some(true);
         for key in &ka.keys {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;
             validate_key_sizes(key, &key_info.key_schema, &ctx.limits)?;
 
             let item = ctx
                 .storage
-                .get_item(key_info, key)
+                .get_item(key_info, key, read_opts)
                 .await
                 .map_err(storage_err_to_dynamo)?;
             // An absent key is charged the minimum read (0.5 eventually

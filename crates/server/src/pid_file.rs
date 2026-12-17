@@ -217,6 +217,7 @@ mod tests {
         let seen = read(&path).unwrap();
         assert_eq!(seen.text, own_pid_line());
         assert!(seen.held);
+        let _children = crate::child_process_lock();
         drop(held);
         assert!(!read(&path).unwrap().held);
         std::fs::remove_dir_all(dir).unwrap();
@@ -301,6 +302,7 @@ mod tests {
         let daemon = locked_file(&path, &own_pid_line());
         assert!(matches!(hold(&path).expect("hold"), Hold::Daemonized));
         assert!(read(&path).unwrap().held);
+        let _children = crate::child_process_lock();
         drop(daemon);
         assert!(!read(&path).unwrap().held);
         std::fs::remove_dir_all(dir).unwrap();
