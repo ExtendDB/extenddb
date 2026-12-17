@@ -143,9 +143,10 @@ const TABLE_NAME: &str = "tableName";
 ///
 /// # Errors
 ///
-/// `ValidationException` that lists each member fault, or else each fault
-/// of a table name that is not a table ARN, or the `SerializationException`
-/// of [`type_fault`].
+/// `ValidationException` that lists each member fault, or else the 1024
+/// fault of a `TableName` of more than 1024 UTF-16 code units, table ARNs
+/// included, or each fault of a table name that is not a table ARN, or the
+/// `SerializationException` of [`type_fault`].
 pub fn check_older_form_members(
     operation: &str,
     body: &Value,
