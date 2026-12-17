@@ -13,8 +13,8 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, MULTI_ATTRIBUTE_VALUE,
-    ReturnItemCollectionMetrics, TableKeyInfo, WriteRequest, extract_key, item_size_bytes,
+    BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
+    TableKeyInfo, WriteRequest, extract_key, item_size_bytes,
 };
 use extenddb_core::validation::{
     AttributeNameRequestForm, IndexKeyRef, validate_attribute_name_sizes, validate_batch_item_keys,
@@ -57,30 +57,21 @@ pub(crate) fn check_request(
     // checked with the decoder that requires the padding first. The service
     // now stores `YQ` in a batch within the total (#2312), which this check
     // still refuses.
-    let padding = request_limits::padding_refusal(written_values(&body["RequestItems"]));
+    let values = || written_values(&body["RequestItems"]);
     if total.is_ok()
-        && let Some(text) = &padding
+        && let Some(text) = request_limits::padding_refusal(values())
     {
-        return Err(crate::serialization_exception(text.clone()));
+        return Err(crate::serialization_exception(text));
     }
-    let unread = total
+    // Over the total, see `request_limits::over_total`. The values are read
+    // again here, because the read below moves an owned body.
+    let reread = total
         .is_err()
-        .then(|| request_limits::unread_binary(written_values(&body["RequestItems"])))
+        .then(|| request_limits::reread_fault(values()))
         .flatten();
-    // Over the total, see `request_limits::over_total`. Two type descriptors
-    // with no `B` text without its padding ahead of them get the count, as
-    // before this check moved: the service answers the count for them past
-    // the limit in its table order and their text ahead of it (#2406).
-    let input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| {
-        let Err(count) = &total else {
-            return fault;
-        };
-        match request_limits::over_total(fault, &bounds, count, unread, padding) {
-            DynamoDbError::ValidationException(text) if text.contains(MULTI_ATTRIBUTE_VALUE) => {
-                bounds.clone().err().unwrap_or_else(|| count.clone())
-            }
-            fault => fault,
-        }
+    let input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| match &total {
+        Err(count) => request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread),
+        Ok(()) => fault,
     })?;
     bounds?;
 

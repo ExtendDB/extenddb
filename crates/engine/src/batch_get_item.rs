@@ -43,20 +43,16 @@ pub(crate) fn check_request(
     // at most 100 keys per table, at least one key per table, and the total,
     // which comes last, below. The server runs them before authorization.
     let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body);
-    // Over the total, the key texts the decoder refuses and a key without its
-    // padding answer as `request_limits::over_total` says. Within the total
-    // the service reads a key without its padding.
-    let keys = || key_values(&body["RequestItems"]);
-    let unread = total
+    // Over the total, the deserializer's refusal answers as
+    // `request_limits::over_total` says. The keys are read again here,
+    // because the read below moves an owned body. Within the total the
+    // service reads a key without its padding.
+    let reread = total
         .is_err()
-        .then(|| request_limits::unread_binary(keys()))
-        .flatten();
-    let padding = total
-        .is_err()
-        .then(|| request_limits::padding_refusal(keys()))
+        .then(|| request_limits::reread_fault(key_values(&body["RequestItems"])))
         .flatten();
     let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
-        Err(count) => request_limits::over_total(fault, &bounds, count, unread, padding),
+        Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
         Ok(()) => fault,
     })?;
     bounds?;

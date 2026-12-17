@@ -749,6 +749,17 @@ def _value_put(**values) -> dict:
     return {"PutRequest": {"Item": {"pk": {"S": "bw-v"}, **values}}}
 
 
+def _b_puts(*values) -> list[dict]:
+    """The 13 puts of the first table, the first ones each with one `values` as b."""
+    first = [{"PutRequest": {"Item": {"pk": {"S": f"bw-{i}"}, "b": v}}}
+             for i, v in enumerate(values)]
+    return first + _s_puts(13 - len(values))
+
+
+_READ = {"B": "Y,Q="}
+_YQ = {"B": "YQ"}
+
+
 def _row(name, operation, first, second, answer, absent=False, raw=False, **extra):
     """One request: `first` on the table keyed on pk (S), `second` on the one
     keyed on pk (N), or on a table that does not exist when `absent`. A `raw`
@@ -765,7 +776,9 @@ def _row(name, operation, first, second, answer, absent=False, raw=False, **extr
 # type or two type descriptors, but not ahead of an enum value or an empty
 # set. A B value that the service reads and ExtendDB does not (#1307, #2414),
 # such as _w==, gets the count, and one that it does not read gets its base64
-# text or no message. The service reads
+# text or no message. After such a value the service reads the values again
+# in request order and answers the first fault it finds then, such as YQ or
+# a value of another JSON type. The service reads
 # a value with two type descriptors one request at a time while it counts
 # them, in a table order of its own, and gives the count for one past the
 # limit in that walk and its text otherwise (#2406). ExtendDB gives the count,
@@ -892,6 +905,27 @@ _TOTAL_ORDER_ROWS = [
     _row("write_binary_without_padding_then_set_member_of_another_type", "BatchWriteItem",
          _s_puts(12) + [_value_put(b={"B": "YQ"}, v={"SS": [1]})], _n_puts(13), _PADDING,
          raw=True),
+    _row("write_read_binary_then_without_padding", "BatchWriteItem",
+         _b_puts(_READ, _YQ), _n_puts(13), _PADDING, raw=True),
+    _row("write_without_padding_then_read_binary", "BatchWriteItem",
+         _b_puts(_YQ, _READ), _n_puts(13), _PADDING, raw=True),
+    _row("write_read_binary_then_without_padding_then_refused", "BatchWriteItem",
+         _b_puts(_READ, _YQ, {"B": "!!!!"}), _n_puts(13), _PADDING, raw=True),
+    _row("write_read_binary_then_without_padding_then_number_for_string", "BatchWriteItem",
+         _b_puts(_READ, _YQ, {"S": 1}), _n_puts(13), _PADDING, raw=True),
+    _row("write_without_padding_then_read_binary_then_number_for_string", "BatchWriteItem",
+         _b_puts(_YQ, _READ, {"S": 1}), _n_puts(13), _PADDING, raw=True),
+    _row("write_read_binary_then_number_for_string", "BatchWriteItem",
+         _b_puts(_READ, {"S": 1}), _n_puts(13), _NUMBER_FOR_STRING, raw=True),
+    _row("write_binary_url_safe_then_number_for_string", "BatchWriteItem",
+         _s_puts(12) + [_value_put(b={"B": "_w=="}, v={"S": 1})], _n_puts(13),
+         _NUMBER_FOR_STRING, raw=True),
+    _row("get_key_read_binary_then_without_padding", "BatchGetItem",
+         {"Keys": [{"pk": _READ}, {"pk": _YQ}] + _s_keys(49)}, {"Keys": _n_keys(50)}, _PADDING,
+         raw=True),
+    _row("get_key_read_binary_then_number_for_string", "BatchGetItem",
+         {"Keys": [{"pk": _READ}, {"pk": {"S": 1}}] + _s_keys(49)}, {"Keys": _n_keys(50)},
+         _NUMBER_FOR_STRING, raw=True),
 ]
 
 

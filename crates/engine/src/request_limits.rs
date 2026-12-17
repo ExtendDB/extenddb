@@ -42,9 +42,10 @@ use std::borrow::Cow;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::params::check_parameter_types;
+use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
-    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, check_binaries, decode_base64,
-    decode_padded_base64, is_base64_refusal,
+    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_padded_base64,
+    is_base64_refusal,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -351,29 +352,32 @@ pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, Dynam
     .map_err(crate::deserialize_error)
 }
 
-/// The answer to `fault`, the deserializer's refusal of a batch body over its
-/// total count `count`, which a refusal of the `bounds` comes ahead of. The service
-/// reads the values in request order ahead of the count (measured 2026-12-17,
-/// each body twice). A `B` text that the decoder refuses gets the count when
-/// the service reads every such text, and else the refusal `unread` of the
-/// first one it does not read (see [`unread_binary`]). A fault it finds while
-/// it reads ([`read_fault`]) gets the length text of a `B` text ahead of it
-/// without its padding, which `padding`, the [`padding_refusal`] of the
-/// values, holds then.
+/// The answer to `fault`, the deserializer's refusal of an `operation` body
+/// over its total count `count`, which a refusal of the `bounds` comes ahead
+/// of. On a fault it finds while it reads the body ([`read_fault`]), the
+/// service reads the values again in request order, and `reread` is the
+/// first fault of that read ([`reread_fault`]). That fault answers when it is
+/// a `B` text the service does not read, or when the deserializer refused a
+/// `B` text with no message. With no such fault, the bounds or the count
+/// answer a `B` text refused with no message, and two type descriptors in a
+/// `BatchWriteItem` (#2406). Any other fault keeps its text.
 pub(crate) fn over_total(
+    operation: &str,
     fault: DynamoDbError,
     bounds: &Result<(), DynamoDbError>,
     count: &DynamoDbError,
-    unread: Option<String>,
-    padding: Option<String>,
+    reread: Option<String>,
 ) -> DynamoDbError {
-    match (fault, padding.filter(|text| !text.is_empty())) {
-        (DynamoDbError::SerializationException(text), padding) if text.is_empty() => match unread {
-            None => bounds.clone().err().unwrap_or_else(|| count.clone()),
-            Some(text) => crate::serialization_exception(padding.unwrap_or(text)),
-        },
-        (fault, Some(text)) if read_fault(&fault) => crate::serialization_exception(text),
-        (fault, _) => fault,
+    let no_message =
+        matches!(&fault, DynamoDbError::SerializationException(text) if text.is_empty());
+    let two_types = operation == "BatchWriteItem"
+        && matches!(&fault, DynamoDbError::ValidationException(text) if text.contains(MULTI_ATTRIBUTE_VALUE));
+    match reread {
+        Some(text) if no_message || (read_fault(&fault) && is_base64_refusal(&text)) => {
+            crate::serialization_exception(text)
+        }
+        _ if no_message || two_types => bounds.clone().err().unwrap_or_else(|| count.clone()),
+        _ => fault,
     }
 }
 
@@ -397,13 +401,16 @@ fn read_fault(fault: &DynamoDbError) -> bool {
     }
 }
 
-/// The refusal of the first `B` text or `BS` member of `values` that the
-/// service does not read in a batch over its total count, or `None` when it
-/// reads every one: the decoder's refusal, except for a text that
-/// [`service_reads`].
-pub(crate) fn unread_binary<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
+/// The first fault of the service's second read of `values`, the values of a
+/// batch body over its total count, in request order, or `None`. A `B` text
+/// or `BS` member that decodes with its padding, or that [`service_reads`],
+/// passes, and any other gets the decoder's refusal: the length text when its
+/// length is not a multiple of 4. A payload of the wrong JSON type gets its
+/// text, as [`check_types`] words it. Measured 2026-12-17, each body twice
+/// (the rows of `TestBatchTotalCountOrder`).
+pub(crate) fn reread_fault<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
     values.into_iter().find_map(|value| {
-        check_binaries(value, |text| match decode_base64(text) {
+        check_types(value, |text| match decode_padded_base64(text) {
             Err(_) if service_reads(text) => Ok(Vec::new()),
             decoded => decoded,
         })
@@ -412,22 +419,15 @@ pub(crate) fn unread_binary<'a>(values: impl IntoIterator<Item = &'a Value>) -> 
 }
 
 /// Whether the service reads `text`, which the decoder refuses, in a batch
-/// over its total count (#1307, #2414). It reads a text that ends in `=`,
-/// whose length is a multiple of 4 and whose bytes are each from `(` to DEL,
-/// when the text decodes once each character outside the base64 alphabet
-/// ahead of the padding of its last group of four reads as `/`. Measured
-/// 2026-12-17, each body twice, in an item, a `BS` member and a
-/// `BatchGetItem` key: the count for `_w==`, `-w==`, `Y=Q=`, `YWJjY,Q=` and
-/// `Y.Q=` with each character from `(` to DEL in place of the `.`. No message
-/// for `==`, `-_-_`, `YQ=A`, `YQ==YQ==`, `Y,QjYQ==`, `!!!!`, `Y Q=`, `YQé`
-/// and each character below `(` in place of the `.`. The last-character
-/// text for `w_==`, `YQ,=` and `,,==`.
+/// over its total count (#1307, #2414). It reads a text that ends in `=` and
+/// whose length is a multiple of 4, when the text decodes once each character
+/// from `(` to DEL outside the base64 alphabet ahead of the padding of its
+/// last group of four reads as `/`. Measured 2026-12-17, each body twice, in
+/// an item, a `BS` member and a `BatchGetItem` key: the texts of the unit
+/// test `the_service_reads_these_refused_texts`.
 fn service_reads(text: &str) -> bool {
     let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(4)
-        || !text.ends_with('=')
-        || !bytes.iter().all(|b| (b'('..=0x7f).contains(b))
-    {
+    if !bytes.len().is_multiple_of(4) || !text.ends_with('=') {
         return false;
     }
     let data = bytes.len() - 4..bytes.len() - if text.ends_with("==") { 2 } else { 1 };
@@ -436,7 +436,7 @@ fn service_reads(text: &str) -> bool {
         .enumerate()
         .map(|(i, &b)| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => char::from(b),
-            _ if data.contains(&i) => '/',
+            _ if data.contains(&i) && (b'('..=0x7f).contains(&b) => '/',
             _ => char::from(b),
         })
         .collect();
@@ -465,6 +465,7 @@ pub(crate) fn padding_refusal<'a>(values: impl IntoIterator<Item = &'a Value>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use extenddb_core::types::decode_base64;
     use serde_json::json;
 
     fn check(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
