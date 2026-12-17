@@ -43,7 +43,8 @@ its `=` padding, such as `YQ`, also gets the count when it is the only fault.
 Some faults make ExtendDB read the values of the body again, in request
 order. It answers the first fault of that second read, as Amazon DynamoDB
 does. These faults are a `B` value that ExtendDB refuses, a value of another
-JSON type, two type descriptors and a value with no type descriptor. In the second
+JSON type and an unknown type descriptor. They are also two type descriptors,
+a value with no type descriptor and an `SS` member that is null. In the second
 read, a `B` value such as `YQ` gets `Base64 encoded length is expected a
 multiple of 4 bytes but found: 2`. A `B` value that Amazon DynamoDB reads
 passes, and any other refused `B` value gets its own text. A value of another
