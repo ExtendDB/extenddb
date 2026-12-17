@@ -25,17 +25,18 @@ pub const CATALOG_MIGRATION_6: &str =
 pub const CATALOG_MIGRATION_10: &str =
     include_str!("../fixtures/0010_account_metrics.expected.json");
 
-/// The columns of `transaction_tokens`, which migration 15 creates in the
+/// The columns of `transaction_tokens`, which migration 16 creates in the
 /// catalog keyspace.
-pub const CATALOG_MIGRATION_15: &str =
-    include_str!("../fixtures/0015_transaction_tokens.expected.json");
+pub const CATALOG_MIGRATION_16: &str =
+    include_str!("../fixtures/0016_transaction_tokens.expected.json");
 
 /// The definitions a keyspace of `dir` (`catalog` or `account`) holds after
 /// every migration: migration 1's, without `continuous_backups`, which
 /// migration 5 drops, and in the catalog with what migration 6 adds, the
-/// `warm_throughput` column migration 9 adds to `tables` and `indexes`, and
-/// `account_metrics` in place of `metrics` (migration 10), and
-/// `transaction_tokens` (migration 15).
+/// `warm_throughput` column migration 9 adds to `tables` and `indexes`,
+/// `account_metrics` in place of `metrics` (migration 10), the
+/// `table_class_updates` column migration 15 adds to `tables`, and
+/// `transaction_tokens` (migration 16).
 ///
 /// # Panics
 ///
@@ -64,12 +65,16 @@ pub fn expected_definitions(dir: &str) -> postcheck::Definitions {
         expected.columns.extend(added.columns);
         expected.indexes.extend(added.indexes);
         let added: postcheck::Definitions =
-            serde_json::from_str(CATALOG_MIGRATION_15).expect("migration 15");
+            serde_json::from_str(CATALOG_MIGRATION_16).expect("migration 16");
         expected.columns.extend(added.columns);
         expected.indexes.extend(added.indexes);
-        for table in ["tables", "indexes"] {
+        for column in [
+            "tables.warm_throughput",
+            "indexes.warm_throughput",
+            "tables.table_class_updates",
+        ] {
             expected.columns.insert(
-                format!("{table}.warm_throughput"),
+                column.to_owned(),
                 postcheck::Column {
                     kind: "regular".to_owned(),
                     position: -1,

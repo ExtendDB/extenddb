@@ -111,6 +111,25 @@ pub fn vector_write_request_bytes(
     unfloored.max(VECTOR_WRITE_FLOOR_BYTES)
 }
 
+/// Whether an item is in a vector index: it carries the vector attribute, and
+/// the search-schema HASH attribute when the index declares one. An
+/// `INLINE_FILTER` attribute is not needed.
+///
+/// The storage backends index items by this rule, and the write charge follows
+/// it. Measured in us-east-1 on 2026-12-16: a write, update or delete of an
+/// item that has the vector and lacks the HASH attribute before and after the
+/// write reports no `VectorIndexes`, and an item with the HASH attribute and
+/// without an `INLINE_FILTER` attribute is charged.
+#[must_use]
+pub fn in_vector_index(
+    item: &Item,
+    vector_attribute: &str,
+    search_schema_hash_attribute: Option<&str>,
+) -> bool {
+    item.contains_key(vector_attribute)
+        && search_schema_hash_attribute.is_none_or(|name| item.contains_key(name))
+}
+
 /// Whether a write changes what the index holds, and so is charged at all.
 ///
 /// Measured behaviour, which is NOT what the public documentation describes.

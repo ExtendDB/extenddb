@@ -604,6 +604,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pos, "000000000000000000005");
+        // 10^21 + 5, the number reported for record 5, is AT record 5.
+        let pos = crate::streams::resolve_at_sequence(
+            &shard,
+            "shardId-x",
+            "1000000000000000000005",
+            21,
+            Some("000000000000000000005".to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pos, "000000000000000000004");
     }
 
     /// On a closed shard a malformed number is refused before the tip read,
