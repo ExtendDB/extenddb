@@ -201,6 +201,17 @@ impl Band {
             },
         })
     }
+
+    /// The lower and upper bound of a row whose order key is `key` and stored norm
+    /// `nrm`. The statement orders the rows by `key`: pgvector's value `v`, less
+    /// `b2 * nrm` for dot product. The lower bound `v - (b0 + b1 * v + b2 * nrm)` is then
+    /// `key - b0 - b1 * v`, which rises with `key` because `b1` is zero where `b2` is
+    /// not, and below 1.
+    fn bounds(&self, key: f64, nrm: f64) -> (f64, f64) {
+        let v = key + self.b2 * nrm;
+        let slack = self.b0 + self.b1 * v + self.b2 * nrm;
+        (v - slack, v + slack)
+    }
 }
 
 /// The search statement's parts that both reads share.
@@ -215,25 +226,23 @@ struct Statement<'a> {
 }
 
 impl Statement<'_> {
-    /// The rows of the partition by the band's lower bound, `$3` of them, as
-    /// `(row address, lower bound, upper bound)`. Each row's value is computed once,
-    /// in the fenced subquery; the address text and the upper bound only for the rows
-    /// the `LIMIT` keeps. Rows with equal lower bounds need no order between them: the
-    /// read stops only at a lower bound that passes the cut, and every row after it has
-    /// a lower bound at least as large.
-    fn band_sql(&self) -> String {
-        let b = 5 + 2 * self.filters.len();
-        let slack = format!("(${b} + ${} * v + ${} * nrm)", b + 1, b + 2);
-        let inside = format!("nrm BETWEEN {NORM_MIN:e} AND {NORM_MAX:e}");
+    /// The rows of the partition in the order of the band's lower bound, `$3` of them,
+    /// as `(row address, order key, stored norm, whether the norm lies in the range)`.
+    /// The rows outside the range come first. The statement orders by the key it
+    /// selects, so the server computes pgvector's value once per row and can scan the
+    /// partition in parallel, as for one `ORDER BY ... LIMIT`. Rows with equal keys need
+    /// no order between them: the read stops only at a lower bound that passes the cut,
+    /// and every row after it has a lower bound at least as large.
+    fn band_sql(&self, band: &Band) -> String {
+        let key = if band.b2 > 0.0 {
+            format!("({} - ${} * nrm)", self.score, 5 + 2 * self.filters.len())
+        } else {
+            self.score.to_owned()
+        };
         format!(
-            "SELECT ctid::text, lb, CASE WHEN {inside} THEN v + {slack} ELSE 'Infinity'::float8 END \
-             FROM (SELECT ctid, v, nrm, \
-             CASE WHEN {inside} THEN v - {slack} ELSE '-Infinity'::float8 END AS lb \
-             FROM (SELECT ctid, nrm, {score} AS v FROM {table} WHERE part = $2{predicates} \
-             OFFSET 0) AS scored ORDER BY lb LIMIT $3) AS banded ORDER BY lb",
-            score = self.score,
-            table = self.vec_table,
-            predicates = self.predicates,
+            "SELECT ctid::text, {key} AS k, nrm, nrm BETWEEN {NORM_MIN:e} AND {NORM_MAX:e} AS inside \
+             FROM {} WHERE part = $2{} ORDER BY inside, k LIMIT $3",
+            self.vec_table, self.predicates
         )
     }
 
@@ -274,7 +283,7 @@ async fn band_rows(
     if k == 0 {
         return Ok(Some(Vec::new()));
     }
-    let sql = statement.band_sql();
+    let sql = statement.band_sql(band);
     let items_sql = format!(
         "SELECT ctid::text, item_data FROM {} WHERE ctid = ANY($1::text[]::tid[])",
         statement.vec_table
@@ -287,15 +296,14 @@ async fn band_rows(
     // the first row.
     let mut matched: HashMap<String, bool> = HashMap::new();
     loop {
-        let query = sqlx::query_as::<_, (String, f64, f64)>(sqlx::AssertSqlSafe(sql.as_str()));
-        let rows = statement
-            .bind(query, limit)
-            .bind(band.b0)
-            .bind(band.b1)
-            .bind(band.b2)
-            .fetch_all(scan.connection())
-            .await
-            .map_err(map_sql)?;
+        let mut query = statement.bind(
+            sqlx::query_as::<_, (String, f64, f64, bool)>(sqlx::AssertSqlSafe(sql.as_str())),
+            limit,
+        );
+        if band.b2 > 0.0 {
+            query = query.bind(band.b2);
+        }
+        let rows = query.fetch_all(scan.connection()).await.map_err(map_sql)?;
         let mut kept = Vec::new();
         // The k smallest upper bounds of the kept rows, ascending.
         let mut upper: Vec<f64> = Vec::with_capacity(k + 1);
@@ -304,7 +312,7 @@ async fn band_rows(
             if let Some(filter) = filter {
                 let rids: Vec<&str> = batch
                     .iter()
-                    .map(|(rid, _, _)| rid.as_str())
+                    .map(|(rid, _, _, _)| rid.as_str())
                     .filter(|rid| !matched.contains_key(*rid))
                     .collect();
                 if !rids.is_empty() {
@@ -320,8 +328,13 @@ async fn band_rows(
                     }
                 }
             }
-            for (rid, lower, upper_bound) in batch {
-                if upper.len() == k && *lower > upper[k - 1] {
+            for (rid, key, nrm, inside) in batch {
+                let (lower, upper_bound) = if *inside {
+                    band.bounds(*key, *nrm)
+                } else {
+                    (f64::NEG_INFINITY, f64::INFINITY)
+                };
+                if upper.len() == k && lower > upper[k - 1] {
                     closed = true;
                     break 'read;
                 }
@@ -336,8 +349,8 @@ async fn band_rows(
                     }
                 }
                 kept.push(rid.clone());
-                let at = upper.partition_point(|u| u <= upper_bound);
-                upper.insert(at, *upper_bound);
+                let at = upper.partition_point(|u| *u <= upper_bound);
+                upper.insert(at, upper_bound);
                 upper.truncate(k);
             }
         }
