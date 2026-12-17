@@ -158,10 +158,12 @@ fn hit(
 /// The hits ordered by their reported scores, most similar first.
 ///
 /// The SQL value and the reported score can order two hits differently by a unit
-/// in the last place. A stable sort keeps the SQL order, and so the base-key tie
-/// break, for equal scores. shortcut: the `top_k` cut still follows the SQL order,
-/// so at a near tie on the cut a different row can be kept than the service keeps;
-/// scoring every candidate in Rust would close it at the cost of the in-server scan.
+/// in the last place. A stable sort keeps the SQL order for equal scores, so tied
+/// hits come in the order of pgvector's values, and the base key orders only hits
+/// whose pgvector values are equal too. shortcut: the `top_k` cut still follows the
+/// SQL order, so an answer can leave out a row that scores better than one it
+/// returns; scoring every candidate in Rust would close it at the cost of the
+/// in-server scan.
 fn output(mut hits: Vec<VectorHit>, function: DistanceFunction) -> VectorSearchOutput {
     hits.sort_by(|a, b| {
         if function.ranks_before(a.score, b.score) {
@@ -382,6 +384,43 @@ impl VectorSearchEngine for PostgresEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pgvector's own values order `a` before `b` under the dot product at 3
+    /// dimensions near `16777216`, where the reported scores order them the other
+    /// way. Equal scores keep the order they came in.
+    #[test]
+    fn output_orders_the_hits_by_the_reported_score() {
+        let hit = |pk: &str, score| VectorHit {
+            item: [("pk".to_owned(), AttributeValue::S(pk.to_owned()))].into(),
+            score,
+        };
+        let order = |hits, function| {
+            output(hits, function)
+                .hits
+                .into_iter()
+                .map(|h| h.item["pk"].clone())
+                .collect::<Vec<_>>()
+        };
+        let pks = |names: &[&str]| -> Vec<_> {
+            names
+                .iter()
+                .map(|n| AttributeValue::S((*n).to_owned()))
+                .collect()
+        };
+        let hits = vec![
+            hit("a", 16_777_216.0),
+            hit("b", 16_777_218.0),
+            hit("c", 16_777_218.0),
+        ];
+        assert_eq!(
+            order(hits.clone(), DistanceFunction::DotProduct),
+            pks(&["b", "c", "a"])
+        );
+        assert_eq!(
+            order(hits, DistanceFunction::Euclidean),
+            pks(&["a", "b", "c"])
+        );
+    }
 
     #[test]
     fn cosine_guards_a_zero_norm_on_either_side() {

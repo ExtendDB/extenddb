@@ -9,11 +9,13 @@
 //! precision, rounded once to `f32`; 8 or more in sixteen `f32` lanes, term `i` in
 //! lane `i % 16`, whose sums are then added in halves, 16 to 8 to 4 to 2 to 1.
 //!
-//! Measured in us-east-1 on 2026-12-16, 898 scores of 1 to 128 dimensions, each
-//! search sent six times. The service does not give one answer in the last place:
-//! between two identical searches 66 to 69 of the 898 scores changed by one unit.
-//! This arithmetic gives the measured score for 690 of the 776 scores that came back
-//! the same all six times, and for every row of issue #1952.
+//! Measured in us-east-1 on 2026-12-16, 898 scores of 1 to 128 dimensions on four
+//! tables, each search sent six times. The service does not give one answer in the
+//! last place: between two identical searches 66 to 69 of the 898 scores changed by
+//! one unit. This arithmetic gives the measured score for 690 of the 776 scores that
+//! came back the same all six times on those tables, and for every row of issue
+//! #1952. On a new table with the same items, some of those scores came back one unit
+//! different.
 
 use extenddb_core::types::DistanceFunction;
 
@@ -41,8 +43,9 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
         DistanceFunction::DotProduct => {
             let dot = sum_of_products(n, |i| (query[i], candidate[i]));
             if dot.is_nan() {
-                // An overflow to both infinities. Not measured; the double-precision
-                // value is a number, so the client gets one.
+                // An overflow to both infinities. Not measured: no vector whose score
+                // can be NaN in the service is sent to it. The double-precision value
+                // is a number, so the client gets one.
                 dot_f64(query, candidate) as f32
             } else {
                 dot
@@ -54,23 +57,26 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 
 /// The cosine distance, in single precision while its norms fit in `f32`.
 ///
-/// Where the `f32` norms overflow, the service answered the true distance at 4
-/// dimensions (measured 2026-12-16: `0` for `[3e19, 0, 0, 0]` against `[1, 0, 0, 0]`,
-/// where single precision gives `1`, and `0.040634498` for `[3.4e38, 1e38, 0, 0]`
-/// against the same query) and `1` at 3 dimensions (`[3e19, 0, 0]` against
-/// `[1, 0, 0]`). Those inputs, and inputs whose norms underflow, are computed in
-/// double precision and rounded, which gives the true distance at every dimension
-/// count.
+/// Where the `f32` norms overflow, the service answered the true distance at 4, 5
+/// and 8 dimensions (measured 2026-12-16 and 2026-12-17: `0` for `[3e19, 0, 0, 0]`
+/// against `[1, 0, 0, 0]`, where single precision gives `1`, and `0.040634498` for
+/// `[3.4e38, 1e38, 0, 0]` against the same query). At 3 dimensions it answered `1`
+/// for `[3e19, 0, 0]` against `[1, 0, 0]`, and at 2 dimensions `1` and `0` to two
+/// identical searches. Those inputs, and inputs whose norms underflow, are computed
+/// in double precision and rounded, which gives the true distance at every
+/// dimension count.
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
     let qq = sum_of_products(n, |i| (query[i], query[i]));
     let cc = sum_of_products(n, |i| (candidate[i], candidate[i]));
     let qc = sum_of_products(n, |i| (query[i], candidate[i]));
     let norms = qq * cc;
-    if norms.is_normal() && qc.is_finite() {
-        // Clamped because the quotient can exceed 1 by a float epsilon when the
-        // vectors are identical, which made an exact self-match report a NEGATIVE
-        // distance. Cosine distance has domain [0, 2].
+    if norms.is_normal() {
+        // Clamped because the quotient can exceed 1 by one unit in the last place
+        // for parallel vectors of different lengths, which would report a NEGATIVE
+        // distance. `[1.6557602, 8.194081, -5.7060366, -8.281055]` against 7 times
+        // itself gives `1.0000001`, and the service answered `0` (measured
+        // 2026-12-17). Cosine distance has domain [0, 2].
         return 1.0 - (qc / norms.sqrt()).clamp(-1.0, 1.0);
     }
     cosine_f64(query, candidate) as f32
@@ -153,9 +159,18 @@ mod tests {
 
     const MAX: f64 = f32::MAX as f64;
 
+    /// `16777216` at position `p` of `N` components, and `1` in the others.
+    const fn big_at<const N: usize>(p: usize) -> [f32; N] {
+        let mut v = [1.0; N];
+        v[p] = 16_777_216.0;
+        v
+    }
+
     /// Scores measured on Amazon DynamoDB in us-east-1. The rows of issue #1952
-    /// (measured 13, 14 and 20 Nov 2026 and again on 2026-12-16), and the bounds at
-    /// the edge of the `f32` range (2026-12-16). `16777217` and
+    /// (measured 13, 14 and 20 Nov 2026 and again on 2026-12-16), rows of each sum
+    /// path and the bounds at the edge of the `f32` range (2026-12-16, each the same
+    /// in six searches), and the cosine overflow at 5 and 8 dimensions and a clamped
+    /// parallel pair (2026-12-17, each the same in two searches). `16777217` and
     /// `1.000000059604644775390625`, as the issue writes them, narrow to `16777216`
     /// and `1` when they are stored.
     const MEASURED: &[(DistanceFunction, &[f32], &[f32], f64)] = &[
@@ -190,34 +205,38 @@ mod tests {
             &[0.1, 16_777_216.0, 1.0],
             0.10000000149011612,
         ),
+        (DotProduct, &[1.0; 8], &big_at::<8>(0), 16_777_222.0),
+        (DotProduct, &[1.0; 16], &big_at::<16>(0), 16_777_230.0),
+        // Sixteen lanes, not eight.
+        (DotProduct, &[1.0; 32], &big_at::<32>(0), 16_777_246.0),
+        // Seven terms take the double-precision sum.
+        (DotProduct, &[1.0; 7], &big_at::<7>(2), 16_777_222.0),
+        // Three terms: a double-precision sum, rounded once.
         (
             DotProduct,
-            &[1.0; 8],
-            &[16_777_216.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-            16_777_222.0,
+            &[0.848_180_7, 0.091_426_01, 0.034_545_07],
+            &[1.471_196, -0.415_586_74, -24.483_309],
+            0.364_067_018_032_074,
         ),
         (
-            DotProduct,
-            &[1.0; 16],
-            &[
-                16_777_216.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-            ],
-            16_777_230.0,
+            Euclidean,
+            &[1.0, 0.0, 0.0],
+            &[0.048_929_024, -0.212_856_44, 19.734_388],
+            19.758_440_017_700_195,
+        ),
+        // The cosine square root and quotient in single precision.
+        (
+            Cosine,
+            &[1.0, 0.0, 0.0],
+            &[-0.504_023_2, 0.413_495_63, 0.149_452_78],
+            1.753_572_106_361_389_2,
+        ),
+        // The quotient is `1.0000001` before the clamp.
+        (
+            Cosine,
+            &[1.655_760_2, 8.194_081, -5.706_036_6, -8.281_055],
+            &[11.590_322, 57.358_57, -39.942_257, -57.967_39],
+            0.0,
         ),
         (
             Euclidean,
@@ -263,6 +282,18 @@ mod tests {
             0.04063449800014496,
         ),
         (Cosine, &[3.4e38, 0.0, 0.0, 0.0], &[1.0, 0.0, 0.0, 0.0], 0.0),
+        (
+            Cosine,
+            &[1.0, 0.0, 0.0, 0.0, 0.0],
+            &[3e19, 0.0, 0.0, 0.0, 0.0],
+            0.0,
+        ),
+        (
+            Cosine,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &[3e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            0.0,
+        ),
     ];
 
     #[test]
@@ -274,6 +305,16 @@ mod tests {
                 "{function:?} {query:?} {candidate:?}"
             );
         }
+    }
+
+    /// Two lanes overflow to `+inf` and `-inf`, and their sum is NaN. The score is
+    /// the double-precision value. Not measured: no vector whose score can be NaN in
+    /// the service is sent to it.
+    #[test]
+    fn a_dot_product_whose_lanes_overflow_both_ways_is_a_number() {
+        let query = [2e19, 2e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let candidate = [2e19, -2e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(score(DotProduct, &query, &candidate).is_finite());
     }
 
     /// The norm is finite for every valid input and zero only for a zero vector:
