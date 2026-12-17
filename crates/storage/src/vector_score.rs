@@ -58,14 +58,14 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 
 /// The cosine distance, in single precision while its norms fit in `f32`.
 ///
-/// Where the `f32` norms overflow, the service answered the true distance at 4, 5
-/// and 8 dimensions (measured 2026-12-16 and 2026-12-17: `0` for `[3e19, 0, 0, 0]`
-/// against `[1, 0, 0, 0]`, where single precision gives `1`, and `0.040634498` for
-/// `[3.4e38, 1e38, 0, 0]` against the same query). At 3 dimensions it answered `1`
-/// for `[3e19, 0, 0]` against `[1, 0, 0]`, and at 2 dimensions `1` and `0` to two
-/// identical searches. Those inputs, and inputs whose norms underflow, are computed
-/// in double precision and rounded, which gives the true distance at every
-/// dimension count.
+/// Where the `f32` norm product overflows and the inner product does not, the
+/// service answered the `f32` result `1 - qc / inf = 1` below 4 dimensions and the
+/// true distance at 4 or more (measured 2026-12-16 and 2026-12-17, `[1, 0, ...]`
+/// against `[3e19, 0, ...]`): `1` at 1 and 3 dimensions, `1` and `0` to two
+/// identical searches at 2, and `0` at 4, 5 and 8. At 4 dimensions,
+/// `[3.4e38, 1e38, 0, 0]` against `[1, 0, 0, 0]` gave the true `0.040634498`. Those
+/// inputs at 4 or more dimensions, and inputs whose norms underflow or whose inner
+/// product overflows, are computed in double precision and rounded.
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
@@ -80,6 +80,9 @@ fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
         // itself gives `1.0000001`, and the service answered `0` (measured
         // 2026-12-17). Cosine distance has domain [0, 2].
         return 1.0 - (qc / norms.sqrt()).clamp(-1.0, 1.0);
+    }
+    if n < 4 && norms.is_infinite() && qc.is_finite() {
+        return 1.0;
     }
     cosine_f64(query, candidate) as f32
 }
@@ -171,12 +174,12 @@ mod tests {
     }
 
     /// Scores measured on Amazon `DynamoDB` in us-east-1. The rows of issue #1952
-    /// (measured 13, 14 and 20 Nov 2026 and again on 2026-12-16), rows of each sum
-    /// path and the bounds at the edge of the `f32` range (2026-12-16, each the same
-    /// in six searches), and the cosine overflow at 5 and 8 dimensions and a clamped
-    /// parallel pair (2026-12-17, each the same in two searches). `16777217` and
-    /// `1.000000059604644775390625`, as the issue writes them, narrow to `16777216`
-    /// and `1` when they are stored.
+    /// (measured 13, 14 and 20 Nov 2026 and again on 2026-12-16) and the rows of each
+    /// sum path (2026-12-16) came back the same in six searches. The bounds at the
+    /// edge of the `f32` range (2026-12-16), the cosine overflow at 1, 3, 5 and 8
+    /// dimensions and a clamped parallel pair (2026-12-17) came back the same in each
+    /// of two to four searches. `16777217` and `1.000000059604644775390625`, as the
+    /// issue writes them, narrow to `16777216` and `1` when they are stored.
     const MEASURED: &[(DistanceFunction, &[f32], &[f32], f64)] = &[
         (
             Cosine,
@@ -278,6 +281,9 @@ mod tests {
             &[-2e19, 0.0, 0.0, 0.0],
             -MAX,
         ),
+        // Below 4 dimensions an overflowed norm product gives `1`.
+        (Cosine, &[1.0], &[3e19], 1.0),
+        (Cosine, &[1.0, 0.0, 0.0], &[3e19, 0.0, 0.0], 1.0),
         (Cosine, &[1.0, 0.0, 0.0, 0.0], &[3e19, 0.0, 0.0, 0.0], 0.0),
         (
             Cosine,

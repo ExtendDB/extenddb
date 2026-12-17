@@ -8,10 +8,11 @@ computes every score in 32-bit arithmetic from those components. Each score
 is a value a 32-bit float holds. Small terms next to a large one are lost
 where 32-bit arithmetic loses them: ``16777216 + 1`` is ``16777216``.
 
-Measured against the live service in us-east-1 on 2026-12-16, each search
-six times with the same scores every time. The table has five vector
-indexes: three over a 3-component attribute (COSINE, EUCLIDEAN and
-DOT_PRODUCT), one DOT_PRODUCT index over 8 components and one over 16.
+Measured against the live service in us-east-1 on 2026-12-16 and
+2026-12-17. Each row came back the same in every search. The table has
+five vector indexes: three over a 3-component attribute (COSINE,
+EUCLIDEAN and DOT_PRODUCT), one DOT_PRODUCT index over 8 components and
+one over 16.
 
 The module skips when the target backend does not support vector indexes,
 unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.
@@ -92,6 +93,9 @@ ROWS = [
     ("dot", "q2", "e3-mix", 0.5820492506027222),
     ("dot", "q2", "e3-precise", 1533874.0),
     ("dot", "q2", "e3-f9", 0.4122088551521301),
+    # The 32-bit norm product is past the range. At 3 components the cosine
+    # distance is the 32-bit result 1 - qc / inf, which is 1.
+    ("cos", "q1", "e3-big", 1.0),
     # The squared difference is past the 32-bit range, and the distance is the
     # largest 32-bit float.
     ("euc", "q1", "e3-big", 3.4028234663852886e38),
