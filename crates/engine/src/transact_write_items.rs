@@ -273,11 +273,9 @@ pub async fn handle_transact_write_items(
             // none of its collections. A table with the same time as the token
             // is kept. The service answers the first send's collections, so a
             // table that had a local secondary index then differs (#2405).
-            if let Some(token_time) = created_at {
-                for p in &prepared {
-                    if p.key_info().creation_date_time > token_time {
-                        all_icm.remove(p.table_name());
-                    }
+            for p in &prepared {
+                if created_after_token(p.key_info().creation_date_time, created_at) {
+                    all_icm.remove(p.table_name());
                 }
             }
             // When none are left, the member is left out, where the first send
@@ -368,6 +366,14 @@ pub async fn handle_transact_write_items(
             ..Default::default()
         },
     })
+}
+
+/// Whether a replay leaves out a table: its catalog row is newer than the
+/// token, so it was deleted and created again since the first send. A table
+/// with the same time as the token is kept, and a token without a time
+/// leaves out no table.
+fn created_after_token(table_created: f64, token_created: Option<f64>) -> bool {
+    token_created.is_some_and(|token| table_created > token)
 }
 
 /// Validate the vector-valued and search-schema attributes of each prepared
@@ -752,4 +758,29 @@ async fn prepare_write_op(
     Err(DynamoDbError::ValidationException(
         "TransactWriteItem must contain exactly one operation".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::created_after_token;
+
+    #[test]
+    fn a_replay_leaves_out_only_a_table_created_after_the_token() {
+        let token = 1_794_436_420.760_211;
+        // (the table's time, the token's time, whether the replay leaves it out)
+        let rows = [
+            (token, Some(token), false),
+            (token + 0.001, Some(token), true),
+            (token - 0.001, Some(token), false),
+            (token, None, false),
+            (0.0, Some(token), false),
+        ];
+        for (table, token, left_out) in rows {
+            assert_eq!(
+                created_after_token(table, token),
+                left_out,
+                "table {table}, token {token:?}"
+            );
+        }
+    }
 }

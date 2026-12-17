@@ -401,6 +401,77 @@ mod idempotency_tests {
 }
 
 #[cfg(test)]
+mod replay_time_tests {
+    use super::check_idempotency_token_in_tx;
+    use crate::sqlite_util::format_timestamp;
+    use extenddb_storage::error::StorageError;
+    use time::OffsetDateTime;
+
+    const ACCOUNT: &str = "000000000000";
+
+    /// An instant of the last second whose epoch seconds differ between the
+    /// two conversions this crate has used, `unix_timestamp_nanos() / 1e9`
+    /// and `timestamp_epoch_seconds`, so a read path that leaves the shared
+    /// function gives the token and the table two values.
+    #[allow(clippy::cast_precision_loss)]
+    fn discriminating_instant() -> String {
+        let now = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        (0..10_000)
+            .map(|n| OffsetDateTime::from_unix_timestamp_nanos(now - n).expect("instant"))
+            .find(|t| {
+                t.unix_timestamp_nanos() as f64 / 1e9
+                    != t.unix_timestamp() as f64 + f64::from(t.nanosecond()) / 1e9
+            })
+            .map(format_timestamp)
+            .expect("an instant where the two conversions differ")
+    }
+
+    /// The token and the table written at one instant read as one time, so
+    /// the engine keeps the table on a replay.
+    #[tokio::test]
+    async fn a_token_and_a_table_of_one_instant_read_as_one_time() {
+        let dir = tempfile::tempdir().expect("dir");
+        let engine =
+            crate::test_engine::file_engine(&dir.path().join("c.sqlite"), 1, 0, ACCOUNT).await;
+        let instant = discriminating_instant();
+        sqlx::query(
+            "INSERT INTO tables (account_id, table_name, key_schema, attribute_definitions, \
+             table_status, creation_date_time, table_arn, table_id) \
+             VALUES (?, 't', '[]', '[]', 'ACTIVE', ?, 'arn', 'tid')",
+        )
+        .bind(ACCOUNT)
+        .bind(&instant)
+        .execute(&engine.pool)
+        .await
+        .expect("table");
+        sqlx::query(
+            "INSERT INTO idempotency_tokens (account_id, token, fingerprint, created_at) \
+             VALUES (?, 'tok', 'fp', ?)",
+        )
+        .bind(ACCOUNT)
+        .bind(&instant)
+        .execute(&engine.pool)
+        .await
+        .expect("token");
+
+        let table = engine
+            .fetch_table_key_info(ACCOUNT, "t")
+            .await
+            .expect("key info")
+            .creation_date_time;
+        let mut tx = engine.pool.begin().await.expect("tx");
+        let replay = check_idempotency_token_in_tx(&mut tx, ACCOUNT, "tok", "fp").await;
+        let Err(StorageError::IdempotentReplay {
+            created_at: Some(token),
+        }) = replay
+        else {
+            panic!("expected a replay with a time, got {replay:?}");
+        };
+        assert_eq!(table.to_bits(), token.to_bits(), "{instant}");
+    }
+}
+
+#[cfg(test)]
 mod stream_clock_tests {
     //! The stored `created_at` and the record's own `ApproximateCreationDateTime`
     //! come from one clock read on the engine write path.

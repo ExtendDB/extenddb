@@ -4133,6 +4133,13 @@ pub(crate) enum CommitOutcome {
     RerunBody(String),
 }
 
+/// The `created_at` of a token document, read as `TableKeyInfo::creation_date_time`
+/// is read (`table_engine.rs`): epoch milliseconds, as seconds.
+fn token_created_at(doc: &Document) -> Option<f64> {
+    let created_at = doc.get_datetime("created_at").ok()?;
+    Some(crate::backup_catalog::datetime_epoch_secs(*created_at))
+}
+
 /// Detect a duplicate-key error (E11000, code 11000).
 ///
 /// The driver reports it in two forms: `insert_one` returns it as a write
@@ -4142,13 +4149,6 @@ pub(crate) enum CommitOutcome {
 /// `ConditionalCheckFailedException` rather than a 500. At unconditional
 /// upsert sites it means another put created the item first, and the put
 /// is retried so that it replaces that item.
-/// The `created_at` of a token document, read as `TableKeyInfo::creation_date_time`
-/// is read (`table_engine.rs`): epoch milliseconds, as seconds.
-fn token_created_at(doc: &Document) -> Option<f64> {
-    let created_at = doc.get_datetime("created_at").ok()?;
-    Some(crate::backup_catalog::datetime_epoch_secs(*created_at))
-}
-
 pub(crate) fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
     matches!(*e.kind, mongodb::error::ErrorKind::Command(ref c) if c.code == 11000)
         || matches!(

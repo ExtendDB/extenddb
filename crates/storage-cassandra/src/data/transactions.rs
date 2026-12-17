@@ -1230,7 +1230,6 @@ fn eval_condition(
     Ok(())
 }
 
-/// Extract `account_id` from a `TransactWriteOp`.
 /// The `created_at` of a token row, read as `TableKeyInfo::creation_date_time`
 /// is read (`ddl.rs`): epoch milliseconds, as seconds. `None` when the column
 /// is null.
@@ -1239,6 +1238,7 @@ fn token_created_at(row: &cdrs_tokio::types::rows::Row) -> Option<f64> {
     millis.map(crate::cassandra_util::millis_to_seconds_f64)
 }
 
+/// Extract `account_id` from a `TransactWriteOp`.
 fn transact_write_op_account_id<'a>(op: &'a TransactWriteOp<'_>) -> &'a str {
     match op {
         TransactWriteOp::Put { key_info, .. }
