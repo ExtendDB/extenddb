@@ -41,7 +41,6 @@ use std::borrow::Cow;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::partiql::params::check_parameter_types;
 use extenddb_core::serde_helpers::check_types;
 use extenddb_core::types::{
     EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_padded_base64,
@@ -404,8 +403,9 @@ fn read_fault(fault: &DynamoDbError) -> bool {
 /// The first fault of the service's second read of `values`, the values of a
 /// batch body over its total count, in request order, or `None`. A `B` text
 /// or `BS` member that decodes with its padding, or that [`service_reads`],
-/// passes, and any other gets the decoder's refusal: the length text when its
-/// length is not a multiple of 4. A payload of the wrong JSON type gets its
+/// passes, and any other gets the refusal of [`decode_padded_base64`]: the
+/// length text for `YQ`, `Buffer is too short for base64 encoding` for one
+/// byte and no message for `==`. A payload of the wrong JSON type gets its
 /// text, as [`check_types`] words it. Measured 2026-12-17, each body twice
 /// (the rows of `TestBatchTotalCountOrder`).
 pub(crate) fn reread_fault<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
@@ -447,7 +447,7 @@ fn service_reads(text: &str) -> bool {
 /// not decode with its padding, unless a fault of the wrong JSON type comes
 /// first, which the deserializer reports. The service reads the items and
 /// keys in request order, inside a value too, as it reads `PartiQL` parameters
-/// in its first pass, so [`check_parameter_types`] reads them. Measured
+/// in its first pass, so [`check_types`] reads them. Measured
 /// 2026-12-02 and 2026-12-03, each body twice, on a table that does not
 /// exist: `{"S": 1}` ahead of `{"B": "YQ"}` answers `NUMBER_VALUE cannot be
 /// converted to String`, in an item, an `M` and an `L`, and so does
@@ -458,7 +458,7 @@ fn service_reads(text: &str) -> bool {
 pub(crate) fn padding_refusal<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
     values
         .into_iter()
-        .find_map(|value| check_parameter_types(std::slice::from_ref(value)).err())
+        .find_map(|value| check_types(value, decode_padded_base64).err())
         .filter(|text| is_base64_refusal(text))
 }
 
