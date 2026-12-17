@@ -128,7 +128,7 @@ fn map_search_error(e: sqlx::Error, index_name: &str) -> StorageError {
 
 /// One hit: the stored item with its vector attribute, and its score.
 ///
-/// The score is computed from the returned embedding by the scorer the SQLite
+/// The score is computed from the returned embedding by the scorer the `SQLite`
 /// backend uses, in the single-precision arithmetic of the service, rather than
 /// taken from the SQL value. pgvector 0.8.7 returns cosine and Euclidean results that
 /// differ from the service's in the last places, and an infinity where the service

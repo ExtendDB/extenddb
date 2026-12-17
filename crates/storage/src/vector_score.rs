@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `Score` of one `SearchVectors` hit, in the arithmetic Amazon DynamoDB uses.
+//! The `Score` of one `SearchVectors` hit, in the arithmetic Amazon `DynamoDB` uses.
 //!
 //! The service computes each score in single precision from the stored `f32`
 //! components and answers the `f32` result. A sum of products here adds its terms
@@ -31,6 +31,7 @@ use extenddb_core::types::DistanceFunction;
 /// product). Without the bound the score is an infinity, which `serde_json` renders as
 /// `null` on a 200 response.
 #[must_use]
+#[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f64 {
     let n = query.len().min(candidate.len());
     let score = match function {
@@ -65,6 +66,7 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 /// identical searches. Those inputs, and inputs whose norms underflow, are computed
 /// in double precision and rounded, which gives the true distance at every
 /// dimension count.
+#[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
     let qq = sum_of_products(n, |i| (query[i], query[i]));
@@ -102,6 +104,7 @@ fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
 ///
 /// With 16777216 and seven `1`s the sum is `16777222`, where a serial `f32` sum
 /// gives `16777216` and the exact sum is `16777223` (issue #1952).
+#[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn sum_of_products(n: usize, term: impl Fn(usize) -> (f32, f32)) -> f32 {
     if n < 8 {
         return (0..n)
@@ -153,6 +156,7 @@ fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp, clippy::unreadable_literal)] // exact answers, as the service writes them
 mod tests {
     use super::*;
     use extenddb_core::types::DistanceFunction::{Cosine, DotProduct, Euclidean};
@@ -166,7 +170,7 @@ mod tests {
         v
     }
 
-    /// Scores measured on Amazon DynamoDB in us-east-1. The rows of issue #1952
+    /// Scores measured on Amazon `DynamoDB` in us-east-1. The rows of issue #1952
     /// (measured 13, 14 and 20 Nov 2026 and again on 2026-12-16), rows of each sum
     /// path and the bounds at the edge of the `f32` range (2026-12-16, each the same
     /// in six searches), and the cosine overflow at 5 and 8 dimensions and a clamped
