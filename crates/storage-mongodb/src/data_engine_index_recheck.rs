@@ -575,14 +575,20 @@ mod indexable_tests {
             AttributeValue::N("1".to_owned()),
             AttributeValue::B(vec![1]),
         ] {
-            assert!(indexable(&with_gk(value.clone()), &schema, none), "{value:?}");
+            assert!(
+                indexable(&with_gk(value.clone()), &schema, none),
+                "{value:?}"
+            );
         }
         for value in [
             AttributeValue::S(String::new()),
             AttributeValue::B(Vec::new()),
             AttributeValue::Bool(true),
         ] {
-            assert!(!indexable(&with_gk(value.clone()), &schema, none), "{value:?}");
+            assert!(
+                !indexable(&with_gk(value.clone()), &schema, none),
+                "{value:?}"
+            );
         }
         let pk_only = Item::from([("pk".to_owned(), AttributeValue::S("p".to_owned()))]);
         assert!(!indexable(&pk_only, &schema, none));
