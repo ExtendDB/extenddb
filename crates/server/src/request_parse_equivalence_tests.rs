@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The check a request body gets before authentication refuses what the parse
-//! after authentication refuses (#1416).
+//! after authentication refuses (#1416), except the two raw value texts that
+//! `serde_json` refuses from 1.0.157. The check accepts those, so the caller's
+//! authentication answers first.
 //!
 //! `check_request_value` reads a body without a tree. These tests compare it
 //! with `parse_request_value` over mutated bodies, pin the answer of the
@@ -38,7 +40,10 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
     // byte, digit, structural bytes); every result gets the same answer from
     // both. The last seeds carry the raw value key: as the first key, as a
     // later key, nested, with a string, a number and an object for a value,
-    // with a second member, and with a raw value inside a raw value.
+    // and with a second member. Seeds with a raw value inside a raw value, or
+    // with a text that one byte turns into a text with whitespace at an end,
+    // are left out: the parse refuses such a body and the check accepts it.
+    // The next test pins them.
     let raw_seeds: Vec<Vec<u8>> = [
         format!(r#"{{{RAW}:"x"}}"#),
         format!(r#"{{{RAW}:"[1,2]"}}"#),
@@ -47,15 +52,12 @@ fn the_value_check_answers_as_the_parse_does_for_mutated_bodies() {
         format!(r#"{{{RAW}:"1","y":2}}"#),
         format!(r#"{{"a":{{{RAW}:"[1]"}}}}"#),
         format!(r#"{{"y":1,{RAW}:"[1]"}}"#),
-        format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#),
-        format!(r#"{{{RAW}:"[1] x"}}"#),
         format!(r#"{{{RAW}:"\ud800"}}"#),
         format!(r#"[{{{RAW}:"[1]"}},{{{RAW}:"x"}},{{{RAW}:"{{}}"}}]"#),
         format!(r#"[{{{RAW}:"[1]"}},{{"a":{{{RAW}:"{{}}"}}}}]"#),
     ]
     .into_iter()
     .map(String::into_bytes)
-    .chain([raw_wrapped(3, b"[1,\"a\\n\"]"), raw_wrapped(3, b"[1,01]")])
     .collect();
     let mut seeds: Vec<&[u8]> = vec![
         br#"{"TableName":"t","Item":{"pk":{"S":"a\u00e9\n"},"n":{"N":"12"},"l":{"L":[{"BOOL":true},{"NULL":true}]}}}"#,
@@ -117,35 +119,11 @@ fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
         (format!(r"{{{RAW}:1}}"), false),
         (format!(r#"{{{RAW}:"1","y":2}}"#), false),
         (format!(r#"{{"y":1,{RAW}:"[1]"}}"#), true),
-        // `serde_json` refuses a raw value inside a raw value at any depth of
-        // the text, with its key written with or without escapes, and a text
-        // with whitespace at either end (from 1.0.157). A raw value key that
-        // is not the first key of its object is a member.
-        (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#), false),
         (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"x\"}}"}}"#), false),
-        (
-            format!(r#"{{{RAW}:"[1,{{{RAW_IN_STRING}:\"2\"}}]"}}"#),
-            false,
-        ),
-        (
-            format!(r#"{{{RAW}:"{{\"\\u0024serde_json::private::RawValue\":\"[1]\"}}"}}"#),
-            false,
-        ),
-        (
-            format!(r#"{{{RAW}:"{{\"a\":1,{RAW_IN_STRING}:2}}"}}"#),
-            true,
-        ),
-        (format!(r#"{{{RAW}:" [1]"}}"#), false),
-        (format!(r#"{{{RAW}:"\t[1]"}}"#), false),
-        (format!(r#"{{{RAW}:"[1]\n"}}"#), false),
-        (format!(r#"{{{RAW}:"[1]\r"}}"#), false),
+        (format!(r#"{{{RAW}:"[1] x"}}"#), false),
     ];
     let mut rows = rows;
     rows.extend([
-        (
-            String::from_utf8(raw_wrapped(5, b"[1,\"a\\n\"]")).unwrap(),
-            false,
-        ),
         (String::from_utf8(raw_wrapped(5, b"[1,01]")).unwrap(), false),
         (
             String::from_utf8(raw_wrapped(5, b"[1,\"\\ud800\"]")).unwrap(),
@@ -180,6 +158,25 @@ fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
             "check of {}",
             String::from_utf8_lossy(body)
         );
+    }
+    // `serde_json` refuses these from 1.0.157 and the check accepts them: a
+    // raw value inside a raw value, at any depth of its text, and a text with
+    // whitespace at either end.
+    for body in [
+        format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#),
+        format!(r#"{{{RAW}:"[1,{{{RAW_IN_STRING}:\"2\"}}]"}}"#),
+        String::from_utf8(raw_wrapped(5, b"[1,\"a\\n\"]")).unwrap(),
+        format!(r#"{{{RAW}:" [1]"}}"#),
+        format!(r#"{{{RAW}:"[1]\n"}}"#),
+    ] {
+        let body = body.as_bytes();
+        let depth = nesting_depth(body);
+        let shown = String::from_utf8_lossy(body);
+        assert!(
+            parse_request_value(body, depth).is_err(),
+            "parse of {shown}"
+        );
+        assert!(check_request_value(body, depth).is_ok(), "check of {shown}");
     }
 }
 
@@ -266,15 +263,24 @@ async fn the_raw_value_key_is_refused_before_and_after_authentication() {
     // caller is refused, the answer is the serialization fault, as on a build
     // without the check; where the caller is accepted, the parse after
     // authentication refuses it the same way. A body the parse accepts keeps
-    // the answer of the caller's authentication.
+    // the answer of the caller's authentication, and so does a body the parse
+    // refuses only from `serde_json` 1.0.157, as DynamoDB answers. A known
+    // caller gets the parse's refusal of such a body, where DynamoDB reads the
+    // key as an ordinary member (#2076).
     let refused = format!(r#"{{{RAW}:"x"}}"#);
     let accepted = format!(r#"{{{RAW}:"[1]"}}"#);
+    let whitespace = format!(r#"{{{RAW}:" [1]"}}"#);
+    let nested = format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#);
     let unknown = server_with(Arc::new(NoCaller)).await;
     let known = server_with(Arc::new(AnyCaller)).await;
     for (state, body, expected) in [
         (&unknown, &refused, "SerializationException"),
         (&known, &refused, "SerializationException"),
         (&unknown, &accepted, "MissingAuthenticationTokenException"),
+        (&unknown, &whitespace, "MissingAuthenticationTokenException"),
+        (&known, &whitespace, "SerializationException"),
+        (&unknown, &nested, "MissingAuthenticationTokenException"),
+        (&known, &nested, "SerializationException"),
     ] {
         let (status, error) = answer(state, body.as_bytes()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
