@@ -125,7 +125,7 @@ impl MongoEngine {
     /// `GlobalSecondaryIndexUpdates.Update.WarmThroughput`, merged over what
     /// is stored. Each merge is a conditional write on the value it read,
     /// retried when another request wrote first (see
-    /// `merge_warm_throughput`). The engine has already validated the values
+    /// `merge_field`). The engine has already validated the values
     /// against the current ones.
     pub(crate) async fn store_warm_throughput_updates(
         &self,
