@@ -185,7 +185,7 @@ fn projected_total_counts_kept_indexes_and_created_ones() {
 /// A table's vector indexes, and a created one, count in the budget: an
 /// `INCLUDE` index of 19 names adds 20, a created `KEYS_ONLY` index adds its
 /// vector attribute and a created `ALL` index adds nothing (measured
-/// 2026-12-17 for the first two).
+/// 2026-12-17).
 #[test]
 fn projected_total_counts_the_vector_indexes() {
     let vector = |name: &str, projection: serde_json::Value| {
