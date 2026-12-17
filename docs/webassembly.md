@@ -99,10 +99,11 @@ to crates.io.
       request (see "What it refuses"). The server adds the index and builds it
       after it has answered, so from then on its table has an index that this
       build's does not. Its `DescribeTable` and `UpdateTable` answers list the
-      index with `IndexStatus` `CREATING` for at least 1 s (the default of the
-      `vector_index_min_creating_ms` setting) and while it is built; until then
-      it answers `DeleteTable` with `ResourceInUseException` "Cannot delete
-      table while indexes are being created, updated, or deleted."; and, as for
+      index with `IndexStatus` `CREATING` for at least 1 s and while it is
+      built; until then
+      it answers `DeleteTable` with `ResourceInUseException` "Attempt to change
+      a resource which is still in use: Cannot delete table while indexes are
+      being created, updated, or deleted."; and, as for
       any table with a vector index, it answers an `UpdateTable` that switches
       the table to provisioned billing with `ValidationException` "One or more
       parameter values were invalid: Vector indexes are only supported for
@@ -380,8 +381,9 @@ someone edits it.
 | **GetRecords iterator** | `GetRecords` with no `ShardIterator`, a `ShardIterator` that is not a string, or a body that is not an object | `ValidationException` "Invalid ShardIterator" | `SerializationException` from the body parse: "missing field `ShardIterator`", "invalid type: integer `5`, expected a string", "invalid length 0, expected struct GetRecordsInput with 2 elements" and the like |
 | | an iterator that does not decode, beside a member the handler cannot read (`"Limit":"5"`) | `ValidationException` "Invalid ShardIterator" | `SerializationException` `invalid type: string "5", expected i64` |
 | | any other iterator that does not decode, the empty string included | `ValidationException` "Invalid ShardIterator" | the same answer |
-| | an iterator from before iterators carried their stream ARN | `ExpiredIteratorException` "Shard iterator has expired" | the same answer |
+| | an iterator from before iterators carried their stream ARN | `ExpiredIteratorException` "Shard iterator has expired" when it carries no stream ARN or a stream ARN in the server's partition, service and region and the caller's account, and `ValidationException` "Invalid ShardIterator" for any other stream ARN | `ExpiredIteratorException` "Shard iterator has expired", whatever stream ARN it carries: this build has no account or Region scope |
 | **GetRecords iterator scope** | an iterator whose ARN field is not a stream ARN in the server's partition, service and region and the caller's account (a table, index or backup ARN, `not-an-arn`, a stream ARN in another region) | `ValidationException` "Invalid ShardIterator" | the handler's answer: `ExpiredIteratorException` "Shard iterator has expired" when the iterator's timestamp is more than 15 minutes old; otherwise, for a stream ARN, the records of the stream with that table name and label in the caller's account (this build issues such an iterator for a respelled `StreamArn`; see **StreamArn scope**), or `ResourceNotFoundException` "Requested resource not found: Stream does not exist" when that stream or its shard does not exist, and for any other value `ValidationException` "Invalid StreamArn" |
+| | an iterator whose first segment is a well-formed stream ARN of another account (`<ARN>\|1`, a third segment that does not decode, four segments) | `AccessDeniedException` "Access is denied", or the resource-policy denial for an account the catalog holds, before the rest of the iterator is read | the handler's answer: `ValidationException` "Invalid ShardIterator" for an iterator that does not decode, and for one that decodes the answer of the row above |
 | **throttling** | reads and writes past a table's provisioned throughput, when `throttling_enabled` is on (it is off by default) | `ProvisionedThroughputExceededException` | the request: it never throttles |
 
 ## Building it

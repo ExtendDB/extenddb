@@ -163,6 +163,14 @@ pub(crate) async fn handle_update_item_with(
     // 2026-12-14 for the nesting).
     extenddb_core::validation::number::operations::update_item_values(&input)?;
 
+    // Values over the size limit come next, ahead of an empty
+    // ConditionExpression (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
+
     // An empty ConditionExpression comes next, with the single-item prefix.
     // PutItem and DeleteItem leave it to `resolve_condition`.
     crate::expression_helpers::empty::refuse_empty_expression(
@@ -246,6 +254,8 @@ pub(crate) async fn handle_update_item_with(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
     // Vector and search-schema attributes are deliberately NOT validated here.
     // Their validity is a property of the stored value, and the stored value
@@ -355,7 +365,13 @@ pub(crate) async fn handle_update_item_with(
     // Index capacity follows the old-to-new transition, so removing a sparse
     // index key charges the deleted projection and changing an index key charges
     // both the old deletion and new insertion. Metadata comes from cached
-    // `TableKeyInfo`; no describe-table round-trip is needed.
+    // `TableKeyInfo`; the catalog is read only for the phase of a vector index.
+    let allocating = crate::index_helpers::allocating_vector_indexes(
+        ctx,
+        &key_info,
+        input.return_consumed_capacity,
+    )
+    .await;
     let consumed_capacity = capacity_helpers::write_capacity_indexed(
         input.return_consumed_capacity,
         &input.table_name,
@@ -364,6 +380,7 @@ pub(crate) async fn handle_update_item_with(
         new_item.as_ref(),
         false,
         &key_info,
+        &allocating,
     );
 
     // Select the appropriate return value.
@@ -441,9 +458,11 @@ fn validate_no_key_updates(
 ///
 /// `UPDATED_OLD` and `UPDATED_NEW` return only the attributes that were
 /// modified by the update expression. The top-level attribute name is
-/// extracted from each action's path (resolving `#name` references).
+/// extracted from each action's path (resolving `#name` references). The
+/// elements of one list that several clauses touch come back as one list in
+/// index order, as `DynamoDB` answers.
 fn filter_to_updated_attrs(item: &Item, actions: &[UpdateAction], maps: &ExpressionMaps) -> Item {
-    let mut result = Item::new();
+    let mut result = std::collections::BTreeMap::new();
     for action in actions {
         let path = match action {
             UpdateAction::Set { path, .. }
@@ -469,7 +488,7 @@ fn filter_to_updated_attrs(item: &Item, actions: &[UpdateAction], maps: &Express
         // Top-level path (len == 1): return the whole attribute
         if path.len() == 1 {
             if let Some(val) = item.get(&top_name) {
-                result.insert(top_name, val.clone());
+                result.insert(top_name, Touched::Value(val.clone()));
             }
             continue;
         }
@@ -479,22 +498,21 @@ fn filter_to_updated_attrs(item: &Item, actions: &[UpdateAction], maps: &Express
             continue;
         };
         if let Some(leaf) = resolve_path_value(top_val, &path[1..], maps) {
-            let wrapped = wrap_leaf_in_path(&path[1..], &leaf, maps);
-            // Merge into existing top-level entry if multiple subpaths target
-            // the same attribute (e.g., SET a.b = :x, a.c = :y).
-            if let Some(existing) = result.get(&top_name) {
-                if let Some(merged) = merge_maps(existing, &wrapped) {
-                    result.insert(top_name, merged);
-                } else {
-                    result.insert(top_name, wrapped);
-                }
-            } else {
-                result.insert(top_name, wrapped);
-            }
+            result
+                .entry(top_name)
+                .or_insert_with(Touched::empty)
+                .insert(&path[1..], leaf, maps);
         }
     }
     result
+        .into_iter()
+        .map(|(k, v)| (k, v.into_value()))
+        .collect()
 }
+
+#[path = "update_item_touched.rs"]
+mod touched;
+use touched::Touched;
 
 /// Resolve a value at a nested path within an `AttributeValue`.
 fn resolve_path_value(
@@ -517,52 +535,6 @@ fn resolve_path_value(
         (PathElement::Index(idx), AttributeValue::L(list)) => list
             .get(*idx)
             .and_then(|v| resolve_path_value(v, &path[1..], maps)),
-        _ => None,
-    }
-}
-
-/// Wrap a leaf value in the path structure (building from inside out).
-fn wrap_leaf_in_path(
-    path: &[PathElement],
-    leaf: &AttributeValue,
-    maps: &ExpressionMaps,
-) -> AttributeValue {
-    if path.is_empty() {
-        return leaf.clone();
-    }
-    let inner = wrap_leaf_in_path(&path[1..], leaf, maps);
-    match &path[0] {
-        PathElement::Attribute(name) => {
-            let resolved = name
-                .strip_prefix('#')
-                .and_then(|r| maps.names.get(r).map(String::as_str))
-                .unwrap_or(name.as_str());
-            let mut map = std::collections::BTreeMap::new();
-            map.insert(resolved.to_owned(), inner);
-            AttributeValue::M(map)
-        }
-        PathElement::Index(_) => AttributeValue::L(vec![inner]),
-    }
-}
-
-/// Recursively merge two Map `AttributeValues`. Returns None if either isn't a Map.
-fn merge_maps(a: &AttributeValue, b: &AttributeValue) -> Option<AttributeValue> {
-    match (a, b) {
-        (AttributeValue::M(ma), AttributeValue::M(mb)) => {
-            let mut merged = ma.clone();
-            for (k, v) in mb {
-                if let Some(existing) = merged.get(k) {
-                    if let Some(deep) = merge_maps(existing, v) {
-                        merged.insert(k.clone(), deep);
-                    } else {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                } else {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-            Some(AttributeValue::M(merged))
-        }
         _ => None,
     }
 }

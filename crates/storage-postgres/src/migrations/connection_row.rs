@@ -42,12 +42,19 @@ pub(super) async fn connection_row(
             .map_err(|e| sql_error("read data_database_connection_string", &e))?;
     let value = |key: &str| rows.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
     let row = value(DATA_CONNECTION_SETTING);
-    match value(KEY_RING_SETTING) {
-        None => Ok(row.map(|r| Zeroizing::new(r.to_owned()))),
-        Some(ring) => open_connection_row(&target.data_key, row, ring, value(CATALOG_ID_SETTING))
-            .map(Some)
-            .map_err(MigrationError::Refused),
+    let opened = match value(KEY_RING_SETTING) {
+        None => row.map(|r| Zeroizing::new(r.to_owned())),
+        Some(ring) => Some(
+            open_connection_row(&target.data_key, row, ring, value(CATALOG_ID_SETTING))
+                .map_err(MigrationError::Refused)?,
+        ),
+    };
+    // Every command that reads the row back to connect with it reads it
+    // here; the driver's own warning about these parameters is not logged.
+    if let Some(conn) = &opened {
+        crate::unread_parameters::warn_once(conn, crate::unread_parameters::STORED_DATA);
     }
+    Ok(opened)
 }
 
 /// [`connection_row`] for a catalog with the key ring `ring`.

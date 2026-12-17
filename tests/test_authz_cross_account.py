@@ -426,6 +426,40 @@ def test_respelled_stream_arn_in_another_account(env, table, policy, known):
 
 @pytest.mark.parametrize("known", [True, False], ids=["account-exists", "no-such-account"])
 @pytest.mark.parametrize("policy", [NO_POLICY, ALLOW_ALL], ids=["no-policy", "admin"])
+def test_getrecords_iterator_with_a_stream_arn_of_another_account(env, table, policy, known):
+    """A GetRecords iterator whose first segment is a stream ARN in another
+    account gets the answer that GetShardIterator gives for that StreamArn,
+    before the rest of the iterator is read. In an account that does not
+    exist that is "Access is denied" (measured 2026-12-16 and 2026-12-17).
+    In one that exists the canonical spelling gets the resource-policy denial,
+    and another partition, service or region gets "Invalid ShardIterator",
+    where GetShardIterator answers "Invalid StreamArn". The service's answers
+    in an account that exists need a second account and are not measured."""
+    streams = _principal(env, policy)["dynamodbstreams"]
+    account = env["known"] if known else env["unknown"]
+
+    def read(arn: str) -> tuple[str, str]:
+        return _error(lambda: streams.get_records(ShardIterator=f"{arn}|1|garbage"))
+
+    respelled = _respelled_stream_arns(env, account, table)
+    for label in ("aws-cn", "DYNAMODB", "other-region"):
+        expected = ("ValidationException", "Invalid ShardIterator") if known else ACCESS_IS_DENIED
+        assert read(respelled[label]) == expected, (label, respelled[label])
+    arn = _stream_arn(env, account, table)
+    code, msg = read(arn)
+    if not known:
+        assert (code, msg) == ACCESS_IS_DENIED, msg
+        return
+    assert code == "AccessDeniedException", msg
+    assert msg.startswith(f"User: arn:aws:iam::{env['caller']}:user/"), msg
+    assert msg.endswith(
+        f" is not authorized to perform: dynamodb:GetRecords on resource: {arn} "
+        "because no resource-based policy allows the dynamodb:GetRecords action"
+    ), msg
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["account-exists", "no-such-account"])
+@pytest.mark.parametrize("policy", [NO_POLICY, ALLOW_ALL], ids=["no-policy", "admin"])
 def test_stream_arn_in_another_account_in_a_tag_operation(env, table, policy, known):
     """A stream ARN in another account in the ResourceArn of ListTagsOfResource,
     TagResource and UntagResource, canonical or with another partition, service

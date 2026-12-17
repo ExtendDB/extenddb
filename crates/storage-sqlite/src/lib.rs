@@ -174,6 +174,10 @@ mod data;
 mod delete_table;
 #[cfg(test)]
 mod deleting_window_data_tests;
+#[cfg(feature = "test-hooks")]
+mod describe_pause;
+#[cfg(test)]
+mod describe_status_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod dev_bootstrap_tests;
 // wasm32 calls only `prepare`, which sets no mode there; the module compiles
@@ -182,6 +186,8 @@ mod file_mode;
 // `ServerRuntimeHooks`: the server's background workers, not run on wasm32.
 #[cfg(not(target_arch = "wasm32"))]
 mod hooks;
+#[cfg(test)]
+mod login_attempts_tests;
 mod management_store;
 mod metadata;
 pub mod migrations;
@@ -226,6 +232,8 @@ mod stream_shard_rows;
 mod stream_tests;
 mod table_engine;
 mod table_helpers;
+#[cfg(test)]
+mod test_engine;
 mod update_table;
 mod vector_bench;
 #[cfg(all(test, feature = "search-inequality-filters"))]

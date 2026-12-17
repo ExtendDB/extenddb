@@ -127,18 +127,20 @@ def delete_table(name: str) -> None:
         return
 
 
-def post_vector_table(name: str, create_body: dict) -> requests.Response:
-    """Send CreateTable for a table with vector indexes; return its 200 answer.
+def post_vector_table(
+    name: str, create_body: dict, operation: str = "CreateTable"
+) -> requests.Response:
+    """Send CreateTable (or ``operation``) with vector indexes; return its 200 answer.
 
     Skips when the backend refuses vector indexes, unless
     ``EXTENDDB_EXPECT_VECTORS=1``.
     """
-    resp = signed_post("CreateTable", {"TableName": name, **create_body})
+    resp = signed_post(operation, {"TableName": name, **create_body})
     if resp.status_code == 400 and message(resp) == INDEX_NOT_SUPPORTED:
         if expect_vectors() is True:
             pytest.fail("EXTENDDB_EXPECT_VECTORS=1 but the backend refuses vector indexes")
         pytest.skip("target backend does not support vector indexes")
-    assert resp.status_code == 200, f"CreateTable failed: {resp.text}"
+    assert resp.status_code == 200, f"{operation} failed: {resp.text}"
     return resp
 
 
@@ -169,12 +171,21 @@ def create_vector_table(name: str, create_body: dict) -> None:
         raise
 
 
-def _settings_api() -> tuple[str, tuple[str, str]] | None:
+def _settings_api(key: str = SETTING) -> tuple[str, tuple[str, str]] | None:
     password = os.environ.get("EXTENDDB_ADMIN_PASSWORD", "").strip()
     if not ENDPOINT_VAR or not password:
         return None
     user = os.environ.get("EXTENDDB_ADMIN_USER", "").strip() or "admin"
-    return f"{ENDPOINT_VAR.rstrip('/')}/management/settings/{SETTING}", (user, password)
+    return f"{ENDPOINT_VAR.rstrip('/')}/management/settings/{key}", (user, password)
+
+
+def put_setting(key: str, value: str) -> None:
+    """Write the ExtendDB setting ``key`` through the management API."""
+    api = _settings_api(key)
+    assert api is not None, f"setting {key} needs EXTENDDB_ADMIN_PASSWORD"
+    url, auth = api
+    resp = requests.put(url, json={"value": value}, auth=auth, timeout=30, verify=False)
+    assert resp.status_code == 200, f"PUT {url}: {resp.status_code} {resp.text}"
 
 
 def expected_grammar() -> str | None:

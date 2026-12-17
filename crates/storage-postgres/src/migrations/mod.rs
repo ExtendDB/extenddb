@@ -231,6 +231,33 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "7b608fee64fc6c8d065d418f858287ba45e1cbc42748238974592fcae215893d",
+        fingerprint: Some("0013_escape_control_chars/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Data,
+        checksum: "7b608fee64fc6c8d065d418f858287ba45e1cbc42748238974592fcae215893d",
+        fingerprint: Some("0013_escape_control_chars/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "12965f0eee05fa5e0e4b86446425ad57c61265efc666a982ccae62d6ddd76a1c",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
@@ -377,6 +404,19 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
                 ),
             ],
         },
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the PostgreSQL store reads the creation time of a user or role to the microsecond, \
+             as it stores it, so no aws:userid changes",
+        ),
+        MigrationId::TableClassUpdates => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations",
+                "0015_table_class_updates.sql"
+            )],
+        },
     }
 }
 
@@ -406,7 +446,9 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::AccountMetrics
         | MigrationId::AttributeNameEscape
         | MigrationId::UniqueAccessKeyIds
-        | MigrationId::EscapeControlChars => RunsIn::Transaction,
+        | MigrationId::EscapeControlChars
+        | MigrationId::PrincipalCreationSeconds
+        | MigrationId::TableClassUpdates => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
 }
