@@ -313,7 +313,7 @@ fn read_fault<'de, T: Deserialize<'de>>(
 
 /// The `SerializationException` of [`check_types`] for the attribute value
 /// `value`, or `None`. It decodes a `B` text or `BS` member with its `=`
-/// padding, as for a PartiQL parameter: the service refuses `YQ` and `YQ=`
+/// padding, as for a `PartiQL` parameter: the service refuses `YQ` and `YQ=`
 /// in this form (measured 2026-12-17). It finds a payload of the wrong JSON
 /// type anywhere in `value`, the first in the order of the body. It reads a
 /// null `value`, a null value of an `M` and a null item of an `L` as no
