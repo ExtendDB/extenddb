@@ -157,6 +157,8 @@ pub async fn handle_delete_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
     // A condition path into a key attribute comes after the key checks
     // (measured 2026-12-12) and before a value of 32 wrappers (measured
     // 2026-12-14).

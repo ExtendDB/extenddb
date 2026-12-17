@@ -200,6 +200,8 @@ pub async fn handle_put_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
     // A condition path into a key attribute comes after the vector and
     // search schema checks and the item's index key checks, which the storage
