@@ -4,6 +4,7 @@
 //! Unit tests for the `UpdateTable` request checks.
 
 use super::*;
+use extenddb_core::validation::index_budget::projected_after_index_updates;
 use extenddb_storage::error::StorageError;
 
 /// Enabling a stream without a view type is refused with the service's
@@ -113,8 +114,7 @@ fn a_stream_change_refuses_its_companions() {
 #[test]
 fn projected_total_counts_kept_indexes_and_created_ones() {
     use extenddb_core::types::{
-        GlobalSecondaryIndexUpdate, GsiDescription, LsiDescription, Projection, ProjectionType,
-        TableDescription,
+        GsiDescription, LsiDescription, Projection, ProjectionType, TableDescription,
     };
     let include = |n: usize| Projection {
         projection_type: ProjectionType::Include,
@@ -157,29 +157,69 @@ fn projected_total_counts_kept_indexes_and_created_ones() {
         }]),
         ..Default::default()
     };
-    let create = |n: usize| -> GlobalSecondaryIndexUpdate {
-        serde_json::from_value(serde_json::json!({ "Create": {
+    let create = |n: usize| {
+        serde_json::json!({ "Create": {
             "IndexName": "new", "KeySchema": [],
             "Projection": serde_json::to_value(include(n)).unwrap(),
-        }}))
+        }})
+    };
+    let delete = serde_json::json!({ "Delete": { "IndexName": "dropped" } });
+    let gsi_updates = |updates: serde_json::Value| -> UpdateTableInput {
+        serde_json::from_value(
+            serde_json::json!({"TableName": "t", "GlobalSecondaryIndexUpdates": updates}),
+        )
         .unwrap()
     };
-    let delete: GlobalSecondaryIndexUpdate =
-        serde_json::from_value(serde_json::json!({ "Delete": { "IndexName": "dropped" } }))
-            .unwrap();
 
-    assert_eq!(projected_after_gsi_updates(&existing, &[create(1)]), 101);
-    assert_eq!(
-        projected_after_gsi_updates(&existing, &[create(1), delete]),
-        51
-    );
+    let one = gsi_updates(serde_json::json!([create(1)]));
+    assert_eq!(projected_after_index_updates(&existing, &one), 101);
+    let with_delete = gsi_updates(serde_json::json!([create(1), delete]));
+    assert_eq!(projected_after_index_updates(&existing, &with_delete), 51);
     assert!(
-        extenddb_core::validation::validate_projected_attribute_total(projected_after_gsi_updates(
-            &existing,
-            &[create(1)]
-        ))
+        extenddb_core::validation::validate_projected_attribute_total(
+            projected_after_index_updates(&existing, &one)
+        )
         .is_err()
     );
+}
+
+/// A table's vector indexes, and a created one, count in the budget: an
+/// `INCLUDE` index of 19 names adds 20, a created `KEYS_ONLY` index adds its
+/// vector attribute and a created `ALL` index adds nothing (measured
+/// 2026-12-17).
+#[test]
+fn projected_total_counts_the_vector_indexes() {
+    let vector = |name: &str, projection: serde_json::Value| {
+        serde_json::json!({
+            "IndexName": name, "VectorAttribute": {"AttributeName": format!("{name}-emb")},
+            "Dimensions": 4, "DistanceFunction": "COSINE", "Projection": projection,
+        })
+    };
+    let names: Vec<String> = (0..19).map(|i| format!("v{i}")).collect();
+    let mut description = vector(
+        "vix",
+        serde_json::json!({"ProjectionType": "INCLUDE", "NonKeyAttributes": names}),
+    );
+    let fields = description.as_object_mut().unwrap();
+    fields.insert("IndexStatus".to_owned(), serde_json::json!("ACTIVE"));
+    fields.insert("IndexSizeBytes".to_owned(), serde_json::json!(0));
+    fields.insert("ItemCount".to_owned(), serde_json::json!(0));
+    fields.insert("IndexArn".to_owned(), serde_json::json!("arn"));
+    let existing = extenddb_core::types::TableDescription {
+        vector_indexes: Some(vec![serde_json::from_value(description).unwrap()]),
+        ..Default::default()
+    };
+    let vector_create = |projection: serde_json::Value| -> UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": "t",
+            "VectorIndexUpdates": [{"Create": vector("new", projection)}],
+        }))
+        .unwrap()
+    };
+    let keys_only = vector_create(serde_json::json!({"ProjectionType": "KEYS_ONLY"}));
+    assert_eq!(projected_after_index_updates(&existing, &keys_only), 21);
+    let all = vector_create(serde_json::json!({"ProjectionType": "ALL"}));
+    assert_eq!(projected_after_index_updates(&existing, &all), 20);
 }
 
 /// A backend that cannot serve the request reports a 400, not a 500.

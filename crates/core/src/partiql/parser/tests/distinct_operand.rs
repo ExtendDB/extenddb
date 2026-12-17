@@ -307,6 +307,174 @@ fn a_repeat_in_a_condition_function_is_refused_with_the_function_named() {
 }
 
 #[test]
+fn a_repeat_in_a_call_taken_as_an_operand_is_refused_first() {
+    // Measured 2026-12-13: the call comes ahead of the predicate that takes
+    // it, and ahead of what is written after it.
+    for (condition, function, name) in [
+        ("b = contains(a, a)", "contains", "[a]"),
+        ("b = begins_with(a, a)", "begins_with", "[a]"),
+        ("b IN [contains(a, a)]", "contains", "[a]"),
+        ("b <> attribute_type(zz, zz)", "attribute_type", "[zz]"),
+        ("b = contains(m.k, m.k)", "contains", "[m, k]"),
+        ("b = contains(a[0], a[0])", "contains", "[a, [0]]"),
+        ("NOT (b = contains(a, a))", "contains", "[a]"),
+        ("b IN [b, contains(a, a)]", "contains", "[a]"),
+        ("b IN [contains(a, a), b]", "contains", "[a]"),
+        ("c < contains(a, a)", "contains", "[a]"),
+        ("n BETWEEN contains(a, a) AND 10", "contains", "[a]"),
+        (
+            "b = contains(a, a) AND c < attribute_exists(x)",
+            "contains",
+            "[a]",
+        ),
+        ("b = contains(a, a) AND c < true", "contains", "[a]"),
+        (
+            "b = begins_with(zz, zz) AND c = begins_with(yy, 1)",
+            "begins_with",
+            "[zz]",
+        ),
+        ("d = d AND b = contains(a, a)", "=", "[d]"),
+    ] {
+        assert_eq!(
+            request_err(&format!(
+                "SELECT pk FROM \"tbl\" WHERE pk = 'w' AND {condition}"
+            )),
+            refusal(function, name),
+            "{condition}"
+        );
+    }
+    // An ordering operand or a refused `begins_with` prefix written first, a
+    // call that is not compared and operands that differ: the parse passes.
+    for condition in [
+        "c < attribute_exists(x) AND b = contains(a, a)",
+        "c < true AND b = contains(a, a)",
+        "begins_with(c, 1) AND b = contains(a, a)",
+        "c = begins_with(yy, 1) AND b = begins_with(zz, zz)",
+        "begins_with(c, 1) AND contains(a, a)",
+        "begins_with(c, 1) AND d = d",
+        "b = begins_with(c, 1) AND d = d",
+        "b = contains(a, size(a))",
+        "b = contains(a, b)",
+    ] {
+        assert!(
+            request(&format!(
+                "SELECT pk FROM \"tbl\" WHERE pk = 'w' AND {condition}"
+            ))
+            .is_ok(),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn a_call_with_a_fault_of_its_own_written_first_keeps_no_repeat() {
+    // Measured 2026-12-14: the service names the fault of the call, which
+    // the condition's checks report, so the parse keeps no repeat after it.
+    // A call with no fault of its own keeps the repeat after it.
+    let n = [AttributeValue::N("1".to_owned())];
+    let boolean = [AttributeValue::Bool(true)];
+    let string = [AttributeValue::S("x".to_owned())];
+    let binary = [AttributeValue::B(b"x".to_vec())];
+    let none: &[AttributeValue] = &[];
+    for (condition, parameters, repeat) in [
+        ("begins_with(c, ?) AND b = contains(a, a)", &n[..], None),
+        (
+            "begins_with(c, ?) AND b = contains(a, a)",
+            &boolean[..],
+            None,
+        ),
+        (
+            "c = begins_with(yy, ?) AND b = begins_with(zz, zz)",
+            &n[..],
+            None,
+        ),
+        (
+            "b = attribute_exists(a, b) AND b = contains(a, a)",
+            none,
+            None,
+        ),
+        ("b = attribute_exists(1) AND b = contains(a, a)", none, None),
+        ("b = begins_with(a) AND b = contains(a, a)", none, None),
+        (
+            "b = attribute_type(a, 1) AND b = contains(a, a)",
+            none,
+            None,
+        ),
+        (
+            "b = attribute_type(a, ?) AND b = contains(a, a)",
+            &n[..],
+            None,
+        ),
+        (
+            "b = attribute_type(a, 'X') AND b = contains(a, a)",
+            none,
+            None,
+        ),
+        ("b = size(a, b) AND b = contains(a, a)", none, None),
+        ("attribute_type(a, 1) AND b = contains(a, a)", none, None),
+        ("attribute_type(a, ?) AND b = contains(a, a)", &n[..], None),
+        ("attribute_type(a, 'X') AND b = contains(a, a)", none, None),
+        ("attribute_type(a, 1) AND d = d", none, None),
+        ("b IN [attribute_exists(1), contains(a, a)]", none, None),
+        ("n BETWEEN begins_with(a) AND contains(a, a)", none, None),
+        (
+            "c = begins_with(yy, ?) AND b = begins_with(zz, zz)",
+            &string[..],
+            Some(("begins_with", "[zz]")),
+        ),
+        (
+            "begins_with(c, ?) AND b = contains(a, a)",
+            &binary[..],
+            Some(("contains", "[a]")),
+        ),
+        (
+            "b = attribute_exists(a) AND b = contains(a, a)",
+            none,
+            Some(("contains", "[a]")),
+        ),
+        (
+            "b = attribute_type(a, 'S') AND b = contains(a, a)",
+            none,
+            Some(("contains", "[a]")),
+        ),
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'w' AND {condition}");
+        assert_eq!(
+            request_with(&sql, parameters).err().map(|e| e.message),
+            repeat.map(|(function, name)| refusal(function, name)),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn a_transaction_member_is_refused_for_a_call_with_a_fault_of_its_own() {
+    // Measured 2026-12-14: ExecuteTransaction refuses the member for the
+    // call. ExecuteStatement and BatchExecuteStatement leave the call to the
+    // checks of the condition, so their parse passes.
+    for (condition, fault) in [
+        (
+            "b = attribute_exists(1) AND b = contains(a, a)",
+            "Operator or function requires a document path; operator or function: \
+             attribute_exists",
+        ),
+        (
+            "begins_with(c, 1) AND b = contains(a, a)",
+            "Incorrect operand type for operator or function; operator or function: \
+             begins_with, operand type: N",
+        ),
+    ] {
+        let sql = format!("UPDATE \"tbl\" SET c = 1 WHERE pk = 'w' AND {condition}");
+        assert_eq!(
+            parse_for_request(&sql, &[]).unwrap_err().message,
+            fault,
+            "{condition}"
+        );
+        assert!(request(&sql).is_ok(), "{condition}");
+    }
+}
+
+#[test]
 fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
     let bool_parameter = [AttributeValue::Bool(true)];
     // The refused operand is written at or before the repeat: it is the
@@ -355,6 +523,49 @@ fn an_operand_an_ordering_operator_refuses_is_reported_when_it_comes_first() {
             message.starts_with("The first operand must be distinct"),
             "{sql}: {message}"
         );
+    }
+}
+
+#[test]
+fn refused_between_bounds_written_before_the_repeat_are_reported() {
+    // The parse passes the statement on to the operand type check, which
+    // names the bounds.
+    let reversed = [
+        AttributeValue::N("9".to_owned()),
+        AttributeValue::N("1".to_owned()),
+    ];
+    for (sql, parameters) in [
+        ("score BETWEEN 9 AND 1 AND a = a", &[][..]),
+        ("y BETWEEN 1 AND 'b' AND a = a", &[][..]),
+        ("y NOT BETWEEN 9 AND 1 AND a = a", &[][..]),
+        ("y BETWEEN ? AND ? AND a = a", &reversed[..]),
+        (
+            "begins_with(z, 'z') AND score BETWEEN 9 AND 1 AND a = a",
+            &[][..],
+        ),
+        ("size(z) = 2 AND score BETWEEN 9 AND 1 AND a = a", &[][..]),
+        (
+            "attribute_exists(z) AND score BETWEEN 9 AND 1 AND a = a",
+            &[][..],
+        ),
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
+        let statement = request_with(&sql, parameters).unwrap();
+        let message =
+            crate::partiql::operand_types::check_ordering_operands(&statement, parameters)
+                .unwrap_err();
+        assert!(
+            message.starts_with("The BETWEEN operator requires"),
+            "{sql}: {message}"
+        );
+    }
+    // A repeat written first keeps the repeat.
+    for sql in [
+        "a = a AND score BETWEEN 9 AND 1",
+        "a = a AND y BETWEEN 1 AND 'b'",
+    ] {
+        let sql = format!("SELECT pk FROM \"tbl\" WHERE pk = 'a' AND {sql}");
+        assert_eq!(request_err(&sql), refusal("=", "[a]"), "{sql}");
     }
 }
 

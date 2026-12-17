@@ -88,6 +88,12 @@ pub struct LimitsConfig {
     /// Reject bare reserved keywords in expressions (DynamoDB-compatible default: true).
     #[serde(default = "default_enforce_reserved_keywords")]
     pub enforce_reserved_keywords: bool,
+    /// Whether a condition takes a condition function other than `size` as
+    /// an operand of a comparison, BETWEEN or IN, as the BOOL its condition
+    /// gives. Set only for the requests a `PartiQL` statement is translated
+    /// into. It is not read from the configuration.
+    #[serde(skip)]
+    pub condition_function_operands: bool,
 }
 
 impl Default for LimitsConfig {
@@ -119,6 +125,7 @@ impl Default for LimitsConfig {
             max_import_item_count: default_max_import_item_count(),
             max_export_item_count: default_max_export_item_count(),
             enforce_reserved_keywords: default_enforce_reserved_keywords(),
+            condition_function_operands: false,
         }
     }
 }

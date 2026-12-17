@@ -134,7 +134,7 @@ use extenddb_core::types::{
 use error::StorageError;
 
 /// Default fixed width for stream record sequence numbers in characters (left-padded).
-pub(crate) const DEFAULT_SEQ_NUMBER_WIDTH: usize = 21;
+pub const DEFAULT_SEQ_NUMBER_WIDTH: usize = 21;
 
 // Type aliases for complex return types used in trait methods.
 /// Result of an update/put/delete that may return old and/or new item images.
@@ -805,6 +805,9 @@ pub trait StreamEngine: Send + Sync {
     /// another stream of the same table therefore yields no records; a closed stream's
     /// shards keep reading under the closed stream's ARN after the table has a newer
     /// stream.
+    ///
+    /// It returns fewer than `limit` records only when the shard has no more records to
+    /// return now: `handle_get_records` reads in batches and ends a page at a short batch.
     fn get_stream_records(
         &self,
         account_id: &str,

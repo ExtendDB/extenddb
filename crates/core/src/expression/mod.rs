@@ -35,10 +35,12 @@ mod update_evaluator;
 mod update_parser;
 
 pub use ast::{ArithOp, CompareOp, Expr, PathElement, UpdateAction, removes_only};
+pub(crate) use evaluator::between_bounds_fault;
 pub use evaluator::{compare_orderable, evaluate_condition};
 pub use key_condition::{
     KeyClauseOperand, KeyCondition, SortKeyCondition, has_duplicate_key_condition,
-    key_condition_clause_operands, parse_key_condition, parse_key_condition_with_maps,
+    key_condition_clause_count, key_condition_clause_operands, parse_key_condition,
+    parse_key_condition_with_maps,
 };
 pub use key_paths::{
     CONDITION_KEY_REFUSAL, deep_path_roots, expression_paths, refuse_operand_path_into_index_key,
@@ -61,6 +63,7 @@ pub use projection::{
     paths_meeting, render_path,
 };
 pub use reserved_words::validate_no_reserved_words;
+pub(crate) use resolver::number_value;
 pub use resolver::{
     ExpressionMaps, attribute_type_code, collect_value_placeholders, resolve_element_name,
     resolve_name_ref, resolve_path, validate_begins_with_operands, validate_expression_param_usage,
@@ -71,11 +74,13 @@ pub use search_condition::{
     SearchCondition, search_condition_name_refs, validate_conditions_against_search_schema,
     validate_search_condition_expression,
 };
+pub(crate) use semantics::check_call_operands;
 pub use semantics::{validate_condition_semantics, validate_update_semantics};
 pub use tokenizer::{Token, tokenize, tokenize_for, tokenize_with_limit};
 pub use update_evaluator::apply_update_validated;
 pub use update_parser::{
     ParsedUpdate, UpdateSection, parse_update, parse_update_from, parse_update_sections,
+    parse_update_sections_reserved,
 };
 
 /// The refusal of a first operand that is repeated among the other operands
@@ -87,4 +92,18 @@ pub(crate) fn distinct_first_operand_text(operator: &str, first_operand: &str) -
         "The first operand must be distinct from the remaining operands for this \
          operator or function; operator: {operator}, first operand: {first_operand}"
     )
+}
+
+/// The most operands an IN list may hold, in a `PartiQL` statement and in a
+/// condition, filter or key condition expression. A longer list is refused,
+/// naming its count (measured 2026-11-02 for `PartiQL`, 101 and 1000 members,
+/// and 2026-12-15 for the expressions, 101 and 150 operands).
+pub const MAX_IN_OPERANDS: usize = 100;
+
+/// The refusal of an IN list with `members` members, more than
+/// [`MAX_IN_OPERANDS`]. The one text for the expressions, the search filters
+/// and the `PartiQL` parser.
+#[must_use]
+pub(crate) fn too_many_in_operands(members: usize) -> String {
+    format!("The IN operator is provided with too many operands; number of operands: {members}")
 }
