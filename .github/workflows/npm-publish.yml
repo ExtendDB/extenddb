@@ -704,14 +704,14 @@ jobs:
           # A failed read counts as a mismatch. A read can also answer from
           # before a write that npm reported less than a second earlier
           # (twice in the 1.2.0 promotion). Leaves the last document in TAGS
-          # and the tag's value in GOT: "" when absent, "unavailable" when
-          # the read failed.
+          # and the tag's value in GOT, "" when absent. After a failed read
+          # (no answer in 30 s, a non-2xx answer, or a body that is not JSON)
+          # TAGS is {} and GOT is "unavailable".
           wait_for_tag() {
             local pkg=$1 tag=$2 want=$3 i
             for i in 1 2 3 4 5 6; do
-              if TAGS=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags"); then
-                GOT=$(jq -r --arg t "$tag" '.[$t] // ""' <<<"$TAGS") || GOT=unavailable
-              else
+              if ! TAGS=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags") \
+                 || ! GOT=$(jq -r --arg t "$tag" '.[$t] // ""' <<<"$TAGS"); then
                 TAGS='{}'
                 GOT=unavailable
               fi
@@ -771,6 +771,9 @@ jobs:
             npm dist-tag rm "@extenddb/${pkg}" "$PROBE"
             echo "@extenddb/${pkg}: OIDC exchange and dist-tag write proved"
           done
+          # Every probe tag is removed. The trap's own reads could be stale
+          # and warn about tags that are gone.
+          trap - EXIT
 
       - name: latest must still be at or behind this version, seconds before the write
         run: |
@@ -778,7 +781,9 @@ jobs:
           # The gate made this check minutes ago, before the verify legs and
           # an approval wait with no deadline. A maintainer with an npm login
           # could have moved latest ahead in that window; repeat the read here
-          # so the check and the write are seconds apart.
+          # so the check and the write are seconds apart. It runs after the
+          # probe step, so a promotion that it refuses has added and removed
+          # the probe tags first.
           for pkg in $PLATFORMS dev; do
             LATEST=$(curl -fsSL "https://registry.npmjs.org/-/package/@extenddb%2f${pkg}/dist-tags" | jq -r '.latest // "0.0.0"' || echo unavailable)
             [[ "$LATEST" != "unavailable" ]] \
