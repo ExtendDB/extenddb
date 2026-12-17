@@ -64,30 +64,38 @@ def table(dynamodb_client):
         yield name
 
 
+LSI_TABLE = {
+    "attribute_definitions": [
+        {"AttributeName": "pk", "AttributeType": "S"},
+        {"AttributeName": "sk", "AttributeType": "S"},
+        {"AttributeName": "lsi1sk", "AttributeType": "S"},
+    ],
+    "key_schema": [
+        {"AttributeName": "pk", "KeyType": "HASH"},
+        {"AttributeName": "sk", "KeyType": "RANGE"},
+    ],
+    "LocalSecondaryIndexes": [
+        {
+            "IndexName": "lsi1",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "lsi1sk", "KeyType": "RANGE"},
+            ],
+            "Projection": {"ProjectionType": "KEYS_ONLY"},
+        }
+    ],
+}
+
+
 @pytest.fixture(scope="module")
 def lsi_table(dynamodb_client):
-    with scoped_table(
-        dynamodb_client,
-        attribute_definitions=[
-            {"AttributeName": "pk", "AttributeType": "S"},
-            {"AttributeName": "sk", "AttributeType": "S"},
-            {"AttributeName": "lsi1sk", "AttributeType": "S"},
-        ],
-        key_schema=[
-            {"AttributeName": "pk", "KeyType": "HASH"},
-            {"AttributeName": "sk", "KeyType": "RANGE"},
-        ],
-        LocalSecondaryIndexes=[
-            {
-                "IndexName": "lsi1",
-                "KeySchema": [
-                    {"AttributeName": "pk", "KeyType": "HASH"},
-                    {"AttributeName": "lsi1sk", "KeyType": "RANGE"},
-                ],
-                "Projection": {"ProjectionType": "KEYS_ONLY"},
-            }
-        ],
-    ) as name:
+    with scoped_table(dynamodb_client, **LSI_TABLE) as name:
+        yield name
+
+
+@pytest.fixture(scope="module")
+def lsi_table2(dynamodb_client):
+    with scoped_table(dynamodb_client, **LSI_TABLE) as name:
         yield name
 
 
@@ -284,23 +292,36 @@ def test_matching_replay_size_carries_no_metrics(dynamodb_client, table):
     assert replay == {}
 
 
-def _member(kind: str, table: str, lsi_table: str, pk: str) -> dict:
-    """One member: "lsi" an Update on lsi_table, "check" a ConditionCheck
-    on it, "plain" an Update on the table without a local secondary index."""
+# The table of each member kind, as a key of the `tables` map of the test.
+TABLE_OF = {
+    "lsi": "lsi",
+    "lsi2": "lsi2",
+    "put": "lsi",
+    "delete": "lsi",
+    "check": "lsi",
+    "plain": "plain",
+}
+
+
+def _member(kind: str, tables: dict, pk: str) -> dict:
+    """One member: "lsi" and "lsi2" an Update on lsi_table and on lsi_table2,
+    "put" a Put and "delete" a Delete of a missing item on lsi_table, "check"
+    a ConditionCheck on it, "plain" an Update on the table without a local
+    secondary index."""
     if kind == "plain":
-        return _items(table, pk)[0]
+        return _items(tables["plain"], pk)[0]
+    target = {"TableName": tables[TABLE_OF[kind]]}
     key = {"pk": {"S": pk}, "sk": {"S": "x"}}
     if kind == "check":
-        return {
-            "ConditionCheck": {
-                "TableName": lsi_table,
-                "Key": key,
-                "ConditionExpression": "attribute_not_exists(pk)",
-            }
-        }
+        condition = {"ConditionExpression": "attribute_not_exists(pk)"}
+        return {"ConditionCheck": {**target, "Key": key, **condition}}
+    if kind == "put":
+        return {"Put": {**target, "Item": {**key, "lsi1sk": {"S": pk}, "n": {"N": "1"}}}}
+    if kind == "delete":
+        return {"Delete": {**target, "Key": key}}
     return {
         "Update": {
-            "TableName": lsi_table,
+            **target,
             "Key": key,
             "UpdateExpression": "SET lsi1sk = :l ADD n :one",
             "ExpressionAttributeValues": {":l": {"S": pk}, ":one": {"N": "1"}},
@@ -326,6 +347,8 @@ def _collection_key(entry: dict) -> str:
         pytest.param(["lsi", "plain"], [0], {}, None, id="and-a-table-without-an-lsi"),
         pytest.param(["plain", "lsi"], [1], {}, None, id="after-a-table-without-an-lsi"),
         pytest.param(["check", "lsi"], [1], {}, None, id="after-a-condition-check"),
+        pytest.param(["lsi", "lsi2"], [0, 1], {}, None, id="two-tables-with-an-lsi"),
+        pytest.param(["put", "delete"], [0, 1], {}, None, id="a-put-and-a-delete"),
         pytest.param(
             ["lsi"],
             [0],
@@ -336,19 +359,21 @@ def _collection_key(entry: dict) -> str:
     ],
 )
 def test_matching_replay_size_lists_the_item_collections(
-    dynamodb_client, table, lsi_table, members, listed, fields, replay_capacity
+    dynamodb_client, table, lsi_table, lsi_table2, members, listed, fields, replay_capacity
 ):
+    tables = {"plain": table, "lsi": lsi_table, "lsi2": lsi_table2}
     keys = [uuid.uuid4().hex[:32] for _ in members]
     request = {
-        "TransactItems": [_member(m, table, lsi_table, k) for m, k in zip(members, keys)],
+        "TransactItems": [_member(m, tables, k) for m, k in zip(members, keys)],
         "ClientRequestToken": f"tok-{uuid.uuid4().hex}",
         "ReturnItemCollectionMetrics": "SIZE",
         **fields,
     }
-    entries = [
-        {"ItemCollectionKey": {"pk": {"S": keys[i]}}, "SizeEstimateRangeGB": [0.0, 1.0]}
-        for i in listed
-    ]
+    collections: dict[str, list] = {}
+    for i in listed:
+        collections.setdefault(tables[TABLE_OF[members[i]]], []).append(
+            {"ItemCollectionKey": {"pk": {"S": keys[i]}}, "SizeEstimateRangeGB": [0.0, 1.0]}
+        )
     first = dynamodb_client.transact_write_items(**request)
     replay = dynamodb_client.transact_write_items(**request)
     replay.pop("ResponseMetadata", None)
@@ -357,19 +382,20 @@ def test_matching_replay_size_lists_the_item_collections(
     # (measured 2026-12-17), so only the first answer is sorted.
     metrics = first["ItemCollectionMetrics"]
     assert {t: sorted(e, key=_collection_key) for t, e in metrics.items()} == {
-        lsi_table: sorted(entries, key=_collection_key)
+        t: sorted(e, key=_collection_key) for t, e in collections.items()
     }
     expected = {"ItemCollectionMetrics": metrics}
     if replay_capacity:
         expected["ConsumedCapacity"] = [{"TableName": lsi_table, **replay_capacity}]
     assert replay == expected
+    # Each write applied once: an Update or a Put leaves `n` at 1, a Delete no item.
     for i in listed:
         item = dynamodb_client.get_item(
-            TableName=lsi_table,
+            TableName=tables[TABLE_OF[members[i]]],
             Key={"pk": {"S": keys[i]}, "sk": {"S": "x"}},
             ConsistentRead=True,
-        )["Item"]
-        assert item["n"] == {"N": "1"}
+        ).get("Item", {})
+        assert item.get("n") == (None if members[i] == "delete" else {"N": "1"})
 
 
 # ---------------------------------------------------------------------------
