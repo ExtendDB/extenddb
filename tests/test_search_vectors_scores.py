@@ -12,7 +12,7 @@ Measured against the live service in us-east-1 on 2026-12-16 and
 2026-12-17. Each row came back the same in every search. The table has
 five vector indexes: three over a 3-component attribute (COSINE,
 EUCLIDEAN and DOT_PRODUCT), one DOT_PRODUCT index over 8 components and
-one over 16. A second table holds the items of the TopK test.
+one over 16. Two more tables hold the items of the TopK tests.
 
 The module skips when the target backend does not support vector indexes,
 unless ``EXTENDDB_EXPECT_VECTORS=1``, which makes that a failure.
@@ -331,6 +331,87 @@ def cut_table():
         yield name
     finally:
         _delete(name)
+
+
+TIE_VECTOR = ("1", "2", "3")
+# Copies of one vector, more than a server's first read of a TopK 1 search takes.
+TIE_COPIES = 200
+
+
+@pytest.fixture(scope="module")
+def tie_table():
+    """A table with TIE_COPIES items of TIE_VECTOR, item i with f = i, deleted
+    afterwards."""
+    name = table_name()
+    post_vector_table(
+        name,
+        {
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "f", "AttributeType": "N"},
+            ],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [
+                {
+                    "IndexName": "tie3",
+                    "VectorAttribute": {"AttributeName": "t3"},
+                    "Dimensions": 3,
+                    "DistanceFunction": "DOT_PRODUCT",
+                    "SearchSchema": [
+                        {"AttributeName": "f", "SearchSchemaElementType": "INLINE_FILTER"}
+                    ],
+                    "Projection": {"ProjectionType": "ALL"},
+                }
+            ],
+        },
+    )
+    try:
+        wait_active(name)
+        for i in range(TIE_COPIES):
+            item = {
+                "pk": {"S": f"t{i:03d}"},
+                "f": {"N": str(i)},
+                "t3": {"L": [{"N": n} for n in TIE_VECTOR]},
+            }
+            put = signed_post("PutItem", {"TableName": name, "Item": item})
+            assert put.status_code == 200, put.text
+        yield name
+    finally:
+        _delete(name)
+
+
+def test_a_condition_finds_its_item_among_equal_scores(tie_table):
+    """Every copy scores 14. A search reads rows of equal scores in some order of
+    its own, so the one copy that the condition matches can come after the rows a
+    first read takes."""
+    every = _served(tie_table, "tie3", TIE_VECTOR, 100)
+    assert len(every) == 100, every
+    # A vector index can take its writes after PutItem returns, so an empty answer
+    # is asked again until the deadline.
+    deadline = time.monotonic() + 60
+    wrong = []
+    for i in range(TIE_COPIES):
+        while True:
+            resp = signed_post(
+                "SearchVectors",
+                {
+                    "TableName": tie_table,
+                    "IndexName": "tie3",
+                    "SearchVector": [{"N": n} for n in TIE_VECTOR],
+                    "TopK": 1,
+                    "SearchConditionExpression": "f = :v",
+                    "ExpressionAttributeValues": {":v": {"N": str(i)}},
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            hits = [(h["Item"]["pk"]["S"], h["Score"]) for h in resp.json()["SearchResults"]]
+            if hits or time.monotonic() > deadline:
+                break
+            time.sleep(1)
+        if hits != [(f"t{i:03d}", 14.0)]:
+            wrong.append((i, hits))
+    assert not wrong, wrong
 
 
 @pytest.mark.parametrize(

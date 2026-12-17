@@ -27,13 +27,12 @@ use extenddb_storage::{
     BoxedFuture, VectorHit, VectorSearch, VectorSearchEngine, VectorSearchOutput,
     VectorSearchResult,
 };
-use futures::TryStreamExt;
 use pgvector::Vector;
 
 use crate::PostgresEngine;
 use crate::catalog_json::from_catalog_json;
 use crate::data::vector_table_name;
-use crate::vector_search_band::{Band, Statement, band_rows};
+use crate::vector_search_band::{Band, Statement, band_rows, hit_rows};
 use crate::vector_search_scan::ScanConnection;
 
 /// The SQL scoring expression for one distance function.
@@ -155,13 +154,6 @@ fn hit(
         extenddb_core::validation::vector_item::vector_attribute(embedding.as_slice()),
     );
     VectorHit { item, score }
-}
-
-/// A kept row's stored item: decoded when a condition read it, else as stored, so an
-/// unfiltered search decodes only the items it returns.
-enum Stored {
-    Item(extenddb_core::types::Item),
-    Json(serde_json::Value),
 }
 
 impl VectorSearchEngine for PostgresEngine {
@@ -317,7 +309,7 @@ impl VectorSearchEngine for PostgresEngine {
             let mut scan = ScanConnection::begin(&self.data_pool)
                 .await
                 .map_err(map_sql)?;
-            let kept = match Band::new(function, dimensions, query_norm) {
+            let kept = match Band::new(function, &search_vector, query_norm) {
                 Some(band) => Some(
                     band_rows(
                         &mut scan,
@@ -331,54 +323,30 @@ impl VectorSearchEngine for PostgresEngine {
                 ),
                 None => None,
             };
-            // Without kept rows, every candidate of the partition. `$3`, the limit, is
-            // bound and not read here, so the parameters keep the numbering above.
-            let restrict = if kept.is_some() {
-                format!(" AND ctid = ANY(${}::text[]::tid[])", 5 + 2 * filters.len())
-            } else {
-                String::new()
-            };
-            let sql = format!(
-                "SELECT embedding, item_data FROM {vec_table} WHERE part = $2{predicates}\
-                 {restrict} ORDER BY {score} ASC, {tie_break}"
-            );
-            let mut query = statement.bind(
-                sqlx::query_as::<_, (Vector, serde_json::Value)>(sqlx::AssertSqlSafe(sql.as_str())),
-                top_k,
-            );
-            if let Some(rids) = kept {
-                query = query.bind(rids);
-            }
-
-            let mut top = TopK::new(k, function);
-            {
-                let mut rows = query.fetch(scan.connection());
-                while let Some((embedding, stored)) = rows.try_next().await.map_err(map_sql)? {
-                    let stored = match &item_filter {
-                        Some(condition) => {
-                            // The condition reads the item as the client wrote it, so
-                            // the stored strings are decoded first.
-                            let item = crate::data::json_to_item(stored)?;
-                            if !condition.matches(&item)? {
-                                continue;
-                            }
-                            Stored::Item(item)
-                        }
-                        None => Stored::Json(stored),
-                    };
-                    let score = vector_score::score(function, &search_vector, embedding.as_slice());
-                    top.offer(score, (embedding, stored));
-                }
-            }
+            // Without kept rows, every candidate of the partition.
+            let rows = hit_rows(
+                &mut scan,
+                &statement,
+                &format!("{score} ASC, {tie_break}"),
+                function,
+                &search_vector,
+                k,
+                kept,
+                item_filter.as_deref(),
+                &map_sql,
+            )
+            .await?;
             scan.commit().await.map_err(map_sql)?;
 
+            let mut top = TopK::new(k, function);
+            for (embedding, stored) in rows {
+                let score = vector_score::score(function, &search_vector, embedding.as_slice());
+                top.offer(score, (embedding, stored));
+            }
             let mut hits = Vec::new();
             for (score, (embedding, stored)) in top.into_hits() {
-                let item = match stored {
-                    Stored::Item(item) => item,
-                    Stored::Json(json) => crate::data::json_to_item(json)
-                        .map_err(|e| StorageError::Internal(format!("stored item: {e}")))?,
-                };
+                let item = crate::data::json_to_item(stored)
+                    .map_err(|e| StorageError::Internal(format!("stored item: {e}")))?;
                 hits.push(hit(item, &vector_attribute_name, &embedding, score));
             }
             Ok(VectorSearchOutput {
