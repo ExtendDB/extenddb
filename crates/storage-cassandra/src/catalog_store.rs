@@ -7,27 +7,18 @@
 //! `CassandraCatalogStore` wraps a Cassandra session connected to the catalog
 //! keyspace and implements the operational traits defined in `extenddb_storage`.
 
+use crate::cassandra_util::CassandraSession;
 use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
 use std::sync::Arc;
 
-use cdrs_tokio::cluster::TcpConnectionManager;
-use cdrs_tokio::cluster::session::Session;
-use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use cdrs_tokio::query_values;
-use cdrs_tokio::transport::TransportTcp;
 use cdrs_tokio::types::IntoRustByName;
 use extenddb_storage::management_store::{OpError, OpResult};
 use extenddb_storage::secret_keys::SecretKeys;
 use futures::future::BoxFuture;
 
 use crate::management_store::secrets::{key_row_at_all, key_row_at_all_failed};
-
-type CassandraSession = Session<
-    TransportTcp,
-    TcpConnectionManager,
-    RoundRobinLoadBalancingStrategy<TransportTcp, TcpConnectionManager>,
->;
 
 /// The replication map of a keyspace with `NetworkTopologyStrategy` and
 /// `replication_factor` replicas in `datacenter`.
@@ -550,7 +541,8 @@ impl RateLimitStore for CassandraCatalogStore {
         source_ip: &str,
         window_seconds: i64,
     ) -> BoxFuture<'_, OpResult<i64>> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.to_owned();
         let session = self.session.clone();
         let catalog_keyspace = self.catalog_keyspace();
@@ -625,7 +617,8 @@ impl RateLimitStore for CassandraCatalogStore {
     }
 
     fn record_failed_login(&self, principal: &str, source_ip: Option<&str>) -> BoxFuture<'_, ()> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.map(str::to_owned);
         let session = self.session.clone();
         let catalog_keyspace = self.catalog_keyspace();
