@@ -26,16 +26,16 @@
 //! which does not recurse. It builds the tree with [`parse_request_value`]
 //! once the caller is authenticated. So an unauthenticated request builds no
 //! tree. Besides the body, which the caller holds, it holds at most about six
-//! copies of it, however many raw values are nested in each other. The retry
-//! on a body whose numbers [`rewrite_numbers`] rewrites copies the body
-//! ([`read_json`]), a string with escapes fills the parser's scratch buffer
-//! up to the length of the string, and the text of a raw value key is copied
-//! out of that buffer. The retry's copy and the scratch buffer each grow by
-//! doubling, so each can hold up to twice its length. That text is read after
-//! the text that holds it has been read and dropped, so a raw value inside a
-//! raw value adds no copy for each level (#1416). The texts wait in a list
-//! until then, so a body with many raw values holds all of their texts at
-//! once. None recurses past `serde_json`'s default depth.
+//! copies of it. The retry on a body whose numbers [`rewrite_numbers`]
+//! rewrites copies the body ([`read_json`]), a string with escapes fills the
+//! parser's scratch buffer up to the length of the string, and the text of a
+//! raw value key is copied out of that buffer. The retry's copy and the
+//! scratch buffer each grow by doubling, so each can hold up to twice its
+//! length. That text is read after the text that holds it has been read and
+//! dropped (#1416). The texts wait in a list until then, so a body with many
+//! raw values holds all of their texts at once. A raw value inside a raw value
+//! is refused, as `serde_json` refuses it. None recurses past `serde_json`'s
+//! default depth.
 
 use std::cell::RefCell;
 
@@ -199,10 +199,10 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
 /// whose first key is [`RAW_VALUE_KEY`] included. The handler calls it for a
 /// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It
 /// builds no tree. Besides the body, which the caller holds, it holds at most
-/// about six copies of it, however many raw values are nested in each other:
-/// the retry for a body whose numbers [`rewrite_numbers`] rewrites copies the
-/// body, a string with escapes fills the scratch buffer up to its length, and
-/// the text of a raw value key is copied out of that buffer. The retry's copy
+/// about six copies of it: the retry for a body whose numbers
+/// [`rewrite_numbers`] rewrites copies the body, a string with escapes fills
+/// the scratch buffer up to its length, and the text of a raw value key is
+/// copied out of that buffer. The retry's copy
 /// and the scratch buffer each grow by doubling, so each can hold up to twice
 /// its length. That text is read after the text that holds it has been read
 /// and dropped, and the texts wait in a list until then, so a body with many
@@ -227,16 +227,24 @@ pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), Dynam
         Skip(&texts).deserialize(&mut de)?;
         de.end()?;
         // `de` is dropped here, with its scratch buffer. Each raw text found
-        // is read after the text that holds it has been read and dropped, so
-        // nesting raw values adds no copy of the body per level.
+        // is read after the text that holds it has been read and dropped.
         drop(de);
         loop {
             let Some(text) = texts.borrow_mut().pop() else {
                 return Ok(());
             };
+            // `serde_json` refuses a raw value whose text starts or ends with
+            // whitespace, or holds another raw value: see [`RAW_VALUE_KEY`].
+            if text.starts_with(RAW_TEXT_WHITESPACE) || text.ends_with(RAW_TEXT_WHITESPACE) {
+                return Err(serde::de::Error::custom("raw value text with whitespace"));
+            }
+            let found = texts.borrow().len();
             let mut de = serde_json::Deserializer::from_str(&text);
             Skip(&texts).deserialize(&mut de)?;
             de.end()?;
+            if texts.borrow().len() > found {
+                return Err(serde::de::Error::custom("raw value inside a raw value"));
+            }
         }
     })
 }
@@ -320,12 +328,19 @@ impl<'de> serde::de::Visitor<'de> for SkipVisitor<'_> {
 /// `Value::deserialize` reads an object whose first key is this one as the
 /// JSON text its string value holds: `{"$serde_json::private::RawValue":"[1]"}`
 /// is the array `[1]`, and a value that is not a string, or a string that is
-/// not one JSON value, is a fault. [`check_request_value`] has to read the key
-/// the same way, or it would accept a body the parse refuses. The text is read
-/// with a fresh deserializer, as `serde_json` does, so it has `serde_json`'s
-/// default recursion limit. The server reads such a body this way after
-/// authentication too; this module does not change that.
+/// not one JSON value, is a fault. From `serde_json` 1.0.157 a string that
+/// starts or ends with [`RAW_TEXT_WHITESPACE`] is a fault too, and so is one
+/// that holds an object whose first key is this key, written with or without
+/// escapes, at any depth (the fix of RUSTSEC-2026-0650, a stack overflow
+/// through raw values inside raw values). [`check_request_value`] has to read
+/// the key the same way, or it would accept a body the parse refuses. The text
+/// is read with a fresh deserializer, as `serde_json` does, so it has
+/// `serde_json`'s default recursion limit. The server reads such a body this
+/// way after authentication too; this module does not change that.
 const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
+/// The characters `serde_json` refuses at either end of a raw value's text.
+const RAW_TEXT_WHITESPACE: [char; 4] = [' ', '\n', '\t', '\r'];
 
 /// What the first key of an object is.
 enum KeyClass {

@@ -188,16 +188,19 @@ const RAW_TEXT_FACTOR: usize = 4;
 /// `rewrite_numbers` runs on a text that also fills the scratch buffer. The
 /// retry copies the text and the scratch buffer holds a string with escapes,
 /// and the copy and the buffer each grow by doubling, so this is about six
-/// copies. Measured: 5.00 times the body at 1 level, 6.00 at 2 and 3 levels,
-/// and 5.43 for 16 levels around an array with a body that needs the retry.
-/// It does not grow with the levels of raw values.
+/// copies. Measured with `serde_json` 1.0.150, which read a raw value inside
+/// a raw value: 5.00 times the body at 1 level, 6.00 at 2 and 3 levels, and
+/// 5.43 for 16 levels around an array with a body that needs the retry.
+/// From 1.0.157 the check refuses a raw value inside a raw value, as the
+/// parse does.
 const RETRY_FACTOR: usize = 7;
 
-/// Check that the check holds at most `factor` copies of `body`.
-fn assert_copies_within(label: &str, body: &[u8], factor: usize) -> usize {
+/// Check that the check gives `body` the answer `accepted` names and holds at
+/// most `factor` copies of it.
+fn assert_copies_within(label: &str, body: &[u8], factor: usize, accepted: bool) -> usize {
     let depth = nesting_depth(body);
     let (answer, peak) = peak_of(|| check_before_authentication(body, depth));
-    answer.expect("a valid body passes");
+    assert_eq!(answer.is_ok(), accepted, "{label}");
     println!(
         "{label}, {} bytes: check peak {peak} bytes ({:.2} times the body)",
         body.len(),
@@ -211,9 +214,10 @@ fn assert_copies_within(label: &str, body: &[u8], factor: usize) -> usize {
     peak
 }
 
-/// Check that the check holds at most [`RAW_TEXT_FACTOR`] copies of `body`.
+/// Check that the check accepts `body` and holds at most [`RAW_TEXT_FACTOR`]
+/// copies of it.
 fn assert_bounded_copies(label: &str, body: &[u8]) {
-    assert_copies_within(label, body, RAW_TEXT_FACTOR);
+    assert_copies_within(label, body, RAW_TEXT_FACTOR, true);
 }
 
 #[test]
@@ -231,12 +235,13 @@ fn an_escaped_raw_value_text_costs_no_tree() {
 }
 
 #[test]
-fn raw_values_inside_raw_values_cost_no_copy_for_each_level() {
+fn raw_values_inside_raw_values_are_refused_within_the_bound() {
     // 16 levels around a 1 MiB array. The wrappers double in size at each
-    // level, so the body is about 3.4 MiB. Each level used to hold the text
-    // of the level below while it read it, so the peak grew with the levels.
+    // level, so the body is about 3.4 MiB. The check refuses it once it reads
+    // the second level, as the parse does, and holds no more than for one
+    // raw value.
     let body = raw_wrapped(16, &wide_array(1024 * 1024));
-    assert_bounded_copies("16 raw values in each other", &body);
+    assert_copies_within("16 raw values in each other", &body, RAW_TEXT_FACTOR, false);
 }
 
 #[test]
@@ -276,10 +281,19 @@ fn the_retry_of_a_raw_value_text_holds_at_most_six_copies() {
     // and the raw value's string has an escape near the end, so the scratch
     // buffer holds the whole string. The copy and the buffer each grow by
     // doubling.
-    for levels in [1, 2, 3] {
+    // Two and three levels are a raw value inside a raw value, which the
+    // check refuses.
+    for (levels, accepted) in [(1, true), (2, false), (3, false)] {
         let body = retry_raw_text(levels);
-        let peak =
-            assert_copies_within(&format!("{levels} raw values, retry"), &body, RETRY_FACTOR);
+        let peak = assert_copies_within(
+            &format!("{levels} raw values, retry"),
+            &body,
+            RETRY_FACTOR,
+            accepted,
+        );
+        if !accepted {
+            continue;
+        }
         // The case must stay one that goes past the four copies of
         // `RAW_TEXT_FACTOR`, or the sentences would not need six.
         assert!(
@@ -298,7 +312,12 @@ fn the_retry_of_a_body_around_raw_values_holds_at_most_six_copies() {
     let mut body = raw_wrapped(16, &wide_array(1024 * 1024));
     body.insert(0, b'[');
     body.extend_from_slice(b",01]");
-    assert_copies_within("16 raw values, retry of the body", &body, RETRY_FACTOR);
+    assert_copies_within(
+        "16 raw values, retry of the body",
+        &body,
+        RETRY_FACTOR,
+        false,
+    );
 }
 
 /// An authentication provider that knows no caller.

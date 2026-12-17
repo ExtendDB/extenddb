@@ -117,14 +117,34 @@ fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
         (format!(r"{{{RAW}:1}}"), false),
         (format!(r#"{{{RAW}:"1","y":2}}"#), false),
         (format!(r#"{{"y":1,{RAW}:"[1]"}}"#), true),
-        (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#), true),
+        // `serde_json` refuses a raw value inside a raw value at any depth of
+        // the text, with its key written with or without escapes, and a text
+        // with whitespace at either end (from 1.0.157). A raw value key that
+        // is not the first key of its object is a member.
+        (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#), false),
         (format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"x\"}}"}}"#), false),
+        (
+            format!(r#"{{{RAW}:"[1,{{{RAW_IN_STRING}:\"2\"}}]"}}"#),
+            false,
+        ),
+        (
+            format!(r#"{{{RAW}:"{{\"\\u0024serde_json::private::RawValue\":\"[1]\"}}"}}"#),
+            false,
+        ),
+        (
+            format!(r#"{{{RAW}:"{{\"a\":1,{RAW_IN_STRING}:2}}"}}"#),
+            true,
+        ),
+        (format!(r#"{{{RAW}:" [1]"}}"#), false),
+        (format!(r#"{{{RAW}:"\t[1]"}}"#), false),
+        (format!(r#"{{{RAW}:"[1]\n"}}"#), false),
+        (format!(r#"{{{RAW}:"[1]\r"}}"#), false),
     ];
     let mut rows = rows;
     rows.extend([
         (
             String::from_utf8(raw_wrapped(5, b"[1,\"a\\n\"]")).unwrap(),
-            true,
+            false,
         ),
         (String::from_utf8(raw_wrapped(5, b"[1,01]")).unwrap(), false),
         (
