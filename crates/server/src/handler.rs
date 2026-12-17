@@ -151,10 +151,13 @@ pub(crate) async fn handle_request(
 
     // The body is parsed now, on a thread whose stack
     // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = match crate::request_parse::parse_request_value(&body, depth) {
+    let mut input: Value = match crate::request_parse::parse_request_value(&body, depth) {
         Ok(v) => v,
         Err(e) => return error_response(&e, &request_id),
     };
+    if operation == "ExecuteStatement" {
+        crate::request_parse::mark_integer_members(&body, &mut input);
+    }
 
     let account_id: Arc<str> = match &identity {
         extenddb_auth::AuthIdentity::User { account_id, .. }

@@ -25,8 +25,12 @@ STATEMENT = f'SELECT * FROM "{MISSING_TABLE}"'
 
 def _refusal(client, members: str):
     """The Code and Message of an ExecuteStatement whose JSON is the written
-    `members` after a valid Statement."""
-    payload = ('{"Statement": %s, %s}' % (json.dumps(STATEMENT), members)).encode()
+    `members` after a valid Statement, or the whole body when `members` starts
+    with `{`."""
+    if members.startswith("{"):
+        payload = members.encode()
+    else:
+        payload = ('{"Statement": %s, %s}' % (json.dumps(STATEMENT), members)).encode()
 
     def swap(params, **_kwargs):
         params["body"] = payload
@@ -71,7 +75,15 @@ def _refusal(client, members: str):
         ('"NextToken": 1E2', "DECIMAL_VALUE cannot be converted to String"),
         ('"NextToken": 1e-5', "DECIMAL_VALUE cannot be converted to String"),
         ('"NextToken": -0', "NUMBER_VALUE cannot be converted to String"),
+        ('"NextToken": -0.0', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": -0e0', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": -1e19', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": -1.5e19', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": 2e19', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": 18446744073709551616.5', "DECIMAL_VALUE cannot be converted to String"),
+        ('"NextToken": 1e20', "DECIMAL_VALUE cannot be converted to String"),
         ('"NextToken": 18446744073709551616', "NUMBER_VALUE cannot be converted to String"),
+        ('"NextToken": -9223372036854775809', "NUMBER_VALUE cannot be converted to String"),
         ('"NextToken": 100000000000000000000', "NUMBER_VALUE cannot be converted to String"),
         ('"Parameters": "x"', "Unexpected field type"),
         ('"Parameters": 5', "Unexpected field type"),
@@ -80,6 +92,24 @@ def _refusal(client, members: str):
         ('"Parameters": "x", "Limit": "2"', "Unexpected field type"),
         ('"Parameters": {}, "Limit": "2"', "Start of structure or map found where not expected"),
         ('"Parameters": "x", "NextToken": 5', "Unexpected field type"),
+        # A member written ahead of a bad NextToken is answered first (2026-12-17).
+        ('{"Statement": 5, "NextToken": true}', "NUMBER_VALUE cannot be converted to String"),
+        ('{"Statement": {}, "NextToken": true}', "Start of structure or map found where not expected"),
+        ('{"Statement": [], "NextToken": true}', ""),
+        ('{"Statement": 5.5, "NextToken": true}', "DECIMAL_VALUE cannot be converted to String"),
+        ('{"ReturnConsumedCapacity": true, "NextToken": 5}', "TRUE_VALUE cannot be converted to String"),
+        ('{"ReturnConsumedCapacity": 5, "NextToken": true}', "NUMBER_VALUE cannot be converted to String"),
+        (
+            '{"ReturnValuesOnConditionCheckFailure": 5, "NextToken": true}',
+            "NUMBER_VALUE cannot be converted to String",
+        ),
+        ('{"Statement": -0, "NextToken": true}', "NUMBER_VALUE cannot be converted to String"),
+        ('{"ConsistentRead": 5, "NextToken": true}', "NUMBER_VALUE cannot be converted to Boolean"),
+        (
+            '{"ConsistentRead": {}, "NextToken": 5}',
+            "Start of structure or map found where not expected",
+        ),
+        ('{"ConsistentRead": "x", "NextToken": 5}', "Unexpected token received from parser"),
     ],
 )
 def test_the_first_member_of_the_wrong_type_is_answered(

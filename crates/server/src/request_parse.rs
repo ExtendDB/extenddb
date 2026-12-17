@@ -38,6 +38,7 @@
 //! once. None recurses past `serde_json`'s default depth.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde::de::DeserializeSeed;
@@ -175,6 +176,60 @@ pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, Dy
         de.end()?;
         Ok(value)
     })
+}
+
+/// The members of an `ExecuteStatement` whose JSON type the engine checks in
+/// written order (see `extenddb_engine`'s `check_member_types`) and that a
+/// number can be written for.
+const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
+    "Statement",
+    "NextToken",
+    "ConsistentRead",
+    "ReturnConsumedCapacity",
+    "ReturnValuesOnConditionCheckFailure",
+];
+
+/// Write as the integer `0` each number of `NUMBER_CHECKED_MEMBERS` in the
+/// parsed `ExecuteStatement` `value` that `serde_json` reads as an `f64` but
+/// the service reads as an integer: `-0` and an integer past `u64` or below
+/// `i64`. The service names the token's kind in its refusal (`NUMBER_VALUE` or
+/// `DECIMAL_VALUE`, see `extenddb_core::serde_helpers::is_decimal_token`), and
+/// a parsed `Number` has lost it: `-0` and `-0.0` are the same `f64`, as are
+/// `100000000000000000000` and `1e20`. A number left an `f64` is a decimal, so
+/// the engine reads the kind from `Number::is_f64`. The value of such a member
+/// is never used, since a number is refused for its type.
+///
+/// `body` is the request body `value` was parsed from. A number [`rewrite_numbers`]
+/// rewrites (`1.` is the integer `1`) is read as rewritten, as `value` was.
+pub(crate) fn mark_integer_members(body: &[u8], value: &mut Value) {
+    let Some(members) = value.as_object_mut() else {
+        return;
+    };
+    let is_float = |v: &Value| matches!(v, Value::Number(n) if n.is_f64());
+    if !NUMBER_CHECKED_MEMBERS
+        .iter()
+        .any(|name| members.get(*name).is_some_and(is_float))
+    {
+        return;
+    }
+    let texts = member_texts(body).or_else(|| member_texts(&rewrite_numbers(body)?));
+    let Some(texts) = texts else { return };
+    for name in NUMBER_CHECKED_MEMBERS {
+        if let (Some(member), Some(text)) = (members.get_mut(name), texts.get(name))
+            && is_float(member)
+            && !extenddb_core::serde_helpers::is_decimal_token(text.get())
+        {
+            *member = Value::from(0);
+        }
+    }
+}
+
+/// The text of each member of the object `body`, without reading the members.
+/// A duplicate member keeps its last text, as `Value` does.
+fn member_texts(body: &[u8]) -> Option<HashMap<String, Box<serde_json::value::RawValue>>> {
+    let mut de = serde_json::Deserializer::from_slice(body);
+    de.disable_recursion_limit();
+    HashMap::deserialize(&mut de).ok()
 }
 
 /// The check the handler makes of a request body before it authenticates the
@@ -501,6 +556,76 @@ fn serialization_refusal() -> DynamoDbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kind of each number member of `body` after [`mark_integer_members`]:
+    /// `true` for a decimal (an `f64`).
+    fn marked_kinds(body: &str) -> Vec<(String, bool)> {
+        let mut value: Value = serde_json::from_str(body).unwrap();
+        mark_integer_members(body.as_bytes(), &mut value);
+        value
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, v)| v.as_number().map(|n| (k.clone(), n.is_f64())))
+            .collect()
+    }
+
+    #[test]
+    fn an_integer_token_read_as_an_f64_is_marked_as_an_integer() {
+        for token in [
+            "-0",
+            "18446744073709551616",
+            "100000000000000000000",
+            "-9223372036854775809",
+        ] {
+            let body = format!(r#"{{"NextToken": {token}}}"#);
+            assert_eq!(
+                marked_kinds(&body),
+                [("NextToken".to_owned(), false)],
+                "{token}"
+            );
+        }
+        for token in [
+            "-0.0",
+            "-0e0",
+            "-1e19",
+            "-1.5e19",
+            "2e19",
+            "18446744073709551616.5",
+            "1e20",
+            "5.5",
+            "1E2",
+            "1e-5",
+        ] {
+            let body = format!(r#"{{"NextToken": {token}}}"#);
+            assert_eq!(
+                marked_kinds(&body),
+                [("NextToken".to_owned(), true)],
+                "{token}"
+            );
+        }
+        // Each checked member is marked; a member that is not checked, and a
+        // number inside another member, is left as parsed.
+        assert_eq!(
+            marked_kinds(
+                r#"{"Statement": -0, "ConsistentRead": 1e20, "Limit": -0, "X": {"NextToken": -0}}"#
+            ),
+            [
+                ("Statement".to_owned(), false),
+                ("ConsistentRead".to_owned(), true),
+                ("Limit".to_owned(), true),
+            ]
+        );
+        // A number the body rewrites is read as rewritten: `1.` is the integer 1.
+        let mut value = serde_json::json!({"NextToken": 0.5});
+        mark_integer_members(br#"{"NextToken": -}"#, &mut value);
+        assert!(value["NextToken"].is_u64());
+        // A duplicate member is read as `Value` reads it, the last text.
+        assert_eq!(
+            marked_kinds(r#"{"NextToken": 1e20, "NextToken": 100000000000000000000}"#),
+            [("NextToken".to_owned(), false)]
+        );
+    }
 
     /// A PutItem-shaped body whose `data` attribute is `wrappers` single-key
     /// maps around a string leaf: `{"M":{"n": ... {"S":"leaf"} ... }}`. Its
