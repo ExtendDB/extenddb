@@ -1308,6 +1308,20 @@ OLDER_FORM_ROWS = [
             ("unpadded-binary-set-member", {"BS": ["YQ"]}, 2),
         )
     ),
+    # The values of `ExpressionAttributeValues` are walked as the values of
+    # `Item` are.
+    *(
+        pytest.param("PutItem", {"ExpressionAttributeValues": {":v": value}, **XOR}, answer, id=f"put-values-{name}")
+        for name, value, answer in (
+            ("unknown-descriptor", UNKNOWN, _faults(CO)),
+            ("null-in-map", {"M": {"a": None}}, _faults(CO)),
+            (
+                "unpadded-binary",
+                {"B": "YQ"},
+                ("SerializationException", "Base64 encoded length is expected a multiple of 4 bytes but found: 2"),
+            ),
+        )
+    ),
     pytest.param(
         "PutItem",
         {"Expected": _expected_e({"Value": {"M": {"a": UNKNOWN, "b": {"S": 5}}}}), **XOR},
