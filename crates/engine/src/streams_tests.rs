@@ -111,7 +111,7 @@ fn stream_does_not_exist_maps_to_resource_not_found() {
 
 #[test]
 fn get_records_limit_bounds_carry_the_measured_sentences() {
-    let refused = |l: i64| match super::get_records_limit(Some(l)) {
+    let refused = |l: i64| match super::get_records_limit(Some(l), "") {
         Err(super::DynamoDbError::ValidationException(msg)) => msg,
         other => panic!("expected ValidationException for Limit {l}, got {other:?}"),
     };
@@ -125,9 +125,9 @@ fn get_records_limit_bounds_carry_the_measured_sentences() {
         refused(1001),
         "One or more parameter values were invalid: Limit should be less than or equal to 1000"
     );
-    assert_eq!(super::get_records_limit(Some(1)).unwrap(), 1);
-    assert_eq!(super::get_records_limit(Some(1000)).unwrap(), 1000);
-    assert_eq!(super::get_records_limit(None).unwrap(), 1000);
+    assert_eq!(super::get_records_limit(Some(1), "").unwrap(), 1);
+    assert_eq!(super::get_records_limit(Some(1000), "").unwrap(), 1000);
+    assert_eq!(super::get_records_limit(None, "").unwrap(), 1000);
 }
 
 /// The page splits measured on `DynamoDB` Streams (`records_in_page`), by the
@@ -358,20 +358,43 @@ fn the_constraint_sentences_match_the_measured_ones() {
     );
 }
 
-/// A `ShardIterator` over 2048 characters gets the model's sentence
-/// (measured 2026-12-16 with 2049 characters); 2048 characters pass.
+/// On the service a `ShardIterator` over 2048 characters gets the length
+/// sentence only once it decodes: an iterator padded with `|` to 2049
+/// characters gets it, joined after the `limit` clause with `Limit` 0, and
+/// `|` repeated 2049 times is `Invalid ShardIterator` (measured 2026-12-17,
+/// us-east-1). An iterator padded to 2048 characters passes.
 #[test]
-fn a_shard_iterator_over_2048_characters_is_refused() {
-    assert!(super::check_shard_iterator_length(&"|".repeat(2048)).is_ok());
-    let err = super::check_shard_iterator_length(&"|".repeat(2049)).unwrap_err();
+fn a_shard_iterator_over_2048_characters_is_refused_once_it_decodes() {
+    let stream = "arn:aws:dynamodb:us-east-1:1:table/T/stream/2026-10-20T16:17:40.188";
+    let token =
+        super::encode_shard_iterator("shardId-1", "AFTER_SEQUENCE_NUMBER", "42", 1000, stream);
+    let padded = format!("{token:|<2049}");
+    assert!(matches!(
+        super::classify_shard_iterator(&padded),
+        super::ShardIteratorClass::Stream(_)
+    ));
+    assert!(matches!(
+        super::classify_shard_iterator(&"|".repeat(2049)),
+        super::ShardIteratorClass::Invalid
+    ));
+    let refused = |limit: Option<i64>| match super::get_records_limit(limit, &padded) {
+        Err(super::DynamoDbError::ValidationException(msg)) => msg,
+        other => panic!("expected ValidationException for Limit {limit:?}, got {other:?}"),
+    };
+    let length = "Value at 'shardIterator' failed to satisfy constraint: Member must have length less than or equal to 2048";
     assert_eq!(
-        format!("{err:?}"),
+        refused(None),
+        format!("1 validation error detected: {length}")
+    );
+    assert_eq!(
+        refused(Some(0)),
         format!(
-            "{:?}",
-            super::DynamoDbError::ValidationException(
-                "1 validation error detected: Value at 'shardIterator' failed to satisfy constraint: Member must have length less than or equal to 2048".to_owned()
-            )
+            "2 validation errors detected: Value at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1; {length}"
         )
+    );
+    assert_eq!(
+        super::get_records_limit(None, &format!("{token:|<2048}")).unwrap(),
+        1000
     );
 }
 

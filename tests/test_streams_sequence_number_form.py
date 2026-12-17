@@ -339,7 +339,22 @@ ITERATOR_TOO_LONG = (
     "1 validation error detected: Value at 'shardIterator' failed to satisfy "
     "constraint: Member must have length less than or equal to 2048",
 )
+TWO_ERRORS = (
+    "ValidationException",
+    "2 validation errors detected: Value at 'limit' failed to satisfy constraint: "
+    "Member must have value greater than or equal to 1; Value at 'shardIterator' "
+    "failed to satisfy constraint: Member must have length less than or equal to 2048",
+)
 READ = None
+
+
+def _table_named(arn, name):
+    table = arn.split(":table/", 1)[1].split("/stream/", 1)[0]
+    return arn.replace(f":table/{table}/", f":table/{name}/", 1)
+
+
+def _labelled(arn, label):
+    return f"{arn.rsplit('/stream/', 1)[0]}/stream/{label}"
 
 # Edits of a TRIM_HORIZON iterator `t` of the records' shard, whose stream ARN
 # is `arn` and third segment `s`; `other` is the stream ARN of another table.
@@ -348,7 +363,8 @@ READ = None
 # us-east-1, each request sent twice: the rows up to "version 2" on
 # 2026-12-16, except the row of Limit 1001, on 2026-12-10; the three rows of
 # the third segment cut, replaced by A or sent alone on 2026-11-20 and
-# 2026-11-21; the rows after them on 2026-12-16.
+# 2026-11-21; the rows after them up to "version +1" on 2026-12-16, and the
+# rows from "A repeated 10000 times" on 2026-12-17.
 EDITED = {
     "last character replaced": (
         10,
@@ -441,6 +457,57 @@ EDITED = {
     "version 01": (10, lambda t, arn, s, other: f"{arn}|01|{s}", READ),
     "version 001": (10, lambda t, arn, s, other: f"{arn}|001|{s}", READ),
     "version +1": (10, lambda t, arn, s, other: f"{arn}|+1|{s}", READ),
+    "A repeated 10000 times": (10, lambda t, arn, s, other: "A" * 10000, INVALID),
+    "| repeated 2049 times": (10, lambda t, arn, s, other: "|" * 2049, INVALID),
+    "x repeated 2049 times": (10, lambda t, arn, s, other: "x" * 2049, INVALID),
+    "padded with A to 2049 characters": (10, lambda t, arn, s, other: t.ljust(2049, "A"), INVALID),
+    "padded with x to 2049 characters": (10, lambda t, arn, s, other: t.ljust(2049, "x"), INVALID),
+    "a garbage third segment, padded with | to 2049 characters": (
+        10,
+        lambda t, arn, s, other: f"{arn}|1|garbage".ljust(2049, "|"),
+        INVALID,
+    ),
+    "a stream ARN of another account, a garbage third segment, padded to 2049 characters": (
+        10,
+        lambda t, arn, s, other: f"{_other_account(arn)}|1|garbage".ljust(2049, "|"),
+        DENIED,
+    ),
+    "padded with | to 2049 characters, Limit 0": (
+        0,
+        lambda t, arn, s, other: t.ljust(2049, "|"),
+        TWO_ERRORS,
+    ),
+    "a garbage third segment, Limit 0": (0, lambda t, arn, s, other: f"{arn}|1|garbage", INVALID),
+    "a stream ARN of another account with the table name T": (
+        10,
+        lambda t, arn, s, other: f"{_table_named(_other_account(arn), 'T')}|1|garbage",
+        INVALID,
+    ),
+    "a stream ARN of another account with the table name TT": (
+        10,
+        lambda t, arn, s, other: f"{_table_named(_other_account(arn), 'TT')}|1|garbage",
+        INVALID,
+    ),
+    "a stream ARN of another account with the label x": (
+        10,
+        lambda t, arn, s, other: f"{_labelled(_other_account(arn), 'x')}|1|garbage",
+        INVALID,
+    ),
+    "a stream ARN of another account with the table name Tab": (
+        10,
+        lambda t, arn, s, other: f"{_table_named(_other_account(arn), 'Tab')}|1|garbage",
+        DENIED,
+    ),
+    "a stream ARN of another account and a table that does not exist": (
+        10,
+        lambda t, arn, s, other: f"{_no_table(_other_account(arn))}|1|garbage",
+        DENIED,
+    ),
+    "a stream ARN of another account and a label the table never had": (
+        10,
+        lambda t, arn, s, other: f"{_other_label(_other_account(arn))}|1|garbage",
+        DENIED,
+    ),
 }
 
 

@@ -436,25 +436,6 @@ pub struct ShardIterator {
 /// The longest `ShardIterator` the service accepts, in characters.
 const SHARD_ITERATOR_MAX_LEN: usize = 2048;
 
-/// Refuse a `GetRecords` `ShardIterator` over 2048 characters with the
-/// model's constraint sentence (measured 2026-12-16, us-east-1: 2049
-/// characters are refused and 2048 characters padded with `|` are read). The
-/// authorization layer runs this before it reads the iterator, and
-/// [`handle_get_records`] before it decodes one, so no longer token is split.
-///
-/// # Errors
-///
-/// [`DynamoDbError::ValidationException`] for a token over 2048 characters.
-pub fn check_shard_iterator_length(token: &str) -> Result<(), DynamoDbError> {
-    if token.chars().count() > SHARD_ITERATOR_MAX_LEN {
-        return Err(DynamoDbError::ValidationException(constraint(
-            "shardIterator",
-            "have length less than or equal to 2048",
-        )));
-    }
-    Ok(())
-}
-
 /// The middle segment of a shard iterator, as the service answers it.
 const ITERATOR_VERSION: &str = "1";
 
@@ -615,7 +596,6 @@ pub async fn handle_get_records(
     let input: GetRecordsInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
 
-    check_shard_iterator_length(&input.shard_iterator)?;
     let it = decode_shard_iterator(&input.shard_iterator)
         .ok_or_else(|| DynamoDbError::ValidationException("Invalid ShardIterator".to_owned()))?;
 
@@ -638,15 +618,20 @@ pub async fn handle_get_records(
     // SQLite in the statement that reads the records, PostgreSQL, MongoDB and
     // Cassandra after reading the table. A forged token that pairs an
     // authorized stream ARN with another stream's shard id reads nothing and
-    // gets the "stream does not exist" answer. A token with no stream ARN gets
-    // the answer the authorization layer gives it (`classify_shard_iterator`)
-    // in every build, developer mode included; the engine answers the same for
-    // a caller that reaches it without the layer.
+    // gets the "stream does not exist" answer. A token an earlier release
+    // issued gets `no_stream_arn_error`, the answer of
+    // `classify_shard_iterator`. The server answers such a token first, in
+    // developer mode too, and it also checks the stream ARN the token
+    // carries: one outside the server's partition, service and region and the
+    // caller's account is `Invalid ShardIterator` there
+    // (`getrecords_resource`). A caller that reaches the engine without the
+    // server, through the WebAssembly build, has no such scope and gets
+    // `ExpiredIteratorException` for that token.
     let Some(stream_arn) = it.stream_arn.as_deref() else {
         return Err(no_stream_arn_error(&it));
     };
 
-    let limit = get_records_limit(input.limit)?;
+    let limit = get_records_limit(input.limit, &input.shard_iterator)?;
 
     // All iterator types are resolved to AFTER_SEQUENCE_NUMBER at
     // GetShardIterator time. Empty seq means "read from beginning".
@@ -789,19 +774,40 @@ fn records_in_page(records: &[StreamRecord]) -> Option<usize> {
         .map(|last| last + 1)
 }
 
-/// The page size a `GetRecords` call asked for, or the service's refusal.
+/// The page size a `GetRecords` call asked for, or the service's refusal of
+/// its members, after its `shard_iterator` decoded.
 ///
 /// Measured 2026-10-25: `Limit` 0 and -1 get the model's constraint sentence,
 /// 1001 the parameter sentence; 1 and 1000 are accepted. The bounds are
 /// checked before storage runs, so the records read never carries a limit
 /// under 1, which the backends read as a shard that is not the stream's (no
 /// row) or refuse outright.
-fn get_records_limit(limit: Option<i64>) -> Result<i64, DynamoDbError> {
+///
+/// A `shard_iterator` over 2048 characters gets the model's length sentence
+/// here, after it decoded: on the service only an iterator that decodes,
+/// padded with `|` past 2048 characters, gets it, and every other iterator
+/// over 2048 characters is `Invalid ShardIterator` or "Access is denied". With
+/// `Limit` 0 the two clauses join one message, the `limit` clause first
+/// (measured 2026-12-17, us-east-1). The length is not checked before the
+/// iterator is read, so every split of the token is bounded
+/// ([`decode_shard_iterator`]).
+fn get_records_limit(limit: Option<i64>, shard_iterator: &str) -> Result<i64, DynamoDbError> {
+    let mut clauses = Vec::new();
+    if limit.is_some_and(|l| l < 1) {
+        clauses.push(clause("limit", "have value greater than or equal to 1"));
+    }
+    if shard_iterator.chars().count() > SHARD_ITERATOR_MAX_LEN {
+        clauses.push(clause(
+            "shardIterator",
+            "have length less than or equal to 2048",
+        ));
+    }
+    if !clauses.is_empty() {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::error::validation_errors_detected(&clauses),
+        ));
+    }
     match limit {
-        Some(l) if l < 1 => Err(DynamoDbError::ValidationException(constraint(
-            "limit",
-            "have value greater than or equal to 1",
-        ))),
         Some(l) if l > GET_RECORDS_MAX_LIMIT => Err(DynamoDbError::ValidationException(
             GET_RECORDS_LIMIT_TOO_LARGE.to_owned(),
         )),

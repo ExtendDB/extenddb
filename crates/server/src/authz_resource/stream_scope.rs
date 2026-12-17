@@ -82,6 +82,29 @@ pub(super) fn check_stream_arn_scope(arn: &str, region: &str) -> Result<(), Dyna
     }
 }
 
+/// True when `arn` passes the checks of a `GetShardIterator` `StreamArn`
+/// that run before its account is read: [`check_stream_arn_kind`], the
+/// table segment pattern ([`crate::arn_gate::check_stream_arn`]), a table
+/// name of 3 to 255 characters, and a stream label of the form the service
+/// issues. On the service a `StreamArn` of an account that does not exist
+/// with the table name `T` or `TT`, or the label `x`, is `Invalid
+/// StreamArn`, and one with the table name `Tab` is "Access is denied"
+/// (measured 2026-12-17). The cross-account refusal of `GetRecords` reads
+/// only a first segment that passes this; any other iterator goes on to its
+/// decode ([`super::cross_account::find`]).
+pub(super) fn stream_arn_well_formed(arn: &str) -> bool {
+    use extenddb_core::arn::{SubResource, TableResource, parse};
+    check_stream_arn_kind(arn).is_ok()
+        && crate::arn_gate::check_stream_arn(arn).is_ok()
+        && matches!(parse(arn), Some(TableResource {
+            table,
+            sub: Some(SubResource::Stream(label)),
+            ..
+        }) if extenddb_core::validation::table_name_length::arn_length_clause(&table, false)
+            .is_none()
+            && extenddb_storage::util::stream_label_creation_date_time(&label).is_some())
+}
+
 /// True when every field of this stream ARN is this deployment's and the
 /// caller's. GetShardIterator refuses a `StreamArn` for which this is false,
 /// so a shard iterator carrying one was hand-built, or issued by an earlier
