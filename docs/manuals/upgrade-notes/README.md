@@ -67,13 +67,18 @@ of each edit occurs once in the manual, after the edits before it. So a PR
 that changes the text that an edit replaces fails the check until the edit
 changes too.
 
-The check also fails when the manual has a `### vX.Y.Z:` entry for a version
-above the workspace version in the root `Cargo.toml`. Such an entry belongs in
-a note file. The release PR assembles the notes after release-please's commit
-bumps the workspace version, so the check refuses an assembly merged on
-`main` before its release. The Scripts test workflow runs the check on each
-PR and each merge queue entry. It also runs it on each push to `main` that
-changes this directory, `docs/manuals/upgrade-notes-assembled.txt`, the
+The check makes the edits and then checks the manual as `assemble` does for
+a version above the workspace version in the root `Cargo.toml`. It fails when
+the edited manual has a `### vX.Y.Z:` entry for a version above the
+workspace version, since such an entry belongs in a note file. It also fails
+when the edited manual has no `### v` entry under "Behavior Changes by
+Release", where `assemble` adds the notes. It refuses a version above the
+workspace version in `docs/manuals/upgrade-notes-assembled.txt` too. The
+release PR assembles the notes after release-please's commit bumps the
+workspace version, so the check refuses an assembly merged on `main` before
+its release, with notes or without. The Scripts test workflow runs the check
+on each PR and each merge queue entry. It also runs it on each push to `main`
+that changes this directory, `docs/manuals/upgrade-notes-assembled.txt`, the
 upgrade manual or `devtools/`.
 
 ## The release step
@@ -84,7 +89,9 @@ upgrade manual or `devtools/`.
 the earlier releases. Then it deletes the note files and `manual-edits.toml`,
 and writes the version into `docs/manuals/upgrade-notes-assembled.txt`. It
 refuses a version that the manual already has entries for and a version that
-is not above the workspace version. When it refuses, it writes nothing.
+is not above the workspace version. It also refuses to run while that file
+names a version above the workspace version. When it refuses, it writes
+nothing.
 
 The release workflow runs the step for the release PR (`packaging/README.md`,
 "The release PR"). On each push to `main`, it assembles the notes of `main`

@@ -13,7 +13,8 @@ not three numbers separated by dots, the shape that devtools/freeze-migrations
 accepts, or that the manual has entries for, and a version that is not above
 the workspace version (run it before the bump). It writes nothing when a
 check fails. It records the version in
-docs/manuals/upgrade-notes-assembled.txt.
+docs/manuals/upgrade-notes-assembled.txt, and `check` and `assemble` refuse a
+version there that is above the workspace version.
 
 Exit 0 on success, 1 with one `FAIL:` line per problem otherwise.
 """
@@ -86,13 +87,18 @@ def workspace_version(root):
 
 
 def assembled_problems(root):
-    """A problem when ASSEMBLED is there and is not one MAJOR.MINOR.PATCH line."""
+    """A problem when ASSEMBLED is there and is not one MAJOR.MINOR.PATCH line,
+    or names a version above the workspace version, which only an assembly
+    before the release's version bump writes (release.yml, assemble-notes)."""
     path = root / ASSEMBLED
     if not path.exists():
         return []
     text = path.read_text(encoding="utf-8")
     if not (text.endswith("\n") and VERSION_RE.fullmatch(text[:-1])):
         return [f"{ASSEMBLED}: the file is not one MAJOR.MINOR.PATCH line"]
+    if numbers(text[:-1]) > numbers(workspace := workspace_version(root)):
+        return [f"{ASSEMBLED}: v{text[:-1]} is above the workspace version {workspace}; "
+                "the release PR assembles the notes"]
     return []
 
 
@@ -129,22 +135,39 @@ def edit_manual(root, manual):
     return manual, problems
 
 
-def unreleased_entries(root):
-    """A problem for each manual entry of a version above the workspace version.
+def entry_index(lines):
+    """The index of the first `### v` entry under SECTION, where `assemble` adds the notes, or None."""
+    start = lines.index(SECTION) if SECTION in lines else len(lines)
+    return next((i for i in range(start, len(lines)) if lines[i].startswith("### v")), None)
 
-    Such an entry belongs in a note file. The release PR adds the release's
-    entries after release-please's commit bumps the workspace version
-    (release.yml, assemble-notes), so no commit on main or on the release PR
-    has an entry above it.
+
+def check(root):
+    """The notes and the problems that `check` finds.
+
+    Besides the notes, the edits and ASSEMBLED, it checks the manual as the
+    edits leave it, for the refusals of `assemble` with a version above the
+    workspace version: an entry above the workspace version, which belongs
+    in a note file, and no `### v` entry under SECTION. The release PR adds
+    the release's entries after release-please's commit bumps the workspace
+    version (release.yml, assemble-notes), so no commit on main or on the
+    release PR has an entry above it.
     """
+    notes, problems = read_notes(root)
+    problems += assembled_problems(root)
+    text = (root / MANUAL).read_text(encoding="utf-8")
+    manual, found = edit_manual(root, text)
+    problems += found
     workspace = workspace_version(root)
-    lines = (root / MANUAL).read_text(encoding="utf-8").splitlines()
-    return [
-        f"{MANUAL}:{number}: the v{entry[1]} entry is above the workspace version {workspace}; "
+    where = MANUAL if manual == text else f"{MANUAL} with the edits of {EDITS}"
+    problems += [
+        f"{where}:{number}: the v{entry[1]} entry is above the workspace version {workspace}; "
         f"move it into a note file in {NOTES}"
-        for number, line in enumerate(lines, 1)
+        for number, line in enumerate(manual.splitlines(), 1)
         if (entry := ENTRY_RE.match(line)) and numbers(entry[1]) > numbers(workspace)
     ]
+    if entry_index(manual.splitlines(keepends=True)) is None:
+        problems.append(f"{where} has no `### v` entry under `{SECTION.strip()}`")
+    return notes, problems
 
 
 def assemble(root, version):
@@ -167,9 +190,7 @@ def assemble(root, version):
             f"v{version} is not above the workspace version {workspace}; "
             "run assemble before the commit that bumps the workspace version"
         )
-    start = lines.index(SECTION) if SECTION in lines else len(lines)
-    at = next((i for i in range(start, len(lines)) if lines[i].startswith("### v")), None)
-    if at is None:
+    if (at := entry_index(lines)) is None:
         problems.append(f"{MANUAL} has no `### v` entry under `{SECTION.strip()}`")
     if problems:
         return notes, problems
@@ -190,9 +211,7 @@ def main(argv=None):
     release.add_argument("version", metavar="X.Y.Z", help="the version being released")
     args = parser.parse_args(argv)
     if args.command == "check":
-        notes, problems = read_notes(ROOT)
-        problems += assembled_problems(ROOT) + unreleased_entries(ROOT)
-        problems += edit_manual(ROOT, (ROOT / MANUAL).read_text(encoding="utf-8"))[1]
+        notes, problems = check(ROOT)
         done = f"ok: {len(notes)} upgrade notes in {NOTES}"
     else:
         notes, problems = assemble(ROOT, args.version)

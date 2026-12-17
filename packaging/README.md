@@ -357,11 +357,13 @@ note that merges after the release PR ships in the next release. A
 Change the version that `manual-edits.toml` names in the same PR. The release
 PR's reviewer reads the manual: the edits, and the `### vX.Y.Z:` entries of
 the PR's version. `devtools/upgrade-notes check` refuses a manual entry
-above the workspace version, so it refuses an assembly merged on `main`
-before its release. When `assemble` refuses on `main` (a malformed note or
-edit), `push-release-pr` does not run and the release PR fails `release-pr`
-on `Cargo.lock`. The cause is in the `assemble-notes` log of the
-`release.yml` run, and the fix is a PR on `main`.
+above the workspace version, and a version above it in
+`docs/manuals/upgrade-notes-assembled.txt`. So it refuses an assembly merged
+on `main` before its release. It also makes the edits and refuses an edited
+manual that `assemble` would refuse. When `assemble` refuses on `main` (a
+malformed note or edit), `push-release-pr` does not run and the release PR
+fails `release-pr` on `Cargo.lock`. The cause is in the `assemble-notes` log
+of the `release.yml` run, and the fix is a PR on `main`.
 
 The PR is reviewed and merged like any other. Its reviewer reads the
 changelog and the version: release-please takes a merged PR's commit message
