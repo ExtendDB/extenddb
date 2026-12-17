@@ -5,11 +5,12 @@
 //!
 //! The service computes each score in single precision from the stored `f32`
 //! components and answers the `f32` result. A sum of products here adds its terms
-//! as the service does for the measured rows: fewer than 8 terms in double
-//! precision, the sum rounded once to `f32`, with the products of the first
-//! `4 * (n / 4)` terms rounded to `f32` first; 8 or more in sixteen `f32` lanes, term
-//! `i` added to lane `i % 16` with one rounding, whose sums are then added in halves,
-//! 16 to 8 to 4 to 2 to 1.
+//! as the service does for the measured rows. A dot product or Euclidean sum of
+//! fewer than 8 terms is in double precision, rounded once to `f32`, with the
+//! products of the first `4 * (n / 4)` terms rounded to `f32` first. The cosine's
+//! sums, and the others from 8 terms, are in sixteen `f32` lanes, term `i` added to
+//! lane `i % 16` with one rounding, whose sums are then added in halves, 16 to 8 to
+//! 4 to 2 to 1.
 //!
 //! Measured in us-east-1 on 2026-12-16 and 2026-12-17. The service does not always
 //! give one answer in the last place: between two identical searches, or on another
@@ -69,6 +70,11 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 /// `1.4127854108810425` in 8 of 8 searches; with the quotient in `f32` it is
 /// `1.412785291671753`.
 ///
+/// The three sums take [`lanes`] at every length. At 2 to 6 dimensions, with random
+/// queries and items on two tables (2026-12-17), 345 of the 355 scores that came back
+/// the same in all 8 searches fit the lanes. With each sum below 8 terms in double
+/// precision over `f32` products, 308 fit; with exact products, 283.
+///
 /// At 1 dimension two vectors are parallel or opposite, and the service answered
 /// `0` or `2` (`[-1]` against `[-0.28353956]`: `0` in 8 of 8 searches, where the
 /// quotient above gives `7.745864394337332e-9`).
@@ -98,9 +104,7 @@ pub fn score(function: DistanceFunction, query: &[f32], candidate: &[f32]) -> f6
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
 fn cosine(query: &[f32], candidate: &[f32]) -> f32 {
     let n = query.len().min(candidate.len());
-    // The cosine's sums round every product to `f32`.
-    let sum =
-        |a: &[f32], b: &[f32]| sum_of_products(n, |i| (a[i], b[i]), |i| f64::from(a[i] * b[i]));
+    let sum = |a: &[f32], b: &[f32]| lanes(n, |i| (a[i], b[i]));
     let qq = sum(query, query);
     let cc = sum(candidate, candidate);
     let qc = sum(query, candidate);
@@ -150,16 +154,40 @@ fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
 }
 
 /// The sum of `x * y` over the `n` pairs that `term` gives, added as the service
-/// adds them: fewer than 8 in double precision and rounded once to `f32`, the first
-/// `4 * (n / 4)` as `f32` products and the last `n % 4` as `tail` gives them in
-/// double precision; 8 or more in sixteen `f32` lanes, each term added to lane
-/// `i % 16` with one rounding, the lanes then added in halves.
+/// adds a dot product or a Euclidean distance: fewer than 8 in double precision and
+/// rounded once to `f32`, the first `4 * (n / 4)` as `f32` products and the last
+/// `n % 4` as `tail` gives them in double precision; 8 or more in [`lanes`].
 ///
 /// Below 8 terms the measured dot products and Euclidean distances fit products
 /// that are exact in the last `n % 4` places (`[0.8481807, 0.09142601, 0.03454507]`
 /// against `[1.471196, -0.41558674, -24.483309]`: `0.364067018032074` in 7 of 7
-/// searches on two tables, where `f32` products give `0.36406710743904114`), and the
-/// measured cosines fit `f32` products in every place.
+/// searches on two tables, where `f32` products give `0.36406710743904114`).
+#[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
+fn sum_of_products(
+    n: usize,
+    term: impl Fn(usize) -> (f32, f32),
+    tail: impl Fn(usize) -> f64,
+) -> f32 {
+    if n >= 8 {
+        return lanes(n, term);
+    }
+    let block = n - n % 4;
+    (0..n)
+        .map(|i| {
+            if i < block {
+                let (x, y) = term(i);
+                f64::from(x * y)
+            } else {
+                tail(i)
+            }
+        })
+        .sum::<f64>() as f32
+}
+
+/// The sum of `x * y` over the `n` pairs that `term` gives in sixteen `f32` lanes,
+/// each term added to lane `i % 16` with one rounding, the lanes then added in halves,
+/// 16 to 8 to 4 to 2 to 1. The cosine's three sums take this path at every length:
+/// below 8 terms each lane holds one `f32` product.
 ///
 /// With 16777216 and seven `1`s the sum is `16777222`, where a serial `f32` sum
 /// gives `16777216` and the exact sum is `16777223` (issue #1952).
@@ -171,24 +199,7 @@ fn cosine_f64(query: &[f32], candidate: &[f32]) -> f64 {
 /// rounds onto the midpoint of two `f32` values that the exact sum is not on: no sum
 /// of the 1,563 sums of 8 or more terms in the measured rows does.
 #[allow(clippy::cast_possible_truncation)] // rounds to f32, as the service does
-fn sum_of_products(
-    n: usize,
-    term: impl Fn(usize) -> (f32, f32),
-    tail: impl Fn(usize) -> f64,
-) -> f32 {
-    if n < 8 {
-        let block = n - n % 4;
-        return (0..n)
-            .map(|i| {
-                if i < block {
-                    let (x, y) = term(i);
-                    f64::from(x * y)
-                } else {
-                    tail(i)
-                }
-            })
-            .sum::<f64>() as f32;
-    }
+fn lanes(n: usize, term: impl Fn(usize) -> (f32, f32)) -> f32 {
     let mut lanes = [0.0f32; 16];
     for i in 0..n {
         let (x, y) = term(i);
@@ -206,11 +217,10 @@ fn sum_of_products(
     lanes[0]
 }
 
-/// The squared norm of a vector as the cosine sums it: the `f32` products `x * x`,
-/// added as [`sum_of_products`] adds them.
+/// The squared norm of a vector as the cosine sums it, in [`lanes`].
 #[must_use]
 pub fn cosine_squared_norm(v: &[f32]) -> f32 {
-    sum_of_products(v.len(), |i| (v[i], v[i]), |i| f64::from(v[i] * v[i]))
+    lanes(v.len(), |i| (v[i], v[i]))
 }
 
 /// The Euclidean norm of a vector, in double precision.
@@ -565,6 +575,71 @@ mod tests {
             &[1e-30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             &[3e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             0.0,
+        ),
+        // The cosine's sums in sixteen lanes below 8 terms, each row the same in 8 of 8
+        // searches on two tables. With each sum in double precision over `f32` products
+        // these are 1.0764687061309814, 0.21694998443126678, 1.543682336807251,
+        // 1.7347476482391357, 0.541303813457489, 1.822268009185791, 0.8309361338615417,
+        // 1.4852405786514282, 0.684825599193573 and 1.9135615825653076.
+        (
+            Cosine,
+            &[0.38920364, 0.7682093, -0.040397126],
+            &[0.6768842, -0.4580894, -0.56672865],
+            1.076468825340271,
+        ),
+        (
+            Cosine,
+            &[0.38920364, 0.7682093, -0.040397126],
+            &[0.9168069, 0.68828535, 0.5647981],
+            0.21695001423358917,
+        ),
+        (
+            Cosine,
+            &[0.9429229, -0.90535706, 0.082319684, -0.96935934],
+            &[0.22436032, 0.4393952, 0.41113502, 0.7343639],
+            1.5436822175979614,
+        ),
+        (
+            Cosine,
+            &[0.9429229, -0.90535706, 0.082319684, -0.96935934],
+            &[-0.1798684, 0.0095740035, -0.017044477, 0.6605782],
+            1.7347475290298462,
+        ),
+        (
+            Cosine,
+            &[0.9429229, -0.90535706, 0.082319684, -0.96935934],
+            &[0.5381453, -0.77857274, -0.6289249, 0.29246497],
+            0.5413038730621338,
+        ),
+        (
+            Cosine,
+            &[-0.18610147, -0.004420608, 0.6910132, 0.15055102, -0.48759767],
+            &[-0.24313322, -0.21001211, -0.95294666, 0.22927383, 0.54228216],
+            1.8222678899765015,
+        ),
+        (
+            Cosine,
+            &[-0.18610147, -0.004420608, 0.6910132, 0.15055102, -0.48759767],
+            &[0.25385287, -0.5250931, 0.90686274, 0.27736133, 0.8515331],
+            0.8309361934661865,
+        ),
+        (
+            Cosine,
+            &[0.034059495, 0.45938912, -0.6875518, -0.5707417, 0.7985085, 0.8626884],
+            &[-0.61662066, -0.87994677, -0.9100354, 0.38910204, -0.924689, -0.76331556],
+            1.4852406978607178,
+        ),
+        (
+            Cosine,
+            &[0.034059495, 0.45938912, -0.6875518, -0.5707417, 0.7985085, 0.8626884],
+            &[-0.0011793744, 0.48322853, -0.7296495, 0.5593181, -0.5564226, 0.8759471],
+            0.6848255395889282,
+        ),
+        (
+            Cosine,
+            &[0.15558098, -0.43447393, 0.16341497, -0.09708595, -0.6596585, -0.5411672],
+            &[-0.23691292, 0.91495144, 0.30809677, 0.5202312, 0.99054426, 0.9298287],
+            1.913561463356018,
         ),
     ];
 
