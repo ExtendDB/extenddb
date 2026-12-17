@@ -6,7 +6,7 @@
 //! running, with a token or without one, resolves the token before it
 //! deletes the entry, resolves an entry whose table is gone; a commit whose
 //! token mark fails still answers the commit; a token row in flight
-//! expires; a token 1.1.0 stored still answers.
+//! expires; a token 1.2.0 stored still answers.
 //!
 //! Each counter test sends `ADD c :one` on a key, so a transaction that
 //! is applied twice leaves `c` at 2.
@@ -304,7 +304,7 @@ async fn a_row_in_flight_expires_and_a_committed_row_stays() {
     );
 }
 
-/// A token 1.1.0 stored in `idempotency_tokens_by_account` answers as a
+/// A token 1.2.0 stored in `idempotency_tokens_by_account` answers as a
 /// committed token: the same request replays, another is a mismatch, and
 /// neither writes.
 #[tokio::test]
@@ -324,10 +324,10 @@ async fn a_token_stored_by_1_1_0_answers_as_committed() {
             engine.catalog_keyspace()
         ),
         cdrs_tokio::query_values!(account.as_str(), token.as_str(), FINGERPRINT, 0_i64),
-        "insert a 1.1.0 token",
+        "insert a 1.2.0 token",
     )
     .await
-    .expect("insert a 1.1.0 token");
+    .expect("insert a 1.2.0 token");
 
     let replay = Send::puts(&["a"])
         .run(&engine, &table.key_info, &token)

@@ -18,9 +18,9 @@
 //!   expired, or recovery released it) does not commit.
 //! * `state = 'COMMITTED'`: the transaction committed. Written without a TTL.
 //!
-//! A row of `idempotency_tokens_by_account`, where 1.1.0 and earlier kept
+//! A row of `idempotency_tokens_by_account`, where 1.2.0 and earlier kept
 //! their tokens, is read as a committed token. Migration 16 is breaking, so
-//! no 1.1.0 server writes that table beside this version.
+//! no 1.2.0 server writes that table beside this version.
 //!
 //! A send writes its ledger entry, then reserves the token, marks the row
 //! committed (or deletes it, on a cancel) before it deletes that entry, and
@@ -96,7 +96,7 @@ fn committed_answer(stored: &str, fingerprint: &str) -> StorageError {
 }
 
 impl CassandraEngine {
-    /// The answer for a token 1.1.0 or earlier stored, whose rows are
+    /// The answer for a token 1.2.0 or earlier stored, whose rows are
     /// committed tokens; `Ok(())` when it stored none.
     pub(super) async fn check_legacy_token(
         &self,

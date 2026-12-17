@@ -422,7 +422,7 @@ impl CassandraEngine {
 
         let account_keyspace = self.account_keyspace(first_account);
 
-        // A token 1.1.0 or earlier stored answers here, before this send
+        // A token 1.2.0 or earlier stored answers here, before this send
         // writes anything (see `idempotency_token`).
         if let Some((idempotency_account, token, fingerprint)) = idempotency {
             if idempotency_account != first_account {
