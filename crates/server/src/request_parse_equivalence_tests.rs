@@ -167,7 +167,9 @@ fn the_raw_value_key_is_read_by_the_check_as_by_the_parse() {
         format!(r#"{{{RAW}:"[1,{{{RAW_IN_STRING}:\"2\"}}]"}}"#),
         String::from_utf8(raw_wrapped(5, b"[1,\"a\\n\"]")).unwrap(),
         format!(r#"{{{RAW}:" [1]"}}"#),
+        format!(r#"{{{RAW}:"\t[1]"}}"#),
         format!(r#"{{{RAW}:"[1]\n"}}"#),
+        format!(r#"{{{RAW}:"[1]\r"}}"#),
     ] {
         let body = body.as_bytes();
         let depth = nesting_depth(body);
