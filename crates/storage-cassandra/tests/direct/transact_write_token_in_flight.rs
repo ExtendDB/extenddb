@@ -297,3 +297,50 @@ async fn stale_row(
     }
     assert!(token_row(engine, account, token).await.is_some());
 }
+
+/// The TTL a reservation writes the token row with: an hour, longer than
+/// any PREPARE and the recovery worker's pass over its entry. The pin then
+/// writes the row again without it, so a committed row has none.
+#[tokio::test]
+async fn a_reservation_writes_its_row_with_a_ttl_of_an_hour() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    use cdrs_tokio::types::IntoRustByName as _;
+    let engine = Arc::new(setup_engine().await);
+    let table = TestTable::new(&engine, "TokenInFlightTtl", false).await;
+    let account = table.key_info.account_id.clone();
+    let token = new_token();
+    let ttl = || {
+        let (engine, account, token) = (Arc::clone(&engine), account.clone(), token.clone());
+        async move {
+            let rows = extenddb_storage_cassandra::cassandra_util::query_rows::<StorageError>(
+                &engine.session_arc(),
+                &format!(
+                    "SELECT TTL(state) AS ttl FROM {}.transaction_tokens \
+                     WHERE account_id = ? AND \"token\" = ?",
+                    engine.catalog_keyspace()
+                ),
+                cdrs_tokio::query_values!(account.as_str(), token.as_str()),
+                "token row ttl",
+            )
+            .await
+            .expect("read the token row's TTL");
+            let row = rows.first().expect("the token row");
+            let ttl: Option<i32> = row.get_by_name("ttl").expect("ttl");
+            ttl
+        }
+    };
+
+    let held = transact_token::pause_after_token_reserved(&account);
+    let first = Send::puts(&["a"]).send(&engine, &table.key_info, &token);
+    reached(&held).await;
+    let reserved = ttl().await.expect("the reserved row has a TTL");
+    assert!(
+        (3500..=3600).contains(&reserved),
+        "TTL of the reserved row: {reserved} s"
+    );
+    held.release();
+    first.await.expect("join").expect("commit");
+    assert_eq!(ttl().await, None, "TTL of the committed row");
+}
