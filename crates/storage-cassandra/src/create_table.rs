@@ -648,6 +648,14 @@ impl CassandraEngine {
             (pt.read_capacity_units, pt.write_capacity_units)
         });
 
+        // A GSI has the status of the table it is created with, as
+        // `build_table_description_from_row` reports it. A restore target's
+        // GSIs are ACTIVE (#1813).
+        let gsi_status = if restore.is_none() && response_status == TableStatus::Creating {
+            "CREATING"
+        } else {
+            "ACTIVE"
+        };
         let gsis = input.global_secondary_indexes.as_ref().map(|gs| {
             gs.iter()
                 .zip(gsi_warm_records)
@@ -655,7 +663,7 @@ impl CassandraEngine {
                     index_name: g.index_name.clone(),
                     key_schema: g.key_schema.clone(),
                     projection: g.projection.clone(),
-                    index_status: "ACTIVE".to_owned(),
+                    index_status: gsi_status.to_owned(),
                     provisioned_throughput: Some(ProvisionedThroughputDescription {
                         read_capacity_units: g
                             .provisioned_throughput

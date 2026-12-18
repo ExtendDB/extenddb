@@ -25,7 +25,7 @@ const LIST_PAGE: i32 = 100;
 /// account's limits do not admit.
 ///
 /// The service reports a taken name ahead of any limit (measured), so a name
-/// the account already holds gets the backend's `ResourceInUseException`
+/// the account already holds gets `ResourceInUseException` (`taken_name`)
 /// here. A `DeleteTable` of that name between this read and the create then
 /// cannot let the create through unchecked. After that, the capacity a
 /// provisioned table asks for, then the table quota. Nothing holds the
@@ -44,9 +44,7 @@ pub(crate) async fn enforce_create_table(
 ) -> Result<(), DynamoDbError> {
     let names = table_names(ctx).await?;
     if names.contains(&input.table_name) {
-        return Err(storage_err_to_dynamo(StorageError::TableAlreadyExists(
-            input.table_name.clone(),
-        )));
+        return Err(taken_name(ctx, &input.table_name).await);
     }
     if limits::create_table_capacity(input).is_some() {
         let reserved = reserved_capacity(ctx, &names).await?;
@@ -105,6 +103,18 @@ async fn table_names(ctx: &OperationContext) -> Result<Vec<String>, DynamoDbErro
             _ => return Ok(names),
         }
     }
+}
+
+/// The refusal of the name `name`, which the account holds. The service
+/// answers a `CreateTable` of the name with `Table is being created` while
+/// `CreateTable` is still creating that table (measured on 2026-12-18), and
+/// with `Table already exists` for an `ACTIVE` table and for a `CREATING`
+/// restore target (measured on `DynamoDB`).
+pub(crate) async fn taken_name(ctx: &OperationContext, name: &str) -> DynamoDbError {
+    if crate::create_table::being_created(ctx, name).await {
+        return crate::create_table::table_being_created(name);
+    }
+    storage_err_to_dynamo(StorageError::TableAlreadyExists(name.to_owned()))
 }
 
 /// What the tables `names` and their global secondary indexes hold.
