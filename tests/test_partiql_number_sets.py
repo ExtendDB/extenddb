@@ -17,6 +17,8 @@ against the live service with the default credential chain.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from botocore.exceptions import ClientError
 
@@ -160,8 +162,8 @@ N, S = {"N": "1"}, {"S": "q"}
 
 # A set written with a member twice is refused in its written place: ahead of
 # what is written after it, behind what is written before it, and a map or a
-# set is met in the order written (measured on the service 2026-12-17 through
-# the three operations, each statement twice). (statement, parameters, text)
+# set is met in the order written (measured by the reviewer on PR #2235,
+# 2026-12-17, through the three operations). (statement, parameters, text)
 WRITTEN_PLACE = [
     # ahead of a parameter, an empty path component, a path component the
     # condition refuses and a group the parser cannot read
@@ -232,6 +234,56 @@ WRITTEN_PLACE = [
 )
 @pytest.mark.parametrize("template, parameters, message", WRITTEN_PLACE)
 def test_a_set_written_with_a_member_twice_is_refused_in_its_written_place(
+    dynamodb_client, ctable, operation, template, parameters, message
+):
+    statement = template.format(t=ctable)
+    assert _message_by(dynamodb_client, operation, statement, parameters) == message
+
+OVERFLOW = (
+    "Number overflow. Attempting to store a number with magnitude larger than "
+    "supported range under root"
+)
+
+# Answers of the extenddb head for statements nobody has measured on the
+# service: each pins a guard of the parser, so the rows run against extenddb
+# only. (statement, parameters, text)
+HEAD_ANSWERS = [
+    # an earlier SET refusal stays ahead of an empty bag in the WHERE condition
+    (
+        f"UPDATE \"{{t}}\" SET a.\"\" = 1, v = <<1, 1>> WHERE {KEY} AND x = <<>>",
+        None,
+        "Path component cannot be an empty string",
+    ),
+    # a group after a SET call keeps the syntax error, also with a repeat after it
+    (
+        f"UPDATE \"{{t}}\" SET x = set_add(z, <<'a'>>), w = (x IS MISSING) WHERE {KEY}",
+        None,
+        "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN",
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET x = set_add(z, <<'a'>>), w = (x IS MISSING), v = <<1, 1>> "
+        f"WHERE {KEY}",
+        None,
+        "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN",
+    ),
+    # the repeat in the WHERE set is refused after one in SET is met first
+    (f"UPDATE \"{{t}}\" SET w = <<2, 2>> WHERE {KEY} AND x = <<1, 1>>", None, duplicates("1, 1")),
+    # a number out of range after a repeat in the same set
+    (f"UPDATE \"{{t}}\" SET v = <<1, 1, 1e200>> WHERE {KEY}", None, OVERFLOW),
+    # a number out of range in a later assignment
+    (f"UPDATE \"{{t}}\" SET v = <<1, 1>>, w = 1e200 WHERE {KEY}", None, duplicates("1, 1")),
+]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("EXTENDDB_TEST_ENDPOINT"),
+    reason="head answers that have not been measured on the service",
+)
+@pytest.mark.parametrize(
+    "operation", ["ExecuteStatement", "BatchExecuteStatement", "ExecuteTransaction"]
+)
+@pytest.mark.parametrize("template, parameters, message", HEAD_ANSWERS)
+def test_head_answers_of_the_written_place_guards(
     dynamodb_client, ctable, operation, template, parameters, message
 ):
     statement = template.format(t=ctable)

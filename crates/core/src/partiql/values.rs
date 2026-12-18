@@ -240,11 +240,10 @@ impl Written<'_> {
         members: &'m BTreeMap<String, AttributeValue>,
         path: &str,
     ) -> Vec<&'m String> {
-        let written = self.take(path, |shape| {
-            matches!(shape, Shape::Map { names, .. }
-                if names.len() == members.len()
-                    && names.iter().all(|name| members.contains_key(name)))
-        });
+        let written = self.take(
+            path,
+            |shape| matches!(shape, Shape::Map { names, .. } if names.len() == members.len()),
+        );
         match written {
             Some(Shape::Map { names, .. }) => names
                 .iter()
@@ -255,13 +254,10 @@ impl Written<'_> {
         }
     }
 
-    /// The texts of the set at `path` with these members, in the order
-    /// written, when the text has it.
-    fn texts(&self, members: &BTreeSet<&String>, path: &str) -> Option<&[String]> {
-        match self.take(path, |shape| {
-            matches!(shape, Shape::Set { texts, .. }
-                if texts.iter().collect::<BTreeSet<_>>() == *members)
-        }) {
+    /// The texts of the next set at `path`, in the order written, when the
+    /// text has it.
+    fn texts(&self, path: &str) -> Option<&[String]> {
+        match self.take(path, |shape| matches!(shape, Shape::Set { .. })) {
             Some(Shape::Set { texts, .. }) => Some(texts),
             _ => None,
         }
@@ -292,7 +288,7 @@ fn literal(value: &AttributeValue, path: &mut String, sets: Written) -> Result<(
             number_set(members, path, sets)
         }
         AttributeValue::SS(members) if members.is_empty() => Err(EMPTY_BAG.to_owned()),
-        AttributeValue::SS(members) => match sets.texts(&members.iter().collect(), path) {
+        AttributeValue::SS(_) => match sets.texts(path) {
             Some(texts) if has_equal_values(texts.iter()) => Err(duplicate_bag_message(texts)),
             _ => Ok(()),
         },
@@ -335,7 +331,7 @@ fn number(text: &str, path: &str) -> Result<(), String> {
 /// member `root.x`, in a list `root[0]`, also in a set_add, in an IN list and
 /// in a call's argument; 2026-12-07: `<<1, 1>>` and `<<+1, 1>>`).
 fn number_set(members: &BTreeSet<String>, path: &str, sets: Written) -> Result<(), String> {
-    let texts = match sets.texts(&members.iter().collect(), path) {
+    let texts = match sets.texts(path) {
         Some(texts) if has_equal_values(texts.iter()) => texts.to_vec(),
         Some(_) => return Ok(()),
         // No text to read the order from, as in the stack depth tests.
@@ -566,7 +562,7 @@ fn span(token: &Token) -> String {
 /// The walk of an UPDATE's SET values.
 struct SetWalk<'a> {
     tokens: &'a SetTokens,
-    /// The number sets of the statement's text (see [`written_number_sets`]).
+    /// The maps and sets of the statement's text (see [`written_shapes`]).
     sets: Written<'a>,
     /// How many calls of each name the walk has entered.
     seen: HashMap<String, usize>,

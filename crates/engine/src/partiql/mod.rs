@@ -756,7 +756,7 @@ mod tests {
 
     #[test]
     fn a_set_written_with_a_member_twice_before_a_set_call_is_refused_first() {
-        // (measured 2026-12-17 through the three operations)
+        // (measured by the reviewer on PR #2235, 2026-12-17)
         for (sql, expected) in [
             (
                 "UPDATE \"tbl\" SET y = <<1, 1>>, x = set_add(z, <<'a'>>) WHERE pk = 'p'",
