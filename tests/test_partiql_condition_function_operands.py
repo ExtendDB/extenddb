@@ -616,13 +616,13 @@ def test_a_prefix_parameter_written_before_a_repeat_in_a_batch(dynamodb_client, 
             REPEAT.format("contains", "[a]"),
         ),
         (["b = attribute_exists(1)"], DOCUMENT_PATH.format("attribute_exists")),
+        # Measured 2026-12-18 (#2131).
+        (["begins_with(a, attribute_exists(b))"], BOOL_OPERAND.format("begins_with")),
         (["begins_with(c, 1)", "b = contains(a, a)"], BEGINS_WITH_N),
         (
             ["b = attribute_exists(1) AND b = contains(a, a)"],
             DOCUMENT_PATH.format("attribute_exists"),
         ),
-        # Measured 2026-12-18 (#2131).
-        (["begins_with(a, attribute_exists(b))"], BOOL_OPERAND.format("begins_with")),
     ],
 )
 def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
