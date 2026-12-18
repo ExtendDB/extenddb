@@ -393,6 +393,16 @@ mod tests {
                 Ok(()),
             ),
             (
+                "SELECT * FROM \"t\" WHERE size(1) = 1 AND y BETWEEN 9 AND 1",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "SELECT * FROM \"t\" WHERE size(size(z)) = 1 AND y BETWEEN 9 AND 1",
+                &[][..],
+                Ok(()),
+            ),
+            (
                 "SELECT * FROM \"t\" WHERE y BETWEEN 1 AND size(z, z) AND w BETWEEN 9 AND 1",
                 &[][..],
                 Ok(()),

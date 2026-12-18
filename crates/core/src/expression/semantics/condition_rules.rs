@@ -203,16 +203,19 @@ fn walk_condition_function(
 
 /// The checks on the operands of a condition function call: the operand
 /// count, the document path of `attribute_exists` and `attribute_not_exists`,
-/// a repeated first operand, the operand types of `begins_with` and
-/// `attribute_type`, and the type name `attribute_type` takes. `is_path`
-/// tells whether an operand is a document path, and `value` gives the value
-/// of an operand that has one.
+/// a repeated first operand, the operand types of `begins_with`,
+/// `attribute_type` and `size`, and the type name `attribute_type` takes.
+/// `is_path` tells whether an operand is a document path, and `value` gives
+/// the value of an operand that has one.
 ///
 /// `known_type` gives the type of an operand whose type is known before the
 /// item is read (see `operand_code`). With it, `begins_with` refuses the
 /// first such operand that is not S or B, the first operand first, and
 /// `attribute_type` refuses a second operand that has no value (measured
-/// 2026-12-12 in a `ConditionExpression` and a `FilterExpression`). Without
+/// 2026-12-12 in a `ConditionExpression` and a `FilterExpression`). `size`
+/// refuses an operand of type N, BOOL or NULL (measured 2026-12-18: a
+/// `:value` of each of these types and a `size` call, in a condition, a
+/// filter and a key condition, ahead of the operator count). Without
 /// it, only the value of the second operand is checked for its type. The
 /// `PartiQL` parser makes the checks without it on a call taken as an operand
 /// or a `begins_with` or `attribute_type` predicate (see
@@ -263,6 +266,12 @@ pub(crate) fn check_call_operands<'a, T>(
         }
         if name == "attribute_type" && value(&args[1]).is_none() {
             let code = known_type(&args[1]).unwrap_or(ANY_TYPE);
+            return Err(operand_type_err(kind, name, code));
+        }
+        if name == "size"
+            && let Some(code) = known_type(&args[0])
+            && matches!(code, "N" | "BOOL" | "NULL")
+        {
             return Err(operand_type_err(kind, name, code));
         }
     }

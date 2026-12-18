@@ -74,6 +74,12 @@ fn placeholder_and_operand_faults_beat_the_count() {
             format!("{} OR #v < :b", chain(150)),
             "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL",
         ),
+        // Measured 2026-12-18 (#1209), 304 operators.
+        (
+            "D1",
+            format!("{} OR size(:b) = :v", chain(151)),
+            "Incorrect operand type for operator or function; operator or function: size, operand type: BOOL",
+        ),
         // Under the cap, measured on Scan (2026-11-19; PutItem gives the same
         // text for w10 as [w12]): the first fault in the order of the text,
         // with the operands of a node before the node.
