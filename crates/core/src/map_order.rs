@@ -526,6 +526,31 @@ mod tests {
         }
     }
 
+    /// `utf16_cmp` against the UTF-16 units of the keys, for keys that
+    /// differ after a common prefix of 0 to 130 bytes, so that the first byte
+    /// that differs falls before, in and after the blocks of 64 bytes.
+    #[test]
+    fn keys_compare_by_their_utf16_units() {
+        let tails = [
+            "",
+            "a",
+            "b",
+            "ab",
+            "\u{7ff}",
+            "\u{e000}",
+            "\u{ffff}",
+            "\u{10000}",
+            "\u{10fc00}",
+        ];
+        for prefix in [0, 1, 63, 64, 65, 127, 130].map(|n| "x".repeat(n)) {
+            for (a, b) in tails.iter().flat_map(|a| tails.map(|b| (a, b))) {
+                let (a, b) = (format!("{prefix}{a}"), format!("{prefix}{b}"));
+                let want = a.encode_utf16().cmp(b.encode_utf16());
+                assert_eq!(utf16_cmp(&a, &b), want, "{a:?} {b:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_key_hashes_over_its_utf16_units() {
         // 0xD83D * 31 + 0xDE00 = 1772899, whose folded low five bits are 24.
