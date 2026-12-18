@@ -13,10 +13,15 @@
 //!   token whose send stopped in PREPARE and whose entry recovery cannot
 //!   resolve does not stay held. Before the send moves its entry to
 //!   COMMITTING it rewrites the row without the TTL
-//!   ([`CassandraEngine::set_token_state`]), so the token of a transaction that
+//!   ([`CassandraEngine::pin_token_row`]), so the token of a transaction that
 //!   may commit never expires; a send whose rewrite does not apply (the row
 //!   expired, or recovery released it) does not commit.
 //! * `state = 'COMMITTED'`: the transaction committed. Written without a TTL.
+//!
+//! `created_at` is the time the send reserved the token. The pin writes that
+//! time again, and the commit mark, by the send or by the recovery worker,
+//! leaves it as the pin wrote it. A replay answers it, and the engine leaves
+//! out of a replay a table created after it.
 //!
 //! A row of `idempotency_tokens_by_account`, where 1.2.0 and earlier kept
 //! their tokens, is read as a committed token. Migration 16 is breaking, so
@@ -50,7 +55,7 @@ use crate::cassandra_util::{apply_lwt, get_column, query_lwt, query_optional};
 /// is then free, and the send, if it resumes, cannot pin the row.
 pub(crate) const IN_FLIGHT_TTL_SECS: i32 = 3600;
 
-pub(super) const IN_FLIGHT: &str = "IN_FLIGHT";
+const IN_FLIGHT: &str = "IN_FLIGHT";
 const COMMITTED: &str = "COMMITTED";
 
 /// The most passes one send makes over the token row before it answers
@@ -68,8 +73,13 @@ enum TokenRow {
         fingerprint: String,
         created_at: Option<f64>,
     },
-    /// The send of ledger entry `txn_id` holds the token.
-    InFlight { txn_id: Uuid, fingerprint: String },
+    /// The send of ledger entry `txn_id` holds the token; `created_at` is
+    /// the row's, epoch milliseconds.
+    InFlight {
+        txn_id: Uuid,
+        fingerprint: String,
+        created_at: Option<i64>,
+    },
 }
 
 impl TokenRow {
@@ -83,6 +93,7 @@ impl TokenRow {
             Ok(Self::InFlight {
                 txn_id,
                 fingerprint,
+                created_at: row.get_by_name("created_at").ok().flatten(),
             })
         } else {
             Ok(Self::Committed {
@@ -151,14 +162,16 @@ impl CassandraEngine {
     /// `IdempotentMismatch` for a row in flight with another fingerprint,
     /// `TransactionInProgress` for a row in flight whose holder's ledger
     /// entry exists. A row in flight whose ledger entry is gone is deleted,
-    /// and the send tries again.
+    /// and the send tries again. Returns the row's `created_at`, epoch
+    /// milliseconds, which the send's pin writes again
+    /// ([`Self::pin_token_row`]).
     pub(super) async fn reserve_idempotency_token(
         &self,
         account_id: &str,
         token: &str,
         fingerprint: &str,
         txn_id: Uuid,
-    ) -> Result<(), StorageError> {
+    ) -> Result<i64, StorageError> {
         let keyspace = self.catalog_keyspace();
         let ttl = crate::test_hooks::transact_token::in_flight_ttl(account_id);
         let insert = format!(
@@ -182,7 +195,7 @@ impl CassandraEngine {
             })?;
             if applied {
                 crate::test_hooks::transact_token::after_token_reserved(account_id).await;
-                return Ok(());
+                return Ok(now);
             }
             match TokenRow::from_row(&row, "reserve_idempotency_token")? {
                 TokenRow::Committed {
@@ -192,8 +205,13 @@ impl CassandraEngine {
                 TokenRow::InFlight {
                     fingerprint: held, ..
                 } if held != fingerprint => return Err(StorageError::IdempotentMismatch),
-                // The send's own reservation, whose answer was lost.
-                TokenRow::InFlight { txn_id: held, .. } if held == txn_id => return Ok(()),
+                // The send's own reservation, whose answer was lost: the row
+                // holds the time that reservation wrote.
+                TokenRow::InFlight {
+                    txn_id: held,
+                    created_at,
+                    ..
+                } if held == txn_id => return Ok(created_at.unwrap_or(now)),
                 TokenRow::InFlight { txn_id: held, .. } => {
                     if self
                         .ledger_entry_exists(&self.account_keyspace(account_id), held)
@@ -211,29 +229,21 @@ impl CassandraEngine {
         Err(StorageError::TransactionInProgress)
     }
 
-    /// Rewrite the token row the send of ledger entry `txn_id` holds in
-    /// flight, with `state`: `IN_FLIGHT` pins the row before the send moves
-    /// its entry to COMMITTING, `COMMITTED` marks it after the commit.
-    /// Returns whether the row was still that send's: when it is not (it
-    /// expired, or recovery released it), the row is left as it is, and a
-    /// send whose pin does not apply must not commit. `context` names the
-    /// step in errors.
-    pub(crate) async fn set_token_state(
+    /// Pin the token row the send of ledger entry `txn_id` holds in flight,
+    /// before the send moves its entry to COMMITTING: rewrite the row without
+    /// the reservation's TTL, with `created_at` the time of the reservation
+    /// (`reserved_at`, epoch milliseconds). Returns whether the row was still
+    /// that send's: when it is not (it expired, or recovery released it), the
+    /// row is left as it is, and the send must not commit.
+    pub(crate) async fn pin_token_row(
         &self,
         account_id: &str,
         token: &str,
         fingerprint: &str,
         txn_id: Uuid,
-        state: &str,
-        context: &str,
+        reserved_at: i64,
     ) -> Result<bool, StorageError> {
-        if state == COMMITTED && crate::test_hooks::transact_token::token_mark_fails(account_id) {
-            return Err(StorageError::Internal(format!(
-                "{context}: failed by a test hook"
-            )));
-        }
         let keyspace = self.catalog_keyspace();
-        let now = crate::cassandra_util::now_millis();
         // An UPDATE writes its columns without a TTL; every regular column is
         // written, so none keeps the reservation's. The row's primary key
         // liveness keeps the reservation's TTL, and a row with a live column
@@ -246,16 +256,45 @@ impl CassandraEngine {
                  WHERE account_id = ? AND \"token\" = ? IF state = ? AND txn_id = ?"
             ),
             cdrs_tokio::query_values!(
-                state,
+                IN_FLIGHT,
                 txn_id,
                 fingerprint,
-                now,
+                reserved_at,
                 account_id,
                 token,
                 IN_FLIGHT,
                 txn_id
             ),
-            context,
+            "pin_token_row",
+        )
+        .await
+    }
+
+    /// Mark the token row the send of ledger entry `txn_id` holds in flight
+    /// committed. Only `state` is written: the pin wrote the other columns
+    /// without a TTL, and `created_at` stays the reservation's. Returns
+    /// whether the row was still that send's; a row that is not is left as
+    /// it is.
+    async fn mark_token_committed(
+        &self,
+        account_id: &str,
+        token: &str,
+        txn_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        if crate::test_hooks::transact_token::token_mark_fails(account_id) {
+            return Err(StorageError::Internal(
+                "mark_token_committed: failed by a test hook".to_owned(),
+            ));
+        }
+        let keyspace = self.catalog_keyspace();
+        apply_lwt::<StorageError>(
+            &self.session,
+            &format!(
+                "UPDATE {keyspace}.transaction_tokens SET state = ? \
+                 WHERE account_id = ? AND \"token\" = ? IF state = ? AND txn_id = ?"
+            ),
+            cdrs_tokio::query_values!(COMMITTED, account_id, token, IN_FLIGHT, txn_id),
+            "mark_token_committed",
         )
         .await
     }
@@ -289,20 +328,11 @@ impl CassandraEngine {
         &self,
         account_id: &str,
         token: &str,
-        fingerprint: &str,
         txn_id: Uuid,
         committed: bool,
     ) -> Result<(), StorageError> {
         let held = if committed {
-            self.set_token_state(
-                account_id,
-                token,
-                fingerprint,
-                txn_id,
-                COMMITTED,
-                "mark_token_committed",
-            )
-            .await?
+            self.mark_token_committed(account_id, token, txn_id).await?
         } else {
             self.release_token_row(account_id, token, txn_id).await?
         };

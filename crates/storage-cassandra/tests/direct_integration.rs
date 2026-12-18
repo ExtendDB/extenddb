@@ -141,6 +141,9 @@ mod transact_write_token_in_flight;
 #[path = "direct/transact_write_token_recovery.rs"]
 mod transact_write_token_recovery;
 #[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_token_time.rs"]
+mod transact_write_token_time;
+#[cfg(feature = "test-hooks")]
 #[path = "direct/transact_write_uncommitted_reads.rs"]
 mod transact_write_uncommitted_reads;
 #[path = "direct/transaction_ledger.rs"]

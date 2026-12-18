@@ -458,14 +458,19 @@ impl CassandraEngine {
 
         // The token is reserved after the ledger entry exists, so a send
         // that finds it in flight can tell a live holder from one that ended.
-        if let Some((idempotency_account, token, fingerprint)) = idempotency
-            && let Err(e) = self
+        let mut reserved_at = None;
+        if let Some((idempotency_account, token, fingerprint)) = idempotency {
+            match self
                 .reserve_idempotency_token(idempotency_account, token, fingerprint, txn_id)
                 .await
-        {
-            self.delete_ledger_entry_logged(&account_keyspace, txn_id)
-                .await;
-            return Err(e);
+            {
+                Ok(at) => reserved_at = Some(at),
+                Err(e) => {
+                    self.delete_ledger_entry_logged(&account_keyspace, txn_id)
+                        .await;
+                    return Err(e);
+                }
+            }
         }
 
         // T4.2: PREPARE phase - returns computed item_data for UPDATE ops
@@ -484,17 +489,12 @@ impl CassandraEngine {
                     ledger_op.pre_commit_item_data = pre_commit.clone();
                 }
                 // The token row loses its TTL before the entry can reach
-                // COMMITTING; a row that expired or was released stops the send.
-                if let Some((idempotency_account, token, fingerprint)) = idempotency
+                // COMMITTING, and keeps the reservation's time; a row that
+                // expired or was released stops the send.
+                if let (Some((idempotency_account, token, fingerprint)), Some(reserved_at)) =
+                    (idempotency, reserved_at)
                     && !self
-                        .set_token_state(
-                            idempotency_account,
-                            token,
-                            fingerprint,
-                            txn_id,
-                            super::idempotency_token::IN_FLIGHT,
-                            "pin_token_row",
-                        )
+                        .pin_token_row(idempotency_account, token, fingerprint, txn_id, reserved_at)
                         .await?
                 {
                     return Err(self.stand_down(ops, txn_id).await);
@@ -552,17 +552,11 @@ impl CassandraEngine {
                 // leaves both to the recovery worker, which marks the token
                 // when it resolves the COMMITTING entry, and the send still
                 // answers the commit.
-                if let Some((idempotency_account, token, fingerprint)) = idempotency {
+                if let Some((idempotency_account, token, _)) = idempotency {
                     crate::test_hooks::transact_token::before_token_resolved(idempotency_account)
                         .await;
                     if let Err(e) = self
-                        .resolve_idempotency_token(
-                            idempotency_account,
-                            token,
-                            fingerprint,
-                            txn_id,
-                            true,
-                        )
+                        .resolve_idempotency_token(idempotency_account, token, txn_id, true)
                         .await
                     {
                         tracing::warn!(
@@ -596,17 +590,11 @@ impl CassandraEngine {
                 };
                 // Release the token so a retry with the same token runs, then
                 // delete the ledger entry.
-                if let Some((idempotency_account, token, fingerprint)) = idempotency {
+                if let Some((idempotency_account, token, _)) = idempotency {
                     crate::test_hooks::transact_token::before_token_resolved(idempotency_account)
                         .await;
                     if let Err(e) = self
-                        .resolve_idempotency_token(
-                            idempotency_account,
-                            token,
-                            fingerprint,
-                            txn_id,
-                            false,
-                        )
+                        .resolve_idempotency_token(idempotency_account, token, txn_id, false)
                         .await
                     {
                         // The recovery worker releases it with the entry.
@@ -2684,13 +2672,12 @@ impl CassandraEngine {
 
         // The token the send held is marked committed or released before
         // the entry goes, as the send itself does (see `idempotency_token`).
-        if let (Some(token), Some(fingerprint), Some(account_id)) = (
+        if let (Some(token), Some(account_id)) = (
             entry.client_token.as_deref(),
-            entry.request_fingerprint.as_deref(),
             self.account_of_keyspace(keyspace),
         ) {
             let committed = state == Some(TransactionState::Committing);
-            self.resolve_idempotency_token(account_id, token, fingerprint, txn_id, committed)
+            self.resolve_idempotency_token(account_id, token, txn_id, committed)
                 .await?;
         }
         if let Some(account_id) = self.account_of_keyspace(keyspace) {
