@@ -30,6 +30,17 @@ pub async fn handle_put_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    handle_put_item_with(body, ctx, true).await
+}
+
+/// [`handle_put_item`], applying the exact vector decimal bound
+/// `[-3.4028235E38, 3.4028235E38]` when `strict_vector_bound` is set (classic
+/// `PutItem`), or the finite `f32` rule when unset (PartiQL `INSERT`).
+pub(crate) async fn handle_put_item_with(
+    body: Value,
+    ctx: &OperationContext,
+    strict_vector_bound: bool,
+) -> Result<DispatchResult, DynamoDbError> {
     // Validate table name from raw body first (takes priority over enum errors)
     if let Some(table_name) = body.get("TableName").and_then(|v| v.as_str()) {
         extenddb_core::validation::table_name_length::validate_item_table_name(
@@ -66,7 +77,7 @@ pub async fn handle_put_item(
             },
             crate::EnumField {
                 json_name: "ReturnItemCollectionMetrics",
-                valid: &["SIZE", "NONE"],
+                valid: crate::COLLECTION_METRICS_VALUES,
                 clause: crate::EnumClause::Named("returnItemCollectionMetrics"),
             },
         ],
@@ -200,6 +211,8 @@ pub async fn handle_put_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
     // A condition path into a key attribute comes after the vector and
     // search schema checks and the item's index key checks, which the storage
@@ -237,11 +250,19 @@ pub async fn handle_put_item(
             .flat_map(std::collections::HashMap::values),
     )?;
 
-    extenddb_core::validation::validate_vector_write(
-        &input.item,
-        &key_info.vector_indexes,
-        &key_info.attribute_definitions,
-    )?;
+    if strict_vector_bound {
+        extenddb_core::validation::validate_vector_write_strict(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    } else {
+        extenddb_core::validation::validate_vector_write(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    }
 
     let return_old = input.return_values == ReturnValues::AllOld;
     let capacity_requested =
@@ -297,6 +318,12 @@ pub async fn handle_put_item(
 
     let old_item_bytes = old_item.as_ref().map_or(0, item_size_bytes);
     let wcu = capacity_helpers::write_capacity_units(new_item_bytes.max(old_item_bytes));
+    let allocating = crate::index_helpers::allocating_vector_indexes(
+        ctx,
+        &key_info,
+        input.return_consumed_capacity,
+    )
+    .await;
     let consumed_capacity = match new_item_for_capacity.as_ref() {
         Some(new_item) => capacity_helpers::write_capacity_indexed(
             input.return_consumed_capacity,
@@ -311,6 +338,7 @@ pub async fn handle_put_item(
             // regardless, which is no longer what the service does).
             false,
             &key_info,
+            &allocating,
         ),
         None => {
             capacity_helpers::write_capacity(input.return_consumed_capacity, &input.table_name, wcu)
