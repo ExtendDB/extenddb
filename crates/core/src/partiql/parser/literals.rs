@@ -238,14 +238,15 @@ impl Parser {
             self.note_walk_refusal();
         } else {
             // A member written twice is refused in its written place among
-            // the refusals the parser defers (measured 2026-12-17: the
-            // duplicate text comes ahead of a parameter, an empty path
-            // component, a path component the condition refuses and an
-            // `Expected RIGHT_PAREN` written after it, and after a syntax
-            // error). An empty bag or a number out of range written before
-            // it, or in the set, is the walk's to refuse first, in written
-            // order (see `values`), as is a repeat of a value in other
-            // texts (`<<1, 1.0>>`).
+            // the refusals the parser defers. The reviewer measured on
+            // PR #2235 (2026-12-17) that the duplicate text comes ahead of
+            // a parameter, an empty path component, a path component the
+            // condition refuses and `w = (x IS MISSING)` written after it.
+            // An unclosed group is not measured; it answers `Expected
+            // RIGHT_PAREN` here. An empty bag or a number out of range
+            // written before it, or in the set, is the walk's to refuse
+            // first, in written order (see `values`), as is a repeat of a
+            // value in other texts (`<<1, 1.0>>`).
             let distinct = if saw_number {
                 numbers.len()
             } else {

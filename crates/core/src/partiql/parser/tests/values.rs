@@ -65,7 +65,8 @@ const DUPLICATES_1: &str = "One or more parameter values were invalid: Input col
 
 /// A set written with a member twice is refused in its written place among
 /// the refusals the parser defers, ahead of what is written after it
-/// (measured 2026-12-17 through the three operations).
+/// (measured by the reviewer on PR #2235, 2026-12-17, through the three
+/// operations).
 #[test]
 fn a_set_written_with_a_member_twice_is_refused_ahead_of_what_comes_after_it() {
     for (sql, refusal) in [
@@ -111,6 +112,30 @@ fn a_walk_refusal_written_before_a_repeating_set_is_left_to_the_walk() {
         "UPDATE \"t\" SET a = <<5, 5>> WHERE pk = 'a' AND m = <<>>",
     ] {
         assert!(parse(sql).is_ok(), "{sql}");
+    }
+}
+
+/// An earlier deferred SET refusal stays ahead of a WHERE condition that holds
+/// an empty bag, and a `(x IS MISSING)` group after a SET call keeps the
+/// syntax error. These are answers of this head, not measured on the service.
+#[test]
+fn a_held_set_refusal_and_a_group_after_a_set_call_keep_their_answers() {
+    for (sql, refusal) in [
+        (
+            "UPDATE \"t\" SET a.\"\" = 1, v = <<1, 1>> WHERE pk = 'a' AND x = <<>>",
+            "Path component cannot be an empty string",
+        ),
+        (
+            "UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = (x IS MISSING) WHERE pk = 'a'",
+            "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN",
+        ),
+        (
+            "UPDATE \"t\" SET x = set_add(z, <<'a'>>), w = (x IS MISSING), v = <<1, 1>> \
+             WHERE pk = 'a'",
+            "Statement wasn't well formed, can't be processed: Expected RIGHT_PAREN",
+        ),
+    ] {
+        assert!(err(sql).starts_with(refusal), "{sql}: {}", err(sql));
     }
 }
 

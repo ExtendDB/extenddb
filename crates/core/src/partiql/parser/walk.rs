@@ -41,7 +41,7 @@
 //!    `<<1, 'a'>>`, `{1: 2}` and `a.*` as a later SET value, after it; a set
 //!    written with a member twice, such as `<<1, 1>>`, `<<'b', 'b'>>` and
 //!    `{'k': <<2, 2>>}`, ahead of the call comes before it, measured
-//!    2026-12-17). The
+//!    2026-12-17, by the reviewer on PR #2235). The
 //!    parser stops with a syntax error that the service does not raise at
 //!    `count(*)`, `y + 1 + 1`, `y * 2`, `y < 1`, `y AND z`, `y IN [1]`,
 //!    `y NOT IN [1]`, `NOT y`, a whole CASE, `y[0 + 1]`, `[y + 1]`,
@@ -238,8 +238,9 @@ impl Parser {
 
     /// Whether an empty bag, a set that repeats only a value (`<<1, 1.0>>`),
     /// or a number that breaks an item number rule in the SET, REMOVE and
-    /// VALUE parts, has been read in the part being read: the walk of the values refuses it, so a refusal the parser would defer after it must wait for
-    /// the walk (see `bag_members`).
+    /// VALUE parts, has been read in the part being read. The walk of the
+    /// values refuses it, so a refusal the parser would defer after it must
+    /// wait for the walk (see `bag_members`).
     pub(super) fn walk_refusal_first(&self) -> bool {
         self.walk_refusal_read[self.part() as usize]
             || (self.part() == Part::Values && self.found.value_rule_number)
@@ -327,9 +328,9 @@ impl Parser {
 
     /// Note a group in a SET value that holds an IS test, which the parser
     /// refuses with a syntax error. The service reads it (measured
-    /// 2026-12-17: `w = (x IS MISSING)` after a set written with a member
-    /// twice is refused for the set), so a held refusal of such a set comes
-    /// ahead of the syntax error (see [`Parser::note_unread_value`]). After a
+    /// 2026-12-17 by the reviewer on PR #2235: `w = (x IS MISSING)` after a
+    /// set written with a member twice is refused for the set), so a held
+    /// refusal of such a set comes ahead of the syntax error (see [`Parser::note_unread_value`]). After a
     /// SET call this is not measured, and the syntax error is kept.
     pub(super) fn note_unread_is_group(&mut self) {
         if self.found.values_is_duplicate {

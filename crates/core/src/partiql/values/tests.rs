@@ -582,7 +582,7 @@ fn a_set_written_with_a_member_twice_is_met_in_the_order_written() {
 }
 
 /// Two maps at one path with the same names are each read in their own
-/// written order (measured 2026-12-17).
+/// written order (measured by the reviewer on PR #2235, 2026-12-17).
 #[test]
 fn two_maps_with_the_same_names_at_one_path_are_each_met_in_their_written_order() {
     let refused = |list: &str, path: &str| {
@@ -606,7 +606,8 @@ fn two_maps_with_the_same_names_at_one_path_are_each_met_in_their_written_order(
 }
 
 /// A set without a repeat is not refused for a repeating set at another
-/// path that has the same members (measured 2026-12-17).
+/// path that has the same members (an answer of this head, not measured on
+/// the service).
 #[test]
 fn a_set_is_refused_for_its_own_repeat_not_for_one_at_another_path() {
     let sql = "UPDATE \"tbl\" SET v = {'a': <<1, 2>>, 'b': <<1, 1.0, 2>>} WHERE pk = 'h'";

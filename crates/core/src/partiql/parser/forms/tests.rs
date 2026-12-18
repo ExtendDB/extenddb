@@ -163,8 +163,8 @@ fn a_call_after_one_whose_first_argument_is_not_its_target_is_not_checked() {
 }
 
 /// A set written with a member twice ahead of the call is refused first
-/// (measured 2026-12-17: the set_add and set_delete texts answer the
-/// duplicate texts of the service on all three operations).
+/// (measured by the reviewer on PR #2235, 2026-12-17: the set_add and
+/// set_delete statements answer the duplicate text on all three operations).
 #[test]
 fn a_set_written_with_a_member_twice_before_the_call_is_refused_first() {
     for (sql, refusal) in [
