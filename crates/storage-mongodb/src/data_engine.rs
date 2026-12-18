@@ -2233,8 +2233,10 @@ impl MongoEngine {
             // empty, has no entry: there is none to delete for the old item,
             // and none is written for the new one. Such a new item reaches
             // here only from an instance whose index checks ran before it
-            // knew of the index, and is accepted as DynamoDB accepts it while
-            // the index is CREATING.
+            // knew of the index, and is accepted as DynamoDB accepts it in
+            // the first moments after UpdateTable adds the index. A key the
+            // index cannot hold (a number sort key of more than 34
+            // significant digits) refuses the write.
             if let Some(old) = old_item
                 && index_recheck::indexable(old, &row.key_schema, &definitions)
             {
@@ -2271,21 +2273,13 @@ impl MongoEngine {
                     &row.key_schema,
                     &key_info.key_schema,
                     &definitions,
-                )
-                .and_then(|entry| {
-                    let filter = index_entry_filter(
-                        &projected,
-                        &row.key_schema,
-                        &key_info.key_schema,
-                        &definitions,
-                    )?;
-                    Ok((filter, entry))
-                });
-                let (filter, entry) = match entry {
-                    Ok(pair) => pair,
-                    Err(StorageError::Validation(_)) => continue,
-                    Err(error) => return Err(error),
-                };
+                )?;
+                let filter = index_entry_filter(
+                    &projected,
+                    &row.key_schema,
+                    &key_info.key_schema,
+                    &definitions,
+                )?;
                 let opts = mongodb::options::ReplaceOptions::builder()
                     .upsert(true)
                     .build();

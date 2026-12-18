@@ -27,6 +27,9 @@ use crate::data::{data_collection_name, document_to_item};
 const ACCOUNT: &str = "123456789012";
 const TABLE: &str = "t_index_recheck";
 
+#[path = "data_engine_index_recheck_precision_tests.rs"]
+mod precision;
+
 /// The replica set URI, or `None` to skip. With
 /// `EXTENDDB_TEST_MONGODB_REQUIRED` set a missing URI is a failure.
 fn uri() -> Option<String> {
@@ -713,9 +716,10 @@ async fn a_sort_key_gsi_without_row_types_is_typed_from_the_table_row() {
 
 /// Index keys of the wrong type, or empty, written by B while its cache and
 /// key info predate the index: every such write is accepted and the item is
-/// left out of the index, as DynamoDB does while an index is CREATING; none
-/// fails, and none is indexed under the wrong type. Once B's cache knows of
-/// the index, B refuses such a write as A does. Such items can be deleted.
+/// left out of the index, as DynamoDB does in the first moments after
+/// UpdateTable adds the index; none fails, and none is indexed under the
+/// wrong type. Once B's cache knows of the index, B refuses such a write as A
+/// does. Such items can be deleted.
 #[tokio::test]
 async fn wrong_typed_index_keys_in_the_window_are_stored_and_not_indexed() {
     let Some(pair) = Pair::new().await else {

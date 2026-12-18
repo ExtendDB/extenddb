@@ -29,8 +29,11 @@
 //! document, as the per-write repair does, so a concurrent write of the item
 //! serializes with it. Reads outside the transactions are only a work list.
 //! A base document that does not decode is left alone, as the backfill
-//! leaves it. The pass ends early once the index row is gone or the table is
-//! being deleted.
+//! leaves it. An item whose key the index cannot hold (a number sort key of
+//! more than 34 significant digits, which only an instance that did not yet
+//! know of the index stores) has no entry; the pass counts it and logs a
+//! warning, as the backfill skips it, and goes on. The pass ends early once
+//! the index row is gone or the table is being deleted.
 //!
 //! One instance runs a given pass: it claims the row for
 //! [`RECONCILE_LEASE`], renews the claim after each batch, and clears the
@@ -84,6 +87,10 @@ pub(crate) struct ReconcileReport {
     pub(crate) stale_entries: usize,
     /// Base items whose entry was missing or out of date.
     pub(crate) missing_entries: usize,
+    /// Base items whose key the index cannot hold (a number sort key of more
+    /// than 34 significant digits), which have no entry. Only an instance
+    /// that did not yet know of the index stores such an item.
+    pub(crate) unindexable_items: usize,
     /// The pass ended early: the index row is gone, the table is being
     /// deleted, or another instance holds the claim.
     pub(crate) ended_early: bool,
@@ -147,7 +154,9 @@ struct Target<'a> {
 }
 
 impl Target<'_> {
-    /// The entry `item` has in the index, if any.
+    /// The entry `item` has in the index, if any. An item whose key the
+    /// index cannot hold (a number sort key of more than 34 significant
+    /// digits) is a `Validation` error.
     fn expected_entry(&self, item: &Item) -> Result<Option<Document>, StorageError> {
         if !indexable(item, &self.row.key_schema, self.definitions) {
             return Ok(None);
@@ -158,15 +167,22 @@ impl Target<'_> {
             &self.key_info.key_schema,
             &self.row.projection,
         );
-        match index_document(
+        index_document(
             &projected,
             &self.row.key_schema,
             &self.key_info.key_schema,
             self.definitions,
-        ) {
-            Ok(entry) => Ok(Some(entry)),
+        )
+        .map(Some)
+    }
+
+    /// [`Self::expected_entry`], where an item whose key the index cannot
+    /// hold has no entry. The base scan counts such items
+    /// ([`ReconcileReport::unindexable_items`]).
+    fn entry_or_none(&self, item: &Item) -> Result<Option<Document>, StorageError> {
+        match self.expected_entry(item) {
             Err(StorageError::Validation(_)) => Ok(None),
-            Err(error) => Err(error),
+            other => other,
         }
     }
 
@@ -255,6 +271,13 @@ impl MongoEngine {
                 "index reconcile: repaired entries"
             );
         }
+        if report.unindexable_items > 0 {
+            tracing::warn!(
+                index_id = %row.index_id,
+                unindexable_items = report.unindexable_items,
+                "index reconcile: items whose index key the index cannot hold have no entry"
+            );
+        }
         Ok(report)
     }
 
@@ -327,7 +350,7 @@ impl MongoEngine {
                     continue;
                 };
                 let expected = match bases.get(&id_key(&base_id)).map(document_to_item) {
-                    Some(Ok(item)) => target.expected_entry(&item)?,
+                    Some(Ok(item)) => target.entry_or_none(&item)?,
                     // A base document that does not decode is left alone,
                     // with whatever entries it has, as the backfill leaves
                     // it.
@@ -372,8 +395,19 @@ impl MongoEngine {
             for base in &bases {
                 // A base document that does not decode is skipped, as the
                 // backfill skips it.
-                let entry = match document_to_item(base) {
-                    Ok(item) => target.expected_entry(&item)?,
+                let entry = match document_to_item(base).map(|item| target.expected_entry(&item)) {
+                    Ok(Ok(entry)) => entry,
+                    Ok(Err(StorageError::Validation(error))) => {
+                        report.unindexable_items += 1;
+                        tracing::warn!(
+                            index_id = %target.row.index_id,
+                            error = %error,
+                            "index reconcile: an item's index key cannot be held by the index; \
+                             the item is stored and has no entry in it"
+                        );
+                        None
+                    }
+                    Ok(Err(error)) => return Err(error),
                     Err(_) => None,
                 };
                 expected.push(entry);
@@ -463,7 +497,7 @@ impl MongoEngine {
                     .await
                     .map_err(TxErr::from)?;
                 let entry = match base.as_ref().map(document_to_item) {
-                    Some(Ok(item)) => target.expected_entry(&item)?,
+                    Some(Ok(item)) => target.entry_or_none(&item)?,
                     Some(Err(_)) => return Ok(Some(Repaired::Done)),
                     None => None,
                 };

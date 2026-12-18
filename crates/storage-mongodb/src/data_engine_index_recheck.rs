@@ -37,7 +37,11 @@
 //! can predate the index. An item whose index key is not of the declared
 //! scalar type, or is empty, gets no entry and is not an error: the write was
 //! accepted before any index check could see the index, as DynamoDB accepts
-//! such a write while the index is CREATING and leaves it out of the index.
+//! such a write in the first moments after UpdateTable adds the index and
+//! leaves it out of the index. An item whose key the index cannot hold (a
+//! number sort key of more than 34 significant digits, which a write on an
+//! instance that knows of the index refuses) is left out of that index with a
+//! warning, and the other indexes are repaired.
 
 use bson::{Bson, Document, doc};
 use extenddb_core::types::{
@@ -495,11 +499,23 @@ impl MongoEngine {
             .transpose();
         let (filter, entry) = match entry {
             Ok(Some(pair)) => pair,
-            Ok(None) | Err(StorageError::Validation(_)) => {
+            Ok(None) => {
                 tracing::debug!(
                     index_id = %row.index_id,
                     "index repair: the item's index key is not of its declared type, or is \
                      empty; it has no entry"
+                );
+                return Ok(());
+            }
+            // The write has landed, and an instance that knew of the index
+            // would have refused it. The item is left out of this index, and
+            // the repair goes on with the table's other indexes.
+            Err(StorageError::Validation(error)) => {
+                tracing::warn!(
+                    index_id = %row.index_id,
+                    error = %error,
+                    "index repair: the item's index key cannot be held by the index; the item \
+                     is stored and has no entry in it"
                 );
                 return Ok(());
             }
