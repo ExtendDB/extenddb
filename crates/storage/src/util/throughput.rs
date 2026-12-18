@@ -4,12 +4,14 @@
 //! A table's stored `provisioned_throughput`, shared by every backend.
 //!
 //! CreateTable stores the request's two capacity members. UpdateTable stores a
-//! [`TableThroughputRecord`], which adds the instant the request raised a unit.
-//! A value without that instant reads as never raised, and a reader that knows
-//! only the two capacity members ignores the others.
+//! [`TableThroughputRecord`], which adds the instant the request raised a unit
+//! and whether the table left `PAY_PER_REQUEST`. A value without that instant
+//! reads as never raised, one without the second member as never on demand,
+//! and a reader that knows only the two capacity members ignores the others.
 
 use extenddb_core::types::{
-    ProvisionedThroughput, ProvisionedThroughputDescription, epoch_seconds_now,
+    BillingMode, BillingModeSummary, ProvisionedThroughput, ProvisionedThroughputDescription,
+    epoch_seconds_now,
 };
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +35,14 @@ pub struct TableThroughputRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub reported_until: Option<f64>,
+    /// Whether an `UpdateTable` switched the table from `PAY_PER_REQUEST`.
+    /// Every later `UpdateTable` that sets the units keeps it.
+    #[serde(
+        rename = "SwitchedFromPayPerRequest",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub switched_from_pay_per_request: bool,
 }
 
 impl TableThroughputRecord {
@@ -51,7 +61,9 @@ impl TableThroughputRecord {
     /// instant and the end of its window: after a raise, the service answers
     /// a request that lowers the units with the instant `DescribeTable`
     /// reported before it, and every later `DescribeTable` reports it too
-    /// (measured in us-east-1 on 2026-12-18).
+    /// (measured in us-east-1 on 2026-12-18). A switch from `PAY_PER_REQUEST`
+    /// sets [`Self::switched_from_pay_per_request`], for
+    /// [`billing_mode_summary`].
     #[must_use]
     pub fn for_update(
         stored: Option<Self>,
@@ -74,6 +86,7 @@ impl TableThroughputRecord {
             write_capacity_units: requested.write_capacity_units,
             last_increase_date_time,
             reported_until,
+            switched_from_pay_per_request: !was_provisioned || before.switched_from_pay_per_request,
         }
     }
 
@@ -90,6 +103,36 @@ impl TableThroughputRecord {
             ..ProvisionedThroughputDescription::default()
         }
     }
+}
+
+/// The `BillingModeSummary` a description reports for a table stored as
+/// `pay_per_request` with the throughput `stored`, created at `creation`
+/// (epoch seconds). The service reports `LastUpdateToPayPerRequestDateTime`
+/// equal to `CreationDateTime` on a table created `PAY_PER_REQUEST`. After a
+/// switch to `PROVISIONED` it reports `BillingMode` `PROVISIONED` with the
+/// `LastUpdateToPayPerRequestDateTime` the table had, in the `UpdateTable`
+/// response and in every `DescribeTable`, while `UPDATING` and once `ACTIVE`.
+/// A table that was never `PAY_PER_REQUEST` has none (measured in us-east-1 on
+/// 2026-12-18). Here `LastUpdateToPayPerRequestDateTime` is always the
+/// creation time, also after a switch to `PAY_PER_REQUEST`, where the service
+/// reports the time that the switch applied.
+#[must_use]
+pub fn billing_mode_summary(
+    pay_per_request: bool,
+    stored: Option<&TableThroughputRecord>,
+    creation: f64,
+) -> Option<BillingModeSummary> {
+    let billing_mode = if pay_per_request {
+        BillingMode::PayPerRequest
+    } else if stored.is_some_and(|record| record.switched_from_pay_per_request) {
+        BillingMode::Provisioned
+    } else {
+        return None;
+    };
+    Some(BillingModeSummary {
+        billing_mode,
+        last_update_to_pay_per_request_date_time: Some(creation),
+    })
 }
 
 /// The `ProvisionedThroughput` a description reports now for a table whose
@@ -114,11 +157,13 @@ mod tests {
             write_capacity_units: 7,
             last_increase_date_time: Some(100.0),
             reported_until: Some(105.0),
+            switched_from_pay_per_request: true,
         };
         let created: TableThroughputRecord =
             serde_json::from_str(r#"{"ReadCapacityUnits":5,"WriteCapacityUnits":7}"#)
                 .expect("a record");
         assert_eq!(created.last_increase_date_time, None);
+        assert!(!created.switched_from_pay_per_request);
         let units: ProvisionedThroughput =
             serde_json::from_str(&serde_json::to_string(&switched).expect("json"))
                 .expect("two members");
@@ -138,9 +183,11 @@ mod tests {
             write_capacity_units: 11,
             last_increase_date_time: Some(1_794_674_043.024),
             reported_until: None,
+            switched_from_pay_per_request: false,
         };
         let switched = TableThroughputRecord {
             reported_until: Some(1_794_674_044.024),
+            switched_from_pay_per_request: true,
             ..raised
         };
         for stored in [raised, switched] {
@@ -159,6 +206,63 @@ mod tests {
                     "{units:?}"
                 );
             }
+        }
+    }
+
+    /// The summary of a table created at 100.0, by its stored billing mode
+    /// and the record that its `UpdateTable` calls left (`None`: no record).
+    #[test]
+    fn the_summary_follows_a_switch_from_pay_per_request() {
+        let units = |n| ProvisionedThroughput {
+            read_capacity_units: n,
+            write_capacity_units: n,
+        };
+        let created: TableThroughputRecord =
+            serde_json::from_str(r#"{"ReadCapacityUnits":1,"WriteCapacityUnits":1}"#)
+                .expect("a record");
+        let switched = TableThroughputRecord::for_update(None, false, &units(1), None);
+        let raised_after_switch =
+            TableThroughputRecord::for_update(Some(switched), true, &units(2), None);
+        let raised = TableThroughputRecord::for_update(Some(created), true, &units(2), None);
+        let summary = |billing_mode| {
+            Some(BillingModeSummary {
+                billing_mode,
+                last_update_to_pay_per_request_date_time: Some(100.0),
+            })
+        };
+        for (row, pay_per_request, stored, expected) in [
+            (
+                "created on demand",
+                true,
+                None,
+                summary(BillingMode::PayPerRequest),
+            ),
+            (
+                "on demand again",
+                true,
+                Some(switched),
+                summary(BillingMode::PayPerRequest),
+            ),
+            ("created provisioned", false, Some(created), None),
+            ("raised", false, Some(raised), None),
+            (
+                "switched",
+                false,
+                Some(switched),
+                summary(BillingMode::Provisioned),
+            ),
+            (
+                "raised after the switch",
+                false,
+                Some(raised_after_switch),
+                summary(BillingMode::Provisioned),
+            ),
+        ] {
+            assert_eq!(
+                billing_mode_summary(pay_per_request, stored.as_ref(), 100.0),
+                expected,
+                "{row}"
+            );
         }
     }
 }

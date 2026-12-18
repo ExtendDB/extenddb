@@ -4,12 +4,12 @@
 //! Helper types and methods for `TableEngine` operations.
 
 use extenddb_core::types::{
-    BillingMode, BillingModeSummary, GsiDescription, LsiDescription,
-    ProvisionedThroughputDescription, SseDescription, SseType, TableDescription, TableStatus,
+    GsiDescription, LsiDescription, ProvisionedThroughputDescription, SseDescription, SseType,
+    TableDescription, TableStatus,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    index_arn, parse_warm_throughput_record, reported_status, stream_arn,
+    billing_mode_summary, index_arn, parse_warm_throughput_record, reported_status, stream_arn,
     table_throughput_description,
 };
 use extenddb_storage::vector_catalog::{VectorIndexCatalogRow, vector_index_descriptions};
@@ -292,13 +292,13 @@ impl PostgresEngine {
             .transpose()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let provisioned_throughput = table_throughput_description(
-            row.provisioned_throughput
-                .clone()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| StorageError::Internal(e.to_string()))?,
-        );
+        let throughput = row
+            .provisioned_throughput
+            .clone()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let provisioned_throughput = table_throughput_description(throughput);
 
         // Fix #12: Unknown table_status is an error, not a silent fallback
         let stored_status = match row.table_status.as_str() {
@@ -316,14 +316,11 @@ impl PostgresEngine {
 
         let creation_epoch = row.creation_epoch.unwrap_or(0.0);
 
-        let billing_mode_summary = if row.billing_mode == "PAY_PER_REQUEST" {
-            Some(BillingModeSummary {
-                billing_mode: BillingMode::PayPerRequest,
-                last_update_to_pay_per_request_date_time: Some(creation_epoch),
-            })
-        } else {
-            None
-        };
+        let billing_mode_summary = billing_mode_summary(
+            row.billing_mode == "PAY_PER_REQUEST",
+            throughput.as_ref(),
+            creation_epoch,
+        );
 
         let latest_stream_arn = row
             .stream_label

@@ -328,3 +328,68 @@ def test_last_increase_date_time_follows_the_measured_answers(increases, row):
                 assert step["sent"] - CLOCK_SLACK_SECONDS <= at <= time.time(), (at, step)
         reported = step["answers"][-1]["ProvisionedThroughput"].get("LastIncreaseDateTime")
     assert "LastIncreaseDateTime" not in increases[row]["deleted"]["ProvisionedThroughput"]
+
+
+# BillingModeSummary around capacity changes, measured on 18 Dec 2026: the
+# table before, each UpdateTable's members, and the BillingMode of the summary
+# the service sent after the first one (None: no summary). The summary carried
+# the LastUpdateToPayPerRequestDateTime of the table before, its
+# CreationDateTime, in the UpdateTable response, a DescribeTable right after
+# and a DescribeTable once ACTIVE, also after the raise that followed.
+SUMMARIES = {
+    "switch_then_raise": (ON_DEMAND, [_provisioned(1, 1), _units(2, 2)], "PROVISIONED"),
+    "raise": (_provisioned(1, 1), [_units(2, 2)], None),
+}
+
+
+@pytest.fixture(scope="module")
+def summaries(dynamodb_client):
+    """Run every row of SUMMARIES once and record the table before the first
+    UpdateTable, then each UpdateTable's answers."""
+    ddb = dynamodb_client
+    names = {row: unique_name("t1082") for row in SUMMARIES}
+    try:
+        for row, (before, _changes, _mode) in SUMMARIES.items():
+            ddb.create_table(TableName=names[row], **KEY, **before)
+        answers = {}
+        for row, (_before, changes, _mode) in SUMMARIES.items():
+            name = names[row]
+            wait_for_active(ddb, name)
+            answers[row] = {"before": ddb.describe_table(TableName=name)["Table"], "after": []}
+            for members in changes:
+                after = answers[row]["after"]
+                after.append(ddb.update_table(TableName=name, **members)["TableDescription"])
+                after.append(ddb.describe_table(TableName=name)["Table"])
+                # A switch to PROVISIONED took 150 to 246 s on DynamoDB
+                # (measured 2026-12-18).
+                wait_for_active(ddb, name, timeout=600)
+                after.append(ddb.describe_table(TableName=name)["Table"])
+        yield answers
+    finally:
+        for name in names.values():
+            try:
+                ddb.delete_table(TableName=name)
+                wait_for_deleted(ddb, name)
+            except ClientError:
+                pass
+
+
+@pytest.mark.parametrize("row", list(SUMMARIES))
+def test_billing_mode_summary_follows_the_measured_answers(summaries, row):
+    """The on-demand table before reports its CreationDateTime as
+    LastUpdateToPayPerRequestDateTime, and each answer after the first
+    UpdateTable carries the measured summary with that time."""
+    before = summaries[row]["before"]
+    mode = SUMMARIES[row][2]
+    if mode is None:
+        assert "BillingModeSummary" not in before, before
+        expected = None
+    else:
+        at = before["CreationDateTime"]
+        assert before["BillingModeSummary"] == {
+            "BillingMode": "PAY_PER_REQUEST",
+            "LastUpdateToPayPerRequestDateTime": at,
+        }, before
+        expected = {"BillingMode": mode, "LastUpdateToPayPerRequestDateTime": at}
+    for answer in summaries[row]["after"]:
+        assert answer.get("BillingModeSummary") == expected, answer
