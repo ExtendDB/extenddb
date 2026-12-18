@@ -96,7 +96,8 @@ pub fn batch_get_keys(keys: &[Item]) -> Result<(), DynamoDbError> {
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn delete_item_key(input: &DeleteItemInput) -> Result<(), DynamoDbError> {
-    item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)
+    item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)?;
+    item_nesting(&input.key)
 }
 
 /// Refuse `DeleteItem` `ExpressionAttributeValues` holding a value of 33
@@ -116,7 +117,8 @@ pub fn delete_item_values(input: &DeleteItemInput) -> Result<(), DynamoDbError> 
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn update_item_key(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
-    item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)
+    item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)?;
+    item_nesting(&input.key)
 }
 
 /// Refuse `PutItem` `ExpressionAttributeValues` holding a value of 33
@@ -229,15 +231,22 @@ pub fn condition_values(
 /// same on both sends; two other rows answered nesting on one send and the
 /// number on the other.
 ///
-/// The message carries no prefix, as `PutItem`'s item errors already ship
-/// without one.
+/// The nesting message carries the prefix. The number message carries none
+/// here, though the service prefixes it (measured 2026-12-18); that is a
+/// separate divergence.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the item's text.
 pub fn put_item_item(input: &PutItemInput) -> Result<(), DynamoDbError> {
     crate::validation::validate_item_numbers(&input.item)?;
-    crate::validation::validate_item_nesting_depth(&input.item)
+    item_nesting(&input.item)
+}
+
+/// The nesting refusal of an item or key, with the prefix `PutItem`,
+/// `UpdateItem` and `DeleteItem` use.
+fn item_nesting(item: &Item) -> Result<(), DynamoDbError> {
+    crate::validation::validate_item_nesting_depth(item).map_err(|err| single_write(message(err)))
 }
 
 /// Refuse a `TransactGetItems` key holding a number the service cannot read,
@@ -333,7 +342,16 @@ pub fn transact_write_item(item: &TransactWriteItem) -> Result<(), DynamoDbError
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn update_item_values(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
-    values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
+    values_nesting_then_numbers(input.expression_attribute_values.as_ref())
+        .map_err(single_write)?;
+    // A legacy `AttributeUpdates` value nested as deep as an item may not is
+    // refused here, ahead of the table lookup (measured 2026-12-18).
+    single_write_values_nesting(
+        input
+            .attribute_updates
+            .iter()
+            .flat_map(|updates| updates.values().filter_map(|u| u.value.as_ref())),
+    )
 }
 
 /// Why `ImportTable` refuses a row holding a number the service cannot read.

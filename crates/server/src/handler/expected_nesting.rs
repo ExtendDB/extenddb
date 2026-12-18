@@ -30,14 +30,20 @@ pub(super) fn older_form(operation: &str, depth: usize, input: &Value) -> bool {
 
 /// Whether the texts of [`bare_nesting_text`] go without
 /// `1 validation error detected: `: a request in the [`older_form`] (`older`)
-/// with no `ExpressionAttributeValues`. Beside those values the service
-/// answers an `Expected` value with its usage text, and a value nested past
-/// the limit in them with a text that names its key (#1858).
+/// that does not carry both `ExpressionAttributeValues` and an `Expected`.
+/// Beside both the service answers an `Expected` value with its usage text.
+/// A value nested past the limit in `ExpressionAttributeValues` has a text
+/// that names its key, which is not built yet (#1858). An item, key or
+/// `AttributeUpdates` value goes bare with or without those values (measured
+/// 2026-12-18, us-east-1: a `PutItem` item of 63 maps beside a condition and
+/// its values, and a `Key` of 63 maps beside an update expression and its
+/// values).
 pub(super) fn expected_nesting_is_bare(older: bool, input: &Value) -> bool {
     older
-        && input
+        && (input
             .get("ExpressionAttributeValues")
             .is_none_or(Value::is_null)
+            || input.get("Expected").is_none_or(Value::is_null))
 }
 
 /// The JSON levels of `input` counted over the members that the operation
@@ -70,9 +76,6 @@ fn read_levels(operation: &str, input: &Value) -> usize {
                 1 + entries.values().map(entry).max().unwrap_or(0)
             })
     };
-    // `put_item_item` refuses a PutItem `Item` this deep first, with the text
-    // alone (#814). The `Item` arm changes no answer until that text carries
-    // the prefix.
     let item = if operation == "PutItem" {
         "Item"
     } else {
@@ -206,8 +209,8 @@ mod tests {
     #[test]
     fn the_older_form_counts_the_expression_attribute_values() {
         // Each body, and whether `PutItem`, `UpdateItem` and `DeleteItem` read
-        // it in the older form (measured 2026-12-17, us-east-1). The nesting
-        // text keeps its prefix beside `ExpressionAttributeValues`.
+        // it in the older form (measured 2026-12-17, us-east-1). Without an
+        // `Expected` the nesting text goes bare in that form.
         let leaf = json!({"S": "leaf"});
         let set = json!({"SS": ["x"]});
         let rows = [
@@ -215,28 +218,51 @@ mod tests {
                 "values-maps-62",
                 json!({"ExpressionAttributeValues": {":v": maps(62, &leaf)}}),
                 false,
+                false,
             ),
             (
                 "values-maps-62-around-set",
                 json!({"ExpressionAttributeValues": {":v": maps(62, &set)}}),
+                true,
                 true,
             ),
             (
                 "value-maps-62-beside-values",
                 json!({"Expected": {"a": {"Value": maps(62, &leaf)}}, "ExpressionAttributeValues": {":v": leaf}}),
                 true,
+                false,
             ),
         ];
-        for (name, body, older) in rows {
+        for (name, body, older, bare) in rows {
             let depth = nesting_depth(body.to_string().as_bytes());
             for op in ["PutItem", "UpdateItem", "DeleteItem"] {
                 assert_eq!(older_form(op, depth, &body), older, "{name} {op}");
-                assert!(
-                    !expected_nesting_is_bare(older_form(op, depth, &body), &body),
+                assert_eq!(
+                    expected_nesting_is_bare(older_form(op, depth, &body), &body),
+                    bare,
                     "{name} {op}"
                 );
             }
             assert!(!older_form("TransactWriteItems", depth, &body), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_item_or_key_goes_bare_beside_a_condition_and_its_values() {
+        // A `PutItem` item of 63 maps beside a condition and its values, and
+        // a `Key` of 63 maps beside an update expression and its values,
+        // answer the nesting text with no prefix (measured 2026-12-18,
+        // us-east-1). `Expected` beside values keeps the usage text.
+        let leaf = json!({"S": "leaf"});
+        let values = json!({":s": {"S": "s"}});
+        let put = json!({"Item": {"d": maps(63, &leaf)}, "ExpressionAttributeValues": values});
+        let update = json!({"Key": {"pk": maps(63, &leaf)}, "ExpressionAttributeValues": values});
+        for (op, body) in [("PutItem", put), ("UpdateItem", update)] {
+            let depth = nesting_depth(body.to_string().as_bytes());
+            assert!(
+                expected_nesting_is_bare(older_form(op, depth, &body), &body),
+                "{op}"
+            );
         }
     }
 
