@@ -277,6 +277,12 @@ impl CassandraCatalogStore {
         user_name: &str,
         password: &str,
     ) -> OpResult<bool> {
+        // A name with an empty part names no user. It runs the same one
+        // bcrypt check against the fixed hash as an unknown user does.
+        if crate::password_hash_store::names_no_principal(&[account_id, user_name]) {
+            return extenddb_storage::password::verify_stored_password(password.to_owned(), None)
+                .await;
+        }
         let catalog_keyspace = self.catalog_keyspace();
         let query = format!(
             "SELECT password_hash FROM {catalog_keyspace}.iam_users \
