@@ -377,9 +377,23 @@ async fn answer_after_the_commit_with_a_later_holder(
         .await
         .expect("the first send takes the token");
     let pause = test_pause::arm(&token);
+    // The send's deadline also covers its pause, the first send's commit and
+    // the later send's locks, so it is wider than `send`'s: the test pins the
+    // order of the answers, and a send that waits on the later holder, which
+    // stays open until the send answers, still fails at it.
     let paused = {
         let (pool, token) = (pool.clone(), token.clone());
-        tokio::spawn(async move { send(&pool, ACCOUNT, &token, paused_fp, Duration::ZERO).await })
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await.expect("begin the paused send");
+            let answer = tokio::time::timeout(
+                Duration::from_secs(60),
+                check_idempotency_token_in_tx(&mut tx, ACCOUNT, &token, paused_fp),
+            )
+            .await
+            .expect("the paused send waited on the later send");
+            tx.rollback().await.expect("rollback the paused send");
+            answer
+        })
     };
     tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
         .await

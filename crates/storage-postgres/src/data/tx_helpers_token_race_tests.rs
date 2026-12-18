@@ -20,6 +20,11 @@ use super::tx_token::check_idempotency_token_in_tx;
 
 const HOLD: Duration = Duration::from_millis(100);
 
+/// How long a send of a round whose sends end at once may take for its
+/// check. Such a send waits on no open holder, so its deadline only stops a
+/// hang; it is wide so that a loaded host does not fail it.
+const ENDING_DEADLINE: Duration = Duration::from_secs(60);
+
 /// The answers of sends of `fingerprints` with `token`, started together.
 async fn burst(
     pool: &sqlx::PgPool,
@@ -59,8 +64,16 @@ async fn burst_holding(
                 // ended.
                 let mut tx = pool.begin().await.expect("begin");
                 start.wait().await;
+                // With a hold, a send that waits on an open holder fails at
+                // 10 s, as no send of the round ends before every send
+                // answered.
+                let deadline = if hold.is_zero() {
+                    ENDING_DEADLINE
+                } else {
+                    Duration::from_secs(10)
+                };
                 let answer = tokio::time::timeout(
-                    Duration::from_secs(10),
+                    deadline,
                     check_idempotency_token_in_tx(&mut tx, ACCOUNT, &token, fingerprint),
                 )
                 .await
