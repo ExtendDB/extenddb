@@ -10,6 +10,7 @@
 //! `MongoDB` Change Streams, to maintain behavioral parity (explicit sequence numbers,
 //! shard assignment, retention cleanup).
 
+use crate::data::stored::StoredDoc;
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use mongodb::bson::DateTime as BsonDateTime;
@@ -150,7 +151,7 @@ impl MongoEngine {
         table_id: &str,
     ) -> Result<(), StorageError> {
         let shards_coll = self.data_db.collection::<Document>("stream_shards");
-        let records_coll = self.data_db.collection::<Document>("stream_records");
+        let records_coll = self.data_db.collection::<StoredDoc>("stream_records");
 
         // Collect shard_ids for this table so we can delete their records.
         // Records don't carry table_id directly — they're addressed by shard_id.
@@ -287,7 +288,7 @@ impl StreamEngine for MongoEngine {
                         { "$match": { "$expr": record_match } },
                         { "$sort": { "sequence_number": 1 } },
                         { "$limit": limit },
-                        { "$project": { "_id": 0, "record_data": 1 } },
+                        { "$project": { "_id": 0, "record_data": 1, "names_escaped": 1 } },
                     ],
                     "as": "records",
                 } },
@@ -297,15 +298,18 @@ impl StreamEngine for MongoEngine {
                     "shard_id": 1,
                     "has_record": { "$ne": [{ "$type": "$records" }, "missing"] },
                     "record_data": "$records.record_data",
+                    "names_escaped": "$records.names_escaped",
                 } },
             ];
             let cursor = self
                 .data_db
                 .collection::<Document>("stream_shards")
                 .aggregate(pipeline)
+                .with_type::<StoredDoc>()
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             let docs: Vec<Document> = cursor
+                .map_ok(Document::from)
                 .try_collect()
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -396,7 +400,7 @@ impl StreamEngine for MongoEngine {
         retention_hours: i64,
     ) -> BoxFuture<'_, Result<u64, StorageError>> {
         Box::pin(async move {
-            let records_coll = self.data_db.collection::<Document>("stream_records");
+            let records_coll = self.data_db.collection::<StoredDoc>("stream_records");
             let cutoff = time::OffsetDateTime::now_utc()
                 - std::time::Duration::from_secs(retention_hours as u64 * 3600);
             let cutoff_bson = BsonDateTime::from_millis(cutoff.unix_timestamp() * 1000);
@@ -496,7 +500,7 @@ impl StreamEngine for MongoEngine {
         account_id: &str,
         stream_arn_val: &str,
         shard_id: &str,
-    ) -> BoxFuture<'_, Result<(), StorageError>> {
+    ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         let account_id = account_id.to_owned();
         let stream_arn_val = stream_arn_val.to_owned();
         let shard_id = shard_id.to_owned();
@@ -525,7 +529,7 @@ impl StreamEngine for MongoEngine {
     ) -> BoxFuture<'_, Result<Option<String>, StorageError>> {
         let shard_id = shard_id.to_owned();
         Box::pin(async move {
-            let records_coll = self.data_db.collection::<Document>("stream_records");
+            let records_coll = self.data_db.collection::<StoredDoc>("stream_records");
             let opts = FindOptions::builder()
                 .sort(doc! { "sequence_number": -1 })
                 .limit(1)
@@ -535,7 +539,7 @@ impl StreamEngine for MongoEngine {
                 .with_options(opts)
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let docs: Vec<Document> = cursor
+            let docs: Vec<StoredDoc> = cursor
                 .try_collect()
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;

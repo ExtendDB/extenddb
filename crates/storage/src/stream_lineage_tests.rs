@@ -80,6 +80,19 @@ fn the_two_refusals_are_the_measured_sentences() {
 }
 
 #[test]
+fn an_enable_without_a_view_type_is_the_measured_sentence() {
+    for current in [None, Some(spec(false, None))] {
+        match stream_change("t", current.as_ref(), &spec(true, None)) {
+            Err(StorageError::Validation(m)) => assert_eq!(
+                m,
+                "One or more parameter values were invalid: If stream is being enabled then UpdateViewType is required"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
 fn a_refused_disable_of_a_disabled_stream_closes_the_current_label_first() {
     let label = "2026-10-20T10:00:00.000";
     let disabled = spec(false, Some(StreamViewType::NewImage));
@@ -286,8 +299,16 @@ fn a_re_enabled_table_has_two_streams_and_only_the_new_one_is_enabled() {
     );
     assert_eq!(open_shard_ids(&shards).len(), 4);
 
-    // Each ARN accepts only its own stream's shards.
-    validate_shard(Some(&t), OLD, &shards, &old.shards[0].shard_id).unwrap();
+    // Each ARN accepts only its own stream's shards, and answers the shard's
+    // ending number: the old stream's shards are closed, the new one's open.
+    assert_eq!(
+        validate_shard(Some(&t), OLD, &shards, &old.shards[0].shard_id).unwrap(),
+        Some("5".to_owned())
+    );
+    assert_eq!(
+        validate_shard(Some(&t), NEW, &shards, &new.shards[0].shard_id).unwrap(),
+        None
+    );
     for (label, shard) in [
         (OLD, &new.shards[0].shard_id),
         (NEW, &old.shards[0].shard_id),

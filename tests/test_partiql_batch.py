@@ -488,7 +488,10 @@ def test_member_delete_missing_key_with_predicate_is_a_no_op(dynamodb_client, bt
 # A statement that translates and fails the check of its request counts as a
 # read or a write, and not in the check for two statements on one item. The
 # errors of the item operation a statement runs as name its table (measured
-# 2026-11-05 against a table with a global secondary index).
+# 2026-11-05 against a table with a global secondary index). A WHERE condition
+# or an update expression that the service refuses fails the translation,
+# ahead of an update of a key attribute and a path into a key attribute
+# (measured 2026-12-18).
 
 MIXED = "Read and write requests together in the same batch is not supported."
 DUPLICATES = "Provided list of item keys contains duplicates"
@@ -499,6 +502,27 @@ INDEX_KEY_TYPE = (
     "One or more parameter values were invalid: Type mismatch for Index Key g Expected: S "
     "Actual: N IndexName: gsi"
 )
+OPERAND_TYPE = (
+    "Incorrect operand type for operator or function; operator or function: {}, operand type: {}"
+)
+BEGINS_WITH_N = OPERAND_TYPE.format("begins_with", "N")
+# A condition function as an argument of `contains`, or as the first argument
+# of `attribute_type`, is the BOOL its condition gives, so a write with one
+# translates (measured 2026-12-18, #2131).
+CALL_ARGUMENTS = {
+    "exists-in-contains": "contains(attribute_exists(a), 1)",
+    "exists-in-contains-of-true": "contains(attribute_exists(a), true)",
+    "not-exists-in-contains": "contains(attribute_not_exists(a), 1)",
+    "exists-in-contains-of-a-string": "contains(s, attribute_exists(a))",
+    "exists-in-contains-of-a-list": "contains(l, attribute_exists(a))",
+    "two-calls-in-contains": "contains(attribute_exists(a), attribute_exists(b))",
+    "exists-in-attribute-type": "attribute_type(attribute_exists(a), 'BOOL')",
+}
+CALL_WRITES = {
+    f"{verb}-{name}": f"{head} WHERE pk = '{{k}}' AND sk = 'b' AND {condition}"
+    for verb, head in (("update", "UPDATE {t} SET a = 9"), ("delete", "DELETE FROM {t}"))
+    for name, condition in CALL_ARGUMENTS.items()
+}
 
 
 def _key_update(name):
@@ -597,6 +621,45 @@ def test_a_read_that_does_not_translate_is_no_read(dynamodb_client, gtable, stat
                 "these paths; path one: [a], path two: [a]"
             ),
         ),
+        (
+            "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' AND b < attribute_exists(a)",
+            _validation(OPERAND_TYPE.format("<", "BOOL")),
+        ),
+        (
+            "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "DELETE FROM {t} WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{k}' AND sk = 'b'",
+            _validation(OPERAND_TYPE.format("list_append", "N")),
+        ),
+        (
+            "UPDATE {t} SET pk = 'z' WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "UPDATE {t} SET g = 1 WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' AND NOT pk.c = 1 "
+            "AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "DELETE FROM {t} WHERE pk = '{k}' AND sk = 'b' AND NOT pk.c = 1 "
+            "AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' "
+            "AND begins_with(s, attribute_exists(a))",
+            _validation(OPERAND_TYPE.format("begins_with", "BOOL")),
+        ),
     ],
     ids=[
         "no-sort-key",
@@ -606,6 +669,15 @@ def test_a_read_that_does_not_translate_is_no_read(dynamodb_client, gtable, stat
         "returning",
         "missing-table",
         "overlapping-paths",
+        "condition-call-operand",
+        "condition-operand-type",
+        "delete-condition-operand-type",
+        "update-expression-operand-type",
+        "condition-ahead-of-a-key-update",
+        "condition-ahead-of-an-index-key-type",
+        "condition-ahead-of-a-path-into-a-key",
+        "delete-condition-ahead-of-a-path-into-a-key",
+        "condition-call-argument-type",
     ],
 )
 def test_a_write_that_does_not_translate_is_no_write(dynamodb_client, gtable, statement, error):
@@ -658,6 +730,8 @@ def test_a_failed_read_beside_a_write_lets_the_write_run(dynamodb_client, gtable
          "UPDATE {t} SET g = 1 WHERE pk = '{k}' AND sk = 'b'"],
         ["SELECT * FROM {t} WHERE pk = '{s}' AND sk = 'b'",
          "UPDATE {t} SET a.b = 1 WHERE pk = '{k}' AND sk = 'b'"],
+        *([write, "SELECT * FROM {t} WHERE pk = '{s}' AND sk = 'b'"]
+          for write in CALL_WRITES.values()),
     ],
     ids=[
         "update",
@@ -667,6 +741,7 @@ def test_a_failed_read_beside_a_write_lets_the_write_run(dynamodb_client, gtable
         "missing-item",
         "index-key-type",
         "document-path",
+        *CALL_WRITES,
     ],
 )
 def test_a_statement_that_translates_counts_toward_the_mix(dynamodb_client, gtable, statements):
@@ -701,6 +776,23 @@ def test_a_statement_that_translates_counts_toward_the_mix(dynamodb_client, gtab
                 "these paths; path one: [a], path two: [a]"
             ),
         ),
+        (
+            "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' AND b < attribute_exists(a)",
+            _validation(OPERAND_TYPE.format("<", "BOOL")),
+        ),
+        (
+            "UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{k}' AND sk = 'b'",
+            _validation(OPERAND_TYPE.format("list_append", "N")),
+        ),
+        (
+            "DELETE FROM {t} WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "DELETE FROM {t} WHERE pk = '{k}' AND sk = 'b' "
+            "AND begins_with(s, attribute_exists(a))",
+            _validation(OPERAND_TYPE.format("begins_with", "BOOL")),
+        ),
     ],
     ids=[
         "insert-parameter",
@@ -711,6 +803,10 @@ def test_a_statement_that_translates_counts_toward_the_mix(dynamodb_client, gtab
         "set-index-key-type",
         "insert-index-key-type",
         "overlapping-paths",
+        "condition-call-operand",
+        "update-expression-operand-type",
+        "delete-condition-operand-type",
+        "delete-condition-call-argument-type",
     ],
 )
 def test_a_write_refused_before_its_item_is_not_a_duplicate(
@@ -795,8 +891,9 @@ def test_a_read_refused_before_its_item_is_not_a_duplicate(
         "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' AND a = 99",
         "UPDATE {t} SET b = m + 1 WHERE pk = '{k}' AND sk = 'b'",
         "UPDATE {t} SET a.b = 1 WHERE pk = '{k}' AND sk = 'b'",
+        *CALL_WRITES.values(),
     ],
-    ids=["update", "failed-condition", "operand-type", "document-path"],
+    ids=["update", "failed-condition", "operand-type", "document-path", *CALL_WRITES],
 )
 def test_two_writes_that_reach_one_item_are_duplicates(dynamodb_client, gtable, first):
     pk = put(dynamodb_client, gtable, "dup-reached")
@@ -998,9 +1095,23 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
          (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET a.b = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
+        # Measured 2026-11-20.
+        ([UPDATE_A, "UPDATE {t} SET a = z + gs WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
+        # Measured 2026-12-14 on an item whose list l has two elements.
+        ([UPDATE_A, "UPDATE {t} SET a = l[5] WHERE pk = '{list}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET pk = 'z' WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
+        # Measured 2026-12-18: a statement whose condition is refused.
+        ([UPDATE_A,
+          "UPDATE {t} SET a = 9 WHERE pk = '{ok2}' AND sk = 'b' AND begins_with(1, s)"],
+         "TOTAL", (2.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET g = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (2.0, None, None)),
+        # Measured 2026-12-14: the sum is a number, refused for the string key g
+        # before the item is read.
+        ([UPDATE_A, "UPDATE {t} SET g = z + gs WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
         (["DELETE FROM {t} WHERE pk = '{ok}' AND sk = 'b'",
           "DELETE FROM {t} WHERE pk = '{missing}' AND sk = 'b'"], "INDEXES", (3.0, 2.0, 1.0)),
@@ -1019,8 +1130,12 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         "failed-delete-condition",
         "operand-type",
         "document-path",
+        "absent-attribute",
+        "list-index-past-the-end",
         "key-update-is-not-charged",
+        "refused-condition-is-not-charged",
         "index-key-type-is-not-charged",
+        "index-key-sum-is-not-charged",
         "deletes",
         "inserts",
     ],
@@ -1029,10 +1144,12 @@ def test_a_failed_write_is_charged_on_its_table(dynamodb_client, gtable, stateme
     put(dynamodb_client, gtable, "cap-ok")
     put(dynamodb_client, gtable, "cap-ok2")
     put(dynamodb_client, gtable, "cap-big", **BIG)
+    put(dynamodb_client, gtable, "cap-list", l={"L": [{"N": "4"}, {"N": "5"}]})
     names = {
         "ok": "cap-ok",
         "ok2": "cap-ok2",
         "big": "cap-big",
+        "list": "cap-list",
         "missing": f"cap-missing-{uuid.uuid4().hex[:6]}",
         "missing2": f"cap-missing-{uuid.uuid4().hex[:6]}",
     }

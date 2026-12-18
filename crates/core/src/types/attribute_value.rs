@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -46,6 +47,7 @@ impl Serialize for AttributeValue {
             Self::N(v) => map.serialize_entry("N", v)?,
             Self::B(v) => map.serialize_entry("B", &BASE64.encode(v))?,
             Self::SS(v) => map.serialize_entry("SS", &v.iter().collect::<Vec<_>>())?,
+            Self::NS(v) if ITEM_API_ORDER.get() => map.serialize_entry("NS", &numeric_order(v))?,
             Self::NS(v) => map.serialize_entry("NS", &v.iter().collect::<Vec<_>>())?,
             Self::BS(v) => {
                 let encoded: Vec<String> = v.iter().map(|b| BASE64.encode(b)).collect();
@@ -58,6 +60,94 @@ impl Serialize for AttributeValue {
         }
         map.end()
     }
+}
+
+thread_local! {
+    /// Set while [`in_answer_order`] writes the error answer of an operation
+    /// that lists number sets by value.
+    static ITEM_API_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the answers of `operation` list the members of each `NS` in
+/// numeric order. `DynamoDB` lists them so in the items that `GetItem`,
+/// `Query`, `Scan`, `BatchGetItem`, `TransactGetItems` and `SearchVectors`
+/// return, in the `Attributes` of `PutItem`, `UpdateItem` and `DeleteItem`,
+/// and in the item of a failed condition of those writes and of
+/// `TransactWriteItems` (measured 2026-12-15 and 2026-12-16). Every other
+/// answer and the text that the backends store list them in the text order
+/// of the members, as 1.1.0 did. The answers of the `PartiQL` operations and
+/// stream records are among them, where `DynamoDB` uses another order
+/// (#2292). The `PartiQL` operations read and write through the handlers of
+/// these operations, so each transport applies the order to the answer of
+/// the operation that the request names.
+fn lists_number_sets_by_value(operation: &str) -> bool {
+    matches!(
+        operation,
+        "GetItem"
+            | "Query"
+            | "Scan"
+            | "BatchGetItem"
+            | "TransactGetItems"
+            | "SearchVectors"
+            | "PutItem"
+            | "UpdateItem"
+            | "DeleteItem"
+            | "TransactWriteItems"
+    )
+}
+
+/// Put the members of each `NS` in `answer`, the answer of `operation`, in
+/// numeric order when [`lists_number_sets_by_value`] says so. In these
+/// answers an object whose one member is `NS` holding strings is an `NS`
+/// value: an item maps attribute names to objects, and the `Responses` of
+/// `BatchGetItem` maps table names to lists of items.
+pub fn order_answer(operation: &str, answer: &mut serde_json::Value) {
+    fn order(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.len() == 1
+                    && let Some(serde_json::Value::Array(members)) = map.get_mut("NS")
+                    && members.iter().all(serde_json::Value::is_string)
+                {
+                    members.sort_by_cached_key(|n| {
+                        crate::expression::number_value(n.as_str().unwrap_or_default())
+                    });
+                } else {
+                    map.values_mut().for_each(order);
+                }
+            }
+            serde_json::Value::Array(values) => values.iter_mut().for_each(order),
+            _ => {}
+        }
+    }
+    if lists_number_sets_by_value(operation) {
+        order(answer);
+    }
+}
+
+/// Run `write`, which writes the error answer of `operation`, with the
+/// members of each `NS` it serializes in numeric order when
+/// [`lists_number_sets_by_value`] says so: the item of a failed condition.
+pub fn in_answer_order<R>(operation: &str, write: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ITEM_API_ORDER.set(self.0);
+        }
+    }
+    let _restore = Restore(ITEM_API_ORDER.replace(lists_number_sets_by_value(operation)));
+    write()
+}
+
+/// The members of an `NS` in the order the service lists them in an item
+/// that an item API returns: by value, as the expression evaluator compares
+/// numbers (measured 2026-12-15). A member that is not a number the service
+/// can store comes first, in text order: only a request that the number check
+/// refuses, or an item that an older release stored, can hold one.
+fn numeric_order(set: &BTreeSet<String>) -> Vec<&String> {
+    let mut members: Vec<&String> = set.iter().collect();
+    members.sort_by_cached_key(|n| crate::expression::number_value(n));
+    members
 }
 
 impl<'de> Deserialize<'de> for AttributeValue {
@@ -73,6 +163,96 @@ pub const EMPTY_ATTRIBUTE_VALUE: &str =
     "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
 /// The deserializer's text for a value with more than one type descriptor.
 pub const MULTI_ATTRIBUTE_VALUE: &str = "Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes";
+/// The deserializer's text for an `SS` member that is not a string.
+pub const NULL_SET_MEMBER: &str = "One or more parameter values were invalid: An string set may not have a null string as a member";
+
+/// The service's texts for a `B` value or a `BS` member it cannot decode
+/// (measured 2026-11-20), with its spelling. See [`decode_base64`].
+const BASE64_TEXTS: [&str; 3] = [
+    "Buffer is too short for base64 encoding",
+    "Base64 encoded length is expected a multiple of 4 bytes but found: ",
+    "Invalid last non-pad Base64 character dectected",
+];
+
+/// The decoder of a `B` value or a `BS` member outside a PartiQL parameter.
+const UNPADDED: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// Decode the text of a `B` value or a `BS` member. Measured 2026-11-21: the
+/// service reads it with its `=` padding left out or cut short, in an item
+/// and in an expression attribute value.
+pub fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
+    decode_with(&UNPADDED, text)
+}
+
+/// Decode the text of a `B` value or a `BS` member of a PartiQL parameter,
+/// which must carry its `=` padding (measured 2026-11-21).
+pub fn decode_padded_base64(text: &str) -> Result<Vec<u8>, String> {
+    decode_with(&BASE64, text)
+}
+
+fn decode_with(engine: &GeneralPurpose, text: &str) -> Result<Vec<u8>, String> {
+    let [too_short, length, last_character] = BASE64_TEXTS;
+    engine.decode(text).map_err(|_| match text.len() {
+        1 => too_short.to_owned(),
+        2 if text == "==" => String::new(),
+        n if n % 4 != 0 => format!("{length}{n}"),
+        _ if text
+            .trim_end_matches('=')
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') =>
+        {
+            last_character.to_owned()
+        }
+        _ => String::new(),
+    })
+}
+
+/// Whether `message` is a text of [`decode_base64`], which the service sends
+/// as it is, and an empty one as no message.
+#[must_use]
+pub fn is_base64_refusal(message: &str) -> bool {
+    message.is_empty() || BASE64_TEXTS.iter().any(|text| message.starts_with(text))
+}
+
+/// Check the `B` text and each string member of a `BS` of a wire attribute
+/// value with `decode`, in the values of its `M` and `L` too, in the order
+/// the deserializer reads them. An operation whose decoder is not the
+/// deserializer's calls it on the raw JSON ahead of deserializing. A payload
+/// of another JSON type, a `BS` member that is not a string and a value that
+/// is not a JSON object are left to the deserializer, which refuses them.
+/// `serde_json` caps the depth at 128.
+///
+/// # Errors
+///
+/// The refusal of the first text `decode` refuses.
+pub fn check_binaries<E>(
+    value: &serde_json::Value,
+    decode: fn(&str) -> Result<Vec<u8>, E>,
+) -> Result<(), E> {
+    use serde_json::Value;
+    let Value::Object(members) = value else {
+        return Ok(());
+    };
+    members
+        .iter()
+        .try_for_each(|(tag, payload)| match (tag.as_str(), payload) {
+            ("B", Value::String(text)) => decode(text).map(drop),
+            ("BS", Value::Array(set)) => set
+                .iter()
+                .filter_map(Value::as_str)
+                .try_for_each(|text| decode(text).map(drop)),
+            ("M", Value::Object(entries)) => entries
+                .values()
+                .try_for_each(|entry| check_binaries(entry, decode)),
+            ("L", Value::Array(items)) => items
+                .iter()
+                .try_for_each(|item| check_binaries(item, decode)),
+            _ => Ok(()),
+        })
+}
 
 impl<'de> Visitor<'de> for AttributeValueVisitor {
     type Value = AttributeValue;
@@ -132,7 +312,10 @@ fn rendered_per_level(message: String) -> String {
 /// The value of one type descriptor: `key` is the descriptor (`S`, `L`, ...)
 /// and `value` its payload. The error is the message; the caller turns it
 /// into its deserializer's error.
-fn from_descriptor(key: &str, value: serde_json::Value) -> Result<AttributeValue, String> {
+pub(crate) fn from_descriptor(
+    key: &str,
+    value: serde_json::Value,
+) -> Result<AttributeValue, String> {
     use serde_json::Value;
     match key {
         "S" => match value {
@@ -151,10 +334,7 @@ fn from_descriptor(key: &str, value: serde_json::Value) -> Result<AttributeValue
             let b64 = value
                 .as_str()
                 .ok_or_else(|| "B value must be a base64 string".to_owned())?;
-            let bytes = BASE64
-                .decode(b64)
-                .map_err(|e| format!("invalid base64: {e}"))?;
-            Ok(AttributeValue::B(bytes))
+            Ok(AttributeValue::B(decode_base64(b64)?))
         }
         "SS" => string_set(&value),
         "NS" => number_set(&value),
@@ -211,9 +391,7 @@ fn string_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
         .map(|v| {
             v.as_str()
                 .map(std::borrow::ToOwned::to_owned)
-                .ok_or_else(|| {
-                    "One or more parameter values were invalid: An string set may not have a null string as a member".to_owned()
-                })
+                .ok_or_else(|| NULL_SET_MEMBER.to_owned())
         })
         .collect::<Result<_, _>>()?;
     let values: Vec<String> = arr
@@ -271,9 +449,7 @@ fn binary_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
         .iter()
         .map(|v| {
             let b64 = v.as_str().ok_or_else(|| EMPTY_ATTRIBUTE_VALUE.to_owned())?;
-            BASE64
-                .decode(b64)
-                .map_err(|e| format!("invalid base64: {e}"))
+            decode_base64(b64)
         })
         .collect::<Result<_, _>>()?;
     if set.len() != arr.len() {
@@ -388,6 +564,69 @@ mod tests {
         let json = serde_json::to_string(&val).unwrap();
         let parsed: AttributeValue = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, val);
+    }
+
+    /// In the error answer and the answer of an item API, an `NS` is listed in
+    /// numeric order, whatever order it was read in, as the service lists the
+    /// members of a set that an item API returns (measured 2026-12-15).
+    /// Members whose nearest binary64 values are equal keep their exact
+    /// order. A member that is not a number goes first. Elsewhere, and after
+    /// such an answer, the members keep their text order.
+    #[test]
+    fn a_number_set_is_written_in_numeric_order() {
+        let low = "-12345678901234567890123456789012345679";
+        let high = "-12345678901234567890123456789012345678";
+        let below = "9999999999999999999999999999999999999.9";
+        let above = "10000000000000000000000000000000000001";
+        let tenth = "-0.1000000000000000055511151231257827";
+        for (read, written) in [
+            (
+                serde_json::json!(["10", "9", "-1", "1.5", "0", "1e2", "0.001", "-0.5"]),
+                serde_json::json!(["-1", "-0.5", "0", "0.001", "1.5", "9", "10", "100"]),
+            ),
+            (
+                serde_json::json!([
+                    high, low, above, below, "-0.1", tenth, "-0", "2.5E-3", "-7E1"
+                ]),
+                serde_json::json!([low, high, "-70", tenth, "-0.1", "0", "0.0025", below, above]),
+            ),
+            (
+                serde_json::json!(["1", "abc", "-1"]),
+                serde_json::json!(["abc", "-1", "1"]),
+            ),
+        ] {
+            let value: AttributeValue =
+                serde_json::from_value(serde_json::json!({ "NS": read })).unwrap();
+            let json = in_answer_order("PutItem", || serde_json::to_value(&value)).unwrap();
+            assert_eq!(json, serde_json::json!({ "NS": written }), "{read}");
+            let AttributeValue::NS(set) = &value else {
+                unreachable!()
+            };
+            let text_order = serde_json::json!({ "NS": set.iter().collect::<Vec<_>>() });
+            let json = serde_json::to_value(&value).unwrap();
+            assert_eq!(json, text_order, "{read}");
+            let json = in_answer_order("ExecuteStatement", || serde_json::to_value(&value));
+            assert_eq!(json.unwrap(), text_order, "{read}");
+            // An attribute named `NS` holding an `NS`, and a map whose member
+            // `NS` holds an `SS`.
+            let strings = serde_json::json!({ "M": { "NS": { "SS": ["10", "9"] } } });
+            let mut answer =
+                serde_json::json!({ "Responses": { "tbl": [{ "NS": text_order, "m": strings }] } });
+            order_answer("BatchGetItem", &mut answer);
+            let item = &answer["Responses"]["tbl"][0];
+            assert_eq!(item["NS"], serde_json::json!({ "NS": written }), "{read}");
+            assert_eq!(item["m"], strings, "{read}");
+            let mut answer = serde_json::json!({ "Items": [{ "a": { "L": [text_order] } }] });
+            order_answer("ExecuteStatement", &mut answer);
+            assert_eq!(answer["Items"][0]["a"]["L"][0], text_order, "{read}");
+            let mut answer =
+                serde_json::json!({ "SearchResults": [{ "Item": { "a": text_order } }] });
+            order_answer("SearchVectors", &mut answer);
+            assert_eq!(
+                answer["SearchResults"][0]["Item"]["a"]["NS"], written,
+                "{read}"
+            );
+        }
     }
 
     #[test]
@@ -708,5 +947,100 @@ mod tests {
             msg.contains("Supplied AttributeValue is empty"),
             "expected DDB EMPTY_ATTRIBUTE_VALUE wording for empty inside M, got: {msg}"
         );
+    }
+
+    /// The service's answer to each `B` value (measured 2026-11-20,
+    /// 2026-11-21 for the values with their padding left out or cut short,
+    /// and 2026-11-25 for `//==` and `++==`): the decoded bytes, or the text
+    /// of the refusal, empty for no message. A `BS` member, and a value
+    /// inside an `M` or an `L`, get the same text.
+    #[test]
+    fn a_value_that_is_not_base64_gets_the_service_text() {
+        let short = || Err("Buffer is too short for base64 encoding".to_owned());
+        let length = |n: usize| {
+            Err(format!(
+                "Base64 encoded length is expected a multiple of 4 bytes but found: {n}"
+            ))
+        };
+        let last = || Err("Invalid last non-pad Base64 character dectected".to_owned());
+        let none = || Err(String::new());
+        let rows: [(&str, Result<&str, String>); 56] = [
+            ("YWJj", Ok("abc")),
+            ("YQ==", Ok("a")),
+            ("YWE=", Ok("aa")),
+            ("AA==", Ok("\0")),
+            ("AAA=", Ok("\0\0")),
+            ("YQ", Ok("a")),
+            ("YQ=", Ok("a")),
+            ("YWJjZA", Ok("abcd")),
+            ("YWJjZA=", Ok("abcd")),
+            ("YWI", Ok("ab")),
+            ("a", short()),
+            ("Y", short()),
+            ("!", short()),
+            ("=", short()),
+            ("!!", length(2)),
+            ("YR", length(2)),
+            ("Y=", length(2)),
+            ("!=", length(2)),
+            ("\u{e9}", length(2)),
+            ("===", length(3)),
+            ("A==", length(3)),
+            ("YR=", length(3)),
+            ("YWJ", length(3)),
+            ("YQ==\n", length(5)),
+            ("Y Q==", length(5)),
+            ("abcde", length(5)),
+            ("YWJjZ", length(5)),
+            ("YQ===", length(5)),
+            ("=====", length(5)),
+            ("YQ==YQ", length(6)),
+            ("======", length(6)),
+            ("Y===", last()),
+            ("YR==", last()),
+            ("YWF=", last()),
+            ("YWJjYR==", last()),
+            ("YWJj====", last()),
+            ("====", last()),
+            ("A===", last()),
+            ("AB==", last()),
+            ("AAB=", last()),
+            ("//==", last()),
+            ("++==", last()),
+            ("==", none()),
+            ("!!!!", none()),
+            ("!!==", none()),
+            ("YQ!=", none()),
+            ("YQ=A", none()),
+            ("YWJ!", none()),
+            ("YW!j", none()),
+            ("!WJj", none()),
+            ("-_-_", none()),
+            ("YQ==YQ==", none()),
+            ("YWJjYWJj!!!!", none()),
+            ("\u{e9}\u{e9}", none()),
+            ("\u{1f600}", none()),
+            ("YQ\u{e9}", none()),
+        ];
+        for (text, want) in rows {
+            let want = want.map(|bytes| bytes.as_bytes().to_vec());
+            assert_eq!(decode_base64(text), want, "{text:?}");
+            for json in [
+                serde_json::json!({"B": text}),
+                serde_json::json!({"BS": [text]}),
+                serde_json::json!({"M": {"x": {"B": text}}}),
+                serde_json::json!({"L": [{"B": text}]}),
+            ] {
+                let got = serde_json::from_value::<AttributeValue>(json.clone());
+                assert_eq!(
+                    got.err().map(|e| e.to_string()),
+                    want.clone().err(),
+                    "{json}"
+                );
+            }
+        }
+        let set = serde_json::json!({"BS": ["YQ==", "!!!!"]});
+        let got = serde_json::from_value::<AttributeValue>(set);
+        assert_eq!(got.err().map(|e| e.to_string()), Some(String::new()));
     }
 }

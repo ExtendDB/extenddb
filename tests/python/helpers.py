@@ -9,12 +9,15 @@ Fixtures live in conftest.py and are auto-discovered by pytest.
 
 from __future__ import annotations
 
+import base64
 import os
 import time
 import uuid
+import zlib
 
 import boto3
 import botocore.config
+from botocore.exceptions import ClientError
 
 
 def make_dynamodb_client(endpoint_url: str | None):
@@ -68,6 +71,19 @@ def wait_for_deleted(client, table_name: str, timeout: float = 60.0) -> None:
     raise TimeoutError(f"Table {table_name} was not deleted within {timeout}s")
 
 
+def list_streams(client, **params):
+    """ListStreams, sent again after a ThrottlingException (the service's rate
+    for this operation is low)."""
+    for attempt in range(5):
+        try:
+            return client.list_streams(**params)
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ThrottlingException" or attempt == 4:
+                raise
+            time.sleep(2 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 def unique_name(prefix: str = "test") -> str:
     """Generate a unique name for test isolation."""
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
@@ -83,6 +99,20 @@ def describe_stream_not_found_message(stream_arn: str) -> str:
     """What DescribeStream answers for a stream ARN that names no stream of the
     caller's account (measured 2026-10-24): the ARN, and no trailing period."""
     return f"Requested resource not found: Stream: {stream_arn} not found"
+
+
+def forge_shard_iterator(shard_id: str, stream_arn: str) -> str:
+    """A GetRecords iterator in the form ExtendDB issues, naming `shard_id`
+    and `stream_arn`: the stream ARN, "1" and base64 of the fields followed
+    by the CRC-32 of the stream ARN, "|1|" and the fields
+    (`encode_shard_iterator`, crates/engine/src/streams.rs). The checksum
+    refuses an edited token, not a built one, so a test can build a token
+    that names any stream and shard. The service refuses every token it did
+    not issue. tests/conftest.py imports this helper for the suite in tests/."""
+    fields = f"{shard_id}|AFTER_SEQUENCE_NUMBER||{int(time.time())}|{uuid.uuid4().hex}".encode()
+    head = f"{stream_arn}|1|"
+    checksum = zlib.crc32(head.encode() + fields).to_bytes(4, "big")
+    return head + base64.standard_b64encode(fields + checksum).decode()
 
 
 def make_raw_client(endpoint_url: str | None, service_name: str = "dynamodb"):

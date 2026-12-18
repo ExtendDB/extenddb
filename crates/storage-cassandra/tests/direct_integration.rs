@@ -34,6 +34,8 @@ mod consistency_levels;
 mod consistency_shape;
 #[path = "direct/delete_item.rs"]
 mod delete_item;
+#[path = "direct/deleting_window.rs"]
+mod deleting_window;
 #[path = "direct/groups.rs"]
 mod groups;
 #[path = "direct/gsi_worker_pass.rs"]
@@ -48,6 +50,44 @@ mod index_delay_reads;
 mod index_propagation_setting;
 #[path = "direct/keyspace_migrations.rs"]
 mod keyspace_migrations;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_claimed_clock.rs"]
+mod large_item_claimed_clock;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_claimed_skew.rs"]
+mod large_item_claimed_skew;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_claim.rs"]
+mod large_item_delete_claim;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_hold_insert.rs"]
+mod large_item_delete_hold_insert;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_hold_lost.rs"]
+mod large_item_delete_hold_lost;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_delete_outcomes.rs"]
+mod large_item_delete_outcomes;
+#[path = "direct/large_item_deletes.rs"]
+mod large_item_deletes;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_dropped_split.rs"]
+mod large_item_dropped_split;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_fence_race.rs"]
+mod large_item_fence_race;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_pauses.rs"]
+mod large_item_pauses;
+#[path = "direct/large_item_restore.rs"]
+mod large_item_restore;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/large_item_split_faults.rs"]
+mod large_item_split_faults;
+#[path = "direct/large_item_support.rs"]
+mod large_item_support;
+#[path = "direct/large_item_writes.rs"]
+mod large_item_writes;
 #[path = "direct/metadata_engine.rs"]
 mod metadata_engine;
 #[path = "direct/metrics_store.rs"]
@@ -60,10 +100,22 @@ mod pool_size;
 mod put_get_item;
 #[path = "direct/query.rs"]
 mod query;
+#[path = "direct/query_rows_without_item.rs"]
+mod query_rows_without_item;
+#[path = "direct/restore_timing.rs"]
+mod restore_timing;
+#[path = "direct/restore_write.rs"]
+mod restore_write;
+#[path = "direct/restore_write_controls.rs"]
+mod restore_write_controls;
 #[path = "direct/roles.rs"]
 mod roles;
 #[path = "direct/scan.rs"]
 mod scan;
+#[path = "direct/scan_rows_without_item.rs"]
+mod scan_rows_without_item;
+#[path = "direct/scan_sort_key_types.rs"]
+mod scan_sort_key_types;
 #[path = "direct/secret_rows.rs"]
 mod secret_rows;
 #[path = "direct/settings_store.rs"]
@@ -78,16 +130,36 @@ mod stream_disable;
 mod stream_endings;
 #[path = "direct/stream_ownership.rs"]
 mod stream_ownership;
+#[path = "direct/stream_split_record_batch.rs"]
+#[cfg(feature = "test-hooks")]
+mod stream_split_record_batch;
+#[path = "direct/stream_unstored_number.rs"]
+#[cfg(feature = "test-hooks")]
+mod stream_unstored_number;
 #[path = "direct/streams.rs"]
 mod streams;
 #[path = "direct/table_engine.rs"]
 mod table_engine;
 #[path = "direct/transact_get_items.rs"]
 mod transact_get_items;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_commit_window.rs"]
+mod transact_write_commit_window;
 #[path = "direct/transact_write_items.rs"]
 mod transact_write_items;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_marked_reads.rs"]
+mod transact_write_marked_reads;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_planted_rows.rs"]
+mod transact_write_planted_rows;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_prepare_window.rs"]
+mod transact_write_prepare_window;
 #[path = "direct/transact_write_rollback_after_commit.rs"]
 mod transact_write_rollback_after_commit;
+#[path = "direct/transact_write_rollback_release.rs"]
+mod transact_write_rollback_release;
 #[path = "direct/transact_write_stream_batch_limit.rs"]
 mod transact_write_stream_batch_limit;
 #[path = "direct/transact_write_stream_images.rs"]
@@ -100,7 +172,17 @@ mod transact_write_stream_sequence;
 mod transact_write_stream_size_sweep;
 #[path = "direct/transact_write_stream_tables.rs"]
 mod transact_write_stream_tables;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/transact_write_uncommitted_reads.rs"]
+mod transact_write_uncommitted_reads;
 #[path = "direct/transaction_ledger.rs"]
 mod transaction_ledger;
+#[cfg(feature = "test-hooks")]
+#[path = "direct/update_item_retry.rs"]
+mod update_item_retry;
 #[path = "direct/users.rs"]
 mod users;
+
+// The login attempt records of the rate limiter.
+#[path = "direct/login_attempts.rs"]
+mod login_attempts;

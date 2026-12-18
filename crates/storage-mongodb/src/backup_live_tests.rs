@@ -53,6 +53,15 @@ use crate::data::{data_collection_name, document_to_item, item_to_document};
 use crate::migrations::{MongoTarget, run_backup_catalog_index};
 use crate::restore_engine::INSERT_MANY_DOCUMENTS;
 
+#[path = "backup_live_tests_control_chars.rs"]
+mod control_chars;
+
+#[path = "backup_live_tests_extjson_names.rs"]
+mod extjson_names;
+
+#[path = "backup_live_tests_side_by_side.rs"]
+mod side_by_side;
+
 const ACCOUNT: &str = "123456789012";
 const OTHER_ACCOUNT: &str = "210987654321";
 const REGION: &str = "us-east-1";
@@ -145,13 +154,8 @@ impl Fixture {
 async fn engine_on(catalog: &str, data: &str, liveness: BackupLiveness) -> MongoEngine {
     let client = mongodb::Client::with_uri_str(uri()).await.expect("client");
     MongoEngine {
-        client: client.clone(),
-        catalog_db: client.database(catalog),
-        data_db: client.database(data),
-        region: REGION.to_owned(),
-        gsi_cache: Arc::default(),
-        tx_read_concern: mongodb::options::ReadConcern::snapshot(),
         backup_liveness: liveness,
+        ..MongoEngine::for_test(&client, client.database(catalog), client.database(data))
     }
 }
 
@@ -188,6 +192,33 @@ async fn source_table_with(engine: &MongoEngine, name: &str, items: usize) -> St
 }
 
 async fn source_table_for(engine: &MongoEngine, account: &str, name: &str, items: usize) -> String {
+    let all = Projection {
+        projection_type: ProjectionType::All,
+        non_key_attributes: None,
+    };
+    source_table_with_gsis(engine, account, name, items, vec![gsi("g1", "gpk", all)]).await
+}
+
+/// A GSI on the hash key `attribute`.
+fn gsi(index: &str, attribute: &str, projection: Projection) -> GsiInput {
+    GsiInput {
+        index_name: index.to_owned(),
+        key_schema: vec![key(attribute, KeyType::Hash)],
+        projection,
+        provisioned_throughput: None,
+        warm_throughput: None,
+    }
+}
+
+/// The source table of [`source_table_for`] with the GSIs `gsis` (on
+/// `gpk` or `lsk`) in place of its one.
+async fn source_table_with_gsis(
+    engine: &MongoEngine,
+    account: &str,
+    name: &str,
+    items: usize,
+    gsis: Vec<GsiInput>,
+) -> String {
     let input = CreateTableInput {
         table_name: name.to_owned(),
         key_schema: vec![key("pk", KeyType::Hash), key("sk", KeyType::Range)],
@@ -198,16 +229,7 @@ async fn source_table_for(engine: &MongoEngine, account: &str, name: &str, items
             attr("lsk", ScalarAttributeType::N),
         ],
         billing_mode: Some(BillingMode::PayPerRequest),
-        global_secondary_indexes: Some(vec![GsiInput {
-            index_name: "g1".to_owned(),
-            key_schema: vec![key("gpk", KeyType::Hash)],
-            projection: Projection {
-                projection_type: ProjectionType::All,
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-            warm_throughput: None,
-        }]),
+        global_secondary_indexes: Some(gsis),
         local_secondary_indexes: Some(vec![LsiInput {
             index_name: "l1".to_owned(),
             key_schema: vec![key("pk", KeyType::Hash), key("lsk", KeyType::Range)],
@@ -374,7 +396,13 @@ async fn assert_fully_restored(engine: &MongoEngine, name: &str) {
 async fn assert_fully_restored_with(engine: &MongoEngine, name: &str, items: usize) {
     let doc = wait_for_status(engine, name, "ACTIVE").await;
     let table_id = doc.get_str("table_id").expect("table_id");
-    assert_eq!(doc.get_i64("item_count"), Ok(items as i64));
+    // 0 and 0 at ACTIVE, as the service reports a restored table.
+    let counts = (doc.get_i64("item_count"), doc.get_i64("table_size_bytes"));
+    assert_eq!(
+        counts,
+        (Ok(0), Ok(0)),
+        "the restored table's counts at ACTIVE"
+    );
     assert_eq!(
         count(engine, &data_collection_name(table_id)).await,
         items as u64
@@ -4011,6 +4039,7 @@ async fn live_update_table_on_a_creating_restore_target_is_refused() {
         vector_index_updates: None,
         warm_throughput: None,
         sse_specification: None,
+        replica_updates: None,
     };
     let changes = vec![
         UpdateTableInput {

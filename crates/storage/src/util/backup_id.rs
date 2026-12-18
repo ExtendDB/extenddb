@@ -127,9 +127,9 @@ mod tests {
             assert_eq!(parse_backup_arn(&arn).unwrap().backup_id, id, "{id}");
             assert!(is_backup_id(id), "{id}");
         }
-        // Surrounding ASCII whitespace is trimmed (the service resolves an
+        // One trailing line terminator is stripped (the service resolves an
         // ARN with a trailing newline).
-        let padded = format!(" \t{arn}\n");
+        let padded = format!("{arn}\n");
         let p = check_backup_arn(&padded).unwrap();
         assert_eq!(p.arn, arn);
         assert_eq!(p.backup_id, "01489602797149-73d8d5bc");
@@ -201,7 +201,7 @@ mod tests {
             "01489602797149-73d8d5bcd", // 9 hex
             "01489602797149-73D8D5BC",  // uppercase hex
             "0148960279714x-73d8d5bc",
-            "148960279714",   // 12 bare digits
+            "123456789012",   // 12 bare digits
             "148960279714x",  // 13 characters, not all digits
             "1489602797149-", // 13 digits and an empty suffix
             // No build issued a UUID, so none resolves.

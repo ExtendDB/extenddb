@@ -161,16 +161,94 @@ fn tokenize_function_call() {
 }
 
 #[test]
-fn tokenize_underscore_ident() {
-    let tokens = tokenize("_my_attr = :v").unwrap();
-    assert_eq!(
-        tokens,
-        vec![
-            Token::Ident("_my_attr".into()),
-            Token::Eq,
-            Token::Placeholder("v".into()),
-        ]
-    );
+fn a_name_that_starts_with_an_underscore_is_refused_at_the_underscore() {
+    // Amazon DynamoDB's answers, measured 2026-11-14 and 2026-11-18. The
+    // condition tokenizer (`None`) leaves the `Invalid <member>:` label
+    // to its caller, and `tokenize_for` writes it.
+    use super::super::ExpressionKind::{KeyCondition, Projection, Update};
+    for (input, kind, near) in [
+        ("attribute_exists(_x)", None, "(_x"),
+        ("attribute_not_exists(_x)", None, "(_x"),
+        ("_x = :v", None, "_x"),
+        ("a._b = :v", None, "._b"),
+        ("a[0]._b = :v", None, "._b"),
+        ("attribute_not_exists(_)", None, "(_)"),
+        ("attribute_not_exists(__x)", None, "(__"),
+        ("attribute_not_exists(_1)", None, "(_1"),
+        ("pk, _x", Some(Projection), ", _x"),
+        ("_x", Some(Projection), "_x"),
+        ("a._b", Some(Projection), "._b"),
+        ("_pk = :v", Some(KeyCondition), "_pk"),
+        (
+            "pk = :v AND begins_with(_sk, :p)",
+            Some(KeyCondition),
+            "(_sk",
+        ),
+        ("SET _x = :v", Some(Update), "SET _x"),
+        ("SET a._b = :v", Some(Update), "._b"),
+        ("REMOVE _x", Some(Update), "REMOVE _x"),
+    ] {
+        let (err, label) = match kind {
+            None => (tokenize(input).unwrap_err(), String::new()),
+            Some(kind) => (
+                tokenize_for(input, 4096, kind).unwrap_err(),
+                format!("Invalid {kind}: "),
+            ),
+        };
+        let expected = format!("{label}Syntax error; token: \"_\", near: \"{near}\"");
+        assert!(
+            matches!(&err, DynamoDbError::ValidationException(m) if *m == expected),
+            "{input}: {err:?}"
+        );
+    }
+    // An underscore after the first character, and in a placeholder or a
+    // value reference, is part of the name (served, same dates).
+    let tokens = tokenize("attribute_not_exists(a_b) AND #_x = :_v").unwrap();
+    assert_eq!(tokens[2], Token::Ident("a_b".into()));
+    assert_eq!(tokens[5], Token::NameRef("_x".into()));
+    assert_eq!(tokens[7], Token::Placeholder("_v".into()));
+}
+
+#[test]
+fn an_expression_of_whitespace_only_is_a_syntax_error_at_its_end() {
+    // Amazon DynamoDB answers the end of the expression and puts the whole
+    // input in `near` (#1817 for one space; the comment of 2026-12-10 on #839
+    // and a comparison with us-east-1 on 2026-12-12 for the other inputs).
+    // `tokenize_for` writes the `Invalid <member>:` label, the condition
+    // tokenizers leave it to their caller.
+    use super::super::ExpressionKind::{Filter, Projection};
+    let long = " ".repeat(4096);
+    for input in [" ", "  ", "\t", "\n", "\r", " \t\n\r ", long.as_str()] {
+        let bare = format!("Syntax error; token: \"<EOF>\", near: \"{input}\"");
+        for err in [tokenize(input), tokenize_with_limit(input, 4096)] {
+            assert!(
+                matches!(&err, Err(DynamoDbError::ValidationException(m)) if *m == bare),
+                "{input:?}: {err:?}"
+            );
+        }
+        for kind in [Projection, Filter] {
+            let err = tokenize_for(input, 4096, kind);
+            let expected = format!("Invalid {kind}: {bare}");
+            assert!(
+                matches!(&err, Err(DynamoDbError::ValidationException(m)) if *m == expected),
+                "{input:?}: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_empty_string_is_not_a_whitespace_only_expression() {
+    // Callers give `""` its own message first, or pass an absent expression
+    // as `""`, so the condition tokenizers return an empty list for it.
+    assert!(tokenize("").unwrap().is_empty());
+    assert!(tokenize_with_limit("", 1).unwrap().is_empty());
+    let err = tokenize_for("", 4096, super::super::ExpressionKind::Filter);
+    assert!(matches!(
+        &err,
+        Err(DynamoDbError::ValidationException(m))
+            if m == "Invalid FilterExpression: The expression can not be empty;"
+    ));
 }
 
 #[test]
@@ -290,6 +368,10 @@ const UNKNOWN_CHARACTER_ROWS: &[(&str, &str, &str)] = &[
     ("#v = é\tabc", "é", "= é\tabc"),
     ("#v = é\n:v", "é", "= é\n:v"),
     ("#v = é\r:v", "é", "= é\r:v"),
+    // A `_` cannot start a name, so the next token is the `_` alone
+    // (measured 2026-11-18).
+    ("#v = é _abc", "é", "= é _"),
+    ("#v = é __x", "é", "= é _"),
     // No token after the character: the window runs to the end of the
     // expression, trailing whitespace kept (measured 2026-11-24).
     ("#v = é   ", "é", "= é   "),
