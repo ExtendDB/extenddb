@@ -36,7 +36,21 @@ async fn delete_table_during_the_ttl_index_build_never_fails_and_never_stays_act
         eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set");
         return;
     }
-    let s = scratch().await;
+    race(scratch().await).await;
+}
+
+/// The same race on the two-database layout, whose drop runs in its own
+/// data transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_table_during_the_ttl_index_build_on_a_separate_data_database() {
+    if base_conn().is_none() {
+        eprintln!("SKIP: EXTENDDB_TEST_PG_CONNECTION_STRING is not set");
+        return;
+    }
+    race(scratch_split().await).await;
+}
+
+async fn race(s: Scratch) {
     for round in 0..ROUNDS {
         let tasks: Vec<_> = (0..PARALLEL)
             .map(|k| {
@@ -87,5 +101,31 @@ async fn delete_table_during_the_ttl_index_build_never_fails_and_never_stays_act
             );
         }
     }
+    // The control plane finishes every deferred drop: no row is left and no
+    // index is left half built.
+    for _ in 0..20 {
+        s.engine
+            .process_control_plane_transitions()
+            .await
+            .expect("a control-plane pass");
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM tables")
+            .fetch_one(&s.db)
+            .await
+            .expect("count the rows");
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM tables")
+        .fetch_one(&s.db)
+        .await
+        .expect("count the rows");
+    assert_eq!(left, 0, "rows the control plane did not drop");
+    let invalid: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_index WHERE NOT indisvalid")
+        .fetch_one(&s.data)
+        .await
+        .expect("count the invalid indexes");
+    assert_eq!(invalid, 0, "invalid indexes left behind");
     s.cleanup().await;
 }

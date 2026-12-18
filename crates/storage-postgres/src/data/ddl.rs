@@ -837,13 +837,16 @@ pub(crate) fn lock_wait_failed(e: &sqlx::Error) -> bool {
 /// `pg_index` row at the same moment, and the `DROP` lost. The server
 /// gives no dedicated SQLSTATE, so the message is matched. Nothing is wrong
 /// with the drop: it rolls back, and a later attempt runs after the build.
+// shortcut: exact English message match (the server raises it with elog, so
+// `lc_messages` does not translate it), revisit if a server release rewords it.
 fn catalog_row_conflict(e: &sqlx::Error) -> bool {
-    e.as_database_error().is_some_and(|d| {
-        d.code().is_some_and(|c| c == "XX000")
-            && ["tuple concurrently updated", "tuple concurrently deleted"]
-                .iter()
-                .any(|m| d.message() == *m)
-    })
+    e.as_database_error()
+        .is_some_and(|d| catalog_row_conflict_text(d.code().as_deref(), d.message()))
+}
+
+fn catalog_row_conflict_text(code: Option<&str>, message: &str) -> bool {
+    code == Some("XX000")
+        && ["tuple concurrently updated", "tuple concurrently deleted"].contains(&message)
 }
 
 fn sqlstate_is(e: &sqlx::Error, codes: &[&str]) -> bool {
@@ -915,4 +918,23 @@ pub(crate) fn table_storage_relations(
         .chain(index_ids.iter().map(|id| index_table_name(id)))
         .chain(vector_index_ids.iter().map(|id| vector_table_name(id)))
         .collect()
+}
+
+#[cfg(test)]
+mod catalog_row_conflict_tests {
+    use super::catalog_row_conflict_text as conflict;
+
+    #[test]
+    fn only_the_two_xx000_catalog_messages_count() {
+        assert!(conflict(Some("XX000"), "tuple concurrently updated"));
+        assert!(conflict(Some("XX000"), "tuple concurrently deleted"));
+        assert!(!conflict(Some("23505"), "tuple concurrently updated"));
+        assert!(!conflict(None, "tuple concurrently updated"));
+        assert!(!conflict(
+            Some("XX000"),
+            "cache lookup failed for relation 1"
+        ));
+        assert!(!conflict(Some("XX000"), "tuple concurrently updated by x"));
+        assert!(!conflict(Some("XX000"), "a tuple concurrently updated"));
+    }
 }
