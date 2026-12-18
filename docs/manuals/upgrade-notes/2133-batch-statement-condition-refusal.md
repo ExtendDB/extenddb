@@ -7,6 +7,6 @@
 - The statement is not in the check for two statements on one item. Another write of the same item runs. Before this change, the request failed with `Provided list of item keys contains duplicates`.
 - The refusal comes ahead of a key attribute update such as `SET pk = 'z'` and an index key value of the wrong type. It also comes ahead of a path into a key attribute such as `NOT pk.c = 1`. Before this change, each of those refusals came first, with `TableName`.
 
-A missing table and a key value of the wrong type still come ahead of the refusal, where DynamoDB answers the refusal. `ExecuteStatement` and `ExecuteTransaction` keep their answers.
+The statement checks and the translation of the WHERE and the SET still come ahead of the refusal, where DynamoDB answers the refusal first (#2491). A missing table and a key value of the wrong type are two of them. `ExecuteStatement` and `ExecuteTransaction` keep their answers to these refusals.
 
 **Who is affected.** A client or a test that reads `TableName` from the entry of such a statement, or that expects one of the request failures above. No catalog migration or configuration change is required.

@@ -19,8 +19,9 @@
 //! `begins_with(1, s)`, `b < attribute_exists(a)` or `list_append(l, 1)`. The
 //! service gives that refusal ahead of the refusals of the request below
 //! (measured 2026-12-18 with an update of a key attribute and with a path
-//! into a key attribute). It gives it ahead of a missing table and a key
-//! value of the wrong type too, which this translation finds first.
+//! into a key attribute). It gives it ahead of the statement checks and of
+//! the faults of the WHERE and SET translation too, such as a missing table
+//! and a key value of the wrong type, which come first here (#2491).
 //!
 //! A statement that translates and fails the check of its request counts as a
 //! read or a write, and not in the check for two statements on one item: a
