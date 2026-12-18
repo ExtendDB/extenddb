@@ -135,27 +135,30 @@ impl PreparedOp {
         )
     }
 
-    /// The bytes a member is billed by: the largest of its item or key, the
-    /// item before it ran and the item after. `(old, new)` are the member's
+    /// The bytes a member is billed by: the larger of the item before it ran
+    /// and the item after, at their billed size. `(old, new)` are the member's
     /// images from the storage call, or `(None, None)` when there are none,
-    /// as on a replay. Measured 2026-12-17 on a 3,000-byte item: a `Put`
-    /// over it, an `Update`, a `Delete` and a `ConditionCheck` of it are each
-    /// billed 2 x 3 units, and a `ConditionCheck` of a missing item 2.
+    /// as on a replay. A `Put` member's own item is the item after it.
+    /// Measured 2026-12-17 and 2026-12-18 on a 3,000-byte item: a `Put` over
+    /// it, an `Update`, a `Delete` and a `ConditionCheck` of it, and an
+    /// `Update` that creates it, are each billed 2 x 3 units. A `Delete` or a
+    /// `ConditionCheck` of a missing item is billed 2, whatever the size of
+    /// its key.
     pub(crate) fn write_bytes(&self, (old, new): (Option<&Item>, Option<&Item>)) -> usize {
-        let billed = |item: &Item| {
-            capacity_helpers::billed_item_bytes(
-                item,
-                item_size_bytes(item),
-                &self.key_info().vector_indexes,
-            )
+        let billed = |item: Option<&Item>| {
+            item.map_or(0, |item| {
+                capacity_helpers::billed_item_bytes(
+                    item,
+                    item_size_bytes(item),
+                    &self.key_info().vector_indexes,
+                )
+            })
         };
-        let request = match self {
-            Self::Put { item, .. } => billed(item),
-            Self::Delete { key, .. } | Self::Update { key, .. } => item_size_bytes(key),
-            Self::ConditionCheck { .. } => 0,
+        let new = match self {
+            Self::Put { item, .. } => Some(item),
+            _ => new,
         };
-        let image = |item: Option<&Item>| item.map_or(0, billed);
-        request.max(image(old)).max(image(new))
+        billed(old).max(billed(new))
     }
 
     pub(crate) fn to_storage_op(&self) -> TransactWriteOp<'_> {

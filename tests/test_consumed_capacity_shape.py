@@ -10,12 +10,14 @@ and INDEXES granularity — it does NOT emit granular ``ReadCapacityUnits`` /
 
 ``BILLED_ROWS`` holds the units a BatchWriteItem, TransactWriteItems or
 ExecuteTransaction write is billed against the item the table stores,
-measured on Amazon DynamoDB in us-east-1 on 17 Dec 2026, each request twice
-with the same answer. A BatchWriteItem put is billed on the larger of its
-item and the item it replaces, and a delete on the item it deletes. A
+measured on Amazon DynamoDB in us-east-1 on 17 and 18 Dec 2026, each request
+twice with the same answer. A BatchWriteItem put is billed on the larger of
+its item and the item it replaces, and a delete on the item it deletes. A
 transaction member is billed twice the units of the larger of the item before
-it and the item after it, a ConditionCheck on the item it checks. The rows
-on ``<v>`` need a backend with vector indexes and skip without one.
+it and the item after it, a ConditionCheck on the item it checks. A delete of
+a key with no item is billed 1 unit, or 2 in a transaction, whatever the size
+of the key. On ``<v>`` the vector attribute counts 4 bytes per dimension, and
+its rows need a backend with vector indexes and skip without one.
 """
 
 from __future__ import annotations
@@ -123,15 +125,24 @@ def _units(table: str, units: float, transact: bool = False) -> dict:
     return entry
 
 
-def _indexed(table: str, units: float, table_units: float, gsi: float | None = None) -> dict:
+def _indexed(
+    table: str, units: float, table_units: float, gsi: float | None = None, transact: bool = False
+) -> dict:
     entry = {"TableName": table, "CapacityUnits": units, "Table": {"CapacityUnits": table_units}}
+    if transact:
+        entry["WriteCapacityUnits"] = units
+        entry["Table"]["WriteCapacityUnits"] = table_units
     if gsi is not None:
         entry["GlobalSecondaryIndexes"] = {"gsi": {"CapacityUnits": gsi}}
     return entry
 
 
 SMALL_N = {"pk": {"N": "<new>"}, "d": {"S": "small"}}
+SMALL_P = {"pk": {"S": "<p>"}, "d": {"S": "small"}}
 G1 = {"g": {"S": "g1"}}
+# An item billed 1,024 bytes on <v> and stored 1,078, and a key of 1,511 characters.
+V1024 = [("<v>", _vector_item("<p>", 987))]
+LONG_P = "<p>" + "x" * 1500
 
 # (id, stored items as (table, item), operation, request, expected
 # ConsumedCapacity). <h> has the key pk (S), <n> the key pk (N), <g> a GSI
@@ -157,8 +168,8 @@ BILLED_ROWS = [
                  {"PutRequest": {"Item": SMALL_N}}]},
       "ReturnConsumedCapacity": "INDEXES"},
      [_indexed("<h>", 7.0, 7.0), _indexed("<n>", 4.0, 4.0)]),
-    ("batch-delete-missing-key", [], "batch_write_item",
-     {"RequestItems": {"<h>": [{"DeleteRequest": {"Key": {"pk": {"S": "<p>"}}}}]},
+    ("batch-delete-missing-1511-key", [], "batch_write_item",
+     {"RequestItems": {"<h>": [{"DeleteRequest": {"Key": {"pk": {"S": LONG_P}}}}]},
       "ReturnConsumedCapacity": "TOTAL"},
      [_units("<h>", 1.0)]),
     ("batch-gsi-delete-3000", [("<g>", _sized("<p>", 3000, **G1))], "batch_write_item",
@@ -173,6 +184,14 @@ BILLED_ROWS = [
      {"RequestItems": {"<v>": [{"DeleteRequest": {"Key": {"pk": {"S": "<p>"}}}}]},
       "ReturnConsumedCapacity": "TOTAL"},
      [_units("<v>", 2.0)]),
+    ("batch-vector-delete-1024", V1024, "batch_write_item",
+     {"RequestItems": {"<v>": [{"DeleteRequest": {"Key": {"pk": {"S": "<p>"}}}}]},
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<v>", 1.0)]),
+    ("batch-vector-put-small-over-1024", V1024, "batch_write_item",
+     {"RequestItems": {"<v>": [{"PutRequest": {"Item": SMALL_P}}]},
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<v>", 1.0)]),
     ("transact-conditioncheck-3000", [("<h>", _sized("<p>", 3000))], "transact_write_items",
      {"TransactItems": [
          {"ConditionCheck": {"TableName": "<h>", "Key": {"pk": {"S": "<p>"}},
@@ -187,6 +206,14 @@ BILLED_ROWS = [
          {"Put": {"TableName": "<n>", "Item": SMALL_N}}],
       "ReturnConsumedCapacity": "TOTAL"},
      [_units("<h>", 2.0, True), _units("<n>", 2.0, True)]),
+    ("transact-gsi-conditioncheck-3000-indexes", [("<g>", _sized("<p>", 3000, **G1))],
+     "transact_write_items",
+     {"TransactItems": [
+         {"ConditionCheck": {"TableName": "<g>", "Key": {"pk": {"S": "<p>"}},
+                             "ConditionExpression": "attribute_exists(pk)"}},
+         {"Put": {"TableName": "<n>", "Item": SMALL_N}}],
+      "ReturnConsumedCapacity": "INDEXES"},
+     [_indexed("<g>", 6.0, 6.0, transact=True), _indexed("<n>", 2.0, 2.0, transact=True)]),
     ("transact-put-1024-over-4100", [("<h>", _sized("<p>", 4100))], "transact_write_items",
      {"TransactItems": [{"Put": {"TableName": "<h>", "Item": _sized("<p>", 1024)}}],
       "ReturnConsumedCapacity": "TOTAL"},
@@ -197,15 +224,53 @@ BILLED_ROWS = [
          "ExpressionAttributeValues": {":v": {"S": "small"}}}}],
       "ReturnConsumedCapacity": "TOTAL"},
      [_units("<h>", 6.0, True)]),
+    ("transact-update-30-to-3000", [("<h>", _sized("<p>", 30))], "transact_write_items",
+     {"TransactItems": [{"Update": {
+         "TableName": "<h>", "Key": {"pk": {"S": "<p>"}}, "UpdateExpression": "SET d2 = :v",
+         "ExpressionAttributeValues": {":v": {"S": "x" * 2968}}}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 6.0, True)]),
+    ("transact-update-creates-3000", [], "transact_write_items",
+     {"TransactItems": [{"Update": {
+         "TableName": "<h>", "Key": {"pk": {"S": "<p>"}}, "UpdateExpression": "SET d = :v",
+         "ExpressionAttributeValues": {":v": {"S": "x" * 2986}}}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 6.0, True)]),
     ("transact-delete-3000", [("<h>", _sized("<p>", 3000))], "transact_write_items",
      {"TransactItems": [{"Delete": {"TableName": "<h>", "Key": {"pk": {"S": "<p>"}}}}],
       "ReturnConsumedCapacity": "TOTAL"},
      [_units("<h>", 6.0, True)]),
+    ("transact-delete-missing-1511-key", [], "transact_write_items",
+     {"TransactItems": [{"Delete": {"TableName": "<h>", "Key": {"pk": {"S": LONG_P}}}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<h>", 2.0, True)]),
     ("transact-vector-put-1024-over-4100", [("<v>", _vector_item("<p>", 4063))],
      "transact_write_items",
      {"TransactItems": [{"Put": {"TableName": "<v>", "Item": _vector_item("<p>", 987)}}],
       "ReturnConsumedCapacity": "TOTAL"},
      [_units("<v>", 10.0, True)]),
+    ("transact-vector-conditioncheck-1024", V1024, "transact_write_items",
+     {"TransactItems": [
+         {"ConditionCheck": {"TableName": "<v>", "Key": {"pk": {"S": "<p>"}},
+                             "ConditionExpression": "attribute_exists(pk)"}},
+         {"Put": {"TableName": "<n>", "Item": SMALL_N}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<v>", 2.0, True), _units("<n>", 2.0, True)]),
+    ("transact-vector-delete-1024", V1024, "transact_write_items",
+     {"TransactItems": [{"Delete": {"TableName": "<v>", "Key": {"pk": {"S": "<p>"}}}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<v>", 2.0, True)]),
+    ("transact-vector-update-1024", V1024, "transact_write_items",
+     {"TransactItems": [{"Update": {
+         "TableName": "<v>", "Key": {"pk": {"S": "<p>"}}, "UpdateExpression": "SET #p = :p",
+         "ExpressionAttributeNames": {"#p": "pad"},
+         "ExpressionAttributeValues": {":p": {"S": "q" * 987}}}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<v>", 2.0, True)]),
+    ("transact-vector-put-small-over-1024", V1024, "transact_write_items",
+     {"TransactItems": [{"Put": {"TableName": "<v>", "Item": SMALL_P}}],
+      "ReturnConsumedCapacity": "TOTAL"},
+     [_units("<v>", 2.0, True)]),
     ("partiql-transaction-delete-3000", [("<h>", _sized("<p>", 3000))], "execute_transaction",
      {"TransactStatements": [{"Statement": "DELETE FROM \"<h>\" WHERE pk = '<p>'"}],
       "ReturnConsumedCapacity": "TOTAL"},

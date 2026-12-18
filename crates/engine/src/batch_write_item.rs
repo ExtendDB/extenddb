@@ -376,19 +376,21 @@ async fn write_batch(
                 Err(e) => return Err(storage_err_to_dynamo(e)),
             };
             applied += 1;
-            // The larger of the request's item or key and the old item
-            // (measured 2026-12-17: a delete of a 1,536-byte item is billed
-            // 2, a put of 100 bytes over 3,000 bytes 3, a delete of a key
-            // with no item 1).
-            let billed = |item: &Item| {
-                capacity_helpers::billed_item_bytes(
-                    item,
-                    item_size_bytes(item),
-                    &key_info.vector_indexes,
-                )
+            // The larger of the old and the new item, at their billed size
+            // (measured 2026-12-17 and 2026-12-18: a delete of a 1,536-byte
+            // item is billed 2, a put of 100 bytes over 3,000 bytes 3, and a
+            // delete of a key of 1,511 characters with no item 1).
+            let billed = |item: Option<&Item>| {
+                item.map_or(0, |item| {
+                    capacity_helpers::billed_item_bytes(
+                        item,
+                        item_size_bytes(item),
+                        &key_info.vector_indexes,
+                    )
+                })
             };
             let item_wcu = capacity_helpers::write_capacity_units(
-                billed(item_or_key).max(old_item.as_ref().map_or(0, billed)),
+                billed(old_item.as_ref()).max(billed(new_item)),
             );
 
             collect_icm_if_needed(

@@ -331,14 +331,14 @@ pub(crate) async fn handle_compared_transact_write_items(
     // number of images (a bug) cannot fail the request: the client would be
     // told a committed write failed. `zip` would drop the members with no
     // image without a trace, so the mismatch is logged, each member is billed
-    // on its request alone and the index units are left out of this response.
+    // without its images and the index units are left out of this response.
     let images_match = images.len() == prepared.len();
     if !images_match {
         tracing::error!(
             images = images.len(),
             members = prepared.len(),
             "transact_write_items returned a different number of images than members; \
-             members are billed on their requests and index write units are left out of \
+             members are billed without their images and index write units are left out of \
              ConsumedCapacity"
         );
     }
