@@ -13,6 +13,7 @@ These calls still get their refusal after the table lookup (#1407, #1415):
 - a call with the wrong number of operands
 - an `attribute_exists` or `attribute_not_exists` call whose operand is not a path
 - a call other than `size` that `<`, `<=`, `>`, `>=` or `BETWEEN` takes
+- a call other than `size` as the operand of another call, such as `begins_with(1, attribute_exists(c))` (#1434, #2517)
 
 The calls and the `BETWEEN` bounds written after such a call get their refusal after the lookup too. The `attribute_type` refusal still lists the valid types in the order of a classic expression (#1040).
 
