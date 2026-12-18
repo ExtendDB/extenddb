@@ -69,10 +69,13 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(values()))
         .flatten();
-    let mut input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| match &total {
-        Err(count) => request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread),
-        Ok(()) => fault,
-    })?;
+    let mut input: BatchWriteItemInput =
+        request_limits::read(body).map_err(|fault| match &total {
+            Err(count) => {
+                request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread)
+            }
+            Ok(()) => fault,
+        })?;
     bounds?;
 
     // A key of a bad length comes ahead of a WriteRequest that holds no
