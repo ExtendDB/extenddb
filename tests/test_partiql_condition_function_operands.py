@@ -794,6 +794,27 @@ def test_a_call_is_refused_before_the_table_is_read(
     assert _refusal(dynamodb_client, statement, parameters) == ("ValidationException", message)
 
 
+# A statement with a call refused before the table is read gets its error in
+# BatchExecuteStatement and leaves its item to another statement on it
+# (measured 2026-12-18, #2480).
+def test_a_call_refused_before_the_table_is_read_leaves_its_item_in_a_batch(
+    dynamodb_client, htable
+):
+    item = {"pk": {"S": "fb-w"}, "s": {"S": "x"}}
+    dynamodb_client.put_item(TableName=htable, Item=item)
+    resp = dynamodb_client.batch_execute_statement(
+        Statements=[
+            {"Statement": f"UPDATE \"{htable}\" SET c = 1 WHERE pk = 'fb-w' AND size(1) = 1"},
+            {"Statement": f"UPDATE \"{htable}\" SET d = 1 WHERE pk = 'fb-w'"},
+        ]
+    )
+    assert resp["Responses"] == [
+        {"Error": {"Code": "ValidationError", "Message": OPERAND_TYPE.format("size", "N")}},
+        {"TableName": htable},
+    ]
+    assert _get(dynamodb_client, htable, "fb-w") == {**item, "d": {"N": "1"}}
+
+
 @pytest.fixture(scope="module")
 def fktable(dynamodb_client, ctable):
     """ctable holding fk-p/s1 with a true b, and fk-p/s2 and fk-p/s3 with a false b."""
