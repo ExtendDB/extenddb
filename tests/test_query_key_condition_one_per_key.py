@@ -26,7 +26,7 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 
 ONE_PER_KEY = (
     "Invalid KeyConditionExpression: "
@@ -76,6 +76,18 @@ EQ_ARGUMENTS = (
     "Invalid number of argument(s) for the EQ ComparisonOperator"
 )
 UNUSED_U = "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}"
+SIZE_OF = (
+    "Invalid KeyConditionExpression: Incorrect operand type for operator or "
+    "function; operator or function: size, operand type: {}"
+)
+# ExtendDB refuses size() of an N, BOOL or NULL value as a begins_with
+# operand of type N, where the service names size and the value's type (#1209).
+SIZE_OPERAND_TYPE = pytest.mark.xfail(
+    not _is_real_dynamodb(),
+    reason="#1209: begins_with and N, not size and the type of the value",
+    raises=AssertionError,
+    strict=True,
+)
 
 
 def _undefined(reference: str, expression: str = "KeyConditionExpression") -> str:
@@ -366,8 +378,9 @@ class TestReferenceAndOperatorOrder:
         ("F16", _q("pk = :a AND sk = :c AND begins_with(:b, sk)", "a b c"), NOT_KEY_FIRST),
         ("F17", _q("pk = :a AND begins_with(:b, sk.x)", "a b"), NOT_KEY_FIRST),
         # The call is refused at its place among the clauses, and ahead of `<>`
-        # and `contains` wherever they are written. `size()` of a value as the
-        # first operand is a number.
+        # and `contains` wherever they are written. `size()` of an S value as
+        # the first operand is a number. The service names `size` for an N, a
+        # BOOL and a NULL value.
         ("F18", _q("pk <> :a AND begins_with(:b, sk)", "a b"), NOT_KEY_FIRST),
         ("F19", _q("begins_with(:b, sk) AND pk <> :a", "a b"), NOT_KEY_FIRST),
         ("F20", _q("contains(pk, :a) AND begins_with(:b, sk)", "a b"), NOT_KEY_FIRST),
@@ -377,9 +390,41 @@ class TestReferenceAndOperatorOrder:
         ("F24", _q("begins_with(:b, sk) AND pk = :a AND pk = :c", "a b c"), NOT_KEY_FIRST),
         ("F25", _q("begins_with(:b, sk) AND pk.x = :a", "a b"), NOT_KEY_FIRST),
         ("F26", _q("pk = :a AND begins_with(size(:v), :w)", "a v w"), BEGINS_WITH_N),
+        ("F27", _q("pk = :a AND pk = :c AND begins_with(:b, sk) AND pk.x = :a", "a b c"), ONE_PER_KEY),
+        (
+            "F28",
+            _q("pk = :a AND begins_with(size(:n), :b)", "a n b"),
+            SIZE_OF.format("N"),
+            SIZE_OPERAND_TYPE,
+        ),
+        (
+            "F29",
+            _q("pk = :a AND begins_with(size(:x), :b)", {":a": A, ":x": {"BOOL": True}, ":b": B}),
+            SIZE_OF.format("BOOL"),
+            SIZE_OPERAND_TYPE,
+        ),
+        (
+            "F30",
+            _q("pk = :a AND begins_with(size(:x), :b)", {":a": A, ":x": {"NULL": True}, ":b": B}),
+            SIZE_OF.format("NULL"),
+            SIZE_OPERAND_TYPE,
+        ),
+        # `#name` references in and beside the call, and the S first operand
+        # on the index and ahead of an unused name.
+        ("F31", _q("pk = :a AND begins_with(:b, #u)", "a b"), _undefined("#u")),
+        ("F32", _q("#u = :a AND begins_with(:n, sk)", "a n"), _undefined("#u")),
+        (
+            "F33",
+            _q("#p = :a AND pk = :c AND begins_with(:b, sk)", "a b c", {"#p": "pk"}),
+            ONE_PER_KEY,
+        ),
+        ("F34", _q("pk = :a AND begins_with(size(#s), :b)", "a b", {"#s": "sk"}), BEGINS_WITH_N),
+        ("F35", _q("pk = :a AND begins_with(:b, #s)", "a b", {"#s": "sk"}), NOT_KEY_FIRST),
+        ("F36", _q(S_FIRST, "a b", IndexName=GSI), NOT_KEY_FIRST),
+        ("F37", _q(S_FIRST, "a b", {"#j": "pk"}), NOT_KEY_FIRST),
     ]
 
-    @pytest.mark.parametrize("row", ROWS, ids=[r[0] for r in ROWS])
+    @pytest.mark.parametrize("row", [pytest.param(r[:3], marks=r[3:], id=r[0]) for r in ROWS])
     def test_refused(self, dynamodb_client, range_table, row):
         _, request, want = row
         _refused(dynamodb_client, range_table, request, want)

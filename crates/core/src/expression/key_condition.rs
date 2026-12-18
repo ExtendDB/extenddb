@@ -225,21 +225,21 @@ pub fn parse_key_condition_from(
 }
 
 /// Whether the key condition in `tokens` names one attribute twice, reading
-/// `#name` references through `names`. `false` when the clauses do not parse
-/// or a clause has a nested path.
+/// `#name` references through `names`: whether the clause walk of
+/// [`parse_key_condition_with_maps`] refuses a second condition on one key
+/// attribute. `false` when the clauses do not parse, and when a `begins_with`
+/// whose first operand is not a path is written before the second condition,
+/// which the walk refuses first.
 #[must_use]
 pub fn has_duplicate_key_condition(
     tokens: &[Token],
     names: &std::collections::HashMap<String, String>,
 ) -> bool {
-    parse_clauses(tokens, "").is_ok_and(|mut clauses| {
-        clauses.retain(|clause| raw_clause_path(clause).is_some());
-        clauses
-            .iter()
-            .filter_map(raw_clause_path)
-            .try_for_each(reject_nested_key_path)
-            .is_ok()
-            && reject_duplicate_key_attrs(&clauses, names).is_err()
+    parse_clauses(tokens, "").is_ok_and(|clauses| {
+        matches!(
+            reject_duplicate_key_attrs(&clauses, names),
+            Err(DynamoDbError::ValidationException(msg)) if msg == ONE_CONDITION_PER_KEY_ERR
+        )
     })
 }
 

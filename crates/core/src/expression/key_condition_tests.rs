@@ -729,15 +729,22 @@ fn begins_with_value_or_size_first_operand() {
     }
 }
 
-/// Authorization reads two conditions on one key attribute beside a
-/// `begins_with` whose first operand is a `:value` as a duplicate. It reads
-/// two conditions on a nested path as no duplicate, with or without the call.
+/// Authorization reads two conditions on one key attribute as a duplicate
+/// when they are written before a `begins_with` whose first operand is a
+/// `:value`, a nested path after the call included, and as no duplicate
+/// when the call comes first. It reads two conditions on a nested path as
+/// no duplicate.
 #[test]
 fn duplicate_beside_a_value_first_begins_with() {
     for (expr, want) in [
-        ("begins_with(:s, sk) AND pk = :p AND pk = :v", true),
+        ("begins_with(:s, sk) AND pk = :p AND pk = :v", false),
         ("pk = :p AND begins_with(:s, sk)", false),
         ("begins_with(:s, sk) AND pk.x = :p AND pk.x = :v", false),
+        ("pk = :p AND pk = :v AND begins_with(:s, sk)", true),
+        (
+            "pk = :p AND pk = :v AND begins_with(:s, sk) AND pk.x = :p",
+            true,
+        ),
     ] {
         let tokens = tokenize(expr).unwrap();
         assert_eq!(
