@@ -51,10 +51,12 @@ pub fn hash_set_order<'a>(
 /// first lists the keys `key` gives, after it takes them in turn, each key
 /// once. Java's steps, from `java.util.HashMap`:
 ///
-/// - A key goes to the end of the list of its bucket. When it is the ninth
-///   there, a table of fewer than 64 buckets doubles, and a larger table makes
-///   the bucket a red-black tree. Then the table doubles when it holds more
-///   than three quarters of its buckets.
+/// - A key goes to the end of the list of its bucket. When the bucket then
+///   holds nine keys or more, a table of fewer than 64 buckets doubles, and a
+///   larger table makes the bucket a red-black tree. So a bucket that holds
+///   nine keys or more after a doubling to 64 buckets becomes a tree at its
+///   next key. Then the table doubles when it holds more than three quarters
+///   of its buckets.
 /// - A tree orders its keys by hash as a signed 32-bit number, then by
 ///   `String.compareTo`. Its bucket keeps the list of its keys. A bucket made
 ///   a tree keeps the order of its list, and a key that joins the tree later
@@ -225,7 +227,7 @@ impl Table<'_> {
         let hash = |item: usize| self.hashes[item].cast_signed();
         hash(a)
             .cmp(&hash(b))
-            .then_with(|| self.keys[a].encode_utf16().cmp(self.keys[b].encode_utf16()))
+            .then_with(|| utf16_cmp(self.keys[a], self.keys[b]))
     }
 
     /// `TreeNode.balanceInsertion` after `x` is linked in. Gives the root.
@@ -283,6 +285,23 @@ impl Table<'_> {
         self.nodes[r].child[1 - up] = Some(p);
         self.nodes[p].parent = Some(r);
         root
+    }
+}
+
+/// The order of `a` and `b` by UTF-16 units, as `String.compareTo` gives it,
+/// from their UTF-8 bytes, which it compares 64 at a time up to the first
+/// block that differs. The bytes sort as the code points do, and so as UTF-16
+/// does, except at a character of U+E000 to U+FFFF (first byte 0xEE or 0xEF)
+/// against a supplementary character (first byte 0xF0 to 0xF4). UTF-16 puts
+/// the supplementary one first: its first unit is 0xD800 to 0xDBFF.
+fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let blocks = a.chunks(64).zip(b.chunks(64));
+    let same = blocks.take_while(|(x, y)| x == y).count() * 64;
+    match a.iter().zip(b).skip(same).find(|(x, y)| x != y) {
+        Some((&x, &y)) if x.min(y) >= 0xEE && (x >= 0xF0) != (y >= 0xF0) => y.cmp(&x),
+        Some((x, y)) => x.cmp(y),
+        None => a.len().cmp(&b.len()),
     }
 }
 
@@ -411,10 +430,14 @@ mod tests {
     /// when the set grows to 128 buckets, so the tree stays whole, and three
     /// later keys join it. In the seventh a tree of 13 keys in bucket 18 of 64
     /// splits at 128 buckets into a list of six keys in bucket 18 and a tree
-    /// of seven in bucket 82.
+    /// of seven in bucket 82. In the eighth the tree of bucket 0 of 64 holds
+    /// eight keys of one 32-bit hash and four keys of other hashes, so
+    /// `String.compareTo` orders only some of its keys. In the ninth 11 keys
+    /// of bucket 5 double a map of 16 buckets to 32 at the ninth key and to 64
+    /// at the tenth, and the eleventh makes the tree.
     #[test]
     fn a_tree_bucket_comes_in_the_measured_order() {
-        let rows: [(bool, &str, &str); 7] = [
+        let rows: [(bool, &str, &str); 9] = [
             (
                 false,
                 "yll,yzb,eqm,jhx,yfn,aqx,ooa,cec,vzc,eim,wsm,mym,fxe,yya,qip,twe,ora,xku,rsb,mef,\
@@ -478,6 +501,18 @@ mod tests {
                 "swe,phy,lqj,ikf,jml,oso,gsz,biu,fze,rqr,dix,fiv,xmh,xup,atf,les,bnk,ych,lvl,kxq,\
                  dbi,qhh,boe,hob,gqd,zfh,iqd,dkj,vsc,psl,hwy,jgj,toi,qyv,oik,imw,hkv,jkt,smm,sii,\
                  wie,crb,emz,hky,cnd,zcb,btq,gje,ing,zgq,mvo,yna,wfa,yvr,efy,pk,zdg",
+            ),
+            (
+                false,
+                "gwn,irqr,zrxksp,biekem,ff,gnBBAaBB,jbm,zyur,hh,gnAaAaAa,yuojv,qgz,gnAaBBAa,fylzwq,\
+                 dub,ybcc,gnBBAaAa,gnBBBBAa,lird,thu,gnBBBBBB,hyf,gnAaBBBB,gnAaAaBB,tukkj",
+                "gnBBAaBB,ff,hh,gnAaAaAa,gnAaAaBB,yuojv,gnAaBBAa,gnBBAaAa,gnAaBBBB,gnBBBBAa,\
+                 gnBBBBBB,thu,fylzwq,ybcc,lird,zrxksp,zyur,qgz,biekem,dub,tukkj,jbm,hyf,irqr,gwn",
+            ),
+            (
+                false,
+                "acf,agj,akn,aor,asv,awz,bac,beg,bik,bmo,bqs",
+                "aor,acf,agj,akn,asv,awz,bac,beg,bik,bmo,bqs",
             ),
         ];
         for (set16, sent, first) in rows {
