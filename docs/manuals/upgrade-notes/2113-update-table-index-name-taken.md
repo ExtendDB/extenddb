@@ -1,0 +1,5 @@
+### `UpdateTable` answers an index `Create` of a taken name with DynamoDB's text
+
+**What changed** (fixes #2113). An `UpdateTable` whose global secondary index or vector index `Create` names an index that the table already has now gets `ValidationException` with the message `Attempting to create an index which already exists`, as Amazon DynamoDB answers. Before this change the message was `One or more parameter values were invalid: Index already exists: <name>`. The new message names no index. It is the same whichever ACTIVE index of the table holds the name: a global secondary index, a local secondary index or a vector index. When an index that is still CREATING holds the name, ExtendDB answers this `ValidationException` too, where DynamoDB answers `ResourceInUseException` (#2378). The error type and the HTTP status stay as they were, and the table does not change.
+
+**Who is affected.** A client or a test that matches the old message. No catalog migration or configuration change is required.

@@ -213,9 +213,12 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             "{}{name}",
             extenddb_core::types::VECTOR_INDEX_BACKFILLING_SCAN_PREFIX
         )),
-        StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: Index already exists: {name}"
-        )),
+        // Only UpdateTable raises this error today, and
+        // `update_table_err_to_dynamo` maps it. This arm gives the same text,
+        // so the error has one text.
+        StorageError::IndexAlreadyExists(_) => DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_INDEX_ALREADY_EXISTS.to_owned(),
+        ),
         // Raised by the backup catalog's claim alone, whose caller handles
         // it; here it is a programming error, reported without the row.
         StorageError::AlreadyExists(msg) => {
