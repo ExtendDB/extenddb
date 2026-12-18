@@ -441,3 +441,81 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         assert_eq!(got, want, "{status:?} {input:?}");
     }
 }
+
+/// A deleted GSI is listed `DELETING` in its place, with the members the
+/// service gives it (measured in us-east-1 on 2026-12-18), also when the
+/// store's answer has no `GlobalSecondaryIndexes` member. Its
+/// `ProvisionedThroughput` has the two units of the index, with
+/// `NumberOfDecreasesToday` 0 and no change times.
+#[test]
+fn a_deleted_gsi_is_listed_deleting_in_its_place() {
+    use extenddb_core::types::{
+        GsiDescription, Projection, ProjectionType, ProvisionedThroughputDescription,
+    };
+    let gsi = |name: &str| GsiDescription {
+        index_name: name.to_owned(),
+        key_schema: Vec::new(),
+        projection: Projection {
+            projection_type: ProjectionType::All,
+            non_key_attributes: None,
+        },
+        index_status: "ACTIVE".to_owned(),
+        provisioned_throughput: None,
+        index_size_bytes: 0,
+        item_count: 0,
+        index_arn: format!("arn/{name}"),
+        warm_throughput: None,
+        warm_throughput_record: None,
+    };
+    // An index whose throughput was raised and then lowered to 1 and 1.
+    let changed = GsiDescription {
+        provisioned_throughput: Some(ProvisionedThroughputDescription {
+            read_capacity_units: 1,
+            write_capacity_units: 1,
+            number_of_decreases_today: 1,
+            last_increase_date_time: Some(1.0),
+            last_decrease_date_time: Some(2.0),
+        }),
+        ..gsi("a")
+    };
+    let deleting = |name: &str, units: i64| {
+        serde_json::json!({"IndexName": name, "IndexStatus": "DELETING", "IndexSizeBytes": 0,
+                           "ItemCount": 0, "IndexArn": format!("arn/{name}"),
+                           "ProvisionedThroughput": {"ReadCapacityUnits": units,
+                                                     "WriteCapacityUnits": units,
+                                                     "NumberOfDecreasesToday": 0}})
+    };
+    let listed = |names: &[&str]| -> Vec<serde_json::Value> {
+        names
+            .iter()
+            .map(|n| serde_json::to_value(gsi(n)).unwrap())
+            .collect()
+    };
+    for (before, deleted, answer, want) in [
+        (vec![gsi("a")], "a", None, vec![deleting("a", 0)]),
+        (
+            vec![gsi("a"), gsi("b")],
+            "b",
+            Some(listed(&["a"])),
+            [listed(&["a"]), vec![deleting("b", 0)]].concat(),
+        ),
+        (
+            vec![gsi("a"), gsi("b"), gsi("c")],
+            "b",
+            Some(listed(&["a", "c"])),
+            [listed(&["a"]), vec![deleting("b", 0)], listed(&["c"])].concat(),
+        ),
+        (vec![changed], "a", None, vec![deleting("a", 1)]),
+    ] {
+        let mut out = serde_json::json!({"TableDescription": {"TableName": "t"}});
+        if let Some(answer) = answer {
+            out["TableDescription"]["GlobalSecondaryIndexes"] = answer.into();
+        }
+        list_deleting_indexes(&mut out, &before, &[deleted.to_owned()]);
+        assert_eq!(
+            out["TableDescription"]["GlobalSecondaryIndexes"],
+            serde_json::json!(want),
+            "{before:?}"
+        );
+    }
+}
