@@ -3,6 +3,7 @@
 
 //! `BatchWriteItem` operation handler.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,10 +12,9 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::partiql::params::check_parameter_types;
 use extenddb_core::types::{
     BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
-    TableKeyInfo, WriteRequest, extract_key, is_base64_refusal, item_size_bytes,
+    TableKeyInfo, WriteRequest, extract_key, item_size_bytes,
 };
 use extenddb_core::validation::{
     AttributeNameRequestForm, IndexKeyRef, validate_attribute_name_sizes, validate_batch_item_keys,
@@ -33,40 +33,47 @@ use crate::serialize_output;
 use crate::stream_capture;
 use crate::{DispatchMetrics, DispatchResult};
 
-/// Handle a `BatchWriteItem` request.
-///
-/// Writes (put or delete) items across one or more tables. Each operation is
-/// executed individually — no cross-item conditions. `DynamoDB` limits: max 25
-/// items total, max 16 MB request size, max 400 KB per item.
+/// The checks of a `BatchWriteItem` body, which come ahead of every table
+/// lookup, in the service's order. The last one is the total request count
+/// (see `request_limits`), and the server runs them all before authorization
+/// for a body over that total. Returns the typed input.
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
-pub async fn handle_batch_write_item(
-    body: Value,
-    ctx: &OperationContext,
-) -> Result<DispatchResult, DynamoDbError> {
-    let started = web_time::Instant::now();
+/// Returns `DynamoDbError` for the first check that fails.
+pub(crate) fn check_request(
+    body: Cow<'_, Value>,
+    limits: &LimitsConfig,
+) -> Result<BatchWriteItemInput, DynamoDbError> {
+    // The table and request counts: RequestItems not empty, at most 25
+    // tables, at most 25 requests per table, at least one request per table,
+    // and the total, which comes last, below. The server runs them before
+    // authorization.
+    let (bounds, total) = request_limits::raw_checks("BatchWriteItem", &body);
     // The service reads a B value or a BS member of this operation only with
     // its padding, in a PutRequest item and in a DeleteRequest key. Every
     // other operation reads the padding left out or cut short (measured
     // 2026-11-22), and so does the deserializer, so the items and keys are
-    // checked with the decoder that requires the padding first.
-    if let Some(text) = padding_refusal(&body["RequestItems"]) {
+    // checked with the decoder that requires the padding first. The service
+    // now stores `YQ` in a batch within the total (#2312), which this check
+    // still refuses.
+    let values = || written_values(&body["RequestItems"]);
+    if total.is_ok()
+        && let Some(text) = request_limits::padding_refusal(values())
+    {
         return Err(crate::serialization_exception(text));
     }
-    let input: BatchWriteItemInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
-
-    // Validate the table and request counts: RequestItems not empty, at most
-    // 25 tables, at most 25 requests per table and in total, at least one
-    // request per table. The server runs the same checks before authorization.
-    let counts: Vec<(&str, Option<usize>)> = input
-        .request_items
-        .iter()
-        .map(|(table_name, reqs)| (table_name.as_str(), Some(reqs.len())))
-        .collect();
-    request_limits::check_batch_counts("BatchWriteItem", &counts)?;
+    // Over the total, see `request_limits::over_total`. The values are read
+    // again here, because the read below moves an owned body.
+    let reread = total
+        .is_err()
+        .then(|| request_limits::reread_fault(values()))
+        .flatten();
+    let input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| match &total {
+        Err(count) => request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread),
+        Ok(()) => fault,
+    })?;
+    bounds?;
 
     // A key of a bad length comes ahead of a WriteRequest that holds no
     // request, an attribute name over the size limit and a number the service
@@ -74,7 +81,7 @@ pub async fn handle_batch_write_item(
     extenddb_core::validation::table_name_length::validate_request_items_keys(
         "BatchWriteItem",
         input.request_items.keys(),
-        &ctx.limits,
+        limits,
     )?;
 
     // Validate: each WriteRequest has exactly one of PutRequest or DeleteRequest
@@ -98,7 +105,7 @@ pub async fn handle_batch_write_item(
         for put in reqs.iter().filter_map(|wr| wr.put_request.as_ref()) {
             validate_attribute_name_sizes(
                 &put.item,
-                &ctx.limits,
+                limits,
                 AttributeNameRequestForm::BatchRequest,
             )?;
         }
@@ -111,6 +118,27 @@ pub async fn handle_batch_write_item(
     // An attribute name over the size limit comes first: for one item holding
     // both, the service answered either fault (measured 2026-11-11).
     extenddb_core::validation::number::operations::batch_write_item(&input)?;
+
+    // The total, read from the body above, comes last.
+    total?;
+    Ok(input)
+}
+
+/// Handle a `BatchWriteItem` request.
+///
+/// Writes (put or delete) items across one or more tables. Each operation is
+/// executed individually, with no cross-item conditions. `DynamoDB` limits:
+/// max 25 items total, max 16 MB request size, max 400 KB per item.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
+pub async fn handle_batch_write_item(
+    body: Value,
+    ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    let started = web_time::Instant::now();
+    let input = check_request(Cow::Owned(body), &ctx.limits)?;
 
     // Read every table's key info before anything is written. A lookup that
     // failed is reported where `check_batch` reaches its table, so the first
@@ -178,24 +206,6 @@ fn written_values(request_items: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(serde_json::Map::values)
 }
 
-/// The refusal of the first `B` value or `BS` member of the
-/// [`written_values`] that does not decode with its padding, unless a fault
-/// of the wrong JSON type comes first, which the deserializer reports. The
-/// service reads the items and keys in request order, inside a value too,
-/// as it reads PartiQL parameters in its first pass, so
-/// [`check_parameter_types`] reads them. Measured 2026-12-02 and 2026-12-03,
-/// each body twice, on a table that does not exist: `{"S": 1}` ahead of
-/// `{"B": "YQ"}` answers `NUMBER_VALUE cannot be converted to String`, in an
-/// item, an `M` and an `L`, and so does `{"SS": [1]}`. A `BS` member that is
-/// an object or a number is a fault at its place. An unknown type
-/// descriptor, a second type descriptor, a null payload and a null member of
-/// a `BS` or an `L` are not: the length text of `YQ` comes first.
-fn padding_refusal(request_items: &Value) -> Option<String> {
-    written_values(request_items)
-        .find_map(|value| check_parameter_types(std::slice::from_ref(value)).err())
-        .filter(|text| is_base64_refusal(text))
-}
-
 /// Check the whole batch, then write it.
 ///
 /// The table lookups, the duplicate-key check and the validation of every
@@ -206,10 +216,9 @@ fn padding_refusal(request_items: &Value) -> Option<String> {
 /// rejects the batch with nothing applied,
 /// wherever the faulty request sits, which is what the `BatchWriteItem` API
 /// reference documents for these faults. The limits on the number of tables
-/// and requests are checked before this function runs, in
-/// `check_batch_counts`, the attribute-name sizes in `handle_batch_write_item`
-/// ahead of the table lookups, and the limit on the request size by the HTTP
-/// layer.
+/// and requests and the attribute-name sizes are checked before this function
+/// runs, in `check_request` ahead of the table lookups, and the limit on the
+/// request size by the HTTP layer.
 /// The writes run only after the checks, so a write that cannot be applied now
 /// never leaves a later request unchecked. A request fault is found after a
 /// request has been applied only on a secondary index added after the lookup,
@@ -280,7 +289,7 @@ async fn write_batch(
     // index key of the wrong type and an empty one, which the page does not
     // list: the service rejected such a batch with nothing applied (measured
     // 2026-11-10 in us-east-1 on a global secondary index).
-    // `check_batch_counts` finds too many requests and the HTTP layer finds a
+    // `check_request` finds too many requests and the HTTP layer finds a
     // request over the size limit, both before this function runs. So a
     // deferral below never hides a request fault, and a batch rejected for a
     // request fault has no applied request, except for a fault on an index
@@ -349,9 +358,7 @@ async fn write_batch(
                     (&del.key, item_wcu, written.map(|old| (old, None)))
                 }
                 (None, None) | (Some(_), Some(_)) => {
-                    unreachable!(
-                        "the shape check in `handle_batch_write_item` rejects this request"
-                    )
+                    unreachable!("the shape check in `check_request` rejects this request")
                 }
             };
 
