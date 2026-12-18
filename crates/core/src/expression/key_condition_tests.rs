@@ -735,6 +735,29 @@ fn begins_with_value_or_size_first_operand() {
     }
 }
 
+/// A run of 150,000 `size` calls as the first operand of `begins_with`, with
+/// the expression limits raised to let it through, is refused as two calls
+/// are: for the fault of the inner call, or for the type N of the outer one.
+#[test]
+fn a_long_run_of_size_calls_is_refused_as_two_calls() {
+    let mut values = values_of(":p :s");
+    values.insert("b".to_owned(), AttributeValue::Bool(true));
+    let maps = ExpressionMaps::new(HashMap::new(), values);
+    let (open, close) = ("size(".repeat(150_000), ")".repeat(150_000));
+    for (inner, code) in [("sk", "N"), (":s", "N"), (":b", "BOOL")] {
+        let expr = format!("pk = :p AND begins_with({open}{inner}{close}, :s)");
+        let tokens = crate::expression::tokenize_with_limit(&expr, 2_000_000).unwrap();
+        assert_refused(
+            parse_key_condition_with_maps(&tokens, &expr, &maps).and_then(|parsed| parsed),
+            &format!(
+                "Invalid KeyConditionExpression: Incorrect operand type for operator or \
+                 function; operator or function: size, operand type: {code}"
+            ),
+            inner,
+        );
+    }
+}
+
 /// Authorization reads two conditions on one key attribute as a duplicate
 /// when they are written before a `begins_with` whose first operand is a
 /// `:value`, a nested path after the call included, and as no duplicate

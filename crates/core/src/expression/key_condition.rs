@@ -779,7 +779,11 @@ fn parse_key_clause_inner(
 /// `size` call of a path, a `:value` or another `size` call, as the call, or
 /// `None`, with `pos` unchanged, for any other first operand (measured
 /// 2026-12-18: `begins_with(size(size(sk)), :k)` answers the operand type of
-/// `size`).
+/// `size`). Of a run of `size` calls, at most the two innermost are built:
+/// they get the answer of any count, the fault of the inner call or N for
+/// the outer one. The parse is one pass over the tokens of the run, which
+/// `max_expression_tokens` bounds, and the checks of the call recurse at
+/// most three levels.
 fn parse_value_first_call(
     tokens: &[Token],
     src: &Source<'_>,
@@ -796,7 +800,7 @@ fn parse_value_first_call(
                 calls += 1;
             }
             let mut call = parse_key_operand(tokens, src, pos)?.into_expr();
-            for _ in 0..calls {
+            for level in 0..calls {
                 parser_common::expect_token(
                     tokens,
                     pos,
@@ -804,10 +808,12 @@ fn parse_value_first_call(
                     ")",
                     "KeyConditionExpression",
                 )?;
-                call = Expr::Function {
-                    name: "size".to_owned(),
-                    args: vec![call],
-                };
+                if level < 2 {
+                    call = Expr::Function {
+                        name: "size".to_owned(),
+                        args: vec![call],
+                    };
+                }
             }
             call
         }
