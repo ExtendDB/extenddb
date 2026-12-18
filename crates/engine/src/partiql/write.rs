@@ -91,10 +91,7 @@ pub(super) async fn check_translation(
 ) -> Result<(), DynamoDbError> {
     match stmt {
         Statement::Insert(insert) => build_insert_parts(ctx, insert, params).await.map(drop),
-        Statement::Update(update) => {
-            build_update_parts(ctx, update, params).await?;
-            returning_refusal(update.returning_refusal.as_deref())
-        }
+        Statement::Update(update) => build_update_parts(ctx, update, params).await.map(drop),
         Statement::Delete(delete) => {
             if let Some(returning) = delete.returning
                 && returning != Returning::AllOld

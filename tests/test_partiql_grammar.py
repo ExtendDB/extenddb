@@ -2436,3 +2436,25 @@ def test_a_bad_returning_tail_comes_after_the_other_checks_of_the_statement(
     assert with_tail == alone
     assert all(RETURNING_STAR not in m and RETURNING_MANY not in m for _, m in with_tail)
 
+
+
+def test_a_held_returning_delete_in_a_batch_is_not_a_second_statement_on_its_item(
+    dynamodb_client, stable
+):
+    # The held refusal is a failed translation, so the statement counts for
+    # neither the batch's duplicate-key check nor its writes: a good DELETE of
+    # the same item beside it runs (measured for the other translation faults,
+    # not for this one: the service's answer is not measured).
+    dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": "held"}, "x": {"N": "1"}})
+    held = f"DELETE FROM \"{stable}\" WHERE pk = 'held' RETURNING ALL OLD x"
+    good = f"DELETE FROM \"{stable}\" WHERE pk = 'held'"
+    for statements in ([held, good], [good, held]):
+        dynamodb_client.put_item(TableName=stable, Item={"pk": {"S": "held"}, "x": {"N": "1"}})
+        responses = dynamodb_client.batch_execute_statement(
+            Statements=[{"Statement": s} for s in statements]
+        )["Responses"]
+        by_statement = dict(zip(statements, responses))
+        assert by_statement[held]["Error"]["Message"] == RETURNING_STAR
+        assert "Error" not in by_statement[good]
+        item = dynamodb_client.get_item(TableName=stable, Key={"pk": {"S": "held"}})
+        assert "Item" not in item
