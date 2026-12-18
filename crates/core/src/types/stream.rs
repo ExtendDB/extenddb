@@ -56,13 +56,11 @@ pub struct StreamRecordData {
     pub old_image: Option<BTreeMap<String, AttributeValue>>,
     #[serde(rename = "SequenceNumber")]
     pub sequence_number: String,
+    /// What a writer stores is the size of the item the write left, which
+    /// `GetRecords` cuts a page by. The answer carries
+    /// [`stream_record_size_bytes`] instead.
     #[serde(rename = "SizeBytes")]
     pub size_bytes: i64,
-    /// The size of the item the write left (the removed item for a delete),
-    /// whatever the view type. `GetRecords` cuts a page by it. Stored with the
-    /// record and never sent: the engine clears it before the answer.
-    #[serde(rename = "PageBytes", default, skip_serializing_if = "Option::is_none")]
-    pub page_bytes: Option<i64>,
     #[serde(rename = "StreamViewType")]
     pub stream_view_type: StreamViewType,
 }
@@ -81,12 +79,6 @@ pub fn stream_record_size_bytes(
         .map(item_size_bytes)
         .sum::<usize>();
     i64::try_from(bytes).unwrap_or(i64::MAX)
-}
-
-/// The `PageBytes` of a stream record: the size of the item the write left.
-#[must_use]
-pub fn stream_record_page_bytes(item: &BTreeMap<String, AttributeValue>) -> Option<i64> {
-    Some(i64::try_from(item_size_bytes(item)).unwrap_or(i64::MAX))
 }
 
 /// Identity of the principal that triggered a stream record.
@@ -301,7 +293,6 @@ mod tests {
                 old_image: None,
                 sequence_number: "1".to_owned(),
                 size_bytes: 0,
-                page_bytes: None,
                 stream_view_type: super::super::table::StreamViewType::NewAndOldImages,
             },
             user_identity: Some(UserIdentity {
@@ -330,7 +321,6 @@ mod tests {
                 old_image: None,
                 sequence_number: "1".to_owned(),
                 size_bytes: 0,
-                page_bytes: None,
                 stream_view_type: super::super::table::StreamViewType::NewAndOldImages,
             },
             user_identity: None,

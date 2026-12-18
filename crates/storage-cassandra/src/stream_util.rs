@@ -12,7 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use extenddb_core::types::{
     AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, StreamViewType,
-    TableKeyInfo, stream_record_page_bytes, stream_record_size_bytes,
+    TableKeyInfo, item_size_bytes,
 };
 use extenddb_storage::StreamCapture;
 
@@ -381,7 +381,7 @@ pub fn stream_record_statement_with_identity(
         _ => None,
     };
 
-    let size = stream_record_size_bytes(&keys, new_image.as_ref(), old_image.as_ref());
+    let size = i64::try_from(item_size_bytes(source)).unwrap_or(i64::MAX);
 
     let shard_id = record_shard_id(table_id, key_info, source);
 
@@ -398,7 +398,6 @@ pub fn stream_record_statement_with_identity(
             old_image,
             sequence_number: identity.sequence_number.clone(),
             size_bytes: size,
-            page_bytes: stream_record_page_bytes(source),
             stream_view_type: capture.view_type,
         },
         user_identity: capture.user_identity.clone(),

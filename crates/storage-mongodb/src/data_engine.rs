@@ -15,7 +15,7 @@ use extenddb_core::expression::{
 use extenddb_core::types::{
     AttributeValue, Item, KeySchemaElement, ReturnValuesOnConditionCheckFailure,
     ScalarAttributeType, StreamEventName, StreamRecord, StreamRecordData, TableKeyInfo,
-    extract_key, stream_record_page_bytes, stream_record_size_bytes,
+    extract_key, item_size_bytes,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
@@ -2282,7 +2282,7 @@ impl MongoEngine {
             _ => None,
         };
 
-        let size = stream_record_size_bytes(&keys, new_image.as_ref(), old_image.as_ref());
+        let size = source_item.map_or(0, |i| i64::try_from(item_size_bytes(i)).unwrap_or(i64::MAX));
 
         let pk_name = &key_info.key_schema[0].attribute_name;
         let pk_str = source
@@ -2333,7 +2333,6 @@ impl MongoEngine {
                 old_image,
                 sequence_number: seq,
                 size_bytes: size,
-                page_bytes: stream_record_page_bytes(source),
                 stream_view_type: capture.view_type,
             },
             user_identity: capture.user_identity.clone(),

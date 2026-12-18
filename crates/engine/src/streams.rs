@@ -7,7 +7,8 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
-    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord,
+    ShardIteratorType, StreamDescription, StreamEventName, StreamRecord, StreamRecordData,
+    stream_record_size_bytes,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::stream_label_creation_date_time;
@@ -778,7 +779,7 @@ pub async fn handle_get_records(
     let width = ctx.storage.sequence_number_width();
     for r in &mut records {
         r.dynamodb.sequence_number = reported_number(&r.dynamodb.sequence_number, width);
-        r.dynamodb.page_bytes = None;
+        report_size_bytes(&mut r.dynamodb);
     }
 
     let output = GetRecordsOutput {
@@ -786,6 +787,14 @@ pub async fn handle_get_records(
         next_shard_iterator: next_iterator,
     };
     serialize_output(&output)
+}
+
+/// Set the `SizeBytes` a client sees: the size of `Keys` plus each image the
+/// record carries. The stored value is the item size, which only the page
+/// total reads (`records_in_page`).
+fn report_size_bytes(data: &mut StreamRecordData) {
+    data.size_bytes =
+        stream_record_size_bytes(&data.keys, data.new_image.as_ref(), data.old_image.as_ref());
 }
 
 /// The answer for a token that carries no stream ARN, the same one
@@ -816,8 +825,7 @@ const GET_RECORDS_RECORD_BYTES: i64 = 436;
 /// How many of `records` one `GetRecords` page holds once they reach the page
 /// total: the records up to and including the one that brings the total to
 /// [`GET_RECORDS_PAGE_BYTES`]. A record counts [`GET_RECORDS_RECORD_BYTES`]
-/// plus its stored `PageBytes` (the size of the item its write left; `SizeBytes`
-/// for a record stored before `PageBytes` existed), and a
+/// plus its stored `SizeBytes` (the size of the item its write left), and a
 /// REMOVE record counts [`GET_RECORDS_RECORD_BYTES`] alone. `None` while the
 /// records stay under the total. A page always holds its first record.
 ///
@@ -847,7 +855,7 @@ fn records_in_page(records: &[StreamRecord]) -> Option<usize> {
             let size = if r.event_name == StreamEventName::Remove {
                 0
             } else {
-                r.dynamodb.page_bytes.unwrap_or(r.dynamodb.size_bytes)
+                r.dynamodb.size_bytes
             };
             total = total
                 .saturating_add(size)

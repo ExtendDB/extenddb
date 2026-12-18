@@ -152,7 +152,6 @@ fn a_get_records_page_ends_with_the_record_that_brings_it_to_512_kib() {
             old_image: None,
             sequence_number: String::new(),
             size_bytes,
-            page_bytes: None,
             stream_view_type: StreamViewType::KeysOnly,
         },
         user_identity: None,
@@ -619,4 +618,33 @@ fn list_streams_member_clauses_join_in_one_message() {
         extenddb_core::error::validation_errors_detected(&clauses(Some(0), x(3))),
         format!("2 validation errors detected: {LIMIT}; {MIN}")
     );
+}
+
+/// The `SizeBytes` of an answer is the size of `Keys` plus each image the
+/// record carries, whatever size the writer stored (the item size).
+#[test]
+fn the_answer_size_counts_keys_and_each_image_the_record_carries() {
+    use extenddb_core::types::{AttributeValue, StreamRecordData, StreamViewType};
+    use std::collections::BTreeMap;
+    type Image = BTreeMap<String, AttributeValue>;
+    let key: Image = BTreeMap::from([("pk".to_owned(), AttributeValue::S("k".to_owned()))]);
+    let mut item = key.clone();
+    item.insert("v".to_owned(), AttributeValue::S("abc".to_owned()));
+    let sized = |new: Option<&Image>, old: Option<&Image>| {
+        let mut d = StreamRecordData {
+            approximate_creation_date_time: 0,
+            keys: key.clone(),
+            new_image: new.cloned(),
+            old_image: old.cloned(),
+            sequence_number: "1".to_owned(),
+            size_bytes: 999,
+            stream_view_type: StreamViewType::NewAndOldImages,
+        };
+        super::report_size_bytes(&mut d);
+        d.size_bytes
+    };
+    assert_eq!(sized(None, None), 3);
+    assert_eq!(sized(Some(&item), None), 3 + 7);
+    assert_eq!(sized(None, Some(&item)), 3 + 7);
+    assert_eq!(sized(Some(&item), Some(&item)), 3 + 7 + 7);
 }
