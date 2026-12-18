@@ -798,12 +798,18 @@ mod tests {
     #[test]
     fn a_refusal_of_the_translated_request_is_the_statements_own() {
         // The statement checks refuse an empty bag before the translation.
-        // Without them, `update_refusal` refuses the bag when it reads back
-        // the values of the request, and `insert_refusal` when it reads back
-        // the item.
+        // Without them, the check of the request's expressions refuses the
+        // bag when it reads back the values of the request, and
+        // `insert_refusal` when it reads back the item. The semantic pass
+        // refuses the update expression or the condition of each of the last
+        // four, ahead of an update of a key attribute and of a path into one.
         for sql in [
             "UPDATE \"t\" SET v = <<>> WHERE pk = 'k'",
             "INSERT INTO \"t\" VALUE {'pk': 'k', 'v': <<>>}",
+            "UPDATE \"t\" SET a = list_append(l, 1) WHERE pk = 'k'",
+            "UPDATE \"t\" SET a = 1 WHERE pk = 'k' AND b < attribute_exists(a)",
+            "UPDATE \"t\" SET pk = 'z' WHERE pk = 'k' AND begins_with(1, s)",
+            "DELETE FROM \"t\" WHERE pk = 'k' AND NOT pk.c = 1 AND begins_with(1, s)",
         ] {
             match translated(sql) {
                 Ok(Translation::Untranslated(DynamoDbError::ValidationException(_))) => {}
@@ -812,14 +818,12 @@ mod tests {
                 Err(error) => panic!("{sql}: the request failed with {error:?}"),
             }
         }
-        // An update expression the classic grammar accepts translates, also
-        // when the semantic pass refuses it: UpdateItem refuses it when the
-        // statement runs, after the condition (see `write::update_refusal`).
-        // The statement checks refuse a call such as `size(m)` in a SET value
-        // before the translation.
+        // A condition and an update expression that the semantic pass takes
+        // translate. The statement checks refuse a call such as `size(m)` in
+        // a SET value before the translation.
         for sql in [
             "UPDATE \"t\" SET a = 1 WHERE pk = 'k'",
-            "UPDATE \"t\" SET a = list_append(l, 1) WHERE pk = 'k'",
+            "DELETE FROM \"t\" WHERE pk = 'k' AND begins_with(s, 'x')",
         ] {
             assert!(
                 matches!(translated(sql), Ok(Translation::Runs { key: Some(_) })),

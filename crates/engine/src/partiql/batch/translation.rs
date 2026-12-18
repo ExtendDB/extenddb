@@ -14,6 +14,13 @@
 //! INSERT without a key attribute, a write whose WHERE does not give the full
 //! key or tests a path into a key attribute against values, a `?` with no
 //! parameter, and a DELETE returning clause other than `RETURNING ALL OLD *`.
+//! So does a write whose WHERE condition or update expression `UpdateItem`
+//! or `DeleteItem` would refuse, such as an operand of the wrong type in
+//! `begins_with(1, s)`, `b < attribute_exists(a)` or `list_append(l, 1)`. The
+//! service gives that refusal ahead of the refusals of the request below
+//! (measured 2026-12-18 with an update of a key attribute and with a path
+//! into a key attribute). It gives it ahead of a missing table and a key
+//! value of the wrong type too, which this translation finds first.
 //!
 //! A statement that translates and fails the check of its request counts as a
 //! read or a write, and not in the check for two statements on one item: a
@@ -34,6 +41,7 @@
 use serde_json::{Map, Value};
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::WhereExpr;
 use extenddb_core::types::{AttributeValue, TableKeyInfo};
@@ -72,12 +80,13 @@ impl Translation {
 
 /// How far the write statement `stmt` gets (see [`Translation`]). Its
 /// translation makes the checks [`write::run`] makes before it authorizes
-/// the statement.
+/// the statement, then checks the condition and the update expression,
+/// which [`write::run`] leaves to the item operation.
 ///
 /// # Errors
 ///
-/// A fault of the server: a catalog read that fails, or a table without a
-/// partition key.
+/// A fault of the server: a catalog read that fails, a table without a
+/// partition key, or a SELECT or an EXISTS statement.
 pub(super) async fn translate_write(
     ctx: &OperationContext,
     stmt: &Statement,
@@ -92,14 +101,22 @@ pub(super) async fn translate_write(
         Statement::Insert(insert) => write::build_insert_parts(ctx, insert, params)
             .await
             .map(Request::Insert),
-        _ => write::check_translation(ctx, stmt, params)
+        Statement::Delete(delete) => write::translate_delete(ctx, delete, params)
             .await
-            .map(|()| Request::Other),
+            .map(Request::Delete),
+        Statement::Select(_) | Statement::Exists(_) => {
+            return Err(DynamoDbError::InternalServerError(
+                "SELECT or EXISTS routed to the write translation".to_owned(),
+            ));
+        }
     };
     let request = match request {
         Ok(request) => request,
         Err(error) => return untranslated(error),
     };
+    if let Err(error) = request.check_expressions(&ctx.limits) {
+        return untranslated(crate::partiql::bare_expression_error(error));
+    }
     let Some(key_info) = key_info else {
         return Ok(Translation::Untranslated(
             DynamoDbError::ResourceNotFoundException(String::new()),
@@ -159,8 +176,33 @@ fn untranslated(error: DynamoDbError) -> Result<Translation, DynamoDbError> {
 enum Request {
     Update(write::UpdateParts),
     Insert(write::PutParts),
-    /// A DELETE, whose request has no check of its own here.
-    Other,
+    Delete(write::DeleteParts),
+}
+
+impl Request {
+    /// Check the condition and the update expression the request is written
+    /// with as `UpdateItem` and `DeleteItem` check them (see
+    /// [`write::check_expressions`]). The condition of an INSERT is the
+    /// translation's own.
+    fn check_expressions(&self, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
+        match self {
+            Self::Update(parts) => write::check_expressions(
+                limits,
+                Some(&parts.condition),
+                Some(&parts.update_expression),
+                &parts.names,
+                &parts.values,
+            ),
+            Self::Delete(parts) => write::check_expressions(
+                limits,
+                parts.condition.as_deref(),
+                None,
+                &parts.names,
+                &parts.values,
+            ),
+            Self::Insert(_) => Ok(()),
+        }
+    }
 }
 
 /// The refusal of a write whose WHERE pins its item and reads a path into a

@@ -488,7 +488,10 @@ def test_member_delete_missing_key_with_predicate_is_a_no_op(dynamodb_client, bt
 # A statement that translates and fails the check of its request counts as a
 # read or a write, and not in the check for two statements on one item. The
 # errors of the item operation a statement runs as name its table (measured
-# 2026-11-05 against a table with a global secondary index).
+# 2026-11-05 against a table with a global secondary index). A WHERE condition
+# or an update expression that the service refuses fails the translation,
+# ahead of an update of a key attribute and a path into a key attribute
+# (measured 2026-12-18).
 
 MIXED = "Read and write requests together in the same batch is not supported."
 DUPLICATES = "Provided list of item keys contains duplicates"
@@ -499,6 +502,10 @@ INDEX_KEY_TYPE = (
     "One or more parameter values were invalid: Type mismatch for Index Key g Expected: S "
     "Actual: N IndexName: gsi"
 )
+OPERAND_TYPE = (
+    "Incorrect operand type for operator or function; operator or function: {}, operand type: {}"
+)
+BEGINS_WITH_N = OPERAND_TYPE.format("begins_with", "N")
 
 
 def _key_update(name):
@@ -597,6 +604,40 @@ def test_a_read_that_does_not_translate_is_no_read(dynamodb_client, gtable, stat
                 "these paths; path one: [a], path two: [a]"
             ),
         ),
+        (
+            "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' AND b < attribute_exists(a)",
+            _validation(OPERAND_TYPE.format("<", "BOOL")),
+        ),
+        (
+            "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "DELETE FROM {t} WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{k}' AND sk = 'b'",
+            _validation(OPERAND_TYPE.format("list_append", "N")),
+        ),
+        (
+            "UPDATE {t} SET pk = 'z' WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "UPDATE {t} SET g = 1 WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' AND NOT pk.c = 1 "
+            "AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
+        (
+            "DELETE FROM {t} WHERE pk = '{k}' AND sk = 'b' AND NOT pk.c = 1 "
+            "AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
     ],
     ids=[
         "no-sort-key",
@@ -606,6 +647,14 @@ def test_a_read_that_does_not_translate_is_no_read(dynamodb_client, gtable, stat
         "returning",
         "missing-table",
         "overlapping-paths",
+        "condition-call-operand",
+        "condition-operand-type",
+        "delete-condition-operand-type",
+        "update-expression-operand-type",
+        "condition-ahead-of-a-key-update",
+        "condition-ahead-of-an-index-key-type",
+        "condition-ahead-of-a-path-into-a-key",
+        "delete-condition-ahead-of-a-path-into-a-key",
     ],
 )
 def test_a_write_that_does_not_translate_is_no_write(dynamodb_client, gtable, statement, error):
@@ -701,6 +750,18 @@ def test_a_statement_that_translates_counts_toward_the_mix(dynamodb_client, gtab
                 "these paths; path one: [a], path two: [a]"
             ),
         ),
+        (
+            "UPDATE {t} SET a = 9 WHERE pk = '{k}' AND sk = 'b' AND b < attribute_exists(a)",
+            _validation(OPERAND_TYPE.format("<", "BOOL")),
+        ),
+        (
+            "UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{k}' AND sk = 'b'",
+            _validation(OPERAND_TYPE.format("list_append", "N")),
+        ),
+        (
+            "DELETE FROM {t} WHERE pk = '{k}' AND sk = 'b' AND begins_with(1, s)",
+            _validation(BEGINS_WITH_N),
+        ),
     ],
     ids=[
         "insert-parameter",
@@ -711,6 +772,9 @@ def test_a_statement_that_translates_counts_toward_the_mix(dynamodb_client, gtab
         "set-index-key-type",
         "insert-index-key-type",
         "overlapping-paths",
+        "condition-call-operand",
+        "update-expression-operand-type",
+        "delete-condition-operand-type",
     ],
 )
 def test_a_write_refused_before_its_item_is_not_a_duplicate(
