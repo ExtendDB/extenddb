@@ -141,6 +141,12 @@ pub(super) mod test_pause {
     }
 }
 
+/// How long a committed token answers from its row: a send within this
+/// interval of the row's `created_at` replays or answers
+/// `IdempotentMismatch`, and a later one runs as a new request. The token
+/// statements bind it as a PostgreSQL `interval`.
+const TOKEN_WINDOW: &str = "10 minutes";
+
 /// How many passes a send that lost the token lock makes while the holder
 /// it reads in `pg_locks` is ending (no request lock) or gone (its
 /// transaction ended before the read).
@@ -178,10 +184,11 @@ async fn committed_fingerprint(
     sqlx::query_as(
         "SELECT fingerprint, EXTRACT(EPOCH FROM created_at)::FLOAT8 FROM idempotency_tokens \
          WHERE account_id = $1 AND token = $2 \
-         AND created_at > NOW() - INTERVAL '10 minutes'",
+         AND created_at > NOW() - $3::interval",
     )
     .bind(account_id)
     .bind(token)
+    .bind(TOKEN_WINDOW)
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_error)
@@ -293,7 +300,7 @@ pub(super) async fn check_idempotency_token_passes(
             VALUES ($1, $2, $3)
             ON CONFLICT (account_id, token) DO UPDATE
                 SET fingerprint = $3, created_at = NOW()
-                WHERE idempotency_tokens.created_at <= NOW() - INTERVAL '10 minutes'
+                WHERE idempotency_tokens.created_at <= NOW() - $4::interval
             RETURNING fingerprint, TRUE AS inserted,
                 EXTRACT(EPOCH FROM created_at)::FLOAT8 AS created_epoch
           )
@@ -303,13 +310,14 @@ pub(super) async fn check_idempotency_token_passes(
           FROM idempotency_tokens
           WHERE account_id = $1
             AND token = $2
-            AND created_at > NOW() - INTERVAL '10 minutes'
+            AND created_at > NOW() - $4::interval
             AND NOT EXISTS (SELECT 1 FROM ins)
           LIMIT 1",
         )
         .bind(account_id)
         .bind(token)
         .bind(fingerprint)
+        .bind(TOKEN_WINDOW)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db_error)?;
