@@ -752,7 +752,10 @@ class TestNestingDepth:
         "ValidationException",
         LIST_AND_VALUE[1].removeprefix("1 validation error detected: "),
     )
-    # ExtendDB answers an `Exists` fault with its own text (#1077).
+    # ExtendDB answers an `Exists` fault with its own text (#1077). A third
+    # member of a row's answer holds the words of the fault that this text
+    # holds too. The test checks them through `pytest.fail`, which the mark
+    # does not expect, so the mark covers the wording alone.
     EXISTS_TEXT = pytest.mark.xfail(
         not _is_real_dynamodb(),
         reason="ExtendDB answers an Exists fault with its own text (#1077)",
@@ -864,6 +867,7 @@ class TestNestingDepth:
                 "ValidationException",
                 "1 validation error detected: One or more parameter values were invalid: "
                 "Exists and ComparisonOperator cannot be used together for Attribute: a",
+                "Exists and ComparisonOperator cannot be used together",
             ),
             marks=EXISTS_TEXT,
             id="exists-operator-bad-number",
@@ -1019,8 +1023,11 @@ class TestNestingDepth:
         with pytest.raises(ClientError) as ei:
             self._write(client, op, nest_table, item["pk"]["S"], expected)
         err = ei.value.response["Error"]
+        code, message, *words = answer
+        if words and words[0] not in err["Message"]:
+            pytest.fail(f"not the fault of the entry: {err['Message']}")
         assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
-        assert (err["Code"], err["Message"]) == answer
+        assert (err["Code"], err["Message"]) == (code, message)
         stored = client.get_item(TableName=nest_table, Key={"pk": item["pk"]}, ConsistentRead=True)
         assert stored["Item"] == item
 

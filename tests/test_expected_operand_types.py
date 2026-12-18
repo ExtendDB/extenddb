@@ -10,9 +10,12 @@ the values of any entry. An `AttributeValueList` with no `ComparisonOperator`
 is a field fault, refused before the table lookup and ahead of the nesting
 check of its values (issue #2136). A number that does not parse is read with
 the values, after the field checks of every entry and after the faults of
-the other members of the request (issues #2177 and #2135). Every expected
-response was measured against Amazon DynamoDB in us-east-1 on 2026-12-12,
-2026-12-13, 2026-12-14, 2026-12-16 and 2026-12-18, each request twice.
+the other members that `NUMBER_BESIDE` lists (issues #2177 and #2135). The
+numbers of `Item` and `Key` come ahead of it. On UpdateItem the service
+reads an `AttributeUpdates` number ahead of it, and ExtendDB reads that
+number after it (#1537). Every expected response was measured against Amazon
+DynamoDB in us-east-1 on 2026-12-12, 2026-12-13, 2026-12-14, 2026-12-16 and
+2026-12-18, each request twice.
 """
 
 from __future__ import annotations
@@ -147,12 +150,19 @@ MISSING = [
     ("put-exists-true-value-bob", "put", {"a": {"Exists": True, "Value": _n("bob")}}, NOT_A_NUMBER.format("bob")),
     ("update-exists-true-value-bob", "update", {"a": {"Exists": True, "Value": _n("bob")}}, NOT_A_NUMBER.format("bob")),
     ("delete-exists-true-value-bob", "delete", {"a": {"Exists": True, "Value": _n("bob")}}, NOT_A_NUMBER.format("bob")),
+    # And the number of a `Value` beside a `ComparisonOperator`.
+    ("put-eq-value-bob", "put", {"a": _c("EQ", value=_n("bob"))}, NOT_A_NUMBER.format("bob")),
+    ("update-eq-value-bob", "update", {"a": _c("EQ", value=_n("bob"))}, NOT_A_NUMBER.format("bob")),
+    ("delete-eq-value-bob", "delete", {"a": _c("EQ", value=_n("bob"))}, NOT_A_NUMBER.format("bob")),
 ]
 
-# ExtendDB sends the ConditionalOperator text without the prefix.
+# ExtendDB sends the ConditionalOperator text without the prefix (#1881). The
+# mark expects an AssertionError, so it covers the prefix alone: an answer
+# that does not end with the text of the other fault fails through
+# `pytest.fail` in the test.
 CONDOP_TEXT = pytest.mark.xfail(
     not _is_real_dynamodb(),
-    reason="ExtendDB answers the ConditionalOperator text without `1 validation error detected: `",
+    reason="ExtendDB answers the ConditionalOperator text without `1 validation error detected: ` (#1881)",
     raises=AssertionError,
     strict=True,
 )
@@ -197,14 +207,20 @@ OWN_TEXT = pytest.mark.xfail(
     raises=AssertionError,
     strict=True,
 )
+# An unknown operator in `a` beside a number that does not parse in a later
+# entry: the service answered the enum text of the operator or the number,
+# from one request to the next (2026-12-18, eight sends each). ExtendDB words
+# the operator's refusal in its own way (#1077) and answers the number, as
+# ExtendDB 1.2.0 did.
+EITHER_ENTRY = pytest.mark.skipif(_is_real_dynamodb(), reason="the service names either entry")
 GT_SS = _c("GT", [SS_A])
 EQ_X = _c("EQ", [_s("x")])
 # Two or more entries, sent with PutItem, UpdateItem and DeleteItem: a field
 # fault in `z` comes ahead of a value fault in `a`, and one invalid entry is
 # found under AND and OR in either name order. Where two entries hold two
 # different value faults, the service named either entry (#1881 rows 6 and 7
-# on 2026-12-14), so no row holds two. (id, ConditionalOperator, Expected,
-# message, marks)
+# on 2026-12-14), so only the EITHER_ENTRY rows hold two. (id,
+# ConditionalOperator, Expected, message, marks)
 TWO_ENTRIES = [
     ("z-exists-with-operator", None, {"a": GT_SS, "z": {**EQ_X, "Exists": True}}, INVALID + "Exists and ComparisonOperator cannot be used together for Attribute: z", OWN_TEXT),
     ("z-empty-entry", None, {"a": GT_SS, "z": {}}, INVALID + "Value must be provided when Exists is null for Attribute: z", OWN_TEXT),
@@ -215,6 +231,9 @@ TWO_ENTRIES = [
     ("z-operator-without-value-a-number", None, {"a": {"Value": _n("bob")}, "z": _c("EQ")}, INVALID + "Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z", ()),
     ("b-value-and-list-a-number", None, {"a": _c("EQ", [_n("abc")]), "b": _c("EQ", [_s("x")], value=_s("x"))}, BOTH.format("b"), ()),
     ("z-list-without-operator-a-number", None, {"a": {"Value": _n("abc")}, "z": {"AttributeValueList": [_s("x")]}}, ONLY.format("z"), ()),
+    ("a-unknown-operator-b-number", None, {"a": _c("FOO", [_s("x")]), "b": {"Value": _n("bob")}}, NOT_A_NUMBER.format("bob"), EITHER_ENTRY),
+    ("a-unknown-operator-z-number", None, {"a": _c("FOO", [_s("x")]), "z": {"Value": _n("bob")}}, NOT_A_NUMBER.format("bob"), EITHER_ENTRY),
+    ("a-lower-case-operator-b-number", None, {"a": _c("eq", [_s("x")]), "b": {"Value": _n("bob")}}, NOT_A_NUMBER.format("bob"), EITHER_ENTRY),
     ("1881-row-5", "AND", {"x0": _c("LT", [{"BOOL": True}]), "x1": _c("LT", [{"BOOL": True}])}, TYPE.format("LT", "BOOL"), ()),
     ("and-invalid-first", "AND", {"a": GT_SS, "z": EQ_X}, TYPE.format("GT", "SS"), ()),
     ("and-invalid-second", "AND", {"a": EQ_X, "z": GT_SS}, TYPE.format("GT", "SS"), ()),
@@ -305,6 +324,8 @@ def test_a_number_comes_after_the_other_members(dynamodb_client_no_validation, w
     missing = f"extenddb-test-missing-{uuid.uuid4().hex[:12]}"
     request = {**_request(missing, write, "k1", {"a": {"Value": _n("bob")}}), **members}
     answer = _refused(dynamodb_client_no_validation, write, request)
+    if not answer[2].endswith(message.removeprefix("1 validation error detected: ")):
+        pytest.fail(f"not the fault of the other member: {answer}")
     assert answer == (400, "ValidationException", message)
 
 
