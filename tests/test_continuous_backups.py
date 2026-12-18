@@ -351,8 +351,9 @@ def test_a_missing_table_name_member_is_the_required_parameter_text(
 ):
     """No TableName on a describe or a disable: the service's text. A null
     TableName is missing too, and another JSON type is a SerializationException
-    (type only, #1012), sent by hand since botocore refuses it. An enable gets
-    ExtendDB's refusal before its other members are read."""
+    (type only, #1012), sent by hand since botocore refuses it. An enable with
+    such a TableName gets the SerializationException too, because the server
+    refuses an enable only once its table is found."""
     from test_vector_index_query_scan import _error_message, _signed_post
 
     create_and_cleanup_table()
@@ -375,7 +376,7 @@ def test_a_missing_table_name_member_is_the_required_parameter_text(
     # SerializationException (measured on 3 Dec 2026).
     enable = {"PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": True}}
     rows += [("UpdateContinuousBackups", {"TableName": 5}, ser, None),
-             ("UpdateContinuousBackups", {"TableName": 5, **enable}, *ENABLE_REFUSED)]
+             ("UpdateContinuousBackups", {"TableName": 5, **enable}, ser, None)]
     for operation, body, code, message in rows:
         resp = _signed_post(operation, body)
         assert resp.status_code == 400, (operation, body, resp.text)

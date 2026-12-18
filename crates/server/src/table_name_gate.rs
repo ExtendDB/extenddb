@@ -82,10 +82,9 @@
 //!   is neither a string nor null: `SerializationException`, before every
 //!   check of a value (measured 2026-11-20 and 2026-11-21). On a restore
 //!   this answer comes before the checks of the target name and of the
-//!   overrides, and before the answer to a missing target. The server
-//!   refuses an UpdateContinuousBackups that enables recovery before this
-//!   check. A member of another JSON type written before it is answered
-//!   first by the service, which this check does not follow. The text is
+//!   overrides, and before the answer to a missing target. A member of
+//!   another JSON type written before it is answered first by the service,
+//!   which this check does not follow. The text is
 //!   `Start of structure or map found where not expected: ` and the
 //!   member's name, for example `TargetTableName`. The engine writes the
 //!   same form for a `GlobalSecondaryIndexOverride`,
