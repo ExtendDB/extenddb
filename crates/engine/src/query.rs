@@ -177,6 +177,24 @@ pub async fn handle_query(
         }
     }
 
+    // No key condition at all, and an empty legacy KeyConditions, are refused
+    // ahead of the Select checks (measured 2026-12-18, two sends each, with
+    // and without an IndexName).
+    if !vector_index_named {
+        refuse_absent_key_condition(&input, key_condition_expression.is_some())?;
+    }
+
+    // Validate Select vs ProjectionExpression and index requirements (shared
+    // with Scan so both reject the same combinations identically). The service
+    // reports them ahead of every key condition fault: a missing key schema
+    // element, a missing HASH equality, a wrong-typed value, an entry outside
+    // the key schema, for KeyConditionExpression and legacy KeyConditions
+    // alike (measured 2026-12-18). A vector index is refused below, ahead of
+    // them as before.
+    if !vector_index_named {
+        validate_select(&input)?;
+    }
+
     // The key condition: parsed above from KeyConditionExpression, or
     // desugared here from legacy KeyConditions, which needs the key schema
     // and the attribute types of the queried table or index.
@@ -190,8 +208,7 @@ pub async fn handle_query(
         None => {
             let Some(ref kc) = input.key_conditions else {
                 return Err(DynamoDbError::ValidationException(
-                    "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request."
-                        .to_owned(),
+                    EITHER_KEY_CONDITION.to_owned(),
                 ));
             };
             let (kc_parsed, kc_maps) = desugar_key_conditions(
@@ -308,10 +325,6 @@ pub async fn handle_query(
             }
         }
     }
-
-    // Validate Select vs ProjectionExpression and index requirements (shared
-    // with Scan so both reject the same combinations identically).
-    validate_select(&input)?;
 
     // A key condition that skipped the classification above is refused here,
     // the key schema of the table or index queried picking the wording. An
@@ -643,6 +656,22 @@ fn check_hash_value_types(
         }
     }
     Ok(())
+}
+
+const EITHER_KEY_CONDITION: &str = "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request.";
+
+/// The refusals of a request with no usable key condition, which the service
+/// reports ahead of the Select checks.
+fn refuse_absent_key_condition(
+    input: &extenddb_core::types::QueryInput,
+    has_expression: bool,
+) -> Result<(), DynamoDbError> {
+    let text = match (&input.key_conditions, has_expression) {
+        (None, false) => EITHER_KEY_CONDITION,
+        (Some(kc), false) if kc.is_empty() => "Conditions must be at least length 1",
+        _ => return Ok(()),
+    };
+    Err(DynamoDbError::ValidationException(text.to_owned()))
 }
 
 /// The Select and ProjectionExpression checks shared with Scan.
