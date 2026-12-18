@@ -19,6 +19,9 @@ use crate::validation::{
 };
 
 const BYTES: Option<&str> = Some(KEY_ATTRIBUTE_NAME_TOO_LONG);
+
+#[path = "key_attribute_name_bytes_vector_tests.rs"]
+mod vector_checks;
 const INCLUDE_NONE: &str = "One or more parameter values were invalid: ProjectionType is INCLUDE, but NonKeyAttributes is not specified";
 
 /// 128 U+00E9: 128 characters, 256 UTF-8 bytes.

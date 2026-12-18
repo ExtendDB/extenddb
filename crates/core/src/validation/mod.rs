@@ -1023,9 +1023,9 @@ fn validate_vector_indexes(input: &CreateTableInput) -> Result<(), DynamoDbError
 /// budget of projected attributes: an empty list, then for each index its
 /// shape and its undefined `SearchSchema` attribute, then conflicting
 /// dimensions, then a vector attribute in `AttributeDefinitions` (measured in
-/// us-east-1 on 2026-12-17). When `check_name_bytes` is set, the UTF-8 byte
-/// bound of a `SearchSchema` attribute name follows each index's undefined
-/// `SearchSchema` attribute.
+/// us-east-1 on 2026-12-17). When `check_name_bytes` is set, each
+/// `SearchSchema` element is checked for a definition and then for the UTF-8
+/// byte bound of its name, before the next element.
 fn validate_vector_indexes_with(
     input: &CreateTableInput,
     check_name_bytes: bool,
@@ -1041,9 +1041,13 @@ fn validate_vector_indexes_with(
     }
     for (position, vi) in vis.iter().enumerate() {
         validate_one_vector_index(vi, &format!("vectorIndexes.{}.member", position + 1))?;
-        refuse_undeclared_search_schema(vi, &input.attribute_definitions)?;
         if check_name_bytes {
-            key_attribute_name_bytes::validate_search_schema_names(vi)?;
+            key_attribute_name_bytes::validate_search_schema_names(
+                vi,
+                &input.attribute_definitions,
+            )?;
+        } else {
+            refuse_undeclared_search_schema(vi, &input.attribute_definitions)?;
         }
     }
 

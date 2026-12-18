@@ -47,8 +47,9 @@
 //!   projected attributes in all indexes, a definition no key uses, the
 //!   vector attribute conflict, the stream and the warm throughput.
 //! - `validate_search_schema_names`, at a vector index's turn after that
-//!   index's own shape, and before the billing mode and count of the vector
-//!   indexes.
+//!   index's own shape: each `SearchSchema` element in turn, an element with
+//!   no definition and then its name. The other vector index checks come
+//!   after it.
 //!
 //! Within the indexes before that one, ExtendDB checks each rule across
 //! those indexes before the next rule, as it does for every request, so
@@ -68,8 +69,8 @@ use super::{
 };
 use crate::error::{DynamoDbError, ErrorMessageKey, error_message};
 use crate::types::{
-    CreateTableInput, KeySchemaElement, KeyType, LsiInput, Projection, ProjectionType,
-    VectorIndexSpecification,
+    AttributeDefinition, CreateTableInput, KeySchemaElement, KeyType, LsiInput, Projection,
+    ProjectionType, VECTOR_SEARCH_SCHEMA_UNDECLARED, VectorIndexSpecification,
 };
 
 /// The most UTF-8 bytes a key attribute name may have.
@@ -169,9 +170,10 @@ pub(super) fn validate_before_definitions(input: &CreateTableInput) -> Result<()
 
 /// Refuse a table key attribute name over the bound, after a table key with
 /// no definition and, when the request has no index list (an empty one
-/// counts) and no vector index, more attribute definitions than table key
-/// attribute names (measured 2026-12-16). A request with an empty index key schema passes, for the index
-/// checks to answer. The definitions are distinct here:
+/// counts, an empty `VectorIndexes` list too), more attribute definitions
+/// than table key attribute names (measured 2026-12-16, and 2026-12-18 for
+/// an empty `VectorIndexes` list). A request with an empty index key schema
+/// passes, for the index checks to answer. The definitions are distinct here:
 /// [`validate_before_definitions`] refused a repeated one.
 ///
 /// # Errors
@@ -184,7 +186,7 @@ pub(super) fn validate_table_key_names(input: &CreateTableInput) -> Result<(), D
     validate_table_key_definitions(input)?;
     if input.local_secondary_indexes.is_none()
         && input.global_secondary_indexes.is_none()
-        && input.vector_indexes.as_ref().is_none_or(Vec::is_empty)
+        && input.vector_indexes.is_none()
     {
         let keys: HashSet<&str> = input
             .key_schema
@@ -488,16 +490,32 @@ pub(super) fn refuse_at_turn(
     refusal()
 }
 
-/// Refuse a search schema attribute name of `index` over the bound.
+/// The `SearchSchema` elements of `index`, each in request order: an element
+/// with no definition, then its name over the bound. The service checks one
+/// element before the next: an undefined element before a long one answers
+/// first, and a long one before an undefined one answers the bound (measured
+/// in us-east-1 on 2026-12-18, each request twice).
 ///
 /// # Errors
 ///
-/// `ValidationException` with [`KEY_ATTRIBUTE_NAME_TOO_LONG`].
+/// `ValidationException` [`VECTOR_SEARCH_SCHEMA_UNDECLARED`], or with
+/// [`KEY_ATTRIBUTE_NAME_TOO_LONG`].
 pub(super) fn validate_search_schema_names(
     index: &VectorIndexSpecification,
+    definitions: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
-    if search_schema_over_bound(index) {
-        return refusal();
+    for element in index.search_schema.iter().flatten() {
+        if !definitions
+            .iter()
+            .any(|d| d.attribute_name == element.attribute_name)
+        {
+            return Err(DynamoDbError::ValidationException(
+                VECTOR_SEARCH_SCHEMA_UNDECLARED.to_owned(),
+            ));
+        }
+        if over(&element.attribute_name) {
+            return refusal();
+        }
     }
     Ok(())
 }
