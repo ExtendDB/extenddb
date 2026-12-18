@@ -27,11 +27,15 @@ use crate::types::AttributeValue;
 /// `Invalid FilterExpression:`). `list_index` is the first list index of the
 /// expression above 2147483647 (see `check_path_refs`). With
 /// `function_operands`, a condition function other than `size` may be an
-/// operand of a comparison, BETWEEN or IN, as the BOOL its condition gives,
-/// and its call is checked as a condition: the service runs a `PartiQL`
-/// statement with one (measured 2026-12-12: `b = attribute_exists(a)` selects
-/// the items whose `b` is that BOOL), and refuses one in an expression a
-/// caller writes.
+/// operand of a comparison, BETWEEN or IN, or of a call other than `size`,
+/// as the BOOL its condition gives, and its call is checked as a condition:
+/// the service runs a `PartiQL` statement with one (measured 2026-12-12:
+/// `b = attribute_exists(a)` selects the items whose `b` is that BOOL;
+/// measured 2026-12-18: `contains(attribute_exists(a), 1)` and
+/// `attribute_type(attribute_exists(a), 'BOOL')` run, and
+/// `begins_with(s, attribute_exists(a))` names `begins_with` and BOOL), and
+/// refuses one in an expression a caller writes. The operand of `size` keeps
+/// the refusal (#1434).
 ///
 /// # Errors
 ///
@@ -83,7 +87,7 @@ fn walk_condition(
             Ok(())
         }
         Expr::Function { name, args } => {
-            walk_condition_function(name, args, list_index, maps, kind, false)
+            walk_condition_function(name, args, list_index, maps, kind, false, function_operands)
         }
         // A bare path or placeholder in condition position is a syntax error
         // the grammar pass already reported; `Expected` desugaring never
@@ -131,7 +135,15 @@ fn walk_condition_operand(
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Function { name, args } => {
             let operand_position = !function_operands || name == "size";
-            walk_condition_function(name, args, list_index, maps, kind, operand_position)
+            walk_condition_function(
+                name,
+                args,
+                list_index,
+                maps,
+                kind,
+                operand_position,
+                function_operands,
+            )
         }
         _ => Ok(()),
     }
@@ -174,7 +186,9 @@ fn distinct_first_operand<'e>(
 /// position; the five boolean functions are refused in operand position:
 /// `attribute_type(pk, :v) = :v` reports the position, not the operand type),
 /// then the operand count, the document-path rule, a repeated first operand,
-/// and the operand types.
+/// and the operand types. With `function_operands`, an operand of a call
+/// other than `size` may be a condition function, as the BOOL its condition
+/// gives (see [`validate_condition_semantics`]).
 fn walk_condition_function(
     name: &str,
     args: &[Expr],
@@ -182,9 +196,16 @@ fn walk_condition_function(
     maps: &ExpressionMaps,
     kind: ExpressionKind,
     operand_position: bool,
+    function_operands: bool,
 ) -> Result<(), DynamoDbError> {
     for arg in args {
-        walk_condition_operand(arg, list_index, maps, kind, false)?;
+        walk_condition_operand(
+            arg,
+            list_index,
+            maps,
+            kind,
+            function_operands && name != "size",
+        )?;
     }
     check_condition_call_name(name, operand_position, kind)?;
     check_call_operands(
@@ -289,12 +310,14 @@ pub(crate) fn check_call_operands<'a, T>(
 }
 
 /// The type code of an operand whose type is known before the item is read:
-/// a `:value`'s own type, and `N` for a call, which can only be `size` once
-/// the operands are walked. A document path may hold any type.
+/// a `:value`'s own type, `N` for a `size` call, and BOOL for another call,
+/// which the walk takes only with `function_operands`. A document path may
+/// hold any type.
 fn operand_code(arg: &Expr, maps: &ExpressionMaps) -> Option<&'static str> {
     match arg {
         Expr::Placeholder(p) => maps.values.get(p).map(attribute_type_code),
-        Expr::Function { .. } => Some("N"),
+        Expr::Function { name, .. } if name == "size" => Some("N"),
+        Expr::Function { .. } => Some("BOOL"),
         _ => None,
     }
 }
