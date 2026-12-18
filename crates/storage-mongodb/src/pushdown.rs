@@ -94,8 +94,10 @@ pub fn is_pushable(expr: &Expr, maps: &ExpressionMaps) -> Pushable {
     walk(expr, maps)
 }
 
-/// Nesting depth of `AND`, `OR` and `NOT` in `expr`; a leaf is 0. A chain
-/// `a OR b OR c` parses left-nested, so `n` terms have depth `n - 1`.
+/// Nesting depth of `AND`, `OR` and `NOT` in `expr`; a leaf is 0. The parser
+/// joins a chain such as `a OR b OR c` into a balanced tree
+/// (`Expr::join_balanced`), so a chain of 150 terms has depth 8. Parentheses
+/// nest one level each and can pass the limit.
 fn logical_depth(expr: &Expr) -> usize {
     match expr {
         Expr::And(left, right) | Expr::Or(left, right) => {

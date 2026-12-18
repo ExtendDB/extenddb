@@ -280,7 +280,9 @@ fn and_taints_on_either_side() {
     assert!(!is_pushable(&expr, &maps_with(&[])).is_yes());
 }
 
-/// `#v = :s OR #v = :s OR ...` with `terms` terms, left-nested as parsed.
+/// `#v = :s OR #v = :s OR ...` with `terms` terms, nested to the left: the
+/// depth of `terms - 1` levels that parenthesized nesting gives. The parser
+/// joins a chain into a balanced tree.
 fn or_chain(terms: usize) -> Expr {
     let term = || Expr::Compare {
         left: Box::new(path("v")),
@@ -301,7 +303,7 @@ fn logical_nesting_past_the_limit_is_not_pushable() {
         is_pushable(&or_chain(66), &maps),
         Pushable::No("AND, OR and NOT nest deeper than a MongoDB filter allows")
     );
-    // A 150-term chain, which nested 149 `$or` levels in one filter.
+    // 150 terms nest 149 levels, as 149 levels of parentheses do.
     assert!(!is_pushable(&or_chain(150), &maps).is_yes());
     // 99 terms nest 98 levels. Depth 98 is the first at which MongoDB refuses
     // a chain of `contains` leaves (a chain of equality leaves runs at depth

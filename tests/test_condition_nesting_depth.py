@@ -10,9 +10,13 @@ ConditionalCheckFailedException when the condition fails and applies the
 write when it holds. Measured on 2026-10-25 at 18:34 and 19:53 UTC
 (us-east-1), each failing case twice.
 
-On MongoDB such a condition on a table with no index and no stream used to be
-compiled to one filter nested one level per operator, which MongoDB refused,
-and the request answered InternalServerError. The server takes that path for
+On MongoDB a condition nested past 64 levels on a table with no index and no
+stream used to be compiled to one filter as deep as the condition, which
+MongoDB refused, and the request answered InternalServerError. The parser
+joins an AND or OR chain into a balanced tree, and so does the translation
+of an ``Expected`` map, so the chain and ``Expected`` cases nest at most 8
+levels. The ``alternating`` cases nest past the limit. The server takes that
+path for
 60 seconds after a write records that the table has no index, so each test
 gets a table of its own and writes an item to it before the conditional
 write.
