@@ -398,6 +398,10 @@ class TestReferenceAndOperatorOrder:
             _q("pk = :a AND begins_with(size(:x), :b)", {":a": A, ":x": {"NULL": True}, ":b": B}),
             SIZE_OF.format("NULL"),
         ),
+        # A size() call of another size() call (measured 2026-12-18, #1209).
+        ("F38", _q("pk = :a AND begins_with(size(size(sk)), :b)", "a b"), SIZE_OF.format("N")),
+        ("F39", _q("pk = :a AND begins_with(size(size(:z)), :b)", "a z b"), SIZE_OF.format("N")),
+        ("F40", _q("pk = :a AND begins_with(size(size(:n)), :b)", "a n b"), SIZE_OF.format("N")),
         # `#name` references in and beside the call, and the S first operand
         # on the index and ahead of an unused name.
         ("F31", _q("pk = :a AND begins_with(:b, #u)", "a b"), _undefined("#u")),

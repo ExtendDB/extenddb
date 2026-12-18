@@ -776,8 +776,10 @@ fn parse_key_clause_inner(
 }
 
 /// The operands after `begins_with(` when the first one is a `:value` or a
-/// `size` call of a path or a `:value`, as the call, or `None`, with `pos`
-/// unchanged, for any other first operand.
+/// `size` call of a path, a `:value` or another `size` call, as the call, or
+/// `None`, with `pos` unchanged, for any other first operand (measured
+/// 2026-12-18: `begins_with(size(size(sk)), :k)` answers the operand type of
+/// `size`).
 fn parse_value_first_call(
     tokens: &[Token],
     src: &Source<'_>,
@@ -786,19 +788,28 @@ fn parse_value_first_call(
     let first = match &tokens[*pos..] {
         [Token::Placeholder(_), ..] => parse_key_value(tokens, src, pos)?,
         [Token::Ident(name), Token::LParen, ..] if name == "size" => {
-            *pos += 2;
-            let args = vec![parse_key_operand(tokens, src, pos)?.into_expr()];
-            parser_common::expect_token(
-                tokens,
-                pos,
-                &Token::RParen,
-                ")",
-                "KeyConditionExpression",
-            )?;
-            Expr::Function {
-                name: name.clone(),
-                args,
+            let mut calls = 0;
+            while let [Token::Ident(name), Token::LParen, ..] = &tokens[*pos..]
+                && name == "size"
+            {
+                *pos += 2;
+                calls += 1;
             }
+            let mut call = parse_key_operand(tokens, src, pos)?.into_expr();
+            for _ in 0..calls {
+                parser_common::expect_token(
+                    tokens,
+                    pos,
+                    &Token::RParen,
+                    ")",
+                    "KeyConditionExpression",
+                )?;
+                call = Expr::Function {
+                    name: "size".to_owned(),
+                    args: vec![call],
+                };
+            }
+            call
         }
         _ => return Ok(None),
     };

@@ -685,7 +685,8 @@ fn other_ne_and_contains_clauses_keep_their_refusal() {
 /// A `:value` or a `size` call of a path or a `:value` as the first operand
 /// of `begins_with` is refused by its type, a `size` call as `N`, after an
 /// undefined value written before it, and so is a second operand of the
-/// wrong type. A string or a binary value is refused because the first
+/// wrong type. A `size` call of another `size` call is refused by `size` as
+/// `N`. A string or a binary value is refused because the first
 /// operand is not the key attribute, after every undefined value, with a
 /// second condition on the sort key beside it, and at the place of the call
 /// among the clauses (measured 2026-12-18, us-east-1, two sends each).
@@ -694,6 +695,8 @@ fn begins_with_value_or_size_first_operand() {
     const OPERAND_TYPE_N: &str = "Invalid KeyConditionExpression: Incorrect operand type for \
                                   operator or function; operator or function: begins_with, \
                                   operand type: N";
+    const SIZE_N: &str = "Invalid KeyConditionExpression: Incorrect operand type for operator \
+                          or function; operator or function: size, operand type: N";
     const NOT_KEY_FIRST: &str = "Invalid condition in KeyConditionExpression: begins_with \
                                  operator must have the key attribute as its first operand";
     let mut values = values_of(":p :s :v");
@@ -724,6 +727,9 @@ fn begins_with_value_or_size_first_operand() {
         ("begins_with(:s, sk) AND pk = :p AND pk = :v", NOT_KEY_FIRST),
         ("begins_with(:s, sk) AND pk.x = :p", NOT_KEY_FIRST),
         ("pk = :p AND begins_with(size(:v), :s)", OPERAND_TYPE_N),
+        ("pk = :p AND begins_with(size(size(sk)), :v)", SIZE_N),
+        ("pk = :p AND begins_with(size(size(:v)), :s)", SIZE_N),
+        ("pk = :p AND begins_with(size(size(:n)), :s)", SIZE_N),
     ] {
         assert_refused(parse_with(expr, &none, &values), want, expr);
     }
