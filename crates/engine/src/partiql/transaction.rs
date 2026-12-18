@@ -409,7 +409,7 @@ async fn run_write(
         tbody["ReturnConsumedCapacity"] = json!(rcc);
     }
 
-    match handle_compared_transact_write_items(tbody, compared, ctx).await {
+    match handle_compared_transact_write_items(tbody, compared, ctx, false).await {
         Ok(result) => Ok(reshape_write(result)),
         Err(e) => Err(remap_write_error(e, &is_insert)),
     }

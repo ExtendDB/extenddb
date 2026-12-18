@@ -30,6 +30,17 @@ pub async fn handle_put_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    handle_put_item_with(body, ctx, true).await
+}
+
+/// [`handle_put_item`], applying the exact vector decimal bound
+/// `[-3.4028235E38, 3.4028235E38]` when `strict_vector_bound` is set (classic
+/// `PutItem`), or the finite `f32` rule when unset (PartiQL `INSERT`).
+pub(crate) async fn handle_put_item_with(
+    body: Value,
+    ctx: &OperationContext,
+    strict_vector_bound: bool,
+) -> Result<DispatchResult, DynamoDbError> {
     // Validate table name from raw body first (takes priority over enum errors)
     if let Some(table_name) = body.get("TableName").and_then(|v| v.as_str()) {
         extenddb_core::validation::table_name_length::validate_item_table_name(
@@ -239,11 +250,19 @@ pub async fn handle_put_item(
             .flat_map(std::collections::HashMap::values),
     )?;
 
-    extenddb_core::validation::validate_vector_write(
-        &input.item,
-        &key_info.vector_indexes,
-        &key_info.attribute_definitions,
-    )?;
+    if strict_vector_bound {
+        extenddb_core::validation::validate_vector_write_strict(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    } else {
+        extenddb_core::validation::validate_vector_write(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    }
 
     let return_old = input.return_values == ReturnValues::AllOld;
     let capacity_requested =
