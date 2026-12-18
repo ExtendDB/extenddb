@@ -200,6 +200,10 @@ pub(super) struct Findings {
     /// service reports that refusal, so no repeat is kept after it (see
     /// `Parser::refuse_repeated_first_operand`).
     pub(super) ordering_fault_first: bool,
+    /// Set once a call has an operand type that the checks of the condition
+    /// refuse and the parse leaves to them (see `Parser::call_fault`). A
+    /// `size` call refused after it is left to them too.
+    pub(super) call_type_deferred: bool,
     /// In a member of an `ExecuteTransaction` request, the refusal of the
     /// first call with a fault of its own found where a repeat could be (see
     /// `Parser::call_fault`). It is reported where a repeat is.

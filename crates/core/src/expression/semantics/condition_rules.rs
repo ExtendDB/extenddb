@@ -217,8 +217,8 @@ fn walk_condition_function(
 /// `:value` of each of these types and a `size` call, in a condition, a
 /// filter and a key condition, ahead of the operator count). Without
 /// it, only the value of the second operand is checked for its type. The
-/// `PartiQL` parser gives it only for `size`, on a call taken as an operand
-/// (see `Parser::call_fault`). So the parse keeps a repeat
+/// `PartiQL` parser refuses a call with it only for `size`, on a call taken
+/// as an operand (see `Parser::call_fault`). So the parse keeps a repeat
 /// written after `begins_with(1, c)`, where the service refuses the number
 /// first (#2164). The semantic pass of the condition a statement is
 /// translated into makes the checks with it.

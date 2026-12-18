@@ -502,6 +502,21 @@ fn a_transaction_member_is_refused_for_a_call_with_a_fault_of_its_own() {
         );
         assert!(request(&sql).is_ok(), "{condition}");
     }
+    // Measured 2026-12-18 (#1209): a `begins_with` first operand of the
+    // wrong type written before a refused `size` call names `begins_with`.
+    // The parse leaves both calls to the checks of the condition.
+    let n = [AttributeValue::N("1".to_owned())];
+    for (condition, parameters) in [
+        ("begins_with(1, c) AND size(1) = 1", &[][..]),
+        ("begins_with(true, c) AND size(1) = 1", &[][..]),
+        ("begins_with(?, c) AND size(1) = 1", &n[..]),
+        ("begins_with(1, 'a') AND size(size(s)) = 1", &[][..]),
+        ("c = begins_with(1, c) AND size(size(true)) = 1", &[][..]),
+        ("(begins_with(1, c) OR size(1) = 1)", &[][..]),
+    ] {
+        let sql = format!("UPDATE \"tbl\" SET c = 1 WHERE pk = 'w' AND {condition}");
+        assert!(parse_for_request(&sql, parameters).is_ok(), "{condition}");
+    }
 }
 
 #[test]

@@ -192,19 +192,35 @@ fn refused_call(name: &str, args: &[&Operand], params: &[AttributeValue], orderi
         }
         _ => false,
     };
-    let known_type = |arg: &&Operand| operand_code(arg, params);
     (ordering && name != "size")
         || args.iter().any(refused_operand)
-        || check_call_operands(
-            name,
-            args,
-            ExpressionKind::Condition,
-            |arg| matches!(arg, Operand::Path(_)),
-            |arg| arg.value_in(params),
-            Some(&known_type),
-            None,
-        )
-        .is_err()
+        || statement_call_fault(name, args, params, true).is_some()
+}
+
+/// The fault [`check_call_operands`] finds in the call `name(args)` of a
+/// statement, without the prefix that names a condition expression. With
+/// `typed`, the type of each literal, parameter and `size` call is known
+/// (see [`operand_code`]).
+pub(super) fn statement_call_fault(
+    name: &str,
+    args: &[&Operand],
+    params: &[AttributeValue],
+    typed: bool,
+) -> Option<String> {
+    let known_type: &dyn Fn(&&Operand) -> Option<&'static str> = &|arg| operand_code(arg, params);
+    let fault = check_call_operands(
+        name,
+        args,
+        ExpressionKind::Condition,
+        |arg| matches!(arg, Operand::Path(_)),
+        |arg| arg.value_in(params),
+        typed.then_some(known_type),
+        None,
+    )
+    .err()?;
+    let prefix = format!("Invalid {}: ", ExpressionKind::Condition);
+    let message = fault.message();
+    Some(message.strip_prefix(&prefix).unwrap_or(message).to_owned())
 }
 
 /// The type code of an operand whose type is known before the item is read,
