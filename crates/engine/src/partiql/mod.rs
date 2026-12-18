@@ -96,7 +96,14 @@ impl PartiqlExecutor for OperationContext {
         check_member_types(&body)?;
         request_checks::check_execute_statement(&body)?;
         check_parameters(body.get("Parameters")).map_err(DynamoDbError::ValidationException)?;
-        let req = SingleRequest::from_body(&body)?;
+        let mut req = SingleRequest::from_body(&body)?;
+        // A string the service reads as a boolean is read as that boolean
+        // (measured 2026-12-17: 1.0 RCU for `"true"`, `"TRUE"`, `"yes"` and
+        // `"1"`, 0.5 for `"false"`, `"0"` and `"no"`). A batch or transaction
+        // member keeps `from_body`'s reading, which is not measured.
+        if let Some(Value::String(text)) = body.get("ConsistentRead") {
+            req.consistent_read = crate::query_key_values::boolean_text(text) == Some(true);
+        }
         // The parse refuses an EXISTS statement (see
         // `parse_for_execute_statement`), after a parameter refused for its
         // content (measured 2026-11-18).
@@ -384,9 +391,16 @@ pub(crate) fn check_request_parameter_types<'a>(
 /// Of the other members, a reviewer measured on 2026-12-17 `Statement` and
 /// `ReturnValuesOnConditionCheckFailure` as `5` with a later `NextToken: true`,
 /// `Statement: {}`, `ReturnConsumedCapacity: true`, and `ConsistentRead` as
-/// `"x"` and `5`. Every other cell (a decimal, a boolean, an array or a `-0`
-/// for these members, any `ConsistentRead` but those) takes the texts measured
-/// for `NextToken`, by analogy, and has not been measured.
+/// `"x"`, `5`, `1.5`, `1e20`, `-0.0`, `1.` and `[]`. Every other cell (a
+/// decimal, a boolean, an array or a `-0` for the String members, an object
+/// or another integer for `ConsistentRead`) takes the texts measured for
+/// `NextToken`, by analogy, and has not been measured.
+///
+/// A `ConsistentRead` string is refused unless the service reads it as a boolean
+/// (see `boolean_text`), a decimal number or an array is refused as the service
+/// does (measured 2026-12-17: `1.5`, `1e20`, `-0.0` and `1.` as
+/// `DECIMAL_VALUE cannot be converted to Boolean`, `[]` with no message), and
+/// `null` is skipped.
 ///
 /// A number is a `DECIMAL_VALUE` when its `Number` is an `f64`. The server
 /// writes an integer token that `serde_json` reads as an `f64` (`-0`, one past
@@ -432,14 +446,23 @@ fn check_member_types(body: &Value) -> Result<(), DynamoDbError> {
             (_, Value::Object(_)) if is_string_member(name) => STRUCTURE_TEXT,
             // The service answers an array with no Message, as for a `Limit`.
             (_, Value::Array(_)) if is_string_member(name) => "",
-            ("ConsistentRead", Value::String(_)) => "Unexpected token received from parser",
-            ("ConsistentRead", Value::Object(_)) => STRUCTURE_TEXT,
-            // shortcut: a decimal `ConsistentRead` (`1.5`) and an array one
-            // are not measured and keep their answer (the member is read as
-            // false), until measured.
-            ("ConsistentRead", Value::Number(n)) if !n.is_f64() => {
-                "NUMBER_VALUE cannot be converted to Boolean"
+            // A string the service reads as a boolean (see
+            // `crate::query_key_values::boolean_text`) is no fault.
+            ("ConsistentRead", Value::String(text)) => {
+                if crate::query_key_values::boolean_text(text).is_some() {
+                    continue;
+                }
+                "Unexpected token received from parser"
             }
+            ("ConsistentRead", Value::Object(_)) => STRUCTURE_TEXT,
+            ("ConsistentRead", Value::Number(n)) => {
+                if n.is_f64() {
+                    "DECIMAL_VALUE cannot be converted to Boolean"
+                } else {
+                    "NUMBER_VALUE cannot be converted to Boolean"
+                }
+            }
+            ("ConsistentRead", Value::Array(_)) => "",
             _ => continue,
         };
         return Err(DynamoDbError::SerializationException(message.to_owned()));
@@ -838,12 +861,33 @@ mod tests {
             ("5", "NUMBER_VALUE cannot be converted to Boolean"),
             ("{}", STRUCTURE_TEXT),
             (r#""x""#, "Unexpected token received from parser"),
+            (r#""""#, "Unexpected token received from parser"),
+            (r#"" true""#, "Unexpected token received from parser"),
+            (r#""null""#, "Unexpected token received from parser"),
+            ("1.5", "DECIMAL_VALUE cannot be converted to Boolean"),
+            ("1e20", "DECIMAL_VALUE cannot be converted to Boolean"),
+            ("-0.0", "DECIMAL_VALUE cannot be converted to Boolean"),
+            ("[]", ""),
         ] {
             let body = format!(r#"{{"ConsistentRead": {value}, "NextToken": 5}}"#);
             assert_eq!(first(&body), message, "{body}");
         }
-        // Not measured: a decimal or an array `ConsistentRead` keeps its answer.
-        for value in ["true", "false", "null", "1.5", "[]"] {
+        // A boolean, null and a string the service reads as a boolean (any
+        // ASCII case) are no fault, so the later `NextToken` is answered.
+        for value in [
+            "true",
+            "false",
+            "null",
+            r#""true""#,
+            r#""false""#,
+            r#""TRUE""#,
+            r#""True""#,
+            r#""FALSE""#,
+            r#""1""#,
+            r#""0""#,
+            r#""yes""#,
+            r#""tRuE""#,
+        ] {
             let body = format!(r#"{{"ConsistentRead": {value}, "NextToken": 5}}"#);
             assert_eq!(
                 first(&body),

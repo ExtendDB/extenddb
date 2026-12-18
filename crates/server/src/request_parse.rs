@@ -200,27 +200,37 @@ const NUMBER_CHECKED_MEMBERS: [&str; 5] = [
 /// is never used, since a number is refused for its type.
 ///
 /// `body` is the request body `value` was parsed from. A number [`rewrite_numbers`]
-/// rewrites (`1.` is the integer `1`, `-` is `0`) is read as rewritten, as
-/// `value` was.
+/// rewrites is read as `value` was (`-` is the integer `0`), except that digits
+/// ending in a `.` (`1.`) are a decimal, as the service reads their token
+/// (measured 2026-12-17 for `NextToken` and `ConsistentRead`); such a member is
+/// written as an `f64`. Its value is never used.
 pub(crate) fn mark_integer_members(body: &[u8], value: &mut Value) {
     let Some(members) = value.as_object_mut() else {
         return;
     };
-    let is_float = |v: &Value| matches!(v, Value::Number(n) if n.is_f64());
+    let is_number = Value::is_number;
     if !NUMBER_CHECKED_MEMBERS
         .iter()
-        .any(|name| members.get(*name).is_some_and(is_float))
+        .any(|name| members.get(*name).is_some_and(is_number))
     {
         return;
     }
-    let texts = member_texts(body).or_else(|| member_texts(&rewrite_numbers(body)?));
+    // A body that does not parse as sent is read with its numbers rewritten
+    // and each dropped `.` kept as `.0`, so the text still names a decimal.
+    let texts = member_texts(body).or_else(|| member_texts(&rewrite_numbers(body, true)?));
     let Some(texts) = texts else { return };
     for name in NUMBER_CHECKED_MEMBERS {
         if let (Some(member), Some(text)) = (members.get_mut(name), texts.get(name))
-            && is_float(member)
-            && !extenddb_core::serde_helpers::is_decimal_token(text.get())
+            && let Value::Number(n) = member
         {
-            *member = Value::from(0);
+            let decimal = extenddb_core::serde_helpers::is_decimal_token(text.get());
+            if decimal != n.is_f64() {
+                *member = if decimal {
+                    Value::from(0.5)
+                } else {
+                    Value::from(0)
+                };
+            }
         }
     }
 }
@@ -452,7 +462,7 @@ fn read_json<T>(
     read: impl Fn(&[u8]) -> serde_json::Result<T>,
 ) -> Result<T, DynamoDbError> {
     read(body)
-        .or_else(|e| rewrite_numbers(body).map_or(Err(e), |body| read(&body)))
+        .or_else(|e| rewrite_numbers(body, false).map_or(Err(e), |body| read(&body)))
         .map_err(|_| serialization_refusal())
 }
 
@@ -481,8 +491,10 @@ enum Token {
 /// that `.`, and writes `0` for that `-`. Every other number stays as sent,
 /// so `-.`, `1e`, `1.e`, `1e5.`, `1-`, `1.5.5` and `-.5` are still refused.
 /// Only bytes outside strings change, so the bytes of every string and the
-/// structural nesting are unchanged. The pass never recurses.
-fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
+/// structural nesting are unchanged. The pass never recurses. With `keep_dot`
+/// the `.` that ends digits is written as `.0` instead of removed, so a reader
+/// of the text can tell the token was a decimal ([`mark_integer_members`]).
+fn rewrite_numbers(body: &[u8], keep_dot: bool) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut strings = StringScan::default();
     let mut token = Token::Outside;
@@ -490,6 +502,7 @@ fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
         let outside = strings.outside(b);
         let next = body.get(i + 1).copied();
         let last = !next.is_some_and(number_byte);
+        let dropped_dot = outside && matches!(token, Token::Digits) && b == b'.' && last;
         // The byte written for `b`, or `None` when `b` is removed.
         let write = match (token, b) {
             _ if !outside => Some(b),
@@ -497,10 +510,10 @@ fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
                 None
             }
             (Token::Outside, b'-') if last => Some(b'0'),
-            (Token::Digits, b'.') if last => None,
+            _ if dropped_dot && !keep_dot => None,
             _ => Some(b),
         };
-        if write != Some(b) {
+        if write != Some(b) || dropped_dot {
             out.get_or_insert_with(|| body[..i].to_vec());
         }
         // A removed zero leaves the number before its digits; a removed `.`
@@ -508,6 +521,9 @@ fn rewrite_numbers(body: &[u8]) -> Option<Vec<u8>> {
         let Some(write) = write else { continue };
         if let Some(out) = out.as_mut() {
             out.push(write);
+            if dropped_dot {
+                out.push(b'0');
+            }
         }
         token = match (token, b) {
             _ if !outside || !number_byte(b) => Token::Outside,
@@ -640,6 +656,42 @@ mod tests {
             marked_kinds(r#"{"NextToken": 1e20, "NextToken": 100000000000000000000}"#),
             [("NextToken".to_owned(), false)]
         );
+    }
+
+    /// Digits that end in a `.` parse only once the `.` is dropped, and are a
+    /// decimal for the service (measured 2026-12-17: `NextToken: 1.` and
+    /// `ConsistentRead: 1.` answer `DECIMAL_VALUE`). `05`, `-` and `-05` are
+    /// rewritten too and stay integers.
+    #[test]
+    fn digits_ending_in_a_dot_are_marked_as_a_decimal() {
+        let kinds = |body: &str| {
+            let depth = nesting_depth(body.as_bytes());
+            let mut value = parse_request_value(body.as_bytes(), depth).unwrap();
+            mark_integer_members(body.as_bytes(), &mut value);
+            value
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter_map(|(k, v)| v.as_number().map(|n| (k.clone(), n.is_f64())))
+                .collect::<Vec<_>>()
+        };
+        for member in ["NextToken", "ConsistentRead", "Statement"] {
+            for (token, decimal) in [
+                ("1.", true),
+                ("-1.", true),
+                ("0.", true),
+                ("05", false),
+                ("-", false),
+                ("-05", false),
+            ] {
+                let body = format!(r#"{{"{member}": {token}, "Limit": 1.}}"#);
+                assert_eq!(
+                    kinds(&body),
+                    [(member.to_owned(), decimal), ("Limit".to_owned(), false)],
+                    "{body}"
+                );
+            }
+        }
     }
 
     /// A PutItem-shaped body whose `data` attribute is `wrappers` single-key
