@@ -13,7 +13,9 @@ characters with a blank table segment beside `TableName`, `x` times 1024, the
 `é` rows, 1025 characters with `Limit` 0 in either member order, 3000
 characters, the three shapes over 1024 characters (spaces or U+0000 in the
 table segment, U+0000 in the label), and `x` then 18 U+1F600, 19 U+1F600,
-1023 `x` then U+1F600 and 513 U+1F600; 2026-12-13 for 18 and 512 U+1F600.
+1023 `x` then U+1F600 and 513 U+1F600; 2026-12-13 for 18 and 512 U+1F600,
+and for the 35 character value with U+0000 as the label, alone and beside
+`Limit` 0; 2026-12-16 for 18 U+1F600 beside `Limit` 0.
 
 A value of 37 to 1024 characters that is not a stream ARN is `Invalid
 StreamArn`, 1024 included; under 37 characters it gets the model's length

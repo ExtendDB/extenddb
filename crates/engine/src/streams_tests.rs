@@ -438,10 +438,10 @@ fn list_streams_member_clauses_join_in_one_message() {
     assert_eq!(clauses(None, Some("\u{e9}".repeat(1025))), [MAX]);
     // A character above U+FFFF counts as one character. The rows below are
     // the values sent to DynamoDB Streams in us-east-1 on 2026-12-12 and
-    // 2026-12-13, each twice, with the service's answers: 18 and 19 U+1F600
-    // and `x` then 18 U+1F600 get the minimum sentence, and 512 and 513
-    // U+1F600 and 1023 `x` then U+1F600 pass the length check and get
-    // `Invalid StreamArn` later.
+    // 2026-12-13, each twice, (18 U+1F600 beside `Limit` 0 on 2026-12-16)
+    // with the service's answers: 18 and 19 U+1F600 and `x` then 18 U+1F600
+    // get the minimum sentence, and 512 and 513 U+1F600 and 1023 `x` then
+    // U+1F600 pass the length check and get `Invalid StreamArn` later.
     let emoji = |n: usize| "\u{1F600}".repeat(n);
     let x_emoji = |x: usize, n: usize| Some(format!("{}{}", "x".repeat(x), emoji(n)));
     assert_eq!(clauses(None, x_emoji(1, 18)), [MIN]);
