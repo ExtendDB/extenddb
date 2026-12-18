@@ -440,8 +440,8 @@ mod tests {
         }
     }
 
-    /// The `__type` the service sends for each error measured outside the
-    /// default namespace (us-east-1, 21 Nov 2026, each request sent twice).
+    /// The `__type` the service sends for `UnrecognizedClientException`
+    /// (us-east-1, 21 Nov 2026, each request sent twice).
     #[test]
     fn error_types_carry_the_namespace_the_service_sends() {
         let rows = [(

@@ -465,7 +465,7 @@ class TestRequestChecks:
             pytest.skip("the environment's credentials are temporary; this case needs a long-term key")
         resp = self._post({}, token="AQoDYXdzEJr-not-a-real-token")
         assert resp.status_code == 400, resp.text
-        assert resp.json()["__type"].endswith("UnrecognizedClientException"), resp.text
+        assert resp.json()["__type"] == "com.amazon.coral.service#UnrecognizedClientException", resp.text
         assert resp.json()["message"] == "The security token included in the request is invalid"
 
     def test_repeated_signed_header_is_canonicalized_comma_joined(self):
