@@ -187,19 +187,16 @@ pub async fn handle_delete_item(
         user_identity: None,
         region: ctx.region.clone(),
     });
-    let need_old_for_stream = stream.is_some();
-    // Consumed capacity — when requested, the total includes base + affected
-    // GSIs; INDEXES additionally returns the per-index breakdown. The deleted
-    // (old) item is needed to determine which indexes the delete propagated to.
-    let need_old_for_capacity =
-        input.return_consumed_capacity != extenddb_core::types::ReturnConsumedCapacity::None;
-
+    // Storage returns the deleted item on every delete, whatever the request
+    // asks to have returned: the units of the delete come from its size, and
+    // INDEXES uses it to find the indexes the delete propagated to. The answer
+    // carries it only under `ALL_OLD`.
     let old_item = ctx
         .storage
         .delete_item(
             &key_info,
             &input.key,
-            return_old || need_old_for_stream || need_old_for_capacity,
+            true,
             condition.as_ref(),
             &maps,
             stream.as_ref(),
@@ -211,12 +208,10 @@ pub async fn handle_delete_item(
 
     // Stream records are now captured atomically within the storage transaction.
 
-    // Capacity metering: WCU based on deleted item size (or key size if item didn't exist).
-    let wcu = capacity_helpers::write_capacity_units(
-        old_item
-            .as_ref()
-            .map_or_else(|| item_size_bytes(&input.key), item_size_bytes),
-    );
+    // Capacity metering: WCU based on the deleted item's size, with or
+    // without `ReturnConsumedCapacity`. A delete of a key that holds no item
+    // costs 1 unit (measured 2026-12-18 with keys of 11 and 1,511 characters).
+    let wcu = capacity_helpers::write_capacity_units(old_item.as_ref().map_or(0, item_size_bytes));
 
     // Consumed capacity — INDEXES mode uses the deleted (old) item to determine
     // which indexes the delete propagated to. Index metadata comes from the
@@ -264,3 +259,7 @@ pub async fn handle_delete_item(
         },
     })
 }
+
+#[cfg(test)]
+#[path = "delete_item_units_tests.rs"]
+mod units_tests;
