@@ -822,12 +822,28 @@ pub(crate) fn undefined_table(e: &sqlx::Error) -> bool {
 const LOCK_WAIT_FAILURES: [&str; 3] = [SQLSTATE_LOCK_NOT_AVAILABLE, "40P01", "57014"];
 
 /// Whether a table storage drop failed in one of its lock waits
-/// ([`LOCK_WAIT_FAILURES`]), so the table is still in use and the drop is
+/// ([`LOCK_WAIT_FAILURES`]), or lost a race for a system catalog row
+/// ([`catalog_row_conflict`]), so the table is still in use and the drop is
 /// to be retried rather than reported: `DeleteTable` then takes its
 /// asynchronous path, and the control plane counts the row as deferred.
 /// The one classifier for both.
 pub(crate) fn lock_wait_failed(e: &sqlx::Error) -> bool {
-    sqlstate_is(e, &LOCK_WAIT_FAILURES)
+    sqlstate_is(e, &LOCK_WAIT_FAILURES) || catalog_row_conflict(e)
+}
+
+/// Whether `e` is the server's `XX000` "tuple concurrently updated" (or
+/// "deleted"): a `DROP` and the end of a `CREATE INDEX CONCURRENTLY` on the
+/// same table (the TTL index build) both changed one `pg_class` or
+/// `pg_index` row at the same moment, and the `DROP` lost. The server
+/// gives no dedicated SQLSTATE, so the message is matched. Nothing is wrong
+/// with the drop: it rolls back, and a later attempt runs after the build.
+fn catalog_row_conflict(e: &sqlx::Error) -> bool {
+    e.as_database_error().is_some_and(|d| {
+        d.code().is_some_and(|c| c == "XX000")
+            && ["tuple concurrently updated", "tuple concurrently deleted"]
+                .iter()
+                .any(|m| d.message() == *m)
+    })
 }
 
 fn sqlstate_is(e: &sqlx::Error, codes: &[&str]) -> bool {
