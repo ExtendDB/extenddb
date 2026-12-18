@@ -43,6 +43,9 @@ fn the_denied_names_are_the_two_and_four_or_more_piece_names() {
         "abc/d/e/f/",
         "abc/d/e/f/g",
         "abc/d/e/f/g/h/i",
+        "///",
+        "////",
+        "//////////",
         "arn:aws:dynamodb:us-east-1:111122223333:table/t",
         "arn:aws:dynamodb:eu-west-1:111122223333:table/t",
         "arn:aws:dynamodb:us-east-1:123456789012:table/t",
@@ -74,7 +77,6 @@ fn the_other_names_are_left_to_the_ordinary_checks() {
         "//bc",
         "/b/c",
         "table/",
-        "///",
         "arn:",
         "arn:oracle-797-x",
         "arn:aws:s3:::oracle-797-bkt",
@@ -89,18 +91,20 @@ fn the_other_names_are_left_to_the_ordinary_checks() {
 /// units keeps the length sentence. 128 U+1F600 are 256 units.
 #[test]
 fn a_name_outside_the_length_bounds_is_left_to_the_length_check() {
+    let slashes_ok = "/".repeat(255);
+    let slashes_long = "/".repeat(256);
     let long_ok = format!("{}/b", "a".repeat(253));
     let long = format!("{}/b", "a".repeat(254));
     let wide = format!("{}/b", "\u{1F600}".repeat(127));
     let wide_ok = format!("{}/b", "\u{1F600}".repeat(126));
-    for name in ["", "/", "a/", "/b", &long, &wide] {
+    for name in ["", "/", "//", "a/", "/b", &long, &wide, &slashes_long] {
         assert!(
             !is_sub_resource_name(name),
             "{} units",
             name.encode_utf16().count()
         );
     }
-    for name in [long_ok.as_str(), wide_ok.as_str()] {
+    for name in [long_ok.as_str(), wide_ok.as_str(), slashes_ok.as_str()] {
         assert!(
             is_sub_resource_name(name),
             "{} units",

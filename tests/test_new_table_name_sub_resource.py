@@ -42,6 +42,9 @@ SUB_RESOURCE_NAMES = [
     f"arn:aws:dynamodb:{REGION}:{OTHER}:table/t/stream/2026-01-01T00:00:00.000",
     f"arn:aws:dynamodb:{REGION}:{OTHER}:table/t\u0000x",
     "a" * 253 + "/b",
+    "///",
+    "////",
+    "/" * 255,
 ]
 ORDINARY_NAMES = ["a/b/c", "a//b", "abc/", "abc//", "oracle-797-x/", "table/", "oracle:x"]
 
@@ -146,7 +149,7 @@ def test_an_admin_gets_the_pattern_error_for_the_other_slash_names(callers, name
         assert f"at '{member}' failed to satisfy constraint" in answer["message"], answer
 
 
-@pytest.mark.parametrize("name", ["a/", "/b", "a" * 254 + "/b"])
+@pytest.mark.parametrize("name", ["//", "a/", "/b", "a" * 254 + "/b", "/" * 256])
 def test_the_length_check_answers_before_the_denial(callers, name):
     for kind in ("admin", "nopolicy"):
         status, body = send(callers, kind, "ImportTable", import_body(name))
@@ -155,18 +158,19 @@ def test_the_length_check_answers_before_the_denial(callers, name):
         assert body["message"] == LENGTH
 
 
-@pytest.mark.parametrize("name", ["a/b", f"arn:aws:dynamodb:{REGION}:{OTHER}:table/t"])
-def test_create_table_keeps_its_own_answer_for_a_slash_name(callers, name):
-    status, body = send(
-        callers,
-        "admin",
-        "CreateTable",
-        {
-            "TableName": name,
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-            "BillingMode": "PAY_PER_REQUEST",
-        },
-    )
+@pytest.mark.parametrize("suffix", ["table/t", "table/t/index/i"])
+def test_an_own_account_arn_is_denied_like_any_other_sub_resource_name(callers, suffix):
+    _, account, users = callers
+    name = f"arn:aws:dynamodb:{REGION}:{account}:{suffix}"
+    for kind in ("admin", "nopolicy"):
+        status, body = send(callers, kind, "ImportTable", import_body(name))
+        assert status == 400, body
+        assert body["__type"].endswith("AccessDeniedException"), body
+        assert body["message"] == denial(users[kind][0], account, "ImportTable", name)
+    status, body = send(callers, "admin", "RestoreTableFromBackup", restore_body(account, name))
     assert status == 400, body
-    assert "User:" not in body["message"], body
+    assert body["message"] == denial(users["admin"][0], account, "Scan", name)
+    status, body = send(
+        callers, "nopolicy", "RestoreTableFromBackup", restore_body(account, name)
+    )
+    assert "dynamodb:RestoreTableFromBackup on resource" in body["message"], body

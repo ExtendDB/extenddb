@@ -170,7 +170,8 @@ pub(crate) fn check_table_name_chars(
             // bounds (measured on DynamoDB on 20 Nov 2026).
             check_name_member(target, "targetTableName").or_else(|_| {
                 extenddb_engine::check_restore_override_kinds(input)?;
-                // The authorization layer denies this name after the backup.
+                // The authorization layer denies this name after the backup (see
+                // the ImportTable arm below for the invariant this relies on).
                 if is_denied_name(operation, input) {
                     return Ok(());
                 }
@@ -195,6 +196,8 @@ pub(crate) fn check_table_name_chars(
         "ExportTableToPointInTime" => with_str(input, "TableArn", |a| {
             arn_gate::check_table_arn_field(operation, a)
         }),
+        // Safe only while `authorize_request` always reaches `denied_name` for
+        // ImportTable and RestoreTableFromBackup: add no early return before it.
         "ImportTable" if is_denied_name(operation, input) => Ok(()),
         "ImportTable" => check_name_member(
             input
@@ -743,7 +746,7 @@ mod tests {
     fn a_new_table_name_that_authorization_denies_passes_the_gate() {
         let import = |name: &str| json!({ "TableCreationParameters": { "TableName": name } });
         let restore = |name: &str| json!({ "TargetTableName": name });
-        for name in ["a/b", "abc/d/e/f", "abc/d/"] {
+        for name in ["a/b", "abc/d/e/f", "abc/d/", "///"] {
             assert!(message("ImportTable", import(name)).is_none(), "{name}");
             assert!(
                 message("RestoreTableFromBackup", restore(name)).is_none(),

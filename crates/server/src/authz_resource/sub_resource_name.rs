@@ -7,8 +7,8 @@
 //! `ImportTable` and `RestoreTableFromBackup` create a table under a name the
 //! caller gives. The service builds the resource `table/<name>` from it. After
 //! the length check (3 to 255 UTF-16 units), it splits the name on `/`,
-//! drops the trailing empty pieces and counts the rest. With 2 pieces, or 4 or
-//! more, it answers `AccessDeniedException` with no reason clause, to an admin
+//! drops the trailing empty pieces and counts the rest. With 0 pieces (slashes
+//! only), 2 pieces, or 4 or more, it answers `AccessDeniedException` with no reason clause, to an admin
 //! and to a caller with no policy alike, before the IAM decision (measured
 //! 2026-12-18 on 36 names, two samples each). A table ARN, an index ARN and a
 //! stream ARN as the name have 2 or 4 pieces, so each is denied. A name with
@@ -30,8 +30,8 @@ const BOUNDS: std::ops::RangeInclusive<usize> = 3..=255;
 
 /// True when the service denies `name` as the new table name of an
 /// `ImportTable` or a `RestoreTableFromBackup`: it is within the length bounds
-/// and splits on `/` into 2 pieces, or 4 or more, once the trailing empty
-/// pieces are dropped.
+/// and splits on `/` into any count of pieces but 1 or 3, once the trailing
+/// empty pieces are dropped (0 pieces for a name of slashes only).
 pub(crate) fn is_sub_resource_name(name: &str) -> bool {
     if !BOUNDS.contains(&name.encode_utf16().count()) {
         return false;
@@ -42,7 +42,8 @@ pub(crate) fn is_sub_resource_name(name: &str) -> bool {
     } else {
         trimmed.split('/').count()
     };
-    pieces == 2 || pieces >= 4
+    // An all-slash name has 0 pieces and is denied too (measured 2026-12-18).
+    pieces != 1 && pieces != 3
 }
 
 /// The new table name field of `operation` and the action its denial names.
