@@ -379,6 +379,9 @@ mod tests {
                 Err(BEGINS_WITH),
             ),
             ("size(1) = begins_with(1, c)", &[][..], Err(SIZE)),
+            // The calls among the operands of a call come first (measured
+            // 2026-12-18).
+            ("begins_with(1, size(1))", &[][..], Err(SIZE)),
             ("size(1) = 1 AND b < true", &[][..], Err(SIZE)),
             ("begins_with(1, s) AND s < [1]", &[][..], Err(BEGINS_WITH)),
             ("begins_with(z, 1) AND b < true", &[][..], Err(BEGINS_WITH)),
@@ -396,6 +399,11 @@ mod tests {
             // leaves a later call to them too.
             (
                 "c < attribute_exists(x) AND begins_with(z, 1)",
+                &[][..],
+                Ok(()),
+            ),
+            (
+                "y BETWEEN attribute_exists(z) AND 2 AND begins_with(z, 1)",
                 &[][..],
                 Ok(()),
             ),

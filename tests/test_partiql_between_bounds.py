@@ -83,6 +83,10 @@ SIZE_COUNT = (
 )
 LESS_BOOL = "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL"
 SIZE_N = "Incorrect operand type for operator or function; operator or function: size, operand type: N"
+BETWEEN_BOOL = (
+    "Incorrect operand type for operator or function; operator or function: BETWEEN, "
+    "operand type: BOOL"
+)
 MIXED = [{"N": "1"}, {"S": "b"}]
 REVERSED = [{"N": "9"}, {"N": "1"}]
 UPDATE_K1 = "UPDATE \"t\" SET z = 'z' WHERE pk = 'k1' AND score BETWEEN 9 AND 1"
@@ -225,15 +229,20 @@ CALL_BEFORE_THE_BOUNDS = [
     ("SELECT * FROM \"t\" WHERE begins_with(z, size(z)) AND y BETWEEN 9 AND 1", BEGINS_WITH),
 ]
 
-# Rows whose first fault is a call written before the bounds, on a table. An
-# extenddb server checks a call with the wrong number of operands or a BOOL
-# operand once it has read the table (#1407, #1415). The last row is not
-# measured on a name no table carries.
+# Rows whose first fault is a call written before the bounds or before a
+# refused call, on a table. An extenddb server checks a call with the wrong
+# number of operands or a BOOL operand once it has read the table (#1407,
+# #1415). The last row is not measured on a name no table carries.
 AFTER_A_CALL = [
     ("SELECT * FROM \"t\" WHERE c < attribute_exists(x) AND y BETWEEN 1 AND 'b'", LESS_BOOL),
     ("SELECT * FROM \"t\" WHERE size(z, z) = 1 AND y BETWEEN 9 AND 1", SIZE_COUNT),
     ("SELECT * FROM \"t\" WHERE y BETWEEN 1 AND size(z, z) AND w BETWEEN 9 AND 1", SIZE_COUNT),
     ("SELECT * FROM \"t\" WHERE y IN (size(z, z), 2) AND w BETWEEN 9 AND 1", SIZE_COUNT),
+    # Measured 2026-12-18.
+    (
+        "SELECT * FROM \"t\" WHERE y BETWEEN attribute_exists(z) AND 2 AND begins_with(z, 1)",
+        BETWEEN_BOOL,
+    ),
     # Measured 2026-12-18 (#1209).
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND size(1) = 1 AND y BETWEEN 9 AND 1", SIZE_N),
 ]

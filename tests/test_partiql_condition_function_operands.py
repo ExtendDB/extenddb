@@ -727,6 +727,12 @@ CALLS_BEFORE_THE_TABLE = [
         TYPE_NAME_X,
         marks=TYPE_LIST_ORDER,
     ),
+    # The calls among the operands of a call come first (measured 2026-12-18).
+    (
+        "SELECT * FROM \"{t}-none\" WHERE begins_with(1, size(1))",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
     (
         f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(true) < [1]",
         None,
