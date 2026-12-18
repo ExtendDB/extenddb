@@ -10,7 +10,10 @@ member of the wrong type in the written order. On 2026-12-17 a reviewer
 measured Statement and ReturnValuesOnConditionCheckFailure as 5, Statement as
 {}, ReturnConsumedCapacity as true, and ConsistentRead as "x", 5, 1.5, 1e20,
 -0.0, 1. and [], each ahead of a bad NextToken. A ConsistentRead string the
-service reads as a boolean ("true", "no", "1", in any case) runs the statement. The rows for those members with any other value, and the
+service reads as a boolean ("true", "no", "1", in any case) runs the
+statement; the rows here see only that it ran, and the engine test
+`a_consistent_read_string_reaches_the_read_as_its_boolean` pins which way
+it is read. The rows for those members with any other value, and the
 `-0` and big-integer rows for ConsistentRead, ReturnConsumedCapacity and
 ReturnValuesOnConditionCheckFailure, take NextToken's texts by analogy and
 are not measured: a service that answers differently makes them fail. The
