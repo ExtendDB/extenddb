@@ -914,6 +914,8 @@ mod tests {
         // (operation, body, the member refused, or `None` when the gate passes)
         let mut rows = vec![
             (restore, json!({ arn: 5, target: "a*" }), Some(arn)),
+            // Both of another JSON type: the TargetTableName is answered.
+            (restore, json!({ arn: 5, target: 5 }), Some(target)),
             (restore, json!({ arn: null, target: name }), None),
             (restore, json!({ arn: own, target: null }), None),
             (pitr, json!({ "TableName": null }), None),
