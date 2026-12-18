@@ -674,6 +674,9 @@ impl Parser {
         })?;
         // (measured 2026-11-05: `a = (1` and `pk = ('a'`)
         if !self.eat(&TokenKind::RParen) {
+            if is_word(self.tokens.get(self.pos), "IS") {
+                self.note_unread_is_group();
+            }
             return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
         }
         self.steps_after_group(inner, open)

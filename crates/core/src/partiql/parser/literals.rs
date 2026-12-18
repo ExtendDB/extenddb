@@ -9,6 +9,7 @@ use super::limits::{MAX_LITERAL_NESTING, Nest, literal_nesting_refusal};
 use super::{BAG_MEMBER_TYPES, LITERAL_ROOT, PResult, ParseError, Parser, Shape};
 use crate::partiql::ast::Operand;
 use crate::partiql::lexer::{TokenKind, WordClass, word_class};
+use crate::partiql::values::{duplicate_bag_message, has_equal_values, number_set_duplicates};
 use crate::types::AttributeValue;
 
 impl Parser {
@@ -233,9 +234,34 @@ impl Parser {
         if saw_string && saw_number {
             return Err(ParseError::new(BAG_MEMBER_TYPES));
         }
-        // A member written twice is refused by the walk of the values, in the
-        // order the service meets it (see `values`).
-        if !members.is_empty() {
+        if members.is_empty() {
+            self.note_walk_refusal();
+        } else {
+            // A member written twice is refused in its written place among
+            // the refusals the parser defers (measured 2026-12-17: the
+            // duplicate text comes ahead of a parameter, an empty path
+            // component, a path component the condition refuses and an
+            // `Expected RIGHT_PAREN` written after it, and after a syntax
+            // error). An empty bag or a number out of range written before
+            // it, or in the set, is the walk's to refuse first, in written
+            // order (see `values`), as is a repeat of a value in other
+            // texts (`<<1, 1.0>>`).
+            let distinct = if saw_number {
+                numbers.len()
+            } else {
+                strings.len()
+            };
+            if distinct != members.len() {
+                if !self.walk_refusal_first() {
+                    self.defer_duplicate(&if saw_number {
+                        number_set_duplicates(&members, path)
+                    } else {
+                        duplicate_bag_message(&members)
+                    });
+                }
+            } else if has_equal_values(members.iter()) {
+                self.note_walk_refusal();
+            }
             self.shapes.push(Shape::Set {
                 in_where: self.in_where,
                 path: path.to_owned(),

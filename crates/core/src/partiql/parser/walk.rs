@@ -38,7 +38,10 @@
 //!    transaction member an `attribute_exists(1)`; a negative zero and
 //!    `1e126` in a later SET value, the argument count, an empty bag or a
 //!    second argument that is not a set in a later call, and `<<1, 1>>`,
-//!    `<<1, 'a'>>`, `{1: 2}` and `a.*` as a later SET value, after it). The
+//!    `<<1, 'a'>>`, `{1: 2}` and `a.*` as a later SET value, after it; a set
+//!    written with a member twice, such as `<<1, 1>>`, `<<'b', 'b'>>` and
+//!    `{'k': <<2, 2>>}`, ahead of the call comes before it, measured
+//!    2026-12-17). The
 //!    parser stops with a syntax error that the service does not raise at
 //!    `count(*)`, `y + 1 + 1`, `y * 2`, `y < 1`, `y AND z`, `y IN [1]`,
 //!    `y NOT IN [1]`, `NOT y`, a whole CASE, `y[0 + 1]`, `[y + 1]`,
@@ -162,6 +165,9 @@ pub(super) struct Findings {
     /// Whether [`Findings::values`] is the refusal of a sign before a SET
     /// value.
     values_is_sign: bool,
+    /// Whether [`Findings::values`] is the refusal of a set written with a
+    /// member twice (see [`Parser::defer_duplicate`]).
+    values_is_duplicate: bool,
     /// Whether [`Findings::values`] is the refusal of a SET call's first
     /// argument (see [`Parser::defer_set_call`]).
     pub(super) values_is_set_call: bool,
@@ -230,6 +236,21 @@ impl Parser {
         }
     }
 
+    /// Whether an empty bag, a set that repeats only a value (`<<1, 1.0>>`),
+    /// or a number that breaks an item number rule in the SET, REMOVE and
+    /// VALUE parts, has been read in the part being read: the walk of the values refuses it, so a refusal the parser would defer after it must wait for
+    /// the walk (see `bag_members`).
+    pub(super) fn walk_refusal_first(&self) -> bool {
+        self.walk_refusal_read[self.part() as usize]
+            || (self.part() == Part::Values && self.found.value_rule_number)
+    }
+
+    /// Note an empty bag, or a set that repeats only a value, read in the part
+    /// being read.
+    pub(super) fn note_walk_refusal(&mut self) {
+        self.walk_refusal_read[self.part() as usize] = true;
+    }
+
     /// Keep a refusal found while the statement is still being read.
     pub(super) fn defer(&mut self, message: &str) {
         let slot = match self.part() {
@@ -239,6 +260,16 @@ impl Parser {
             Part::AfterWhere => &mut self.found.after_where,
         };
         keep_first(slot, message);
+    }
+
+    /// Keep the refusal of a set written with a member twice. In the SET,
+    /// REMOVE and VALUE parts it is dropped when the WHERE condition holds
+    /// a refusal that only the walk makes (see [`Parser::resolve`]).
+    pub(super) fn defer_duplicate(&mut self, message: &str) {
+        if self.part() == Part::Values && self.found.values.is_none() {
+            self.found.values_is_duplicate = true;
+        }
+        self.defer(message);
     }
 
     /// Keep a refusal found before the WHERE condition that comes after the
@@ -290,6 +321,18 @@ impl Parser {
     /// refusal comes ahead of that syntax error (see [`Parser::resolve`]).
     pub(super) fn note_unread_value(&mut self) {
         if self.part() == Part::Values {
+            self.found.unread_value = true;
+        }
+    }
+
+    /// Note a group in a SET value that holds an IS test, which the parser
+    /// refuses with a syntax error. The service reads it (measured
+    /// 2026-12-17: `w = (x IS MISSING)` after a set written with a member
+    /// twice is refused for the set), so a held refusal of such a set comes
+    /// ahead of the syntax error (see [`Parser::note_unread_value`]). After a
+    /// SET call this is not measured, and the syntax error is kept.
+    pub(super) fn note_unread_is_group(&mut self) {
+        if self.found.values_is_duplicate {
             self.found.unread_value = true;
         }
     }
@@ -468,7 +511,14 @@ impl Parser {
     /// The answer for a statement once it has been read, in the order the
     /// module documents. `result` is what the parse returned.
     pub(super) fn resolve(&mut self, mut result: PResult<Statement>) -> PResult<Statement> {
-        let found = std::mem::take(&mut self.found);
+        let mut found = std::mem::take(&mut self.found);
+        // The walk of the WHERE condition comes ahead of the SET and VALUE
+        // parts whatever the order written, and it refuses an empty bag or a
+        // set that repeats a value: the engine reports that, and then this
+        // set (measured 2026-12-15).
+        if found.values_is_duplicate && self.walk_refusal_read[Part::Where as usize] {
+            found.values = None;
+        }
         let call = self.select_list_call.take();
         // The parts read in full: all of them, or those before the part a
         // refusal stopped the parse in.
@@ -485,7 +535,10 @@ impl Parser {
             // reads every SET value the service reads (#887).
             Err(e) if e.is_syntax() => {
                 return match found.values {
-                    Some(call) if found.values_is_set_call && found.unread_value => {
+                    Some(call)
+                        if (found.values_is_set_call || found.values_is_duplicate)
+                            && found.unread_value =>
+                    {
                         Err(ParseError::new(call))
                     }
                     _ => result,
