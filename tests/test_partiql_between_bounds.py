@@ -175,6 +175,7 @@ ROWS = [
     (f"UPDATE \"t\" SET x = set_add(z, 1) WHERE {K} AND x > true", None, BOOL),
     (f"UPDATE \"t\" SET x = set_add(z, 1) WHERE {K} AND c = <<1, 1>>", None, DUPLICATES),
     (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND a IN 1", None, IN_OPERANDS),
+    (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND begins_with(z, 1)", None, BEGINS_WITH),
     (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND", None, NO_RIGHT_SIDE),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = -0.0 WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = 1e126 WHERE {K}", None, SET_ADD),
@@ -208,17 +209,23 @@ ROWS = [
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND (y = 2 OR y BETWEEN ? AND ?)", REVERSED, ORDER),
 ]
 
-# Rows whose first fault is a call written before the bounds. The table must
-# exist for these: an extenddb server checks the call once it has read the
-# table.
-AFTER_A_CALL = [
+# Rows whose first fault is a call refused for an operand type, written before
+# the bounds, on a table and on a name no table carries.
+CALL_BEFORE_THE_BOUNDS = [
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND begins_with(z, 1) AND y BETWEEN 1 AND 'b'", BEGINS_WITH),
     ("SELECT * FROM \"t\" WHERE begins_with(z, 1) AND score BETWEEN 9 AND 1", BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE begins_with(z, size(z)) AND y BETWEEN 9 AND 1", BEGINS_WITH),
+]
+
+# Rows whose first fault is a call written before the bounds, on a table. An
+# extenddb server checks a call with the wrong number of operands or a BOOL
+# operand once it has read the table (#1407, #1415). The last row is not
+# measured on a name no table carries.
+AFTER_A_CALL = [
     ("SELECT * FROM \"t\" WHERE c < attribute_exists(x) AND y BETWEEN 1 AND 'b'", LESS_BOOL),
     ("SELECT * FROM \"t\" WHERE size(z, z) = 1 AND y BETWEEN 9 AND 1", SIZE_COUNT),
     ("SELECT * FROM \"t\" WHERE y BETWEEN 1 AND size(z, z) AND w BETWEEN 9 AND 1", SIZE_COUNT),
     ("SELECT * FROM \"t\" WHERE y IN (size(z, z), 2) AND w BETWEEN 9 AND 1", SIZE_COUNT),
-    ("SELECT * FROM \"t\" WHERE begins_with(z, size(z)) AND y BETWEEN 9 AND 1", BEGINS_WITH),
     # Measured 2026-12-18 (#1209).
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND size(1) = 1 AND y BETWEEN 9 AND 1", SIZE_N),
 ]
@@ -337,6 +344,15 @@ def test_the_first_fault_in_written_order_is_reported(
 ):
     statement = _named(statement, tables, absent)
     assert _refusal(dynamodb_client, statement, parameters) == _expected(message, statement)
+
+
+@pytest.mark.parametrize("absent", [False, True], ids=["table", "absent-table"])
+@pytest.mark.parametrize(("statement", "message"), CALL_BEFORE_THE_BOUNDS)
+def test_a_refused_condition_function_written_before_the_bounds(
+    dynamodb_client, tables, statement, message, absent
+):
+    statement = _named(statement, tables, absent)
+    assert _refusal(dynamodb_client, statement, None) == message
 
 
 @pytest.mark.parametrize(("statement", "message"), AFTER_A_CALL)

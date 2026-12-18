@@ -13,7 +13,9 @@ SELECT, in an UPDATE or DELETE condition, in BatchExecuteStatement and in
 ExecuteTransaction, also in an ``EXISTS(SELECT ...)`` member. ``<``, ``>=``
 and ``BETWEEN`` refuse the call as a BOOL operand. The call gets the checks of
 a condition first: its operand count, its document path, a repeated first
-operand and its operand types.
+operand and its operand types. A call refused for an operand type or a type
+name is refused before the table is read, in the order the condition is
+written, and ahead of the operand types of the comparison that takes it.
 
 In a SELECT the service reads ``begins_with`` of the sort key as the sort key
 condition wherever it stands, and the items it returns are not the ones the
@@ -23,8 +25,9 @@ expression.
 
 Dual-target: identical assertions run against real DynamoDB and against an
 ExtendDB server (selected by EXTENDDB_TEST_ENDPOINT, see conftest). The
-service gave every expected value in us-east-1 on 2026-12-12 and 2026-12-13.
-The client, the tables and the helpers come from ``test_partiql_forms``.
+service gave every expected value in us-east-1 on 2026-12-12, 2026-12-13 and
+2026-12-18. The client, the tables and the helpers come from
+``test_partiql_forms``.
 """
 
 from __future__ import annotations
@@ -368,6 +371,11 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, 1) AND d = d",
             BEGINS_WITH_N,
         ),
+        # Measured 2026-12-13: so is a number as the first operand.
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(1, c) AND d = d",
+            BEGINS_WITH_N,
+        ),
         # Measured 2026-12-18 (#1209).
         (
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND size(1) = 1 AND d = d",
@@ -699,6 +707,81 @@ def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
     )
     for item in items:
         assert _get(dynamodb_client, htable, item["pk"]["S"]) == item
+
+
+# A call refused for the type of an operand or for its type name is refused
+# before the table is read: on a name no table carries (measured 2026-12-12),
+# and ahead of the operand types of the comparison that takes it and of a
+# later comparison (measured 2026-12-18). Each row is (statement, parameters,
+# message), where "{t}" is a table keyed on pk (S) and sk (S).
+KEY_AB = "pk = 'alice' AND sk = 'bob'"
+CALLS_BEFORE_THE_TABLE = [
+    ("SELECT * FROM \"{t}-none\" WHERE pk = begins_with(a, 1)", None, BEGINS_WITH_N),
+    pytest.param(
+        "SELECT * FROM \"{t}-none\" WHERE pk = attribute_type(a, 'X')",
+        None,
+        TYPE_NAME_X,
+        marks=TYPE_LIST_ORDER,
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(true) < [1]",
+        None,
+        OPERAND_TYPE.format("size", "BOOL"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(1) < [1]",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND [1] < size(1)",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(size(s)) < [1]",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(1) < ?",
+        [{"L": [{"N": "1"}]}],
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND size(1) = 1 AND b < true",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND begins_with(1, s) AND s < [1]",
+        None,
+        BEGINS_WITH_N,
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET q = 1 WHERE {KEY_AB} AND begins_with(z, 1) AND b < true",
+        None,
+        BEGINS_WITH_N,
+    ),
+    (
+        f"SELECT * FROM \"{{t}}\" WHERE {KEY_AB} AND [1] < size(1)",
+        None,
+        OPERAND_TYPE.format("size", "N"),
+    ),
+    (
+        f"SELECT * FROM \"{{t}}\" WHERE {KEY_AB} AND begins_with(z, 1) AND b < true",
+        None,
+        BEGINS_WITH_N,
+    ),
+]
+
+
+@pytest.mark.parametrize(("statement", "parameters", "message"), CALLS_BEFORE_THE_TABLE)
+def test_a_call_is_refused_before_the_table_is_read(
+    dynamodb_client, ctable, statement, parameters, message
+):
+    statement = statement.format(t=ctable)
+    assert _refusal(dynamodb_client, statement, parameters) == ("ValidationException", message)
 
 
 @pytest.fixture(scope="module")
