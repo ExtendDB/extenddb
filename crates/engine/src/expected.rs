@@ -15,7 +15,9 @@ use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     AttributeValue, ConditionalOperator, ExpectedAttributeValue, attribute_value_size,
 };
-use extenddb_core::validation::number::operations::single_write;
+use extenddb_core::validation::number::operations::{expected_value, single_write};
+
+use crate::older_form::COMPARISON_OPERATORS;
 
 /// Desugar a legacy `Expected` map into a condition expression AST and maps.
 ///
@@ -49,8 +51,27 @@ pub fn desugar_expected(
         check_shape(attr_name, expected_val)?;
     }
 
-    for (attr_name, expected_val) in sorted_entries {
-        let path = Expr::Path(vec![PathElement::Attribute(attr_name.clone())]);
+    for (i, (attr_name, expected_val)) in sorted_entries.iter().enumerate() {
+        // An entry with an unknown `ComparisonOperator` is refused after the
+        // numbers of the entries after it, as ExtendDB 1.2.0 refused it after
+        // every number. The service answered its text for the operator or the
+        // number of another entry, from one request to the next (measured
+        // 2026-12-18). The engine's text for the operator is not the
+        // service's (#1077), so the number is the answer that matches.
+        if expected_val
+            .comparison_operator
+            .as_deref()
+            .is_some_and(|op| !COMPARISON_OPERATORS.contains(&op))
+        {
+            for (_, later) in &sorted_entries[i + 1..] {
+                later
+                    .value
+                    .iter()
+                    .chain(later.attribute_value_list.iter().flatten())
+                    .try_for_each(expected_value)?;
+            }
+        }
+        let path = Expr::Path(vec![PathElement::Attribute((*attr_name).clone())]);
 
         let condition = desugar_one(
             &path,
@@ -181,9 +202,12 @@ fn prefixed(err: DynamoDbError) -> DynamoDbError {
 
 /// The number and nesting checks of an `Expected` value, with the prefix
 /// `PutItem`, `UpdateItem` and `DeleteItem` give their texts: the value's
-/// numbers, then its depth (measured 2026-12-12 and 2026-12-18).
+/// numbers, then its depth (measured 2026-12-12 and 2026-12-18). The service
+/// keeps this order while the members of the request that the operation reads
+/// are under 128 JSON levels deep. From 128 levels it checks the depth of a
+/// value ahead of its numbers (measured 2026-12-18, #1858).
 fn check_value(value: &AttributeValue) -> Result<(), DynamoDbError> {
-    extenddb_core::validation::number::operations::expected_value(value)?;
+    expected_value(value)?;
     extenddb_core::validation::validate_expression_value_nesting_depth(value).map_err(prefixed)
 }
 
@@ -201,7 +225,8 @@ fn check_value(value: &AttributeValue) -> Result<(), DynamoDbError> {
 /// The numbers of each value are read right before its depth, one value after
 /// another in list order: a value of 33 maps or lists ahead of a number that
 /// does not parse gets the nesting text, and a number inside such a value gets
-/// the number text. So the numbers also come after the field checks of every
+/// the number text while the request is under 128 JSON levels deep
+/// ([`check_value`]). So the numbers also come after the field checks of every
 /// entry, and after the `ConditionalOperator`, `ExpressionAttributeValues`,
 /// `ExpressionAttributeNames`, table name and `AttributeUpdates` action checks
 /// that the handlers run first (measured 2026-12-18 on `PutItem`, `UpdateItem`

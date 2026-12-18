@@ -496,6 +496,10 @@ fn each_value_gets_its_number_check_then_its_depth_check() {
             },
             number("bob"),
         ),
+        (
+            make_expected(Some("EQ"), None, Some(n("bob"))),
+            number("bob"),
+        ),
     ];
     for (tested, want) in rows {
         let label = format!("{tested:?}");
@@ -509,4 +513,17 @@ fn each_value_gets_its_number_check_then_its_depth_check() {
         message(desugar_expected(&two, ConditionalOperator::And)),
         number("xyz")
     );
+    // An unknown operator in `a` is refused after the number of a later
+    // entry. The service answered either entry (2026-12-18, eight sends).
+    for (op, later) in [("FOO", "b"), ("FOO", "z"), ("eq", "b")] {
+        let two = HashMap::from([
+            (
+                "a".to_owned(),
+                make_expected(Some(op), Some(vec![s("x")]), None),
+            ),
+            (later.to_owned(), make_expected(None, None, Some(n("bob")))),
+        ]);
+        let got = message(desugar_expected(&two, ConditionalOperator::And));
+        assert_eq!(got, number("bob"), "{op} beside {later}");
+    }
 }
