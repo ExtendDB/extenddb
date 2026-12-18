@@ -193,13 +193,14 @@ pub async fn handle_delete_item(
     // (old) item is needed to determine which indexes the delete propagated to.
     let need_old_for_capacity =
         input.return_consumed_capacity != extenddb_core::types::ReturnConsumedCapacity::None;
+    let read_old = return_old || need_old_for_stream || need_old_for_capacity;
 
     let old_item = ctx
         .storage
         .delete_item(
             &key_info,
             &input.key,
-            return_old || need_old_for_stream || need_old_for_capacity,
+            read_old,
             condition.as_ref(),
             &maps,
             stream.as_ref(),
@@ -211,12 +212,15 @@ pub async fn handle_delete_item(
 
     // Stream records are now captured atomically within the storage transaction.
 
-    // Capacity metering: WCU based on deleted item size (or key size if item didn't exist).
-    let wcu = capacity_helpers::write_capacity_units(
-        old_item
-            .as_ref()
-            .map_or_else(|| item_size_bytes(&input.key), item_size_bytes),
-    );
+    // Capacity metering: WCU based on the deleted item's size. A delete that
+    // read the item and found none costs 1 unit (measured 2026-12-18 with keys
+    // of 11 and 1,511 characters). A delete that did not read the item counts
+    // the size of the key.
+    let wcu = capacity_helpers::write_capacity_units(match &old_item {
+        Some(item) => item_size_bytes(item),
+        None if read_old => 0,
+        None => item_size_bytes(&input.key),
+    });
 
     // Consumed capacity — INDEXES mode uses the deleted (old) item to determine
     // which indexes the delete propagated to. Index metadata comes from the

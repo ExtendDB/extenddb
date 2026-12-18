@@ -46,6 +46,8 @@ mod decimal_digits;
 #[cfg(test)]
 mod deep_condition_tests;
 mod delete_item;
+#[cfg(test)]
+mod delete_item_units_tests;
 mod delete_table;
 mod describe_endpoints;
 mod describe_limits;
