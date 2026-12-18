@@ -1,0 +1,7 @@
+### A PartiQL `SELECT` read by key refuses `contains` with a key attribute second
+
+**What changed** (fixes #2127, measured 2026-12-18). In a PartiQL `SELECT` that reads by key, `contains(a, sk)` has another attribute first and a key attribute second. ExtendDB now reads it as it reads `a = sk`: a condition on `a` that names the key. So ExtendDB refuses the statement with `ValidationException` and the message `Filter Expression can only contain non-primary key attributes: Primary key attribute: <key>`, as DynamoDB does. This also applies inside an OR. Before this change, ExtendDB ran such a statement as a scan and returned the items that matched. For example, `SELECT * FROM "t" WHERE pk = 'p' AND contains(samesk, sk)` answered HTTP 200 with items, and now gets the refusal for `sk`. With the key attribute first, `contains(sk, samesk)` still runs as a scan. A `SELECT` with no key condition keeps its answer, and so does the WHERE of an `UPDATE` or a `DELETE`.
+
+ExtendDB authorizes such a statement as a read by key, as it authorizes `a = sk`. So `dynamodb:LeadingKeys` holds its partition key values, and `dynamodb:FullTableScan` is false. Before this change, ExtendDB authorized it as a scan, with `dynamodb:FullTableScan` true and no `dynamodb:LeadingKeys`. DynamoDB's IAM answer for such a statement is not measured.
+
+**Who is affected.** A client or a test that expects items from such a statement, and a caller under a `dynamodb:LeadingKeys` or `dynamodb:FullTableScan` condition that sends one. No catalog migration or configuration change is required.

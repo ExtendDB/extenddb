@@ -657,6 +657,11 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
         ("pqtable", "pk = 'p' AND (a = b OR begins_with(samesk, sk))", FILTER_KEY.format("sk")),
         ("pqtable", "pk = 'p' AND (a = b OR samesk BETWEEN sk AND 'z')", FILTER_KEY.format("sk")),
         ("pqtable", "pk = 'p' AND (a = b OR samesk IN [sk])", FILTER_KEY.format("sk")),
+        # Measured 2026-12-18: contains with the key attribute second.
+        ("pqtable", "pk = 'p' AND contains(samesk, sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (a = b OR contains(samesk, sk))", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND contains(samesk, pk)", FILTER_KEY.format("pk")),
+        ("pqtable", "pk = 'p' AND contains(a.b, sk)", FILTER_KEY.format("sk")),
         ("gtable.gix", "g = 1 AND (b = c OR a = gs)", FILTER_KEY.format("gs")),
         ("htable", "pk = 'a' AND (b = 'y' OR a = pk)", FILTER_KEY.format("pk")),
         # Such an OR that reads a path into a key gets the refusal of the path.
@@ -837,6 +842,9 @@ G_ORS = " AND ".join(["(gk = 'g' OR gk = 'g')"] * 11)
         ("pqtable", "pk = 'p' AND NOT sk = samesk", ["p/r2", "p/r3"]),
         ("pqtable", "pk = 'p' AND contains(sk, samesk)", ["p/r1"]),
         ("pqtable", "pk = 'p' AND sk IN [samesk]", ["p/r1"]),
+        # Measured 2026-12-18: with no key condition, contains with the key
+        # attribute second filters the scan.
+        ("pqtable", "contains(samesk, sk)", ["p/r1", "q/r1"]),
         # Measured 2026-12-13. More disjuncts than a read by key may have.
         (
             "ixtable",

@@ -186,6 +186,8 @@ fn the_sort_key_holds_one_key_condition_or_nothing() {
         "pk = 'a' AND sk <> pk",
         "pk = 'a' AND sk <> a.b",
         "pk = 'a' AND sk <> a[0]",
+        // So is contains with the sort key first.
+        "pk = 'a' AND contains(sk, a)",
     ] {
         assert_eq!(reading(condition, KEYS), (vec![], false), "{condition}");
     }
@@ -469,6 +471,10 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         ("pk = 'a' AND (b = c OR a = pk)", path("pk")),
         ("pk = 'a' AND (a = pk OR a = sk)", path("sk")),
         ("pk = 'a' AND (b = c OR (b = 1 AND a = sk))", path("sk")),
+        ("pk = 'a' AND contains(a, sk)", path("sk")),
+        ("pk = 'a' AND (b = c OR contains(a, sk))", path("sk")),
+        ("pk = 'a' AND contains(a, pk)", path("pk")),
+        ("pk = 'a' AND contains(a.b, sk)", path("sk")),
         // Such an OR that reads a path into a key gets the refusal of the path.
         ("pk = 'a' AND (sk.x = 1 OR a = sk)", scalar("sk")),
         ("pk = 'a' AND (b = c OR a.b = sk)", path("sk")),

@@ -27,7 +27,8 @@ pub(super) enum Role<'a> {
     /// A key attribute compared with something that is not a value.
     KeyAndPath(&'a str),
     /// A condition on another attribute with a key attribute after it (`a =
-    /// sk`, `a IN [sk]`), which stays in the filter and does not split an OR.
+    /// sk`, `a IN [sk]`, `contains(a, sk)`), which stays in the filter and
+    /// does not split an OR.
     PathAndKey(&'a str),
     /// A path into a key attribute.
     IntoKey(&'a str),
@@ -90,6 +91,15 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
             }
             let operands: Vec<&Operand> = std::iter::once(v).chain(items).collect();
             comparison_role(&operands, false, keys)
+        }
+        // `contains` with another attribute first tests that attribute, and
+        // a key attribute after it is named as for `samesk = sk` (measured
+        // 2026-12-18 beside `pk = 'p'`: `contains(samesk, sk)`, alone and in
+        // `(a = b OR contains(samesk, sk))`, names sk in the filter refusal,
+        // and `contains(samesk, pk)` names pk). With a key attribute first it
+        // is a predicate on the key (`contains(sk, samesk)` runs as a scan).
+        WhereExpr::Contains(v @ Operand::Path(path), operand) if !keys.is_key(&path.root) => {
+            comparison_role(&[v, operand], false, keys)
         }
         // A NOT over an AND or an OR is not read for key conditions: it stays
         // in the disjunct's filter (measured 2026-11-02: `pk = 'a' AND NOT
