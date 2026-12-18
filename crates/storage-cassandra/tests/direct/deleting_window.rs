@@ -157,6 +157,80 @@ async fn update_table_during_the_window_is_table_being_deleted() {
     remove_row(&engine, &account.account_id).await;
 }
 
+/// An UpdateTable that read the row ACTIVE and writes it after a DeleteTable
+/// claim moved it to DELETING does not apply: the write is conditional on a
+/// status other than DELETING. The same write applies once the row is ACTIVE.
+#[tokio::test]
+async fn the_tables_write_does_not_apply_to_a_deleting_row() {
+    use cdrs_tokio::types::IntoRustByName;
+    use cdrs_tokio::types::value::Value;
+
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let (engine, account, _table) = open_window().await;
+    let set = [("deletion_protection_enabled", Value::from(true))];
+    let read = || async {
+        let query = format!(
+            "SELECT table_id, deletion_protection_enabled FROM {}.tables \
+             WHERE account_id = ? AND table_name = ?",
+            engine.catalog_keyspace()
+        );
+        let rows = engine
+            .session()
+            .query_with_values(
+                &query,
+                cdrs_tokio::query_values!(account.account_id.as_str(), TABLE),
+            )
+            .await
+            .expect("read the row")
+            .response_body()
+            .expect("response body")
+            .into_rows()
+            .unwrap_or_default();
+        let id: String = rows[0].get_r_by_name("table_id").expect("table_id");
+        let dp: Option<bool> = rows[0]
+            .get_by_name("deletion_protection_enabled")
+            .ok()
+            .flatten();
+        (id, dp)
+    };
+    let (table_id, before) = read().await;
+
+    let applied = engine
+        .write_tables_row(
+            &account.account_id,
+            TABLE,
+            &set,
+            &table_id,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write");
+    assert!(!applied, "the write applied to a DELETING row");
+    assert_eq!(read().await.1, before);
+
+    set_status(&engine, &account.account_id, "ACTIVE").await;
+    let applied = engine
+        .write_tables_row(
+            &account.account_id,
+            TABLE,
+            &set,
+            &table_id,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write");
+    assert!(applied, "the write did not apply to an ACTIVE row");
+    remove_row(&engine, &account.account_id).await;
+}
+
 /// A CREATING table keeps the existing answer: the new sentence is for
 /// DELETING only.
 #[tokio::test]
