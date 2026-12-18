@@ -116,6 +116,27 @@ pub(crate) mod hold {
         )))
     }
 
+    static REREAD_FAULTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Make the next re-read of the document of table `table_id` fail.
+    pub(crate) fn fail_reread(table_id: &str) {
+        REREAD_FAULTS
+            .lock()
+            .expect("re-read faults")
+            .push(table_id.to_owned());
+    }
+
+    pub(super) fn take_reread_fault(
+        table_id: &str,
+    ) -> Option<extenddb_storage::error::StorageError> {
+        let mut faults = REREAD_FAULTS.lock().expect("re-read faults");
+        let at = faults.iter().position(|id| id == table_id)?;
+        faults.remove(at);
+        Some(extenddb_storage::error::StorageError::Internal(
+            "injected re-read fault".to_owned(),
+        ))
+    }
+
     pub(super) async fn at(point: HoldPoint, table_name: &str) {
         let armed = {
             let mut holds = ARMED.lock().expect("holds");
@@ -152,6 +173,18 @@ fn injected_fault(step: Removal, table_id: &str) -> Option<StorageError> {
     }
 }
 
+/// The error a test armed for the re-read of the document of table
+/// `table_id`, in place of the read. Outside the crate's tests, none.
+fn injected_reread_fault(table_id: &str) -> Option<StorageError> {
+    #[cfg(test)]
+    return hold::take_reread_fault(table_id);
+    #[cfg(not(test))]
+    {
+        let _ = table_id;
+        None
+    }
+}
+
 /// How a table document a build read has gone since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TableLeft {
@@ -170,6 +203,9 @@ impl MongoEngine {
         table_name: &str,
         table_id: &str,
     ) -> Result<Option<TableLeft>, StorageError> {
+        if let Some(e) = injected_reread_fault(table_id) {
+            return Err(e);
+        }
         let current = self
             .catalog_db
             .collection::<Document>("tables")

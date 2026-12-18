@@ -214,6 +214,58 @@ async fn a_ttl_build_on_a_live_table_is_kept() {
     f.finish().await;
 }
 
+/// A TTL build on a live table whose re-read of the table document fails
+/// removes nothing: the data collection keeps its documents, the document
+/// stays `ACTIVE` and is not marked ready, and the build answers the read's
+/// `Internal` error.
+#[tokio::test]
+async fn a_ttl_build_whose_re_read_fails_keeps_the_table() {
+    use crate::metadata_engine::ddl_after_delete::hold;
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let desc = f.create_plain_table().await;
+    let data_coll = data_collection_name(&desc.table_id);
+    let items = f.engine.data_db.collection::<Document>(&data_coll);
+    items
+        .insert_one(doc! { "_id": "kept", "pk": "kept" })
+        .await
+        .expect("write an item");
+    hold::fail_reread(&desc.table_id);
+
+    let built = f
+        .engine
+        .build_ttl_index(ACCOUNT, TABLE, &desc.table_id, "ttl")
+        .await;
+    assert!(
+        matches!(&built, Err(StorageError::Internal(m)) if m == "injected re-read fault"),
+        "expected the re-read's Internal error, got {built:?}"
+    );
+    let collections = f.collections().await;
+    assert!(
+        collections.contains(&data_coll),
+        "{data_coll} was dropped: {collections:?}"
+    );
+    assert_eq!(
+        items
+            .count_documents(doc! {})
+            .await
+            .expect("count the items"),
+        1
+    );
+    assert_eq!(f.status().await.as_deref(), Some("ACTIVE"));
+    let doc = f
+        .engine
+        .catalog_db
+        .collection::<Document>("tables")
+        .find_one(doc! { "table_id": &desc.table_id })
+        .await
+        .expect("read the document")
+        .expect("the document");
+    assert_ne!(doc.get_bool("ttl_index_ready").ok(), Some(true));
+    f.finish().await;
+}
+
 /// An `UpdateTable` GSI create that lands after a `DeleteTable` finished
 /// leaves no index document and no index collection, and answers
 /// `TableNotFound`.
@@ -301,6 +353,57 @@ async fn a_gsi_create_on_a_live_table_is_kept() {
             .await
             .contains(&data_collection_name(index_id))
     );
+    f.finish().await;
+}
+
+/// A GSI create on a live table whose re-read of the table document fails
+/// removes nothing: the `CREATING` index document, its collection and the
+/// data collection with its documents stay, and the create answers the
+/// read's `Internal` error.
+#[tokio::test]
+async fn a_gsi_create_whose_re_read_fails_keeps_the_index() {
+    use crate::metadata_engine::ddl_after_delete::hold;
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let desc = f.create_plain_table().await;
+    let data_coll = data_collection_name(&desc.table_id);
+    let items = f.engine.data_db.collection::<Document>(&data_coll);
+    items
+        .insert_one(doc! { "_id": "kept", "pk": "kept", "gk": "g" })
+        .await
+        .expect("write an item");
+    hold::fail_reread(&desc.table_id);
+
+    let added = f
+        .engine
+        .add_gsi_for_update(ACCOUNT, &desc, &gsi_create(), &gsi_definitions())
+        .await;
+    assert!(
+        matches!(&added, Err(StorageError::Internal(m)) if m == "injected re-read fault"),
+        "expected the re-read's Internal error, got {added:?}"
+    );
+    let index_docs = f.index_documents(&desc.table_id).await;
+    assert_eq!(index_docs.len(), 1, "{index_docs:?}");
+    assert_eq!(index_docs[0].get_str("index_status"), Ok("CREATING"));
+    let index_id = index_docs[0].get_str("index_id").expect("index_id");
+    let collections = f.collections().await;
+    assert!(
+        collections.contains(&data_collection_name(index_id)),
+        "the index collection was dropped: {collections:?}"
+    );
+    assert!(
+        collections.contains(&data_coll),
+        "{data_coll} was dropped: {collections:?}"
+    );
+    assert_eq!(
+        items
+            .count_documents(doc! {})
+            .await
+            .expect("count the items"),
+        1
+    );
+    assert_eq!(f.status().await.as_deref(), Some("ACTIVE"));
     f.finish().await;
 }
 
