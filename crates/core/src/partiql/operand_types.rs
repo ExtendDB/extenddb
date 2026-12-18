@@ -316,9 +316,11 @@ mod tests {
 
     /// Conditions with a call, the parameters, and the answer of the checks
     /// before the table lookup (measured 2026-12-12 for #2132 and #2126,
-    /// 2026-12-18 for the `size` rows and #2479). A key attribute in the
-    /// filter (`samesk = sk`) is refused after the table lookup, so the call
-    /// is refused first.
+    /// 2026-12-18 for the `size` rows and #2479; the refused rows again on
+    /// 2026-12-18, those of #2132 and #2126 also on a table that does not
+    /// exist). A key attribute in the filter (`samesk = sk`) is refused after
+    /// the table lookup, so the call is refused first. The rows that end in
+    /// `Ok(())` give the answer of these checks, not a measured one.
     #[test]
     fn a_call_is_refused_in_written_order_ahead_of_the_operands_of_its_predicate() {
         let list = [AttributeValue::L(vec![AttributeValue::N("1".to_owned())])];
@@ -380,7 +382,8 @@ mod tests {
             ("size(1) = 1 AND b < true", &[][..], Err(SIZE)),
             ("begins_with(1, s) AND s < [1]", &[][..], Err(BEGINS_WITH)),
             ("begins_with(z, 1) AND b < true", &[][..], Err(BEGINS_WITH)),
-            // Not measured: an operand type written before the call.
+            // An operand type written before the call comes first (measured
+            // 2026-12-18).
             (
                 "b < true AND begins_with(z, 1)",
                 &[][..],
