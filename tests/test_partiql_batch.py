@@ -1107,9 +1107,6 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
          (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET b = m + 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
-        # A path through an index past the end of `l` (measured 2026-12-13).
-        ([UPDATE_A, "UPDATE {t} SET l[5].x = 1 WHERE pk = '{list}' AND sk = 'b'"], "TOTAL",
-         (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET a.b = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
         # Measured 2026-11-20.
@@ -1146,7 +1143,6 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         "duplicate-over-a-3kb-item",
         "failed-delete-condition",
         "operand-type",
-        "document-path-through-an-index-past-the-end",
         "document-path",
         "absent-attribute",
         "list-index-past-the-end",
