@@ -235,12 +235,12 @@ impl extenddb_auth::AuthProvider for AnyCaller {
     }
 }
 
-/// `ListTables` with `body` on `state`: the status and the error type.
-async fn answer(state: &Arc<AppState>, body: &[u8]) -> (StatusCode, String) {
+/// `operation` with `body` on `state`: the status and the error type.
+async fn answer(state: &Arc<AppState>, operation: &str, body: &[u8]) -> (StatusCode, String) {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-target",
-        HeaderValue::from_static("DynamoDB_20120810.ListTables"),
+        HeaderValue::from_str(&format!("DynamoDB_20120810.{operation}")).unwrap(),
     );
     let response = crate::handler::handle_request(
         State(state.clone()),
@@ -268,24 +268,56 @@ async fn the_raw_value_key_is_refused_before_and_after_authentication() {
     // the answer of the caller's authentication, and so does a body the parse
     // refuses only from `serde_json` 1.0.157, as DynamoDB answers. A known
     // caller gets the parse's refusal of such a body, where DynamoDB reads the
-    // key as an ordinary member (#2076).
+    // key as an ordinary member (#2076). The PutItem rows hold the raw values
+    // in an item attribute. The last one nests 100 of them, each text 60
+    // `{"L":[` wrappers around the next: `serde_json` 1.0.150 overflows the
+    // stack on it, and so does any reader that reads each raw value text with
+    // a new deserializer from inside the read of the text that holds it.
     let refused = format!(r#"{{{RAW}:"x"}}"#);
     let accepted = format!(r#"{{{RAW}:"[1]"}}"#);
     let whitespace = format!(r#"{{{RAW}:" [1]"}}"#);
     let nested = format!(r#"{{{RAW}:"{{{RAW_IN_STRING}:\"[1]\"}}"}}"#);
+    let put_whitespace =
+        format!(r#"{{"TableName":"t","Item":{{"pk":{{{RAW}:" {{\"S\":\"k\"}}"}}}}}}"#);
+    let put_nested = put_item_of_raw_values(2);
+    let put_deep = put_item_of_raw_values(100);
     let unknown = server_with(Arc::new(NoCaller)).await;
     let known = server_with(Arc::new(AnyCaller)).await;
-    for (state, body, expected) in [
-        (&unknown, &refused, "SerializationException"),
-        (&known, &refused, "SerializationException"),
-        (&unknown, &accepted, "MissingAuthenticationTokenException"),
-        (&unknown, &whitespace, "MissingAuthenticationTokenException"),
-        (&known, &whitespace, "SerializationException"),
-        (&unknown, &nested, "MissingAuthenticationTokenException"),
-        (&known, &nested, "SerializationException"),
+    let (no_token, serialization) = (
+        "MissingAuthenticationTokenException",
+        "SerializationException",
+    );
+    for (state, operation, body, expected) in [
+        (&unknown, "ListTables", &refused, serialization),
+        (&known, "ListTables", &refused, serialization),
+        (&unknown, "ListTables", &accepted, no_token),
+        (&unknown, "ListTables", &whitespace, no_token),
+        (&known, "ListTables", &whitespace, serialization),
+        (&unknown, "ListTables", &nested, no_token),
+        (&known, "ListTables", &nested, serialization),
+        (&unknown, "PutItem", &put_whitespace, no_token),
+        (&known, "PutItem", &put_whitespace, serialization),
+        (&unknown, "PutItem", &put_nested, no_token),
+        (&known, "PutItem", &put_nested, serialization),
+        (&known, "PutItem", &put_deep, serialization),
     ] {
-        let (status, error) = answer(state, body.as_bytes()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(error, expected, "{body}");
+        let (status, error) = answer(state, operation, body.as_bytes()).await;
+        let shown = &body[..body.len().min(200)];
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{operation} {shown}");
+        assert_eq!(error, expected, "{operation} {shown}");
     }
+}
+
+/// A PutItem whose attribute `pk` is `levels` raw values, each text 60
+/// `{"L":[` wrappers around the next. Quotes and backslashes are written as
+/// `\u0022` and `\u005c`, so the body grows with the square of `levels`
+/// (`raw_wrapped` doubles it at each level).
+fn put_item_of_raw_values(levels: usize) -> String {
+    let mut value = String::from(r#"{"S":"x"}"#);
+    for _ in 0..levels {
+        let text = format!("{}{value}{}", r#"{"L":["#.repeat(60), "]}".repeat(60));
+        let text = text.replace('\\', r"\u005c").replace('"', r"\u0022");
+        value = format!(r#"{{{RAW}:"{text}"}}"#);
+    }
+    format!(r#"{{"TableName":"t","Item":{{"pk":{value}}}}}"#)
 }
