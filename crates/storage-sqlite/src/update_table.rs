@@ -58,8 +58,8 @@ async fn refuse_while_building(
 /// and a vector index could end up sharing a name on the same table, and with it
 /// a single index ARN.
 ///
-/// The error wording is the existing duplicate-index message. The service's own
-/// wording for the cross-family case is not measured, so it is not claimed here.
+/// The service answers a name that another family holds with the text it gives
+/// a name that the same family holds (measured 2026-12-18).
 async fn ensure_index_name_free(
     conn: &mut sqlx::SqliteConnection,
     table_id: &str,

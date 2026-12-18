@@ -574,9 +574,14 @@ fn update_table_err_to_dynamo(
         // The service words a DELETING table differently from the other
         // non-ACTIVE statuses (measured 2026-10-24).
         StorageError::TableBeingDeleted(name) => crate::create_table::table_being_deleted(&name),
-        StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: Index already exists: {name}"
-        )),
+        // The service gives a global secondary index `Create` of a name that
+        // an ACTIVE index holds the text of a vector index `Create` of one,
+        // whichever index family holds the name (measured 2026-12-18). A name
+        // that an index still CREATING holds gets `ResourceInUseException`
+        // from the service (#2378), which this arm cannot tell apart.
+        StorageError::IndexAlreadyExists(_) => DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_INDEX_ALREADY_EXISTS.to_owned(),
+        ),
         StorageError::IndexNotFound(name) => DynamoDbError::ResourceNotFoundException(format!(
             "Requested resource not found: Index {name} for table {table_name}"
         )),
