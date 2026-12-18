@@ -188,6 +188,10 @@ impl PostgresCatalogStore {
         // `serve` opens this row with sqlx's parser, and `migrate` and
         // `verify` with the parser that the command runs first. The two
         // grammars differ, so a string must pass both.
+        crate::unread_parameters::warn_once(
+            connection_string,
+            crate::unread_parameters::STORED_DATA,
+        );
         connection_string.parse::<PgConnectOptions>().map_err(|e| {
             OpError::Validation(format!(
                 "the data database connection string is not a PostgreSQL connection \

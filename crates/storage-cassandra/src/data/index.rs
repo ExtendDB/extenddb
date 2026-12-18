@@ -366,6 +366,108 @@ pub(crate) async fn enqueue_async_indexes(
     system_default_delay: u64,
     index_stamp: i64,
 ) -> Result<usize, StorageError> {
+    queue_async_indexes(
+        Some((session, true)),
+        batch,
+        account_keyspace,
+        key_info,
+        indexes,
+        old_item,
+        new_item,
+        system_default_delay,
+        index_stamp,
+    )
+    .await
+}
+
+/// How a delete's effects read the GSI queue's `last_ready_at`.
+#[derive(Clone, Copy)]
+pub(crate) enum QueueRead {
+    /// Not at all: rows of the same size, to size the batches before any
+    /// write (`size_async_indexes`).
+    Size,
+    /// After the delete changed the item (`enqueue_async_indexes`).
+    AfterItemWrite,
+    /// After the delete's only write, its hold or TTL claim
+    /// (`enqueue_async_indexes_held`).
+    AfterHold,
+}
+
+/// [`enqueue_async_indexes`] for a delete whose only write so far is its
+/// hold or its TTL claim: a failed read of `last_ready_at` keeps its own
+/// class, since the item has not changed and the delete releases the hold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enqueue_async_indexes_held(
+    session: &std::sync::Arc<crate::cassandra_util::CassandraSession>,
+    batch: &mut BatchQueryBuilder,
+    account_keyspace: &str,
+    key_info: &extenddb_core::types::TableKeyInfo,
+    indexes: &[IndexMeta],
+    old_item: Option<&extenddb_core::types::Item>,
+    new_item: Option<&extenddb_core::types::Item>,
+    system_default_delay: u64,
+    index_stamp: i64,
+) -> Result<usize, StorageError> {
+    queue_async_indexes(
+        Some((session, false)),
+        batch,
+        account_keyspace,
+        key_info,
+        indexes,
+        old_item,
+        new_item,
+        system_default_delay,
+        index_stamp,
+    )
+    .await
+}
+
+/// [`enqueue_async_indexes`] without its read of `last_ready_at`, which it
+/// takes as 0: rows of the same size, for a caller that sizes its batches
+/// before it writes and builds the rows it runs after its write.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn size_async_indexes(
+    batch: &mut BatchQueryBuilder,
+    account_keyspace: &str,
+    key_info: &extenddb_core::types::TableKeyInfo,
+    indexes: &[IndexMeta],
+    old_item: Option<&extenddb_core::types::Item>,
+    new_item: Option<&extenddb_core::types::Item>,
+    system_default_delay: u64,
+    index_stamp: i64,
+) -> Result<usize, StorageError> {
+    queue_async_indexes(
+        None,
+        batch,
+        account_keyspace,
+        key_info,
+        indexes,
+        old_item,
+        new_item,
+        system_default_delay,
+        index_stamp,
+    )
+    .await
+}
+
+/// The queue rows of [`enqueue_async_indexes`], reading `last_ready_at`
+/// through the session when given, and answering a failed read as an error
+/// after a write (`cassandra_util::written`) when its flag is set.
+#[allow(clippy::too_many_arguments)]
+async fn queue_async_indexes(
+    session: Option<(
+        &std::sync::Arc<crate::cassandra_util::CassandraSession>,
+        bool,
+    )>,
+    batch: &mut BatchQueryBuilder,
+    account_keyspace: &str,
+    key_info: &extenddb_core::types::TableKeyInfo,
+    indexes: &[IndexMeta],
+    old_item: Option<&extenddb_core::types::Item>,
+    new_item: Option<&extenddb_core::types::Item>,
+    system_default_delay: u64,
+    index_stamp: i64,
+) -> Result<usize, StorageError> {
     use crate::gsi_queue::{GsiApplyContext, GsiIndexDef, jitter_delay_ms, partition_for};
     use extenddb_storage::util::composite_pk_to_text;
 
@@ -409,7 +511,7 @@ pub(crate) async fn enqueue_async_indexes(
         };
 
         // Read last_ready_at for this partition (O(1) static column lookup).
-        let last_ready_at = {
+        let last_ready_at = if let Some((session, item_written)) = session {
             use cdrs_tokio::query_values;
             use cdrs_tokio::types::IntoRustByName as _;
             let cql = format!(
@@ -426,12 +528,27 @@ pub(crate) async fn enqueue_async_indexes(
             .and_then(|rows| {
                 crate::test_hooks::read_after_write_error(account_keyspace).map_or(Ok(rows), Err)
             })
-            // An unclaimed write commits its base row before this read.
-            .map_err(crate::cassandra_util::written)?;
+            // An unclaimed write and a delete within the batch budget commit
+            // their base row through a lightweight transaction before this
+            // read, so a failed read answers as an error after a write (#1702).
+            // A claimed write reads after its TTL claim and before its batch,
+            // so it also answers so, although the item has not changed. A delete
+            // whose only write is its hold or its TTL claim reads through
+            // `enqueue_async_indexes_held` and keeps the read's class, and a
+            // delete sizes its rows before any write with `size_async_indexes`.
+            .map_err(|error| {
+                if item_written {
+                    crate::cassandra_util::written(error)
+                } else {
+                    error
+                }
+            })?;
             rows.into_iter()
                 .next()
                 .and_then(|row| row.get_by_name("last_ready_at").ok().flatten())
                 .unwrap_or(0)
+        } else {
+            0
         };
 
         let now_ms = crate::cassandra_util::now_millis();

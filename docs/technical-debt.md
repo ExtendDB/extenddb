@@ -88,7 +88,7 @@ See `docs/dynamodb-limits.md` for the full catalog. The following are the highes
 
 | # | Limit | DynamoDB Value | Priority | Origin |
 |---|-------|---------------|----------|--------|
-| L-2 | Expression aggregate size (attribute names/values, 2 MB total) | 2 MB | Low | P42 |
+| L-2 | Expression attribute names counted with the values (2 MB total; the values alone are enforced) | 2 MB | Low | P42 |
 | L-3 | Batch/transaction aggregate request size | 4–16 MB | Low | P42 |
 | L-5 | Shard iterator lifetime | 15 minutes | Medium | P42 |
 | L-6 | Tag count per resource | 50 | Low | P42 |

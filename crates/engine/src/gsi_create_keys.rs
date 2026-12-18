@@ -64,14 +64,19 @@ impl<'a> DefinedNames<'a> {
         }
     }
 
-    fn names(&mut self) -> &HashSet<&'a str> {
+    /// The set of names. The first call refuses a name defined twice, so the
+    /// request's definitions are checked for it once.
+    fn names(&mut self) -> Result<&HashSet<&'a str>, DynamoDbError> {
         let definitions = self.definitions.unwrap_or_default();
-        self.names.get_or_insert_with(|| {
+        if self.names.is_none() {
+            extenddb_core::validation::validate_unique_attribute_definitions(definitions)?;
+        }
+        Ok(self.names.get_or_insert_with(|| {
             definitions
                 .iter()
                 .map(|ad| ad.attribute_name.as_str())
                 .collect()
-        })
+        }))
     }
 }
 
@@ -95,9 +100,10 @@ pub(crate) fn refuse_empty_key_schema(create: &CreateGsiAction) -> Result<(), Dy
 /// [`MAX_INDEX_KEY_SCHEMA_ELEMENTS`] when the request carries definitions, or
 /// keyed on an attribute the request does not define. The undefined key
 /// sentence depends on the shape of `AttributeDefinitions` (measured
-/// 2026-10-25 and 2026-11-25): absent names the index; fewer definitions than
-/// the index has keys has its own sentence; otherwise the sentence lists every
-/// key of the index and every definition.
+/// 2026-10-25, 2026-10-26 and 2026-11-25): absent names the index; then come
+/// the four rules of core's `key_definitions.rs`, in its order: the
+/// definition count, the HASH and RANGE names, a name defined twice, then a
+/// key with no definition.
 ///
 /// # Errors
 ///
@@ -121,23 +127,24 @@ pub(crate) fn validate_create_key_schema(
             extenddb_core::validation::format_key_schema_value(&create.key_schema)
         )));
     }
-    // A repeated name answers before the definitions are read. An absent
-    // member answers first (measured by a reviewer on 2026-12-08). A key schema
-    // over the length limit (above) also answers first; #1801 measured that
-    // limit with distinct names only, so its order against a repeat is not
-    // measured. The core function picks between the count sentence and the
-    // repeated-name one.
-    if extenddb_core::validation::repeats_a_key_attribute(&create.key_schema) {
-        extenddb_core::validation::validate_distinct_key_attributes_defined(
-            &create.key_schema,
-            definitions.len(),
-        )?;
-    } else if definitions.len() < create.key_schema.len() {
-        return Err(DynamoDbError::ValidationException(
-            "Invalid KeySchema: Some index key attribute have no definition".to_owned(),
-        ));
-    }
-    let names = defined.names();
+    // A repeated name answers after the definition count and before the
+    // check that each key attribute is defined, so a repeat with too few
+    // definitions gets the count sentence. The repeat answers before the
+    // definitions' names are read. An absent `AttributeDefinitions` answers
+    // first. A reviewer measured the count order and the absent member on
+    // 2026-12-08, and the order against an undefined key was measured on
+    // 2026-11-25 (the rows of #1509). A key schema over the length limit
+    // (above) also answers first. #1801 measured that limit with distinct
+    // names only. Its order against a repeat was measured on DynamoDB in
+    // us-east-1 on 2026-12-10, twice each, on a table name that does not
+    // exist: a `Create` of `[g HASH, g HASH]` before a 9-element `Create`
+    // answers the repeated-name sentence. With the 9-element `Create` first,
+    // and with one 9-element `Create` that names `a0000000` twice, the
+    // service answers the length sentence, as this function does.
+    extenddb_core::validation::validate_definition_count(&create.key_schema, definitions)?;
+    extenddb_core::validation::validate_distinct_key_attributes(&create.key_schema)?;
+    extenddb_core::validation::validate_hash_and_range_differ(&create.key_schema)?;
+    let names = defined.names()?;
     if create
         .key_schema
         .iter()
@@ -145,21 +152,10 @@ pub(crate) fn validate_create_key_schema(
     {
         return Ok(());
     }
-    Err(DynamoDbError::ValidationException(format!(
-        "One or more parameter values were invalid: Some index key attributes are not \
-         defined in AttributeDefinitions. Keys: [{}], AttributeDefinitions: [{}]",
-        create
-            .key_schema
-            .iter()
-            .map(|ks| ks.attribute_name.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-        definitions
-            .iter()
-            .map(|ad| ad.attribute_name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    )))
+    Err(extenddb_core::validation::keys_not_defined(
+        &create.key_schema,
+        definitions,
+    ))
 }
 
 #[cfg(test)]

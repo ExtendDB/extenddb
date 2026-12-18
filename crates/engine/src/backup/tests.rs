@@ -31,8 +31,8 @@ use extenddb_storage::backup_definition::{BACKUP_DEFINITION_VERSION, BackupTable
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{
     BackupCatalog, BackupRestoreSource, BoxedFuture, BulkLoadFile, DataEngine, Finished, JobPermit,
-    LegacyBackupReader, MetadataEngine, RestoreEngine, RestoreRequest, SnapshotEngine, TableEngine,
-    TableSnapshot,
+    LegacyBackupReader, MetadataEngine, ReadOptions, RestoreEngine, RestoreRequest, SnapshotEngine,
+    TableEngine, TableSnapshot,
 };
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -60,7 +60,7 @@ fn source_arn() -> String {
 // --- double -----------------------------------------------------------------
 
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     /// Cancelled by `list_dead_restore_jobs`: a token that fires in the
     /// middle of a cycle, after its store check.
     cancel_on_list_dead: Mutex<Option<extenddb_storage::CancellationToken>>,
@@ -125,7 +125,7 @@ struct Fake {
     bounds_seen: Mutex<Vec<TimeBounds>>,
     /// The account's tables, by name, as `describe_table` reports them; a
     /// name absent is `TableNotFound`.
-    tables: Mutex<HashMap<String, TableDescription>>,
+    pub(crate) tables: Mutex<HashMap<String, TableDescription>>,
     /// The names `describe_table` was asked for.
     table_reads: Mutex<Vec<String>>,
     /// What `catalog_id` answers; `catalog-1` unless a test changes it.
@@ -479,6 +479,58 @@ struct Fake {
     /// When set, the next `holder_status` fails with it (a catalog read
     /// that failed), reading nothing.
     holder_status_error: Mutex<Option<String>>,
+    /// The tables `table_key_info` answers, by name; a name absent, or one
+    /// under another account, is `TableNotFound`.
+    pub(crate) key_infos: Mutex<HashMap<String, TableKeyInfo>>,
+    /// The indexes `index_info` and `index_info_by_table_id` answer, by name;
+    /// a name absent is `IndexNotFound`.
+    pub(crate) indexes: Mutex<Vec<IndexInfo>>,
+    /// Every `get_item`, `query` and `scan` received, with its read options.
+    pub(crate) reads: Mutex<Vec<ReadCall>>,
+    /// The pages `query` and `scan` answer, in order; once they are used up,
+    /// an empty last page.
+    pub(crate) read_pages: Mutex<std::collections::VecDeque<(Vec<Item>, Option<Item>)>>,
+    /// When set, the next `update_item` fails with it instead of being
+    /// unused.
+    pub(crate) update_error: Mutex<Option<StorageError>>,
+}
+
+/// One read that reached the `Fake`: the operation, the table, the index
+/// and the [`ReadOptions`] it carried.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadCall {
+    pub(crate) op: &'static str,
+    pub(crate) table: String,
+    pub(crate) index_name: Option<String>,
+    pub(crate) opts: ReadOptions,
+}
+
+impl Fake {
+    fn record_read(
+        &self,
+        op: &'static str,
+        key_info: &TableKeyInfo,
+        index_name: Option<&str>,
+        opts: ReadOptions,
+    ) {
+        self.reads.lock().unwrap().push(ReadCall {
+            op,
+            table: key_info.table_name.clone(),
+            index_name: index_name.map(str::to_owned),
+            opts,
+        });
+    }
+
+    /// Every read received so far, in order.
+    pub(crate) fn reads(&self) -> Vec<ReadCall> {
+        self.reads.lock().unwrap().clone()
+    }
+
+    /// The next page of `read_pages`, or an empty last page.
+    fn next_read_page(&self) -> BoxedFuture<'static, extenddb_storage::QueryResult> {
+        let page = self.read_pages.lock().unwrap().pop_front();
+        Box::pin(async move { Ok(page.unwrap_or_default()) })
+    }
 }
 
 /// One in-catalog backup the `Fake`'s `items` opens.
@@ -3376,12 +3428,15 @@ impl DataEngine for Fake {
         unused()
     }
 
+    /// Records the read and finds no item.
     fn get_item(
         &self,
-        _: &TableKeyInfo,
+        key_info: &TableKeyInfo,
         _: &Item,
+        opts: ReadOptions,
     ) -> BoxedFuture<'_, Result<Option<Item>, StorageError>> {
-        unused()
+        self.record_read("GetItem", key_info, None, opts);
+        Box::pin(async { Ok(None) })
     }
 
     fn delete_item(
@@ -3396,6 +3451,7 @@ impl DataEngine for Fake {
         unused()
     }
 
+    /// Fails with `update_error` when one is set.
     fn update_item(
         &self,
         _: &TableKeyInfo,
@@ -3407,32 +3463,41 @@ impl DataEngine for Fake {
         _: &extenddb_core::expression::ExpressionMaps,
         _: Option<&extenddb_storage::StreamCapture>,
     ) -> BoxedFuture<'_, extenddb_storage::ItemPairResult> {
-        unused()
+        match self.update_error.lock().unwrap().take() {
+            Some(e) => Box::pin(async move { Err(e) }),
+            None => unused(),
+        }
     }
 
+    /// Records the read and answers the next of `read_pages`.
     fn query(
         &self,
-        _: &TableKeyInfo,
+        key_info: &TableKeyInfo,
         _: &extenddb_core::expression::KeyCondition,
         _: &extenddb_core::expression::ExpressionMaps,
         _: bool,
         _: Option<i64>,
         _: Option<&Item>,
-        _: Option<&str>,
+        index_name: Option<&str>,
+        opts: ReadOptions,
     ) -> BoxedFuture<'_, extenddb_storage::QueryResult> {
-        unused()
+        self.record_read("Query", key_info, index_name, opts);
+        self.next_read_page()
     }
 
+    /// Records the read and answers the next of `read_pages`.
     fn scan(
         &self,
-        _: &TableKeyInfo,
+        key_info: &TableKeyInfo,
         _: Option<i64>,
         _: Option<&Item>,
         _: Option<i64>,
         _: Option<i64>,
-        _: Option<&str>,
+        index_name: Option<&str>,
+        opts: ReadOptions,
     ) -> BoxedFuture<'_, extenddb_storage::QueryResult> {
-        unused()
+        self.record_read("Scan", key_info, index_name, opts);
+        self.next_read_page()
     }
 
     fn scan_key_in_segment(
@@ -3683,28 +3748,144 @@ impl TableEngine for Fake {
         unused()
     }
 
+    /// The account's table of that name in `key_infos`, or `TableNotFound`.
     fn table_key_info(
         &self,
-        _account_id: &str,
-        _table_name: &str,
+        account_id: &str,
+        table_name: &str,
     ) -> BoxedFuture<'_, Result<TableKeyInfo, StorageError>> {
-        unused()
+        let found = self
+            .key_infos
+            .lock()
+            .unwrap()
+            .get(table_name)
+            .filter(|info| info.account_id == account_id)
+            .cloned()
+            .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()));
+        Box::pin(async move { found })
     }
 
     fn index_info(
         &self,
         _account_id: &str,
         _table_name: &str,
-        _index_name: &str,
+        index_name: &str,
     ) -> BoxedFuture<'_, Result<IndexInfo, StorageError>> {
-        unused()
+        self.index_info_by_table_id("", index_name)
     }
 
+    /// The index of that name in `indexes`, or `IndexNotFound`.
     fn index_info_by_table_id(
         &self,
         _table_id: &str,
-        _index_name: &str,
+        index_name: &str,
     ) -> BoxedFuture<'_, Result<IndexInfo, StorageError>> {
+        let found = self
+            .indexes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|idx| idx.index_name == index_name)
+            .cloned()
+            .ok_or_else(|| StorageError::IndexNotFound(index_name.to_owned()));
+        Box::pin(async move { found })
+    }
+}
+
+/// Unreached by the handlers the doubles run; every method is unused.
+impl extenddb_storage::StreamEngine for Fake {
+    fn write_stream_record(
+        &self,
+        _account_id: &str,
+        _record: &extenddb_core::types::StreamRecord,
+        _shard_id: &str,
+        _table_name: &str,
+    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+        unused()
+    }
+
+    fn get_stream_records(
+        &self,
+        _account_id: &str,
+        _stream_arn: &str,
+        _shard_id: &str,
+        _after_sequence: Option<&str>,
+        _limit: i64,
+    ) -> BoxedFuture<'_, extenddb_storage::StreamRecordsResult> {
+        unused()
+    }
+
+    fn describe_stream(
+        &self,
+        _account_id: &str,
+        _input: &extenddb_core::types::DescribeStreamInput,
+    ) -> BoxedFuture<'_, Result<extenddb_core::types::StreamDescription, StorageError>> {
+        unused()
+    }
+
+    fn list_streams(
+        &self,
+        _account_id: &str,
+        _table_name: Option<&str>,
+        _limit: i64,
+        _exclusive_start_stream_arn: Option<&str>,
+    ) -> BoxedFuture<'_, extenddb_storage::StreamListResult> {
+        unused()
+    }
+
+    fn cleanup_expired_stream_records(
+        &self,
+        _retention_hours: i64,
+    ) -> BoxedFuture<'_, Result<u64, StorageError>> {
+        unused()
+    }
+
+    fn assign_shard(
+        &self,
+        _account_id: &str,
+        _table_name: &str,
+        _partition_key: &str,
+    ) -> BoxedFuture<'_, Result<String, StorageError>> {
+        unused()
+    }
+
+    fn next_sequence_number(
+        &self,
+        _shard_id: &str,
+    ) -> BoxedFuture<'_, Result<String, StorageError>> {
+        unused()
+    }
+
+    fn validate_shard(
+        &self,
+        _account_id: &str,
+        _stream_arn: &str,
+        _shard_id: &str,
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
+        unused()
+    }
+
+    fn latest_sequence_number(
+        &self,
+        _shard_id: &str,
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
+        unused()
+    }
+
+    fn first_sequence_number_at_or_after(
+        &self,
+        _shard_id: &str,
+        _at_ms: i64,
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
+        unused()
+    }
+}
+
+/// Unreached by the handlers the doubles run.
+impl extenddb_storage::WorkerStore for Fake {
+    fn process_control_plane_transitions(
+        &self,
+    ) -> BoxedFuture<'_, Result<Vec<(String, &'static str)>, StorageError>> {
         unused()
     }
 }
@@ -4464,6 +4645,35 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
             ),
             INVALID_ID,
         ),
+        // Whitespace before the ARN, and whitespace after it other than one
+        // line terminator (measured on 2026-11-21, the whitespace rows of
+        // tests/test_backup_restore_fidelity.py).
+        (format!(" {}", arn(ACCOUNT)), INVALID_ID),
+        (format!("\u{a0}{}", arn(ACCOUNT)), INVALID_ID),
+        (format!("{} ", arn(ACCOUNT)), NOT_VALID),
+        // Backup ids of one to three characters, counted as sent with their
+        // line terminator: one or two characters are "Invalid Backup ARN",
+        // and three that are not a backup id are "not valid". The ids " ",
+        // "\t", "\n\n", "  ", " \t" and "   " were measured on 2026-12-08,
+        // the others in December 2026.
+        (music_arn(ACCOUNT, " "), INVALID_ID),
+        (music_arn(ACCOUNT, "\t"), INVALID_ID),
+        (music_arn(ACCOUNT, "\u{c}"), INVALID_ID),
+        (music_arn(ACCOUNT, "\n\n"), INVALID_ID),
+        (music_arn(ACCOUNT, "\t\n"), INVALID_ID),
+        (music_arn(ACCOUNT, " \n"), INVALID_ID),
+        (music_arn(ACCOUNT, "\r\r"), INVALID_ID),
+        (music_arn(ACCOUNT, " \u{85}"), INVALID_ID),
+        (music_arn(ACCOUNT, "  "), INVALID_ID),
+        (music_arn(ACCOUNT, " \t"), INVALID_ID),
+        (music_arn(ACCOUNT, "1 "), INVALID_ID),
+        (music_arn(ACCOUNT, "a\t"), INVALID_ID),
+        (music_arn(ACCOUNT, "* "), INVALID_ID),
+        (music_arn(ACCOUNT, "   "), NOT_VALID),
+        (music_arn(ACCOUNT, "  \n"), NOT_VALID),
+        (music_arn(ACCOUNT, " \r\n"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{85}"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{2028}"), NOT_VALID),
     ];
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
     for (candidate, expected) in &cases {
@@ -4490,15 +4700,14 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
     assert!(fake.restores().is_empty());
 }
 
-/// Measured on DynamoDB: the service trims a trailing newline and resolves an ARN
-/// naming another region of the caller's account. The engine hands the
-/// backend the ARN it issued: trimmed, in its own region.
+/// Measured on DynamoDB: the service strips one trailing line terminator and
+/// resolves an ARN naming another region of the caller's account. The engine
+/// hands the backend the ARN it issued: stripped, in its own region.
 #[tokio::test]
-async fn whitespace_is_trimmed_and_another_region_resolves() {
+async fn a_trailing_line_terminator_is_stripped_and_another_region_resolves() {
     let ours = arn(ACCOUNT);
     for candidate in [
         format!("{ours}\n"),
-        format!("  {ours}\t\r\n"),
         format!("arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc"),
         format!(
             "arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc\n"
@@ -4547,7 +4756,7 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
     assert_eq!(spellings.as_written.as_deref(), Some(stored.as_str()));
     // The server's own spelling has no second spelling to try.
     assert_eq!(own(&ours).as_written, None);
-    assert_eq!(own(&format!(" {ours}\n")).as_written, None, "trimmed first");
+    assert_eq!(own(&format!("{ours}\n")).as_written, None, "stripped first");
 
     let stored_source = || {
         let mut src = source(Some(definition("PROVISIONED")));
@@ -4823,6 +5032,35 @@ fn provisioned_override_with_throughput_is_accepted() {
     validate_override_shape(&overrides).unwrap();
     assert_eq!(overrides.billing_mode, Some(BillingMode::Provisioned));
     assert_eq!(overrides.provisioned_throughput, Some(throughput(5, 5)));
+}
+
+/// A restore of a backup that exists reads an override figure with the
+/// capacity reader on both paths, so `5.5` restores at 5. DynamoDB's answer
+/// to `5.5` here is not measured. An override figure
+/// past the table bound gets the CreateTable bound text. DynamoDB answers
+/// `LimitExceededException` for such a `WriteCapacityUnits` (#2175).
+#[tokio::test]
+async fn a_throughput_override_past_the_table_bound_is_refused_on_both_paths() {
+    for (write, answer) in [
+        (json!(1_000_000_000_000_i64), Ok(1_000_000_000_000)),
+        (json!(5.5), Ok(5)),
+        (
+            json!(1_000_000_000_001_i64),
+            Err("Given value 1000000000001 for WriteCapacityUnits is out of bounds"),
+        ),
+    ] {
+        let body = json!({
+            "ProvisionedThroughputOverride": { "ReadCapacityUnits": 1, "WriteCapacityUnits": write },
+        });
+        let restored = restored_input(source(Some(definition("PROVISIONED"))), body).await;
+        match answer {
+            Ok(write) => assert_eq!(
+                restored.unwrap().provisioned_throughput,
+                Some(throughput(1, write))
+            ),
+            Err(text) => assert_eq!(validation_message(restored.unwrap_err()), text),
+        }
+    }
 }
 
 #[test]
@@ -6198,6 +6436,56 @@ async fn a_table_create_table_accepted_restores() {
             "{recorded:?}"
         );
     }
+}
+
+/// An on-demand table with key pk and a GSI on gpk, with the given recorded
+/// definitions and GSI key schema.
+fn source_with_gsi_keys(
+    attribute_definitions: Vec<AttributeDefinition>,
+    gsi_keys: Vec<KeySchemaElement>,
+) -> BackupRestoreSource {
+    let mut src = source(Some(definition("PAY_PER_REQUEST")));
+    src.key_schema = vec![key("pk", KeyType::Hash)];
+    src.attribute_definitions = attribute_definitions;
+    let def = src.definition.as_mut().unwrap();
+    def.local_secondary_indexes = Vec::new();
+    def.global_secondary_indexes[0].key_schema = gsi_keys;
+    src
+}
+
+/// Earlier releases accepted a name defined twice in `AttributeDefinitions` at
+/// `CreateTable` and stored both definitions. A backup of such a table restores
+/// on both paths and keeps the recorded definitions.
+#[tokio::test]
+async fn a_backup_that_records_a_name_defined_twice_restores() {
+    let numeric = AttributeDefinition {
+        attribute_name: "gpk".to_owned(),
+        attribute_type: ScalarAttributeType::N,
+    };
+    let defs = vec![attr("pk"), numeric, attr("gpk")];
+    let src = source_with_gsi_keys(defs.clone(), vec![key("gpk", KeyType::Hash)]);
+    let input = restored_input(src, json!({})).await.unwrap();
+    assert_eq!(input.attribute_definitions, defs);
+}
+
+/// Earlier releases accepted a GSI key schema with more keys than there are
+/// definitions when the keys repeat a name. A backup of such a table restores
+/// on both paths and keeps the recorded definitions and keys.
+#[tokio::test]
+async fn a_backup_that_records_more_index_keys_than_definitions_restores() {
+    let defs = vec![attr("pk"), attr("gpk")];
+    let gsi_keys = vec![
+        key("gpk", KeyType::Hash),
+        key("gpk", KeyType::Hash),
+        key("gpk", KeyType::Range),
+    ];
+    let src = source_with_gsi_keys(defs.clone(), gsi_keys.clone());
+    let input = restored_input(src, json!({})).await.unwrap();
+    assert_eq!(input.attribute_definitions, defs);
+    assert_eq!(
+        input.global_secondary_indexes.unwrap()[0].key_schema,
+        gsi_keys
+    );
 }
 
 #[tokio::test]

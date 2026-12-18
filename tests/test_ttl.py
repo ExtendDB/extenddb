@@ -383,6 +383,74 @@ class TestTtlExpiry:
         pytest.fail("TTL worker did not delete the item within 90 seconds")
 
     @pytest.mark.slow
+    @pytest.mark.parametrize(
+        "ahead", ["1000000000.5", "10000000000", "-1700000000"]
+    )
+    def test_expired_item_behind_values_that_sort_ahead_is_deleted(
+        self, dynamodb_client, ttl_table, ahead
+    ):
+        """An expired item is deleted whatever the other items hold.
+
+        Each of 250 items holds a TTL value whose text sorts ahead of the
+        expired one and which is not an expiry time: a fraction more than
+        five years past, an 11-digit future epoch, or a negative number.
+        DynamoDB deletes the expired item and keeps the 250 (measured
+        2026-12-12, two tables, each holding all three kinds), 28 to 30
+        minutes after TTL is enabled, which is past this test's window.
+        """
+        if _is_real_dynamodb():
+            pytest.skip(
+                "DynamoDB deletes the item 28 to 30 minutes after TTL is "
+                "enabled (measured 2026-12-12), past the 90-second window"
+            )
+        if configured_backend() == "postgres" and "." in ahead:
+            pytest.skip(
+                "PostgreSQL answers InternalServerError to a PutItem of a TTL "
+                "value with a fraction once the TTL index exists (#1948)"
+            )
+        if configured_backend() == "sqlite" and "." in ahead:
+            pytest.skip(
+                "SQLite expires 1000000000.5, an epoch more than five years "
+                "past, which DynamoDB keeps (#1914)"
+            )
+        dynamodb_client.update_time_to_live(
+            TableName=ttl_table,
+            TimeToLiveSpecification={"Enabled": True, "AttributeName": "expiry"},
+        )
+        wait_until_not_enabling(dynamodb_client, ttl_table)
+        for start in range(0, 250, 25):
+            resp = dynamodb_client.batch_write_item(
+                RequestItems={
+                    ttl_table: [
+                        {
+                            "PutRequest": {
+                                "Item": {
+                                    "pk": {"S": f"ahead-{i:03}"},
+                                    "expiry": {"N": ahead},
+                                }
+                            }
+                        }
+                        for i in range(start, start + 25)
+                    ]
+                }
+            )
+            assert not resp.get("UnprocessedItems")
+        key = {"pk": {"S": "expired"}}
+        dynamodb_client.put_item(
+            TableName=ttl_table,
+            Item={**key, "expiry": {"N": str(int(time.time()) - 3600)}},
+        )
+        deadline = time.monotonic() + 90
+        while "Item" in dynamodb_client.get_item(TableName=ttl_table, Key=key):
+            if time.monotonic() >= deadline:
+                pytest.fail("TTL worker did not delete the item within 90 seconds")
+            time.sleep(5)
+        resp = dynamodb_client.get_item(
+            TableName=ttl_table, Key={"pk": {"S": "ahead-000"}}
+        )
+        assert resp["Item"]["expiry"] == {"N": ahead}
+
+    @pytest.mark.slow
     # EXTENDDB_TEST_ENDPOINT is required — devtools/run-tests validates this.
     def test_ttl_expiry_generates_stream_record(self, dynamodb_client):
         """TTL item expiry generates a stream delete event (P24 item 13).

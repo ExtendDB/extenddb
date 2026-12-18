@@ -10,7 +10,9 @@ with the GSIs GsiOne and GsiTwo on gsiPk and gsiSk: each request twice, the
 same answer both times, and DescribeTable unchanged after each. The rows added
 on 2026-12-13 were measured the same way, the pay-per-request row on a
 PROVISIONED table of the same shape with 5 and 5 on the table and each GSI.
-The last row runs on ExtendDB only.
+The rows of a Create of GsiOne added on 2026-12-18 were measured the same
+way, the row with index throughput on the PROVISIONED table. The last row
+runs on ExtendDB only.
 """
 
 from __future__ import annotations
@@ -29,12 +31,13 @@ GSI_DEFINITIONS = [
 FIVE_AND_FIVE = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
 
 
-def _create(name: str) -> dict:
+def _create(name: str, **extra) -> dict:
     return {
         "Create": {
             "IndexName": name,
             "KeySchema": GSI_KEYS,
             "Projection": {"ProjectionType": "ALL"},
+            **extra,
         }
     }
 
@@ -46,6 +49,7 @@ ONE_INDEX_ACTION = (
     "simultaneously per table"
 )
 ONE_INDEX_ACTION_OTHERWISE = "#1742: ExtendDB answers the refused action, not the limit"
+INDEX_EXISTS = "Attempting to create an index which already exists"
 ONLY_OPERATION_OTHERWISE = (
     "#2119: ExtendDB answers the missing index, not the only-operation sentence"
 )
@@ -82,9 +86,28 @@ REFUSED_INDEX_ACTIONS = {
             "GlobalSecondaryIndexUpdates": [_create("GsiOne")],
         },
         "ValidationException",
-        "Attempting to create an index which already exists",
-        "#2113: ExtendDB answers 'One or more parameter values were invalid: "
-        "Index already exists: GsiOne'",
+        INDEX_EXISTS,
+        None,
+    ),
+    "create-of-an-existing-index": (
+        {
+            "AttributeDefinitions": GSI_DEFINITIONS,
+            "GlobalSecondaryIndexUpdates": [_create("GsiOne")],
+        },
+        "ValidationException",
+        INDEX_EXISTS,
+        None,
+    ),
+    "create-of-an-existing-index-with-throughput": (
+        {
+            "AttributeDefinitions": GSI_DEFINITIONS,
+            "GlobalSecondaryIndexUpdates": [
+                _create("GsiOne", ProvisionedThroughput=FIVE_AND_FIVE)
+            ],
+        },
+        "ValidationException",
+        INDEX_EXISTS,
+        None,
     ),
     "billing-mode": (
         {
@@ -182,9 +205,12 @@ REFUSED_INDEX_ACTIONS = {
     ),
 }
 ON_EXTENDDB = not _is_real_dynamodb()
-# The row sent to the PROVISIONED table. The other rows go to the
+# The rows sent to the PROVISIONED table. The other rows go to the
 # PAY_PER_REQUEST table.
-ON_THE_PROVISIONED_TABLE = {"pay-per-request-on-the-provisioned-table"}
+ON_THE_PROVISIONED_TABLE = {
+    "create-of-an-existing-index-with-throughput",
+    "pay-per-request-on-the-provisioned-table",
+}
 # The rows that send a Delete of an index the table has.
 DELETES_AN_EXISTING_INDEX = {"deletes-of-an-existing-and-a-missing-index"}
 EXTENDDB_ONLY = pytest.mark.skipif(

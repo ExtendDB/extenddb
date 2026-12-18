@@ -120,7 +120,7 @@ fn aliasing_is_rejected() {
 }
 
 #[test]
-fn limit_clause_is_an_unsupported_clause() {
+fn a_limit_is_an_unsupported_clause_only_after_a_select() {
     // The column is that of the token after LIMIT, with length 1.
     let sql = "SELECT * FROM \"t\" WHERE pk='a' LIMIT 2";
     let column = sql.find('2').unwrap() + 1;
@@ -128,6 +128,37 @@ fn limit_clause_is_an_unsupported_clause() {
         err(sql),
         format!("Unsupported clause: LIMIT at 1:{column}:1")
     );
+    // Measured 2026-11-23 in ExecuteStatement on a table that does not
+    // exist. With nothing after it, the LIMIT of a SELECT wants a term.
+    assert_eq!(
+        err("SELECT * FROM \"tbl\" WHERE pk = 'q' LIMIT"),
+        wf("Unexpected term")
+    );
+    // After any other statement a LIMIT is a token left over, in
+    // ExecuteStatement and BatchExecuteStatement, which parse with
+    // `parse_for_execute_statement`, and in ExecuteTransaction, which parses
+    // with `parse_for_request` (measured 2026-12-13 in all three,
+    // ExecuteTransaction with `Validation failed in TransactStatements[0]: `
+    // before the text).
+    let leftover = wf("Unexpected token after expression");
+    for sql in [
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' LIMIT 1",
+        "UPDATE \"tbl\" SET a = 1 LIMIT 1",
+        "UPDATE \"tbl\" REMOVE a WHERE pk = 'q' LIMIT 1",
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' RETURNING ALL NEW * LIMIT 1",
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' limit 1",
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' LIMIT 1;",
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' LIMIT",
+        "DELETE FROM \"tbl\" WHERE pk = 'q' LIMIT 1",
+        "INSERT INTO \"tbl\" VALUE {'pk': 'q'} LIMIT 1",
+        "INSERT INTO \"tbl\" VALUE {'pk': 'q'} LIMIT",
+        "EXISTS(SELECT * FROM \"tbl\" WHERE pk = 'q') LIMIT 1",
+    ] {
+        let got = parse_for_execute_statement(sql, &[]).unwrap_err().message;
+        assert_eq!(got, leftover, "{sql}");
+        let got = parse_for_request(sql, &[]).unwrap_err().message;
+        assert_eq!(got, leftover, "parse_for_request: {sql}");
+    }
 }
 
 #[test]
@@ -169,6 +200,37 @@ fn a_projected_call_keeps_the_first_refusal_and_parses_on() {
         s.projection_error.as_deref(),
         Some("Unexpected path component at 1:11:4")
     );
+}
+
+#[test]
+fn a_projected_call_on_a_quoted_name_counts_its_quotes() {
+    // Measured on 2026-11-23, each statement twice.
+    for (list, at) in [
+        ("\"size\"(a)", "1:8:6"),
+        ("\"sz\"(a)", "1:8:4"),
+        ("\"foo\"(a)", "1:8:5"),
+        ("\"size\" (a)", "1:8:6"),
+        ("pk, \"size\"(a)", "1:12:6"),
+        ("\"a\"\"b\"(x)", "1:8:6"),
+        ("\"caf\u{e9}\"(a)", "1:8:6"),
+        ("\"\u{1f600}\"(a)", "1:8:3"),
+        ("size(a)", "1:8:4"),
+        ("foo(a)", "1:8:3"),
+        // Measured on 2026-12-13, each statement twice: the length counts
+        // code points, so `e` and a combining acute accent count as two.
+        ("\"e\u{301}\"(a)", "1:8:4"),
+        ("\"\"(a)", "1:8:2"),
+    ] {
+        let sql = format!("SELECT {list} FROM \"t\" WHERE pk = 'q'");
+        let Statement::Select(s) = parse(&sql).unwrap() else {
+            panic!("expected select: {sql}");
+        };
+        assert_eq!(
+            s.projection_error.as_deref(),
+            Some(format!("Unexpected path component at {at}").as_str()),
+            "{sql}"
+        );
+    }
 }
 
 #[test]

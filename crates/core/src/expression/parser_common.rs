@@ -4,8 +4,8 @@
 //! Shared parsing utilities for condition and update expression parsers.
 
 use super::ast::PathElement;
+use super::syntax_error::token_text;
 use super::tokenizer::{Token, syntax_error};
-use super::update_parser::token_display_text;
 use crate::error::DynamoDbError;
 
 /// Parse a document path from a token stream.
@@ -112,7 +112,7 @@ fn leading_zero_error(digits: &str, next: Option<&Token>) -> DynamoDbError {
     }
     let (token, rest) = first(&digits[1..]);
     let after = if rest.is_empty() {
-        next.map(token_display_text).unwrap_or_default()
+        next.map(token_text).unwrap_or_default()
     } else {
         first(rest).0.to_owned()
     };

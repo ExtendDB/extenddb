@@ -4,8 +4,10 @@
 //! The update-expression rules of the semantic pass. See the module
 //! documentation in the parent module for the order the service checks them in.
 
+use super::super::ast::PathElement;
 use super::super::ast::{ArithOp, Expr, UpdateAction};
 use super::super::kind::ExpressionKind;
+use super::super::reserved_words::is_reserved;
 use super::super::resolver::{ExpressionMaps, attribute_type_code};
 use super::super::update_parser::{ParsedUpdate, repeated_section_err};
 use super::check_update_call_name;
@@ -19,7 +21,10 @@ use crate::types::AttributeValue;
 ///
 /// Messages carry the `Invalid UpdateExpression:` prefix. `list_index` is
 /// the first list index of the expression above 2147483647 (see
-/// `check_path_refs`).
+/// `check_path_refs`). With `enforce_reserved`, a bare reserved word in a
+/// path is one more fault of the walk, reported in written order (measured
+/// 2026-12-15: `SET a = foo(:n), out = :n` reports `foo`, `SET a = :u, out =
+/// :n` reports `:u`, `SET out = :n, a = foo(:n)` reports `out`).
 ///
 /// # Errors
 ///
@@ -29,23 +34,28 @@ pub fn validate_update_semantics(
     parsed: &ParsedUpdate,
     list_index: Option<&str>,
     maps: &ExpressionMaps,
+    enforce_reserved: bool,
 ) -> Result<(), DynamoDbError> {
-    let kind = ExpressionKind::Update;
+    let refs = Refs {
+        list_index,
+        maps,
+        enforce_reserved,
+    };
     let mut seen: Vec<&'static str> = Vec::new();
     for section in &parsed.sections {
         for action in &parsed.actions[section.actions.clone()] {
             match action {
                 UpdateAction::Set { path, value } => {
-                    check_path_refs(path, list_index, maps, kind)?;
-                    walk_set_value(value, list_index, maps, false)?;
+                    refs.path(path)?;
+                    walk_set_value(value, &refs, false)?;
                 }
-                UpdateAction::Remove { path } => check_path_refs(path, list_index, maps, kind)?,
+                UpdateAction::Remove { path } => refs.path(path)?,
                 UpdateAction::Add { path, value } => {
-                    check_path_refs(path, list_index, maps, kind)?;
+                    refs.path(path)?;
                     check_add_delete_value("ADD", value, maps)?;
                 }
                 UpdateAction::Delete { path, value } => {
-                    check_path_refs(path, list_index, maps, kind)?;
+                    refs.path(path)?;
                     check_add_delete_value("DELETE", value, maps)?;
                 }
             }
@@ -58,21 +68,49 @@ pub fn validate_update_semantics(
     super::super::resolver::validate_update_paths(&parsed.actions, maps)
 }
 
+/// What the walk checks a document path against.
+struct Refs<'a> {
+    list_index: Option<&'a str>,
+    maps: &'a ExpressionMaps,
+    enforce_reserved: bool,
+}
+
+impl Refs<'_> {
+    /// Check each element of `path` in written order: a reserved word, then
+    /// the `#name` and list index rules.
+    fn path(&self, path: &[PathElement]) -> Result<(), DynamoDbError> {
+        for element in path {
+            if self.enforce_reserved
+                && let PathElement::Attribute(name) = element
+                && is_reserved(name)
+            {
+                return Err(validation(
+                    ExpressionKind::Update,
+                    &format!("Attribute name is a reserved keyword; reserved keyword: {name}"),
+                ));
+            }
+            check_path_refs(
+                std::slice::from_ref(element),
+                self.list_index,
+                self.maps,
+                ExpressionKind::Update,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Walk a SET value. `nested` is true inside a function's operands or an
 /// arithmetic operand, where `list_append` is refused.
-fn walk_set_value(
-    expr: &Expr,
-    list_index: Option<&str>,
-    maps: &ExpressionMaps,
-    nested: bool,
-) -> Result<(), DynamoDbError> {
+fn walk_set_value(expr: &Expr, refs: &Refs<'_>, nested: bool) -> Result<(), DynamoDbError> {
     let kind = ExpressionKind::Update;
+    let maps = refs.maps;
     match expr {
-        Expr::Path(path) => check_path_refs(path, list_index, maps, kind),
+        Expr::Path(path) => refs.path(path),
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Arithmetic { left, op, right } => {
-            walk_set_value(left, list_index, maps, true)?;
-            walk_set_value(right, list_index, maps, true)?;
+            walk_set_value(left, refs, true)?;
+            walk_set_value(right, refs, true)?;
             let symbol = match op {
                 ArithOp::Add => "+",
                 ArithOp::Sub => "-",
@@ -89,7 +127,7 @@ fn walk_set_value(
         }
         Expr::Function { name, args } => {
             for arg in args {
-                walk_set_value(arg, list_index, maps, true)?;
+                walk_set_value(arg, refs, true)?;
             }
             if nested && name == "list_append" {
                 return Err(validation(
@@ -122,9 +160,8 @@ fn walk_set_value(
 }
 
 /// `ADD` takes a number or a set; `DELETE` takes a set. The service names
-/// the offending type in its own vocabulary and the same allowed set for
-/// both operators (measured: `DELETE s :n` reports `NUMBER`, `typeSet:
-/// ALLOWED_FOR_ADD_OPERAND`).
+/// the offending type in its own vocabulary and the allowed set of the
+/// operator (measured 2026-11-16).
 fn check_add_delete_value(
     operator: &str,
     value: &Expr,
@@ -152,7 +189,7 @@ fn check_add_delete_value(
     Err(validation(
         kind,
         &format!(
-            "Incorrect operand type for operator or function; operator: {operator}, operand type: {type_name}, typeSet: ALLOWED_FOR_ADD_OPERAND"
+            "Incorrect operand type for operator or function; operator: {operator}, operand type: {type_name}, typeSet: ALLOWED_FOR_{operator}_OPERAND"
         ),
     ))
 }
