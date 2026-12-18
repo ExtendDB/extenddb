@@ -322,6 +322,7 @@ mod tests {
     /// the table lookup, so the call is refused first. The rows that end in
     /// `Ok(())` give the answer of these checks, not a measured one.
     #[test]
+    #[allow(clippy::too_many_lines)] // one data table
     fn a_call_is_refused_in_written_order_ahead_of_the_operands_of_its_predicate() {
         let list = [AttributeValue::L(vec![AttributeValue::N("1".to_owned())])];
         for (condition, params, expected) in [
