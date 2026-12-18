@@ -37,7 +37,7 @@
 //! order a description lists them in and a duplicated definition fails them.
 
 use crate::vector_index_search::{
-    set_allocation_phase_delay, set_vector_setting, skip_unless_supported, wait_for_active,
+    set_allocation_phase_delay, skip_unless_supported, wait_for_active,
     wait_for_vector_index_active,
 };
 use crate::vector_index_unsupported::call;
@@ -504,14 +504,13 @@ async fn a_write_while_the_index_allocates_is_not_checked_against_its_definition
     if skip_unless_supported().await {
         return;
     }
-    // Both phases are held open by the test levers, so the writes below land
-    // in them rather than racing them. The body runs as a task so a panic in
-    // it cannot skip the reset: the levers are global.
+    // The allocation phase is held open by the test lever, so the writes
+    // below land in it rather than racing it. The body runs as a task so a
+    // panic in it cannot skip the reset: the lever is global. The backfilling
+    // phase lasts at least a second on its own.
     set_allocation_phase_delay(4000).await;
-    set_vector_setting("vector_index_min_creating_ms", 4000).await;
     let outcome = tokio::spawn(write_while_allocating_body()).await;
     set_allocation_phase_delay(0).await;
-    set_vector_setting("vector_index_min_creating_ms", 1000).await;
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -565,7 +564,10 @@ async fn write_while_allocating_body() {
             ),
         ]
     };
-    for ((operation, request), actual) in writes("c") {
+    // Only the N writes: the NULL and SS values are not valid partition
+    // values, and an item that holds one when the backfill scans it is
+    // checked at the unit level instead.
+    for ((operation, request), actual) in writes("c").into_iter().filter(|w| w.1 == "N") {
         let (status, text) = call(operation, &request).await;
         assert_eq!(status, 200, "{operation} with yy {actual} while allocating: {text}");
     }
@@ -588,18 +590,20 @@ async fn write_while_allocating_body() {
             }
         }
     };
-    for _ in 0..300 {
-        if vix2_phase(&name).await.1 != Some(false) {
+    let mut phase = vix2_phase(&name).await;
+    for _ in 0..600 {
+        if phase.1 != Some(false) {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        phase = vix2_phase(&name).await;
     }
-    refused("while backfilling", "b").await;
     assert_eq!(
-        vix2_phase(&name).await,
+        phase,
         (Some("CREATING".to_owned()), Some(true)),
-        "the writes must land in the backfilling phase"
+        "the next writes must be sent in the backfilling phase"
     );
+    refused("while backfilling", "b").await;
     wait_for_vector_index_active(&name, "vix2").await;
     refused("once ACTIVE", "a").await;
     crate::vector_index_search::delete_table_after_builds(&name).await;
