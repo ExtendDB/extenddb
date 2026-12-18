@@ -213,6 +213,24 @@ mod tests {
 
     use super::*;
 
+    /// The page shows the text of every variant but `Database`, whose text
+    /// is the driver's error (#2335).
+    #[test]
+    fn a_database_error_shows_no_driver_text() {
+        use extenddb_storage::management_store::OpError;
+        assert_eq!(
+            op_error_message(OpError::Database {
+                message: "Server 127.0.0.1:9042 error: table ks.t does not exist".to_owned(),
+                sqlstate: String::new(),
+            }),
+            "Database error"
+        );
+        assert_eq!(
+            op_error_message(OpError::Internal("Account not found".to_owned())),
+            "Account not found"
+        );
+    }
+
     #[test]
     fn a_passed_check_returns_the_session() {
         let Ok(session) = session_response(SessionCheck::Valid {
