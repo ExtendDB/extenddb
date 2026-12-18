@@ -125,8 +125,8 @@ pub const LIST_WITHOUT_OPERATOR: &str = "One or more parameter values were inval
 /// neither when it takes values. The service checks the two
 /// `AttributeValueList` cases in this place (measured 2026-12-16 on `PutItem`,
 /// `UpdateItem` and `DeleteItem`). Here a value in the list that the request
-/// parser refuses (`{}`, a value with two types, an empty set; #2339) and a
-/// number that does not parse (#2177) get their own refusal first.
+/// parser refuses (`{}`, a value with two types, an empty set; #2339) gets its
+/// own refusal first.
 fn check_shape(attr_name: &str, expected: &ExpectedAttributeValue) -> Result<(), DynamoDbError> {
     if expected.exists.is_some() && expected.comparison_operator.is_some() {
         return Err(DynamoDbError::ValidationException(
@@ -179,9 +179,11 @@ fn prefixed(err: DynamoDbError) -> DynamoDbError {
     }
 }
 
-/// The nesting check of an `Expected` value, with the prefix `PutItem`,
-/// `UpdateItem` and `DeleteItem` give its text (measured 2026-12-12).
-fn check_value_depth(value: &AttributeValue) -> Result<(), DynamoDbError> {
+/// The number and nesting checks of an `Expected` value, with the prefix
+/// `PutItem`, `UpdateItem` and `DeleteItem` give their texts: the value's
+/// numbers, then its depth (measured 2026-12-12 and 2026-12-18).
+fn check_value(value: &AttributeValue) -> Result<(), DynamoDbError> {
+    extenddb_core::validation::number::operations::expected_value(value)?;
     extenddb_core::validation::validate_expression_value_nesting_depth(value).map_err(prefixed)
 }
 
@@ -194,7 +196,16 @@ fn check_value_depth(value: &AttributeValue) -> Result<(), DynamoDbError> {
 /// ahead of the operator and value count checks of its own entry. The refusal
 /// comes before the table lookup, so a table that does not exist gets it too
 /// (measured 2026-12-12 on `PutItem`, `UpdateItem` and `DeleteItem`). The text
-/// carries the `1 validation error detected: ` prefix ([`check_value_depth`]).
+/// carries the `1 validation error detected: ` prefix ([`check_value`]).
+///
+/// The numbers of each value are read right before its depth, one value after
+/// another in list order: a value of 33 maps or lists ahead of a number that
+/// does not parse gets the nesting text, and a number inside such a value gets
+/// the number text. So the numbers also come after the field checks of every
+/// entry, and after the `ConditionalOperator`, `ExpressionAttributeValues`,
+/// `ExpressionAttributeNames`, table name and `AttributeUpdates` action checks
+/// that the handlers run first (measured 2026-12-18 on `PutItem`, `UpdateItem`
+/// and `DeleteItem`, on a table that does not exist).
 /// The service sends the text alone when the members of the request that the
 /// operation reads are 128 JSON levels deep or more (measured 2026-12-14), and
 /// the server's handler removes the prefix there.
@@ -209,7 +220,7 @@ fn desugar_one(
     if let Some(exists) = expected.exists {
         // Exists: true + Value → EQ comparison (legacy shorthand)
         if exists && let Some(val) = &expected.value {
-            check_value_depth(val)?;
+            check_value(val)?;
             let placeholder = next_placeholder(counter);
             values.insert(placeholder.clone(), val.clone());
             return Ok(Expr::Compare {
@@ -233,7 +244,7 @@ fn desugar_one(
     if expected.comparison_operator.is_none()
         && let Some(val) = &expected.value
     {
-        check_value_depth(val)?;
+        check_value(val)?;
         let placeholder = next_placeholder(counter);
         values.insert(placeholder.clone(), val.clone());
         return Ok(Expr::Compare {
@@ -263,7 +274,7 @@ fn desugar_one(
         }
         (None, None) => &[],
     };
-    vals.iter().try_for_each(check_value_depth)?;
+    vals.iter().try_for_each(check_value)?;
     let count_ok = match op_str {
         "EQ" | "NE" | "LE" | "LT" | "GE" | "GT" | "BEGINS_WITH" | "CONTAINS" | "NOT_CONTAINS" => {
             vals.len() == 1
@@ -552,9 +563,9 @@ mod tests {
     /// alone and beside `Exists`, whatever the types of its values, and the
     /// text for both fields beside a `Value`, also with an empty list. Both
     /// come ahead of the nesting check of the list's values (measured
-    /// 2026-12-16 on `PutItem`, `UpdateItem` and `DeleteItem`). The values the
-    /// request parser refuses (#2339) and a number that does not parse (#2177)
-    /// never reach this check.
+    /// 2026-12-16 on `PutItem`, `UpdateItem` and `DeleteItem`), and ahead of a
+    /// number that does not parse (measured 2026-12-18). The values the
+    /// request parser refuses (#2339) never reach this check.
     #[test]
     fn a_list_without_an_operator_gets_the_measured_text() {
         const ONLY: &str = "1 validation error detected: One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: tested";
@@ -575,6 +586,8 @@ mod tests {
             (list(vec![s("READY"), n("1")]), ONLY),
             (list(vec![deep.clone()]), ONLY),
             (exists(true, list(vec![deep.clone()])), ONLY),
+            (list(vec![n("abc")]), ONLY),
+            (exists(true, list(vec![n("abc")])), ONLY),
             (exists(false, list(vec![s("READY")])), ONLY),
             (both(vec![deep]), BOTH),
             (both(vec![]), BOTH),
@@ -589,9 +602,10 @@ mod tests {
 
     /// A field fault in `z` comes ahead of a value fault in `a`: a type the
     /// operator does not take, values of two types, an inverted `BETWEEN`
-    /// range or a value beside `NOT_NULL` (measured 2026-12-14 on `PutItem`,
-    /// `UpdateItem` and `DeleteItem`, and 2026-12-16 for an
-    /// `AttributeValueList` with no `ComparisonOperator`). `Exists` beside a
+    /// range, a value beside `NOT_NULL` or a number that does not parse
+    /// (measured 2026-12-14 on `PutItem`, `UpdateItem` and `DeleteItem`,
+    /// 2026-12-16 for an `AttributeValueList` with no `ComparisonOperator`,
+    /// and 2026-12-18 for the number). `Exists` beside a
     /// `ComparisonOperator` comes ahead of a `Value` beside an
     /// `AttributeValueList` (2026-12-16). The `Exists` faults and the empty
     /// entry get the texts of #1077.
@@ -604,6 +618,7 @@ mod tests {
             make_expected(Some("IN"), Some(vec![s("x"), n("1")]), None),
             make_expected(Some("BETWEEN"), Some(vec![n("9"), n("1")]), None),
             make_expected(Some("NOT_NULL"), Some(vec![s("x")]), None),
+            make_expected(Some("EQ"), Some(vec![n("abc")]), None),
         ];
         let field_faults = [
             (
@@ -858,5 +873,53 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    /// The numbers of each value, then its depth, one value after another in
+    /// list order (measured 2026-12-18 on `PutItem`, `UpdateItem` and
+    /// `DeleteItem`, each request twice). The service reads two entries in no
+    /// fixed order; here they are read in name order.
+    #[test]
+    fn each_value_gets_its_number_check_then_its_depth_check() {
+        const NEST: &str = "1 validation error detected: Nesting Levels have exceeded supported limits: \
+             Attributes in the item have nested levels beyond supported limit";
+        let number = |text: &str| {
+            format!(
+                "1 validation error detected: The parameter cannot be converted to a numeric value: {text}"
+            )
+        };
+        let deep = |leaf: AttributeValue| {
+            let mut value = leaf;
+            for _ in 0..33 {
+                value =
+                    AttributeValue::M(std::collections::BTreeMap::from([("n".to_owned(), value)]));
+            }
+            value
+        };
+        let in_list = |values: Vec<AttributeValue>| make_expected(Some("IN"), Some(values), None);
+        let rows = [
+            (in_list(vec![deep(s("leaf")), n("bob")]), NEST.to_owned()),
+            (in_list(vec![n("bob"), deep(s("leaf"))]), number("bob")),
+            (
+                in_list(vec![n("1"), deep(s("leaf")), n("bob")]),
+                NEST.to_owned(),
+            ),
+            (
+                make_expected(None, None, Some(deep(n("bob")))),
+                number("bob"),
+            ),
+        ];
+        for (tested, want) in rows {
+            let label = format!("{tested:?}");
+            assert_eq!(message(desugar_tested(tested)), want, "{label}");
+        }
+        let two = HashMap::from([
+            ("b".to_owned(), make_expected(None, None, Some(n("abc")))),
+            ("a".to_owned(), make_expected(None, None, Some(n("xyz")))),
+        ]);
+        assert_eq!(
+            message(desugar_expected(&two, ConditionalOperator::And)),
+            number("xyz")
+        );
     }
 }

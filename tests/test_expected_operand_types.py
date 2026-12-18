@@ -8,9 +8,11 @@ beside `NULL` or `NOT_NULL` are refused before the table lookup, and the item
 stays as it was (issue #1897). The fields of every entry are checked before
 the values of any entry. An `AttributeValueList` with no `ComparisonOperator`
 is a field fault, refused before the table lookup and ahead of the nesting
-check of its values (issue #2136). Every expected response was measured
-against Amazon DynamoDB in us-east-1 on 2026-12-12, 2026-12-13, 2026-12-14
-and 2026-12-16, each request twice.
+check of its values (issue #2136). A number that does not parse is read with
+the values, after the field checks of every entry and after the faults of
+the other members of the request (issues #2177 and #2135). Every expected
+response was measured against Amazon DynamoDB in us-east-1 on 2026-12-12,
+2026-12-13, 2026-12-14, 2026-12-16 and 2026-12-18, each request twice.
 """
 
 from __future__ import annotations
@@ -137,6 +139,34 @@ MISSING = [
     ("put-value-and-list-33", "put", {"a": {"Value": _s("x"), "AttributeValueList": [M33]}}, BOTH.format("a")),
     ("update-exists-true-list", "update", {"a": {"Exists": True, "AttributeValueList": [_s("x")]}}, ONLY.format("a")),
     ("delete-value-and-list", "delete", {"a": {"Value": _s("x"), "AttributeValueList": [_s("x")]}}, BOTH.format("a")),
+    # A number that does not parse in the list comes after the field checks.
+    ("put-list-without-operator-abc", "put", {"a": {"AttributeValueList": [_n("abc")]}}, ONLY.format("a")),
+    ("update-list-without-operator-abc", "update", {"a": {"AttributeValueList": [_n("abc")]}}, ONLY.format("a")),
+    ("delete-exists-true-list-abc", "delete", {"a": {"Exists": True, "AttributeValueList": [_n("abc")]}}, ONLY.format("a")),
+]
+
+# ExtendDB sends the ConditionalOperator text without the prefix.
+CONDOP_TEXT = pytest.mark.xfail(
+    not _is_real_dynamodb(),
+    reason="ExtendDB answers the ConditionalOperator text without `1 validation error detected: `",
+    raises=AssertionError,
+    strict=True,
+)
+CONDOP = "1 validation error detected: ConditionalOperator can only be used when Filter or Expected has two or more elements"
+EAV = "1 validation error detected: ExpressionAttributeValues can only be specified when using expressions"
+EAN = "1 validation error detected: ExpressionAttributeNames can only be specified when using expressions"
+# The number `bob` in the `Value` of `a` beside a fault of another member, on
+# a table name that no table carries: the other fault comes first.
+# (id, write, members, message, marks)
+NUMBER_BESIDE = [
+    ("put-conditional-operator", "put", {"ConditionalOperator": "AND"}, CONDOP, CONDOP_TEXT),
+    ("update-conditional-operator", "update", {"ConditionalOperator": "AND"}, CONDOP, CONDOP_TEXT),
+    ("delete-conditional-operator", "delete", {"ConditionalOperator": "AND"}, CONDOP, CONDOP_TEXT),
+    ("put-values-without-expression", "put", {"ExpressionAttributeValues": {":v": _s("x")}}, EAV, ()),
+    ("update-names-without-expression", "update", {"ExpressionAttributeNames": {"#n": "x"}}, EAN, ()),
+    ("delete-values-without-expression", "delete", {"ExpressionAttributeValues": {":v": _s("x")}}, EAV, ()),
+    ("update-value-number", "update", {"ExpressionAttributeValues": {":v": _n("abc")}}, NOT_A_NUMBER.format("abc"), ()),
+    ("update-add-a-string", "update", {"AttributeUpdates": {"c": {"Action": "ADD", "Value": _s("z")}}}, INVALID + "ADD action is not supported for the type S", ()),
 ]
 
 # Shapes the checks accept: (id, Expected, whether the UpdateItem of k1 runs).
@@ -171,6 +201,9 @@ TWO_ENTRIES = [
     ("z-value-and-list", None, {"a": GT_SS, "z": _c("EQ", [_s("x")], value=_s("x"))}, BOTH.format("z"), ()),
     ("z-operator-without-value", None, {"a": GT_SS, "z": _c("EQ")}, INVALID + "Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z", ()),
     ("z-list-without-operator", None, {"a": GT_SS, "z": {"AttributeValueList": [_s("x")]}}, ONLY.format("z"), ()),
+    ("z-operator-without-value-a-number", None, {"a": {"Value": _n("bob")}, "z": _c("EQ")}, INVALID + "Value or AttributeValueList must be used with ComparisonOperator: EQ for Attribute: z", ()),
+    ("b-value-and-list-a-number", None, {"a": _c("EQ", [_n("abc")]), "b": _c("EQ", [_s("x")], value=_s("x"))}, BOTH.format("b"), ()),
+    ("z-list-without-operator-a-number", None, {"a": {"Value": _n("abc")}, "z": {"AttributeValueList": [_s("x")]}}, ONLY.format("z"), ()),
     ("1881-row-5", "AND", {"x0": _c("LT", [{"BOOL": True}]), "x1": _c("LT", [{"BOOL": True}])}, TYPE.format("LT", "BOOL"), ()),
     ("and-invalid-first", "AND", {"a": GT_SS, "z": EQ_X}, TYPE.format("GT", "SS"), ()),
     ("and-invalid-second", "AND", {"a": EQ_X, "z": GT_SS}, TYPE.format("GT", "SS"), ()),
@@ -251,6 +284,16 @@ def test_two_entries_refused_and_the_item_stays(
 def test_refused_on_a_table_that_does_not_exist(dynamodb_client_no_validation, write, expected, message):
     missing = f"extenddb-test-missing-{uuid.uuid4().hex[:12]}"
     answer = _refused(dynamodb_client_no_validation, write, _request(missing, write, "k1", expected))
+    assert answer == (400, "ValidationException", message)
+
+
+@pytest.mark.parametrize(
+    ("write", "members", "message"), [pytest.param(*row[1:4], marks=row[4], id=row[0]) for row in NUMBER_BESIDE]
+)
+def test_a_number_comes_after_the_other_members(dynamodb_client_no_validation, write, members, message):
+    missing = f"extenddb-test-missing-{uuid.uuid4().hex[:12]}"
+    request = {**_request(missing, write, "k1", {"a": {"Value": _n("bob")}}), **members}
+    answer = _refused(dynamodb_client_no_validation, write, request)
     assert answer == (400, "ValidationException", message)
 
 

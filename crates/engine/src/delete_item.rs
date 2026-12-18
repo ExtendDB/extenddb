@@ -86,9 +86,6 @@ pub async fn handle_delete_item(
     // value of 32 wrappers is checked after a condition path into a key
     // attribute.
     extenddb_core::validation::number::operations::delete_item_values(&input)?;
-    // A legacy Expected value's number is read ahead of the condition
-    // (measured 2026-11-11).
-    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
     // Values over the size limit come next (measured 2026-12-13).
     extenddb_core::expression::check_expression_values_size(
         input.expression_attribute_values.as_ref(),
