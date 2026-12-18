@@ -1,10 +1,10 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A GSI that CreateTable creates with its table is `CREATING` until the
+//! A GSI that `CreateTable` creates with its table is `CREATING` until the
 //! table is `ACTIVE`, and the control plane activates the two in one
-//! transaction. The service reports the GSI `CREATING` in the CreateTable
-//! answer and in each DescribeTable while the table is `CREATING`, and both
+//! transaction. The service reports the GSI `CREATING` in the `CreateTable`
+//! answer and in each `DescribeTable` while the table is `CREATING`, and both
 //! `ACTIVE` in the first answer with the table `ACTIVE` (measured in
 //! us-east-1 on 2026-12-18). The replica set and the fixture come from
 //! `deleting_window_tests.rs`.
@@ -16,7 +16,7 @@ use extenddb_storage::{CancellationToken, WorkerStore};
 
 use super::*;
 
-/// The CreateTable request of `name`: a table with the GSI `by-g`.
+/// The `CreateTable` request of `name`: a table with the GSI `by-g`.
 fn with_gsi(name: &str) -> CreateTableInput {
     serde_json::from_value(serde_json::json!({
         "TableName": name,
@@ -49,7 +49,7 @@ fn active() -> (TableStatus, String) {
     (TableStatus::Active, "ACTIVE".to_owned())
 }
 
-/// The statuses of `name`, as DescribeTable reports them.
+/// The statuses of `name`, as `DescribeTable` reports them.
 async fn described(engine: &MongoEngine, name: &str) -> (TableStatus, String) {
     let desc = engine
         .describe_table(
@@ -113,7 +113,7 @@ async fn make_due(engine: &MongoEngine, name: &str) {
         .expect("make the transition due");
 }
 
-/// The CreateTable answer, DescribeTable and the catalog report the GSI
+/// The `CreateTable` answer, `DescribeTable` and the catalog report the GSI
 /// `CREATING` while its table is. A cycle of the GSI backfill worker leaves it
 /// alone, the pass that activates the table activates the GSI with it, and the
 /// pass leaves a table that is not due, and its GSI, `CREATING`. A description

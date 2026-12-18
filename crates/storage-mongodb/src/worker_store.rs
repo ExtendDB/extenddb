@@ -162,7 +162,7 @@ impl MongoEngine {
     /// `DescribeTable` reads them `ACTIVE` together. The service reports a GSI
     /// created with its table `CREATING` until the table is `ACTIVE`, and then
     /// both `ACTIVE` in the same answer (measured in us-east-1 on
-    /// 2026-12-18). UpdateTable adds no index to a table that is not
+    /// 2026-12-18). `UpdateTable` adds no index to a table that is not
     /// `ACTIVE`, and a restore target has no transition time, so each
     /// `CREATING` index of a table due here was created with it. A write in
     /// the transaction that meets another transaction's write fails at once
