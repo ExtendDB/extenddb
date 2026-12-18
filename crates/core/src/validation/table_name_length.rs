@@ -66,12 +66,19 @@ pub(crate) const TOO_SHORT: &str = "Member must have length greater than or equa
 /// service's maximum, 255, in the same way.
 pub(crate) const TOO_LONG: &str = "Member must have length less than or equal to 255";
 
-/// The bound of the `TableName` member, in characters.
-const MEMBER_MAX: usize = 1024;
+/// The clause of a name outside the table name pattern.
+pub const PATTERN_CLAUSE: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+
+/// The bound of the `TableName` member, in characters (code points), as the
+/// checks of this module count it. The older form of `PutItem`, `UpdateItem`
+/// and `DeleteItem` counts it in code points in its list of member faults.
+/// When every member passes, that form counts it in UTF-16 code units
+/// (measured 2026-12-17).
+pub const MEMBER_MAX: usize = 1024;
 
 /// The clauses of the `TableName` member's bounds.
-const MEMBER_TOO_SHORT: &str = "Member must have length greater than or equal to 1";
-const MEMBER_TOO_LONG: &str = "Member must have length less than or equal to 1024";
+pub const MEMBER_TOO_SHORT: &str = "Member must have length greater than or equal to 1";
+pub const MEMBER_TOO_LONG: &str = "Member must have length less than or equal to 1024";
 
 /// The constraint list of a `BatchWriteItem` `RequestItems` key over the
 /// member's bound (measured 2026-12-03).
@@ -142,8 +149,15 @@ pub fn validate_table_arn_length(name: &str) -> Result<(), DynamoDbError> {
 /// The length clause a table name fails under the bounds `(min, max)`, in
 /// characters, or `None` for a name within them.
 #[must_use]
-pub fn length_clause(name: &str, (min, max): (usize, usize)) -> Option<&'static str> {
-    match name.chars().count() {
+pub fn length_clause(name: &str, bounds: (usize, usize)) -> Option<&'static str> {
+    count_clause(name.chars().count(), bounds)
+}
+
+/// [`length_clause`] for a name `count` units long, for an operation that
+/// counts a name in a unit other than characters.
+#[must_use]
+pub fn count_clause(count: usize, (min, max): (usize, usize)) -> Option<&'static str> {
+    match count {
         n if n < min => Some(TOO_SHORT),
         n if n > max => Some(TOO_LONG),
         _ => None,
