@@ -149,6 +149,9 @@ fn a_call_after_one_whose_first_argument_is_not_its_target_is_not_checked() {
         "y = y IS NULL",
         "y = y IS NOT MISSING",
         "y = [a]",
+        // A set that repeats a member is refused by the engine's value walk,
+        // after this refusal (see `values`).
+        "y = <<1, 1>>",
     ] {
         let sql = format!("{SET_AT}x = set_add(z, <<'a'>>), {later} WHERE pk = 'p'");
         assert_eq!(
@@ -166,7 +169,6 @@ fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
     const SIMPLE_PATH: &str = "Expected identifier for simple path";
     const LEFT_OVER: &str = "Unexpected token after expression";
     for later in [
-        "y = <<1, 1>>",
         "y = <<1, 'a'>>",
         "y = {1: 2}",
         "y = a.*",
