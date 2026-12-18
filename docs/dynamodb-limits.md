@@ -84,7 +84,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Limit | DynamoDB Value | Status | Notes |
 |-------|---------------|--------|-------|
 | BatchGetItem: max keys | 100 | Enforced | `MAX_BATCH_GET_KEYS` in `batch_get_item.rs` |
-| BatchGetItem: response size | 16 MB | Not enforced | No aggregate response size limit |
+| BatchGetItem: response size | 16 MB | Enforced as measured | Keys over a per-table and a per-request byte budget go to `UnprocessedKeys` (`RESPONSE_BYTES_BUDGET`, `table_bytes_budget` in `batch_get_item.rs`); measured on 389 KB items only; the count returned for 7 to 20 keys varies with the key names (9 keys: 7, 8 or 9), so the table is its lower edge |
 | BatchWriteItem: max operations | 25 | Enforced | `MAX_BATCH_WRITE_ITEMS` in `batch_write_item.rs` |
 | BatchWriteItem: max item size | 400 KB | Enforced | Item size validated per item |
 | BatchWriteItem: max request size | 16 MB | Not enforced | No aggregate request size limit |
@@ -173,14 +173,14 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Items | 6 | 0 | 0 | 0 |
 | Secondary Indexes | 5 | 0 | 1 | 0 |
 | Query/Scan | 2 | 0 | 5 | 0 |
-| Batch Operations | 3 | 0 | 2 | 0 |
+| Batch Operations | 4 | 0 | 1 | 0 |
 | Transactions | 4 | 0 | 1 | 0 |
 | Streams | 3 | 0 | 1 | 0 |
 | API-Level | 3 | 0 | 1 | 1 |
 | Import/Export/Backup | 2 | 2 | 0 | 7 |
 | Global Tables | 0 | 0 | 0 | 2 |
 | Contributor Insights | 0 | 0 | 0 | 1 |
-| **Total** | **37** | **2** | **12** | **13** |
+| **Total** | **38** | **2** | **11** | **13** |
 
 ### Unenforced Limits Requiring Tracking
 
@@ -189,10 +189,9 @@ The following unenforced limits are tracked in the repository's [technical debt 
 1. **Provisioned capacity decrease limit** (27/day): would require per-table decrease counter with hourly replenishment
 2. **LSI item collection size** (10 GB): requires per-partition size tracking in storage layer
 3. **Expression aggregate size limits**: the 2 MB total of names and values together requires adding the names to `check_expression_values_size`. The 1 MB limit of an update expression or a key condition expression with the values it uses, and of a projection expression with the names it uses, requires `check_resolved_expression_size` on those expressions. (The 2 MB values limit, the 1 MB condition and filter limit, and the per-expression 4 KB limits for condition/filter/projection/update/key-condition are enforced.)
-4. **BatchGetItem response size** (16 MB): requires aggregate response size tracking
-5. **BatchWriteItem request size** (16 MB): requires aggregate request size tracking
-6. **Transaction request size** (4 MB): requires aggregate request size tracking
-7. **Tag count per resource** (50): requires count validation in TagResource
+4. **BatchWriteItem request size** (16 MB): requires aggregate request size tracking
+5. **Transaction request size** (4 MB): requires aggregate request size tracking
+6. **Tag count per resource** (50): requires count validation in TagResource
 
 ---
 
