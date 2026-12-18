@@ -143,7 +143,7 @@ async fn a_send_that_waited_on_a_committed_token_replays() {
     };
     let answer = answer_after_a_concurrent_commit(&pool, 3).await;
     assert!(
-        matches!(answer, Err(StorageError::IdempotentReplay)),
+        matches!(answer, Err(StorageError::IdempotentReplay { .. })),
         "{answer:?}"
     );
     drop_schema(pool, &schema).await;
@@ -226,7 +226,7 @@ async fn a_send_while_the_token_is_held_answers_in_progress() {
     holder.commit().await.expect("commit the holder");
     let replay = check(&pool, &token, FP_A).await;
     assert!(
-        matches!(replay, Err(StorageError::IdempotentReplay)),
+        matches!(replay, Err(StorageError::IdempotentReplay { .. })),
         "after the commit: {replay:?}"
     );
     drop_schema(pool, &schema).await;
@@ -421,7 +421,7 @@ async fn a_send_of_the_committed_request_after_the_commit_replays() {
         return;
     };
     assert!(
-        matches!(answer, Err(StorageError::IdempotentReplay)),
+        matches!(answer, Err(StorageError::IdempotentReplay { .. })),
         "{answer:?}"
     );
 }
@@ -450,7 +450,7 @@ async fn a_committed_token_answers_without_an_advisory_lock() {
         .expect("read pg_locks");
         tx.rollback().await.expect("rollback");
         let answered = match expected {
-            "replay" => matches!(answer, Err(StorageError::IdempotentReplay)),
+            "replay" => matches!(answer, Err(StorageError::IdempotentReplay { .. })),
             _ => matches!(answer, Err(StorageError::IdempotentMismatch)),
         };
         assert!(answered, "{expected}: {answer:?}");

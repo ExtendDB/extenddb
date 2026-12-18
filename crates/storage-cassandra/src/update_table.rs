@@ -257,7 +257,13 @@ impl CassandraEngine {
         let mut warm_read: Option<String> = None;
         if let Some(spec) = &input.warm_throughput {
             let merge = self
-                .merged_table_warm_throughput(account_id, &input.table_name, spec)
+                .merged_table_warm_throughput(
+                    account_id,
+                    &input.table_name,
+                    &table_id,
+                    spec,
+                    input.provisioned_throughput.as_ref(),
+                )
                 .await?;
             add_update!("warm_throughput", merge.merged.as_str());
             warm_read = merge.read;
@@ -678,12 +684,11 @@ impl CassandraEngine {
                 // - Another UpdateTable wrote the warm throughput after this
                 //   request read it.
                 // The loop retries only the last case, merged again over what
-                // that request wrote. With a stream change pending, the other
-                // two end the loop, and the code below answers them. Without
-                // one, the merge reads the record by name, so the loop retries
-                // a table created again until MERGE_ATTEMPTS and then answers
-                // Internal. A stream change that finds its table and stream
-                // fields as it read them ran into a warm throughput write.
+                // that request wrote. The merge answers TableNotFound for the
+                // first case, and with a stream change pending the second ends
+                // the loop too; the code below answers both. A stream change
+                // that finds its table and stream fields as it read them ran
+                // into a warm throughput write.
                 let (Some(col), Some(spec)) = (warm_col, input.warm_throughput.as_ref()) else {
                     break Ok(false);
                 };
@@ -709,7 +714,13 @@ impl CassandraEngine {
                     ));
                 }
                 match self
-                    .merged_table_warm_throughput(account_id, &input.table_name, spec)
+                    .merged_table_warm_throughput(
+                        account_id,
+                        &input.table_name,
+                        table_id,
+                        spec,
+                        input.provisioned_throughput.as_ref(),
+                    )
                     .await
                 {
                     Ok(merge) => {

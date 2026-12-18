@@ -128,7 +128,7 @@ async fn concurrent_replays_of_a_committed_token_all_replay() {
         assert!(
             answers
                 .iter()
-                .all(|a| matches!(a, Err(StorageError::IdempotentReplay))),
+                .all(|a| matches!(a, Err(StorageError::IdempotentReplay { .. }))),
             "round {round}: {answers:?}"
         );
     }
@@ -172,7 +172,7 @@ async fn concurrent_sends_of_another_request_all_answer_mismatch() {
                 );
             } else {
                 assert!(
-                    matches!(answer, Err(StorageError::IdempotentReplay)),
+                    matches!(answer, Err(StorageError::IdempotentReplay { .. })),
                     "round {round}, send {i} after the commit: {answer:?}"
                 );
             }

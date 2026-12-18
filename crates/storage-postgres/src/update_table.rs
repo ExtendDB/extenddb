@@ -75,8 +75,8 @@ async fn refuse_while_building(
 /// and a vector index could end up sharing a name on the same table, and with it
 /// a single index ARN.
 ///
-/// The error wording is the existing duplicate-index message. The service's own
-/// wording for the cross-family case is not measured, so it is not claimed here.
+/// The service answers a name that another family holds with the text it gives
+/// a name that the same family holds (measured 2026-12-18).
 async fn ensure_index_name_free(
     conn: &mut sqlx::PgConnection,
     table_id: &str,
@@ -534,6 +534,22 @@ impl PostgresEngine {
         // nothing acts on it. Validated by the engine against the current values.
         Self::store_warm_throughput_updates(&mut tx, account_id, &table_id, &input).await?;
 
+        // A vector index Create that projects attributes is checked against
+        // the budget of 100 after the index checks below, which the service
+        // answers first (measured 2026-12-17). The count starts from the
+        // indexes the table has before this request changes them.
+        let before_index_changes = if extenddb_core::validation::vector_projected_attribute_count(
+            extenddb_core::validation::index_budget::created_vector_indexes(&input),
+        ) > 0
+        {
+            Some(
+                self.build_table_description_on(&mut tx, account_id, &input.table_name)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
         // Apply GSI updates (create/delete).
         // The WarmThroughput record each created GSI was inserted with, so the
         // restart before the response leaves a later Update's record alone.
@@ -878,6 +894,14 @@ impl PostgresEngine {
                         deleted_vector_index_ids.push(del_index_id);
                     }
                 }
+            }
+            if let Some(before) = &before_index_changes {
+                extenddb_core::validation::validate_projected_attribute_total(
+                    extenddb_core::validation::index_budget::projected_after_index_updates(
+                        before, &input,
+                    ),
+                )
+                .map_err(|e| StorageError::Validation(e.message().to_owned()))?;
             }
             Ok(())
         }
@@ -1329,19 +1353,16 @@ impl PostgresEngine {
         let index_name = create.index_name.clone();
         let batch_delay =
             std::time::Duration::from_millis(self.vector_backfill_batch_delay().await);
-        // Zero in production. A test sets it to hold the index in the
-        // resource-allocation phase, which is the only way a client can observe that
-        // phase: it otherwise exists only between the catalog row's insert and the
-        // flip below, the second inside the detached task this call spawns.
-        let allocation_delay =
-            std::time::Duration::from_millis(self.vector_allocation_phase_delay().await);
-        // The floor on how long the index stays CREATING, captured with the
-        // creation instant here so the hold measures from when the caller could
-        // first observe the index. The wait itself lives in the shared driver,
-        // beside the flip it delays; the SQLite backend applies the same floor.
+        // How long the index stays in the resource-allocation phase before the
+        // flip below, inside the detached task this call spawns.
+        let allocation_delay = self.vector_allocation_phase_delay().await;
+        // The floor on how long the index reports `Backfilling: true` before it
+        // is ACTIVE, counted from the flip to backfilling below, so the second
+        // phase is observable however long the first one lasts. The wait itself
+        // lives in the shared driver, beside the flip it delays; the SQLite
+        // backend applies the same floor.
         let min_creating =
             std::time::Duration::from_millis(self.vector_index_min_creating_ms().await);
-        let created_at = tokio::time::Instant::now();
         let ownership_pool = self.data_pool.clone();
         let ownership_id = index_id.to_owned();
         let hold_table_id = table_id.to_owned();
@@ -1360,8 +1381,9 @@ impl PostgresEngine {
                 );
                 return;
             };
-            // Nothing waits and no branch is taken when the lever is unset, which is
-            // the same shape the shared driver uses for its own inter-batch pause.
+            // The resource-allocation phase, `Backfilling: false`. Nothing waits when
+            // the delay is zero, which is the same shape the shared driver uses for
+            // its own inter-batch pause.
             if !allocation_delay.is_zero() {
                 tokio::time::sleep(allocation_delay).await;
             }
@@ -1410,7 +1432,7 @@ impl PostgresEngine {
                 &index_name,
                 extenddb_storage::vector_lifecycle::BACKFILL_BATCH,
                 batch_delay,
-                Some(created_at + min_creating),
+                Some(tokio::time::Instant::now() + min_creating),
             )
             .await;
         });

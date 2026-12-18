@@ -56,6 +56,25 @@ pub fn validate_vector_write(
     validate_vector_write_changed(item, &EMPTY, vector_indexes, attribute_definitions)
 }
 
+/// Like [`validate_vector_write`], but additionally enforces DynamoDB's exact
+/// inclusive decimal bound `[-3.4028235E38, 3.4028235E38]` on vector components
+/// for operations that apply that bound (`PutItem`, `TransactWriteItems` `Put`,
+/// and whole-attribute `SET emb = ...` in `UpdateItem` and `TransactWriteItems`
+/// `Update`).
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` when a present vector attribute
+/// violates dimensions, types, size limits, or `[-3.4028235E38, 3.4028235E38]`.
+pub fn validate_vector_write_strict(
+    item: &Item,
+    vector_indexes: &[VectorIndexKeyInfo],
+    attribute_definitions: &[AttributeDefinition],
+) -> Result<(), DynamoDbError> {
+    static EMPTY: std::sync::LazyLock<Item> = std::sync::LazyLock::new(Item::new);
+    validate_vector_write_with_bound(item, &EMPTY, vector_indexes, attribute_definitions, true)
+}
+
 /// Validate only the vector-relevant attributes whose value CHANGED relative
 /// to `before`.
 ///
@@ -81,11 +100,21 @@ pub fn validate_vector_write_changed(
     vector_indexes: &[VectorIndexKeyInfo],
     attribute_definitions: &[AttributeDefinition],
 ) -> Result<(), DynamoDbError> {
+    validate_vector_write_with_bound(item, before, vector_indexes, attribute_definitions, false)
+}
+
+fn validate_vector_write_with_bound(
+    item: &Item,
+    before: &Item,
+    vector_indexes: &[VectorIndexKeyInfo],
+    attribute_definitions: &[AttributeDefinition],
+    strict_decimal_bound: bool,
+) -> Result<(), DynamoDbError> {
     for index in vector_indexes {
         if let Some(value) = item.get(&index.vector_attribute_name)
             && before.get(&index.vector_attribute_name) != Some(value)
         {
-            validate_vector_attribute(value, index)?;
+            validate_vector_attribute_with_bound(value, index, strict_decimal_bound)?;
         }
         for element in &index.search_schema {
             if let Some(value) = item.get(&element.attribute_name)
@@ -121,6 +150,22 @@ pub fn validate_vector_write_changed(
 /// single precision, and the service's declared dimensionality is in `f32` terms.
 #[must_use]
 pub fn vector_components(value: &AttributeValue) -> Option<Vec<f32>> {
+    vector_components_with_bound(value, false)
+}
+
+/// Like [`vector_components`], but also rejects numbers whose decimal magnitude
+/// exceeds `3.4028235E38`. Used when vector index backfill classifies stored rows
+/// so over-bound components written by lenient paths (`BatchWriteItem`, PartiQL,
+/// element-path updates) are omitted as poison rather than indexed at backfill.
+#[must_use]
+pub fn vector_components_strict(value: &AttributeValue) -> Option<Vec<f32>> {
+    vector_components_with_bound(value, true)
+}
+
+fn vector_components_with_bound(
+    value: &AttributeValue,
+    strict_decimal_bound: bool,
+) -> Option<Vec<f32>> {
     let AttributeValue::L(elements) = value else {
         return None;
     };
@@ -129,10 +174,11 @@ pub fn vector_components(value: &AttributeValue) -> Option<Vec<f32>> {
         let AttributeValue::N(number) = element else {
             return None;
         };
-        let parsed = number.parse::<f32>().ok()?;
-        if !parsed.is_finite() {
-            return None;
-        }
+        let parsed = if strict_decimal_bound {
+            super::vector_decimal::parse_vector_component_strict(number)?
+        } else {
+            number.parse::<f32>().ok().filter(|v| v.is_finite())?
+        };
         out.push(parsed);
     }
     Some(out)
@@ -161,28 +207,22 @@ pub fn vector_attribute(components: &[f32]) -> AttributeValue {
     )
 }
 
-/// Canonical `N` text for one stored component.
+/// Canonical `N` text for one stored component: Ryu's text for an `f32`, the
+/// shortest decimal that reads back as the same value.
 ///
-/// Plain decimal, always, which is `f32`'s `Display`. Measured against the live
-/// service on 2026-08-07: DynamoDB never returns an exponent, whatever it was sent.
-/// `3.4028235E+38` reads back as `340282350000000000000000000000000000000` and
-/// `1E-40` as `0.0000000000000000000000000000000000000001`, both of which are
-/// exactly what `Display` produces for the same `f32`.
-///
-/// This corrects an earlier reading of the 38-digit limit as a limit on characters.
-/// It bounds *significant* digits, and an `f32`'s shortest round-tripping form
-/// carries at most 9 of them, so no stored component can approach it however long
-/// the expansion runs. A 38-significant-digit value was accepted and returned
-/// verbatim in the same probe.
-///
-/// The one departure from `Display` is negative zero, which the service also
-/// normalises: `-0` reads back as `0`.
+/// Measured against the live service on 2026-12-16 (us-east-1). When those digits
+/// put the decimal exponent between -6 and 12, the text is plain with at least one
+/// fraction digit (`0.000001`, `1.0`, `9999999000000.0`). Otherwise it is
+/// scientific, with no `+` and no `.0` (`9.999999e-7`, `1e13`, `3.4028235e38`,
+/// `1e-45`). When two shortest decimals are equally near the stored value, the
+/// last digit is even: `2097152.25` reads back as `2097152.2`, where `Display`
+/// prints `2097152.3`. A negative zero, which a component such as `-1e-46` narrows
+/// to, reads back as `-0.0`. A written `-0` is normalised to `0` before it is
+/// indexed, so it reads back as `0.0`. No request stores a NaN or an infinity,
+/// because `vector_components` refuses both. A stored one prints as `Display`
+/// prints it: `NaN`, `inf` or `-inf`.
 fn format_component(value: f32) -> String {
-    if value == 0.0 {
-        // Covers -0.0, which compares equal to 0.0.
-        return "0".to_owned();
-    }
-    format!("{value}")
+    ryu::Buffer::new().format(value).to_owned()
 }
 
 /// The L2 norm of a vector, precomputed at write time.
@@ -196,9 +236,10 @@ pub fn vector_norm(components: &[f32]) -> f32 {
 }
 
 /// Validate a single vector-valued attribute against an index definition.
-fn validate_vector_attribute(
+fn validate_vector_attribute_with_bound(
     value: &AttributeValue,
     index: &VectorIndexKeyInfo,
+    strict_decimal_bound: bool,
 ) -> Result<(), DynamoDbError> {
     let attr = &index.vector_attribute_name;
     let index_name = &index.index_name;
@@ -229,12 +270,11 @@ fn validate_vector_attribute(
     for (position, element) in elements.iter().enumerate() {
         match element {
             AttributeValue::N(number) => {
-                // A component is in range when it parses to a finite 32-bit
-                // float. Comparing decimal magnitude against f32::MAX would
-                // wrongly reject the boundary value, whose shortest decimal
-                // rounds just above the exact f32 maximum.
-                let representable =
-                    matches!(number.parse::<f32>(), Ok(parsed) if parsed.is_finite());
+                let representable = if strict_decimal_bound {
+                    super::vector_decimal::parse_vector_component_strict(number).is_some()
+                } else {
+                    matches!(number.parse::<f32>(), Ok(parsed) if parsed.is_finite())
+                };
                 if !representable {
                     let display = number
                         .parse::<f64>()
@@ -383,6 +423,7 @@ mod tests {
 
     fn index() -> VectorIndexKeyInfo {
         VectorIndexKeyInfo {
+            active: true,
             index_name: "ProductIndex".to_owned(),
             dimensions: 5,
             vector_attribute_name: "ProductEmbedding".to_owned(),
@@ -597,6 +638,7 @@ mod tests {
     /// wire strings byte for byte rather than against a re-templated form of them.
     fn probe_index() -> VectorIndexKeyInfo {
         VectorIndexKeyInfo {
+            active: true,
             index_name: "vidx".to_owned(),
             dimensions: 4,
             vector_attribute_name: "emb".to_owned(),
@@ -688,12 +730,11 @@ mod tests {
     /// The invariant that makes reconstruction safe: whatever text is produced for a
     /// stored component must parse back to the identical bits. If this fails, a
     /// search returns a vector that is not the one indexed.
-    ///
-    /// Negative zero is the one deliberate exception and is asserted separately.
     #[test]
     fn rebuilding_a_vector_round_trips_the_stored_bits() {
         let components = [
             0.0f32,
+            -0.0,
             1.0,
             -1.0,
             0.1,
@@ -717,45 +758,97 @@ mod tests {
         }
     }
 
-    /// `N` carries one zero, so a stored `-0.0` returns as `0`. The sign of zero is
-    /// unobservable through any of the three distance functions, so normalising it
-    /// cannot change a score or an ordering.
+    /// Each component as written and as a `SearchVectors` that projects the vector
+    /// returned it, measured against the live service on 2026-12-16 (us-east-1): the
+    /// same text twice each from an index that projects `ALL` and one that projects
+    /// `KEYS_ONLY`.
+    const MEASURED_COMPONENT_TEXT: &[(&str, &str)] = &[
+        ("1", "1.0"),
+        ("0", "0.0"),
+        ("0.6", "0.6"),
+        ("0.8", "0.8"),
+        ("0.1", "0.1"),
+        ("16777217", "16777216.0"),
+        ("1.000000059604644775390625", "1.0"),
+        ("7", "7.0"),
+        ("-0.5", "-0.5"),
+        ("-0", "0.0"),
+        ("0.000123", "0.000123"),
+        ("1234567900", "1234568000.0"),
+        ("-1e10", "-10000000000.0"),
+        ("1e-6", "0.000001"),
+        ("1.1e-6", "0.0000011"),
+        ("9.9e-7", "9.9e-7"),
+        ("1e-7", "1e-7"),
+        ("1.25e-7", "1.25e-7"),
+        ("9e12", "9000000000000.0"),
+        ("1e13", "1e13"),
+        ("1.5e13", "1.5e13"),
+        ("1e30", "1e30"),
+        ("3.4e38", "3.4e38"),
+        ("0.5", "0.5"),
+        ("-3", "-3.0"),
+        ("16777216", "16777216.0"),
+        ("16777218", "16777218.0"),
+        ("1.2345678901234567", "1.2345679"),
+        ("9.999999e-7", "9.999999e-7"),
+        ("-1e-6", "-0.000001"),
+        ("-9.999999e-7", "-9.999999e-7"),
+        ("9.999999e12", "9999999000000.0"),
+        ("-1e13", "-1e13"),
+        ("-9.999999e12", "-9999999000000.0"),
+        ("3.4028235e38", "3.4028235e38"),
+        ("-3.4028235e38", "-3.4028235e38"),
+        ("1.1754944e-38", "1.1754944e-38"),
+        ("1e-40", "1e-40"),
+        ("1.4e-45", "1e-45"),
+        ("1.2345679", "1.2345679"),
+        ("1E+2", "100.0"),
+        ("2.5E+13", "2.5e13"),
+        ("1.5E-3", "0.0015"),
+        ("-7.25e-8", "-7.25e-8"),
+        ("123456.79", "123456.79"),
+        ("-1e-46", "-0.0"),
+        ("1e-46", "0.0"),
+        ("-1e-50", "-0.0"),
+        ("0.000244140625", "0.00024414062"), // account-ids: not an account ID
+        ("2097152.25", "2097152.2"),
+        ("2097153.25", "2097153.2"),
+        ("-0.000244140625", "-0.00024414062"), // account-ids: not an account ID
+        ("-2097152.25", "-2097152.2"),
+        ("2097154.25", "2097154.2"),
+        ("-2097153.25", "-2097153.2"),
+    ];
+
+    /// The written text goes through the request's own number normalisation first,
+    /// which is what makes a written `-0` an indexed `0`.
     #[test]
-    fn negative_zero_is_normalised() {
-        assert_eq!(format_component(-0.0), "0");
-        assert_eq!(format_component(0.0), "0");
-        let parsed = vector_components(&vector_attribute(&[-0.0f32])).expect("valid");
-        assert_eq!(parsed[0].to_bits(), 0.0f32.to_bits());
+    fn a_rebuilt_vector_renders_each_component_as_the_service_does() {
+        for &(written, returned) in MEASURED_COMPONENT_TEXT {
+            let value: AttributeValue =
+                serde_json::from_value(serde_json::json!({"L": [{"N": written}]}))
+                    .expect("a list of one number");
+            let stored = vector_components(&value).expect("a valid vector");
+            assert_eq!(
+                vector_attribute(&stored),
+                AttributeValue::L(vec![AttributeValue::N(returned.to_owned())]),
+                "written as {written}"
+            );
+        }
     }
 
-    /// Ordinary embedding magnitudes must not be dressed up in exponents: the plain
-    /// form is what a client wrote and what it expects to read.
+    /// No request reaches these values, so no measurement covers them. A stored
+    /// NaN or infinity prints as `Display` prints it. `format_finite` prints a
+    /// finite number for each of them.
     #[test]
-    fn ordinary_magnitudes_stay_in_plain_decimal() {
-        assert_eq!(format_component(0.5), "0.5");
-        assert_eq!(format_component(-1.25), "-1.25");
-        assert_eq!(format_component(1.0), "1");
-        assert_eq!(format_component(0.000_123), "0.000123");
-    }
-
-    /// `Display` never uses an exponent, and neither does the service. These exact
-    /// strings were read back from real DynamoDB on 2026-08-07 after sending
-    /// `3.4028235E+38` and `1E-40`, so matching them is measured parity rather than
-    /// a formatting preference.
-    #[test]
-    fn extreme_magnitudes_match_the_plain_form_the_service_returns() {
-        assert_eq!(
-            format_component(f32::MAX),
-            "340282350000000000000000000000000000000"
-        );
-        assert_eq!(
-            format_component(1e-40),
-            "0.0000000000000000000000000000000000000001"
-        );
-        assert!(
-            !format_component(f32::MAX).contains('E'),
-            "an exponent is never returned by the service"
-        );
+    fn a_component_that_is_not_finite_prints_as_display_does() {
+        for (value, text) in [
+            (f32::NAN, "NaN"),
+            (f32::INFINITY, "inf"),
+            (f32::NEG_INFINITY, "-inf"),
+        ] {
+            assert_eq!(format_component(value), text, "{value:?}");
+        }
     }
 
     /// A client writing more precision than an `f32` carries reads back the narrowed
@@ -808,5 +901,113 @@ mod tests {
     fn the_norm_is_the_euclidean_length() {
         assert!((vector_norm(&[3.0, 4.0]) - 5.0).abs() < 1e-6);
         assert!(vector_norm(&[0.0, 0.0]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_component_above_bound_that_rounds_to_f32_max() {
+        let vix = VectorIndexKeyInfo {
+            index_name: "vix".to_owned(),
+            dimensions: 3,
+            ..probe_index()
+        };
+        let make_item = |vec_val: AttributeValue| {
+            let mut item = Item::new();
+            item.insert("pk".to_owned(), AttributeValue::S("a".to_owned()));
+            item.insert("emb".to_owned(), vec_val);
+            item
+        };
+
+        let over = num_vec(&["3.40282356E38", "0", "0"]);
+        let item = make_item(over.clone());
+        let Err(DynamoDbError::ValidationException(message)) =
+            validate_vector_write_strict(&item, std::slice::from_ref(&vix), &[])
+        else {
+            panic!("expected ValidationException for strict PutItem path");
+        };
+        assert_eq!(
+            message,
+            "One or more parameter values were invalid. Invalid value for parameter emb[0], \
+             Value: 3.40282356E+38 is outside valid range [-3.4028235E38, 3.4028235E38]. \
+             IndexName: vix"
+        );
+
+        let before = make_item(num_vec(&["0.1", "0.2", "0.3"]));
+        assert!(
+            validate_vector_write_changed(&item, &before, std::slice::from_ref(&vix), &[]).is_ok(),
+            "post-image UpdateItem validation keeps finite f32 rule"
+        );
+        assert!(
+            validate_vector_write(&item, std::slice::from_ref(&vix), &[]).is_ok(),
+            "lenient write validation keeps finite f32 rule"
+        );
+        assert_eq!(
+            vector_components(&over),
+            Some(vec![f32::MAX, 0.0, 0.0]),
+            "vector_components keeps finite f32 rule"
+        );
+
+        for out_of_range in [
+            "3.40282356E38",
+            "-3.40282356E38",
+            "0.340282356E39",
+            ".340282356E39",
+            "3.4028235000000000000000000000000000001E38",
+        ] {
+            let expected_f32 = if out_of_range.starts_with('-') {
+                -f32::MAX
+            } else {
+                f32::MAX
+            };
+            let vec_val = num_vec(&[out_of_range, "0", "0"]);
+            assert!(
+                validate_vector_write_strict(
+                    &make_item(vec_val.clone()),
+                    std::slice::from_ref(&vix),
+                    &[]
+                )
+                .is_err(),
+                "strict validator must reject {out_of_range}"
+            );
+            assert_eq!(
+                vector_components_strict(&vec_val),
+                None,
+                "strict extractor must reject {out_of_range}"
+            );
+            assert!(
+                validate_vector_write(&make_item(vec_val.clone()), std::slice::from_ref(&vix), &[])
+                    .is_ok(),
+                "lenient validator must accept {out_of_range}"
+            );
+            assert_eq!(
+                vector_components(&vec_val),
+                Some(vec![expected_f32, 0.0, 0.0]),
+                "lenient extractor must accept {out_of_range}"
+            );
+        }
+
+        let boundary_a = num_vec(&["3.4028235E38", "-3.4028235E38", "0.34028235E39"]);
+        assert!(
+            validate_vector_write_strict(
+                &make_item(boundary_a.clone()),
+                std::slice::from_ref(&vix),
+                &[]
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            vector_components_strict(&boundary_a),
+            Some(vec![f32::MAX, -f32::MAX, f32::MAX])
+        );
+
+        let boundary_b = num_vec(&[
+            ".34028235E39",
+            "340282350000000000000000000000000000000",
+            "3.4028235000E38",
+        ]);
+        assert!(validate_vector_write_strict(&make_item(boundary_b.clone()), &[vix], &[]).is_ok());
+        assert_eq!(
+            vector_components_strict(&boundary_b),
+            Some(vec![f32::MAX, f32::MAX, f32::MAX])
+        );
     }
 }

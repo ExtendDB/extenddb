@@ -60,10 +60,14 @@ const COMMITTED: &str = "COMMITTED";
 const MAX_PASSES: usize = 8;
 
 /// What a token row records.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum TokenRow {
-    /// The transaction committed; holds its fingerprint.
-    Committed(String),
+    /// The transaction committed; holds its fingerprint and the row's
+    /// `created_at` ([`token_created_at`]).
+    Committed {
+        fingerprint: String,
+        created_at: Option<f64>,
+    },
     /// The send of ledger entry `txn_id` holds the token.
     InFlight { txn_id: Uuid, fingerprint: String },
 }
@@ -81,15 +85,27 @@ impl TokenRow {
                 fingerprint,
             })
         } else {
-            Ok(Self::Committed(fingerprint))
+            Ok(Self::Committed {
+                fingerprint,
+                created_at: token_created_at(row),
+            })
         }
     }
 }
 
-/// The answer for a committed token.
-fn committed_answer(stored: &str, fingerprint: &str) -> StorageError {
+/// The `created_at` of a token row, read as `TableKeyInfo::creation_date_time`
+/// is read (`ddl.rs`): epoch milliseconds, as seconds. `None` when the column
+/// is null.
+fn token_created_at(row: &Row) -> Option<f64> {
+    let millis: Option<i64> = row.get_by_name("created_at").ok().flatten();
+    millis.map(crate::cassandra_util::millis_to_seconds_f64)
+}
+
+/// The answer for a committed token whose row has fingerprint `stored` and
+/// `created_at`.
+fn committed_answer(stored: &str, created_at: Option<f64>, fingerprint: &str) -> StorageError {
     if stored == fingerprint {
-        StorageError::IdempotentReplay
+        StorageError::IdempotentReplay { created_at }
     } else {
         StorageError::IdempotentMismatch
     }
@@ -108,7 +124,7 @@ impl CassandraEngine {
         let row = query_optional::<StorageError>(
             &self.session,
             &format!(
-                "SELECT fingerprint FROM {keyspace}.idempotency_tokens_by_account \
+                "SELECT fingerprint, created_at FROM {keyspace}.idempotency_tokens_by_account \
                  WHERE account_id = ? AND \"token\" = ?"
             ),
             cdrs_tokio::query_values!(account_id, token),
@@ -118,7 +134,11 @@ impl CassandraEngine {
         match row {
             Some(row) => {
                 let stored: String = get_column(&row, "fingerprint", "check_legacy_token")?;
-                Err(committed_answer(&stored, fingerprint))
+                Err(committed_answer(
+                    &stored,
+                    token_created_at(&row),
+                    fingerprint,
+                ))
             }
             None => Ok(()),
         }
@@ -165,7 +185,10 @@ impl CassandraEngine {
                 return Ok(());
             }
             match TokenRow::from_row(&row, "reserve_idempotency_token")? {
-                TokenRow::Committed(stored) => return Err(committed_answer(&stored, fingerprint)),
+                TokenRow::Committed {
+                    fingerprint: stored,
+                    created_at,
+                } => return Err(committed_answer(&stored, created_at, fingerprint)),
                 TokenRow::InFlight {
                     fingerprint: held, ..
                 } if held != fingerprint => return Err(StorageError::IdempotentMismatch),

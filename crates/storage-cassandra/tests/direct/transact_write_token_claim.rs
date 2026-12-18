@@ -89,7 +89,7 @@ async fn a_claim_after_the_send_moved_to_committing_resolves_the_commit() {
     assert!(first.is_ok(), "the send answers its commit: {first:?}");
     let replay = request.run(&engine, &table.key_info, &token).await;
     assert!(
-        matches!(replay, Err(StorageError::IdempotentReplay)),
+        matches!(replay, Err(StorageError::IdempotentReplay { .. })),
         "the same send replays: {replay:?}"
     );
     assert_eq!(

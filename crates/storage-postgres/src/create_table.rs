@@ -352,6 +352,16 @@ impl PostgresEngine {
         // F-1: Store full ProvisionedThroughputDescription (not the input
         // ProvisionedThroughput) so DescribeTable can deserialize it without
         // failing on the missing NumberOfDecreasesToday field.
+        //
+        // A GSI that CreateTable creates has the table's status, and becomes
+        // ACTIVE with the table in `activate_due_tables`: the service reports
+        // it CREATING until the table is ACTIVE. A restore target's GSIs are
+        // written ACTIVE; `activate_restore_target` activates any that is not.
+        let gsi_status = if defer_active {
+            "ACTIVE"
+        } else {
+            actual_status.as_str()
+        };
         let mut gsi_index_ids: Vec<String> = Vec::new();
         let mut gsi_warm_records = Vec::new();
         if let Some(gsis) = &input.global_secondary_indexes {
@@ -386,7 +396,7 @@ impl PostgresEngine {
                     r"INSERT INTO indexes
                        (table_id, index_name, index_id, index_type, key_schema, projection,
                         index_status, provisioned_throughput, warm_throughput)
-                       VALUES ($1, $2, $3, 'GSI', $4, $5, 'ACTIVE', $6, $7)",
+                       VALUES ($1, $2, $3, 'GSI', $4, $5, $8, $6, $7)",
                 )
                 .bind(&table_id)
                 .bind(&gsi.index_name)
@@ -395,6 +405,7 @@ impl PostgresEngine {
                 .bind(&gsi_proj)
                 .bind(&gsi_pt)
                 .bind(&gsi_warm_json)
+                .bind(gsi_status)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -671,7 +682,7 @@ impl PostgresEngine {
                     index_name: g.index_name.clone(),
                     key_schema: g.key_schema.clone(),
                     projection: g.projection.clone(),
-                    index_status: "ACTIVE".to_owned(),
+                    index_status: gsi_status.to_owned(),
                     provisioned_throughput: Some(ProvisionedThroughputDescription {
                         read_capacity_units: g
                             .provisioned_throughput

@@ -49,7 +49,7 @@ async fn a_committed_token_answers_from_its_row_for_ten_minutes() {
     age_row(&pool, &token, "9 minutes 50 seconds").await;
     let replay = send(&pool, ACCOUNT, &token, FP_A, Duration::ZERO).await;
     assert!(
-        matches!(replay, Err(StorageError::IdempotentReplay)),
+        matches!(replay, Err(StorageError::IdempotentReplay { .. })),
         "same request at 9 min 50 s: {replay:?}"
     );
     let mismatch = send(&pool, ACCOUNT, &token, FP_B, Duration::ZERO).await;
@@ -70,7 +70,7 @@ async fn a_committed_token_answers_from_its_row_for_ten_minutes() {
     second.commit().await.expect("commit the second send");
     let after = send(&pool, ACCOUNT, &token, FP_B, Duration::ZERO).await;
     assert!(
-        matches!(after, Err(StorageError::IdempotentReplay)),
+        matches!(after, Err(StorageError::IdempotentReplay { .. })),
         "the second request after its commit: {after:?}"
     );
     drop_schema(pool, &schema).await;

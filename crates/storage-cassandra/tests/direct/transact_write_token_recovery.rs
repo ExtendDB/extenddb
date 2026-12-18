@@ -87,7 +87,7 @@ async fn recovery_of_a_running_send_keeps_it_from_committing() {
     );
     let replay = request.run(&engine, &table.key_info, &token).await;
     assert!(
-        matches!(replay, Err(StorageError::IdempotentReplay)),
+        matches!(replay, Err(StorageError::IdempotentReplay { .. })),
         "after both: {replay:?}"
     );
 }
@@ -157,7 +157,7 @@ async fn recovery_marks_the_token_before_it_deletes_the_entry() {
 
     let retry = request.run(&engine, &table.key_info, &token).await;
     assert!(
-        matches!(retry, Err(StorageError::IdempotentReplay)),
+        matches!(retry, Err(StorageError::IdempotentReplay { .. })),
         "retry after the stopped pass: {retry:?}"
     );
     assert_eq!(recover(&engine, &table.key_info, &token).await, 1);
@@ -213,7 +213,7 @@ async fn a_commit_whose_token_mark_fails_answers_the_commit() {
     assert_eq!(recover(&engine, &table.key_info, &token).await, 1);
     let retry = request.run(&engine, &table.key_info, &token).await;
     assert!(
-        matches!(retry, Err(StorageError::IdempotentReplay)),
+        matches!(retry, Err(StorageError::IdempotentReplay { .. })),
         "retry after recovery: {retry:?}"
     );
     assert_eq!(
@@ -252,7 +252,7 @@ async fn recovery_resolves_an_entry_whose_table_is_gone() {
     );
     let retry = request.run(&engine, &table.key_info, &token).await;
     assert!(
-        matches!(retry, Err(StorageError::IdempotentReplay)),
+        matches!(retry, Err(StorageError::IdempotentReplay { .. })),
         "retry after recovery: {retry:?}"
     );
 }
@@ -299,7 +299,7 @@ async fn a_row_in_flight_expires_and_a_committed_row_stays() {
         .run(&engine, &table.key_info, &committed_token)
         .await;
     assert!(
-        matches!(replay, Err(StorageError::IdempotentReplay)),
+        matches!(replay, Err(StorageError::IdempotentReplay { .. })),
         "the committed token: {replay:?}"
     );
 }
@@ -333,7 +333,7 @@ async fn a_token_stored_by_1_1_0_answers_as_committed() {
         .run(&engine, &table.key_info, &token)
         .await;
     assert!(
-        matches!(replay, Err(StorageError::IdempotentReplay)),
+        matches!(replay, Err(StorageError::IdempotentReplay { .. })),
         "same request: {replay:?}"
     );
     let other = Send::puts(&["b"])
@@ -403,7 +403,7 @@ async fn a_committed_send_keeps_its_token_past_the_in_flight_ttl() {
     assert_eq!(recover(&engine, &table.key_info, &token).await, 1);
     let retry = request.run(&engine, &table.key_info, &token).await;
     assert!(
-        matches!(retry, Err(StorageError::IdempotentReplay)),
+        matches!(retry, Err(StorageError::IdempotentReplay { .. })),
         "retry after recovery: {retry:?}"
     );
     assert_eq!(
