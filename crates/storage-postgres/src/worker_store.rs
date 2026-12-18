@@ -32,6 +32,24 @@ impl WorkerStore for PostgresEngine {
 /// such requests can delay the drop by seconds.
 const HOLDER_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// The statement of `activate_due_tables`: it activates every due `CREATING`
+/// table and, in its `gsi_activated` and `vector_activated` CTEs, the GSIs and
+/// the vector indexes created with it, and returns the names of the tables.
+const ACTIVATE_DUE_TABLES_SQL: &str = r"WITH activated AS (
+                UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL
+                 WHERE table_status = 'CREATING' AND status_transition_at <= NOW()
+                 RETURNING table_id, table_name
+              ), gsi_activated AS (
+                UPDATE indexes SET index_status = 'ACTIVE'
+                 WHERE index_status = 'CREATING'
+                   AND table_id IN (SELECT table_id FROM activated)
+              ), vector_activated AS (
+                UPDATE vector_indexes SET index_status = 'ACTIVE'
+                 WHERE index_status = 'CREATING' AND backfilling IS NULL
+                   AND table_id IN (SELECT table_id FROM activated)
+              )
+              SELECT table_name FROM activated";
+
 /// What one pass of [`PostgresEngine::control_plane_pass`] did.
 pub(crate) struct ControlPlanePass {
     /// `(table_name, transition)` pairs, for the caller's log.
@@ -201,25 +219,10 @@ impl PostgresEngine {
     /// (`build_table_description`), so it reports both before this statement
     /// or both after it.
     async fn activate_due_tables(&self) -> Result<Vec<String>, StorageError> {
-        let activated: Vec<(String,)> = sqlx::query_as(
-            r"WITH activated AS (
-                UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL
-                 WHERE table_status = 'CREATING' AND status_transition_at <= NOW()
-                 RETURNING table_id, table_name
-              ), gsi_activated AS (
-                UPDATE indexes SET index_status = 'ACTIVE'
-                 WHERE index_status = 'CREATING'
-                   AND table_id IN (SELECT table_id FROM activated)
-              ), vector_activated AS (
-                UPDATE vector_indexes SET index_status = 'ACTIVE'
-                 WHERE index_status = 'CREATING' AND backfilling IS NULL
-                   AND table_id IN (SELECT table_id FROM activated)
-              )
-              SELECT table_name FROM activated",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let activated: Vec<(String,)> = sqlx::query_as(ACTIVATE_DUE_TABLES_SQL)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
         Ok(activated.into_iter().map(|(name,)| name).collect())
     }
 
@@ -299,5 +302,32 @@ impl PostgresEngine {
             crate::data::storage_holders(&self.data_pool, relations, LockHolders::Any).await
         }
         .map_err(|e| StorageError::Internal(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ACTIVATE_DUE_TABLES_SQL;
+
+    /// The GSIs of the tables the statement activates turn `ACTIVE` in a CTE
+    /// of that statement, so a `DescribeTable` reads them in the status of the
+    /// table.
+    #[test]
+    fn the_activation_statement_activates_the_gsis_of_the_activated_tables() {
+        let sql = ACTIVATE_DUE_TABLES_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            sql.starts_with("WITH activated AS ( UPDATE tables SET table_status = 'ACTIVE'"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "gsi_activated AS ( UPDATE indexes SET index_status = 'ACTIVE' \
+                 WHERE index_status = 'CREATING' AND table_id IN (SELECT table_id FROM activated) )"
+            ),
+            "{sql}"
+        );
     }
 }

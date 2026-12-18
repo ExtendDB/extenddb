@@ -12,8 +12,8 @@
 
 use extenddb_core::types::{
     CreateTableInput, DescribeTableInput, DistanceFunction, IndexStatus, Projection,
-    ProjectionType, TableStatus, UpdateTableInput, VectorAttribute, VectorIndexSpecification,
-    VectorIndexUpdate,
+    ProjectionType, TableDescription, TableStatus, UpdateTableInput, VectorAttribute,
+    VectorIndexSpecification, VectorIndexUpdate,
 };
 use extenddb_storage::TableEngine;
 
@@ -64,34 +64,8 @@ fn input() -> CreateTableInput {
     input
 }
 
-/// The table's status, the vector index's and the GSI's, as `DescribeTable`
-/// reports them.
-async fn states(engine: &SqliteEngine) -> (TableStatus, IndexStatus, String) {
-    let desc = engine
-        .describe_table(
-            ACCOUNT,
-            DescribeTableInput {
-                table_name: TABLE.to_owned(),
-            },
-        )
-        .await
-        .expect("describe");
-    let index = desc.vector_indexes.expect("the vector index")[0].index_status;
-    let gsi = desc.global_secondary_indexes.expect("the GSI")[0]
-        .index_status
-        .clone();
-    (desc.table_status, index, gsi)
-}
-
-/// A `DescribeTable` that has read the table row `CREATING` when the pass
-/// activating the table and its indexes commits reports the indexes
-/// `CREATING` too: it reads every catalog row from one snapshot. The startup
-/// rebuild of `CREATING` GSIs leaves the GSI alone while the table is
-/// `CREATING`, and the pass leaves the GSI of a table that is not due
-/// `CREATING`.
-#[tokio::test]
-async fn a_description_read_across_the_activation_reports_one_status() {
-    let (engine, _dir) = file_engine(60).await;
+/// `input` with the GSI `by-g` on `g`.
+fn input_with_gsi() -> CreateTableInput {
     let mut with_gsi = input();
     with_gsi.attribute_definitions.push(
         serde_json::from_value(serde_json::json!({"AttributeName": "g", "AttributeType": "S"}))
@@ -105,6 +79,43 @@ async fn a_description_read_across_the_activation_reports_one_status() {
         }))
         .expect("GSI"),
     ]);
+    with_gsi
+}
+
+/// The table's status, the vector index's and the GSI's in `desc`.
+fn statuses(desc: TableDescription) -> (TableStatus, IndexStatus, String) {
+    let index = desc.vector_indexes.expect("the vector index")[0].index_status;
+    let gsi = desc.global_secondary_indexes.expect("the GSI")[0]
+        .index_status
+        .clone();
+    (desc.table_status, index, gsi)
+}
+
+/// The statuses of `table_name`, as `DescribeTable` reports them.
+async fn states(engine: &SqliteEngine, table_name: &str) -> (TableStatus, IndexStatus, String) {
+    statuses(
+        engine
+            .describe_table(
+                ACCOUNT,
+                DescribeTableInput {
+                    table_name: table_name.to_owned(),
+                },
+            )
+            .await
+            .expect("describe"),
+    )
+}
+
+/// A `DescribeTable` that has read the table row `CREATING` when the pass
+/// activating the table and its indexes commits reports the indexes
+/// `CREATING` too: it reads every catalog row from one snapshot. The startup
+/// rebuild of `CREATING` GSIs leaves the GSI alone while the table is
+/// `CREATING`, and the pass leaves the GSI of a table that is not due
+/// `CREATING`.
+#[tokio::test]
+async fn a_description_read_across_the_activation_reports_one_status() {
+    let (engine, _dir) = file_engine(60).await;
+    let with_gsi = input_with_gsi();
     // A second table that is not due when the pass runs.
     let later = "describe_pause_later";
     let mut second = with_gsi.clone();
@@ -131,13 +142,13 @@ async fn a_description_read_across_the_activation_reports_one_status() {
         IndexStatus::Creating,
         "CREATING".to_owned(),
     );
-    assert_eq!(states(&engine).await, creating);
+    assert_eq!(states(&engine, TABLE).await, creating);
     assert_eq!(
         engine.reconcile_incomplete_gsis().await.expect("reconcile"),
         0,
         "the GSI has no build"
     );
-    assert_eq!(states(&engine).await, creating);
+    assert_eq!(states(&engine, TABLE).await, creating);
 
     let mut pause = crate::describe_pause::arm(TABLE);
     let reached = pause.take_reached();
@@ -159,10 +170,10 @@ async fn a_description_read_across_the_activation_reports_one_status() {
         assert_eq!(done, [(TABLE.to_owned(), "CREATING → active")]);
         pause.resume();
     };
-    let ((), held) = tokio::join!(activate, states(&engine));
+    let ((), held) = tokio::join!(activate, states(&engine, TABLE));
     assert_eq!(held, creating, "the description held across the activation");
     assert_eq!(
-        states(&engine).await,
+        states(&engine, TABLE).await,
         (
             TableStatus::Active,
             IndexStatus::Active,
@@ -187,6 +198,67 @@ async fn a_description_read_across_the_activation_reports_one_status() {
         ),
         (TableStatus::Creating, "CREATING"),
         "the pass leaves the GSI of a table that is not due CREATING"
+    );
+}
+
+/// The pass activates a table and the indexes created with it in one
+/// transaction. Held in that transaction after its writes, the pass reads the
+/// table and its indexes `ACTIVE` on the transaction's connection, and a
+/// `DescribeTable` at that point, which reads only committed rows, reports them
+/// all `CREATING`.
+#[tokio::test]
+async fn the_pass_activates_a_table_and_its_indexes_in_one_transaction() {
+    let (engine, _dir) = file_engine(60).await;
+    let held = "describe_pause_activation";
+    let mut request = input_with_gsi();
+    request.table_name = held.to_owned();
+    engine
+        .create_table_impl(ACCOUNT, request, false)
+        .await
+        .expect("create");
+    sqlx::query("UPDATE tables SET status_transition_at = ? WHERE table_name = ?")
+        .bind(format_timestamp(time::OffsetDateTime::UNIX_EPOCH))
+        .bind(held)
+        .execute(&engine.pool)
+        .await
+        .expect("make the transition due");
+
+    let mut pause = crate::activation_pause::arm(ACCOUNT, held);
+    let reached = pause.take_reached();
+    let read = async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), reached)
+            .await
+            .expect("the pass never reached the pause")
+            .expect("the pass reaches the pause");
+        let in_transaction =
+            crate::activation_pause::read_in_transaction().expect("the pass's read");
+        let committed = states(&engine, held).await;
+        pause.resume();
+        (statuses(in_transaction), committed)
+    };
+    let (done, (in_transaction, committed)) =
+        tokio::join!(engine.process_control_plane_transitions(), read);
+    assert_eq!(
+        done.expect("the control-plane pass"),
+        [(held.to_owned(), "CREATING → active")]
+    );
+    assert_eq!(
+        committed,
+        (
+            TableStatus::Creating,
+            IndexStatus::Creating,
+            "CREATING".to_owned()
+        ),
+        "DescribeTable while the activation transaction is open"
+    );
+    assert_eq!(
+        in_transaction,
+        (
+            TableStatus::Active,
+            IndexStatus::Active,
+            "ACTIVE".to_owned()
+        ),
+        "the activation transaction's own read"
     );
 }
 

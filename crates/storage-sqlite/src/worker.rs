@@ -84,6 +84,8 @@ impl SqliteEngine {
         .execute(&mut *activate_tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
+        #[cfg(feature = "test-hooks")]
+        crate::activation_pause::reached(self, &mut activate_tx, &activated).await;
         activate_tx
             .commit()
             .await
