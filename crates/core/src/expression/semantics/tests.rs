@@ -580,6 +580,8 @@ fn condition_operand_counts_and_types() {
             (":xx", AttributeValue::S("XX".to_owned())),
             (":l", l()),
             (":b", AttributeValue::B(vec![1])),
+            (":o", AttributeValue::Bool(true)),
+            (":z", AttributeValue::Null),
         ],
     );
     assert_eq!(
@@ -640,6 +642,15 @@ fn condition_operand_counts_and_types() {
             "{S,SS,N,NS,B,BS,BOOL,NULL,L,M,HD,DOUBLE,FLOAT,HDS,FS,DOUBLESET,DICT,DECIMAL,INT,\
              DECIMALSET,INTSET}",
         ),
+        // Measured on 2026-12-18 (#1209): an N, BOOL or NULL `:value` or a
+        // `size` call as the operand of size, ahead of the call around it.
+        ("size(:n) = :n", "size", "N"),
+        ("size(:o) = :n", "size", "BOOL"),
+        ("size(:z) = :n", "size", "NULL"),
+        ("size(size(pk)) = :n", "size", "N"),
+        ("attribute_type(size(size(pk)), :t)", "size", "N"),
+        ("begins_with(size(:n), :t)", "size", "N"),
+        ("size(:o) < :l", "size", "BOOL"),
     ] {
         assert_eq!(
             condition_err(expr, &m),
@@ -651,6 +662,11 @@ fn condition_operand_counts_and_types() {
     }
     // Measured on 2026-12-12 (#1861): a B `:value` first operand is evaluated.
     assert_eq!(condition_err("begins_with(:b, pk)", &m), "OK");
+    // Measured on 2026-12-18 (#1209): size of an S, L or B `:value` is
+    // evaluated.
+    for expr in ["size(:t) = :n", "size(:l) = :n", "size(:b) = :n"] {
+        assert_eq!(condition_err(expr, &m), "OK", "{expr}");
+    }
 }
 
 // us-east-1, 2026-12-12 and 2026-12-14, each sent twice: a first operand that

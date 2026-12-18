@@ -368,6 +368,11 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, 1) AND d = d",
             BEGINS_WITH_N,
         ),
+        # Measured 2026-12-18 (#1209).
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND size(1) = 1 AND d = d",
+            OPERAND_TYPE.format("size", "N"),
+        ),
         (
             "SELECT * FROM \"{t}-none\" WHERE pk = '{k}' AND b = contains(a, a)",
             REPEAT.format("contains", "[a]"),
@@ -572,6 +577,17 @@ BOOL_TRUE = [{"BOOL": True}]
             [{"B": b"x"}],
             REPEAT.format("contains", "[a]"),
         ),
+        # Measured 2026-12-18 (#1209): so is a size() parameter.
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND size(?) = 1 AND d = d",
+            BOOL_TRUE,
+            OPERAND_TYPE.format("size", "BOOL"),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND size(?) = 1 AND d = d",
+            [{"NULL": True}],
+            OPERAND_TYPE.format("size", "NULL"),
+        ),
     ],
 )
 def test_a_prefix_parameter_written_before_a_repeat_is_checked_for_its_type(
@@ -601,9 +617,17 @@ def test_a_prefix_parameter_written_before_a_repeat_in_a_batch(dynamodb_client, 
     assert _get(dynamodb_client, htable, "fp-b") == item
 
 
+TXN_MEMBERS = {
+    "UPDATE": "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND {where}",
+    "DELETE": "DELETE FROM \"{t}\" WHERE pk = '{k}' AND {where}",
+    "EXISTS": "EXISTS(SELECT * FROM \"{t}\" WHERE pk = '{k}' AND {where})",
+}
+
+
 # In ExecuteTransaction a call with a fault of its own is refused in the
 # position of its member, ahead of a repeat in a later member (measured
-# 2026-12-14). Each condition is the WHERE of one UPDATE member.
+# 2026-12-14). Each condition is the WHERE of one UPDATE member, or a
+# (member kind, WHERE, parameters) row.
 @pytest.mark.parametrize(
     ("conditions", "message"),
     [
@@ -623,6 +647,38 @@ def test_a_prefix_parameter_written_before_a_repeat_in_a_batch(dynamodb_client, 
             ["b = attribute_exists(1) AND b = contains(a, a)"],
             DOCUMENT_PATH.format("attribute_exists"),
         ),
+        # Measured 2026-12-18 (#1209).
+        (["size(1) = 1 AND begins_with(c, 1)"], OPERAND_TYPE.format("size", "N")),
+        (["size(1) = 1 AND b = contains(a, a)"], OPERAND_TYPE.format("size", "N")),
+        (["size(1) = 1 AND d = d"], OPERAND_TYPE.format("size", "N")),
+        (["size(size(true)) = 1 AND d = d"], OPERAND_TYPE.format("size", "BOOL")),
+        (["size(size(a, b)) = 1 AND d = d"], OPERAND_COUNT.format("size", 2)),
+        (["size(1) = 1 AND begins_with(1, c)"], OPERAND_TYPE.format("size", "N")),
+        # A begins_with first operand of the wrong type written before a
+        # refused size call is the refusal (measured 2026-12-18, #1209).
+        ([("UPDATE", "begins_with(1, c) AND size(1) = 1", None)], BEGINS_WITH_N),
+        (
+            [("DELETE", "begins_with(true, c) AND size(1) = 1", None)],
+            OPERAND_TYPE.format("begins_with", "BOOL"),
+        ),
+        (
+            [("EXISTS", "begins_with(?, c) AND size(1) = 1", N_1), "attribute_exists(a)"],
+            BEGINS_WITH_N,
+        ),
+        ([("UPDATE", "begins_with(1, 'a') AND size(1) = 1", None)], BEGINS_WITH_N),
+        ([("DELETE", "c = begins_with(1, c) AND size(1) = 1", None)], BEGINS_WITH_N),
+        (
+            [("EXISTS", "begins_with(1, c) AND size(?) = 1", BOOL_TRUE), "attribute_exists(a)"],
+            BEGINS_WITH_N,
+        ),
+        ([("UPDATE", "begins_with(1, c) AND size(size(s)) = 1", None)], BEGINS_WITH_N),
+        ([("DELETE", "(begins_with(1, c) OR size(1) = 1)", None)], BEGINS_WITH_N),
+        (
+            [("EXISTS", "(begins_with(1, c) OR size(?) = 1)", BOOL_TRUE), "attribute_exists(a)"],
+            BEGINS_WITH_N,
+        ),
+        ([("UPDATE", "(begins_with(1, c) OR size(size(s)) = 1)", None)], BEGINS_WITH_N),
+        ([("DELETE", "begins_with(1, c) AND size(1) = 1 AND d = d", None)], BEGINS_WITH_N),
     ],
 )
 def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
@@ -631,10 +687,11 @@ def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
     items = [{"pk": {"S": pk}, **REPEAT_ITEM} for pk in ("ft-w", "ft-v")]
     for item in items:
         dynamodb_client.put_item(TableName=htable, Item=item)
-    statements = [
-        {"Statement": f"UPDATE \"{htable}\" SET c = 1 WHERE pk = '{item['pk']['S']}' AND {where}"}
-        for item, where in zip(items, conditions)
-    ]
+    statements = []
+    for item, member in zip(items, conditions):
+        kind, where, parameters = ("UPDATE", member, None) if isinstance(member, str) else member
+        text = TXN_MEMBERS[kind].format(t=htable, k=item["pk"]["S"], where=where)
+        statements.append({"Statement": text, **({"Parameters": parameters} if parameters else {})})
     error = _txn_refusal(dynamodb_client, statements)["Error"]
     assert (error["Code"], error["Message"]) == (
         "ValidationException",
