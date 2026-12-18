@@ -32,7 +32,7 @@ members = [
 # release-please updates the version between these two markers
 # (release-please-config.json).
 # x-release-please-start-version
-version = "1.1.0"
+version = "1.2.0"
 # x-release-please-end
 edition = "2024"
 rust-version = "1.94.0"
@@ -53,33 +53,42 @@ homepage = "https://extenddb.org/"
 # release-please updates the first version on each line between the two
 # markers, so only internal crates belong between them.
 # x-release-please-start-version
-extenddb-core = { path = "crates/core", version = "=1.1.0" }
-extenddb-cache = { path = "crates/cache", version = "=1.1.0" }
-extenddb-backup-store = { path = "crates/backup-store", version = "=1.1.0" }
-# The engine entry turns default features off so that a member can choose
-# them: `server` asks for `default`, the WebAssembly adapter asks for none.
+extenddb-core = { path = "crates/core", version = "=1.2.0" }
+extenddb-cache = { path = "crates/cache", version = "=1.2.0" }
+extenddb-backup-store = { path = "crates/backup-store", version = "=1.2.0" }
+# The engine entry turns default features off so that each member names the
+# features it uses in its own entry: the server names `backup` and `partiql`,
+# the app names `backup`, and the WebAssembly adapter names `backup` in its
+# native entry only. `search-inequality-filters` reaches the engine through
+# the members' own features of that name.
 # Cargo unifies features over everything one command builds, so a member
-# that asks for none gets the defaults whenever the build includes a package
-# that asks for them, as `server` does: with `--workspace`, with
-# `-p <member> -p extenddb-server`, or when the member depends on `server`.
-# Built with nothing that asks for them, the engine answers the PartiQL
-# operations with UnknownOperationException.
-extenddb-engine = { path = "crates/engine", version = "=1.1.0", default-features = false }
-extenddb-storage = { path = "crates/storage", version = "=1.1.0" }
-extenddb-config = { path = "crates/config", version = "=1.1.0" }
-extenddb-storage-cassandra = { path = "crates/storage-cassandra", version = "=1.1.0" }
-extenddb-storage-mongodb = { path = "crates/storage-mongodb", version = "=1.1.0" }
-extenddb-storage-postgres = { path = "crates/storage-postgres", version = "=1.1.0" }
-extenddb-storage-sqlite = { path = "crates/storage-sqlite", version = "=1.1.0" }
-extenddb-auth = { path = "crates/auth", version = "=1.1.0" }
-extenddb-server = { path = "crates/server", version = "=1.1.0", default-features = false }
-extenddb-app = { path = "crates/app", version = "=1.1.0" }
+# gets a feature it does not name whenever the build includes a package
+# that names it, as the server does: with `--workspace`, with
+# `-p <member> -p extenddb-server`, or when the member depends on the server.
+# Built without `partiql`, the engine answers the PartiQL operations with
+# UnknownOperationException, and built off wasm32 without `backup` it answers
+# the four store-backed backup operations the same way, with a message that
+# names `backup`.
+extenddb-engine = { path = "crates/engine", version = "=1.2.0", default-features = false }
+extenddb-storage = { path = "crates/storage", version = "=1.2.0" }
+extenddb-config = { path = "crates/config", version = "=1.2.0" }
+extenddb-storage-cassandra = { path = "crates/storage-cassandra", version = "=1.2.0" }
+extenddb-storage-mongodb = { path = "crates/storage-mongodb", version = "=1.2.0" }
+extenddb-storage-postgres = { path = "crates/storage-postgres", version = "=1.2.0" }
+extenddb-storage-sqlite = { path = "crates/storage-sqlite", version = "=1.2.0" }
+extenddb-auth = { path = "crates/auth", version = "=1.2.0" }
+extenddb-server = { path = "crates/server", version = "=1.2.0", default-features = false }
+extenddb-app = { path = "crates/app", version = "=1.2.0" }
 # x-release-please-end
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# 1.0.129 added `Value::sort_all_objects`, which the transaction token hash
+# calls.
+serde_json = "1.0.129"
 toml = "0.8"
+# The text SearchVectors returns for each component of a vector.
+ryu = "1"
 
 # Error handling
 thiserror = "2"
@@ -106,13 +115,18 @@ urlencoding = { version = "2.1" }
 moka = { version = "0.12", features = ["future"] }
 
 # Database
-# cdrs-tokio stays on 9.0.x and cassandra-protocol on 4.0.x. cassandra-protocol
-# 4.1.0 moved its public BigInt to num-bigint 0.5, while bigdecimal 0.4 uses
-# num-bigint 0.4. extenddb-storage-cassandra then fails to compile. The pins
-# keep a fresh resolution, such as `cargo install` without `--locked`, on
-# versions that build.
-cdrs-tokio = { version = "~9.0.2", features = ["derive"] }
-cassandra-protocol = "~4.0.1"
+# cdrs-tokio stays on 9.1.x: 10.0.0 moves to cassandra-protocol 5 and makes
+# many of the driver's types non-exhaustive. cassandra-protocol stays on 4.1.x:
+# its public BigInt is num-bigint 0.5 (4.1.0 moved it from 0.4 in a minor
+# release), and extenddb-storage-cassandra converts bigdecimal's num-bigint 0.4
+# value into that type. The pins keep a fresh resolution, such as
+# `cargo install` without `--locked`, on versions that build.
+# `rust-tls` is the driver's TLS transport (`[storage.cassandra.tls]`,
+# issue #472); it uses the rustls below.
+cdrs-tokio = { version = "~9.1.0", features = ["derive", "rust-tls"] }
+cassandra-protocol = "~4.1.0"
+# The BigInt of cassandra-protocol 4.1 (see above).
+num-bigint = "0.5"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "json", "time", "uuid", "bigdecimal", "derive"] }
 # SQLite's C API, for the online backup API that sqlx does not expose. The
 # crate declares `links = "sqlite3"`, so one build holds one version of it:
@@ -208,6 +222,9 @@ web-time = "1"
 # TLS
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
+# The platform's root certificates, for a `[storage.cassandra.tls]` section
+# with no `ca_path`.
+rustls-native-certs = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 
 # Process management

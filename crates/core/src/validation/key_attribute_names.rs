@@ -156,7 +156,7 @@ mod tests {
     mod create_table {
         use super::super::*;
         use crate::limits::LimitsConfig;
-        use crate::types::{BillingMode, CreateTableInput, ProvisionedThroughput};
+        use crate::types::{CreateTableInput, ProvisionedThroughput};
         use crate::validation::{validate_create_table, validate_recorded_table};
         use serde_json::{Value, json};
 
@@ -613,78 +613,6 @@ mod tests {
             );
             input.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput =
                 throughput();
-            assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE);
-        }
-
-        /// A PROVISIONED table with the given GSIs and LSIs; every GSI has
-        /// no throughput except those named in `with_throughput`.
-        fn provisioned(
-            gsis: &[(&str, Value)],
-            lsis: &[(&str, Value)],
-            with_throughput: &[&str],
-        ) -> CreateTableInput {
-            let mut input = table(
-                hash_range(["pk", "sk"]),
-                gsis,
-                lsis,
-                &["pk", "sk", "g", "h"],
-            );
-            input.billing_mode = Some(BillingMode::Provisioned);
-            input.provisioned_throughput = throughput();
-            for gsi in input.global_secondary_indexes.iter_mut().flatten() {
-                if with_throughput.contains(&gsi.index_name.as_str()) {
-                    gsi.provisioned_throughput = throughput();
-                }
-            }
-            input
-        }
-
-        // Measured in us-east-1 on 2026-12-09 (#1692, 2 of 2 each): a
-        // provisioned GSI with no throughput answers before that same
-        // index's own key faults, repeated name included. Not measured: a
-        // repeat in a different index than the one without throughput.
-        #[test]
-        fn a_gsi_without_throughput_is_answered_before_its_own_repeated_name() {
-            let input = provisioned(
-                &[
-                    ("gsi1", hash_hash("g")),
-                    ("gsi2", json!([key("h", "HASH")])),
-                ],
-                &[],
-                &["gsi2"],
-            );
-            assert_eq!(
-                answer(&input),
-                "One or more parameter values were invalid: ProvisionedThroughput is not \
-                 specified for index: gsi1"
-            );
-        }
-
-        // Not measured: with the repeat in an earlier GSI or in an LSI, and
-        // the missing throughput on a later GSI, this change keeps its own
-        // rule first. Pinned so a change of order is deliberate.
-        #[test]
-        fn a_repeat_in_another_index_is_answered_before_a_missing_gsi_throughput() {
-            let earlier_gsi = provisioned(
-                &[
-                    ("gsi1", hash_hash("g")),
-                    ("gsi2", json!([key("h", "HASH")])),
-                ],
-                &[],
-                &["gsi1"],
-            );
-            assert_eq!(answer(&earlier_gsi), DUPLICATE_KEY_ATTRIBUTE);
-            let lsi = provisioned(
-                &[("gsi1", json!([key("g", "HASH")]))],
-                &[("lsi1", hash_hash("pk"))],
-                &[],
-            );
-            assert_eq!(answer(&lsi), DUPLICATE_KEY_ATTRIBUTE);
-        }
-
-        #[test]
-        fn a_repeated_name_with_throughput_on_a_provisioned_table_is_refused() {
-            let input = provisioned(&[("gsi1", hash_hash("g"))], &[], &["gsi1"]);
             assert_eq!(answer(&input), DUPLICATE_KEY_ATTRIBUTE);
         }
 

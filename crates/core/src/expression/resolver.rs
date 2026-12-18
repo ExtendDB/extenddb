@@ -26,14 +26,9 @@ use super::ast::{CompareOp, Expr, PathElement};
 pub struct ExpressionMaps {
     pub names: HashMap<String, String>,
     pub values: HashMap<String, AttributeValue>,
-    /// Set by the engine when the update arrived as legacy `AttributeUpdates`
-    /// and was desugared into an update expression. The service sizes that
-    /// form against the item limit differently from an expression.
-    pub legacy_attribute_updates: bool,
     /// Set by the engine for an update translated from a PartiQL `UPDATE`.
-    /// The service sizes that statement by its finished item alone, as it
-    /// sizes a transacted Update, and not by the statement as it sizes
-    /// `UpdateItem`.
+    /// The service sizes that statement by its finished item alone, and not
+    /// by the statement as it sizes `UpdateItem`.
     pub finished_item_sizing: bool,
     /// Pre-parsed `BigDecimal` values for numeric placeholders, `None` for a
     /// placeholder whose `N` is not a number the service can store.
@@ -59,7 +54,6 @@ impl ExpressionMaps {
         let mut maps = Self {
             names,
             values,
-            legacy_attribute_updates: false,
             finished_item_sizing: false,
             parsed_numerics: HashMap::new(),
         };
@@ -570,6 +564,11 @@ pub fn attribute_type_code(val: &AttributeValue) -> &'static str {
     }
 }
 
+/// The type of every attribute a path may name, as the service lists it in a
+/// `ConditionExpression`, `FilterExpression` or `SearchConditionExpression` refusal.
+pub(crate) const ANY_TYPE: &str = "{S,SS,N,NS,B,BS,BOOL,NULL,L,M,HD,DOUBLE,FLOAT,HDS,FS,DOUBLESET,\
+                                   DICT,DECIMAL,INT,DECIMALSET,INTSET}";
+
 /// Reject ordering comparisons (`<`, `<=`, `>`, `>=`) and `BETWEEN` whose
 /// literal (expression-attribute-value) operand is a non-orderable type. Only
 /// S, N and B are orderable in Amazon DynamoDB. A document path is not checked
@@ -591,15 +590,15 @@ pub fn validate_ordering_operand_types(
     match expr {
         Expr::Compare { left, op, right } => {
             if let Some(symbol) = ordering_op_symbol(*op) {
-                reject_non_orderable_literal(left, maps, symbol)?;
-                reject_non_orderable_literal(right, maps, symbol)?;
+                reject_non_orderable_operand(left, maps, symbol)?;
+                reject_non_orderable_operand(right, maps, symbol)?;
             }
             Ok(())
         }
         Expr::Between { operand, low, high } => {
-            reject_non_orderable_literal(operand, maps, "BETWEEN")?;
-            reject_non_orderable_literal(low, maps, "BETWEEN")?;
-            reject_non_orderable_literal(high, maps, "BETWEEN")
+            reject_non_orderable_operand(operand, maps, "BETWEEN")?;
+            reject_non_orderable_operand(low, maps, "BETWEEN")?;
+            reject_non_orderable_operand(high, maps, "BETWEEN")
         }
         Expr::And(left, right) | Expr::Or(left, right) => {
             validate_ordering_operand_types(left, maps)?;
@@ -607,6 +606,15 @@ pub fn validate_ordering_operand_types(
         }
         Expr::Not(inner) => validate_ordering_operand_types(inner, maps),
         _ => Ok(()),
+    }
+}
+
+/// The `DynamoDB` symbol for a comparison operator.
+pub(crate) fn compare_op_symbol(op: CompareOp) -> &'static str {
+    match op {
+        CompareOp::Eq => "=",
+        CompareOp::Ne => "<>",
+        other => ordering_op_symbol(other).unwrap_or_default(),
     }
 }
 
@@ -622,21 +630,32 @@ fn ordering_op_symbol(op: CompareOp) -> Option<&'static str> {
     }
 }
 
-/// Reject a literal (`:value`) operand whose resolved type is not orderable.
-/// Non-literal operands (document paths, function results) are left to runtime.
-fn reject_non_orderable_literal(
+/// Reject an operand whose type is not orderable: a literal (`:value`) whose
+/// resolved type is not S, N or B, and a condition function other than
+/// `size`, which is a BOOL where the semantic pass takes one as an operand
+/// (see `validate_condition_semantics`; measured 2026-12-12:
+/// `pk < attribute_exists(a)` names `<` and BOOL).
+/// Document paths and `size` are left to runtime.
+fn reject_non_orderable_operand(
     operand: &Expr,
     maps: &ExpressionMaps,
     op_label: &str,
 ) -> Result<(), DynamoDbError> {
-    if let Expr::Placeholder(placeholder) = operand
-        && let Some(val) = maps.values.get(placeholder)
-        && !matches!(
-            val,
-            AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_)
-        )
-    {
-        let type_code = attribute_type_code(val);
+    let type_code = match operand {
+        Expr::Placeholder(placeholder) => maps
+            .values
+            .get(placeholder)
+            .filter(|val| {
+                !matches!(
+                    val,
+                    AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_)
+                )
+            })
+            .map(attribute_type_code),
+        Expr::Function { name, .. } if name != "size" => Some("BOOL"),
+        _ => None,
+    };
+    if let Some(type_code) = type_code {
         return Err(DynamoDbError::ValidationException(format!(
             "Incorrect operand type for operator or function; operator or function: {op_label}, operand type: {type_code}"
         )));

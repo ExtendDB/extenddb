@@ -123,7 +123,7 @@ jobs:
           # release-crates build with --locked, so a tag on a commit that
           # fails here could not be released.
           cargo metadata --locked --format-version 1 > /dev/null \
-            || { echo "::error::Cargo.lock does not match Cargo.toml; wait for push-release-pr's commit"; exit 1; }
+            || { echo "::error::Cargo.lock does not match Cargo.toml: push-release-pr's commit has not landed. Wait for it. If the release.yml run of the last push to main has ended without it, the log of its prepare-release-pr, assemble-notes or push-release-pr job gives the cause"; exit 1; }
 
       - name: The release freezes the catalog migrations it ships
         if: env.IS_RELEASE_PR == 'true'
@@ -172,7 +172,14 @@ jobs:
           done <<< "$RP_FILES"
 
           # push-release-pr's commit, if it has landed: the same author, and
-          # only content changes to regular files on its allowed list.
+          # only content changes to regular files on its allowed list, plus
+          # the assembly of the upgrade notes (release.yml, assemble-notes):
+          # a content change to the upgrade manual or to
+          # docs/manuals/upgrade-notes-assembled.txt that keeps the file's
+          # mode, and the deletion of a file directly in
+          # docs/manuals/upgrade-notes/ other than its README, each a regular
+          # file of mode 100644 or 100755. devtools/upgrade-notes check
+          # refuses a note or the edits file that is not a regular file.
           # Authorship is not authenticated. The ruleset on the release
           # branch (packaging/README.md, one-time setup) lets only the App
           # push to it, and the main ruleset's approval of the last push
@@ -190,8 +197,18 @@ jobs:
             # git quotes an unusual path, which then matches no entry below.
             while IFS=$'\t' read -r meta f; do
               read -r old_mode new_mode _ _ status <<< "$meta"
-              [[ "$old_mode" == ":100644" && "$new_mode" == "100644" && "$status" == "M" ]] \
-                || { echo "::error::the second commit's change to ${f} is '${status}' from ${old_mode#:} to ${new_mode}; only content changes are allowed"; exit 1; }
+              old_mode=${old_mode#:}
+              if [[ "$old_mode" =~ ^100(644|755)$ ]]; then
+                case "${status} ${f}" in
+                  "M docs/manuals/07-upgrade-manual.md" | "M docs/manuals/upgrade-notes-assembled.txt")
+                    [[ "$new_mode" == "$old_mode" ]] && continue ;;
+                  "D docs/manuals/upgrade-notes/README.md") ;;
+                  "D docs/manuals/upgrade-notes/"*)
+                    [[ "$f" == docs/manuals/upgrade-notes/*/* ]] || continue ;;
+                esac
+              fi
+              [[ "$old_mode" == "100644" && "$new_mode" == "100644" && "$status" == "M" ]] \
+                || { echo "::error::the second commit's change to ${f} is '${status}' from ${old_mode} to ${new_mode}; only content changes are allowed"; exit 1; }
               OK=0
               for A in "${ALLOWED[@]}"; do [[ "$f" == "$A" ]] && OK=1; done
               (( OK )) || { echo "::error::the second commit changes ${f}, which push-release-pr may not change"; exit 1; }
@@ -283,9 +300,6 @@ jobs:
         # that nothing queued ahead of it is in the commit the tag goes on.
         run: |
           set -euo pipefail
-          if ! OUT=$(python3 -I devtools/release-commit check-queue-entry "$HEAD_SHA" "$AUTOMATION" 2>&1); then
-            echo "::error::${OUT%%$'\n'*}"
-            printf '%s\n' "$OUT" | tail -n +2
-            exit 1
-          fi
-          echo "$OUT"
+          # The script writes its own ::error:: line, and set -e ends the
+          # step on its exit code.
+          python3 -I devtools/release-commit check-queue-entry "$HEAD_SHA" "$AUTOMATION"

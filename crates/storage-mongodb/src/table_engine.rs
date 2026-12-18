@@ -3,6 +3,7 @@
 
 //! `TableEngine` trait implementation for `MongoEngine`.
 
+use crate::data::stored::StoredDoc;
 use bson::{Document, doc};
 use futures::future::BoxFuture;
 use mongodb::IndexModel;
@@ -11,17 +12,17 @@ use mongodb::options::{Collation, IndexOptions};
 use extenddb_core::types::{
     AttributeDefinition, BillingMode, BillingModeSummary, CreateTableInput, DeleteTableInput,
     DescribeTableInput, GsiDescription, IndexInfo, IndexType, KeySchemaElement, ListTablesInput,
-    ListTablesOutput, LsiDescription, OnDemandThroughput, ProvisionedThroughputDescription,
-    ScalarAttributeType, SseDescription, SseType, TableDescription, TableKeyInfo, TableStatus,
-    UpdateTableInput,
+    ListTablesOutput, LsiDescription, OnDemandThroughput, ProvisionedThroughput,
+    ProvisionedThroughputDescription, ScalarAttributeType, SseDescription, SseType,
+    TableDescription, TableKeyInfo, TableStatus, UpdateTableInput,
 };
 use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
-    changes_capacity, effective_attribute_definitions, enters_updating, index_arn,
-    merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
-    table_throughput_description,
+    changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
+    index_arn, merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
+    table_class_updates, table_throughput_description,
 };
 
 use crate::MongoEngine;
@@ -379,7 +380,7 @@ impl MongoEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let data_coll = self.data_db.collection::<Document>(&coll_name);
+        let data_coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         // Create index based on sort key type
         if let Some((_, sk_type)) = sk_info(&input.key_schema, &input.attribute_definitions) {
@@ -488,15 +489,9 @@ impl MongoEngine {
                     key_schema: gsi.key_schema.clone(),
                     projection: gsi.projection.clone(),
                     index_status: index_status.to_string(),
-                    provisioned_throughput: gsi.provisioned_throughput.as_ref().map(|pt| {
-                        ProvisionedThroughputDescription {
-                            read_capacity_units: pt.read_capacity_units,
-                            write_capacity_units: pt.write_capacity_units,
-                            number_of_decreases_today: 0,
-                            last_increase_date_time: None,
-                            last_decrease_date_time: None,
-                        }
-                    }),
+                    provisioned_throughput: Some(throughput_description(
+                        gsi.provisioned_throughput.as_ref(),
+                    )),
                     index_size_bytes: 0,
                     item_count: 0,
                     index_arn: index_arn_val,
@@ -570,22 +565,7 @@ impl MongoEngine {
             .as_ref()
             .map(|label| stream_arn(&self.region, account_id, &input.table_name, label));
 
-        let pt_desc = match &input.provisioned_throughput {
-            Some(pt) => ProvisionedThroughputDescription {
-                read_capacity_units: pt.read_capacity_units,
-                write_capacity_units: pt.write_capacity_units,
-                number_of_decreases_today: 0,
-                last_increase_date_time: None,
-                last_decrease_date_time: None,
-            },
-            None => ProvisionedThroughputDescription {
-                read_capacity_units: 0,
-                write_capacity_units: 0,
-                number_of_decreases_today: 0,
-                last_increase_date_time: None,
-                last_decrease_date_time: None,
-            },
-        };
+        let pt_desc = throughput_description(input.provisioned_throughput.as_ref());
 
         let billing_summary = if billing_mode == BillingMode::PayPerRequest {
             Some(BillingModeSummary {
@@ -804,6 +784,11 @@ impl MongoEngine {
         // Drop the data collection
         self.drop_collection_if_exists(&data_collection_name(table_id))
             .await?;
+        crate::metadata_engine::forget_ttl_cycle(
+            &self
+                .data_db
+                .collection::<StoredDoc>(&data_collection_name(table_id)),
+        );
 
         // The table is already DELETING, so data-plane readers are rejected;
         // unlike individual index deletion, physical cleanup can safely occur
@@ -1006,6 +991,43 @@ impl MongoEngine {
             return Err(capacity_change_in_window(&input.table_name));
         }
         let opens_window = enters_updating(&input, &stored);
+        // Counted on the document read here. The write below of a request that
+        // names a TableClass matches only the value read, so of class changes
+        // sent at the same moment no more than the limit apply, and none is
+        // left uncounted.
+        let class_read = table_doc.get_str("table_class_updates").ok();
+        let updating = if input.table_class.is_some()
+            && transition_read.is_some_and(|at| at > bson::DateTime::now())
+        {
+            Some(self.control_plane_delay_seconds().await)
+        } else {
+            None
+        };
+        let class_updates = match table_class_updates(
+            &input,
+            stored.table_class,
+            class_read,
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+            updating,
+        ) {
+            Ok(updates) => updates,
+            Err((refusal, store)) => {
+                // Matched on the value read, as the write of a counted change
+                // below: a value that another request wrote since is kept.
+                if let Some(updates) = store {
+                    let mut filter = active_table_filter(&table_filter);
+                    filter.insert(
+                        "table_class_updates",
+                        class_read.map_or(bson::Bson::Null, bson::Bson::from),
+                    );
+                    tables_coll
+                        .update_one(filter, doc! { "$set": { "table_class_updates": updates } })
+                        .await
+                        .map_err(|e| StorageError::Internal(e.to_string()))?;
+                }
+                return Err(refusal);
+            }
+        };
 
         // Reject ProvisionedThroughput when the effective billing mode is
         // PAY_PER_REQUEST. The effective mode is the requested billing_mode
@@ -1037,6 +1059,36 @@ impl MongoEngine {
                 return Err(StorageError::Validation(
                     "One or more parameter values were invalid: Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST".to_owned(),
                 ));
+            }
+        }
+
+        // An index Delete naming no index of the table, or a Create naming
+        // one, is refused before the first write, in the order of the index
+        // loop below. This backend has no transaction around UpdateTable, so
+        // a refusal in that loop leaves the table changes written before it
+        // in place. The loop still refuses an index that another request
+        // creates or deletes between this read and the loop's write, and the
+        // table changes of this request then stay (#2150).
+        if let Some(updates) = &input.global_secondary_index_updates {
+            let table_id = table_doc
+                .get_str("table_id")
+                .map_err(|_| StorageError::Internal("missing table_id".to_owned()))?;
+            for update in updates {
+                let (name, deletes) = match (&update.create, &update.delete) {
+                    (Some(create), _) => (&create.index_name, false),
+                    (None, Some(delete)) => (&delete.index_name, true),
+                    (None, None) => continue,
+                };
+                let exists = match self.index_info_by_table_id_impl(table_id, name).await {
+                    Ok(_) => true,
+                    Err(StorageError::IndexNotFound(_)) => false,
+                    Err(e) => return Err(e),
+                };
+                match (deletes, exists) {
+                    (true, false) => return Err(StorageError::IndexNotFound(name.clone())),
+                    (false, true) => return Err(StorageError::IndexAlreadyExists(name.clone())),
+                    _ => {}
+                }
             }
         }
 
@@ -1090,6 +1142,9 @@ impl MongoEngine {
         if let Some(tc) = &input.table_class {
             update_doc.insert("table_class", tc);
         }
+        if let Some(updates) = &class_updates {
+            update_doc.insert("table_class_updates", updates);
+        }
 
         if let Some(odt) = &input.on_demand_throughput {
             let odt_bson = bson::to_bson(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -1142,22 +1197,41 @@ impl MongoEngine {
                     transition_read.map_or(bson::Bson::Null, bson::Bson::DateTime),
                 );
             }
+            if input.table_class.is_some() {
+                filter.insert(
+                    "table_class_updates",
+                    class_read.map_or(bson::Bson::Null, bson::Bson::from),
+                );
+            }
             let result = tables_coll
                 .update_one(filter, doc! { "$set": &update_doc })
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             if result.matched_count == 0 {
-                // Deleted or left ACTIVE since the check above, or the stream
-                // fields changed under a stream change; report which. A stream
-                // change the re-read state would still accept (a disable that
-                // overlapped an enable) is reported as not ACTIVE, the nearest
-                // of ExtendDB's answers to the service's in-progress refusal.
+                // Deleted or left ACTIVE since the check above, the stream
+                // fields changed under a stream change, or another request
+                // counted a class change under a TableClass; report which. A
+                // TableClass that lost to another class change gets the
+                // service's refusal of a TableClass while a class change
+                // applies, with the class the table now holds. A stream
+                // change the re-read state would still accept (a disable
+                // that overlapped an enable) is reported as not ACTIVE, the
+                // nearest of ExtendDB's answers to the service's in-progress
+                // refusal.
                 let current = self
                     .require_active_table(&tables_coll, &table_filter, &input.table_name)
                     .await?;
                 let current_at = current.get_datetime("status_transition_at").ok().copied();
                 if capacity_change && current_at.is_some() && current_at != transition_read {
                     return Err(capacity_change_in_window(&input.table_name));
+                }
+                if input.table_class.is_some()
+                    && current.get_str("table_class_updates").ok() != class_read
+                {
+                    return Err(class_change_in_window(
+                        &input.table_name,
+                        current.get_str("table_class").ok(),
+                    ));
                 }
                 if let Some(ss) = &input.stream_specification {
                     let table_doc = tables_coll
@@ -1849,33 +1923,7 @@ impl MongoEngine {
                 "GSI" => {
                     let idx_pt = idx_doc
                         .get("provisioned_throughput")
-                        .and_then(|b| {
-                            if b.as_null().is_some() {
-                                None
-                            } else {
-                                bson::from_bson::<extenddb_core::types::ProvisionedThroughput>(
-                                    b.clone(),
-                                )
-                                .ok()
-                            }
-                        })
-                        .map(|pt| ProvisionedThroughputDescription {
-                            read_capacity_units: pt.read_capacity_units,
-                            write_capacity_units: pt.write_capacity_units,
-                            number_of_decreases_today: 0,
-                            last_increase_date_time: None,
-                            last_decrease_date_time: None,
-                        })
-                        // The service reports ProvisionedThroughput on every
-                        // index, 0/0 for an on-demand table, and so does the
-                        // PostgreSQL backend.
-                        .or(Some(ProvisionedThroughputDescription {
-                            read_capacity_units: 0,
-                            write_capacity_units: 0,
-                            number_of_decreases_today: 0,
-                            last_increase_date_time: None,
-                            last_decrease_date_time: None,
-                        }));
+                        .and_then(|b| bson::from_bson::<ProvisionedThroughput>(b.clone()).ok());
 
                     gsis.push(GsiDescription {
                         index_name: idx_name,
@@ -1885,7 +1933,7 @@ impl MongoEngine {
                             .get_str("index_status")
                             .unwrap_or("ACTIVE")
                             .to_string(),
-                        provisioned_throughput: idx_pt,
+                        provisioned_throughput: Some(throughput_description(idx_pt.as_ref())),
                         index_size_bytes: 0,
                         item_count: 0,
                         index_arn: idx_arn,
@@ -2018,7 +2066,7 @@ impl MongoEngine {
         if let Err(e) = self.data_db.create_collection(&coll_name).await {
             tracing::debug!("index collection {coll_name} pre-exists or race: {e}");
         }
-        let coll = self.data_db.collection::<Document>(&coll_name);
+        let coll = self.data_db.collection::<StoredDoc>(&coll_name);
 
         // Sort/paginate key: (pk, sk?, base_pk, base_sk?). Same tuple
         // that scan_impl / query_impl sort by post-D-C1. Not unique —
@@ -2161,6 +2209,23 @@ fn index_info_from_doc(index_doc: &Document) -> Result<IndexInfo, StorageError> 
         index_type,
         key_schema,
         projection,
+    })
+}
+
+/// The `ProvisionedThroughput` that the `CreateTable` answer lists on the
+/// table and on each GSI, and `DescribeTable` on each GSI: `units`, the
+/// request's or the catalog document's, and 0 and 0 when there are none. The
+/// service lists the member on every GSI, with 0 and 0 on an on-demand table
+/// (measured in us-east-1 on 18 Dec 2026).
+fn throughput_description(
+    units: Option<&ProvisionedThroughput>,
+) -> ProvisionedThroughputDescription {
+    units.map_or_else(ProvisionedThroughputDescription::default, |pt| {
+        ProvisionedThroughputDescription {
+            read_capacity_units: pt.read_capacity_units,
+            write_capacity_units: pt.write_capacity_units,
+            ..ProvisionedThroughputDescription::default()
+        }
     })
 }
 

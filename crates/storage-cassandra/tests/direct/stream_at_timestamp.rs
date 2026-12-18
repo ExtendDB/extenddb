@@ -25,7 +25,7 @@ async fn test_at_timestamp_seek_skips_a_clamped_record_older_than_t() {
         return;
     }
     let engine = setup_engine().await;
-    let (key_info, label) = setup_stream_table(&engine, "StreamClampSeek").await;
+    let (key_info, label, _dropped) = setup_stream_table(&engine, "StreamClampSeek").await;
     let view = StreamViewType::NewAndOldImages;
 
     let mut item = BTreeMap::new();
@@ -144,7 +144,7 @@ async fn test_at_timestamp_seek_reads_only_the_shards_range() {
     }
     let engine = setup_engine().await;
     let name = "StreamSeekRange";
-    let (key_info, old_label) = setup_stream_table(&engine, name).await;
+    let (key_info, old_label, _dropped) = setup_stream_table(&engine, name).await;
     activate(&engine).await;
     let account = key_info.account_id.as_str();
     let view = StreamViewType::NewAndOldImages;
