@@ -619,6 +619,7 @@ impl CassandraEngine {
         // request read (`tables_write_condition`).
         // This avoids mixing plain/LWT writes on the tables row (created with IF NOT EXISTS).
         if !table_cols.is_empty() {
+            crate::test_hooks::before_update_table_write(account_id).await;
             let warm_col = table_cols
                 .iter()
                 .position(|(col, _)| *col == "warm_throughput");
@@ -1185,8 +1186,9 @@ mod tests {
         // A table created without a stream has both stream columns null, so
         // its first enable binds two nulls. `table_id` keeps a row that does
         // not exist from meeting the condition.
-        let stream_only =
-            "IF table_id = ? AND table_status != 'DELETING' AND stream_specification = ? AND stream_label = ?".to_owned();
+        let stream_only = "IF table_id = ? AND table_status != 'DELETING' \
+             AND stream_specification = ? AND stream_label = ?"
+            .to_owned();
         assert_eq!(
             condition(None, Some((None, None))),
             (
