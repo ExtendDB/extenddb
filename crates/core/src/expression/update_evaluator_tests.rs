@@ -689,9 +689,11 @@ fn set_intermediate_map_path_missing_fails() {
 
 /// A SET path through a list index past the end of the list, with more path
 /// elements after the index, is invalid for update, as a path through a
-/// missing map key is. `k` is `[4, 5]`, `e` is `[]` and `m` is `{x: 1}`
-/// (measured 2026-11-20, and 2026-12-13 for `k[2]` and `e[0]`, us-east-1,
-/// `UpdateItem`, each request twice). The ADD form is in
+/// missing map key is. So is a path through an element that an earlier SET
+/// clause of the update appends. `k` is `[4, 5]`, `e` is `[]`, `m` is
+/// `{x: 1}`, the item has no `zz`, and `:m` is `{}` (measured 2026-11-20,
+/// 2026-12-13 for `k[2]` and `e[0]`, and 2026-12-18 for two clauses,
+/// us-east-1, `UpdateItem`, each request twice). The ADD form is in
 /// `update_add_parent_tests.rs`.
 #[test]
 fn a_path_through_a_list_index_past_the_end() {
@@ -706,21 +708,38 @@ fn a_path_through_a_list_index_past_the_end() {
             AttributeValue::M(BTreeMap::from([("x".to_owned(), n("1"))])),
         ),
     ]);
-    let values = HashMap::from([("v".to_owned(), n("1"))]);
-    for expression in [
-        "SET k[5].x = :v",
-        "SET k[5][0] = :v",
-        "SET k[2].x = :v",
-        "SET e[0].x = :v",
-        "SET m.q.x = :v",
-    ] {
+    let values = HashMap::from([
+        ("v".to_owned(), n("1")),
+        ("m".to_owned(), AttributeValue::M(BTreeMap::new())),
+    ]);
+    let refused = |expression: &str| {
         let mut item = stored.clone();
         let result = apply(expression, &mut item, HashMap::new(), values.clone());
         assert!(
             matches!(&result, Err(DynamoDbError::ValidationException(m)) if m == INVALID),
             "`{expression}`: {result:?}"
         );
-        assert_eq!(item, stored, "`{expression}`");
+        item
+    };
+    for expression in [
+        "SET k[5].x = :v",
+        "SET k[5][0] = :v",
+        "SET k[2].x = :v",
+        "SET e[0].x = :v",
+        "SET m.q.x = :v",
+        "SET k[2].x = :v, k[5] = :m",
+    ] {
+        assert_eq!(refused(expression), stored, "`{expression}`");
+    }
+    // The first clause appends to the item before the second one fails, and
+    // the caller drops the item of a failed update.
+    for expression in [
+        "SET k[5] = :m, k[2].x = :v",
+        "SET k[3] = :m, k[2].x = :v",
+        "SET e[5] = :m, e[0].x = :v",
+        "SET k[5] = :m, k[2].x = zz",
+    ] {
+        refused(expression);
     }
 }
 

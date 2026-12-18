@@ -45,6 +45,7 @@ pub(crate) fn apply_update(
         == 1;
     for action in actions {
         if let UpdateAction::Set { path, value } = action {
+            remove::refuse_parent_added_by_set(path, &snapshot, item, maps)?;
             let resolved_value = evaluate_set_value(value, &snapshot, maps, each_first)?;
             set_path(item, path, resolved_value, maps)?;
         }
