@@ -105,7 +105,7 @@ fn deserialize_placeholder_map<'de, D, T>(
 where
     D: Deserializer<'de>,
 {
-    let Some(raw) = Option::<serde_json::Map<String, Value>>::deserialize(deserializer)? else {
+    let Some(raw) = crate::plain_json::option_object(deserializer)? else {
         return Ok(None);
     };
     if raw.is_empty() {
@@ -392,7 +392,7 @@ pub fn deserialize_exclusive_start_key<'de, D>(deserializer: D) -> Result<Option
 where
     D: Deserializer<'de>,
 {
-    let Some(raw) = Option::<serde_json::Map<String, Value>>::deserialize(deserializer)? else {
+    let Some(raw) = crate::plain_json::option_object(deserializer)? else {
         return Ok(None);
     };
     let mut out = Item::new();

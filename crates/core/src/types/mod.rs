@@ -8,6 +8,7 @@ mod import_export;
 mod item;
 mod key_schema;
 mod query;
+pub mod sse_specification;
 mod stream;
 mod table;
 mod transaction;
@@ -50,6 +51,7 @@ pub use key_schema::{
 pub use query::{
     Condition, QueryInput, QueryOutput, ScanInput, ScanOutput, Select, saturated_int32,
 };
+pub use sse_specification::SseSpecification;
 pub use stream::{
     DescribeStreamInput, DescribeStreamOutput, GetRecordsInput, GetRecordsOutput,
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,

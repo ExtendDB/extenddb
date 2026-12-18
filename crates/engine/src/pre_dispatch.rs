@@ -105,7 +105,9 @@ pub fn parse_request<'a>(
     body: &[u8],
 ) -> Result<ParsedRequest<'a>, DynamoDbError> {
     let operation = check_operation(operation)?;
-    let body = serde_json::from_slice(body).map_err(|e| malformed_body_error(&e))?;
+    // Every key is an ordinary member, as the service reads it (see
+    // `extenddb_core::plain_json`).
+    let body = extenddb_core::plain_json::from_slice(body).map_err(|e| malformed_body_error(&e))?;
     Ok(operation.with_body(body))
 }
 
@@ -145,6 +147,21 @@ impl ParsedRequest<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key `$serde_json::private::RawValue` is an ordinary member of the
+    /// body, not the JSON text of its value (#2076).
+    #[test]
+    fn the_raw_value_key_is_a_member_of_the_body() {
+        let parsed = parse_request(
+            "ListTables",
+            br#"{"$serde_json::private::RawValue":"{\"Limit\":0}"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.body,
+            serde_json::json!({ "$serde_json::private::RawValue": "{\"Limit\":0}" })
+        );
+    }
 
     fn error_type(err: &DynamoDbError) -> String {
         err.full_error_type()

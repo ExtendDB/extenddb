@@ -195,8 +195,8 @@ pub(crate) async fn execute_query_sql(
     exclusive_start_key: Option<&Item>,
     pagination_binds: &PaginationBinds,
     pool: &sqlx::PgPool,
-) -> Result<Vec<serde_json::Value>, StorageError> {
-    let mut query = sqlx::query_as::<_, (serde_json::Value,)>(sqlx::AssertSqlSafe(sql));
+) -> Result<Vec<crate::data::ItemJson>, StorageError> {
+    let mut query = sqlx::query_as::<_, (crate::data::ItemJson,)>(sqlx::AssertSqlSafe(sql));
     query = query.bind(pk_text.to_owned());
 
     // Bind sort key condition values
@@ -235,7 +235,7 @@ pub(crate) async fn execute_query_sql(
         }
     }
 
-    let rows: Vec<(serde_json::Value,)> = query.fetch_all(pool).await.map_err(db_error)?;
+    let rows: Vec<(crate::data::ItemJson,)> = query.fetch_all(pool).await.map_err(db_error)?;
 
     Ok(rows.into_iter().map(|(v,)| v).collect())
 }
@@ -245,14 +245,14 @@ fn bind_sk_condition<'q>(
     query: sqlx::query::QueryAs<
         'q,
         sqlx::Postgres,
-        (serde_json::Value,),
+        (crate::data::ItemJson,),
         sqlx::postgres::PgArguments,
     >,
     sk_cond: &SortKeyCondition,
     sk_type: ScalarAttributeType,
     maps: &ExpressionMaps,
 ) -> Result<
-    sqlx::query::QueryAs<'q, sqlx::Postgres, (serde_json::Value,), sqlx::postgres::PgArguments>,
+    sqlx::query::QueryAs<'q, sqlx::Postgres, (crate::data::ItemJson,), sqlx::postgres::PgArguments>,
     StorageError,
 > {
     match sk_cond {
@@ -317,11 +317,12 @@ pub(crate) fn bind_sk_value<'q>(
     query: sqlx::query::QueryAs<
         'q,
         sqlx::Postgres,
-        (serde_json::Value,),
+        (crate::data::ItemJson,),
         sqlx::postgres::PgArguments,
     >,
     sk: &SortKeyValue,
-) -> sqlx::query::QueryAs<'q, sqlx::Postgres, (serde_json::Value,), sqlx::postgres::PgArguments> {
+) -> sqlx::query::QueryAs<'q, sqlx::Postgres, (crate::data::ItemJson,), sqlx::postgres::PgArguments>
+{
     match sk {
         SortKeyValue::S(s) => query.bind(s.clone()),
         SortKeyValue::N(n) => query.bind(n.clone()),
@@ -342,8 +343,8 @@ pub(crate) async fn execute_scan_sql(
     base_sk_info: Option<&(String, ScalarAttributeType)>,
     base_pk_attr_name: Option<&str>,
     pool: &sqlx::PgPool,
-) -> Result<Vec<serde_json::Value>, StorageError> {
-    let mut query = sqlx::query_as::<_, (serde_json::Value,)>(sqlx::AssertSqlSafe(sql));
+) -> Result<Vec<crate::data::ItemJson>, StorageError> {
+    let mut query = sqlx::query_as::<_, (crate::data::ItemJson,)>(sqlx::AssertSqlSafe(sql));
 
     if let Some(start_key) = exclusive_start_key {
         // Bind index/table PK: every HASH attribute of the key schema,
@@ -375,7 +376,7 @@ pub(crate) async fn execute_scan_sql(
         }
     }
 
-    let rows: Vec<(serde_json::Value,)> = query.fetch_all(pool).await.map_err(db_error)?;
+    let rows: Vec<(crate::data::ItemJson,)> = query.fetch_all(pool).await.map_err(db_error)?;
 
     Ok(rows.into_iter().map(|(v,)| v).collect())
 }

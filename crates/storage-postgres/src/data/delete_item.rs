@@ -99,7 +99,7 @@ impl PostgresEngine {
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                let old: Option<(serde_json::Value,)> = bind_sk_fetch_optional!(
+                let old: Option<(crate::data::ItemJson,)> = bind_sk_fetch_optional!(
                     sqlx::AssertSqlSafe(select_sql),
                     pk_text.as_ref(),
                     &sk,
@@ -284,7 +284,7 @@ impl PostgresEngine {
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                let old: Option<(serde_json::Value,)> =
+                let old: Option<(crate::data::ItemJson,)> =
                     sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
                         .bind(pk_text.as_ref())
                         .fetch_optional(&mut *tx)

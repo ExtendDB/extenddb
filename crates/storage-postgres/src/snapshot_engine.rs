@@ -1080,7 +1080,7 @@ fn keyset_stream(
 /// so the row is decoded by `data::json_to_item`, as every other reader of the
 /// column decodes it.
 fn decode_row(data: &str) -> Result<Item, StorageError> {
-    let value: serde_json::Value = serde_json::from_str(data)
+    let value = extenddb_core::plain_json::from_str(data)
         .map_err(|e| StorageError::Internal(format!("Parse item: {e}")))?;
     crate::data::json_to_item(value)
 }

@@ -18,7 +18,7 @@ use std::time::Duration;
 use extenddb_core::types::{
     AttributeDefinition, BackupDescription, BackupDetails, BackupSummary, GsiInput, Item,
     KeySchemaElement, LsiInput, Projection, RestoreSummary, ScalarAttributeType,
-    SourceTableDetails, StreamSpecification, TableDescription,
+    SourceTableDetails, SseSpecification, StreamSpecification, TableDescription,
 };
 use extenddb_storage::backup_catalog::{
     AbandonedLegacyBackup, BackupRow, BackupStatus, JOB_HEARTBEAT_INTERVAL, JobBound,
@@ -638,7 +638,7 @@ impl PostgresEngine {
             String,
             Option<serde_json::Value>,
             Option<String>,
-            Option<serde_json::Value>,
+            Option<crate::data::ItemJson>,
             Option<serde_json::Value>,
             Option<serde_json::Value>,
             Option<String>,
@@ -710,7 +710,7 @@ impl PostgresEngine {
                 global_secondary_indexes: gsis,
                 local_secondary_indexes: lsis,
                 table_class,
-                sse_specification: sse,
+                sse_specification: sse.map(|sse| SseSpecification::normalize(sse.0)),
                 on_demand_throughput: on_demand
                     .map(serde_json::from_value)
                     .transpose()
@@ -802,7 +802,7 @@ impl PostgresEngine {
             // so that the key columns and index rows derived from it are
             // escaped exactly once by the same helpers the write path uses.
             let item = json_to_item(
-                serde_json::from_str(&item_json)
+                extenddb_core::plain_json::from_str(&item_json)
                     .map_err(|e| StorageError::Internal(format!("Parse backup item: {e}")))?,
             )?;
             // The parsed item is kept for its keys and index projections; the
@@ -1523,10 +1523,10 @@ impl LegacyBackupReader for PostgresEngine {
                         sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(select_sql))
                             .fetch(&mut *snapshot);
                     while let Some((pk, data)) = rows.try_next().await.map_err(db_err)? {
-                        let item =
-                            json_to_item(serde_json::from_str(&data).map_err(|e| {
-                                StorageError::Internal(format!("Parse item: {e}"))
-                            })?)?;
+                        let item = json_to_item(
+                            extenddb_core::plain_json::from_str(&data)
+                                .map_err(|e| StorageError::Internal(format!("Parse item: {e}")))?,
+                        )?;
                         let item_bytes = extenddb_core::types::item_size_bytes(&item);
                         drop(item);
                         size += i64::try_from(item_bytes).unwrap_or(i64::MAX);
@@ -1840,7 +1840,8 @@ impl LegacyBackupReader for PostgresEngine {
                 time::OffsetDateTime,
                 time::OffsetDateTime,
                 Option<serde_json::Value>,
-                Option<serde_json::Value>,
+                // Read with every key an ordinary member (#2076).
+                Option<crate::data::ItemJson>,
             )> = sqlx::query_as(
                 "SELECT b.table_name, b.table_id, \
                  COALESCE(t.table_arn, \
@@ -1882,7 +1883,7 @@ impl LegacyBackupReader for PostgresEngine {
             };
 
             let definition = definition
-                .map(|d| BackupTableDefinition::from_json(unescape_json(d), &backup_arn))
+                .map(|d| BackupTableDefinition::from_json(unescape_json(d.0), &backup_arn))
                 .transpose()?;
             // A backup taken before catalog 0.0.4 has no definition; its
             // vector indexes are known only from the `backups.vector_indexes`
@@ -2265,7 +2266,7 @@ async fn send_legacy_items(
             match rows.try_next().await {
                 Ok(Some(item_json)) => {
                     // The stored form carries the escape of `data::item_to_json`.
-                    let item = serde_json::from_str(&item_json)
+                    let item = extenddb_core::plain_json::from_str(&item_json)
                         .map_err(|e| StorageError::Internal(format!("Parse backup item: {e}")))
                         .and_then(json_to_item);
                     let parsed = item.is_ok();

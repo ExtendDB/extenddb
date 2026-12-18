@@ -217,7 +217,8 @@ pub struct ExportTableToPointInTimeInput {
     #[serde(rename = "ExportType")]
     _export_type: Option<String>,
     /// Standard `DynamoDB` field — accepted but ignored.
-    #[serde(rename = "IncrementalExportSpecification")]
+    #[serde(rename = "IncrementalExportSpecification", default)]
+    #[serde(deserialize_with = "crate::plain_json::option")]
     _incremental_export_spec: Option<serde_json::Value>,
     /// Export format (default: `DYNAMODB_JSON`).
     #[serde(rename = "ExportFormat")]

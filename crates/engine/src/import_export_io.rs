@@ -93,7 +93,9 @@ fn read_dynamodb_json(reader: impl BufRead, max_items: u64) -> Result<ReadItems,
 /// each value of the item with the standard decoder first. An `Item` the
 /// deserializer refuses gets ExtendDB's own words.
 fn read_line(line: &str) -> Result<Item, &'static str> {
-    let mut parsed: Value = serde_json::from_str(line).map_err(|_| "Unexpected token")?;
+    // Every member name is an ordinary member, the name
+    // `$serde_json::private::RawValue` included (see `extenddb_core::plain_json`).
+    let mut parsed = extenddb_core::plain_json::from_str(line).map_err(|_| "Unexpected token")?;
     let item_value = parsed
         .get_mut("Item")
         .map(Value::take)
@@ -447,6 +449,29 @@ pub(crate) fn validate_path_parent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An import line whose item has an attribute, or a map member, named
+    /// `$serde_json::private::RawValue` reads as that item, and a line whose
+    /// only member is that key holds no `Item` (#2076).
+    #[test]
+    fn an_import_line_reads_the_raw_value_key_as_a_member() {
+        let raw = "$serde_json::private::RawValue";
+        let line = serde_json::json!({
+            "Item": { raw: {"S": "x"}, "pk": {"S": "p"}, "m": {"M": { raw: {"N": "1"} }} }
+        })
+        .to_string();
+        let item = read_line(&line).unwrap();
+        assert_eq!(item[raw], AttributeValue::S("x".to_owned()));
+        assert_eq!(
+            item["m"],
+            AttributeValue::M([(raw.to_owned(), AttributeValue::N("1".to_owned()))].into())
+        );
+        let wrapped = serde_json::json!({ raw: r#"{"Item":{"pk":{"S":"p"}}}"# }).to_string();
+        assert_eq!(
+            read_line(&wrapped).unwrap_err(),
+            "Expected 'Item' top level container"
+        );
+    }
 
     const OWNER: &str = "111122223333";
     const OTHER: &str = "999999999999";

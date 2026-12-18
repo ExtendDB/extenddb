@@ -162,15 +162,15 @@ pub(super) async fn execute_dynamic_query(
     sql: &str,
     values: Vec<BoundValue>,
     pool: &sqlx::SqlitePool,
-) -> Result<Vec<serde_json::Value>, StorageError> {
-    let mut query = sqlx::query_as::<_, (serde_json::Value,)>(sqlx::AssertSqlSafe(sql));
+) -> Result<Vec<String>, StorageError> {
+    let mut query = sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(sql));
     for v in values {
         query = match v {
             BoundValue::Text(s) => query.bind(s),
             BoundValue::Blob(b) => query.bind(b),
         };
     }
-    let rows: Vec<(serde_json::Value,)> = query
+    let rows: Vec<(String,)> = query
         .fetch_all(pool)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;

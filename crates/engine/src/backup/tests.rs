@@ -5131,6 +5131,67 @@ fn vector_index_override_is_refused() {
     );
 }
 
+/// `SSESpecificationOverride` keeps only the members DynamoDB reads, and an
+/// object or array member value is refused as DynamoDB refuses it (measured
+/// 2026-12-13: live/r1 R1 to R3 once, live/r2 O1 to O12 twice).
+#[test]
+fn an_sse_override_keeps_only_the_members_dynamodb_reads() {
+    const RAW: &str = "$serde_json::private::RawValue";
+    let read = |sse: &str| {
+        let text = format!(r#"{{"SSESpecificationOverride":{sse}}}"#);
+        parse_restore_table_overrides(&extenddb_core::plain_json::from_str(&text).unwrap())
+    };
+    for (sse, kept) in [
+        (format!(r#"{{"{RAW}":"{{\"Enabled\":true}}"}}"#), json!({})),
+        (format!(r#"{{"{RAW}":"x"}}"#), json!({})),
+        (
+            format!(r#"{{"Enabled":true,"Zz":{{"{RAW}":"y"}}}}"#),
+            json!({"Enabled": true}),
+        ),
+    ] {
+        assert_eq!(read(&sse).unwrap().sse_specification, Some(kept), "{sse}");
+    }
+    for (sse, message) in [
+        (
+            format!(r#"{{"Enabled":true,"KMSMasterKeyId":{{"{RAW}":"x"}}}}"#),
+            "Start of structure or map found where not expected",
+        ),
+        (format!(r#"{{"Enabled":[{{"{RAW}":"x"}}]}}"#), ""),
+    ] {
+        match read(&sse) {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, message, "{sse}"),
+            other => panic!("{sse}: {other:?}"),
+        }
+    }
+}
+
+/// An object or array `SSESpecificationOverride` member value is refused
+/// before a `BillingModeOverride` outside its set. Measured on DynamoDB,
+/// us-east-1, 2026-12-15, twice each (live/r5/live.jsonl, R-bm rows):
+/// `SerializationException`, with the message for an object and no message
+/// for an array.
+#[test]
+fn an_sse_override_member_value_is_refused_before_the_billing_mode_override() {
+    const RAW: &str = "$serde_json::private::RawValue";
+    const OBJECT: &str = "Start of structure or map found where not expected";
+    for (sse, message) in [
+        (
+            format!(r#"{{"Enabled":true,"KMSMasterKeyId":{{"{RAW}":"x"}}}}"#),
+            OBJECT,
+        ),
+        (format!(r#"{{"Enabled":[{{"{RAW}":"x"}}]}}"#), ""),
+        (r#"{"Enabled":{"a":1}}"#.to_owned(), OBJECT),
+        (r#"{"Enabled":[1]}"#.to_owned(), ""),
+    ] {
+        let text = format!(r#"{{"BillingModeOverride":"NOPE","SSESpecificationOverride":{sse}}}"#);
+        let body = extenddb_core::plain_json::from_str(&text).unwrap();
+        match parse_restore_table_overrides(&body) {
+            Err(DynamoDbError::SerializationException(m)) => assert_eq!(m, message, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn null_override_members_are_absent() {
     let body = restore_body(json!({

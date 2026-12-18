@@ -82,6 +82,10 @@ time = { workspace = true, features = ["wasm-bindgen"] }
 
 [dev-dependencies]
 hex = "0.4"
+# Every server build has `serde_json`'s `raw_value` feature on (axum, sqlx and
+# the server crate name it), so the tests of `plain_json` and of the readers
+# that use it run with it on too.
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 # A floor of "0.3" here and in extenddb-storage-sqlite would admit 0.3.45,

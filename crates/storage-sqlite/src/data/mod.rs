@@ -130,9 +130,11 @@ pub(crate) fn item_fits_index(
         && validate_index_keys(item, &[index], attr_defs).is_ok()
 }
 
-/// Deserialize an `item_data` JSON value into an `Item`.
-pub(crate) fn json_to_item(v: serde_json::Value) -> Result<Item, StorageError> {
-    serde_json::from_value(v).map_err(|e| StorageError::Internal(e.to_string()))
+/// Deserialize an `item_data` JSON text into an `Item`. The text is read
+/// straight into the item, so a member name `$serde_json::private::RawValue`
+/// stays a member (see `extenddb_core::plain_json`).
+pub(crate) fn json_to_item(v: impl AsRef<str>) -> Result<Item, StorageError> {
+    serde_json::from_str(v.as_ref()).map_err(|e| StorageError::Internal(e.to_string()))
 }
 
 /// A value bound to a sort-key column, already mapped to its SQLite storage
@@ -168,7 +170,7 @@ macro_rules! bind_bound {
 /// Bind `pk` then a sort-key value, then `fetch_optional` a single JSON column.
 macro_rules! bind_sk_fetch_optional {
     ($sql:expr, $pk:expr, $sk:expr, $executor:expr) => {{
-        let __q = sqlx::query_as::<_, (serde_json::Value,)>($sql).bind($pk);
+        let __q = sqlx::query_as::<_, (String,)>($sql).bind($pk);
         let __q = match crate::data::sk_bound($sk) {
             crate::data::BoundValue::Text(s) => __q.bind(s),
             crate::data::BoundValue::Blob(b) => __q.bind(b),

@@ -343,7 +343,8 @@ impl SqliteEngine {
             .map(|label| stream_arn(&self.region, account_id, &row.table_name, label));
 
         let sse_description = row.sse_specification.as_deref().and_then(|spec| {
-            let enabled = serde_json::from_str::<serde_json::Value>(spec)
+            // Every key an ordinary member (#2076).
+            let enabled = extenddb_core::types::sse_specification::from_stored_str(spec)
                 .ok()
                 .and_then(|v| v.get("Enabled").and_then(serde_json::Value::as_bool))
                 .unwrap_or(false);
