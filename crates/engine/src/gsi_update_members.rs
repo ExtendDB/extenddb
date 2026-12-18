@@ -37,14 +37,38 @@
 //!   `BillingMode` `PROVISIONED` without a table throughput.
 //!
 //! The service lists a `Create`'s throughput below 1 and an empty `Create`
-//! key schema among these clauses too. ExtendDB answers those two with its
-//! own sentences in [`crate::gsi_updates::validate_gsi_updates`], so they are
-//! not collected here.
+//! key schema among these clauses too (measured 2026-12-18), and ExtendDB
+//! answers those two with its own sentences in
+//! [`crate::gsi_updates::validate_gsi_updates`]. A request that carries one of
+//! them skips this check ([`create_keeps_its_sentence`]), so it keeps the
+//! answer of the earlier rules: the table figures, the index names and the
+//! `Create` sentence, each alone and in their earlier place (#2455).
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::UpdateTableInput;
 use extenddb_core::validation::{INDEX_NAME_BOUNDS, MemberFaults};
 use serde_json::Value;
+
+/// Whether an index `Create` of `input` has a throughput below 1 or an empty
+/// key schema, by the rules [`crate::gsi_updates::validate_gsi_updates`]
+/// applies to it: a `ProvisionedThroughput` with a figure below 1 (a `Create`
+/// without one passes), and a `KeySchema` with no element. When it does,
+/// `handle_update_table` does not call [`refuse_member_faults`].
+pub(crate) fn create_keeps_its_sentence(input: &UpdateTableInput) -> bool {
+    input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|update| update.create.as_ref())
+        .any(|create| {
+            extenddb_core::validation::validate_index_throughput_minimum(
+                &create.index_name,
+                create.provisioned_throughput.as_ref(),
+            )
+            .is_err()
+                || crate::gsi_create_keys::refuse_empty_key_schema(create).is_err()
+        })
+}
 
 /// Refuse the request when a member constraint of its table throughput or
 /// of an index update fails, naming every failed one.
@@ -129,3 +153,7 @@ fn update_throughput_faults(
 #[cfg(test)]
 #[path = "gsi_update_members_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gsi_update_members_create_tests.rs"]
+mod create_tests;

@@ -159,6 +159,32 @@ fn validate_update_index_name(
     )
 }
 
+/// Check the index name of every action in every element, one name at a
+/// time. `handle_update_table` runs this before the table's capacity bound,
+/// when the request carries a table `ProvisionedThroughput` and an index
+/// `Create` with a throughput below 1 or an empty key schema, so that such a
+/// request keeps its earlier answer
+/// ([`crate::gsi_update_members::create_keeps_its_sentence`]).
+///
+/// # Errors
+///
+/// `ValidationException` naming the first name that fails.
+pub(crate) fn validate_gsi_update_names(input: &UpdateTableInput) -> Result<(), DynamoDbError> {
+    let updates = input.global_secondary_index_updates.iter().flatten();
+    for (position, update) in updates.enumerate() {
+        for (action, name) in [
+            ("create", update.create.as_ref().map(|c| &c.index_name)),
+            ("update", update.update.as_ref().map(|u| &u.index_name)),
+            ("delete", update.delete.as_ref().map(|d| &d.index_name)),
+        ] {
+            if let Some(name) = name {
+                validate_update_index_name(name, position, action)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Apply the element rules to `input`.
 ///
 /// # Errors
@@ -175,9 +201,9 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
     // an earlier element's two actions, undefined key or key schema length,
     // and before the per-index rule. `handle_update_table` refuses a bad index
     // name earlier, with the other member constraints, in
-    // `crate::gsi_update_members::refuse_member_faults`; the names are checked
-    // again here so that this function gives the same answer on its own, as
-    // its unit tests call it.
+    // `crate::gsi_update_members::refuse_member_faults`, unless a Create has
+    // a throughput below 1 or an empty key schema: such a request reaches the
+    // names here, in this order.
     for (position, update) in updates.iter().enumerate() {
         if let Some(create) = &update.create {
             validate_update_index_name(&create.index_name, position, "create")?;

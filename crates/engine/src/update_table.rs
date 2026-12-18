@@ -111,8 +111,15 @@ pub async fn handle_update_table(
 
     // The member constraints of the table throughput and the index updates
     // (a figure below 1, an index name of a bad length or pattern) answer in
-    // one message before the billing mode rules (measured 2026-12-17).
-    crate::gsi_update_members::refuse_member_faults(&input)?;
+    // one message before the billing mode rules (measured 2026-12-17). A
+    // request whose index Create has a throughput below 1 or an empty key
+    // schema skips them and keeps the earlier order below: the table figures
+    // after the billing mode rules, the index names one at a time, and the
+    // Create's own sentence in `validate_gsi_updates`.
+    let members_first = !crate::gsi_update_members::create_keeps_its_sentence(&input);
+    if members_first {
+        crate::gsi_update_members::refuse_member_faults(&input)?;
+    }
 
     // Switching to PROVISIONED requires explicit throughput values.
     if matches!(input.billing_mode, Some(BillingMode::Provisioned))
@@ -132,10 +139,23 @@ pub async fn handle_update_table(
         ));
     }
 
-    // The index names answer before the capacity bound (checked above with
-    // the member constraints), and the bound before an empty index update
-    // (measured on a missing table).
+    if !members_first
+        && let Some(ref tp) = input.provisioned_throughput
+        && let Some(e) = extenddb_core::validation::provisioned_below_minimum_error(
+            tp.read_capacity_units,
+            tp.write_capacity_units,
+            "provisionedThroughput",
+        )
+    {
+        return Err(e);
+    }
+    // The index names answer before the capacity bound (with the member
+    // constraints above, or here one at a time when those were skipped), and
+    // the bound before an empty index update (measured on a missing table).
     if let Some(tp) = &input.provisioned_throughput {
+        if !members_first {
+            crate::gsi_updates::validate_gsi_update_names(&input)?;
+        }
         extenddb_core::validation::provisioned_limits::check_table_capacity_bounds(tp)?;
     }
 

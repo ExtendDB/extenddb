@@ -169,3 +169,50 @@ def test_an_update_at_one_or_more_reaches_the_table_lookup(
         **_raw_update({"ReadCapacityUnits": read, "WriteCapacityUnits": write}),
     )
     assert err["Code"] == "ResourceNotFoundException", err
+
+
+CREATE_BELOW_ONE = ("One or more parameter values were invalid: ReadCapacityUnits and "
+                    "WriteCapacityUnits must both be greater than or equal to 1 for index: gix")
+EMPTY_KEY_SCHEMA = ("One or more parameter values were invalid: KeySchema must not be empty "
+                    "for GSI creation")
+
+
+def _create(read: int | None = None, write: int | None = None, keys: int = 1) -> dict:
+    create = {"IndexName": "gix",
+              "KeySchema": [{"AttributeName": f"k{i}", "KeyType": "HASH"} for i in range(keys)],
+              "Projection": {"ProjectionType": "ALL"}}
+    if read is not None:
+        create["ProvisionedThroughput"] = _pt(read, write)
+    return {"Create": create}
+
+
+def _with_create(*updates: dict) -> dict:
+    return {"AttributeDefinitions": [{"AttributeName": "k0", "AttributeType": "S"}],
+            "GlobalSecondaryIndexUpdates": list(updates)}
+
+
+# A request whose index Create has a throughput below 1 or an empty key schema
+# keeps ExtendDB's sentence for that Create, ahead of the Update and index name
+# clauses above. DynamoDB lists the Create's clauses with the others in one
+# message (measured 2026-12-18: 4, 3, 3 and 2 clauses for these rows); that
+# difference is tracked in #2455.
+CREATE_CASES = [
+    ("a Create at 0 and 0, then an Update at 0",
+     _with_create(_create(0, 0), _update("g2x", 0, 0)), CREATE_BELOW_ONE),
+    ("a Create with an empty key schema, then an Update at 0",
+     _with_create(_create(keys=0), _update("g2x", 0, 0)), EMPTY_KEY_SCHEMA),
+    ("an Update at 0, then a Create at a read of 0",
+     _with_create(_update("g2x", 0, 0), _create(0, 5)), CREATE_BELOW_ONE),
+    ("a Create at a read of 0, then a short Delete name",
+     _with_create(_create(0, 5), {"Delete": {"IndexName": "ab"}}), CREATE_BELOW_ONE),
+]
+
+
+@pytest.mark.parametrize(("what", "request_members", "message"), CREATE_CASES,
+                         ids=[c[0] for c in CREATE_CASES])
+def test_a_create_below_one_or_without_keys_keeps_its_sentence(
+    dynamodb_client_no_validation, unique_table_name, what, request_members, message
+):
+    err = _refusal(dynamodb_client_no_validation, TableName=unique_table_name, **request_members)
+    assert err["Code"] == "ValidationException", (what, err)
+    assert err["Message"] == message, what
