@@ -88,6 +88,32 @@ async fn the_guarded_client_refuses_a_hidden_write_concern_without_its_value() {
     );
 }
 
+/// A password that holds a raw `@` and a raw `?` before a `w=` reads to the
+/// driver as hosts and a `w` tag that holds the rest of the password. The
+/// shown string hides it, and the write concern refusal quotes no part of it.
+#[tokio::test]
+async fn the_write_concern_refusal_quotes_no_part_of_a_password_with_a_raw_at_and_question_mark() {
+    for uri in [
+        "mongodb://u:Zq7@Wx9/?w=VbKp3@127.0.0.1:27096/",
+        "mongodb://u:48213@Wx9?w=VbKp3@127.0.0.1:27096/",
+    ] {
+        let Err(error) = crate::guarded_client_options(uri, None, false).await else {
+            panic!("the guarded client accepted {uri}");
+        };
+        let message = error.to_string();
+        assert!(
+            !message.contains("VbKp3")
+                && !message.contains("Wx9")
+                && !message.contains("127.0.0.1"),
+            "{uri}: the refusal quoted a part of the password"
+        );
+        assert!(
+            message.contains("set w=majority (found w=***)"),
+            "{uri}: the refusal is not the write concern refusal"
+        );
+    }
+}
+
 /// The driver decodes an option value once. A value encoded three times
 /// still holds `%25` after that decoding, so no `;` reaches the driver, and
 /// the shown string prints it as written, as the driver prints it.

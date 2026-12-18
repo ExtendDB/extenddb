@@ -542,7 +542,8 @@ fn apply_max_pool_size(options: &mut mongodb::options::ClientOptions, max_pool_s
 /// the primary fails over, and `journal=false` lets a majority acknowledge a
 /// write none of them has journaled. Accepted: no write concern (the server
 /// default, `majority` on a replica set without arbiters), `w=majority`,
-/// either with `wtimeoutMS`, and `journal=true`.
+/// either with `wtimeoutMS`, and `journal=true`. The refusal names a node
+/// count and `journal=false`, and prints a tag as `w=***`.
 ///
 /// The catalog and the backup and restore copies use `majority` whatever the
 /// connection string or the server default say (see
@@ -557,7 +558,10 @@ fn check_write_concern(wc: Option<&mongodb::options::WriteConcern>) -> Result<()
     let weak = match &wc.w {
         None | Some(Acknowledgment::Majority) => None,
         Some(Acknowledgment::Nodes(n)) => Some(format!("w={n}")),
-        Some(Acknowledgment::Custom(tag)) => Some(format!("w={tag}")),
+        // A tag is not quoted: the driver reads the text after `w=` to the
+        // next `&`, which for a password that holds a raw `@` and a raw `?`
+        // is part of the password.
+        Some(Acknowledgment::Custom(_)) => Some(format!("w={}", operations::uri_redact::HIDDEN)),
         Some(other) => Some(format!("w={other:?}")),
     }
     .or_else(|| (wc.journal == Some(false)).then(|| "journal=false".to_owned()));
@@ -839,7 +843,7 @@ mod tests {
             ("&w=0", "w=0"),
             ("&w=1", "w=1"),
             ("&w=2", "w=2"),
-            ("&w=dc", "w=dc"),
+            ("&w=dc", "w=***"),
             ("&journal=false", "journal=false"),
             ("&w=majority&journal=false", "journal=false"),
             ("&w=1&wtimeoutMS=5000", "w=1"),

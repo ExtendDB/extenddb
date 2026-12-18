@@ -354,8 +354,8 @@ async fn the_refusal_names_the_option_and_no_value() {
     }
 }
 
-/// The guarded client's refusal of a weak write concern quotes the `w` tag
-/// the driver read from the rest of a password with an unencoded `?`.
+/// The guarded client's refusal of a weak write concern does not quote the
+/// `w` tag the driver read from the rest of a password with an unencoded `?`.
 #[tokio::test]
 async fn the_write_concern_refusal_quotes_no_hidden_value() {
     let uri = "mongodb://u:2024/x?w=Wx9VbKp3@127.0.0.1:27099/";
@@ -371,7 +371,7 @@ async fn the_write_concern_refusal_quotes_no_hidden_value() {
         "the refusal quoted the hidden value"
     );
     assert!(
-        message.contains("(found w=***@127.0.0.1:27099/)"),
+        message.contains("(found w=***)"),
         "the refusal does not show the hidden w tag"
     );
 }
