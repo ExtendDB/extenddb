@@ -1019,7 +1019,10 @@ def test_a_projection_refusal_names_its_member(dynamodb_client, gtable, template
 # read, a read without the full key, a key-only EXISTS, an EXISTS on an index
 # ahead of a missing table, a RETURNING clause), then whether it is a read
 # beside a write. A missing table and a key value of the wrong type cancel the
-# request once every member passes (measured 2026-11-05).
+# request once every member passes (measured 2026-11-05). A refusal of a write
+# member's SET value, WHERE condition or update expression names the member's
+# position too, with no label of an expression, ahead of a later member and of
+# a missing table of a member before it (measured 2026-12-18).
 
 _MIXED = (
     "ExecuteTransaction API does not support both read and write operations in the same "
@@ -1056,6 +1059,13 @@ _INTO_KEY = (
     "Key attributes must be scalars; list random access '[]' and map lookup '.' are not "
     "allowed: Key pk"
 )
+_OPERAND_TYPE = (
+    "Incorrect operand type for operator or function; operator or function: {}, operand type: {}"
+)
+_ADD_A_LIST = "UPDATE {t} SET a = a + [1] WHERE pk = '{s}' AND sk = 'b'"
+_APPEND_A_NUMBER = "UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{s}' AND sk = 'b'"
+_CALL_OPERAND = "UPDATE {t} SET x = 1 WHERE pk = '{s}' AND sk = 'b' AND b < attribute_exists(a)"
+_MISSING_WRITE = "UPDATE nosuch_tbl SET x = 1 WHERE pk = 'a' AND sk = 'b'"
 
 
 @pytest.mark.parametrize(
@@ -1106,6 +1116,25 @@ _INTO_KEY = (
          _positional(0, _RETURNING)),
         (["UPDATE {t} SET x = 1 WHERE pk = '{r}' AND sk = 'b' AND pk.c = 1", _PARTIAL_READ],
          _positional(1, _PARTIAL_KEY)),
+        ([_ADD_A_LIST], _positional(0, _OPERAND_TYPE.format("+", "L"))),
+        ([_INSERT, "UPDATE {t} SET a = 'x' - a WHERE pk = '{s}' AND sk = 'b'"],
+         _positional(1, _OPERAND_TYPE.format("-", "S"))),
+        ([_MISSING_WRITE, _ADD_A_LIST], _positional(1, _OPERAND_TYPE.format("+", "L"))),
+        ([_APPEND_A_NUMBER], _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        (["UPDATE {t} SET x = 1 WHERE pk = '{s}' AND sk = 'b' AND begins_with(1, a)"],
+         _positional(0, _OPERAND_TYPE.format("begins_with", "N"))),
+        ([_INSERT, _CALL_OPERAND], _positional(1, _OPERAND_TYPE.format("<", "BOOL"))),
+        (["DELETE FROM {t} WHERE pk = '{r}' AND sk = 'b' AND b < attribute_exists(a)"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        (["EXISTS(SELECT * FROM {t} WHERE pk = '{s}' AND sk = 'b' AND b < attribute_exists(a))",
+          _INSERT], _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        ([_MISSING_WRITE, _CALL_OPERAND], _positional(1, _OPERAND_TYPE.format("<", "BOOL"))),
+        ([_CALL_OPERAND, "UPDATE {t} SET a = a + [1] WHERE pk = '{r}' AND sk = 'b'"],
+         _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
+        ([_APPEND_A_NUMBER, "UPDATE {t} SET a = a + [1] WHERE pk = '{r}' AND sk = 'b'"],
+         _positional(0, _OPERAND_TYPE.format("list_append", "N"))),
+        (["UPDATE {t} SET l = list_append(l, 1) WHERE pk = '{s}' AND sk = 'b' "
+          "AND b < attribute_exists(a)"], _positional(0, _OPERAND_TYPE.format("<", "BOOL"))),
     ],
     ids=[
         "read-write-then-syntax",
@@ -1142,6 +1171,18 @@ _INTO_KEY = (
         "exists-into-a-key-then-syntax",
         "returning-then-negative-zero",
         "write-into-a-key-then-partial-key",
+        "arithmetic-on-a-list",
+        "write-then-arithmetic-on-a-string",
+        "missing-table-then-arithmetic",
+        "list-append-of-a-number",
+        "begins-with-a-number-first",
+        "write-then-call-as-an-ordering-operand",
+        "delete-with-a-call-as-an-ordering-operand",
+        "exists-with-a-call-as-an-ordering-operand",
+        "missing-table-then-call-as-an-ordering-operand",
+        "call-as-an-ordering-operand-then-arithmetic",
+        "list-append-then-arithmetic",
+        "call-as-an-ordering-operand-then-list-append",
     ],
 )
 def test_the_first_member_that_fails_is_reported(dynamodb_client, gtable, templates, message):

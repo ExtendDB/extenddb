@@ -57,6 +57,15 @@ fn shard_iterator_round_trip_backward_compat_and_fail_closed() {
     assert_eq!(d.sequence, "42");
     assert_eq!(d.created_at, Some(1000));
     assert_eq!(d.stream_arn.as_deref(), Some(stream));
+    // The stream ARN, the version and a base64 third segment, as the service
+    // answers them; the same fields give another token each time.
+    let segments: Vec<&str> = enc.split('|').collect();
+    assert_eq!(segments[..2], [stream, "1"]);
+    assert_eq!(segments.len(), 3);
+    assert_ne!(
+        enc,
+        super::encode_shard_iterator("shardId-1", "AFTER_SEQUENCE_NUMBER", "42", 1000, stream)
+    );
 
     // A token from an older build (four fields, no stream ARN) still
     // decodes, with stream_arn None, so the authorization layer can fail
@@ -102,7 +111,7 @@ fn stream_does_not_exist_maps_to_resource_not_found() {
 
 #[test]
 fn get_records_limit_bounds_carry_the_measured_sentences() {
-    let refused = |l: i64| match super::get_records_limit(Some(l)) {
+    let refused = |l: i64| match super::get_records_limit(Some(l), "") {
         Err(super::DynamoDbError::ValidationException(msg)) => msg,
         other => panic!("expected ValidationException for Limit {l}, got {other:?}"),
     };
@@ -116,13 +125,78 @@ fn get_records_limit_bounds_carry_the_measured_sentences() {
         refused(1001),
         "One or more parameter values were invalid: Limit should be less than or equal to 1000"
     );
-    assert_eq!(super::get_records_limit(Some(1)).unwrap(), 1);
-    assert_eq!(super::get_records_limit(Some(1000)).unwrap(), 1000);
-    assert_eq!(super::get_records_limit(None).unwrap(), 1000);
+    assert_eq!(super::get_records_limit(Some(1), "").unwrap(), 1);
+    assert_eq!(super::get_records_limit(Some(1000), "").unwrap(), 1000);
+    assert_eq!(super::get_records_limit(None, "").unwrap(), 1000);
+}
+
+/// The page splits measured on `DynamoDB` Streams (`records_in_page`), by the
+/// items' sizes, and the edges: records under the total give `None`, a record
+/// over the total alone is still one page, a sum that would overflow stops the
+/// page, and a REMOVE record counts its per-record bytes alone (six REMOVE
+/// records of 200,013-byte items share one page on the service).
+#[test]
+fn a_get_records_page_ends_with_the_record_that_brings_it_to_512_kib() {
+    use extenddb_core::types::StreamEventName::{Insert, Remove};
+    use extenddb_core::types::{StreamEventName, StreamRecord, StreamRecordData, StreamViewType};
+    let record = |event_name: StreamEventName, size_bytes: i64| StreamRecord {
+        event_id: String::new(),
+        event_name,
+        event_version: "1.1".to_owned(),
+        event_source: "aws:dynamodb".to_owned(),
+        aws_region: "us-east-1".to_owned(),
+        dynamodb: StreamRecordData {
+            approximate_creation_date_time: 0,
+            keys: std::collections::BTreeMap::new(),
+            new_image: None,
+            old_image: None,
+            sequence_number: String::new(),
+            size_bytes,
+            stream_view_type: StreamViewType::KeysOnly,
+        },
+        user_identity: None,
+    };
+    let small: Vec<i64> = [vec![1_000; 10], vec![1_001; 90], vec![1_002; 350]].concat();
+    let cases: Vec<(StreamEventName, Vec<i64>, Option<usize>)> = vec![
+        (Insert, vec![389_131; 5], Some(2)),
+        (Insert, vec![260_000; 3], Some(3)),
+        (Insert, vec![262_000; 3], Some(2)),
+        (Insert, vec![261_720; 3], Some(2)),
+        (Insert, vec![300_011; 3], Some(2)),
+        (Insert, vec![200_013; 3], Some(3)),
+        (Insert, vec![10_000; 100], Some(51)),
+        (Insert, small, Some(365)),
+        (Insert, vec![100; 5], None),
+        (Insert, vec![800_000, 1], Some(1)),
+        (Insert, vec![i64::MAX, 1], Some(1)),
+        (Insert, vec![], None),
+        (Remove, vec![200_013; 6], None),
+        (Remove, vec![i64::MAX; 3], None),
+    ];
+    for (event, sizes, kept) in cases {
+        let records: Vec<StreamRecord> = sizes.iter().map(|&s| record(event, s)).collect();
+        assert_eq!(
+            super::records_in_page(&records),
+            kept,
+            "{event:?}: {} records, first {:?}",
+            sizes.len(),
+            sizes.first()
+        );
+    }
 }
 
 fn b64(s: &str) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s)
+}
+
+/// `third` with the lowest bit of its last random-value byte flipped (the
+/// byte before the 4-byte checksum, a hex digit, so the fields stay UTF-8).
+fn flip_last_random_byte(third: &str) -> String {
+    let engine = &base64::engine::general_purpose::STANDARD;
+    let mut bytes = base64::Engine::decode(engine, third).expect("base64");
+    let i = bytes.len() - 5;
+    bytes[i] ^= 1;
+    base64::Engine::encode(engine, bytes)
 }
 
 #[test]
@@ -284,6 +358,46 @@ fn the_constraint_sentences_match_the_measured_ones() {
     );
 }
 
+/// On the service a `ShardIterator` over 2048 characters gets the length
+/// sentence only once it decodes: an iterator padded with `|` to 2049
+/// characters gets it, joined after the `limit` clause with `Limit` 0, and
+/// `|` repeated 2049 times is `Invalid ShardIterator` (measured 2026-12-17,
+/// us-east-1). An iterator padded to 2048 characters passes.
+#[test]
+fn a_shard_iterator_over_2048_characters_is_refused_once_it_decodes() {
+    let stream = "arn:aws:dynamodb:us-east-1:1:table/T/stream/2026-10-20T16:17:40.188";
+    let token =
+        super::encode_shard_iterator("shardId-1", "AFTER_SEQUENCE_NUMBER", "42", 1000, stream);
+    let padded = format!("{token:|<2049}");
+    assert!(matches!(
+        super::classify_shard_iterator(&padded),
+        super::ShardIteratorClass::Stream(_)
+    ));
+    assert!(matches!(
+        super::classify_shard_iterator(&"|".repeat(2049)),
+        super::ShardIteratorClass::Invalid
+    ));
+    let refused = |limit: Option<i64>| match super::get_records_limit(limit, &padded) {
+        Err(super::DynamoDbError::ValidationException(msg)) => msg,
+        other => panic!("expected ValidationException for Limit {limit:?}, got {other:?}"),
+    };
+    let length = "Value at 'shardIterator' failed to satisfy constraint: Member must have length less than or equal to 2048";
+    assert_eq!(
+        refused(None),
+        format!("1 validation error detected: {length}")
+    );
+    assert_eq!(
+        refused(Some(0)),
+        format!(
+            "2 validation errors detected: Value at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1; {length}"
+        )
+    );
+    assert_eq!(
+        super::get_records_limit(None, &format!("{token:|<2048}")).unwrap(),
+        1000
+    );
+}
+
 #[test]
 fn classify_current_token_is_stream() {
     let stream = "arn:aws:dynamodb:us-east-1:1:table/T/stream/2026-10-20T16:17:40.188";
@@ -301,7 +415,7 @@ fn classify_old_format_four_fields_is_expired() {
     let old = b64("shardId-2|AFTER_SEQUENCE_NUMBER|7|1000");
     assert!(matches!(
         super::classify_shard_iterator(&old),
-        super::ShardIteratorClass::Expired
+        super::ShardIteratorClass::Expired(None)
     ));
 }
 
@@ -326,6 +440,101 @@ fn classify_undecodable_or_short_or_unparseable_is_invalid() {
     ));
 }
 
+/// An edited token is Invalid, as the service answers an edited token
+/// (measured 2026-12-16, us-east-1), and a token an earlier release issued is
+/// Expired. `third` is the token's third segment.
+#[test]
+fn an_edited_token_is_invalid_and_an_earlier_releases_token_is_expired() {
+    let stream = "arn:aws:dynamodb:us-east-1:1:table/T/stream/2026-10-20T16:17:40.188";
+    let token =
+        super::encode_shard_iterator("shardId-1", "AFTER_SEQUENCE_NUMBER", "42", 1000, stream);
+    let third = token.rsplit('|').next().expect("a third segment");
+    let last = if token.ends_with('A') { "B" } else { "A" };
+    let rows = [
+        ("as issued", token.clone(), "Stream"),
+        (
+            "last character replaced",
+            format!("{}{last}", &token[..token.len() - 1]),
+            "Invalid",
+        ),
+        (
+            "another table",
+            format!("{}|1|{third}", stream.replace("/T/", "/U/")),
+            "Invalid",
+        ),
+        (
+            "an empty stream ARN, its checksum valid",
+            super::encode_shard_iterator("shardId-1", "AFTER_SEQUENCE_NUMBER", "42", 1000, ""),
+            "Invalid",
+        ),
+        ("version 2", format!("{stream}|2|{third}"), "Invalid"),
+        (
+            "first 11 characters cut",
+            format!("{stream}|1|{}", &third[11..]),
+            "Invalid",
+        ),
+        (
+            "A repeated",
+            format!("{stream}|1|{}", "A".repeat(third.len())),
+            "Invalid",
+        ),
+        ("empty", format!("{stream}|1|"), "Invalid"),
+        ("alone", third.to_owned(), "Invalid"),
+        // The shape of a third segment whose checksum bytes are ASCII, so
+        // it decodes as UTF-8 and reaches the check of the fifth field.
+        (
+            "alone, ending in four ASCII bytes",
+            b64("shardId-1|AFTER_SEQUENCE_NUMBER|42|1000|00000000000000000000000000000000abcd"),
+            "Invalid",
+        ),
+        // The last byte of the random value with its lowest bit flipped:
+        // base64 of the same length that fails only the checksum.
+        (
+            "a byte of the third segment changed",
+            format!("{stream}|1|{}", flip_last_random_byte(third)),
+            "Invalid",
+        ),
+        ("four segments", format!("{token}|x"), "Invalid"),
+        // The service drops trailing empty segments and reads the version as
+        // an integer (measured 2026-12-16).
+        ("one trailing |", format!("{token}|"), "Stream"),
+        ("three trailing |", format!("{token}|||"), "Stream"),
+        (
+            "padded with | to 2048 characters",
+            format!("{token:|<2048}"),
+            "Stream",
+        ),
+        ("version 01", format!("{stream}|01|{third}"), "Stream"),
+        ("version 001", format!("{stream}|001|{third}"), "Stream"),
+        ("version +1", format!("{stream}|+1|{third}"), "Stream"),
+        (
+            "earlier, with the stream ARN",
+            b64(&format!("shardId-1|T|42|1000|{stream}")),
+            "Expired",
+        ),
+        (
+            "earlier, before the stream ARN",
+            b64("shardId-1|T|42|1000"),
+            "Expired",
+        ),
+        // v0.1.14 issued the next iterator of a token without a stream ARN
+        // with an empty fifth field.
+        (
+            "earlier, an empty stream ARN",
+            b64("shardId-1|T|42|1000|"),
+            "Expired",
+        ),
+    ];
+    let wrong: Vec<_> = rows
+        .iter()
+        .filter_map(|(row, token, want)| {
+            let got = format!("{:?}", super::classify_shard_iterator(token));
+            (!got.starts_with(want)).then_some((*row, got))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "rows that classify wrong: {wrong:?}");
+}
+
 #[test]
 fn a_token_without_a_stream_arn_gets_the_answer_the_authorization_layer_gives() {
     // Two and three fields have no timestamp (invalid), four fields with a
@@ -339,9 +548,11 @@ fn a_token_without_a_stream_arn_gets_the_answer_the_authorization_layer_gives() 
     ] {
         let it = super::decode_shard_iterator(&token).expect("the token decodes");
         let expected = match super::classify_shard_iterator(&token) {
-            super::ShardIteratorClass::Expired => super::DynamoDbError::ExpiredIteratorException(
-                super::SHARD_ITERATOR_EXPIRED_MESSAGE.to_owned(),
-            ),
+            super::ShardIteratorClass::Expired(_) => {
+                super::DynamoDbError::ExpiredIteratorException(
+                    super::SHARD_ITERATOR_EXPIRED_MESSAGE.to_owned(),
+                )
+            }
             super::ShardIteratorClass::Invalid => {
                 super::DynamoDbError::ValidationException("Invalid ShardIterator".to_owned())
             }

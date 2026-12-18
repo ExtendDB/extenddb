@@ -488,20 +488,6 @@ pub(super) fn refuse_at_turn(
     refusal()
 }
 
-/// Refuse any key schema or search schema name over the bound. The checks
-/// before it refuse such a request first; this keeps the bound if they do
-/// not.
-///
-/// # Errors
-///
-/// `ValidationException` with [`KEY_ATTRIBUTE_NAME_TOO_LONG`].
-pub(super) fn validate_no_name_over_bound(input: &CreateTableInput) -> Result<(), DynamoDbError> {
-    if any_name_over_bound(input) {
-        return refusal();
-    }
-    Ok(())
-}
-
 /// Refuse a search schema attribute name of `index` over the bound.
 ///
 /// # Errors
