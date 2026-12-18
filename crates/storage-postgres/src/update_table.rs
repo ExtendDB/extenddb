@@ -10,13 +10,13 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
     capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
-    warm_throughput_record_for_create,
+    table_class_updates, warm_throughput_record_for_create,
 };
 
 use crate::PostgresEngine;
 use crate::catalog_json::{from_catalog_json, to_catalog_json};
 use crate::data::gsi_build::{
-    GsiBuild, build_gsis, drop_gsi_tables, is_transient, remove_failed_build,
+    GsiBuild, build_gsis, drop_gsi_tables, index_still_building, is_transient, remove_failed_build,
 };
 
 /// Give back the build holds a failed `UpdateTable` took.
@@ -75,8 +75,8 @@ async fn refuse_while_building(
 /// and a vector index could end up sharing a name on the same table, and with it
 /// a single index ARN.
 ///
-/// The error wording is the existing duplicate-index message. The service's own
-/// wording for the cross-family case is not measured, so it is not claimed here.
+/// The service answers a name that another family holds with the text it gives
+/// a name that the same family holds (measured 2026-12-18).
 async fn ensure_index_name_free(
     conn: &mut sqlx::PgConnection,
     table_id: &str,
@@ -98,6 +98,22 @@ async fn ensure_index_name_free(
     Ok(())
 }
 
+/// The refusal `UpdateTable` gives a table whose catalog status is not
+/// `ACTIVE`. Both status reads in `update_table_impl` (the unlocked pre-read
+/// and the `FOR UPDATE` read) call this, so a status that gets its own sentence
+/// gets it from both reads by construction.
+fn refuse_unless_active(status: &str, table_name: &str) -> Result<(), StorageError> {
+    if status == "ACTIVE" {
+        return Ok(());
+    }
+    // A DELETING table has its own sentence on the service (measured
+    // 2026-10-24); every other non-ACTIVE status keeps the existing one.
+    if status == "DELETING" {
+        return Err(StorageError::TableBeingDeleted(table_name.to_owned()));
+    }
+    Err(StorageError::TableNotActive(table_name.to_owned()))
+}
+
 impl PostgresEngine {
     /// Core implementation of `update_table` (REQ-CTRL-003).
     pub(crate) async fn update_table_impl(
@@ -106,15 +122,60 @@ impl PostgresEngine {
         input: UpdateTableInput,
     ) -> Result<TableDescription, StorageError> {
         Self::validate_account_id(account_id)?;
+        // READ COMMITTED is pinned here rather than inherited from the server's
+        // default_transaction_isolation: the status pre-read below is this
+        // transaction's first statement, and under REPEATABLE READ it would fix
+        // the snapshot the FOR UPDATE read then has to use, so a row updated
+        // after that snapshot would make the locked read fail with 40001
+        // instead of returning the current version.
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
+        // Refuse a table whose status is already not ACTIVE without waiting for
+        // the row lock.
+        //
+        // The delete poller claims a DELETING catalog row with FOR UPDATE SKIP
+        // LOCKED and holds that row lock while its data drop waits out a 3 s
+        // lock_timeout. The locked read below queued behind the poller's attempt
+        // for as long as it ran, then read DELETING and refused, so the refusal
+        // took up to the poller's whole wait to arrive. A plain SELECT takes no
+        // row lock and never queues behind one, so this read answers in the time
+        // of one round trip.
+        //
+        // It refuses early and never applies a request. A table it reads as
+        // ACTIVE falls through to the locked read, whose status check is the one
+        // the request acts on, so a status that changes between the two reads is
+        // still caught there. A missing row is left to the locked read as well:
+        // a CreateTable committing between the two reads has to be seen, and the
+        // locked read reports TableNotFound for a table still absent. Both reads
+        // are READ COMMITTED, so each takes its own snapshot and the second sees
+        // whatever committed after the first.
+        //
+        // Both reads refuse through `refuse_unless_active`, so a status both
+        // reads see gets the same answer. The answer differs when the row
+        // changes after this read and before the locked read returns, as when
+        // this read runs while an uncommitted activation or delete holds the row
+        // lock. A CREATING row that becomes ACTIVE is refused here, where the
+        // locked read would apply the request. A DELETING row that is removed
+        // is refused here, where the locked read would report TableNotFound.
+        let early_status: Option<String> = sqlx::query_scalar(
+            "SELECT table_status FROM tables WHERE account_id = $1 AND table_name = $2",
+        )
+        .bind(account_id)
+        .bind(&input.table_name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+        if let Some(status) = early_status.as_deref() {
+            refuse_unless_active(status, &input.table_name)?;
+        }
+
         // Lock the row and fetch table_id, key_schema, attribute_definitions,
-        // the stored billing mode and throughput, and NOW(), the start of this
-        // transaction on the database clock.
+        // the stored billing mode, throughput and class change times, and
+        // NOW(), the start of this transaction on the database clock.
         //
         // `stored_billing_mode` is read once here and threaded through every
         // later check that needs it, matching the SQLite backend. Re-querying it
@@ -133,10 +194,11 @@ impl PostgresEngine {
             Option<String>,
             Option<bool>,
             f64,
+            Option<String>,
         )> = sqlx::query_as(
             "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
              provisioned_throughput, table_class, status_transition_at > NOW() AS in_window, \
-             EXTRACT(EPOCH FROM NOW())::FLOAT8 \
+             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates \
              FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
         )
         .bind(account_id)
@@ -155,10 +217,9 @@ impl PostgresEngine {
             stored_table_class,
             in_window,
             now,
+            stored_class_updates,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-        if status != "ACTIVE" {
-            return Err(StorageError::TableNotActive(input.table_name.clone()));
-        }
+        refuse_unless_active(&status, &input.table_name)?;
 
         // A table holding vector indexes cannot leave PAY_PER_REQUEST. Same
         // message as CreateTable's rejection, and the same rule seen from the
@@ -313,6 +374,45 @@ impl PostgresEngine {
         if in_window == Some(true) && changes_capacity(&input, &stored) {
             return Err(capacity_change_in_window(&input.table_name));
         }
+        // Counted under the row lock and on the database clock, as the
+        // UPDATING window below, so of class changes sent at the same moment
+        // no more than the limit apply.
+        let updating = if in_window == Some(true) && input.table_class.is_some() {
+            Some(Self::control_plane_delay_secs(&mut tx).await?)
+        } else {
+            None
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let (class_updates, class_refusal) = match table_class_updates(
+            &input,
+            stored.table_class,
+            stored_class_updates.as_deref(),
+            now.floor() as i64,
+            updating,
+        ) {
+            Ok(updates) => (updates, None),
+            Err((refusal, store)) => (store, Some(refusal)),
+        };
+        // Written ahead of the other columns, so that a refusal commits this
+        // value alone.
+        if let Some(updates) = &class_updates {
+            sqlx::query(
+                "UPDATE tables SET table_class_updates = $1 \
+                 WHERE account_id = $2 AND table_name = $3",
+            )
+            .bind(updates)
+            .bind(account_id)
+            .bind(&input.table_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        }
+        if let Some(refusal) = class_refusal {
+            tx.commit()
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            return Err(refusal);
+        }
         let opens_window = enters_updating(&input, &stored);
 
         // The end of the UPDATING window this request opens, written to
@@ -434,9 +534,25 @@ impl PostgresEngine {
         // nothing acts on it. Validated by the engine against the current values.
         Self::store_warm_throughput_updates(&mut tx, account_id, &table_id, &input).await?;
 
+        // A vector index Create that projects attributes is checked against
+        // the budget of 100 after the index checks below, which the service
+        // answers first (measured 2026-12-17). The count starts from the
+        // indexes the table has before this request changes them.
+        let before_index_changes = if extenddb_core::validation::vector_projected_attribute_count(
+            extenddb_core::validation::index_budget::created_vector_indexes(&input),
+        ) > 0
+        {
+            Some(
+                self.build_table_description_on(&mut tx, account_id, &input.table_name)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
         // Apply GSI updates (create/delete).
         // The WarmThroughput record each created GSI was inserted with, so the
-        // restart after the build leaves a later Update's record alone.
+        // restart before the response leaves a later Update's record alone.
         let mut created_warm: Vec<(String, serde_json::Value)> = Vec::new();
         let mut created_index_ids: Vec<String> = Vec::new();
         let mut deleted_index_ids: Vec<String> = Vec::new();
@@ -779,6 +895,14 @@ impl PostgresEngine {
                     }
                 }
             }
+            if let Some(before) = &before_index_changes {
+                extenddb_core::validation::validate_projected_attribute_total(
+                    extenddb_core::validation::index_budget::projected_after_index_updates(
+                        before, &input,
+                    ),
+                )
+                .map_err(|e| StorageError::Validation(e.message().to_owned()))?;
+            }
             Ok(())
         }
         .await;
@@ -796,6 +920,13 @@ impl PostgresEngine {
         // recovery sweep never sees a CREATING row with nobody holding it. It is an
         // efficiency measure only: a second, concurrent build is correct, because a
         // full backfill pass is enough on its own to publish the index.
+        //
+        // That is for a build that gets one of the engine's build slots
+        // (`GSI_BUILD_SLOTS`) here; the request takes one only if it is free, and
+        // never waits. A build that gets none waits for a slot in its task and
+        // takes ownership then, so that while it waits it holds no PostgreSQL
+        // session. Until then its CREATING row has no owner, and a recovery sweep
+        // may take the index and build it instead.
         let base_key_schema: Vec<KeySchemaElement> = from_catalog_json(ks_json.clone())?;
         let base_attr_defs: Vec<AttributeDefinition> = from_catalog_json(ad_json.clone())?;
         // Built from the merged and pruned set rather than the request's subset: a
@@ -805,12 +936,23 @@ impl PostgresEngine {
             .clone()
             .unwrap_or_else(|| base_attr_defs.clone());
         let mut gsi_builds: Vec<GsiBuild> = Vec::new();
+        let build_slot = if created_index_ids.is_empty() {
+            None
+        } else {
+            std::sync::Arc::clone(&self.gsi_build_slots)
+                .try_acquire_owned()
+                .ok()
+        };
         if let Some(updates) = &input.global_secondary_index_updates {
             let creates = updates.iter().filter_map(|u| u.create.as_ref());
             for (create, index_id) in creates.zip(&created_index_ids) {
-                let owner =
-                    crate::data::vector_index::build_ownership(&self.data_pool, index_id).await;
-                if owner.is_none() {
+                let owner = match &build_slot {
+                    Some(_) => {
+                        crate::data::vector_index::build_ownership(&self.data_pool, index_id).await
+                    }
+                    None => None,
+                };
+                if owner.is_none() && build_slot.is_some() {
                     // The build goes ahead without it: a second build of the same index
                     // by the recovery worker is harmless to the index's contents, and
                     // removal of a failed build is conditional on the row still being
@@ -1029,25 +1171,84 @@ impl PostgresEngine {
         // why the wait and the barrier make the backfill see every write that did
         // not see the index.
         //
-        // A build that fails for a passing reason (a conflict, a timeout, a lost
-        // connection) leaves its index CREATING, with its data table, for the
-        // recovery worker to finish, and the request still succeeds, reporting the
-        // index as CREATING: the index exists, writes are maintaining it, and what
-        // is missing is a scan that can be re-run. One that would fail the same way
-        // every time is removed and reported, as before.
+        // The build runs in a task of its own and the request returns without
+        // waiting for it, which is what the service does: UpdateTable answers at
+        // once with the index `CREATING`, the backfill runs in the background, and
+        // DescribeTable reports `ACTIVE` when it has finished. Measured on
+        // 2026-10-30 with 2,000 items: the response came back in under 100 ms with
+        // `IndexStatus: CREATING`, and the index turned `ACTIVE` minutes later.
+        // Awaiting the build here made the response wait for every existing item
+        // to be indexed, which exceeded the SDKs' default read timeout on a
+        // 20,000-item table (#654).
         //
-        // In a task of its own, awaited here, so a client that disconnects cannot
-        // cancel the build halfway: that would leave the barrier's lock request or a
-        // page's row locks to be released whenever the pooled connection is next
+        // Detached rather than awaited also means a client that disconnects cannot
+        // cancel the build halfway: that would leave the barrier's lock request or
+        // a page's row locks to be released whenever the pooled connection is next
         // used.
+        //
+        // What the task leaves behind on failure. A build that fails for a passing
+        // reason (a conflict, a timeout, a lost connection) leaves its index
+        // CREATING, with its data table, and ends; the ownership lock goes with the
+        // task, and the recovery worker (`gsi_build::recovery_worker`) rebuilds the
+        // index on its next pass, as it does after a server restart. One that would
+        // fail the same way every time is removed, as the recovery worker removes
+        // one, so that an index never sits CREATING forever refusing every other
+        // index change on the table; the failure is logged at error level, and the
+        // caller sees the index gone from DescribeTable and can issue the Create
+        // again. The service never reports a failed backfill, so there is no
+        // measured state to copy here.
         if !gsi_builds.is_empty() {
             let catalog = self.pool.clone();
             let data = self.data_pool.clone();
+            let slots = std::sync::Arc::clone(&self.gsi_build_slots);
             let build_table_id = table_id.clone();
             let table_name = input.table_name.clone();
             let base_ks = base_key_schema.clone();
             let attr_defs = effective_attr_defs.clone();
-            let task = tokio::spawn(async move {
+            tokio::spawn(async move {
+                // Held until the task ends, whichever way it ends.
+                let _slot = match build_slot {
+                    Some(slot) => slot,
+                    None => {
+                        // No slot was free when the request ran: wait for one, then
+                        // take ownership. An index someone else owns by then (a
+                        // recovery sweep, here or on a peer) is theirs to build, and
+                        // so is one whose ownership session cannot be opened, which
+                        // the recovery sweep retries.
+                        let Ok(slot) = slots.acquire_owned().await else {
+                            // Only a closed semaphore refuses, and this one is
+                            // never closed.
+                            return;
+                        };
+                        for mut b in std::mem::take(&mut gsi_builds) {
+                            b._owner =
+                                crate::data::vector_index::build_ownership(&data, &b.def.index_id)
+                                    .await;
+                            if b._owner.is_none() {
+                                continue;
+                            }
+                            // Re-read under ownership, as the recovery sweep does
+                            // after its own wait. The index had no owner while this
+                            // task waited, so a sweep may have built, published and
+                            // let go of it by now, or the index may have been
+                            // deleted. A second build would scan the whole table
+                            // again behind a write barrier for nothing.
+                            match index_still_building(&catalog, &b.def.index_id).await {
+                                Ok(true) => gsi_builds.push(b),
+                                Ok(false) => {}
+                                Err(e) => tracing::warn!(
+                                    index_id = %b.def.index_id,
+                                    "could not re-check a CREATING GSI; leaving it to the \
+                                     recovery worker: {e}"
+                                ),
+                            }
+                        }
+                        if gsi_builds.is_empty() {
+                            return;
+                        }
+                        slot
+                    }
+                };
                 let built = build_gsis(
                     &catalog,
                     &data,
@@ -1058,7 +1259,7 @@ impl PostgresEngine {
                 )
                 .await;
                 let Err((first_failed, e)) = built else {
-                    return Ok(());
+                    return;
                 };
                 let unfinished = &gsi_builds[first_failed..];
                 if is_transient(&e) {
@@ -1069,12 +1270,12 @@ impl PostgresEngine {
                             b.index_name,
                         );
                     }
-                    return Ok(());
+                    return;
                 }
-                // A failure that would recur on every attempt: remove the index and
-                // report it, as before. The engine allows one index action per
-                // UpdateTable, so `unfinished` is the one build in practice; the
-                // loop is for the shape of the data, not for a second index.
+                // A failure that would recur on every attempt: remove the index. The
+                // engine allows one index action per UpdateTable, so `unfinished` is
+                // the one build in practice; the loop is for the shape of the data,
+                // not for a second index.
                 for b in unfinished {
                     tracing::error!(
                         "Failed to build GSI '{}' on '{table_name}', removing it: {e}",
@@ -1082,19 +1283,14 @@ impl PostgresEngine {
                     );
                     remove_failed_build(&catalog, &data, &build_table_id, b).await;
                 }
-                Err(e)
             });
-            match task.await {
-                Ok(result) => result?,
-                Err(e) => tracing::error!(
-                    "GSI build task on '{}' ended abnormally; recovery will finish it: {e}",
-                    input.table_name
-                ),
-            }
         }
 
-        // The build outlasts a new GSI's WarmThroughput UPDATING window; start
-        // it again so the response reports it as the service does.
+        // A new GSI's WarmThroughput UPDATING window starts at its insert, inside
+        // the catalog transaction. The work above, including the index's data
+        // table, the commit and the spawn of the build task, comes between the
+        // insert and the response. Start the window again here so the response
+        // reports it UPDATING, as the service does.
         self.restart_created_gsi_warm_throughput(&table_id, &created_warm)
             .await?;
 
@@ -1157,19 +1353,16 @@ impl PostgresEngine {
         let index_name = create.index_name.clone();
         let batch_delay =
             std::time::Duration::from_millis(self.vector_backfill_batch_delay().await);
-        // Zero in production. A test sets it to hold the index in the
-        // resource-allocation phase, which is the only way a client can observe that
-        // phase: it otherwise exists only between the catalog row's insert and the
-        // flip below, the second inside the detached task this call spawns.
-        let allocation_delay =
-            std::time::Duration::from_millis(self.vector_allocation_phase_delay().await);
-        // The floor on how long the index stays CREATING, captured with the
-        // creation instant here so the hold measures from when the caller could
-        // first observe the index. The wait itself lives in the shared driver,
-        // beside the flip it delays; the SQLite backend applies the same floor.
+        // How long the index stays in the resource-allocation phase before the
+        // flip below, inside the detached task this call spawns.
+        let allocation_delay = self.vector_allocation_phase_delay().await;
+        // The floor on how long the index reports `Backfilling: true` before it
+        // is ACTIVE, counted from the flip to backfilling below, so the second
+        // phase is observable however long the first one lasts. The wait itself
+        // lives in the shared driver, beside the flip it delays; the SQLite
+        // backend applies the same floor.
         let min_creating =
             std::time::Duration::from_millis(self.vector_index_min_creating_ms().await);
-        let created_at = tokio::time::Instant::now();
         let ownership_pool = self.data_pool.clone();
         let ownership_id = index_id.to_owned();
         let hold_table_id = table_id.to_owned();
@@ -1188,8 +1381,9 @@ impl PostgresEngine {
                 );
                 return;
             };
-            // Nothing waits and no branch is taken when the lever is unset, which is
-            // the same shape the shared driver uses for its own inter-batch pause.
+            // The resource-allocation phase, `Backfilling: false`. Nothing waits when
+            // the delay is zero, which is the same shape the shared driver uses for
+            // its own inter-batch pause.
             if !allocation_delay.is_zero() {
                 tokio::time::sleep(allocation_delay).await;
             }
@@ -1238,7 +1432,7 @@ impl PostgresEngine {
                 &index_name,
                 extenddb_storage::vector_lifecycle::BACKFILL_BATCH,
                 batch_delay,
-                Some(created_at + min_creating),
+                Some(tokio::time::Instant::now() + min_creating),
             )
             .await;
         });

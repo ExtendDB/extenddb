@@ -2,20 +2,22 @@ name: Scripts test
 # Unit tests for the JavaScript under .github/scripts (Node's built-in runner,
 # no dependencies to install), and for the Python helpers under devtools that
 # the catalog check scripts report through (the standard library's unittest).
+#
+# The devtools job also runs devtools/upgrade-notes check on the repository's
+# notes, so it runs on every PR and every merge queue entry: two PRs that pass
+# the check alone can fail it together, and only the queue's run has both.
+# For the queue to wait on it, the `devtools` check must be required on main.
+# The node job is named `scripts` because test.yml's required check is `test`.
 on:
   pull_request:
-    paths:
-      - '.github/scripts/**'
-      - 'devtools/**'
-      - 'docs/manuals/07-upgrade-manual.md'
-      - 'docs/manuals/upgrade-notes/**'
-      - '.github/workflows/scripts-test.yml'
+  merge_group:
   push:
     branches: [main]
     paths:
       - '.github/scripts/**'
       - 'devtools/**'
       - 'docs/manuals/07-upgrade-manual.md'
+      - 'docs/manuals/upgrade-notes-assembled.txt'
       - 'docs/manuals/upgrade-notes/**'
       - '.github/workflows/scripts-test.yml'
 
@@ -27,7 +29,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

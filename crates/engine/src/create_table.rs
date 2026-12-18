@@ -7,7 +7,8 @@ use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::types::{CreateTableInput, CreateTableOutput};
 use extenddb_core::validation::{
     validate_create_table_constraints, validate_create_table_definition,
-    validate_folded_tag_prefix, validate_table_name, validate_tags_member,
+    validate_folded_tag_prefix, validate_key_attribute_name_lengths, validate_table_name,
+    validate_tags_member,
 };
 
 use crate::OperationContext;
@@ -36,9 +37,10 @@ fn is_type_fault(msg: &str) -> bool {
 }
 
 pub async fn handle_create_table(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    let enum_faults = crate::nested_enums::EnumFaults::create_table(&mut body)?;
     // The service checks a member of the wrong JSON type before everything
     // else (measured 2026-11-23: TableName `ab` with a Tags string, and an
     // invalid tag with a KeySchema string, both get SerializationException).
@@ -83,6 +85,7 @@ pub async fn handle_create_table(
 
     crate::require_stream_enabled_member(&body)?;
     let mut input = parsed?;
+    enum_faults.check()?;
     input.resolve_table_throughput_mode();
 
     // A key that starts with `aws:` once U+017F is read as `s` is refused
@@ -93,6 +96,15 @@ pub async fn handle_create_table(
     // before it. It reports the key schema, attribute definition and stream
     // errors and a GSI's throughput on an on-demand table after it (measured
     // 2026-11-20 and 2026-11-24).
+    //
+    // A key attribute name of a bad length comes after the table name and
+    // before that tag key, the billing checks, a key with no definition and
+    // a third key schema element (measured 2026-12-15). The service lists
+    // its clauses in one message with those of the other member constraint
+    // faults, by member position (#1109). Here the first check that fails
+    // answers alone: the `BillingMode` check above, then this one, then the
+    // index names and the capacity.
+    validate_key_attribute_name_lengths(&input)?;
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;
     validate_create_table_definition(&input, &ctx.limits)?;
@@ -109,6 +121,10 @@ pub async fn handle_create_table(
         input.vector_indexes.as_ref(),
         ctx.storage.as_vector_search(),
     )?;
+
+    // After the definition checks, as the service orders it: the table quota
+    // and the provisioned-capacity maxima.
+    crate::table_limits::enforce_create_table(ctx, &input).await?;
 
     let table_name = input.table_name.clone();
     // Kept for the post-condition check below, since `input` is moved into the
@@ -177,6 +193,7 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             ErrorMessageKey::TableInUse,
             &[&name],
         )),
+        StorageError::TableBeingDeleted(name) => table_being_deleted(&name),
         // Only RestoreTableFromBackup raises this; its own mapping makes it
         // TableInUseException. Elsewhere (a plain CreateTable into a name
         // that is a CREATING restore target) the service's text is the one
@@ -192,9 +209,16 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
         StorageError::IndexNotFound(name) => DynamoDbError::ValidationException(format!(
             "The table does not have the specified index: {name}"
         )),
-        StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: Index already exists: {name}"
+        StorageError::IndexBackfilling(name) => DynamoDbError::ValidationException(format!(
+            "{}{name}",
+            extenddb_core::types::VECTOR_INDEX_BACKFILLING_SCAN_PREFIX
         )),
+        // Only UpdateTable raises this error today, and
+        // `update_table_err_to_dynamo` maps it. This arm gives the same text,
+        // so the error has one text.
+        StorageError::IndexAlreadyExists(_) => DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_INDEX_ALREADY_EXISTS.to_owned(),
+        ),
         // Raised by the backup catalog's claim alone, whose caller handles
         // it; here it is a programming error, reported without the row.
         StorageError::AlreadyExists(msg) => {
@@ -250,7 +274,7 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
         }
         StorageError::Validation(msg) => DynamoDbError::ValidationException(msg),
         StorageError::NoOpUpdate(msg) => DynamoDbError::ValidationException(msg),
-        StorageError::IdempotentReplay | StorageError::IdempotentMismatch => {
+        StorageError::IdempotentReplay { .. } | StorageError::IdempotentMismatch => {
             // These are handled directly by the transact_write_items caller.
             // If they reach here, it's a programming error.
             tracing::error!("Unexpected idempotency error in generic error handler");
@@ -274,6 +298,16 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             DynamoDbError::InternalServerError("Internal server error".to_owned())
         }
     }
+}
+
+/// The service's answer to a change of a table that is `DELETING`
+/// (`DeleteTable`, `UpdateTable`, `TagResource`, `UntagResource`):
+/// `ResourceInUseException` with the `Table is being deleted` sentence.
+pub(crate) fn table_being_deleted(name: &str) -> DynamoDbError {
+    DynamoDbError::ResourceInUseException(error_message(
+        ErrorMessageKey::TableBeingDeleted,
+        &[name],
+    ))
 }
 
 /// Like [`storage_err_to_dynamo`], but includes the old item in

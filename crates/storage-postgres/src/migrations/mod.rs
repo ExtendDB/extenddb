@@ -231,6 +231,33 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "7b608fee64fc6c8d065d418f858287ba45e1cbc42748238974592fcae215893d",
+        fingerprint: Some("0013_escape_control_chars/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Data,
+        checksum: "7b608fee64fc6c8d065d418f858287ba45e1cbc42748238974592fcae215893d",
+        fingerprint: Some("0013_escape_control_chars/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "12965f0eee05fa5e0e4b86446425ad57c61265efc666a982ccae62d6ddd76a1c",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
@@ -377,6 +404,19 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
                 ),
             ],
         },
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the PostgreSQL store reads the creation time of a user or role to the microsecond, \
+             as it stores it, so no aws:userid changes",
+        ),
+        MigrationId::TableClassUpdates => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations",
+                "0015_table_class_updates.sql"
+            )],
+        },
     }
 }
 
@@ -406,7 +446,9 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::AccountMetrics
         | MigrationId::AttributeNameEscape
         | MigrationId::UniqueAccessKeyIds
-        | MigrationId::EscapeControlChars => RunsIn::Transaction,
+        | MigrationId::EscapeControlChars
+        | MigrationId::PrincipalCreationSeconds
+        | MigrationId::TableClassUpdates => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
 }
@@ -420,7 +462,7 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
 /// uses the catalog's server and credentials with `data_database`. In a
 /// catalog with a key ring the row is encrypted under the ring's DEK, and
 /// `data_key` opens it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PostgresTarget {
     /// The catalog database, with the credentials the command was given.
     pub catalog: PgConnectOptions,
@@ -442,6 +484,28 @@ pub struct PostgresTarget {
     /// Whether a run leaves out migration 13's check for other sessions
     /// ([`PostgresTarget::with_other_sessions_allowed`]).
     pub(crate) other_sessions_allowed: bool,
+}
+
+/// `PgConnectOptions` prints its password with `{:?}`, and the connection
+/// string row holds one, so `Debug` prints neither.
+impl std::fmt::Debug for PostgresTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresTarget")
+            .field("catalog", &"<connection options>")
+            .field("data_database", &self.data_database)
+            .field("data_database_given", &self.data_database_given)
+            .field(
+                "data_connection_row",
+                &self
+                    .data_connection_row
+                    .as_ref()
+                    .map(|_| "<connection string>"),
+            )
+            .field("connect_timeout", &self.connect_timeout)
+            .field("data_key", &self.data_key)
+            .field("catalog_store_alone", &self.catalog_store_alone)
+            .finish()
+    }
 }
 
 /// What opens the `data_database_connection_string` row of a catalog with a

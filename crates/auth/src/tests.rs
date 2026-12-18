@@ -134,7 +134,19 @@ pub(super) fn signed_headers(
     token: Option<&str>,
     body: &[u8],
 ) -> HeaderMap {
-    let mut headers = make_headers_with_auth(access_key, token);
+    let headers = make_headers_with_auth(access_key, token);
+    sign(headers, access_key, region, token, body, SECRET)
+}
+
+/// Add an `Authorization` header signed with `secret`.
+fn sign(
+    mut headers: HeaderMap,
+    access_key: &str,
+    region: &str,
+    token: Option<&str>,
+    body: &[u8],
+    secret: &str,
+) -> HeaderMap {
     headers.remove("authorization");
     let date_str = headers["x-amz-date"].to_str().unwrap().to_owned();
     let date_short = date_str[..8].to_owned();
@@ -146,7 +158,7 @@ pub(super) fn signed_headers(
     let creq = sigv4::canonical::canonical_request("POST", "/", "", &headers, &signed, body);
     let scope = format!("{date_short}/{region}/dynamodb/aws4_request");
     let sts = sigv4::canonical::string_to_sign(&date_str, &scope, &creq);
-    let key = sigv4::signing_key::derive_signing_key(SECRET, &date_short, region, "dynamodb");
+    let key = sigv4::signing_key::derive_signing_key(secret, &date_short, region, "dynamodb");
     let sig = sigv4::signing_key::compute_signature(&key, &sts);
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed}, Signature={sig}"
@@ -308,4 +320,96 @@ async fn non_ascii_session_token_header_with_a_long_term_key_is_rejected() {
         }
         other => panic!("Expected UnrecognizedClientException, got: {other:?}"),
     }
+}
+
+/// Measured 2026-12-02 and 2026-12-03: with a body that is a valid request,
+/// DynamoDB reads the parts of the header by position on the item operations
+/// and by key on the others. Each row sends such a body. ExtendDB does not
+/// check the body (see docs/differences-from-dynamodb.md).
+#[tokio::test]
+async fn the_item_operations_read_the_parts_by_position() {
+    let base = make_headers_with_auth("AKIAEXTENDDB00000000", None);
+    let auth = base["authorization"].to_str().unwrap().to_owned();
+    let first = auth.replacen(' ', " garbage, ", 1);
+    let last = format!("{auth}, garbage");
+    let eq = "Invalid key=value pair (missing equal-sign)";
+    let put: &[u8] = br#"{"TableName":"t","Item":{"pk":{"S":"x"}}}"#;
+    let list: &[u8] = b"{}";
+    let rows = [
+        (
+            "PutItem",
+            put,
+            &first,
+            "Authorization header requires 'Credential' parameter",
+        ),
+        ("ListTables", list, &first, eq),
+        (
+            "PutItem",
+            put,
+            &last,
+            "The request signature we calculated does not match",
+        ),
+        ("ListTables", list, &last, eq),
+    ];
+    for (operation, body, value, want) in rows {
+        let mut headers = base.clone();
+        let target = format!("DynamoDB_20120810.{operation}");
+        headers.insert("x-amz-target", HeaderValue::from_str(&target).unwrap());
+        headers.insert("authorization", HeaderValue::from_str(value).unwrap());
+        let err = provider(false)
+            .authenticate(&headers, body)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message().starts_with(want),
+            "{operation} {value}: {err:?}"
+        );
+    }
+}
+
+/// Headers for a request dated 2021-01-01, signed with `secret`.
+fn stale_headers(secret: &str) -> HeaderMap {
+    let mut headers = make_headers_with_auth("AKIAEXTENDDB00000000", None);
+    headers.insert("x-amz-date", HeaderValue::from_static("20210101T000000Z"));
+    sign(
+        headers,
+        "AKIAEXTENDDB00000000",
+        "us-east-1",
+        None,
+        b"{}",
+        secret,
+    )
+}
+
+#[tokio::test]
+async fn a_stale_date_is_refused_by_default() {
+    let result = provider(false)
+        .authenticate(&stale_headers(SECRET), b"{}")
+        .await;
+    assert!(
+        matches!(result, Err(DynamoDbError::UnrecognizedClientException(ref m)) if m.starts_with("Signature expired")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_date_is_served_when_clock_skew_is_ignored() {
+    let id = provider(false)
+        .with_ignore_clock_skew(true)
+        .authenticate(&stale_headers(SECRET), b"{}")
+        .await
+        .unwrap();
+    assert!(matches!(id, AuthIdentity::User { .. }));
+}
+
+#[tokio::test]
+async fn ignoring_clock_skew_still_verifies_the_signature() {
+    let result = provider(false)
+        .with_ignore_clock_skew(true)
+        .authenticate(&stale_headers("not-the-secret"), b"{}")
+        .await;
+    assert!(
+        matches!(result, Err(DynamoDbError::InvalidSignatureException(_))),
+        "{result:?}"
+    );
 }

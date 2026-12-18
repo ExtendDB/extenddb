@@ -414,6 +414,72 @@ fn a_shape_fault_anywhere_in_the_body_is_reported_first() {
     assert!(check(&json!({"TableName": "t", "Limit": "0"})).is_none());
 }
 
+// Measured 2026-12-18 (us-east-1, each body twice) with a table ARN whose
+// table name is `ab`, and an empty filter beside a number that is not one.
+#[test]
+fn a_short_table_arn_name_comes_after_the_ranges_and_ahead_of_the_other_checks() {
+    let arn = "arn:aws:dynamodb:us-east-1:123456789012:table/ab";
+    let arn_text = format!(
+        "1 validation error detected: Value '{arn}' at 'tableName' failed to satisfy \
+         constraint: Table name of ARN must have length greater than or equal to 3"
+    );
+    let unreadable =
+        json!({"FilterExpression": "x = :x", "ExpressionAttributeValues": {":x": {"X": "1"}}});
+    let rows = [
+        (json!({}), arn_text.clone()),
+        (json!({"Select": "NOPE"}), arn_text.clone()),
+        (
+            json!({"AttributesToGet": ["a"], "ProjectionExpression": "a"}),
+            arn_text.clone(),
+        ),
+        (json!({"ExpressionAttributeNames": {}}), arn_text.clone()),
+        (
+            json!({"ExpressionAttributeValues": {":n": {"N": "bob"}}}),
+            arn_text.clone(),
+        ),
+        (
+            json!({"ExpressionAttributeValues": {":s": {"NS": ["1", "1"]}}}),
+            arn_text.clone(),
+        ),
+        (json!({"FilterExpression": ""}), arn_text.clone()),
+        (unreadable.clone(), arn_text.clone()),
+        (
+            with(
+                unreadable,
+                "ScanFilter",
+                json!({"a": {"ComparisonOperator": "NOT_NULL"}}),
+            ),
+            arn_text.clone(),
+        ),
+        (
+            json!({"Limit": 0, "ReturnConsumedCapacity": "NOPE"}),
+            format!("1 validation error detected: {LIMIT_RANGE}"),
+        ),
+        (
+            json!({"Select": "NOPE", "ReturnConsumedCapacity": "NOPE", "FilterExpression": "x = :x",
+                   "ExpressionAttributeValues": {":x": {}}}),
+            "2 validation errors detected: Value 'NOPE' at 'select' failed to satisfy constraint: \
+             Member must satisfy enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, \
+             ALL_PROJECTED_ATTRIBUTES]; Value 'NOPE' at 'returnConsumedCapacity' failed to \
+             satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]"
+                .to_owned(),
+        ),
+    ];
+    for (extra, expected) in rows {
+        let mut body = extra.clone();
+        body["TableName"] = json!(arn);
+        assert_eq!(check(&body), Some(expected), "{extra}");
+    }
+    let empty_filter = json!({"TableName": "t", "FilterExpression": "",
+                              "ExpressionAttributeValues": {":v": {"N": "abc"}}});
+    assert_eq!(
+        check(&empty_filter).as_deref(),
+        Some("The parameter cannot be converted to a numeric value: abc")
+    );
+    // An invalid Select waits for the handler's empty filter refusal.
+    assert!(check(&json!({"TableName": "t", "FilterExpression": "", "Select": "NOPE"})).is_none());
+}
+
 // The measured rows stay in one data table.
 #[allow(clippy::too_many_lines)]
 #[test]

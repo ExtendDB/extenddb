@@ -6,6 +6,8 @@
 use serde_json::{Value, json};
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionKind;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{InsertStatement, SelectStatement, UpdateStatement, WhereExpr};
 use extenddb_core::types::{AttributeValue, CancellationReason, Item, TableKeyInfo};
@@ -14,19 +16,43 @@ use extenddb_core::validation::validate_item_keys;
 use super::not_found_reason;
 use crate::OperationContext;
 use crate::create_table::storage_err_to_dynamo;
-use crate::partiql::{SingleRequest, common, write};
+use crate::expression_helpers::{
+    build_expression_maps, parse_condition_checked, parse_update_expr_checked,
+};
+use crate::partiql::item_depth::from_wire_field;
+use crate::partiql::{SingleRequest, bare_expression_error, common, write};
 
 /// Translate one PartiQL write statement (at position `index`) into its
 /// `TransactWriteItems` member, returning the member and whether it is an
 /// `INSERT`.
+///
+/// These refusals name the member's position and not the expression
+/// (measured 2026-12-18): a refusal of an UPDATE's translation (an
+/// arithmetic operand that is not a number, a `set_add` or `set_delete`
+/// argument that is not a set), and a refusal of the condition or the
+/// update expression the member is written with (see [`check_expressions`]),
+/// such as `list_append(l, 1)`, `begins_with(1, s)` and
+/// `b < attribute_exists(a)` in an UPDATE, a DELETE and an EXISTS member.
+/// The translation of an INSERT or a DELETE has no refusal that reaches
+/// this step: `member_reason` answers a fault of the member's key first, and
+/// the parse of the member refuses the rest. The refusals of an EXISTS
+/// member's form name it themselves.
+///
+/// # Errors
+///
+/// The refusal of the member.
 pub(super) async fn build_write_member(
     ctx: &OperationContext,
     index: usize,
     stmt: &Statement,
     req: &SingleRequest,
 ) -> Result<(Value, bool), DynamoDbError> {
-    match stmt {
-        Statement::Exists(select) => Ok((exists_member(ctx, index, select, req).await?, false)),
+    let refused = |err| match err {
+        DynamoDbError::ValidationException(message) => super::member_refusal(index, &message),
+        other => other,
+    };
+    let (member, insert) = match stmt {
+        Statement::Exists(select) => (exists_member(ctx, index, select, req).await?, false),
         Statement::Insert(insert) => {
             let parts = write::build_insert_parts(ctx, insert, &req.parameters).await?;
             let mut put = json!({
@@ -36,10 +62,12 @@ pub(super) async fn build_write_member(
                 "ExpressionAttributeNames": Value::Object(parts.names),
             });
             attach_rvoccf(&mut put, req);
-            Ok((json!({ "Put": put }), true))
+            (json!({ "Put": put }), true)
         }
         Statement::Update(update) => {
-            let parts = write::build_update_parts(ctx, update, &req.parameters).await?;
+            let parts = write::build_update_parts(ctx, update, &req.parameters)
+                .await
+                .map_err(refused)?;
             let mut upd = json!({
                 "TableName": parts.table,
                 "Key": Value::Object(parts.key),
@@ -53,7 +81,7 @@ pub(super) async fn build_write_member(
                 upd["ExpressionAttributeValues"] = Value::Object(parts.values);
             }
             attach_rvoccf(&mut upd, req);
-            Ok((json!({ "Update": upd }), false))
+            (json!({ "Update": upd }), false)
         }
         Statement::Delete(delete) => {
             let parts = write::build_delete_parts(ctx, delete, &req.parameters).await?;
@@ -71,12 +99,44 @@ pub(super) async fn build_write_member(
                 del["ExpressionAttributeValues"] = Value::Object(parts.values);
             }
             attach_rvoccf(&mut del, req);
-            Ok((json!({ "Delete": del }), false))
+            (json!({ "Delete": del }), false)
         }
-        Statement::Select(_) => Err(DynamoDbError::InternalServerError(
-            "SELECT routed to the transaction write path".to_owned(),
-        )),
+        Statement::Select(_) => {
+            return Err(DynamoDbError::InternalServerError(
+                "SELECT routed to the transaction write path".to_owned(),
+            ));
+        }
+    };
+    check_expressions(&ctx.limits, &member).map_err(|err| refused(bare_expression_error(err)))?;
+    Ok((member, insert))
+}
+
+/// Check the condition and the update expression of `member` as
+/// `TransactWriteItems` checks them, the condition first (see
+/// `transact_write_items::parse_write_expressions`). The service makes these
+/// checks while it reads the members, in their order: a member's refusal
+/// comes ahead of a later member's, and ahead of a missing table of a member
+/// before it (measured 2026-12-18).
+///
+/// # Errors
+///
+/// The refusal of the condition or the update expression, with the label
+/// that names the expression.
+fn check_expressions(limits: &LimitsConfig, member: &Value) -> Result<(), DynamoDbError> {
+    let Some(body) = member.as_object().and_then(|m| m.values().next()) else {
+        return Ok(());
+    };
+    let names = from_wire_field(body, "ExpressionAttributeNames")?;
+    let values = from_wire_field(body, "ExpressionAttributeValues")?;
+    let maps = build_expression_maps(Some(&names), Some(&values));
+    let text = |field| body.get(field).and_then(Value::as_str);
+    if let Some(condition) = text("ConditionExpression") {
+        parse_condition_checked(condition, &maps, limits, true, ExpressionKind::Condition)?;
     }
+    if let Some(update) = text("UpdateExpression") {
+        parse_update_expr_checked(update, &maps, limits)?;
+    }
+    Ok(())
 }
 
 /// The `ConditionCheck` member of an `EXISTS` statement at position
@@ -162,23 +222,6 @@ fn attach_rvoccf(member: &mut Value, req: &SingleRequest) {
     if let Some(rvoccf) = &req.return_values_on_condition_check_failure {
         member["ReturnValuesOnConditionCheckFailure"] = json!(rvoccf);
     }
-}
-
-/// Refuse a member whose statement has more `?` placeholders than the request
-/// gives it parameters, naming its position (measured 2026-11-02). Extra
-/// parameters are ignored, as for a single statement.
-pub(super) fn check_parameter_count(
-    stmt: &Statement,
-    supplied: usize,
-    index: usize,
-) -> Result<(), DynamoDbError> {
-    if supplied < stmt.parameter_count() {
-        return Err(DynamoDbError::ValidationException(format!(
-            "Validation failed in TransactStatements[{index}]: Number of parameters in request \
-             and statement don't match."
-        )));
-    }
-    Ok(())
 }
 
 /// The reason a write member cancels the request with when it cannot be
@@ -485,24 +528,5 @@ mod tests {
                 "{sql}"
             );
         }
-    }
-
-    #[test]
-    fn too_few_parameters_name_the_member() {
-        let stmt = parse("UPDATE \"t\" SET a = ? WHERE pk = ? AND sk = 's'").unwrap();
-        assert_eq!(
-            check_parameter_count(&stmt, 1, 2)
-                .err()
-                .map(|e| e.message().to_owned())
-                .as_deref(),
-            Some(
-                "Validation failed in TransactStatements[2]: Number of parameters in request \
-                 and statement don't match."
-            )
-        );
-        assert!(check_parameter_count(&stmt, 2, 2).is_ok());
-        assert!(check_parameter_count(&stmt, 3, 2).is_ok());
-        let quoted = parse("UPDATE \"t\" SET a = '?' WHERE pk = 'k'").unwrap();
-        assert!(check_parameter_count(&quoted, 0, 0).is_ok());
     }
 }

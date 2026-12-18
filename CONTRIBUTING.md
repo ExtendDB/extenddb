@@ -43,6 +43,18 @@ We suggest following the workflow below for proposing and contributing improveme
  PR description the commit message. The PR title check (`devtools/check-pr-title`) relies on these
  settings and lists the accepted types. To revert a change, title the PR
  `revert: <the reverted title>`; GitHub's default `Revert "..."` title fails the check.
+1. release-please (`.github/workflows/release.yml`) reads the commit message on `main`, which is
+ the PR title and description. Every release from `main` is a minor release, so `feat` and `fix`
+ both go into the next one. A `!` before the colon (`feat(engine)!: ...`), a line that starts with
+ `BREAKING CHANGE:` (also inside a fenced code block), or `BREAKING-CHANGE:` anywhere lists the
+ change under breaking changes, and the release is still a minor one. A paragraph that starts like
+ a commit subject (`feat(engine): ...`) counts as another change, also inside a fenced code block.
+ A line that starts with a word and an unclosed or nested parenthesis, such as `#[cfg(not(test))]`
+ or `foo(bar`, makes release-please skip the whole change, so indent such a line by four spaces. A
+ `Release-As: X.Y.Z` line as the last paragraph of the description, after the DCO paragraph, sets
+ the next version, for a patch or a major release. A change that `docs/versioning.md` allows only in
+ a major release, such as the removal of a deprecated item, carries a `Release-As: X+1.0.0` line.
+ A revert titled `revert: <the reverted title>` is listed under Reverts in the changelog.
 
 ### Build
 
@@ -82,6 +94,18 @@ The WebAssembly workflow (`.github/workflows/wasm.yml`) builds, lints and
 tests the code for `wasm32-unknown-unknown`. `devtools/run-wasm-step <step>`
 runs one of its steps locally, as the script's header describes. The README's
 "Experimental: WebAssembly build" says what that build is.
+
+In the workflows that use the ExtendDB runner group
+`extenddb_ubuntu-2404_4-core`, pull request jobs run on GitHub's standard
+`ubuntu-24.04` runner. Merge group, push, scheduled and manual runs stay on the
+group. The `PR_RUNNER` configuration variable, set on the repository or the
+organization, replaces `ubuntu-24.04` for pull requests from branches of this
+repository: set it to `extenddb_ubuntu-2404_4-core` to put them back on the
+group. A value that names no runner leaves the jobs queued. For a pull request
+from a fork, the expression gives `ubuntu-24.04` whatever `PR_RUNNER` holds,
+because it reads `PR_RUNNER` only when the head repository is this one. The
+comment above `runs-on` in `.github/workflows/integration.yml` gives the
+hardware of both runners and the reason for each label.
 
 ### Code Style
 
@@ -272,13 +296,16 @@ SQLite, PostgreSQL, Cassandra and MongoDB migrate through this framework.
    process still holds the migration lock, and writes the ledger row at
    `QUORUM` after the body, so every statement must be safe to run again
    (`CREATE ... IF NOT EXISTS`, `ALTER TABLE ... ADD IF NOT EXISTS ...`). A
-   statement is `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`, `INSERT INTO`
-   or `DELETE FROM`, naming its table without a keyspace: the runner writes
-   the keyspace in front of the table (`crates/storage-cassandra/src/migrations/cql.rs`)
-   and refuses a file with any other statement before it runs anything. After
-   each `CREATE` and `ALTER` the runner waits until every live node reports the
-   same schema version. The file is split on the semicolon character, so no
-   comment may hold one. The golden tests are in
+   statement is `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`,
+   `DROP TABLE IF EXISTS`, `INSERT INTO` or `DELETE FROM`, naming its table
+   without a keyspace: the runner writes the keyspace in front of the table
+   (`crates/storage-cassandra/src/migrations/cql.rs`) and refuses a file with
+   any other statement before it runs anything. After each `CREATE`, `ALTER`
+   and `DROP` the runner waits until every live node reports the same schema
+   version. The runner splits the file at each `;` outside string literals
+   (`'...'` and `$$...$$`), quoted identifiers and comments, and refuses a
+   file that ends inside a string literal, a quoted identifier or a `/* */`
+   comment. The golden tests are in
    `crates/storage-cassandra/src/migrations/tests.rs`; the
    `0001_baseline.expected.json` beside each body holds the definitions the
    runner compares the keyspace with the first time migration 1 is applied.

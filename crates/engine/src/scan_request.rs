@@ -15,7 +15,8 @@
 //!    `Query` uses and the `Segment` and `TotalSegments` texts of the previous
 //!    release. The service reports every range fault in one message, and its
 //!    texts differ from these for `Segment` and `TotalSegments`, and for a
-//!    `Limit` outside the int32 range;
+//!    `Limit` outside the int32 range. The length of the table name of a
+//!    table ARN in `TableName` comes next (see `validate_table_arn`);
 //! 2. the `ReturnConsumedCapacity` enum;
 //! 3. the expression and non-expression parameter mix;
 //! 4. the `ExpressionAttributeNames` checks (see `validate_names`);
@@ -25,14 +26,17 @@
 //!    Unicode decimal digit counts as the digit it stands for;
 //! 6. an empty set and a set with a duplicate member (see `validate_sets`);
 //! 7. the `Select` enum. Both enums invalid answers the
-//!    `ReturnConsumedCapacity` error alone.
+//!    `ReturnConsumedCapacity` error alone. Beside an empty
+//!    `FilterExpression` this check is left out: the handler refuses the
+//!    empty filter ahead of `Select` (see `defer_select_to_empty_filter`).
 //!
 //! A body whose `ExpressionAttributeValues` holds a value the service cannot
 //! read as one type (a null, no type descriptor, an unknown one, more than
 //! one, a null payload) takes another order on the service. An invalid
 //! `Select` and `ReturnConsumedCapacity` are reported together, with the
-//! range faults in an older form, then the mix, the names and the values.
-//! Here the range checks above come first, then `unreadable_value_checks`.
+//! range faults in an older form, then the table ARN, the mix, the names and
+//! the values. Here the range checks above come first, then
+//! `unreadable_value_checks`.
 //!
 //! On the service the undefined placeholder, unused value and filter syntax
 //! checks also come ahead of the `Select` enum and the table lookup (measured
@@ -91,9 +95,10 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     if let Some(values) = values
         && values.values().any(unreadable)
     {
-        return unreadable_value_checks(body, values, validate_parameter_mix);
+        return unreadable_value_checks(body, values, validate_table_arn_and_parameter_mix);
     }
 
+    validate_table_arn(body)?;
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {
@@ -111,6 +116,11 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         validate_sets(values)?;
     }
 
+    // An empty FilterExpression is reported ahead of `Select`, after the
+    // values size check of `handle_scan`; see `defer_select_to_empty_filter`.
+    if crate::expression_helpers::empty::select_waits_for_empty_filter(body) {
+        return Ok(());
+    }
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {
@@ -119,6 +129,28 @@ fn scan_request_checks(body: &Value) -> Result<(), DynamoDbError> {
             clause: crate::EnumClause::Named("select"),
         }],
     )
+}
+
+/// The length of the table name of a table ARN in `TableName`. The service
+/// checks it after the ranges and ahead of the other checks, and beside a
+/// value it cannot read, after the enums and ahead of the parameter mix
+/// (measured 2026-12-18, each request twice, with the table name `ab`: the
+/// ARN text answers beside an invalid `Select`, a mix, an empty names map,
+/// `{"N": "bob"}`, a duplicate `NS`, `{"X": "1"}` and an empty filter;
+/// `Limit: 0` answers ahead of it; an invalid `Select` and
+/// `ReturnConsumedCapacity` beside `{}` answer both enum clauses alone).
+fn validate_table_arn(body: &Value) -> Result<(), DynamoDbError> {
+    match body.get("TableName").and_then(Value::as_str) {
+        Some(name) => extenddb_core::validation::table_name_length::validate_table_arn_length(name),
+        None => Ok(()),
+    }
+}
+
+/// The checks `unreadable_value_checks` makes after the enums: the table ARN,
+/// then the parameter mix.
+fn validate_table_arn_and_parameter_mix(body: &Value) -> Result<(), DynamoDbError> {
+    validate_table_arn(body)?;
+    validate_parameter_mix(body)
 }
 
 /// The expression and non-expression parameter mix check.
