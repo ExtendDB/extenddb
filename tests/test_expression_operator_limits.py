@@ -387,6 +387,13 @@ class TestChecksAheadOfTheCount:
                 {**P, **B},
                 BOOL_OPERAND,
             ),
+            # Measured 2026-12-18 (#1209), 302 operators.
+            (
+                "k28",
+                "pk = :p AND size(:b) = :v AND " + chain("#v = :v", 149, " AND "),
+                {**P, **B},
+                SIZE_BOOL,
+            ),
         ],
     )
     def test_key_condition(self, dynamodb_client, table, case, kce, values, want):
