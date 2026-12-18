@@ -411,7 +411,10 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         "Attempt to change a resource which is still in use: Table IOPS are currently being \
          updated. Table: t",
     ));
-    let taken = |message| Some(("ValidationException", message));
+    let taken = Some((
+        "ValidationException",
+        "Attempting to create an index which already exists",
+    ));
     let index_in_use = Some((
         "ResourceInUseException",
         "Attempt to change a resource which is still in use: Can't create or delete indexes \
@@ -424,16 +427,8 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         (TableStatus::Updating, creating("new"), index_in_use),
         (TableStatus::Updating, raising_and_creating, iops),
         (TableStatus::Updating, on_demand_and_creating, iops),
-        (
-            TableStatus::Active,
-            creating("g"),
-            taken("One or more parameter values were invalid: Index already exists: g"),
-        ),
-        (
-            TableStatus::Active,
-            creating("l"),
-            taken("One or more parameter values were invalid: Index already exists: l"),
-        ),
+        (TableStatus::Active, creating("g"), taken),
+        (TableStatus::Active, creating("l"), taken),
         (TableStatus::Active, creating("new"), None),
     ] {
         let got = refuse_ahead_of_the_maxima(&input, &existing(status)).err();

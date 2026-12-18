@@ -657,15 +657,12 @@ UPDATE_ROWS = [
         REDEFINED + "Schema:[SchemaElement: key{pk:S:HASH}] New schema: "
         "VectorIndexSchema:[VectorAttribute: key{pk:L:4}]",
     ),
-    # ExtendDB words a taken index name otherwise (#2113).
     (
         "taken-name-before-the-budget",
         "table_at_the_budget",
         {"VectorIndexUpdates": [{"Create": vi("vectors-0", "emb1")}]},
         VALIDATION,
-        (PREFIX + "Index already exists: vectors-0")
-        if ON_EXTENDDB
-        else "Attempting to create an index which already exists",
+        "Attempting to create an index which already exists",
     ),
     # ExtendDB answers the store's throughput rule ahead of the vector index
     # checks, where DynamoDB answers the IOPS sentence (#1742).
