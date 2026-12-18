@@ -16,9 +16,11 @@ REQ-TEST-001, REQ-AUTH-001
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -257,6 +259,33 @@ def _env_credentials() -> tuple[str, str, str | None]:
     return frozen.access_key, frozen.secret_key, frozen.token
 
 
+# The documentation's example key and a zero signature.
+_CRED = "Credential=AKIAIOSFODNN7EXAMPLE/20261120/us-east-1/dynamodb/aws4_request"
+_SH = "SignedHeaders=host;x-amz-target"
+_SIG = "Signature=" + "0" * 64
+# The same key with a scope date of the send day, filled in by the test.
+_CRED_TODAY = "Credential=AKIAIOSFODNN7EXAMPLE/{today}/us-east-1/dynamodb/aws4_request"
+
+# A valid body for each of the nine item operations, which read the parts of
+# the Authorization header by position, on a table that does not exist.
+_X = {"pk": {"S": "x"}}
+_ITEM_BODIES = {
+    "PutItem": {"TableName": "no-such-table", "Item": _X},
+    "GetItem": {"TableName": "no-such-table", "Key": _X},
+    "DeleteItem": {"TableName": "no-such-table", "Key": _X},
+    "UpdateItem": {"TableName": "no-such-table", "Key": _X},
+    "Query": {
+        "TableName": "no-such-table",
+        "KeyConditionExpression": "pk = :v",
+        "ExpressionAttributeValues": {":v": {"S": "x"}},
+    },
+    "Scan": {"TableName": "no-such-table"},
+    "BatchGetItem": {"RequestItems": {"no-such-table": {"Keys": [_X]}}},
+    "TransactGetItems": {"TransactItems": [{"Get": {"TableName": "no-such-table", "Key": _X}}]},
+    "TransactWriteItems": {"TransactItems": [{"Put": {"TableName": "no-such-table", "Item": _X}}]},
+}
+
+
 class TestRequestChecks:
     """Checks on the signed request other than the signature itself.
 
@@ -275,12 +304,14 @@ class TestRequestChecks:
         self.url = endpoint_url or f"https://dynamodb.{self.region}.amazonaws.com/"
 
     def _post(self, body: dict, *, headers: dict | None = None, region: str | None = None,
-              token: str | None = "env") -> requests.Response:
+              token: str | None = "env", lead: str = "") -> requests.Response:
         """Sign and send one ListTables-style request with botocore's signer.
 
         ``headers`` are added before signing so they are covered. ``region``
         overrides the credential scope. ``token`` "env" uses the environment's
         session token, if any; None sends no token; a string sends that token.
+        ``lead`` goes between the algorithm's space and the first part of the
+        Authorization value, which the signature does not cover.
         """
         access_key, secret_key, env_token = _env_credentials()
         if token == "env":
@@ -293,12 +324,52 @@ class TestRequestChecks:
         hdrs.update(headers or {})
         aws_req = AWSRequest(method="POST", url=self.url, data=body_bytes, headers=hdrs)
         SigV4Auth(Credentials(access_key, secret_key, token), "dynamodb", region or self.region).add_auth(aws_req)
+        sent = dict(aws_req.headers)
+        sent["Authorization"] = sent["Authorization"].replace(" ", " " + lead, 1)
         return requests.post(
             self.url,
             data=body_bytes,
-            headers=dict(aws_req.headers),
+            headers=sent,
             verify=self.endpoint_url is None,
         )
+
+    @pytest.mark.parametrize(
+        "operation,lead",
+        [
+            pytest.param("PutItem", ",", id="comma"),
+            pytest.param("PutItem", ",,", id="two-commas"),
+            pytest.param("PutItem", " ,", id="space-and-comma"),
+            pytest.param("PutItem", ", ,", id="space-part"),
+            pytest.param("PutItem", ",  ,", id="two-spaces-part"),
+            pytest.param("PutItem", ", , ,", id="two-space-parts"),
+            pytest.param("PutItem", " , ,", id="space-and-space-part"),
+            pytest.param("PutItem", ",\t,", id="tab-part"),
+            pytest.param("PutItem", ", ,,", id="space-part-and-empty-part"),
+            pytest.param("PutItem", ", \t", id="space-and-tab"),
+            pytest.param("PutItem", ", , \t", id="space-part-space-and-tab"),
+            *[
+                pytest.param(operation, ", ,", id=f"space-part-{operation}")
+                for operation in _ITEM_BODIES
+                if operation != "PutItem"
+            ],
+        ],
+    )
+    def test_item_operation_parts_after_commas_authenticate(self, operation, lead):
+        # Measured against the service on 2026-12-07 (the first three rows, on
+        # the nine item operations that read the parts by position) and on
+        # 2026-12-08 (the `, ,` rows, on the nine item operations, and the
+        # other forms, each on four item operations that the record does not
+        # name): the leading parts that are empty or hold only whitespace are
+        # skipped, so the request authenticates and the missing table answers.
+        # After them a tab immediately before the credential is accepted, and a
+        # space there is refused (the item-comma-and-space rows of
+        # test_authorization_part_without_equal_sign).
+        resp = self._post(
+            _ITEM_BODIES[operation], headers={"X-Amz-Target": f"DynamoDB_20120810.{operation}"}, lead=lead
+        )
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["__type"].endswith("#ResourceNotFoundException"), resp.text
+        assert resp.json()["message"] == "Requested resource not found", resp.text
 
     def test_scope_for_another_region_is_rejected(self):
         other = "us-west-2" if self.region != "us-west-2" else "us-east-1"
@@ -463,6 +534,90 @@ class TestRequestChecks:
         assert connection == "close", connection
         if self.endpoint_url is not None:
             assert text == "400 Bad Request", text[:200]
+
+    @pytest.mark.parametrize(
+        "operation,pairs,answer",
+        [
+            ("DescribeTable", "garbage", "equal-sign"),
+            ("DescribeTable", f"garbage, {_CRED}, {_SH}, {_SIG}", "equal-sign"),
+            ("DescribeTable", f"{_CRED}, {_SH}, {_SIG}, garbage", "equal-sign"),
+            ("DescribeTable", f"{_CRED}, garbage, {_SIG}", "equal-sign"),
+            ("DescribeTable", "Credential", "equal-sign"),
+            ("DescribeTable", "=x", "other"),
+            ("DescribeTable", "Foo=bar", "other"),
+            ("PutItem", "garbage", "equal-sign"),
+            ("PutItem", f"{_CRED}, garbage", "equal-sign"),
+            ("PutItem", f"{_CRED}, {_SH}, garbage", "equal-sign"),
+            ("PutItem", f"garbage, {_CRED}, other", "equal-sign"),
+            ("PutItem", f"garbage, {_CRED}, {_SH}, {_SIG}", "other"),
+            ("PutItem", f"{_CRED}, garbage, {_SH}, {_SIG}", "other"),
+            ("PutItem", f"{_CRED}, garbage, {_SH}, other", "other"),
+            ("PutItem", f"{_CRED_TODAY}, {_SH}, {_SIG}, garbage", "unknown-key"),
+            ("PutItem", f", {_CRED_TODAY}, {_SH}, {_SIG}", "other"),
+            ("PutItem", f",\t {_CRED_TODAY}, {_SH}, {_SIG}", "other"),
+            ("PutItem", f", ,\t {_CRED_TODAY}, {_SH}, {_SIG}", "other"),
+            ("PutItem", f"Credential, {_SH}, {_SIG}", "equal-sign"),
+            ("PutItem", f"{_CRED}, SignedHeaders, {_SIG}", "equal-sign"),
+            ("PutItem", f"Signature, {_SH}, {_SIG}", "equal-sign"),
+            ("PutItem", f"{_SH}, Credential, {_SIG}", "equal-sign"),
+            ("PutItem", f"{_CRED}, Credential, {_SIG}", "other"),
+        ],
+        ids=[
+            "alone", "first", "last", "middle", "key-only", "no-key", "unknown-key",
+            "item-alone", "item-second", "item-third", "item-first-and-last", "item-first", "item-second-of-four",
+            "item-last-of-four", "item-after-signature", "item-comma-and-space", "item-comma-tab-and-space",
+            "item-space-part-tab-and-space", "item-credential-name",
+            "item-signed-headers-name", "item-signature-name-first", "item-credential-name-second",
+            "item-credential-name-after-credential",
+        ],
+    )
+    def test_authorization_part_without_equal_sign(self, operation, pairs, answer):
+        # Measured against the service on 2026-11-20 (DescribeTable), and on
+        # 2026-12-02, 2026-12-03 and 2026-12-07 (PutItem). On DescribeTable a
+        # part with no '=' gets this text wherever it sits, before any missing
+        # parameter is named. On PutItem with a valid body, as here, the parts
+        # are read by position, and the third part is the rest of the value.
+        # The text answers only when a parameter is missing and a part with no
+        # '=' is the last of the three or starts with a parameter name, except
+        # Credential after the credential. A part after the signature is part
+        # of the signature. The leading parts that are empty or hold only
+        # whitespace are skipped. After them a space immediately before the
+        # first part is refused (measured 2026-12-07 for `, ` and 2026-12-08
+        # with a tab before the space). With a body that is not a valid
+        # request, DynamoDB reads the parts by key (measured 2026-12-03), which
+        # ExtendDB does not do.
+        header = f"AWS4-HMAC-SHA256 {pairs}".format(today=time.strftime("%Y%m%d", time.gmtime()))
+        u = urlparse(self.url)
+        headers = [
+            ("Host", u.netloc),
+            ("X-Amz-Target", f"DynamoDB_20120810.{operation}"),
+            ("Content-Type", "application/x-amz-json-1.0"),
+            ("Authorization", header),
+        ]
+        if operation == "PutItem":
+            headers.append(("X-Amz-Date", time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())))
+        body = {"TableName": "no-such-table"}
+        if operation == "PutItem":
+            body["Item"] = {"pk": {"S": "x"}}
+        status, text, _ = self._raw_request("POST", "/", headers, body=json.dumps(body).encode())
+        assert status == 400, (status, text[:300])
+        payload = json.loads(text)
+        if answer == "unknown-key":
+            assert payload["__type"].endswith("#UnrecognizedClientException"), text
+            assert payload["message"] == "The security token included in the request is invalid.", text
+            return
+        assert payload["__type"].endswith("#IncompleteSignatureException"), text
+        if answer == "other":
+            # A parameter is named as missing, or every part holds '=', and
+            # the service and extenddb answer with different texts, so only
+            # the type is checked.
+            assert not payload["message"].startswith("Invalid key=value pair (missing equal-sign)"), text
+            return
+        digest = base64.b64encode(hashlib.sha256(header.encode()).digest()).decode()
+        assert payload["message"] == (
+            "Invalid key=value pair (missing equal-sign) in Authorization header "
+            f"(hashed with SHA-256 and encoded with Base64): '{digest}'."
+        ), text
 
     def test_session_token_with_a_long_term_key_is_rejected(self):
         _, _, env_token = _env_credentials()

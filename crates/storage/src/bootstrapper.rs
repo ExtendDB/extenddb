@@ -15,7 +15,7 @@ use crate::management_store::OpResult;
 ///
 /// These are the raw parameters needed to connect to the storage backend
 /// before any databases or schemas exist.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BootstrapConfig {
     pub host: String,
     pub port: u16,
@@ -27,8 +27,26 @@ pub struct BootstrapConfig {
     pub data_db: String,
 }
 
-/// Result of a bootstrap admin user creation.
-#[derive(Debug)]
+/// `Debug` prints no password.
+impl std::fmt::Debug for BootstrapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("admin_user", &self.admin_user)
+            .field(
+                "admin_password",
+                &self.admin_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("app_user", &self.app_user)
+            .field("app_password", &"<redacted>")
+            .field("catalog_db", &self.catalog_db)
+            .field("data_db", &self.data_db)
+            .finish()
+    }
+}
+
+/// Result of a bootstrap admin user creation. `Debug` prints no password.
 pub struct AdminBootstrapResult {
     /// The admin username that was created or already existed.
     pub username: String,
@@ -39,6 +57,20 @@ pub struct AdminBootstrapResult {
     pub already_existed: bool,
     /// Whether credentials came from environment variables.
     pub from_env: bool,
+}
+
+impl std::fmt::Debug for AdminBootstrapResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminBootstrapResult")
+            .field("username", &self.username)
+            .field(
+                "generated_password",
+                &self.generated_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("already_existed", &self.already_existed)
+            .field("from_env", &self.from_env)
+            .finish()
+    }
 }
 
 /// High-level bootstrap operations for storage backends.
@@ -70,7 +102,9 @@ pub trait Bootstrapper: Send + Sync {
     /// Create the default account. Idempotent — skips if any account exists.
     async fn bootstrap_default_account(&self) -> OpResult<()>;
 
-    /// Create the initial admin user.
+    /// Create the initial admin user. `init` passes `None` for an
+    /// `EXTENDDB_ADMIN_USER` or `EXTENDDB_ADMIN_PASSWORD` that is unset or
+    /// empty ([`write_bootstrap_rows`]).
     async fn bootstrap_admin_user(
         &self,
         env_user: Option<&str>,
@@ -151,7 +185,7 @@ pub async fn finishes_a_stopped_init(
 /// writes its row only when the catalog lacks it, so on a catalog an earlier
 /// `init` stopped in this writes the rows that `init` did not.
 /// `admin_user` and `admin_password` come from `EXTENDDB_ADMIN_USER` and
-/// `EXTENDDB_ADMIN_PASSWORD`.
+/// `EXTENDDB_ADMIN_PASSWORD`. An empty value is passed on as no value.
 ///
 /// # Errors
 ///
@@ -165,7 +199,10 @@ pub async fn write_bootstrap_rows(
     bootstrapper.bootstrap_default_account().await?;
     // REQ-AUTH-003
     bootstrapper
-        .bootstrap_admin_user(admin_user, admin_password)
+        .bootstrap_admin_user(
+            admin_user.filter(|s| !s.is_empty()),
+            admin_password.filter(|s| !s.is_empty()),
+        )
         .await
 }
 

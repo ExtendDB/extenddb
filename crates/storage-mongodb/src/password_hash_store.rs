@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use mongodb::bson::{Document, doc};
 
 use crate::catalog_store::MongoCatalogStore;
+use crate::management_store::user_filter;
 
 impl PasswordHashStore for MongoCatalogStore {
     fn get_admin_password_hash(&self, admin_name: &str) -> BoxFuture<'_, OpResult<Option<String>>> {
@@ -22,7 +23,7 @@ impl PasswordHashStore for MongoCatalogStore {
         account_id: &str,
         user_name: &str,
     ) -> BoxFuture<'_, OpResult<Option<String>>> {
-        let filter = doc! { "account_id": account_id, "user_name": user_name };
+        let filter = user_filter(account_id, user_name);
         let account_id = account_id.to_owned();
         Box::pin(async move {
             let hash =

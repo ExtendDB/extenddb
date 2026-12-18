@@ -26,6 +26,15 @@ that is a scan ends the reading. What follows from that, pinned here:
     path in its list makes a scan;
   * a path into a key attribute is refused wherever it is in the WHERE of a
     table read, in a scan too;
+  * a key attribute compared with another attribute by an operator that
+    would make no key condition with a value (`pk < a`, `sk <> a`) makes a
+    scan, and a key attribute after another attribute (`a = sk`) stays in the
+    filter without splitting an OR, unless the OR also holds another
+    predicate on a key attribute, such as `pk < a` or a key attribute under a
+    NOT (measured 2026-12-12);
+  * the filter refusal names one key for the whole filter, whatever the
+    term order: the sort key on a table or a local index, the partition key
+    on a global index (measured 2026-12-13);
   * a read of one disjunct has its key value sizes checked, and a batch
     member whose key value is too long names its table;
   * a projected call through a missing index is refused before the index is
@@ -39,6 +48,8 @@ service (2026-11-02).
 
 from __future__ import annotations
 
+import os
+import time
 import uuid
 
 import pytest
@@ -72,6 +83,28 @@ BEGINS_WITH_NUMBER = (
     "operand type: N"
 )
 CANCELLED = "Transaction cancelled, please refer cancellation reasons for specific reasons"
+TABLE_KEY_PATH = (
+    "Key attributes must be scalars; list random access '[]' and map lookup '.' are not "
+    "allowed: Key: {}"
+)
+# ExtendDB refuses a key of an index compared with a path into a key of its
+# table with the filter refusal for the index key, where the service refuses
+# the path (#2138).
+TABLE_KEY_PATH_TEXT = pytest.mark.xfail(
+    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
+    reason="#2138: the filter refusal for the index key, not the refusal of the path",
+    raises=AssertionError,
+    strict=True,
+)
+# ExtendDB refuses an OR compared with true or false that reads a path into
+# a key with the refusal of the path, or serves it, where the service names
+# the key in the filter (#2169).
+OR_COMPARED_WITH_BOOL = pytest.mark.xfail(
+    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
+    reason="#2169: the refusal of a path into sk, or the items, not the filter refusal",
+    raises=(AssertionError, pytest.fail.Exception),
+    strict=True,
+)
 KEY_SCHEMA_MISMATCH = {
     "Code": "ValidationError",
     "Message": "The provided key element does not match the schema",
@@ -94,9 +127,11 @@ def _keyed_table(client, sort_type: str):
 
 @pytest.fixture(scope="module")
 def htable(dynamodb_client):
-    """A table keyed on a string pk, holding the item pk = 'a'."""
+    """A table keyed on a string pk, holding the items pk = 'a' and pk =
+    'h'."""
     with scoped_table(dynamodb_client) as name:
         dynamodb_client.put_item(TableName=name, Item={"pk": {"S": "a"}, "a": {"N": "1"}})
+        dynamodb_client.put_item(TableName=name, Item={"pk": {"S": "h"}, "b": {"S": "a"}})
         yield name
 
 
@@ -128,8 +163,36 @@ def btable(dynamodb_client):
 
 
 @pytest.fixture(scope="module")
+def pqtable(dynamodb_client):
+    """A table keyed on string pk and sk, holding p/r1, p/r2, p/r3 and q/r1,
+    some with copies of key values in samepk and samesk."""
+    items = [
+        {"pk": "p", "sk": "r1", "a": "x", "b": "x", "samepk": "p", "samesk": "r1"},
+        {"pk": "p", "sk": "r2", "a": "x", "b": "y", "samepk": "q", "samesk": "r1"},
+        {"pk": "p", "sk": "r3", "a": "x"},
+        {"pk": "q", "sk": "r1", "b": "x", "samepk": "q", "samesk": "r1"},
+    ]
+    with _keyed_table(dynamodb_client, "S") as name:
+        for item in items:
+            dynamodb_client.put_item(
+                TableName=name, Item={k: {"S": v} for k, v in item.items()}
+            )
+        yield name
+
+
+def _index_holds(client, table, index, count):
+    """Wait, at most 60 s, for the index to hold `count` items."""
+    for _ in range(120):
+        if len(client.scan(TableName=table, IndexName=index)["Items"]) >= count:
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"index {index} of {table} holds fewer than {count} items")
+
+
+@pytest.fixture(scope="module")
 def gtable(dynamodb_client):
-    """A table with an index keyed on a number g and a string gs."""
+    """A table with an index keyed on a number g and a string gs, holding
+    p1 (g 1, gs x, b 0, c x)."""
     with scoped_table(
         dynamodb_client,
         attribute_definitions=[
@@ -148,6 +211,88 @@ def gtable(dynamodb_client):
             }
         ],
     ) as name:
+        dynamodb_client.put_item(
+            TableName=name,
+            Item={
+                "pk": {"S": "p1"},
+                "g": {"N": "1"},
+                "gs": {"S": "x"},
+                "b": {"N": "0"},
+                "c": {"S": "x"},
+            },
+        )
+        _index_holds(dynamodb_client, name, "gix", 1)
+        yield name
+
+
+@pytest.fixture(scope="module")
+def ixtable(dynamodb_client):
+    """A table keyed on string pk and sk, with a global index gix on gk and gs,
+    a global index pgix on pk and gs and a local index lix on pk and lsk,
+    holding p/r1, p/r2, p/r3 and q/r1."""
+    names = ("pk", "sk", "gk", "gs", "lsk")
+    items = [
+        {"pk": "p", "sk": "r1", "gk": "g", "gs": "s1", "lsk": "l1", "samepk": "p",
+         "samesk": "r1", "samegk": "g", "samegs": "s1", "samelsk": "l1", "a": "x", "b": "x"},
+        {"pk": "p", "sk": "r2", "gk": "g", "gs": "s2", "lsk": "l2", "samepk": "q",
+         "samesk": "r1", "samegk": "h", "samegs": "s1", "samelsk": "l1", "a": "x", "b": "y"},
+        {"pk": "p", "sk": "r3", "gk": "g", "gs": "s3", "lsk": "l3", "a": "x"},
+        {"pk": "q", "sk": "r1", "gk": "h", "gs": "s1", "lsk": "l1", "samepk": "q",
+         "samesk": "r1", "samegk": "h", "samegs": "s1", "samelsk": "l1", "b": "x"},
+    ]
+
+    def keys(partition, sort):
+        return [
+            {"AttributeName": partition, "KeyType": "HASH"},
+            {"AttributeName": sort, "KeyType": "RANGE"},
+        ]
+
+    with scoped_table(
+        dynamodb_client,
+        attribute_definitions=[{"AttributeName": n, "AttributeType": "S"} for n in names],
+        key_schema=keys("pk", "sk"),
+        GlobalSecondaryIndexes=[
+            {"IndexName": "gix", "KeySchema": keys("gk", "gs"),
+             "Projection": {"ProjectionType": "ALL"}},
+            {"IndexName": "pgix", "KeySchema": keys("pk", "gs"),
+             "Projection": {"ProjectionType": "ALL"}},
+        ],
+        LocalSecondaryIndexes=[
+            {"IndexName": "lix", "KeySchema": keys("pk", "lsk"),
+             "Projection": {"ProjectionType": "ALL"}}
+        ],
+    ) as name:
+        for item in items:
+            dynamodb_client.put_item(
+                TableName=name, Item={k: {"S": v} for k, v in item.items()}
+            )
+        _index_holds(dynamodb_client, name, "gix", len(items))
+        yield name
+
+
+@pytest.fixture(scope="module")
+def idtable(dynamodb_client):
+    """A table keyed on string id and ts, holding i/t1, i/t2 and j/t1."""
+    items = [
+        {"id": "i", "ts": "t1", "sameid": "i", "samets": "t1", "a": "x", "b": "x"},
+        {"id": "i", "ts": "t2", "sameid": "j", "samets": "t1", "a": "x", "b": "y"},
+        {"id": "j", "ts": "t1", "sameid": "j", "samets": "t1", "b": "x"},
+    ]
+    with scoped_table(
+        dynamodb_client,
+        attribute_definitions=[
+            {"AttributeName": "id", "AttributeType": "S"},
+            {"AttributeName": "ts", "AttributeType": "S"},
+        ],
+        key_schema=[
+            {"AttributeName": "id", "KeyType": "HASH"},
+            {"AttributeName": "ts", "KeyType": "RANGE"},
+        ],
+    ) as name:
+        for item in items:
+            dynamodb_client.put_item(
+                TableName=name, Item={k: {"S": v} for k, v in item.items()}
+            )
         yield name
 
 
@@ -166,6 +311,14 @@ def _items(client, statement, **kwargs):
 def _sort_keys(client, table, condition):
     items = _items(client, f'SELECT * FROM "{table}" WHERE {condition}')
     return sorted(i["sk"]["S"] for i in items)
+
+
+def _target(request, table):
+    """The quoted name of a fixture's table, or of its index for
+    `<fixture>.<index>`."""
+    fixture, _, index = table.partition(".")
+    name = f'"{request.getfixturevalue(fixture)}"'
+    return f'{name}."{index}"' if index else name
 
 
 def _batch_entries(client, statement):
@@ -484,6 +637,130 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
         ("ctable", "pk = 'a' AND sk = 'x' AND pk = a", FILTER_KEY.format("pk")),
         ("htable", "pk = 'a' AND pk = a", FILTER_KEY.format("pk")),
         ("htable", "pk = 'a' AND a = pk", FILTER_KEY.format("pk")),
+        # Measured 2026-12-12. A key attribute compared with another attribute
+        # by an operator of a key condition, or with a function of one.
+        ("pqtable", "pk = 'p' AND sk > samesk", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND sk BETWEEN samesk AND 'z'", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND begins_with(sk, samesk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND sk <> size(a)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND pk BETWEEN samepk AND size(a)", FILTER_KEY.format("pk")),
+        # A key attribute after another attribute, alone or in an OR that it
+        # does not split; naming both keys, the OR names the sort key.
+        ("pqtable", "pk = 'p' AND samesk <> sk", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND samesk > pk", FILTER_KEY.format("pk")),
+        ("pqtable", "pk = 'p' AND (a = b OR samesk = sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (samesk = sk OR a = b)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (a = b OR samepk = pk)", FILTER_KEY.format("pk")),
+        ("pqtable", "pk = 'p' AND (samepk = pk OR samesk = sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (a = b OR (b = 'x' AND samesk = sk))", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (a = b OR m.x = sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (a = b OR begins_with(samesk, sk))", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (a = b OR samesk BETWEEN sk AND 'z')", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (a = b OR samesk IN [sk])", FILTER_KEY.format("sk")),
+        # Measured 2026-12-18: contains with the key attribute second.
+        ("pqtable", "pk = 'p' AND contains(samesk, sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (a = b OR contains(samesk, sk))", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND contains(samesk, pk)", FILTER_KEY.format("pk")),
+        ("pqtable", "pk = 'p' AND contains(a.b, sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND sk = 'r1' AND contains(samesk, sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND contains(size(a), sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND contains(size(a), pk)", FILTER_KEY.format("pk")),
+        ("pqtable", "pk = 'p' AND contains(size(samesk), sk)", FILTER_KEY.format("sk")),
+        ("ixtable.gix", "gk = 'g' AND contains(size(a), gs)", FILTER_KEY.format("gs")),
+        ("ixtable.gix", "gk = 'g' AND contains(pk, gs)", FILTER_KEY.format("gs")),
+        ("ixtable.gix", "gk = 'g' AND contains(size(pk), gs)", FILTER_KEY.format("gs")),
+        ("gtable.gix", "g = 1 AND (b = c OR a = gs)", FILTER_KEY.format("gs")),
+        ("htable", "pk = 'a' AND (b = 'y' OR a = pk)", FILTER_KEY.format("pk")),
+        # Such an OR that reads a path into a key gets the refusal of the path.
+        ("gtable.gix", "g = 1 AND (gs.x = 's1' OR a = gs)", SCALAR_KEY.format("gs")),
+        # Such an OR that also holds another predicate on a key attribute, here
+        # one under a NOT, makes a scan, whose filter is checked first.
+        ("pqtable", "pk = 'p' AND (NOT begins_with(sk, 1) OR samesk = sk)", BEGINS_WITH_NUMBER),
+        # Measured 2026-12-13. One key for the whole filter, whatever the term
+        # order: the sort key on a table and a local index, the partition key
+        # on a global index.
+        ("ixtable", "pk = 'p' AND samepk = pk AND (a = b OR samesk = sk)", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND (a = b OR samepk = pk) AND samesk = sk", FILTER_KEY.format("sk")),
+        (
+            "ixtable",
+            "pk = 'p' AND (a = b OR samepk = pk) AND (b = 'x' OR samesk = sk)",
+            FILTER_KEY.format("sk"),
+        ),
+        ("ixtable", "pk = 'p' AND a BETWEEN pk AND sk", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND a IN [pk, sk]", FILTER_KEY.format("sk")),
+        (
+            "ixtable.lix",
+            "pk = 'p' AND samepk = pk AND (a = b OR samelsk = lsk)",
+            FILTER_KEY.format("lsk"),
+        ),
+        (
+            "ixtable.lix",
+            "pk = 'p' AND (a = b OR samepk = pk) AND samelsk = lsk",
+            FILTER_KEY.format("lsk"),
+        ),
+        (
+            "ixtable.lix",
+            "pk = 'p' AND (a = b OR samepk = pk) AND (b = 'x' OR samelsk = lsk)",
+            FILTER_KEY.format("lsk"),
+        ),
+        ("idtable", "id = 'i' AND sameid = id AND (a = b OR samets = ts)", FILTER_KEY.format("ts")),
+        ("idtable", "id = 'i' AND (a = b OR sameid = id) AND samets = ts", FILTER_KEY.format("ts")),
+        (
+            "idtable",
+            "id = 'i' AND (a = b OR sameid = id) AND (b = 'x' OR samets = ts)",
+            FILTER_KEY.format("ts"),
+        ),
+        ("ixtable.gix", "gk = 'g' AND (samegk = gk OR samegs = gs)", FILTER_KEY.format("gk")),
+        ("ixtable.gix", "gk = 'g' AND (samegs = gs OR samegk = gk)", FILTER_KEY.format("gk")),
+        ("ixtable.gix", "gk = 'g' AND (a = b OR samegs IN [gk, gs])", FILTER_KEY.format("gk")),
+        (
+            "ixtable.gix",
+            "gk = 'g' AND (a = b OR samegs BETWEEN gk AND gs)",
+            FILTER_KEY.format("gk"),
+        ),
+        (
+            "ixtable.gix",
+            "gk = 'g' AND (a = b OR samegs = gs) AND samegk = gk",
+            FILTER_KEY.format("gk"),
+        ),
+        ("ixtable", "pk = 'p' AND pk = samepk AND sk = samesk", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND samepk = pk AND begins_with(sk, samesk)", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND a = pk AND b = sk", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND a > pk AND b > sk", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND pk = sk", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND samepk = pk AND sk <> size(a)", FILTER_KEY.format("sk")),
+        ("ixtable", "pk = 'p' AND b = sk AND a = pk", FILTER_KEY.format("sk")),
+        ("ixtable.lix", "pk = 'p' AND samepk = pk AND samelsk = lsk", FILTER_KEY.format("lsk")),
+        ("ixtable.gix", "gk = 'g' AND samegs = gs AND samegk = gk", FILTER_KEY.format("gk")),
+        ("ixtable.gix", "gk = 'g' AND NOT (samegk = gk AND samegs = gs)", FILTER_KEY.format("gk")),
+        # A global index keyed on the table's partition key names it too.
+        ("ixtable.pgix", "pk = 'p' AND (samepk = pk OR samegs = gs)", FILTER_KEY.format("pk")),
+        ("ixtable.pgix", "pk = 'p' AND (samegs = gs OR samepk = pk)", FILTER_KEY.format("pk")),
+        ("ixtable.pgix", "pk = 'p' AND (a = b OR samegs = gs)", FILTER_KEY.format("gs")),
+        ("ixtable.pgix", "pk = 'p' AND (a = b OR samepk = pk)", FILTER_KEY.format("pk")),
+        # A key of the index compared with a path into a key of its table.
+        pytest.param(
+            "ixtable.gix", "gk = 'g' AND gk < pk.x", TABLE_KEY_PATH.format("pk"),
+            marks=TABLE_KEY_PATH_TEXT,
+        ),
+        pytest.param(
+            "ixtable.gix", "gk = 'g' AND gs <> sk.x", TABLE_KEY_PATH.format("sk"),
+            marks=TABLE_KEY_PATH_TEXT,
+        ),
+        # Measured 2026-12-13. An OR compared with true or false names the key
+        # in the filter; the same OR alone gets the refusal of the path.
+        ("ixtable", "pk = 'p' AND (sk <> a OR sk.x = 1 OR a = sk)", SCALAR_KEY.format("sk")),
+        *[
+            pytest.param("ixtable", f"pk = 'p' AND {condition}", FILTER_KEY.format("sk"),
+                         marks=OR_COMPARED_WITH_BOOL)
+            for condition in (
+                "(pk < a OR sk.x = 1 OR a = sk) = true",
+                "(sk <> a OR sk.x = 1 OR a = sk) = true",
+                "(sk <> a OR a = sk) = true",
+                "(sk <> a OR sk.x = 1 OR a = sk) <> false",
+                "(sk <> a OR sk.x = 1) = true",
+            )
+        ],
         ("ctable", "pk = 'a' AND sk.x = 1", SCALAR_KEY.format("sk")),
         ("ctable", "pk = 'a' AND sk[0] = 1", SCALAR_KEY.format("sk")),
         ("htable", "pk = 'a' AND pk.x = 1", SCALAR_KEY.format("pk")),
@@ -497,8 +774,8 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
 def test_a_keyed_filter_naming_a_key_attribute_is_refused(
     dynamodb_client, request, table, condition, message
 ):
-    name = request.getfixturevalue(table)
-    assert _message(dynamodb_client, f'SELECT * FROM "{name}" WHERE {condition}') == message
+    target = _target(request, table)
+    assert _message(dynamodb_client, f"SELECT * FROM {target} WHERE {condition}") == message
 
 
 @pytest.mark.parametrize(
@@ -518,9 +795,156 @@ def test_a_scan_filter_may_name_a_key_attribute(dynamodb_client, ctable, conditi
     assert _sort_keys(dynamodb_client, ctable, condition) == rows
 
 
-def test_overlapping_disjuncts_are_refused_before_the_filter(dynamodb_client, ctable):
-    statement = f"SELECT * FROM \"{ctable}\" WHERE pk = 'a' AND (sk = a OR a = 'x')"
-    assert _message(dynamodb_client, statement) == OVERLAP
+def _listed(first: str, prefix: str, count: int) -> str:
+    """`[<first>, <prefix>1, ..., <prefix><count - 1>]`."""
+    return "[" + ", ".join([f"'{first}'"] + [f"'{prefix}{i}'" for i in range(1, count)]) + "]"
+
+
+# 11 ANDed ORs of one partition value: 2048 disjuncts, past the 1024 listed.
+P_ORS = " AND ".join(["(pk = 'p' OR pk = 'p')"] * 11)
+G_ORS = " AND ".join(["(gk = 'g' OR gk = 'g')"] * 11)
+
+
+@pytest.mark.parametrize(
+    ("table", "condition", "rows"),
+    [
+        # Measured 2026-12-12. A key attribute compared with another attribute
+        # by an operator that would make no key condition with a value is a
+        # predicate on the key, and the statement is a scan.
+        ("pqtable", "pk = 'p' AND pk < samesk", ["p/r1", "p/r2"]),
+        ("pqtable", "pk = 'p' AND pk <= samesk", ["p/r1", "p/r2"]),
+        ("pqtable", "pk = 'p' AND pk <> samepk", ["p/r2", "p/r3"]),
+        ("pqtable", "pk = 'p' AND pk BETWEEN samepk AND 'z'", ["p/r1"]),
+        ("pqtable", "pk = 'p' AND pk BETWEEN 'a' AND samepk", ["p/r1", "p/r2"]),
+        ("pqtable", "pk = 'p' AND begins_with(pk, samepk)", ["p/r1"]),
+        ("pqtable", "pk = 'p' AND pk < sk", ["p/r1", "p/r2", "p/r3"]),
+        ("pqtable", "pk = 'p' AND sk <> samesk", ["p/r2", "p/r3"]),
+        ("pqtable", "pk = 'p' AND sk <> pk", ["p/r1", "p/r2", "p/r3"]),
+        ("pqtable", "pk = 'p' AND sk <> m.x", ["p/r1", "p/r2", "p/r3"]),
+        ("pqtable", "pk = 'p' AND (a = b OR pk < samesk)", ["p/r1", "p/r2"]),
+        ("pqtable", "pk = 'p' AND (a = b OR sk <> samesk)", ["p/r1", "p/r2", "p/r3"]),
+        ("pqtable", "pk = 'p' AND (a = b OR begins_with(pk, samepk))", ["p/r1"]),
+        ("pqtable", "(pk = 'p' AND pk < samesk) OR pk = 'q'", ["p/r1", "p/r2", "q/r1"]),
+        ("pqtable", "pk = 'q' OR (pk = 'p' AND sk <> samesk)", ["p/r2", "p/r3", "q/r1"]),
+        # A read by key that left these predicates out would return p1 or h.
+        ("gtable.gix", "g = 1 AND g < b", []),
+        ("gtable.gix", "g = 1 AND gs <> c", []),
+        ("htable", "pk = 'h' AND pk < b", []),
+        ("htable", "pk = 'a' AND pk <> b", ["a"]),
+        # Beside a key attribute the filter would refuse, inside or outside an
+        # OR, and in either disjunct of a statement.
+        ("pqtable", "pk = 'p' AND pk < samesk AND sk = samesk", ["p/r1"]),
+        ("pqtable", "pk = 'p' AND sk = samesk AND pk < samesk", ["p/r1"]),
+        ("pqtable", "pk = 'p' AND sk = 'r2' AND sk <> samesk", ["p/r2"]),
+        ("pqtable", "pk = 'p' AND (samesk = sk OR pk < samesk)", ["p/r1", "p/r2"]),
+        ("pqtable", "pk = 'p' AND (pk < samesk OR samesk = sk)", ["p/r1", "p/r2"]),
+        ("pqtable", "pk = 'p' AND (a = b OR samesk = sk) AND pk < samesk", ["p/r1"]),
+        ("pqtable", "pk = 'p' AND samesk = sk OR pk = 'q' AND pk < samesk", ["p/r1", "q/r1"]),
+        (
+            "pqtable",
+            "pk = 'p' AND pk < samesk OR pk = 'q' AND samesk = sk",
+            ["p/r1", "p/r2", "q/r1"],
+        ),
+        # Predicates on the sort key that are not comparisons stay scans.
+        ("pqtable", "pk = 'p' AND NOT sk = samesk", ["p/r2", "p/r3"]),
+        ("pqtable", "pk = 'p' AND contains(sk, samesk)", ["p/r1"]),
+        ("pqtable", "pk = 'p' AND sk IN [samesk]", ["p/r1"]),
+        # Measured 2026-12-18: with no key condition, contains with the key
+        # attribute second filters the scan.
+        ("pqtable", "contains(samesk, sk)", ["p/r1", "q/r1"]),
+        # Measured 2026-12-13. More disjuncts than a read by key may have.
+        (
+            "ixtable",
+            f"pk IN {_listed('p', 'p', 33)} AND sk IN {_listed('r1', 'r', 32)} AND sk <> a",
+            ["p/r1", "p/r2", "p/r3"],
+        ),
+        ("ixtable", f"pk = 'p' AND sk = 'r1' AND sk <> a AND {P_ORS}", ["p/r1"]),
+        ("ixtable.gix", f"gk = 'g' AND gk <> a AND {G_ORS}", ["p/r1", "p/r2", "p/r3"]),
+        ("ixtable", f"pk IN {_listed('p', 'v', 60)} AND sk <> a", ["p/r1", "p/r2", "p/r3"]),
+    ],
+)
+def test_a_key_attribute_compared_with_another_attribute_makes_a_scan(
+    dynamodb_client, request, table, condition, rows
+):
+    items = _items(dynamodb_client, f"SELECT * FROM {_target(request, table)} WHERE {condition}")
+    assert sorted("/".join(i[k]["S"] for k in ("pk", "sk") if k in i) for i in items) == rows
+
+
+# Measured 2026-12-18. With a value first, contains with the key attribute
+# second is a predicate on the key, and the statement is a scan.
+@pytest.mark.parametrize(
+    ("condition", "parameters"),
+    [
+        ("pk = 'p' AND contains('r1x', sk)", None),
+        ("pk = 'p' AND contains(?, sk)", [{"S": "r1x"}]),
+    ],
+    ids=["literal", "parameter"],
+)
+def test_contains_with_a_value_first_and_a_key_second_makes_a_scan(
+    dynamodb_client, pqtable, condition, parameters
+):
+    kwargs = {"Parameters": parameters} if parameters else {}
+    items = _items(dynamodb_client, f'SELECT * FROM "{pqtable}" WHERE {condition}', **kwargs)
+    assert [(i["pk"]["S"], i["sk"]["S"]) for i in items] == [("p", "r1")]
+
+
+# Measured 2026-12-18. A write keyed on the full key reads contains with the
+# key attribute second as a condition on the item.
+@pytest.mark.parametrize(
+    ("write", "samesk", "written", "stored"),
+    [
+        ("UPDATE {t} SET x = 1", "b", True, "1"),
+        ("UPDATE {t} SET x = 1", "z", False, "0"),
+        ("DELETE FROM {t}", "b", True, None),
+        ("DELETE FROM {t}", "z", False, "0"),
+    ],
+    ids=["update", "update-false", "delete", "delete-false"],
+)
+def test_a_write_reads_contains_with_a_key_second_as_a_condition_on_the_item(
+    dynamodb_client, ctable, write, samesk, written, stored
+):
+    pk = f"w-{uuid.uuid4().hex[:8]}"
+    key = {"pk": {"S": pk}, "sk": {"S": "b"}}
+    dynamodb_client.put_item(
+        TableName=ctable, Item={**key, "x": {"N": "0"}, "samesk": {"S": samesk}}
+    )
+    where = f"WHERE pk = '{pk}' AND sk = 'b' AND contains(samesk, sk)"
+    statement = write.format(t=f'"{ctable}"') + " " + where
+    if written:
+        assert _items(dynamodb_client, statement) == []
+    else:
+        with pytest.raises(ClientError) as e:
+            dynamodb_client.execute_statement(Statement=statement)
+        assert e.value.response["Error"] == {
+            "Code": "ConditionalCheckFailedException",
+            "Message": "The conditional request failed",
+        }
+    after = dynamodb_client.get_item(TableName=ctable, Key=key, ConsistentRead=True).get("Item")
+    assert (after["x"]["N"] if after else None) == stored
+
+
+@pytest.mark.parametrize(
+    ("table", "condition"),
+    [
+        ("ctable", "pk = 'a' AND (sk = a OR a = 'x')"),
+        # Measured 2026-12-12. A key attribute compared with another attribute
+        # or a function splits an OR wherever it is; a key attribute after
+        # another attribute leaves a disjunct of its own read by key.
+        ("pqtable", "pk = 'p' AND (a = b OR sk = samesk)"),
+        ("pqtable", "pk = 'p' AND (a = b OR size(a) = sk)"),
+        ("pqtable", "pk = 'p' AND (sk = 'r1' OR samesk = sk)"),
+        # Measured 2026-12-18: the same with contains.
+        ("pqtable", "pk = 'p' AND (a = b OR contains(size(a), sk))"),
+        ("pqtable", "pk = 'p' AND (contains(samesk, sk) OR sk = 'r1')"),
+        # Measured 2026-12-13: 2048 disjuncts that read p/r1 by key.
+        ("ixtable", f"pk = 'p' AND sk = 'r1' AND {P_ORS}"),
+    ],
+)
+def test_overlapping_disjuncts_are_refused_before_the_filter(
+    dynamodb_client, request, table, condition
+):
+    name = request.getfixturevalue(table)
+    assert _message(dynamodb_client, f'SELECT * FROM "{name}" WHERE {condition}') == OVERLAP
 
 
 @pytest.mark.parametrize(
@@ -562,6 +986,22 @@ def test_a_path_into_a_key_attribute_is_refused_anywhere_in_the_where(
 ):
     statement = f'SELECT * FROM "{ctable}" WHERE {condition}'
     assert _message(dynamodb_client, statement) == SCALAR_KEY.format("sk")
+
+
+def test_an_exists_check_with_two_partition_values_names_the_item_of_the_first(
+    dynamodb_client, ctable
+):
+    # Measured 2026-12-13.
+    check = f"EXISTS(SELECT * FROM \"{ctable}\" WHERE pk = 'a' AND pk = 'b' AND sk = 'x')"
+    update = f"UPDATE \"{ctable}\" SET q = 1 WHERE pk = 'a' AND sk = 'x'"
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(
+            TransactStatements=[{"Statement": check}, {"Statement": update}]
+        )
+    assert e.value.response["Error"] == {
+        "Code": "ValidationException",
+        "Message": "Transaction request cannot include multiple operations on one item",
+    }
 
 
 def test_a_not_over_a_compound_condition_keeps_its_disjunct_read_by_key(

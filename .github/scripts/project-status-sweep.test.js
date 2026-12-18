@@ -101,11 +101,12 @@ const boardPage = (nodes, { hasNextPage = false, remaining = 4000, field = { id:
 });
 
 function fakeCore() {
-  const out = { info: [], warning: [], failed: [], outputs: {} };
+  const out = { info: [], warning: [], error: [], failed: [], outputs: {} };
   return {
     out,
     info: (m) => out.info.push(m),
     warning: (m) => out.warning.push(m),
+    error: (m) => out.error.push(m),
     setFailed: (m) => out.failed.push(m),
     setOutput: (k, v) => { out.outputs[k] = v; },
   };
@@ -482,4 +483,737 @@ test('stops reading early when the API rate limit runs low', async () => {
   const { result } = await run(gh);
   assert.equal(result.outcome, 'degraded');
   assert.deepEqual(result.changes.map((c) => c.label), ['PR #5']);
+});
+
+// ---- GitHub cannot execute a board page -------------------------------------
+const internalError = () => Object.assign(new Error('Something went wrong while executing your query'), {
+  errors: [{ type: 'INTERNAL', path: ['organization'] }],
+});
+const pageSize = (query) => Number(/items\(first: (\d+)/.exec(query)?.[1]);
+
+// The board's health card, present on a real board, kept after the cards under test.
+const hbItem = { id: 'HBITEM', isArchived: false, status: null, hold: null, content: { __typename: 'DraftIssue', id: 'HB', title: 'Board sweep: OK, last run 2026-10-27 00:00 UTC' } };
+
+// Wraps the fake so that board reads for which `fails(size, after)` is true throw.
+function withBoardFailures(gh, fails, error = internalError) {
+  const inner = gh.graphql;
+  gh.reads = [];
+  gh.graphql = async (query, vars) => {
+    const size = pageSize(query);
+    if (size) {
+      gh.reads.push({ size, after: vars.after, skip: !query.includes('nodes {') });
+      if (fails(size, vars.after, query)) throw error();
+    }
+    return inner(query, vars);
+  };
+  return gh;
+}
+
+test('a page GitHub cannot execute is read again in smaller pages', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 10,
+  );
+  const { result } = await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 10]);
+  assert.equal(result.outcome, 'ok');
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #5']);
+});
+
+test('one card GitHub cannot return is stepped over, the rest of the board is swept', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({
+      pages: [
+        boardPage([], { hasNextPage: true }), // answer to the cursor-only query
+        boardPage([item(pr({ number: 6 }), 'Todo'), hbItem]),
+      ],
+    }),
+    (size, after) => after === null && size > 0 && !gh.reads.at(-1).skip,
+  );
+  const { result, core } = await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 10, 1, 1, 1, 1, 50]);
+  assert.equal(gh.reads.filter((r) => r.skip).length, 1);
+  assert.equal(gh.reads.at(-1).after, 'next');
+  assert.equal(result.outcome, 'degraded');
+  assert.equal(result.skipped.unreadable, 1);
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #6']);
+  assert.equal(core.failed.length, 0);
+});
+
+test('a single-card failure that was only transient is not skipped', async () => {
+  let single = 0;
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 1 || (single += 1) === 1,
+  );
+  const { result } = await run(gh);
+  assert.equal(result.outcome, 'ok');
+  assert.equal(result.skipped.unreadable, undefined);
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #5']);
+});
+
+test('an error that is not INTERNAL is retried at the same size, not split', async () => {
+  let n = 0;
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    () => (n += 1) === 1,
+    () => Object.assign(new Error('502 Bad Gateway'), { status: 502 }),
+  );
+  const { result } = await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 50]);
+  assert.equal(result.outcome, 'ok');
+});
+
+test('a board that fails for every size and cursor fails the run instead of passing silently', async () => {
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), () => true);
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.changes.length, 0);
+  assert.match(core.failed[0], /GitHub returned an error while reading the board \(Error\); nothing was changed/);
+  assert.deepEqual(gh.writes, []);
+});
+
+test('the public log names where GitHub failed, with no card data', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 10,
+  );
+  const { core } = await run(gh);
+  const line = core.info.find((m) => m.includes('internal error'));
+  assert.match(line, /^Read 1: GitHub internal error reading 50 card\(s\) at path organization$/);
+  assert.doesNotMatch(core.info.join('\n'), /#5|PR/);
+});
+
+// ---- Journey: three scheduled runs while GitHub cannot return one card --------
+test('journey: bad card skipped, then recovers; the board settles', async () => {
+  const status = { 5: 'Todo', 6: 'Todo' }; // card 5 sits where GitHub fails
+  let badCard = true;
+  const runOnce = async () => {
+    const mk = (n) => item(pr({ number: n }), status[n]);
+    const gh = withBoardFailures(
+      fakeGithub({ pages: badCard ? [boardPage([], { hasNextPage: true }), boardPage([mk(6), hbItem])] : [boardPage([mk(5), mk(6), hbItem])] }),
+      (size, after) => badCard && after === null && !gh.reads.at(-1).skip,
+    );
+    const { result } = await run(gh);
+    for (const w of gh.writes.filter((x) => x.kind === 'status')) status[Number(w.item.replace('ITEM_', ''))] = 'Needs review';
+    return result;
+  };
+  const first = await runOnce();
+  assert.equal(first.outcome, 'degraded');
+  assert.deepEqual(status, { 5: 'Todo', 6: 'Needs review' });
+  badCard = false;
+  const second = await runOnce();
+  assert.equal(second.outcome, 'ok');
+  assert.deepEqual(status, { 5: 'Needs review', 6: 'Needs review' });
+  const third = await runOnce();
+  assert.equal(third.outcome, 'ok');
+  assert.equal(third.changes.length, 0);
+});
+
+test('a persistent 502 fails the run, it is neither split nor read as an empty board', async () => {
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), () => true, () => Object.assign(new Error('502 Bad Gateway'), { status: 502 }));
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /^GitHub returned an error while reading the board \(Error 502\); nothing was changed/);
+  assert.doesNotMatch(core.failed[0], /Bad Gateway/);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 50, 50]);
+});
+
+test('an INTERNAL error is recognised by its message when the type is missing', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 10,
+    () => Object.assign(new Error('x'), { errors: [{ message: 'Something went wrong while executing your query on 2026-12-10T09:42:01Z.' }] }),
+  );
+  const { result } = await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 10]);
+  assert.equal(result.outcome, 'ok');
+});
+
+test('a failing cursor-only query is retried before the run gives up', async () => {
+  let skipFailures = 1;
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([], { hasNextPage: true }), boardPage([item(pr({ number: 6 }), 'Todo'), hbItem])] }),
+    (size, after) => {
+      if (after !== null) return false;
+      if (gh.reads.at(-1).skip) return skipFailures-- > 0;
+      return true;
+    },
+  );
+  const { result } = await run(gh);
+  assert.equal(result.outcome, 'degraded');
+  assert.equal(result.skipped.unreadable, 1);
+});
+
+test('more than a handful of unreadable cards fails the run instead of skipping the board card by card', async () => {
+  const pages = Array.from({ length: 10 }, () => boardPage([], { hasNextPage: true }));
+  const gh = withBoardFailures(fakeGithub({ pages }), (size, after, query) => query.includes('nodes {'));
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /could not return more than 5/);
+  assert.deepEqual(gh.writes, []);
+  assert.equal(gh.reads.filter((r) => r.skip).length, 6);
+});
+
+test('the cursor-only query also reads the project id and Status field', () => {
+  assert.match(sweep.SKIP_QUERY, /field\(name: "Status"\)/);
+  assert.match(sweep.SKIP_QUERY, /projectV2\(number: \$num\) \{\s+id\s/);
+});
+
+test('the public log keeps list positions in the failing path', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 10,
+    () => Object.assign(new Error('x'), { errors: [{ type: 'INTERNAL', path: ['organization', 'projectV2', 'items', 'nodes', 3, 'content'] }] }),
+  );
+  const { core } = await run(gh);
+  assert.ok(core.info.some((m) => m.endsWith('at path organization.projectV2.items.nodes.3.content')));
+});
+
+// ---- GitHub fails inside some cards: the error already carries the page ------
+const cardError = (data, paths, message = 'Something went wrong while executing your query. Please include `ABCD:1234` when reporting this issue.') =>
+  () => Object.assign(new Error('x'), { data, errors: paths.map((path) => ({ type: 'INTERNAL', path, message })) });
+const cardPath = (i, ...rest) => ['organization', 'projectV2', 'items', 'nodes', i, ...rest];
+
+test('an error inside one card keeps the rest of the page without another call', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), item(pr({ number: 6 }), 'Todo'), item(pr({ number: 7 }), 'Todo'), hbItem]);
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [] }),
+    (size) => size === 50,
+    cardError(page, [cardPath(1, 'content', 'linked')]),
+  );
+  const { result, core } = await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50]);
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #5', 'PR #7']);
+  assert.equal(result.outcome, 'degraded');
+  assert.equal(result.skipped.unreadable, 1);
+  assert.match(core.info.find((m) => m.includes('internal error')), /at path organization\.projectV2\.items\.nodes\.1\.content\.linked, request id ABCD:1234$/);
+});
+
+test('a card the error touched is never decided, even if its data looks complete', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Done'), item(pr({ number: 6 }), 'Todo')]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(1), cardPath(1, 'status')]));
+  const { result } = await run(gh);
+  assert.equal(result.changes.length, 0);
+  assert.equal(result.skipped.unreadable, 1);
+});
+
+test('the rest of the board is read after an error inside a card', async () => {
+  const first = boardPage([item(pr({ number: 5 }), 'Todo'), item(pr({ number: 6 }), 'Todo')], { hasNextPage: true });
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 8 }), 'Todo')])] }),
+    (size, after) => size === 50 && after === null,
+    cardError(first, [cardPath(0)]),
+  );
+  const { result } = await run(gh);
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #6', 'PR #8']);
+  assert.equal(gh.reads.at(-1).after, 'next');
+});
+
+test('an error outside the cards, or without usable data, still splits the page', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo')]);
+  for (const make of [
+    cardError(page, [['organization', 'projectV2', 'items', 'pageInfo']]),
+    cardError(page, [cardPath(0), ['organization']]),
+    cardError({ organization: { projectV2: null } }, [cardPath(0)]),
+    cardError(undefined, [cardPath(0)]),
+    cardError({ ...page, organization: { projectV2: { ...page.organization.projectV2, items: { nodes: [] } } } }, [cardPath(0)]),
+  ]) {
+    const gh = withBoardFailures(fakeGithub({ pages: [page] }), (size) => size > 10, make);
+    await run(gh);
+    assert.deepEqual(gh.reads.map((r) => r.size), [50, 10]);
+  }
+});
+
+test('an error with no path is logged as such', async () => {
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [boardPage([item(pr({ number: 5 }), 'Todo')])] }),
+    (size) => size > 10,
+    () => Object.assign(new Error('x'), { errors: [{ type: 'INTERNAL' }] }),
+  );
+  const { core } = await run(gh);
+  assert.ok(core.info.some((m) => m.endsWith('at path (none given)')));
+});
+
+test('a salvaged page that says more follows but gives no cursor is split instead of dropping the board', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), item(pr({ number: 6 }), 'Todo')], { hasNextPage: true });
+  page.organization.projectV2.items.pageInfo.endCursor = null;
+  const gh = withBoardFailures(fakeGithub({ pages: [page] }), (size) => size > 10, cardError(page, [cardPath(0)]));
+  await run(gh);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50, 10]);
+});
+
+test('out-of-range indices and unnamed null cards are counted by what was actually dropped', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), null, item(pr({ number: 7 }), 'Todo')]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(0), cardPath(99), cardPath(-1)]));
+  const { result } = await run(gh);
+  assert.equal(result.skipped.unreadable, 2);
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #7']);
+});
+
+test('no new health card is added when a card was unreadable and the old one was not seen', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), item(pr({ number: 6 }), 'Todo')]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(0)]));
+  const { result, core } = await run(gh);
+  assert.ok(!gh.writes.some((w) => w.kind === 'heartbeat-add'));
+  assert.equal(result.cardWritten, false);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(core.failed.length, 1);
+});
+
+test('the existing health card is updated when a different card was unreadable', async () => {
+  const hb = { __typename: 'DraftIssue', id: 'HB', title: 'Board sweep: OK, last run 2026-10-27 00:00 UTC' };
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), { id: 'HBITEM', isArchived: false, status: null, hold: null, content: hb }, item(pr({ number: 6 }), 'Todo')]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(0)]));
+  const { result } = await run(gh);
+  assert.equal(result.cardWritten, true);
+  assert.ok(gh.writes.some((w) => w.kind === 'heartbeat-update'));
+});
+
+// ---- A board served by cursor and page size ---------------------------------
+// Unlike fakeGithub, this answers each read from one list of cards, honouring `after` and
+// `first`, and answers the cursor-only query the way GitHub does (pageInfo, no nodes).
+function cursorBoard({ total, bad = [], salvage = false, hbAt = total - 1, statusAt = () => 'Todo' }) {
+  const badSet = new Set(bad);
+  const inner = fakeGithub({ pages: [] });
+  const log = { failing: 0, skips: [], starts: [] };
+  const card = (i) => (i === hbAt ? hbItem : item(pr({ number: i + 1 }), statusAt(i)));
+  const head = { id: 'PROJ', field: { id: 'F', options: OPTIONS } };
+  const page = (items) => ({ rateLimit: { cost: 9, remaining: 4000 }, organization: { projectV2: { ...head, items } } });
+  const gh = {
+    writes: inner.writes,
+    log,
+    graphql: async (query, vars) => {
+      const size = pageSize(query);
+      if (!size) return inner.graphql(query, vars);
+      const start = vars.after ? Number(vars.after.slice(1)) + 1 : 0;
+      if (!query.includes('nodes {')) {
+        log.skips.push(vars.after);
+        return page({ pageInfo: { hasNextPage: start + 1 < total, endCursor: `c${start}` } });
+      }
+      log.starts.push([start, size]);
+      const end = Math.min(start + size, total);
+      const useData = typeof salvage === 'function' ? salvage(size) : salvage;
+      const badHere = [...badSet].filter((i) => i >= start && i < end);
+      const nodes = Array.from({ length: end - start }, (_, j) => card(start + j));
+      const pageInfo = { hasNextPage: end < total, endCursor: `c${end - 1}` };
+      if (badHere.length) {
+        log.failing += 1;
+        // As GitHub does: the failed field is null, the card's other fields are kept.
+        const answered = nodes.map((n, j) => (badSet.has(start + j) ? { ...n, content: null } : n));
+        throw Object.assign(new Error('x'), {
+          data: useData ? page({ pageInfo, nodes: answered }) : undefined,
+          errors: badHere.map((i) => ({ type: 'INTERNAL', path: useData ? cardPath(i - start, 'content') : ['organization'] })),
+        });
+      }
+      return page({ pageInfo, nodes });
+    },
+  };
+  return gh;
+}
+const decided = (result) => result.changes.map((c) => Number(c.label.replace('PR #', '')));
+
+test('board by cursor: a bad card on the second page is stepped over once, nothing repeated or missed', async () => {
+  const gh = cursorBoard({ total: 121, bad: [60] });
+  const { result } = await run(gh);
+  const want = Array.from({ length: 120 }, (_, i) => i + 1).filter((n) => n !== 61);
+  assert.deepEqual(decided(result), want);
+  assert.deepEqual(gh.log.skips, ['c59']);
+  assert.equal(result.skipped.unreadable, 1);
+  assert.equal(result.outcome, 'degraded');
+});
+
+test('board by cursor: a bad card late in its page costs a handful of failing reads, not one per good card', async () => {
+  const gh = cursorBoard({ total: 201, bad: [49] });
+  const { result } = await run(gh);
+  assert.equal(decided(result).length, 199);
+  assert.ok(gh.log.failing <= 6, `failing reads: ${gh.log.failing}`);
+});
+
+test('board by cursor: the page is taken from the error and no card is read twice', async () => {
+  const gh = cursorBoard({ total: 121, bad: [60], salvage: true });
+  const { result } = await run(gh);
+  const want = Array.from({ length: 120 }, (_, i) => i + 1).filter((n) => n !== 61);
+  assert.deepEqual(decided(result), want);
+  assert.equal(gh.log.failing, 1);
+  assert.deepEqual(gh.log.skips, []);
+});
+
+// A clock that moves on by `ms` at every board call, failing or not.
+function slowCalls(gh, ms) {
+  let time = 0;
+  const inner = gh.graphql;
+  gh.graphql = async (query, vars) => {
+    if (pageSize(query)) time += ms;
+    return inner(query, vars);
+  };
+  return () => time;
+}
+
+test('board by cursor: six bad cards late in their pages stop at the read deadline and still write the card', async () => {
+  const gh = cursorBoard({ total: 400, bad: [49, 99, 149, 199, 249, 299], hbAt: 0 });
+  const clock = slowCalls(gh, 15000);
+  const { result, core } = await run(gh, { clock });
+  assert.equal(result.outcome, 'failed');
+  assert.ok(clock() <= 5 * 60 * 1000 + 15000, `read time ${clock()} ms`);
+  assert.equal(result.cardWritten, true);
+  assert.equal(gh.writes.filter((w) => w.kind === 'status').length, 0);
+  assert.match(core.failed[0], /^(Reading the board took longer than 5 minutes|GitHub could not return more than 5 board cards)/);
+});
+
+test('board by cursor: single-card reads that fail twice then pass are bounded by the deadline, not a read count', async () => {
+  const gh = cursorBoard({ total: 1500, hbAt: 0 });
+  const inner = gh.graphql;
+  const tries = new Map();
+  gh.graphql = async (query, vars) => {
+    const size = pageSize(query);
+    if (size > 1 && query.includes('nodes {') && vars.after) throw internalError();
+    if (size === 1 && query.includes('nodes {')) {
+      const n = (tries.get(vars.after) ?? 0) + 1;
+      tries.set(vars.after, n);
+      if (n <= 2) throw internalError();
+    }
+    return inner(query, vars);
+  };
+  const clock = slowCalls(gh, 10000);
+  const { result, core } = await run(gh, { clock });
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /^Reading the board took longer than 5 minutes; stopped before the job timeout, nothing was changed\. See the board's/);
+  assert.ok(clock() <= 5 * 60 * 1000 + 10000, `read time ${clock()} ms`);
+  assert.equal(result.cardWritten, true);
+});
+
+test('board by cursor: a slow board that finishes inside the deadline is swept normally', async () => {
+  const gh = cursorBoard({ total: 400 });
+  const clock = slowCalls(gh, 30000);
+  const { result } = await run(gh, { clock });
+  assert.equal(result.outcome, 'ok');
+  assert.equal(decided(result).length, 399);
+});
+
+test('board by cursor: a stop before the health card was seen writes no new card and says why', async () => {
+  const gh = cursorBoard({ total: 120 });
+  const inner = gh.graphql;
+  let n = 0;
+  gh.graphql = async (query, vars) => {
+    if (pageSize(query) && query.includes('nodes {') && (n += 1) >= 2) throw Object.assign(new Error('boom'), { status: 500 });
+    return inner(query, vars);
+  };
+  // Cards 0-9 are read, then the second read fails; the health card is card 19, not yet seen.
+  const { result, core } = await run(gh, { });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.cardWritten, false);
+  assert.match(core.failed[0], /was not among the cards read, so it was not written/);
+  assert.equal(gh.writes.length, 0);
+});
+
+test('the read counter counts reads, not only the first', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo')], { hasNextPage: true });
+  const page2 = boardPage([item(pr({ number: 6 }), 'Todo'), hbItem]);
+  const inner = fakeGithub({ pages: [page, page2] });
+  let reads = 0;
+  const gh = {
+    ...inner,
+    graphql: async (query, vars) => {
+      if (pageSize(query) && (reads += 1) === 2) throw Object.assign(new Error('x'), { errors: [{ type: 'INTERNAL', path: ['organization'] }] });
+      return inner.graphql(query, vars);
+    },
+  };
+  const { core } = await run(gh);
+  assert.ok(core.info.some((m) => m.startsWith('Read 2: GitHub internal error')));
+});
+
+test('board by cursor: a stop after the health card was read writes the reason to it', async () => {
+  const gh = cursorBoard({ total: 120, hbAt: 0 });
+  const inner = gh.graphql;
+  let n = 0;
+  gh.graphql = async (query, vars) => {
+    if (pageSize(query) && query.includes('nodes {') && (n += 1) >= 2) throw Object.assign(new Error('boom'), { status: 500 });
+    return inner(query, vars);
+  };
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.cardWritten, true);
+  const card = gh.writes.find((w) => w.kind === 'heartbeat-update');
+  assert.match(card.body, /GitHub returned an error while reading the board \(Error 500\)/);
+  assert.match(core.failed[0], /^GitHub returned an error while reading the board \(Error 500\); nothing was changed\. See the board's/);
+});
+
+test('board by cursor: the page size sequence after a bad card is 50, 10, 1, then back to 50', async () => {
+  const gh = cursorBoard({ total: 121, bad: [49] });
+  await run(gh);
+  const sizes = gh.log.starts.map(([, size]) => size);
+  // 50 fails; ten-card reads 0-39 pass, 40-49 fails; single reads 40-48 pass, 49 fails and is skipped.
+  assert.deepEqual(sizes, [50, 10, 10, 10, 10, 10, ...Array(12).fill(1), 50, 50]);
+  assert.deepEqual(gh.log.starts.slice(-2), [[50, 50], [100, 50]]);
+});
+
+test('board by cursor: a page taken from the error at the smaller size still counts toward going back to 50', async () => {
+  const gh = cursorBoard({ total: 121, bad: [60], salvage: (size) => size === 10 });
+  const { result } = await run(gh);
+  assert.equal(result.skipped.unreadable, 1);
+  // 50 fails with no data (50-99); ten-card reads cover it, one is answered from its data;
+  // the window is spent at 100, where the read is 50 cards again.
+  assert.deepEqual(gh.log.starts.find(([start]) => start === 100), [100, 50]);
+});
+
+test('a fault in the script is reported as such, with its stack in the log and no card data', async () => {
+  const bad = item(pr({ number: 5 }), 'Todo');
+  Object.defineProperty(bad, 'isArchived', { get() { throw new TypeError("Cannot read properties of undefined (reading 'x')"); } });
+  const gh = fakeGithub({ pages: [boardPage([hbItem, bad])] });
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /^The sweep script failed \(TypeError\); nothing was changed\. The stack is in the run log\. See the board's/);
+  assert.match(core.error[0], /^TypeError\n\s+at /);
+  assert.doesNotMatch(core.error.join('\n'), /#5|ITEM_5/);
+});
+
+test('each red case without a health card has its own failure text', async () => {
+  // Unreadable card, read not stopped: moves happen, and the text says so.
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), item(pr({ number: 6 }), 'Todo')]);
+  let gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(0)]));
+  let { core } = await run(gh);
+  assert.equal(core.failed[0], `Some board cards could not be read. The board's "Board sweep:" card was not among the cards read, so it was not written (it may be one of them). 1 card(s) moved.`);
+  assert.match(core.info.at(-1), /No "Board sweep:" card was written this run\.$/);
+  // A stop with no unreadable card: no "may be an unreadable card".
+  gh = withBoardFailures(fakeGithub({ pages: [] }), () => true, () => Object.assign(new Error('x'), { status: 502 }));
+  ({ core } = await run(gh));
+  assert.equal(core.failed[0], `GitHub returned an error while reading the board (Error 502); nothing was changed. The board's "Board sweep:" card was not among the cards read, so it was not written.`);
+  // A stop after unreadable cards.
+  const pages = Array.from({ length: 10 }, () => boardPage([], { hasNextPage: true }));
+  gh = withBoardFailures(fakeGithub({ pages }), (size, after, query) => query.includes('nodes {'));
+  ({ core } = await run(gh));
+  assert.match(core.failed[0], /^GitHub could not return more than 5 board cards; .*nothing was changed\. The board's "Board sweep:" card was not among the cards read, so it was not written \(it may be one of the cards that could not be read\)\.$/);
+});
+
+test('board by cursor: the deadline also covers the cursor-only query, and a stop is not retried', async () => {
+  const gh = cursorBoard({ total: 60, bad: [0] });
+  // Calls: 50, 10, then three 1-card tries; the sixth call (the cursor-only query) starts past 5 minutes.
+  const clock = slowCalls(gh, 61000);
+  const sleeps = [];
+  const { result, core } = await run(gh, { clock, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.equal(result.outcome, 'failed');
+  assert.deepEqual(gh.log.skips, []);
+  assert.deepEqual(sleeps, [2000, 4000]);
+  assert.match(core.failed[0], /^Reading the board took longer than 5 minutes/);
+});
+
+test('board by cursor: a page read past the deadline stops at once, with no retry', async () => {
+  const gh = cursorBoard({ total: 400, hbAt: 0 });
+  const clock = slowCalls(gh, 61000);
+  const sleeps = [];
+  const { result } = await run(gh, { clock, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(gh.log.starts.length, 5);
+  assert.deepEqual(sleeps, []);
+});
+
+test('the read deadline also covers the full linked-PR reads', async () => {
+  const issues = Array.from({ length: 30 }, (_, i) => item(issue({ number: i + 1, linked: { totalCount: 9, nodes: [pr()] } }), 'Todo'));
+  const inner = fakeGithub({ pages: [boardPage([hbItem, ...issues])] });
+  let time = 0;
+  let linkedCalls = 0;
+  const gh = {
+    ...inner,
+    graphql: async (query, vars) => {
+      if (query.includes('node(id:')) { linkedCalls += 1; time += 20000; return { node: { linked: linked(pr()), manual: linked() } }; }
+      return inner.graphql(query, vars);
+    },
+  };
+  const { result, core } = await run(gh, { clock: () => time });
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /^Reading the board took longer than 5 minutes/);
+  assert.ok(linkedCalls <= 16, `linked reads: ${linkedCalls}`);
+  assert.equal(gh.writes.filter((w) => w.kind === 'status').length, 0);
+});
+
+test('a script fault logs its name and stack frames, never its message', async () => {
+  const bad = item(pr({ number: 5 }), 'Todo');
+  Object.defineProperty(bad, 'isArchived', { get() { throw new SyntaxError('Unexpected token in secret-board-text'); } });
+  const { core } = await run(fakeGithub({ pages: [boardPage([hbItem, bad])] }));
+  assert.match(core.error[0], /^SyntaxError\n\s+at /);
+  assert.doesNotMatch(core.error.join('\n'), /secret-board-text/);
+});
+
+// ---- A card GitHub does not return, whose own fields already leave it alone ----
+// GitHub can answer the read of a card with an INTERNAL error at nodes.<i>.content.
+// By the GraphQL spec the answer keeps the card's other fields and has
+// `content: null`, as these fakes do.
+const unreadContent = (it) => ({ ...it, content: null });
+
+test('a Done card whose issue or PR GitHub does not return is left alone, and the run is ok', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), unreadContent(item(pr({ number: 6 }), 'Done')), hbItem]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(1, 'content')]));
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'ok');
+  assert.deepEqual(result.problems, []);
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #5']);
+  assert.equal(result.skipped['not returned by GitHub, status "Done" not managed'], 1);
+  assert.equal(result.skipped.unreadable, undefined);
+  assert.deepEqual(gh.reads.map((r) => r.size), [50]);
+  const card = gh.writes.find((w) => w.kind === 'heartbeat-update');
+  assert.match(card.title, /^Board sweep: OK, /);
+  assert.match(card.body, /not returned by GitHub, status "Done" not managed 1/);
+  assert.equal(core.warning.length, 0);
+  // The public log keeps its one internal error line and the totals, and no card detail.
+  assert.doesNotMatch(core.info.join('\n'), /not returned by GitHub|Done|#6/);
+});
+
+test('which cards GitHub does not return are problems, case by case', async () => {
+  const cases = [
+    // [case, card fields (null: the card itself is null in the answer), error paths, key it is counted under]
+    ['Status Done, error inside content', { status: { name: 'Done' } }, [cardPath(1, 'content')], 'not returned by GitHub, status "Done" not managed'],
+    ['Status Blocked, error deep in content', { status: { name: 'Blocked' } }, [cardPath(1, 'content', 'moves')], 'not returned by GitHub, status "Blocked" not managed'],
+    ['Auto status Off', { hold: { name: 'Off' } }, [cardPath(1, 'content')], 'not returned by GitHub, auto status off'],
+    ['archived on the board', { isArchived: true }, [cardPath(1, 'content')], 'not returned by GitHub, archived'],
+    ['Status Todo, which the sweep manages', {}, [cardPath(1, 'content')], 'unreadable'],
+    ['no Status', { status: null }, [cardPath(1, 'content')], 'unreadable'],
+    ['Status Done, but the error is on the Status', { status: { name: 'Done' } }, [cardPath(1, 'status')], 'unreadable'],
+    ['Status Done, errors in content and on the card', { status: { name: 'Done' } }, [cardPath(1, 'content'), cardPath(1)], 'unreadable'],
+    ['the card itself is null in the answer', null, [cardPath(1, 'content')], 'unreadable'],
+  ];
+  for (const [name, over, paths, key] of cases) {
+    const second = over === null ? null : { ...item(pr({ number: 6 }), 'Todo'), ...over, content: null };
+    const page = boardPage([item(pr({ number: 5 }), 'Todo'), second, hbItem]);
+    const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, paths));
+    const { result } = await run(gh);
+    assert.deepEqual(result.changes.map((c) => c.label), ['PR #5'], name);
+    assert.equal(result.skipped[key], 1, name);
+    assert.equal(result.outcome, key === 'unreadable' ? 'degraded' : 'ok', name);
+    assert.equal(Object.keys(result.skipped).filter((k) => k === 'unreadable' || k.startsWith('not returned')).length, 1, name);
+  }
+});
+
+test('many Done cards GitHub does not return do not stop the run', async () => {
+  const cards = Array.from({ length: 8 }, (_, i) => unreadContent(item(pr({ number: 10 + i }), 'Done')));
+  const page = boardPage([...cards, item(pr({ number: 5 }), 'Todo'), hbItem]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, cards.map((_, i) => cardPath(i, 'content'))));
+  const { result } = await run(gh);
+  assert.equal(result.outcome, 'ok');
+  assert.equal(result.skipped['not returned by GitHub, status "Done" not managed'], 8);
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #5']);
+});
+
+test('more than 5 cards GitHub does not return that the sweep might move still stop the run', async () => {
+  const cards = Array.from({ length: 6 }, (_, i) => unreadContent(item(pr({ number: 10 + i }), 'Todo')));
+  const page = boardPage([hbItem, ...cards, item(pr({ number: 5 }), 'Todo')]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, cards.map((_, i) => cardPath(i + 1, 'content'))));
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.match(core.failed[0], /^GitHub could not return more than 5 board cards/);
+  assert.equal(gh.writes.filter((w) => w.kind === 'status').length, 0);
+});
+
+test('with no health card seen, a card GitHub does not return blocks adding one, even when it is left alone', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), unreadContent(item(pr({ number: 6 }), 'Done'))]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(1, 'content')]));
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.ok(!gh.writes.some((w) => w.kind === 'heartbeat-add'));
+  assert.equal(core.failed[0], `Some board cards could not be read. The board's "Board sweep:" card was not among the cards read, so it was not written (it may be one of them). 1 card(s) moved.`);
+});
+
+test('a dry run with a Done card GitHub does not return is ok and changes no Status', async () => {
+  const page = boardPage([item(pr({ number: 5 }), 'Todo'), unreadContent(item(pr({ number: 6 }), 'Done')), hbItem]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(1, 'content')]));
+  const { result } = await run(gh, { dryRun: true });
+  assert.equal(result.outcome, 'ok');
+  assert.equal(gh.writes.filter((w) => w.kind === 'status').length, 0);
+  assert.match(gh.writes.find((w) => w.kind === 'heartbeat-update').title, /^Board sweep: DRY RUN, /);
+});
+
+test('journey: a card GitHub does not return, first in a Status the sweep manages, then set to Done by a person', async () => {
+  let status = 'Review';
+  const runOnce = async () => {
+    const page = boardPage([hbItem, item(pr({ number: 5 }), 'Needs review'), unreadContent(item(pr({ number: 77 }), status))]);
+    const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(2, 'content')]));
+    const { result } = await run(gh);
+    return { result, gh };
+  };
+  // Run 1: the card is in a Status the sweep manages, so it may need a move the sweep cannot work out.
+  let { result, gh } = await runOnce();
+  assert.equal(result.outcome, 'degraded');
+  assert.equal(result.skipped.unreadable, 1);
+  assert.match(gh.writes.find((w) => w.kind === 'heartbeat-update').title, /^Board sweep: NEEDS ATTENTION, /);
+  // A person sets the card to Done. Runs 2 and 3 are ok and never write to that card.
+  status = 'Done';
+  for (let n = 2; n <= 3; n += 1) {
+    ({ result, gh } = await runOnce());
+    assert.equal(result.outcome, 'ok', `run ${n}`);
+    assert.equal(result.skipped['not returned by GitHub, status "Done" not managed'], 1, `run ${n}`);
+    assert.ok(!gh.writes.some((w) => w.item === 'ITEM_77'), `run ${n}`);
+    assert.match(gh.writes.find((w) => w.kind === 'heartbeat-update').title, /^Board sweep: OK, /, `run ${n}`);
+  }
+});
+
+test('board by cursor: a large board with a Done card GitHub does not return in a later page', async () => {
+  const gh = cursorBoard({ total: 900, bad: [437], salvage: true, hbAt: 0, statusAt: (i) => (i === 437 ? 'Done' : 'Todo') });
+  const { result } = await run(gh);
+  assert.equal(result.outcome, 'ok');
+  assert.equal(gh.log.failing, 1);
+  assert.deepEqual(gh.log.skips, []);
+  assert.equal(result.skipped['not returned by GitHub, status "Done" not managed'], 1);
+  // Cards 1 to 899 are PRs #2 to #900; #438 is the one GitHub does not return. Each other one is decided once.
+  const want = Array.from({ length: 899 }, (_, k) => k + 2).filter((n) => n !== 438);
+  assert.deepEqual(decided(result), want);
+});
+
+test('board by cursor: without data in the error, a Done card is stepped over and stays unreadable', async () => {
+  const gh = cursorBoard({ total: 120, bad: [60], hbAt: 0, statusAt: (i) => (i === 60 ? 'Done' : 'Todo') });
+  const { result } = await run(gh);
+  assert.equal(result.outcome, 'degraded');
+  assert.equal(result.skipped.unreadable, 1);
+  assert.deepEqual(gh.log.skips, ['c59']);
+  assert.equal(Object.keys(result.skipped).filter((k) => k.startsWith('not returned')).length, 0);
+});
+
+test('a Done card left alone and a Todo card GitHub does not return are counted apart', async () => {
+  const page = boardPage([hbItem, unreadContent(item(pr({ number: 6 }), 'Done')), unreadContent(item(pr({ number: 7 }), 'Todo')), item(pr({ number: 5 }), 'Todo')]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(1, 'content'), cardPath(2, 'content')]));
+  const { result } = await run(gh);
+  assert.equal(result.outcome, 'degraded');
+  assert.equal(result.skipped.unreadable, 1);
+  assert.equal(result.skipped['not returned by GitHub, status "Done" not managed'], 1);
+  assert.ok(result.problems.includes('1 card(s) could not be read (GitHub returned an internal error); left as is.'));
+  assert.deepEqual(result.changes.map((c) => c.label), ['PR #5']);
+});
+
+test('a stop after a card left alone, with no health card seen, still warns it may be that card', async () => {
+  const first = boardPage([unreadContent(item(pr({ number: 6 }), 'Done')), item(pr({ number: 5 }), 'Todo')], { hasNextPage: true });
+  const gh = withBoardFailures(
+    fakeGithub({ pages: [] }),
+    () => true,
+    () => (gh.reads.length === 1
+      ? cardError(first, [cardPath(0, 'content')])()
+      : Object.assign(new Error('x'), { status: 502 })),
+  );
+  const { result, core } = await run(gh);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.skipped.unreadable, undefined);
+  assert.equal(core.failed[0], `GitHub returned an error while reading the board (Error 502); nothing was changed. The board's "Board sweep:" card was not among the cards read, so it was not written (it may be one of the cards that could not be read).`);
+  assert.doesNotMatch(core.failed.join('\n'), /\d+ card\(s\) that could not/);
+});
+
+test('own fields: which reason wins when several apply, and a hold other than Off does not count', async () => {
+  const cases = [
+    [{ isArchived: true, hold: { name: 'Off' } }, 'not returned by GitHub, archived'],
+    [{ status: { name: 'Done' }, hold: { name: 'Off' } }, 'not returned by GitHub, auto status off'],
+    [{ hold: { name: 'On' } }, 'unreadable'],
+  ];
+  for (const [over, key] of cases) {
+    const page = boardPage([hbItem, { ...item(pr({ number: 6 }), 'Todo'), ...over, content: null }]);
+    const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(1, 'content')]));
+    const { result } = await run(gh);
+    assert.equal(result.skipped[key], 1, JSON.stringify(over));
+  }
+  // An error on the card itself makes it unreadable whichever order GitHub lists the errors in.
+  const page = boardPage([hbItem, unreadContent(item(pr({ number: 6 }), 'Done'))]);
+  const gh = withBoardFailures(fakeGithub({ pages: [] }), (size) => size === 50, cardError(page, [cardPath(1), cardPath(1, 'content')]));
+  const { result } = await run(gh);
+  assert.equal(result.skipped.unreadable, 1);
+});
+
+test('decide() still reports a card it cannot see as inaccessible, whatever its Status', () => {
+  assert.deepEqual(sweep.decide({ isArchived: false, content: null, status: { name: 'Done' }, hold: { name: 'Off' } }), { skip: 'inaccessible' });
+  assert.deepEqual(sweep.decide(item(pr({ state: 'CLOSED' }), 'Todo', { hold: { name: 'Off' } })), { skip: 'closed' });
 });

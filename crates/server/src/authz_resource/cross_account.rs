@@ -17,9 +17,21 @@
 //! | `CreateTable`, `DescribeTimeToLive`, `UpdateTimeToLive`, `DescribeContinuousBackups`, `UpdateContinuousBackups`, `CreateBackup`, `ListBackups`, `DescribeBackup`, `RestoreTableFromBackup`, `ExportTableToPointInTime` | ValidationException [`OWNER_ONLY`] | "Access is denied" |
 //! | `RestoreTableToPointInTime` | ValidationException [`OWNER_ONLY`] | the same |
 //!
-//! The server refuses every `RestoreTableToPointInTime`, and an
-//! `UpdateContinuousBackups` that enables point-in-time recovery, before this
-//! code runs.
+//! The server refuses every `RestoreTableToPointInTime` before this code
+//! runs. An `UpdateContinuousBackups` that enables point-in-time recovery
+//! gets these answers, as a disable does.
+//!
+//! `GetRecords` names its stream in the first `|` segment of its shard
+//! iterator, and takes the answers of `GetShardIterator` for a well-formed
+//! stream ARN of another account there
+//! ([`super::stream_scope::stream_arn_well_formed`]). The service answers
+//! "Access is denied" to such an iterator for an account that does not
+//! exist, before it checks the rest of the iterator or its length, and
+//! `Invalid ShardIterator` when the first segment is not a well-formed stream
+//! ARN (measured 2026-12-16 and 2026-12-17). For an account that exists, a
+//! stream ARN outside this deployment's partition, service and region is
+//! `Invalid ShardIterator` here, as `GetShardIterator` answers
+//! `Invalid StreamArn`; the service's answer there is not measured.
 //!
 //! `DeleteTable`, `DeleteItem` and `DeleteBackup` were not sent to the
 //! service; they take the answers of `UpdateTable`, `UpdateItem` and
@@ -54,7 +66,9 @@
 //! An account exists here when this deployment's catalog holds it. Fields the
 //! service reads as a name rather than an ARN (`ListStreams` `TableName`,
 //! `RestoreTableToPointInTime` `SourceTableName`, the `ImportTable` table name,
-//! a restore's `TargetTableName`) are not checked.
+//! a restore's `TargetTableName`) are not checked, and neither is a
+//! `TableName` that the service ignores
+//! ([`crate::table_name_gate::has_no_table_member`]).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -113,6 +127,14 @@ pub(crate) fn find(operation: &str, input: &Value, account_id: &str) -> Option<O
     match operation {
         "TagResource" | "UntagResource" | "ListTagsOfResource" => named("ResourceArn"),
         "DescribeStream" | "GetShardIterator" => named("StreamArn"),
+        // A shard iterator names its stream in its first `|` segment. The
+        // service refuses a well-formed stream ARN of another account there
+        // before it checks the rest of the iterator; any other first segment
+        // does not decode (#1936).
+        "GetRecords" => field("ShardIterator")
+            .and_then(|token| token.split_once('|'))
+            .filter(|(arn, _)| super::stream_scope::stream_arn_well_formed(arn))
+            .and_then(|(arn, _)| other(arn, arn.to_owned())),
         // The engine trims a BackupArn before it resolves it, so the account
         // is read from the trimmed value too.
         "DescribeBackup" | "DeleteBackup" | "RestoreTableFromBackup" => field("BackupArn")
@@ -125,8 +147,8 @@ pub(crate) fn find(operation: &str, input: &Value, account_id: &str) -> Option<O
         "BatchGetItem" | "BatchWriteItem" | "TransactGetItems" | "TransactWriteItems" => {
             batch_or_transaction(operation, input, account_id)
         }
-        "ListStreams" | "ImportTable" | "ListTables" | "DescribeLimits" | "DescribeEndpoints"
-        | "GetRecords" => None,
+        "ListStreams" | "ImportTable" | "ListTables" => None,
+        _ if crate::table_name_gate::has_no_table_member(operation) => None,
         // An index query names the index ARN, built from the table ARN as
         // written (measured: `.../table/<T>/index/<I>`). SearchVectors names
         // its index the same way, as `authz_targets` does.
@@ -265,6 +287,7 @@ pub(crate) fn principal_arn(identity: &AuthIdentity) -> String {
             account_id,
             role_name,
             session_name,
+            ..
         } => format!("arn:aws:sts::{account_id}:assumed-role/{role_name}/{session_name}"),
     }
 }
@@ -279,7 +302,11 @@ pub(crate) fn principal_arn(identity: &AuthIdentity) -> String {
 /// such a `StreamArn` in an account that exists is "Invalid StreamArn". A
 /// `StreamArn` that is not a stream ARN, or has an empty partition, service or
 /// account field, does not reach this point: `authorize_request` refuses it
-/// first, in every account (measured 2026-11-05).
+/// first, in every account (measured 2026-11-05). The stream ARN of a
+/// `GetRecords` iterator takes the shape check of a `StreamArn`, and an
+/// iterator whose stream ARN fails it is `Invalid ShardIterator`. The
+/// service's answer to such an iterator in an account that exists is not
+/// measured (it needs a second account).
 fn answer(
     operation: &str,
     input: &Value,
@@ -290,13 +317,16 @@ fn answer(
     region: &str,
 ) -> DynamoDbError {
     if known {
-        let shape = if matches!(
-            operation,
-            "TagResource" | "UntagResource" | "ListTagsOfResource"
-        ) {
-            super::validate_tag_resource_arn_shape(resource)
-        } else {
-            super::validate_operation_arns(operation, input, region)
+        let shape = match operation {
+            "TagResource" | "UntagResource" | "ListTagsOfResource" => {
+                super::validate_tag_resource_arn_shape(resource)
+            }
+            "GetRecords" => {
+                super::stream_scope::check_stream_arn_scope(resource, region).map_err(|_| {
+                    DynamoDbError::ValidationException("Invalid ShardIterator".to_owned())
+                })
+            }
+            _ => super::validate_operation_arns(operation, input, region),
         };
         if let Err(e) = shape {
             return e;
@@ -309,8 +339,10 @@ fn answer(
 /// decision, with the answer in the module docs. `Ok` when every resource the
 /// request names by ARN is in `account_id`.
 ///
-/// A batch or transaction outside its count limits gets the count error
-/// first, and the ARN shape checks run as [`answer`] describes.
+/// A batch or transaction outside its count limits gets the refusal of
+/// `check_request_item_counts` first: the count, or for a batch over its
+/// total the first fault of its body. The ARN shape checks run as
+/// [`answer`] describes.
 pub(crate) async fn refuse(
     state: &AppState,
     identity: &AuthIdentity,
@@ -321,7 +353,7 @@ pub(crate) async fn refuse(
     let Some(other) = find(operation, input, account_id) else {
         return Ok(());
     };
-    extenddb_engine::check_request_item_counts(operation, input)?;
+    extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
     let OtherAccount::Resource {
         action,
         resource,

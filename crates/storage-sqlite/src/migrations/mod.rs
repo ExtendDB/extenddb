@@ -22,7 +22,8 @@ mod commands;
 // The copy taken before a migration, through `libsqlite3-sys`'s online backup.
 #[cfg(not(target_arch = "wasm32"))]
 mod copy;
-// Creates and opens database files, for `SqliteMigrations::open_with` only.
+// The error for a database that cannot be opened, for
+// `SqliteMigrations::open_with` only.
 #[cfg(not(target_arch = "wasm32"))]
 mod open;
 // Locks, reads and migrates a database file; wasm32 opens none.
@@ -45,6 +46,9 @@ mod m0006_backup_catalog_index;
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
 mod m0009_warm_throughput;
+#[rustfmt::skip]
+#[allow(clippy::all, deprecated)]
+mod m0015_table_class_updates;
 mod postcheck;
 
 use extenddb_storage::file_body;
@@ -64,7 +68,7 @@ pub use {
 };
 // Callers of these are native only: the commands and the server's factory.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use file_database::{in_memory_refusal, log_report, prepare_for_serve};
+pub(crate) use file_database::{holds_tables, in_memory_refusal, log_report, prepare_for_serve};
 
 /// The definitions migration 1 creates in an empty database, which the
 /// post-check compares the database with the first time migration 1 is
@@ -102,6 +106,15 @@ pub(crate) const RELEASED: &[Released] = &[
         rebless: None,
     },
     Released {
+        id: MigrationId::SortKeyDefinitions,
+        store: StoreKind::Catalog,
+        checksum: "cf7451e63b0a86d300b9fa5004cd56d88682cdbd6a344a13c6887b206a6f8436",
+        fingerprint: Some("0003_sort_key_definitions/sqlite/1"),
+        kind: Kind::Breaking,
+        convergent: true,
+        rebless: Some("sqlx 0.9 takes dynamic SQL only through sqlx::AssertSqlSafe"),
+    },
+    Released {
         id: MigrationId::IndexTableBaseKey,
         store: StoreKind::Catalog,
         checksum: "33863368aef25b7d9e678ddb4c9676de5a3c0408c818e4b3a91a88253d1b46c2",
@@ -109,6 +122,15 @@ pub(crate) const RELEASED: &[Released] = &[
         kind: Kind::Breaking,
         convergent: true,
         rebless: None,
+    },
+    Released {
+        id: MigrationId::IndexTableBaseKey,
+        store: StoreKind::Catalog,
+        checksum: "5a43cbaf985ceeefc88c801ba32f194aec4a0639a41c225b1ff5207b5ca27692",
+        fingerprint: Some("0004_index_table_base_key/sqlite/1"),
+        kind: Kind::Breaking,
+        convergent: true,
+        rebless: Some("sqlx 0.9 takes dynamic SQL only through sqlx::AssertSqlSafe"),
     },
     Released {
         id: MigrationId::DropContinuousBackups,
@@ -127,6 +149,15 @@ pub(crate) const RELEASED: &[Released] = &[
         kind: Kind::Breaking,
         convergent: true,
         rebless: None,
+    },
+    Released {
+        id: MigrationId::BackupCatalogIndex,
+        store: StoreKind::Catalog,
+        checksum: "36ba7b04006342e4abd1b5a6a2e03c531a9a9639d9b251c720205a63ca4649ec",
+        fingerprint: Some("0006_backup_catalog_index/sqlite/1"),
+        kind: Kind::Breaking,
+        convergent: true,
+        rebless: Some("sqlx 0.9 takes dynamic SQL only through sqlx::AssertSqlSafe"),
     },
     Released {
         id: MigrationId::StreamPending,
@@ -156,6 +187,15 @@ pub(crate) const RELEASED: &[Released] = &[
         rebless: None,
     },
     Released {
+        id: MigrationId::WarmThroughput,
+        store: StoreKind::Catalog,
+        checksum: "6fdb9da9038a2ec037a132696c824406a3316a16fba85739231b69f9258113ef",
+        fingerprint: Some("0009_warm_throughput/sqlite/1"),
+        kind: Kind::Breaking,
+        convergent: true,
+        rebless: Some("sqlx 0.9 takes dynamic SQL only through sqlx::AssertSqlSafe"),
+    },
+    Released {
         id: MigrationId::AccountMetrics,
         store: StoreKind::Catalog,
         checksum: "6c75cabed24c7d7488b33148800fe492d3dc2f561dd286ae70f203098b5375df",
@@ -177,6 +217,24 @@ pub(crate) const RELEASED: &[Released] = &[
         id: MigrationId::UniqueAccessKeyIds,
         store: StoreKind::Catalog,
         checksum: "5003dffcdb2e46d560d794360fdb7a6a9d5eb000968082450b8bee9a0bc23d02",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "e5a0e4bc798a5ed148d1a8401c932604598f531c9817d6685c253c883fa97580",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "14e17763c4b7625f41dbe281ba92c2870748654077f2f6f22e6435e78b696ab6",
         fingerprint: None,
         kind: Kind::Additive,
         convergent: true,
@@ -280,6 +338,23 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
         MigrationId::UniqueAccessKeyIds => Migration::NotApplicable(
             "access_key_id is the primary key of access_keys, so an ID can be stored once",
         ),
+        MigrationId::EscapeControlChars => Migration::NotApplicable(
+            "SQLite stores U+0000 in strings as written, so its stored form of strings does not \
+             change",
+        ),
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the SQLite store reads the creation time of a user or role to the millisecond, as \
+             it stores it, so no aws:userid changes",
+        ),
+        MigrationId::TableClassUpdates => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![StoreBody::code(
+                StoreKind::Catalog,
+                &m0015_table_class_updates::TableClassUpdates,
+                m0015_table_class_updates::SOURCE,
+            )],
+        },
     }
 }
 

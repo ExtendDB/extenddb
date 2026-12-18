@@ -17,21 +17,21 @@
 //!   refused disjunct is held back, the way a disjunct that fails a check
 //!   made when it is read is held back (see
 //!   `select::read_plan::check_reads`), and a statement whose every disjunct
-//!   is refused is refused at once.
+//!   is refused is refused at once. A scan that carries partition values
+//!   (see `WhereAnalysis::scan_partitions`) is authorized for each by itself,
+//!   and refused when one is refused.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{Operand, WhereExpr};
 use extenddb_core::partiql::plan::{KeyNames, KeyRead, WhereAnalysis, read_order};
 use extenddb_core::types::{
-    AttributeValue, KeySchemaElement, TableKeyInfo, is_multipart_key_schema,
+    AttributeValue, IndexType, KeySchemaElement, TableKeyInfo, is_multipart_key_schema,
 };
-use extenddb_storage::error::StorageError;
 
 use super::SingleRequest;
 use super::common::{self, bound_value};
 use super::select::MAX_DECOMPOSED_READS;
-use crate::create_table::storage_err_to_dynamo;
 use crate::{ItemAccess, ItemAuthorizer, OperationContext};
 
 pub(super) use access::written_value;
@@ -124,7 +124,15 @@ pub(super) async fn statement(
                 .map(|key| key.attribute_name.as_str())
                 .collect()
         }),
-        keys: schema.as_deref().and_then(single_attribute_keys),
+        keys: schema.as_ref().and_then(|(schema, index)| {
+            single_attribute_keys(schema).map(|keys| KeyNames {
+                table: index
+                    .and(key_info)
+                    .and_then(|info| common::table_keys(&info.key_schema)),
+                global: *index == Some(IndexType::Gsi),
+                ..keys
+            })
+        }),
     };
     let value_of = |op: &Operand| bound_value(op, &req.parameters).cloned();
     let analysis = match (where_clause(stmt), target.keys) {
@@ -136,6 +144,26 @@ pub(super) async fn statement(
     match (stmt, surface, &analysis) {
         (Statement::Select(_), Surface::Statement, Some(analysis)) if analysis.is_keyed() => {
             each_disjunct(authorizer, &access, analysis, req, &value_of).await
+        }
+        // A scan holds no disjunct back: it is authorized for each partition
+        // value it carries by itself, and refused when one is refused. Each
+        // distinct value is authorized once (see `access::distinct`).
+        // shortcut: no cap on the values (DynamoDB serves an admin 60 of
+        // them, measured 2026-12-13). The 8192-byte statement limit bounds
+        // them at 1594 literals or 3859 parameters; on a debug build with
+        // SQLite, 1594 literals took 0.35 to 0.54 s and 3859 parameters 1.7
+        // to 2.1 s, against 18 to 20 ms and 75 to 79 ms when such a scan
+        // carried no value. Evaluate the policy once for all the values when
+        // this cost shows in a profile.
+        (Statement::Select(_), Surface::Statement, Some(_)) if access.partition_keys.is_some() => {
+            for value in access.partition_keys.iter().flatten() {
+                let one = ItemAccess {
+                    partition_keys: Some(vec![value.clone()]),
+                    ..access.clone()
+                };
+                authorize_access(authorizer, &one).await?;
+            }
+            Ok(Refused::default())
         }
         _ => {
             authorize_access(authorizer, &access).await?;
@@ -242,19 +270,20 @@ async fn each_disjunct(
     Ok(refused)
 }
 
-/// The key schema of what `stmt` reads or writes: the index's for a read of
-/// an index, the table's otherwise. `None` when the table is missing, when
-/// the index is missing or a vector index, so that the condition keys read
-/// from the key are absent.
+/// The key schema of what `stmt` reads or writes, with the type of the index
+/// for a read of an index: the index's for a read of an index, the table's
+/// otherwise. `None` when the table is missing, when the index is missing,
+/// backfilling or a vector index, so that the condition keys read from the
+/// key are absent.
 ///
 /// # Errors
 ///
-/// A failed read of the index other than a missing index.
+/// A failed read of the index other than a missing or backfilling index.
 async fn target_schema(
     ctx: &OperationContext,
     stmt: &Statement,
     key_info: Option<&TableKeyInfo>,
-) -> Result<Option<Vec<KeySchemaElement>>, DynamoDbError> {
+) -> Result<Option<(Vec<KeySchemaElement>, Option<IndexType>)>, DynamoDbError> {
     let Some(key_info) = key_info else {
         return Ok(None);
     };
@@ -263,7 +292,7 @@ async fn target_schema(
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => None,
     };
     let Some(index) = index else {
-        return Ok(Some(key_info.key_schema.clone()));
+        return Ok(Some((key_info.key_schema.clone(), None)));
     };
     if key_info
         .vector_indexes
@@ -272,15 +301,9 @@ async fn target_schema(
     {
         return Ok(None);
     }
-    match ctx
-        .storage
-        .index_info_by_table_id(&key_info.table_id, index)
-        .await
-    {
-        Ok(info) => Ok(Some(info.key_schema)),
-        Err(StorageError::IndexNotFound(_)) => Ok(None),
-        Err(e) => Err(storage_err_to_dynamo(e)),
-    }
+    Ok(common::statement_index(ctx, &key_info.table_id, index)
+        .await?
+        .map(|info| (info.key_schema, Some(info.index_type))))
 }
 
 /// The key names of a key schema with one partition key and at most one sort
@@ -294,6 +317,8 @@ fn single_attribute_keys(schema: &[KeySchemaElement]) -> Option<KeyNames<'_>> {
     Some(KeyNames {
         partition: partition?,
         sort,
+        table: None,
+        global: false,
     })
 }
 

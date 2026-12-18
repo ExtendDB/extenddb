@@ -14,9 +14,20 @@
 # three-flag combination below is the proven tag-based mode, and the
 # post-sign gate fails if the .sig tag did not appear.
 #
-# The CALLER is responsible for: reviewer-gated environment, id-token: write
+# The CALLER is responsible for: the environment (and any approval gate), id-token: write
 # permission (for the OIDC identity), and registry login. This action signs
 # and verifies; it needs no AWS credentials and no signing key.
+#
+# The certificate names the workflow file that holds the signing job. In a
+# workflow that another workflow calls (workflow_call), that is the called
+# file, while GITHUB_WORKFLOW_REF names the caller. A caller that can run
+# as a called workflow therefore passes its own file name as
+# signer-workflow, and the post-sign verify expects that file at the run's
+# ref. That holds when the caller calls it as ./.github/workflows/<name>.yml
+# from this repository; a call with owner/repo/...@<ref> puts that ref in
+# the certificate instead. Without signer-workflow, the verify expects
+# GITHUB_WORKFLOW_REF, which is right only for a run the workflow started
+# itself.
 
 name: sign-image
 description: Sign a verified image digest keyless via GitHub OIDC (tag-based .sig, Rekor on)
@@ -31,14 +42,11 @@ inputs:
   release-tag:
     description: 'Release the digest belongs to (vX.Y.Z); caller must have validated it'
     required: true
-  cosign-version:
-    description: 'Pinned cosign version'
-    default: v3.1.3
-  cosign-sha256:
-    description: 'SHA-256 of the pinned cosign-linux-amd64 binary'
-    default: 4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
   extra-annotation:
     description: 'Optional additional key=value annotation to sign into the payload'
+    default: ''
+  signer-workflow:
+    description: 'Base name of the workflow file that holds the signing job, e.g. release-image. Required when that workflow runs through workflow_call, called as ./.github/workflows/<name>.yml from this repository; when empty, the verify expects GITHUB_WORKFLOW_REF'
     default: ''
 
 outputs:
@@ -52,21 +60,8 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Install pinned cosign (checksum-verified)
-      shell: bash
-      env:
-        COSIGN_VERSION: ${{ inputs.cosign-version }}
-        COSIGN_SHA256: ${{ inputs.cosign-sha256 }}
-      run: |
-        set -euo pipefail
-        if command -v cosign >/dev/null && [[ "$(cosign version 2>/dev/null | awk '/GitVersion/{print $2}')" == "$COSIGN_VERSION" ]]; then
-          exit 0
-        fi
-        curl -sSfL -o /tmp/cosign \
-          "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
-        echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum --check --strict
-        sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
-        cosign version
+    - name: Install pinned cosign
+      uses: ./.github/actions/install-cosign
 
     - name: Sign - attached, legacy tag-based storage, Rekor transparency log
       shell: bash
@@ -115,13 +110,31 @@ runs:
       env:
         IMAGE_REPO: ${{ inputs.image-repo }}
         DIGEST: ${{ inputs.digest }}
+        SIGNER_WORKFLOW: ${{ inputs.signer-workflow }}
       run: |
         set -euo pipefail
         # Keyless verify: the signature must trace to THIS workflow's Fulcio
         # identity and the GitHub Actions OIDC issuer, and (keyless) to its
-        # Rekor entry. GITHUB_WORKFLOW_REF is owner/repo/.github/workflows/
-        # file.yml@ref, so the full certificate SAN is https://github.com/<it>.
+        # Rekor entry. The certificate SAN is
+        # https://github.com/<owner>/<repo>/.github/workflows/<file>.yml@<ref>,
+        # from the OIDC token's job_workflow_ref: the file that holds this
+        # job, at the run's ref. For a run the workflow started itself that
+        # is GITHUB_WORKFLOW_REF; under workflow_call it is the called file,
+        # which the caller names in signer-workflow. The SAN names the
+        # repository that stores the workflow file, which can differ from the
+        # repository the run belongs to. Fulcio fills the run's repository
+        # from this run's token, so the check pins ExtendDB/extenddb, as the
+        # published verify commands and promote-registry do: a run of another
+        # repository fails here, after its signature is pushed.
+        if [[ -n "$SIGNER_WORKFLOW" ]]; then
+          [[ "$SIGNER_WORKFLOW" =~ ^[a-z0-9-]+$ ]] \
+            || { echo "::error::signer-workflow must be a workflow file base name"; exit 1; }
+          IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/${SIGNER_WORKFLOW}.yml@${GITHUB_REF}"
+        else
+          IDENTITY="https://github.com/${GITHUB_WORKFLOW_REF}"
+        fi
         cosign verify \
-          --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+          --certificate-identity "$IDENTITY" \
           --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+          --certificate-github-workflow-repository 'ExtendDB/extenddb' \
           "${IMAGE_REPO}@${DIGEST}" >/dev/null

@@ -1,8 +1,8 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Count limits of the batch and transaction operations, and the
-//! `ValidationException` each limit returns.
+//! Count limits of the batch and transaction operations, the length limit of a
+//! `ClientRequestToken`, and the `ValidationException` each limit returns.
 //!
 //! The handlers check these limits on the parsed request. The server checks
 //! them on the raw request body before authorization, through
@@ -18,11 +18,41 @@
 //! `TransactWriteItems` item before the handler's one-operation rule rejects an
 //! item with several, so a transaction reads at most 400 tables (100 items, four
 //! sub-operations each) and evaluates at most 400 targets. Both paths run
-//! [`check_batch_counts`] and
+//! [`check_batch_counts`] on the raw body ([`raw_checks`]) and
 //! [`check_transact_count`], so they apply the checks in one order and return
 //! the same text.
+//!
+//! The total count of a batch comes after every check of the body and ahead
+//! of every check that reads a table: the service answers a type or enum
+//! fault, a projection or name fault, the expression mix, a key listed twice
+//! in a `BatchGetItem` table, a number it cannot read and an empty set ahead
+//! of it, and the count ahead of a missing table and a key that does not
+//! match the schema (measured 2026-12-09 and 2026-12-17). So
+//! [`check_batch_total`] is the last of the handler's request checks
+//! (`check_request` of each batch handler), and for a body over the total
+//! the server runs those checks before authorization. The service reads a
+//! number, an empty set and two type descriptors in a `BatchWriteItem` value
+//! while it counts, in a table order of its own, and answers the count for
+//! such a fault past the limit in that order (#2406). Here a number and an
+//! empty set get their own text wherever they sit in that order. Two type
+//! descriptors in a `BatchWriteItem` get the count, as before this check
+//! moved. The deserializer stops at a `B` text that the service reads and the
+//! decoder refuses, such as `Y,Q=` (#1307, #2414). So in a body with such a
+//! text, a number anywhere and an empty set after the text get the count. The
+//! service answers either fault after the text (#2437).
+
+use std::borrow::Cow;
+
+use std::fmt::Display;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::limits::LimitsConfig;
+use extenddb_core::serde_helpers::check_types;
+use extenddb_core::types::{
+    EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, NULL_SET_MEMBER, decode_padded_base64,
+    is_base64_refusal,
+};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 /// Maximum number of keys across all tables in one `BatchGetItem` request,
@@ -33,6 +63,120 @@ pub(crate) const MAX_BATCH_GET_KEYS: usize = 100;
 pub(crate) const MAX_BATCH_WRITE_ITEMS: usize = 25;
 /// Maximum number of items in one `TransactGetItems` or `TransactWriteItems`.
 pub(crate) const MAX_TRANSACT_ITEMS: usize = 100;
+/// The most failed constraints one refusal lists; its count then says 10 too
+/// (measured 2026-11-02).
+pub(crate) const MAX_PARTS: usize = 10;
+
+/// The service's refusal of the failed constraints `parts`, which is not
+/// empty: "1 validation error detected: <part>" for one and "N validation
+/// errors detected: <part>; <part>" for more, with the first [`MAX_PARTS`].
+pub(crate) fn validation_refusal(mut parts: Vec<String>) -> DynamoDbError {
+    parts.truncate(MAX_PARTS);
+    DynamoDbError::ValidationException(match parts.as_slice() {
+        [part] => format!("1 validation error detected: {part}"),
+        parts => format!(
+            "{} validation errors detected: {}",
+            parts.len(),
+            parts.join("; ")
+        ),
+    })
+}
+
+/// The constraint a member the request does not carry fails.
+const NOT_NULL: &str = "Member must not be null";
+
+/// The values of `ReturnValuesOnConditionCheckFailure`, as the service lists
+/// them.
+const ON_FAILURE_VALUES: &[&str] = &["ALL_OLD", "NONE"];
+
+/// The values of `ReturnConsumedCapacity`, as the service lists them.
+const CONSUMED_CAPACITY_VALUES: &[&str] = &["INDEXES", "TOTAL", "NONE"];
+
+/// The failed constraints of one request, each worded as the service words
+/// it, in the order the service reports them. The request checks of
+/// `crate::partiql` and of `crate::older_form` build it.
+#[derive(Default)]
+pub(crate) struct Found(Vec<String>);
+
+impl Found {
+    /// A value that fails `constraint`, echoed as it was sent. A refusal
+    /// lists the first [`MAX_PARTS`] faults, so a later fault is not kept.
+    pub(crate) fn add(&mut self, value: &str, path: &str, constraint: &str) {
+        if self.0.len() < MAX_PARTS {
+            self.0.push(format!(
+                "Value '{value}' at '{path}' failed to satisfy constraint: {constraint}"
+            ));
+        }
+    }
+
+    /// A member the request does not carry, kept as [`Found::add`] keeps a
+    /// fault.
+    pub(crate) fn null(&mut self, path: &str) {
+        if self.0.len() < MAX_PARTS {
+            self.0.push(format!(
+                "Value null at '{path}' failed to satisfy constraint: {NOT_NULL}"
+            ));
+        }
+    }
+
+    /// An enum member's value, which must be one of `values`. The path and
+    /// the value set are written only for a fault that is kept.
+    pub(crate) fn one_of(&mut self, value: Option<&Value>, path: impl Display, values: &[&str]) {
+        if let Some(Value::String(value)) = value
+            && !values.contains(&value.as_str())
+            && self.0.len() < MAX_PARTS
+        {
+            self.add(value, &path.to_string(), &crate::enum_constraint(values));
+        }
+    }
+
+    /// A request object's `ReturnValuesOnConditionCheckFailure`.
+    pub(crate) fn on_failure(&mut self, request: &Value, path: &str) {
+        self.one_of(
+            request.get("ReturnValuesOnConditionCheckFailure"),
+            path,
+            ON_FAILURE_VALUES,
+        );
+    }
+
+    /// The request's `ReturnConsumedCapacity`.
+    pub(crate) fn consumed_capacity(&mut self, body: &Value) {
+        self.one_of(
+            body.get("ReturnConsumedCapacity"),
+            "returnConsumedCapacity",
+            CONSUMED_CAPACITY_VALUES,
+        );
+    }
+
+    /// The [`validation_refusal`] of the failed constraints, if any.
+    pub(crate) fn into_result(self) -> Result<(), DynamoDbError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        Err(validation_refusal(self.0))
+    }
+}
+
+/// The longest `ClientRequestToken`, in code points.
+pub(crate) const MAX_CLIENT_REQUEST_TOKEN: usize = 36;
+
+/// The constraint an empty string or list fails.
+pub(crate) const AT_LEAST_ONE: &str = "Member must have length greater than or equal to 1";
+
+/// The constraint a value of 1 to `max` code points fails, if any. The
+/// `TransactWriteItems` token check and the PartiQL request checks share it.
+pub(crate) fn length_constraint(value: &str, max: usize) -> Option<String> {
+    let length = value.chars().count();
+    if length == 0 {
+        Some(AT_LEAST_ONE.to_owned())
+    } else if length > max {
+        Some(format!(
+            "Member must have length less than or equal to {max}"
+        ))
+    } else {
+        None
+    }
+}
 
 /// Check the item count of a transaction. `member` is `TransactGetItem` or
 /// `TransactWriteItem`. Over the limit, the message lists the member name once
@@ -57,10 +201,38 @@ pub(crate) fn check_transact_count(count: usize, member: &str) -> Result<(), Dyn
     Ok(())
 }
 
-/// The write-request list of one `BatchWriteItem` table as the service echoes
-/// it in a validation message, with each request printed as its type name.
-fn write_requests_repr(count: usize) -> String {
-    vec!["WriteRequest"; count].join(", ")
+/// The request map of a `BatchWriteItem` as a validation message quotes it:
+/// each table in name order, with each request printed as its type name. The
+/// service quotes every table in an order of its own and prints each request
+/// with its fields, or as object hashes on some sends (measured 2026-11-25
+/// and 2026-12-02), so the tables and the count of requests match and the
+/// text of each request does not.
+fn quoted_map(tables: &[(&str, Option<usize>)]) -> String {
+    let mut tables = tables.to_vec();
+    tables.sort_unstable_by_key(|&(table_name, _)| table_name);
+    let map = tables
+        .iter()
+        .map(|(t, n)| format!("{t}=[{}]", vec!["WriteRequest"; n.unwrap_or(0)].join(", ")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{{map}}}")
+}
+
+/// The constraint of a `BatchWriteItem` table with no request or more than
+/// 25, in the service's text (measured 2026-10-21 and 2026-12-02).
+const MAP_VALUE: &str = "Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]";
+
+/// The refusal of a `BatchWriteItem` whose `tables` fail `constraints`, one
+/// clause at `requestItems` for each, which quotes the whole request map
+/// (measured 2026-11-25 and 2026-12-02).
+fn quoted_refusal(tables: &[(&str, Option<usize>)], constraints: &[&str]) -> DynamoDbError {
+    let map = quoted_map(tables);
+    validation_refusal(
+        constraints
+            .iter()
+            .map(|c| format!("Value '{map}' at 'requestItems' failed to satisfy constraint: {c}"))
+            .collect(),
+    )
 }
 
 /// Check the table and item counts of a `BatchGetItem` or `BatchWriteItem`.
@@ -69,8 +241,9 @@ fn write_requests_repr(count: usize) -> String {
 /// (`BatchGetItem`) or write-request count (`BatchWriteItem`), or `None` when
 /// the entry is not the expected shape; the handler's deserialization rejects
 /// such an entry, so it counts towards the number of tables only. The checks
-/// run in this order: an empty `RequestItems`, too many tables, too many items
-/// in one table, too many items in total, a table with no items.
+/// run in this order: an empty `RequestItems`, then too many tables and the
+/// tables with too many items or none, in one refusal. The total is checked
+/// later, by [`check_batch_total`].
 ///
 /// # Errors
 ///
@@ -80,11 +253,7 @@ pub(crate) fn check_batch_counts(
     tables: &[(&str, Option<usize>)],
 ) -> Result<(), DynamoDbError> {
     let get = operation == "BatchGetItem";
-    let limit = if get {
-        MAX_BATCH_GET_KEYS
-    } else {
-        MAX_BATCH_WRITE_ITEMS
-    };
+    let limit = batch_limit(operation);
 
     if tables.is_empty() {
         return Err(DynamoDbError::ValidationException(if get {
@@ -94,80 +263,106 @@ pub(crate) fn check_batch_counts(
         }));
     }
 
-    if tables.len() > limit {
-        return Err(DynamoDbError::ValidationException(if get {
-            "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length less than or equal to 100".to_owned()
-        } else {
-            let map = tables
-                .iter()
-                .map(|(t, n)| format!("{t}=[{}]", write_requests_repr(n.unwrap_or(0))))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "1 validation error detected: Value '{{{map}}}' at 'requestItems' failed to satisfy constraint: Member must have length less than or equal to 25"
-            )
-        }));
-    }
-
-    for &(table_name, count) in tables {
-        if let Some(count) = count
-            && count > limit
-        {
-            return Err(per_table_count_error(get, table_name, count));
+    // The service names the table count first when it is over the limit,
+    // then the tables with too many items or none, before it counts the
+    // total.
+    let too_many = format!("Member must have length less than or equal to {limit}");
+    let outside = |count: Option<usize>| count.filter(|&n| n == 0 || n > limit);
+    let over = tables.len() > limit;
+    if get {
+        // It names each such `BatchGetItem` table, at most `MAX_PARTS`
+        // clauses in all, and counts only the clauses it lists. It listed
+        // the tables in a different order from one send to the next
+        // (measured 2026-11-20). The cap also bounds the clauses this
+        // formats for a request of many tables.
+        let failed: Vec<String> = over
+            .then(|| format!("Value at 'RequestItems' failed to satisfy constraint: {too_many}"))
+            .into_iter()
+            .chain(tables.iter().filter_map(|&(t, count)| {
+                let bound = if outside(count)? == 0 {
+                    AT_LEAST_ONE
+                } else {
+                    &too_many
+                };
+                Some(format!(
+                    "Value at 'RequestItems.{t}.member.Keys' failed to satisfy constraint: {bound}"
+                ))
+            }))
+            .take(MAX_PARTS)
+            .collect();
+        if !failed.is_empty() {
+            return Err(validation_refusal(failed));
         }
-    }
-
-    let total: usize = tables.iter().filter_map(|(_, n)| *n).sum();
-    if total > limit {
-        return Err(DynamoDbError::ValidationException(format!(
-            "Too many items requested for the {operation} call"
-        )));
-    }
-
-    for &(table_name, count) in tables {
-        if count == Some(0) {
-            return Err(per_table_count_error(get, table_name, 0));
+    } else {
+        // It gives a `BatchWriteItem` one clause for all such tables.
+        let faulty = tables.iter().any(|&(_, count)| outside(count).is_some());
+        let failed: Vec<&str> = [(over, too_many.as_str()), (faulty, MAP_VALUE)]
+            .into_iter()
+            .filter_map(|(fails, constraint)| fails.then_some(constraint))
+            .collect();
+        if !failed.is_empty() {
+            // With the table count clause the refusal quotes every entry.
+            // Without it, it quotes the lists only. The handler refuses an
+            // entry that is not a list when it reads the request.
+            let quoted: Vec<_> = tables
+                .iter()
+                .copied()
+                .filter(|&(_, n)| over || n.is_some())
+                .collect();
+            return Err(quoted_refusal(&quoted, &failed));
         }
     }
     Ok(())
 }
 
-/// One table's key or write-request count is 0 or above the limit. The service
-/// returns one message for both bounds of a `BatchWriteItem` table and one
-/// message per bound for a `BatchGetItem` table (measured 2026-10-21).
-fn per_table_count_error(get: bool, table_name: &str, count: usize) -> DynamoDbError {
-    if get {
-        let bound = if count == 0 {
-            "greater than or equal to 1"
-        } else {
-            "less than or equal to 100"
-        };
-        DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value at 'RequestItems.{table_name}.member.Keys' failed to satisfy constraint: Member must have length {bound}"
-        ))
+/// The most keys (`BatchGetItem`) or write requests (`BatchWriteItem`) one
+/// batch holds in all its tables, which is also its most tables.
+fn batch_limit(operation: &str) -> usize {
+    if operation == "BatchGetItem" {
+        MAX_BATCH_GET_KEYS
     } else {
-        DynamoDbError::ValidationException(format!(
-            "1 validation error detected: Value '{{{table_name}=[{}]}}' at 'requestItems' failed to satisfy constraint: \
-             Map value must satisfy constraint: [Member must have length less than or equal to 25, \
-             Member must have length greater than or equal to 1]",
-            write_requests_repr(count)
-        ))
+        MAX_BATCH_WRITE_ITEMS
     }
+}
+
+/// Check the total of the key or write-request `counts` of a `BatchGetItem`
+/// or `BatchWriteItem`, after every other check of the body (see the module
+/// docs).
+///
+/// # Errors
+///
+/// `ValidationException` when the total is over the operation's limit.
+pub(crate) fn check_batch_total(
+    operation: &str,
+    counts: impl IntoIterator<Item = usize>,
+) -> Result<(), DynamoDbError> {
+    if counts.into_iter().sum::<usize>() > batch_limit(operation) {
+        return Err(DynamoDbError::ValidationException(format!(
+            "Too many items requested for the {operation} call"
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse a batch or transaction request whose counts fall outside the
 /// operation's limits, reading the counts from the raw request body.
 ///
 /// Runs [`check_batch_counts`] or [`check_transact_count`], the checks the
-/// handlers run on the parsed request. A body whose top-level container is
-/// missing or not the expected type is left to the handler, which rejects it
-/// when it parses the request. Any other operation passes.
+/// handlers run on the parsed request. A batch over its total gets the
+/// handler's request checks, which end with [`check_batch_total`], so it is
+/// refused with the first fault the handler finds in the body. A body whose
+/// top-level container is missing or not the expected type is left to the
+/// handler, which rejects it when it parses the request. Any other operation
+/// passes.
 ///
 /// # Errors
 ///
-/// Returns the `ValidationException` the operation's handler returns for the
-/// same request.
-pub fn check_request_item_counts(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
+/// Returns the error the operation's handler returns for the same request.
+pub fn check_request_item_counts(
+    operation: &str,
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
     match operation {
         "TransactGetItems" | "TransactWriteItems" => {
             let member = if operation == "TransactGetItems" {
@@ -180,22 +375,17 @@ pub fn check_request_item_counts(operation: &str, body: &Value) -> Result<(), Dy
             }
         }
         "BatchGetItem" | "BatchWriteItem" => {
-            if let Some(map) = body.get("RequestItems").and_then(Value::as_object) {
-                let tables: Vec<(&str, Option<usize>)> = map
-                    .iter()
-                    .map(|(table_name, entry)| {
-                        let items = if operation == "BatchGetItem" {
-                            entry.get("Keys")
-                        } else {
-                            Some(entry)
-                        };
-                        (
-                            table_name.as_str(),
-                            items.and_then(Value::as_array).map(Vec::len),
-                        )
-                    })
-                    .collect();
-                check_batch_counts(operation, &tables)?;
+            let (bounds, total) = raw_checks(operation, body);
+            bounds?;
+            if let Err(count) = total {
+                // The body is read in place, so no second copy of it is made
+                // before authorization.
+                let checked = if operation == "BatchGetItem" {
+                    crate::batch_get_item::check_request(Cow::Borrowed(body), limits).map(drop)
+                } else {
+                    crate::batch_write_item::check_request(Cow::Borrowed(body), limits).map(drop)
+                };
+                return Err(checked.err().unwrap_or(count));
             }
         }
         _ => {}
@@ -203,10 +393,165 @@ pub fn check_request_item_counts(operation: &str, body: &Value) -> Result<(), Dy
     Ok(())
 }
 
+/// [`check_batch_counts`] and [`check_batch_total`] of a raw batch `body`,
+/// each on its own: the count of an entry of `RequestItems` is the length of
+/// its `Keys` (`BatchGetItem`) or of its list (`BatchWriteItem`), or `None`
+/// when that is not an array. Both pass when `RequestItems` is not an object.
+pub(crate) fn raw_checks(
+    operation: &str,
+    body: &Value,
+) -> (Result<(), DynamoDbError>, Result<(), DynamoDbError>) {
+    let Some(map) = body.get("RequestItems").and_then(Value::as_object) else {
+        return (Ok(()), Ok(()));
+    };
+    let tables: Vec<(&str, Option<usize>)> = map
+        .iter()
+        .map(|(table_name, entry)| {
+            let items = if operation == "BatchGetItem" {
+                entry.get("Keys")
+            } else {
+                Some(entry)
+            };
+            (
+                table_name.as_str(),
+                items.and_then(Value::as_array).map(Vec::len),
+            )
+        })
+        .collect();
+    let total = check_batch_total(operation, tables.iter().filter_map(|t| t.1));
+    (check_batch_counts(operation, &tables), total)
+}
+
+/// `body` read as `T`: an owned body is moved into it, and a borrowed one is
+/// read in place.
+pub(crate) fn read<T: DeserializeOwned>(body: Cow<'_, Value>) -> Result<T, DynamoDbError> {
+    match body {
+        Cow::Owned(body) => serde_json::from_value(body),
+        Cow::Borrowed(body) => T::deserialize(body),
+    }
+    .map_err(crate::deserialize_error)
+}
+
+/// The answer to `fault`, the deserializer's refusal of an `operation` body
+/// over its total count `count`, which a refusal of the `bounds` comes ahead
+/// of. On a fault it finds while it reads the body ([`read_fault`]), the
+/// service reads the values again in request order, and `reread` is the
+/// first fault of that read ([`reread_fault`]). That fault answers when it is
+/// a `B` text the service does not read, or when the deserializer refused a
+/// `B` text with no message. With no such fault, the bounds or the count
+/// answer a `B` text refused with no message, and two type descriptors in a
+/// `BatchWriteItem` (#2406). Any other fault keeps its text.
+pub(crate) fn over_total(
+    operation: &str,
+    fault: DynamoDbError,
+    bounds: &Result<(), DynamoDbError>,
+    count: &DynamoDbError,
+    reread: Option<String>,
+) -> DynamoDbError {
+    let no_message =
+        matches!(&fault, DynamoDbError::SerializationException(text) if text.is_empty());
+    let two_types = operation == "BatchWriteItem"
+        && matches!(&fault, DynamoDbError::ValidationException(text) if text.contains(MULTI_ATTRIBUTE_VALUE));
+    match reread {
+        Some(text) if no_message || (read_fault(&fault) && is_base64_refusal(&text)) => {
+            crate::serialization_exception(text)
+        }
+        _ if no_message || two_types => bounds.clone().err().unwrap_or_else(|| count.clone()),
+        _ => fault,
+    }
+}
+
+/// Whether the service finds `fault`, a refusal of the deserializer, while it
+/// reads the request: a payload of another JSON type, an unknown or second
+/// type descriptor, no type descriptor or an `SS` member that is not a string.
+/// An unknown enum value, an empty set, a `NULL` of false and a set member
+/// listed twice keep their own text after a `B` text without its padding
+/// (measured 2026-12-17, each body twice).
+fn read_fault(fault: &DynamoDbError) -> bool {
+    match fault {
+        DynamoDbError::SerializationException(_) => true,
+        DynamoDbError::ValidationException(text) => [
+            EMPTY_ATTRIBUTE_VALUE,
+            MULTI_ATTRIBUTE_VALUE,
+            NULL_SET_MEMBER,
+        ]
+        .iter()
+        .any(|known| text.contains(known)),
+        _ => false,
+    }
+}
+
+/// The first fault of the service's second read of `values`, the values of a
+/// batch body over its total count, in request order, or `None`. A `B` text
+/// or `BS` member that decodes with its padding, or that [`service_reads`],
+/// passes, and any other gets the refusal of [`decode_padded_base64`], such as
+/// the length text for `YQ`, `Buffer is too short for base64 encoding` for one
+/// byte and no message for `==`. A payload of the wrong JSON type gets its
+/// text, as [`check_types`] words it. Measured 2026-12-17, each body twice
+/// (the rows of `TestBatchTotalCountOrder`).
+pub(crate) fn reread_fault<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
+    values.into_iter().find_map(|value| {
+        check_types(value, |text| match decode_padded_base64(text) {
+            Err(_) if service_reads(text) => Ok(Vec::new()),
+            decoded => decoded,
+        })
+        .err()
+    })
+}
+
+/// Whether the service reads `text`, which the decoder refuses, in a batch
+/// over its total count (#1307, #2414). It reads a text that ends in `=` and
+/// whose length is a multiple of 4, when the text decodes once each character
+/// from `(` to DEL outside the base64 alphabet ahead of the padding of its
+/// last group of four reads as `/`. Measured 2026-12-17, each body twice, in
+/// an item, a `BS` member and a `BatchGetItem` key: the texts of the unit
+/// test `the_service_reads_these_refused_texts`.
+fn service_reads(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) || !text.ends_with('=') {
+        return false;
+    }
+    let data = bytes.len() - 4..bytes.len() - if text.ends_with("==") { 2 } else { 1 };
+    let read: String = bytes
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => char::from(b),
+            _ if data.contains(&i) && (b'('..=0x7f).contains(&b) => '/',
+            _ => char::from(b),
+        })
+        .collect();
+    decode_padded_base64(&read).is_ok()
+}
+
+/// The refusal of the first `B` value or `BS` member of `values` that does
+/// not decode with its padding, unless a fault of the wrong JSON type comes
+/// first, which the deserializer reports. The service reads the items and
+/// keys in request order, inside a value too, as it reads `PartiQL` parameters
+/// in its first pass, so [`check_types`] reads them. Measured
+/// 2026-12-02 and 2026-12-03, each body twice, on a table that does not
+/// exist: `{"S": 1}` ahead of `{"B": "YQ"}` answers `NUMBER_VALUE cannot be
+/// converted to String`, in an item, an `M` and an `L`, and so does
+/// `{"SS": [1]}`. A `BS` member that is an object or a number is a fault at
+/// its place. An unknown type descriptor, a second type descriptor, a null
+/// payload and a null member of a `BS` or an `L` are not: the length text of
+/// `YQ` comes first.
+pub(crate) fn padding_refusal<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
+    values
+        .into_iter()
+        .find_map(|value| check_types(value, decode_padded_base64).err())
+        .filter(|text| is_base64_refusal(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use extenddb_core::types::decode_base64;
     use serde_json::json;
+
+    fn check(operation: &str, body: &Value) -> Result<(), DynamoDbError> {
+        check_request_item_counts(operation, body, &LimitsConfig::default())
+    }
 
     fn message(result: Result<(), DynamoDbError>) -> String {
         match result {
@@ -226,10 +571,14 @@ mod tests {
     }
 
     fn bgi(tables: &[(&str, usize)]) -> Value {
-        let key = json!({"pk": {"S": "a"}});
+        let keys = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| json!({"pk": {"S": format!("k{i}")}}))
+                .collect()
+        };
         let map: serde_json::Map<String, Value> = tables
             .iter()
-            .map(|(t, n)| ((*t).to_owned(), json!({"Keys": vec![key.clone(); *n]})))
+            .map(|(t, n)| ((*t).to_owned(), json!({"Keys": keys(*n)})))
             .collect();
         json!({ "RequestItems": map })
     }
@@ -248,19 +597,42 @@ mod tests {
     }
 
     #[test]
+    fn found_keeps_the_faults_that_a_refusal_lists() {
+        // Of 13 faults the refusal lists and counts the first 10, as the
+        // service does for 12 `Expected` entries with a bad operator
+        // (measured 2026-12-17). The list keeps no more than those.
+        let mut found = Found::default();
+        for n in 0..11 {
+            found.add("BOGUS", &format!("e{n}"), "c");
+        }
+        found.null("item");
+        found.one_of(Some(&json!("BOGUS")), "returnValues", &["NONE"]);
+        assert_eq!(found.0.len(), MAX_PARTS);
+        let m = message(found.into_result());
+        assert!(
+            m.starts_with("10 validation errors detected: Value 'BOGUS' at 'e0' "),
+            "{m}"
+        );
+        assert!(
+            m.ends_with("Value 'BOGUS' at 'e9' failed to satisfy constraint: c"),
+            "{m}"
+        );
+    }
+
+    #[test]
     fn transactions_outside_the_limits_fail() {
         for (op, member) in [
             ("TransactGetItems", "TransactGetItem"),
             ("TransactWriteItems", "TransactWriteItem"),
         ] {
-            assert!(check_request_item_counts(op, &transact(op, 1)).is_ok());
-            assert!(check_request_item_counts(op, &transact(op, 100)).is_ok());
-            let m = message(check_request_item_counts(op, &transact(op, 101)));
+            assert!(check(op, &transact(op, 1)).is_ok());
+            assert!(check(op, &transact(op, 100)).is_ok());
+            let m = message(check(op, &transact(op, 101)));
             assert!(m.starts_with(&format!("1 validation error detected: Value '[{member}, ")));
             assert!(m.ends_with("Member must have length less than or equal to 100"));
             assert_eq!(m.matches(member).count(), 101);
             assert_eq!(
-                message(check_request_item_counts(op, &transact(op, 0))),
+                message(check(op, &transact(op, 0))),
                 "1 validation error detected: Value '[]' at 'transactItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
             );
         }
@@ -268,103 +640,253 @@ mod tests {
 
     #[test]
     fn batch_get_limits_in_order() {
-        assert!(check_request_item_counts("BatchGetItem", &bgi(&[("a", 100)])).is_ok());
+        assert!(check("BatchGetItem", &bgi(&[("a", 100)])).is_ok());
         assert_eq!(
-            message(check_request_item_counts("BatchGetItem", &bgi(&[]))),
+            message(check("BatchGetItem", &bgi(&[]))),
             "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
         );
         // 101 tables of one key each: the table count is reported, not the total.
         let many = names(101);
         let tables: Vec<(&str, usize)> = many.iter().map(|t| (t.as_str(), 1)).collect();
         assert_eq!(
-            message(check_request_item_counts("BatchGetItem", &bgi(&tables))),
+            message(check("BatchGetItem", &bgi(&tables))),
             "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length less than or equal to 100"
         );
-        // 101 tables with no keys: still the table count.
-        let tables: Vec<(&str, usize)> = many.iter().map(|t| (t.as_str(), 0)).collect();
-        assert!(
-            message(check_request_item_counts("BatchGetItem", &bgi(&tables)))
-                .ends_with("Member must have length less than or equal to 100")
-        );
         assert_eq!(
-            message(check_request_item_counts(
-                "BatchGetItem",
-                &bgi(&[("a", 101)])
-            )),
-            "1 validation error detected: Value at 'RequestItems.a.member.Keys' failed to satisfy constraint: Member must have length less than or equal to 100"
-        );
-        assert_eq!(
-            message(check_request_item_counts(
-                "BatchGetItem",
-                &bgi(&[("a", 60), ("b", 41)])
-            )),
+            message(check("BatchGetItem", &bgi(&[("t-a", 60), ("t-b", 41)]))),
             "Too many items requested for the BatchGetItem call"
         );
+        // A fault of the body comes ahead of the total (measured 2026-12-09).
+        let mut body = bgi(&[("t-a", 60), ("t-b", 41)]);
+        body["RequestItems"]["t-a"]["ProjectionExpression"] = json!("a,,b");
         assert_eq!(
-            message(check_request_item_counts(
-                "BatchGetItem",
-                &bgi(&[("a", 1), ("b", 0)])
-            )),
-            "1 validation error detected: Value at 'RequestItems.b.member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1"
+            message(check("BatchGetItem", &body)),
+            "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\""
         );
     }
 
     #[test]
     fn batch_write_limits_in_order() {
-        assert!(check_request_item_counts("BatchWriteItem", &bwi(&[("a", 25)])).is_ok());
+        assert!(check("BatchWriteItem", &bwi(&[("a", 25)])).is_ok());
         assert_eq!(
-            message(check_request_item_counts("BatchWriteItem", &bwi(&[]))),
+            message(check("BatchWriteItem", &bwi(&[]))),
             "The requestItems parameter is required for BatchWriteItem"
         );
-        let many = names(26);
-        let tables: Vec<(&str, usize)> = many.iter().map(|t| (t.as_str(), 1)).collect();
-        let m = message(check_request_item_counts("BatchWriteItem", &bwi(&tables)));
-        assert!(m.starts_with("1 validation error detected: Value '{t000=[WriteRequest], "));
-        assert!(m.ends_with(
-            "}' at 'requestItems' failed to satisfy constraint: Member must have length less than or equal to 25"
-        ));
-        let m = message(check_request_item_counts(
-            "BatchWriteItem",
-            &bwi(&[("a", 26)]),
-        ));
-        assert!(m.starts_with("1 validation error detected: Value '{a=[WriteRequest, "));
-        assert!(m.ends_with("Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]"));
         assert_eq!(
-            message(check_request_item_counts(
-                "BatchWriteItem",
-                &bwi(&[("a", 13), ("b", 13)])
-            )),
+            message(check("BatchWriteItem", &bwi(&[("t-a", 13), ("t-b", 13)]))),
             "Too many items requested for the BatchWriteItem call"
         );
-        assert_eq!(
-            message(check_request_item_counts(
-                "BatchWriteItem",
-                &bwi(&[("a", 1), ("b", 0)])
-            )),
-            "1 validation error detected: Value '{b=[]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]"
+        let mut body = bwi(&[("t-a", 13), ("t-b", 13)]);
+        body["ReturnConsumedCapacity"] = json!("BOGUS");
+        assert!(
+            message(check("BatchWriteItem", &body)).starts_with(
+                "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity'"
+            )
         );
+        // Two type descriptors, in the first request of a table too, keep the
+        // count (see the module docs).
+        let mut body = bwi(&[("t-a", 13), ("t-b", 13)]);
+        body["RequestItems"]["t-a"][0]["PutRequest"]["Item"]["v"] = json!({"S": "a", "N": "1"});
+        assert_eq!(
+            message(check("BatchWriteItem", &body)),
+            "Too many items requested for the BatchWriteItem call"
+        );
+    }
+
+    #[test]
+    fn each_handler_checks_the_total() {
+        // A dev-mode build and the WebAssembly build run no check before the
+        // handler, so the handler's own total is the only one there.
+        let limits = LimitsConfig::default();
+        let body = bgi(&[("t-a", 60), ("t-b", 41)]);
+        let get = crate::batch_get_item::check_request(Cow::Owned(body), &limits);
+        assert_eq!(
+            message(get.map(drop)),
+            "Too many items requested for the BatchGetItem call"
+        );
+        let body = bwi(&[("t-a", 13), ("t-b", 13)]);
+        let write = crate::batch_write_item::check_request(Cow::Owned(body), &limits);
+        assert_eq!(
+            message(write.map(drop)),
+            "Too many items requested for the BatchWriteItem call"
+        );
+    }
+
+    #[test]
+    fn the_service_reads_these_refused_texts() {
+        // Measured 2026-12-17 in a batch over the total, each body twice.
+        for text in [
+            "_w==",
+            "-w==",
+            "Y=Q=",
+            "=YQ=",
+            "Y(Q=",
+            "Y{Q=",
+            "Y\u{7f}Q=",
+            "YWJjY,Q=",
+        ] {
+            assert!(
+                decode_base64(text).is_err() && service_reads(text),
+                "{text}"
+            );
+        }
+        for text in [
+            "==", "-_-_", "YQ=A", "YQ==YQ==", "Y,QjYQ==", "!!!!", "Y Q=", "Y'Q=", "YQ\u{e9}",
+            "w_==", "YQ,=", ",,==",
+        ] {
+            assert!(
+                decode_base64(text).is_err() && !service_reads(text),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_count_refusals_name_each_path() {
+        // The service's answers to these requests: BatchGetItem measured
+        // 2026-11-20, and 2026-10-21 for the last two; BatchWriteItem, which
+        // quotes the request map in each clause, 2026-11-25 and 2026-12-02.
+        const LE25: &str = "Member must have length less than or equal to 25";
+        const LE100: &str = "less than or equal to 100";
+        const GE1: &str = "greater than or equal to 1";
+        let at = |path: &str, bound: &str| {
+            format!(
+                "Value at '{path}' failed to satisfy constraint: Member must have length {bound}"
+            )
+        };
+        let g = |t: &str, bound: &str| at(&format!("RequestItems.{t}.member.Keys"), bound);
+        let one = |c: String| format!("1 validation error detected: {c}");
+        let two = |a: String, b: String| format!("2 validation errors detected: {a}; {b}");
+        let many = names(101);
+        let first = |n: usize, count: usize| -> Vec<(&str, usize)> {
+            many[..n].iter().map(|t| (t.as_str(), count)).collect()
+        };
+        let ten = |clause: &dyn Fn(&str) -> String| {
+            let clauses: Vec<String> = many[..10].iter().map(|t| clause(t)).collect();
+            format!("10 validation errors detected: {}", clauses.join("; "))
+        };
+        // `n` tables of one item, except none in `empty` and `big.1` at `big.0`.
+        let mix = |n: usize, empty: std::ops::Range<usize>, big: Option<(usize, usize)>| {
+            let mut tables = first(n, 1);
+            tables[empty].iter_mut().for_each(|t| t.1 = 0);
+            if let Some((i, count)) = big {
+                tables[i].1 = count;
+            }
+            tables
+        };
+        let gap = |n: usize, empty: std::ops::Range<usize>| mix(n, empty, None);
+        // The table count clause, then `tables`.
+        let over = |tables: &[String]| {
+            let clauses = [&[at("RequestItems", LE100)][..], tables].concat();
+            format!(
+                "{} validation errors detected: {}",
+                clauses.len(),
+                clauses.join("; ")
+            )
+        };
+        // The table count clause, then `clause` of each table from t001 to t009.
+        // Past 9 failed tables, the service named another 9 on each send, so
+        // the rows with 10 failed tables expect the first 9 in name order.
+        let nine = |bound: &str| {
+            let tables: Vec<String> = many[1..10].iter().map(|t| g(t, bound)).collect();
+            over(&tables)
+        };
+        // A `BatchWriteItem` of `tables`, refused in one clause for each of
+        // `constraints`, each quoting the request map.
+        let bw = |tables: &[(&str, usize)], constraints: &[&str]| {
+            let map: Vec<String> = tables
+                .iter()
+                .map(|(t, n)| format!("{t}=[{}]", vec!["WriteRequest"; *n].join(", ")))
+                .collect();
+            let clauses: Vec<String> = constraints
+                .iter()
+                .map(|c| {
+                    let map = map.join(", ");
+                    format!("Value '{{{map}}}' at 'requestItems' failed to satisfy constraint: {c}")
+                })
+                .collect();
+            let errors = if clauses.len() > 1 { "errors" } else { "error" };
+            let refusal = format!(
+                "{} validation {errors} detected: {}",
+                clauses.len(),
+                clauses.join("; ")
+            );
+            ("BatchWriteItem", bwi(tables), refusal)
+        };
+        let both = [LE25, MAP_VALUE];
+        let bg = "BatchGetItem";
+        let cases = [
+            bw(&[("t.2", 26)], &[MAP_VALUE]),
+            bw(&[("a", 26), ("b", 26)], &[MAP_VALUE]),
+            bw(&[("a", 1), ("b", 26)], &[MAP_VALUE]),
+            bw(&first(11, 26), &[MAP_VALUE]),
+            bw(&first(26, 1), &[LE25]),
+            bw(&[("a", 1), ("b", 0)], &[MAP_VALUE]),
+            bw(&[("a", 26), ("b", 0)], &[MAP_VALUE]),
+            bw(&[("a", 20), ("b", 10), ("c", 0)], &[MAP_VALUE]),
+            bw(&first(11, 0), &[MAP_VALUE]),
+            bw(&gap(26, 13..14), &both),
+            bw(&gap(30, 13..14), &both),
+            bw(&gap(26, 1..10), &both),
+            bw(&gap(26, 1..11), &both),
+            bw(&mix(26, 5..6, Some((9, 26))), &both),
+            (
+                "BatchWriteItem",
+                json!({"RequestItems": {"a": [], "b": {"x": 1}}}),
+                bw(&[("a", 0)], &[MAP_VALUE]).2,
+            ),
+            (
+                bg,
+                bgi(&[("a", 101), ("b", 101)]),
+                two(g("a", LE100), g("b", LE100)),
+            ),
+            (bg, bgi(&first(11, 101)), ten(&|t| g(t, LE100))),
+            (
+                bg,
+                bgi(&[("a", 101), ("b", 0)]),
+                two(g("a", LE100), g("b", GE1)),
+            ),
+            (bg, bgi(&[("a", 60), ("b", 41), ("c", 0)]), one(g("c", GE1))),
+            (bg, bgi(&gap(101, 50..51)), over(&[g("t050", GE1)])),
+            (bg, bgi(&gap(101, 1..10)), nine(GE1)),
+            (bg, bgi(&gap(101, 1..11)), nine(GE1)),
+            (
+                bg,
+                bgi(&mix(101, 5..6, Some((9, 101)))),
+                over(&[g("t005", GE1), g("t009", LE100)]),
+            ),
+            (bg, bgi(&[("a", 101)]), one(g("a", LE100))),
+            (bg, bgi(&[("a", 1), ("b", 0)]), one(g("b", GE1))),
+        ];
+        let failed: Vec<String> = cases
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, (op, body, expected))| {
+                let got = message(check(op, &body));
+                (got != expected).then(|| format!("row {row}: {got}"))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+        // The quoted map lists the tables in name order, whatever order they
+        // come in.
+        let (_, _, expected) = bw(&[("a", 1), ("b", 26)], &[MAP_VALUE]);
+        let got = check_batch_counts("BatchWriteItem", &[("b", Some(26)), ("a", Some(1))]);
+        assert_eq!(message(got), expected);
     }
 
     #[test]
     fn malformed_entries_count_as_tables_only() {
         // A table entry of the wrong shape is left to the handler, but it still
         // counts towards the number of tables.
-        assert!(
-            check_request_item_counts("BatchWriteItem", &json!({"RequestItems": {"a": 1}})).is_ok()
-        );
-        assert!(
-            check_request_item_counts("BatchGetItem", &json!({"RequestItems": {"a": {}}})).is_ok()
-        );
+        assert!(check("BatchWriteItem", &json!({"RequestItems": {"a": 1}})).is_ok());
+        assert!(check("BatchGetItem", &json!({"RequestItems": {"a": {}}})).is_ok());
         let map: serde_json::Map<String, Value> =
             names(101).into_iter().map(|t| (t, json!({}))).collect();
         assert!(
-            message(check_request_item_counts(
-                "BatchGetItem",
-                &json!({ "RequestItems": map })
-            ))
-            .ends_with("Member must have length less than or equal to 100")
+            message(check("BatchGetItem", &json!({ "RequestItems": map })))
+                .ends_with("Member must have length less than or equal to 100")
         );
-        assert!(check_request_item_counts("TransactWriteItems", &json!({})).is_ok());
-        assert!(check_request_item_counts("Query", &transact("TransactGetItems", 101)).is_ok());
+        assert!(check("TransactWriteItems", &json!({})).is_ok());
+        assert!(check("Query", &transact("TransactGetItems", 101)).is_ok());
     }
 }
