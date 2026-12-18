@@ -564,10 +564,11 @@ fn with_indexes(table: &str) -> CreateTableInput {
 /// their table are CREATING while the table is: in the `CreateTable` answer, in
 /// `DescribeTable` and in their catalog rows, as the service reports them
 /// (measured in us-east-1, the vector index on 2026-12-12 and the GSI on
-/// 2026-12-18). The stuck-build sweep, at startup and at runtime, leaves them
-/// alone, and the pass that activates the table activates the indexes with it
-/// and leaves a table that is not due, and its indexes, CREATING. `DeleteTable`
-/// of that table is not refused as a table with an index build in flight.
+/// 2026-12-18). The vector index sweep, at startup and at runtime, and the GSI
+/// sweep leave them alone, and the pass that activates the table activates the
+/// indexes with it and leaves a table that is not due, and its indexes,
+/// CREATING. `DeleteTable` of that table is not refused as a table with an
+/// index build in flight.
 #[tokio::test]
 async fn an_index_created_with_its_table_is_active_with_the_table() {
     let test = "an_index_created_with_its_table_is_active_with_the_table";
@@ -627,6 +628,13 @@ async fn an_index_created_with_its_table_is_active_with_the_table() {
             creating,
             "{stale_after:?}"
         );
+    }
+    let published = extenddb_storage_postgres::reconcile_creating_gsis(&s.engine)
+        .await
+        .expect("the GSI sweep");
+    assert_eq!(published, 0, "the GSIs have no build");
+    for table in ["t_with", "t_later"] {
+        assert_eq!(with_table_states(&s, table).await, creating, "{table}");
     }
 
     sqlx::query("UPDATE tables SET status_transition_at = NOW() WHERE table_id = $1")
