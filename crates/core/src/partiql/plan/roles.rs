@@ -92,13 +92,21 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
             let operands: Vec<&Operand> = std::iter::once(v).chain(items).collect();
             comparison_role(&operands, false, keys)
         }
-        // `contains` with another attribute first tests that attribute, and
-        // a key attribute after it is named as for `samesk = sk` (measured
-        // 2026-12-18 beside `pk = 'p'`: `contains(samesk, sk)`, alone and in
-        // `(a = b OR contains(samesk, sk))`, names sk in the filter refusal,
-        // and `contains(samesk, pk)` names pk). With a key attribute first it
-        // is a predicate on the key (`contains(sk, samesk)` runs as a scan).
-        WhereExpr::Contains(v @ Operand::Path(path), operand) if !keys.is_key(&path.root) => {
+        // `contains` with another attribute or a function of one first tests
+        // that operand, and a key attribute after it is named as for `samesk
+        // = sk` or `size(a) = sk` (measured 2026-12-18 beside `pk = 'p'`:
+        // `contains(samesk, sk)`, alone and in `(a = b OR contains(samesk,
+        // sk))`, and `contains(size(a), sk)` name sk in the filter refusal,
+        // `contains(samesk, pk)` names pk, and `(a = b OR contains(size(a),
+        // sk))` is refused as overlapping; on a global index, `gk = 'g' AND
+        // contains(pk, gs)` names gs). With a value or a key attribute first
+        // it is a predicate on the key (`contains('r1x', sk)` and
+        // `contains(sk, samesk)` run as scans).
+        WhereExpr::Contains(v, operand)
+            if !is_value(v)
+                && operand_key(v, keys).is_none()
+                && operand_path_into_key(v, keys).is_none() =>
+        {
             comparison_role(&[v, operand], false, keys)
         }
         // A NOT over an AND or an OR is not read for key conditions: it stays
