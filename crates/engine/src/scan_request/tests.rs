@@ -480,7 +480,7 @@ fn a_short_table_arn_name_comes_after_the_ranges_and_ahead_of_the_other_checks()
     assert!(check(&json!({"TableName": "t", "FilterExpression": "", "Select": "NOPE"})).is_none());
 }
 
-// The measured rows stay in one data table.
+// The measured rows stay in two data tables.
 #[allow(clippy::too_many_lines)]
 #[test]
 fn names_sets_and_unreadable_values_are_reported_in_the_measured_order() {
@@ -590,6 +590,41 @@ fn names_sets_and_unreadable_values_are_reported_in_the_measured_order() {
     ];
     for (row, body, expected) in rows {
         assert_eq!(check(&body).as_deref(), Some(expected), "{row}");
+    }
+    // Of the values the service cannot read as one type, the first in the
+    // order of a Java `HashMap` of the values is named (measured 2026-12-18,
+    // each body twice, the members in the order written). In 4 buckets `:b`,
+    // `:j` and `:z` are in bucket 0, `:c` in 1, `:p` in 2 and `:a` in 3.
+    let (p, x) = (json!({"S": "p0"}), json!({"X": "1"}));
+    let (pab, abc) = ("pk IN (:p, :a, :b)", "pk IN (:a, :b, :c)");
+    for (filter, values, key) in [
+        (pab, json!({":p": p, ":b": {}, ":a": x}), ":b"),
+        (pab, json!({":p": p, ":a": x, ":b": {}}), ":b"),
+        (pab, json!({":p": p, ":a": {}, ":b": x}), ":b"),
+        (pab, json!({":p": p, ":b": x, ":a": {}}), ":b"),
+        ("pk IN (:a, :b)", json!({":b": {}, ":a": x}), ":b"),
+        ("pk IN (:a, :b)", json!({":a": x, ":b": {}}), ":b"),
+        ("pk IN (:a, :b)", json!({":a": {}, ":b": x}), ":b"),
+        ("pk IN (:a, :b)", json!({":b": x, ":a": {}}), ":b"),
+        ("pk IN (:a, :z)", json!({":a": {}, ":z": x}), ":z"),
+        ("pk IN (:a, :z)", json!({":z": x, ":a": {}}), ":z"),
+        ("pk IN (:a, :z)", json!({":a": x, ":z": {}}), ":z"),
+        ("pk IN (:a, :z)", json!({":z": {}, ":a": x}), ":z"),
+        ("pk IN (:a, :j)", json!({":a": {}, ":j": {}}), ":j"),
+        ("pk IN (:a, :j)", json!({":j": {}, ":a": {}}), ":j"),
+        (abc, json!({":a": {}, ":b": {}, ":c": {}}), ":b"),
+        (abc, json!({":c": {}, ":b": {}, ":a": {}}), ":b"),
+    ] {
+        let body = json!({"TableName": "t", "FilterExpression": filter,
+                          "ExpressionAttributeValues": values});
+        assert_eq!(
+            check(&body),
+            Some(format!(
+                "ExpressionAttributeValues contains invalid value: Supplied AttributeValue is \
+                 empty, must contain exactly one of the supported datatypes for key {key}"
+            )),
+            "{values}"
+        );
     }
 }
 

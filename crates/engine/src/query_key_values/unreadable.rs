@@ -165,15 +165,18 @@ fn null_value() -> Value {
 /// "bob"}` beside `:z` with `{"X": "1"}` names `:z` in 28 of 28 requests, and
 /// twelve other shapes of `:z` beside that `:u` name `:z` too. Five shapes of
 /// `:a` beside that `:u` name `:a`. So the values the service cannot read are
-/// visited first, then the others, each group in placeholder order. Beside a
-/// null name, the others are visited in the order of [`hash_map_order`]
-/// instead (`:a` with `{"N": "bob"}` beside `:b` with a duplicate `NS` names
-/// `:b`, as four other bodies with the set fault in `:a` do). Three
-/// measured requests name another value than this order does. `:a` and `:b`
-/// with numbers that are not numbers beside `:z` with `{"X": "1"}` name `:b`.
-/// `:a` with `{"X": "1"}` beside `:b` with a null names `:b`, and `:a` with a
-/// null beside `:b` with `{"X": "1"}` names `:b`. This order names `:z`, `:a`
-/// and `:a` for them.
+/// visited first, in the order of [`hash_map_order`], then the others in
+/// placeholder order. `:a` with `{"X": "1"}` beside `:b` with a null names
+/// `:b`, and so does `:a` with a null beside `:b` with `{"X": "1"}`. Measured
+/// 2026-12-18 on `Scan` and `Query`, each body twice: with `{}` in one value
+/// and `{"X": "1"}` in the other, `:a` beside `:b` names `:b` and `:a` beside
+/// `:z` names `:z`, and with `{}` in `:a`, `:b` and `:c` the service names
+/// `:b`. Beside a null name, the others are visited in the order of
+/// [`hash_map_order`] too (`:a` with `{"N": "bob"}` beside `:b` with a
+/// duplicate `NS` names `:b`, as four other bodies with the set fault in `:a`
+/// do). One measured request names another value than this order does: `:a`
+/// and `:b` with numbers that are not numbers beside `:z` with `{"X": "1"}`
+/// name `:b`, where this order names `:z`.
 ///
 /// The `Scan` request-time checks call this too, after their range checks.
 /// Measured on `Scan` 2026-11-23, each request twice: an invalid `Select` and
@@ -218,24 +221,24 @@ pub(crate) fn unreadable_value_checks(
     validate_parameter_mix(body)?;
     validate_name_keys(body)?;
 
-    // The values the service cannot read first, in placeholder order. Beside a
-    // null name, the values it can read follow in the order it walks the map
-    // (see [`hash_map_order`]); without one, in placeholder order. Measured
+    // The values the service cannot read first, in the order it walks the map
+    // (see [`hash_map_order`]). Beside a null name, the values it can read
+    // follow in that order too; without one, in placeholder order. Measured
     // 2026-12-09 by a reviewer of #1617: `{"#a": null}` with `:a` `{"N":
     // "bob"}` beside `:b` `{"NS": ["1", "1"]}` names `:b`, in both value
     // orders, as do four other bodies with the set fault in `:a` and bob in
     // `:b`.
     let null_name = has_null_name(body);
-    let (unreadable_entries, readable_entries): (Vec<_>, Vec<_>) = sorted_entries(values)
+    let (unreadable_entries, readable_entries): (Vec<_>, Vec<_>) = hash_map_order(values)
         .into_iter()
         .partition(|(_, value)| unreadable(value));
     let readable_entries = if null_name {
-        hash_map_order(values)
+        readable_entries
+    } else {
+        sorted_entries(values)
             .into_iter()
             .filter(|(_, value)| !unreadable(value))
             .collect()
-    } else {
-        readable_entries
     };
     if let Some((key, fault)) = unreadable_entries
         .into_iter()
