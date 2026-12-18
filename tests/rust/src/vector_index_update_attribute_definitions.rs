@@ -37,7 +37,7 @@
 //! order a description lists them in and a duplicated definition fails them.
 
 use crate::vector_index_search::{
-    set_allocation_phase_delay, skip_unless_supported, wait_for_active,
+    set_allocation_phase_delay, set_vector_setting, skip_unless_supported, wait_for_active,
     wait_for_vector_index_active,
 };
 use crate::vector_index_unsupported::call;
@@ -497,18 +497,21 @@ async fn gsi_create_after_a_vector_create_keeps_its_definitions() {
 }
 
 /// A write sent while `vix2` allocates its resources is not checked against
-/// the stored type of `yy`; once `vix2` is ACTIVE it is.
+/// the stored type of `yy`; once `vix2` backfills, and once it is ACTIVE, it
+/// is.
 #[tokio::test]
 async fn a_write_while_the_index_allocates_is_not_checked_against_its_definitions() {
     if skip_unless_supported().await {
         return;
     }
-    // The allocation phase is held open by the test lever, so the writes
-    // below land in it rather than racing it. The body runs as a task so a
-    // panic in it cannot skip the reset: the lever is global.
+    // Both phases are held open by the test levers, so the writes below land
+    // in them rather than racing them. The body runs as a task so a panic in
+    // it cannot skip the reset: the levers are global.
     set_allocation_phase_delay(4000).await;
+    set_vector_setting("vector_index_min_creating_ms", 4000).await;
     let outcome = tokio::spawn(write_while_allocating_body()).await;
     set_allocation_phase_delay(0).await;
+    set_vector_setting("vector_index_min_creating_ms", 1000).await;
     if let Err(e) = outcome {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -566,24 +569,51 @@ async fn write_while_allocating_body() {
         let (status, text) = call(operation, &request).await;
         assert_eq!(status, 200, "{operation} with yy {actual} while allocating: {text}");
     }
-    let vix2 = describe(&name).await["VectorIndexes"]
-        .as_array()
-        .and_then(|all| all.iter().find(|v| v["IndexName"] == "vix2").cloned())
-        .expect("vix2 is described");
     assert_eq!(
-        (vix2["IndexStatus"].as_str(), vix2["Backfilling"].as_bool()),
-        (Some("CREATING"), Some(false)),
-        "the writes must land in the allocation phase: {vix2}"
+        vix2_phase(&name).await,
+        (Some("CREATING".to_owned()), Some(false)),
+        "the writes must land in the allocation phase"
+    );
+    let refused = |phase: &'static str, tag: &'static str| {
+        let writes = writes(tag);
+        async move {
+            for ((operation, request), actual) in writes {
+                let (status, text) = call(operation, &request).await;
+                assert_eq!(status, 400, "{operation} with yy {actual} {phase}: {text}");
+                let expected = format!(
+                    "One or more parameter values were invalid. Attribute 'yy' type \
+                     mismatch. Expected: S, Actual: {actual}. IndexName: vix2"
+                );
+                assert!(text.contains(&expected), "{operation} with yy {actual}: {text}");
+            }
+        }
+    };
+    for _ in 0..300 {
+        if vix2_phase(&name).await.1 != Some(false) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    refused("while backfilling", "b").await;
+    assert_eq!(
+        vix2_phase(&name).await,
+        (Some("CREATING".to_owned()), Some(true)),
+        "the writes must land in the backfilling phase"
     );
     wait_for_vector_index_active(&name, "vix2").await;
-    for ((operation, request), actual) in writes("a") {
-        let (status, text) = call(operation, &request).await;
-        assert_eq!(status, 400, "{operation} with yy {actual} once ACTIVE: {text}");
-        let expected = format!(
-            "One or more parameter values were invalid. Attribute 'yy' type mismatch. \
-             Expected: S, Actual: {actual}. IndexName: vix2"
-        );
-        assert!(text.contains(&expected), "{operation} with yy {actual}: {text}");
-    }
+    refused("once ACTIVE", "a").await;
     crate::vector_index_search::delete_table_after_builds(&name).await;
+}
+
+/// The `IndexStatus` and `Backfilling` of `vix2`.
+async fn vix2_phase(name: &str) -> (Option<String>, Option<bool>) {
+    let table = describe(name).await;
+    let vix2 = table["VectorIndexes"]
+        .as_array()
+        .and_then(|all| all.iter().find(|v| v["IndexName"] == "vix2").cloned())
+        .unwrap_or_else(|| panic!("vix2 is not described: {table}"));
+    (
+        vix2["IndexStatus"].as_str().map(str::to_owned),
+        vix2["Backfilling"].as_bool(),
+    )
 }
