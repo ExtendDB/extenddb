@@ -263,7 +263,8 @@ impl MongoEngine {
             "provisioned_throughput": pt_bson.unwrap_or(bson::Bson::Null),
             "stream_specification": stream_bson.unwrap_or(bson::Bson::Null),
             "table_status": table_status,
-            "status_transition_at": status_transition_at,
+            // Due once the indexes exist, below.
+            "status_transition_at": crate::worker_store::create_finish_due(&status_transition_at),
             "creation_date_time": bson::DateTime::from_millis(creation_millis),
             "table_size_bytes": 0_i64,
             "item_count": 0_i64,
@@ -595,6 +596,25 @@ impl MongoEngine {
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
             }
+        }
+
+        // Every index document exists now, so the transition becomes due: a
+        // pass that activated the table before the last one was written
+        // would leave that GSI CREATING on an ACTIVE table
+        // (`worker_store::CREATE_FINISH_AFTER`). A table that a DeleteTable
+        // marked meanwhile keeps its mark.
+        if matches!(status_transition_at, bson::Bson::DateTime(_)) {
+            tables_coll
+                .update_one(
+                    doc! {
+                        "_id": { "account_id": account_id, "table_name": &input.table_name },
+                        "table_id": &table_id,
+                        "table_status": "CREATING",
+                    },
+                    doc! { "$set": { "status_transition_at": status_transition_at } },
+                )
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
         // A restore target's DDL is complete here: the data collection, its

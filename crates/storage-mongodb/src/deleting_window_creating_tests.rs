@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use extenddb_core::types::{DescribeTableInput, TableStatus};
 use extenddb_storage::{CancellationToken, WorkerStore};
+use futures::TryStreamExt;
 
 use super::*;
 
@@ -81,18 +82,22 @@ fn table_filter(name: &str) -> Document {
     doc! { "_id": { "account_id": ACCOUNT, "table_name": name } }
 }
 
-/// Create `name` while `control_plane_delay_seconds` is 60, so it stays
-/// `CREATING` until a test makes its transition due.
-async fn create_creating(engine: &MongoEngine, name: &str) -> TableDescription {
+async fn set_delay(engine: &MongoEngine, seconds: &str) {
     engine
         .catalog_db
         .collection::<Document>("settings")
         .update_one(
             doc! { "_id": "control_plane_delay_seconds" },
-            doc! { "$set": { "value": "60" } },
+            doc! { "$set": { "value": seconds } },
         )
         .await
         .expect("set the delay");
+}
+
+/// Create `name` while `control_plane_delay_seconds` is 60, so it stays
+/// `CREATING` until a test makes its transition due.
+async fn create_creating(engine: &MongoEngine, name: &str) -> TableDescription {
+    set_delay(engine, "60").await;
     let created = engine
         .create_table(ACCOUNT, with_gsi(name))
         .await
@@ -136,19 +141,18 @@ async fn a_gsi_created_with_its_table_is_active_with_the_table() {
     // leaves one it adds, so the worker builds it. The worker takes its jobs
     // in the order of a find with no sort, the order in which the index
     // documents were inserted, so the canary's job runs after the other two.
-    engine
-        .catalog_db
-        .collection::<Document>("settings")
-        .update_one(
-            doc! { "_id": "control_plane_delay_seconds" },
-            doc! { "$set": { "value": "0" } },
-        )
-        .await
-        .expect("set the delay");
+    // With a delay of 0 the table and its GSI are ACTIVE at once.
+    set_delay(engine, "0").await;
     let canary = engine
         .create_table(ACCOUNT, with_gsi("t_canary"))
         .await
         .expect("create the canary");
+    assert_eq!(
+        statuses(&canary),
+        active(),
+        "the canary's CreateTable answer"
+    );
+    assert_eq!(described(engine, "t_canary").await, active(), "the canary");
     engine
         .catalog_db
         .collection::<Document>("indexes")
@@ -269,6 +273,89 @@ async fn the_pass_activates_a_table_and_its_gsi_in_one_transaction() {
     assert_eq!(done, [("t_held".to_owned(), "CREATING → active")]);
     assert_eq!(described(engine, "t_held").await, active());
     assert_eq!(stored_gsi_status(engine, &held.table_id).await, "ACTIVE");
+
+    f.finish().await;
+}
+
+/// `CreateTable` makes the transition due only once it has written every
+/// index document. Passes run every millisecond while a `CreateTable` with
+/// ten GSIs runs at a delay of 0.001 s, and the table document turns `ACTIVE`
+/// with every GSI document `ACTIVE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_during_the_create_activates_the_table_with_every_gsi() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let engine = &f.engine;
+    let keys: Vec<String> = (0..10).map(|n| format!("g{n}")).collect();
+    let input: CreateTableInput = serde_json::from_value(serde_json::json!({
+        "TableName": "t_ten",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": std::iter::once("pk")
+            .chain(keys.iter().map(String::as_str))
+            .map(|a| serde_json::json!({"AttributeName": a, "AttributeType": "S"}))
+            .collect::<Vec<_>>(),
+        "GlobalSecondaryIndexes": keys.iter().map(|g| serde_json::json!({
+            "IndexName": format!("by-{g}"),
+            "KeySchema": [{"AttributeName": g, "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "KEYS_ONLY"}
+        })).collect::<Vec<_>>(),
+        "BillingMode": "PAY_PER_REQUEST"
+    }))
+    .expect("create input");
+    set_delay(engine, "0.001").await;
+
+    let stop = CancellationToken::new();
+    let passes = tokio::spawn({
+        let (engine, stop) = (engine.clone(), stop.clone());
+        async move {
+            while !stop.is_cancelled() {
+                engine
+                    .process_control_plane_transitions()
+                    .await
+                    .expect("a control-plane pass");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+    let created = engine
+        .create_table(ACCOUNT, input)
+        .await
+        .expect("create the table");
+    let tables = engine.catalog_db.collection::<Document>("tables");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tables
+        .find_one(doc! { "table_id": &created.table_id, "table_status": "ACTIVE" })
+        .await
+        .expect("read the table document")
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "the table is not ACTIVE in 10 s");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), passes)
+        .await
+        .expect("the passes end in 10 s")
+        .expect("the pass task");
+
+    let stored: Vec<String> = engine
+        .catalog_db
+        .collection::<Document>("indexes")
+        .find(doc! { "_id.table_id": &created.table_id })
+        .await
+        .expect("find the GSI documents")
+        .try_collect::<Vec<Document>>()
+        .await
+        .expect("read the GSI documents")
+        .iter()
+        .map(|d| d.get_str("index_status").unwrap_or("none").to_owned())
+        .collect();
+    assert_eq!(
+        stored,
+        vec!["ACTIVE"; 10],
+        "the GSI documents of the ACTIVE table"
+    );
 
     f.finish().await;
 }

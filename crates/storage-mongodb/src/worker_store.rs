@@ -63,6 +63,35 @@ pub(crate) fn delete_finish_due() -> mongodb::bson::DateTime {
     )
 }
 
+/// How long after its due time a table turns `ACTIVE` when its `CreateTable`
+/// stopped before it made the transition due.
+///
+/// `CreateTable` writes the table document `CREATING`, then the data
+/// collection, the stream shards, each index document and its collection,
+/// and the tags, and only then sets `status_transition_at` to the due time. A
+/// pass in between would activate the table before the index documents
+/// written after the pass. Until then the document carries the due time plus
+/// this value, so a `CreateTable` that stops in between (the client gave up
+/// and the request future was dropped, a step failed, the process ended)
+/// leaves a table that still turns `ACTIVE`, with the indexes it wrote.
+/// Nothing in this crate bounds those steps by time. The value is that of
+/// [`DELETE_FINISH_AFTER`], after which the control plane takes a
+/// `DeleteTable` to have stopped.
+pub(crate) const CREATE_FINISH_AFTER: Duration = DELETE_FINISH_AFTER;
+
+/// The `status_transition_at` that `CreateTable` writes with a table document
+/// whose transition is `due`: [`CREATE_FINISH_AFTER`] later, or `due` itself
+/// when it is not a time.
+pub(crate) fn create_finish_due(due: &Bson) -> Bson {
+    let after = i64::try_from(CREATE_FINISH_AFTER.as_millis()).unwrap_or(i64::MAX);
+    match due {
+        Bson::DateTime(at) => Bson::DateTime(mongodb::bson::DateTime::from_millis(
+            at.timestamp_millis().saturating_add(after),
+        )),
+        other => other.clone(),
+    }
+}
+
 impl MongoEngine {
     /// Read `control_plane_delay_seconds` from the settings collection,
     /// falling back to the default. A value <= 0 means "no CREATING window"
@@ -162,13 +191,18 @@ impl MongoEngine {
     /// `DescribeTable` reads them `ACTIVE` together. The service reports a GSI
     /// created with its table `CREATING` until the table is `ACTIVE`, and then
     /// both `ACTIVE` in the same answer (measured in us-east-1 on
-    /// 2026-12-18). `UpdateTable` adds no index to a table that is not
-    /// `ACTIVE`, and a restore target has no transition time, so each
-    /// `CREATING` index of a table due here was created with it. A write in
-    /// the transaction that meets another transaction's write fails at once
-    /// with a write conflict. Returns whether this call activated the table.
-    async fn activate_table(&self, id: Bson, table_id: &str) -> mongodb::error::Result<bool> {
-        let mut session = self.client.start_session().await?;
+    /// 2026-12-18). `CreateTable` makes the transition due only after it has
+    /// written every index document ([`CREATE_FINISH_AFTER`]), `UpdateTable`
+    /// adds no index to a table that is not `ACTIVE`, and a restore target
+    /// has no transition time, so the index documents of a table due here
+    /// are all written and each `CREATING` one was created with it. Returns
+    /// whether this call activated the table. A write that meets another
+    /// transaction's write fails the transaction at once, and the call then
+    /// returns [`StorageError::Transient`] with nothing written, as it does
+    /// when the commit aborts.
+    async fn activate_table(&self, id: Bson, table_id: &str) -> Result<bool, StorageError> {
+        let tx = crate::write_conflict::transaction_error;
+        let mut session = self.client.start_session().await.map_err(tx)?;
         session
             .start_transaction()
             .with_options(
@@ -176,7 +210,8 @@ impl MongoEngine {
                     .write_concern(crate::majority_write_concern(self.client.write_concern()))
                     .build(),
             )
-            .await?;
+            .await
+            .map_err(tx)?;
         let activated = self
             .catalog_db
             .collection::<Document>("tables")
@@ -188,7 +223,8 @@ impl MongoEngine {
                 },
             )
             .session(&mut session)
-            .await?
+            .await
+            .map_err(tx)?
             .matched_count
             == 1;
         if activated {
@@ -199,10 +235,15 @@ impl MongoEngine {
                     doc! { "$set": { "index_status": "ACTIVE" } },
                 )
                 .session(&mut session)
-                .await?;
+                .await
+                .map_err(tx)?;
         }
-        session.commit_transaction().await?;
-        Ok(activated)
+        match self.commit_write_transaction(&mut session, None).await? {
+            crate::data_engine::CommitOutcome::Committed => Ok(activated),
+            crate::data_engine::CommitOutcome::RerunBody(cause) => {
+                Err(StorageError::Transient(cause))
+            }
+        }
     }
 }
 
@@ -246,13 +287,17 @@ impl WorkerStore for MongoEngine {
                     .unwrap_or_default()
                     .to_owned();
 
-                // A write conflict aborts the transaction with nothing
+                // A write conflict or an aborted commit leaves nothing
                 // written, and the next pass activates the table.
                 match self.activate_table(id, table_id).await {
                     Ok(true) => transitions.push((table_name, "CREATING → active")),
                     Ok(false) => {}
-                    Err(e) if crate::data_engine::is_transient_write_conflict(&e) => {}
-                    Err(e) => return Err(StorageError::Internal(e.to_string())),
+                    Err(StorageError::Transient(cause)) => tracing::debug!(
+                        table = %table_name,
+                        error = %cause,
+                        "the next control-plane pass activates the table"
+                    ),
+                    Err(e) => return Err(e),
                 }
             }
 
