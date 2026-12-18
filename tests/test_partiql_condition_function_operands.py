@@ -687,6 +687,10 @@ TXN_MEMBERS = {
         ),
         ([("UPDATE", "(begins_with(1, c) OR size(size(s)) = 1)", None)], BEGINS_WITH_N),
         ([("DELETE", "begins_with(1, c) AND size(1) = 1 AND d = d", None)], BEGINS_WITH_N),
+        # Two calls in one predicate are refused in written order too
+        # (measured 2026-12-18).
+        (["c IN [begins_with(1, c), size(1)]"], BEGINS_WITH_N),
+        (["size(1) = begins_with(1, c)"], OPERAND_TYPE.format("size", "N")),
     ],
 )
 def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
