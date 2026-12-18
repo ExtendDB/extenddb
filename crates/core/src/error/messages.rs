@@ -45,6 +45,11 @@ pub fn validation_errors_detected(clauses: &[String]) -> String {
 /// authorization; the `GetShardIterator` handler checks the presence.
 pub const INVALID_STREAM_ARN: &str = "Invalid StreamArn";
 
+/// The service's answer to a `GetRecords` whose `ShardIterator` is absent or
+/// null (measured 2026-12-18, us-east-1). An empty one is `Invalid
+/// ShardIterator`.
+pub const MISSING_SHARD_ITERATOR: &str = "Invalid ShardIterator: Missing ShardIterator";
+
 /// The sentence that starts, or is, the service's refusal of a Query or Scan
 /// `ExclusiveStartKey`.
 pub const INVALID_START_KEY: &str = "The provided starting key is invalid";

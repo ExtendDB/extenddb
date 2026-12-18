@@ -5474,14 +5474,14 @@
       ]
     },
     {
-      "name": "GetRecords iterator: GetRecords with no ShardIterator answers SerializationException",
+      "name": "GetRecords iterator: GetRecords with no ShardIterator answers Missing ShardIterator",
       "op": "GetRecords",
       "body": {},
-      "error": "SerializationException",
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/Message",
-          "equals": "missing field `ShardIterator`"
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
         }
       ]
     },
@@ -5500,16 +5500,16 @@
       ]
     },
     {
-      "name": "GetRecords iterator: GetRecords with a null ShardIterator answers SerializationException",
+      "name": "GetRecords iterator: GetRecords with a null ShardIterator answers Missing ShardIterator",
       "op": "GetRecords",
       "body": {
         "ShardIterator": null
       },
-      "error": "SerializationException",
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/Message",
-          "equals": "invalid type: null, expected a string"
+          "path": "/message",
+          "equals": "Invalid ShardIterator: Missing ShardIterator"
         }
       ]
     },

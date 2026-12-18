@@ -3,10 +3,10 @@
 mod messages;
 
 pub use messages::{
-    ErrorMessageKey, INVALID_START_KEY, INVALID_STREAM_ARN, QUERY_KEY_CONDITION_NOT_SUPPORTED,
-    error_message, hash_attributes_without_equality, missed_key_schema_element,
-    missed_range_element, query_conditions_exceed_key_attributes, validation_error,
-    validation_errors, validation_errors_detected,
+    ErrorMessageKey, INVALID_START_KEY, INVALID_STREAM_ARN, MISSING_SHARD_ITERATOR,
+    QUERY_KEY_CONDITION_NOT_SUPPORTED, error_message, hash_attributes_without_equality,
+    missed_key_schema_element, missed_range_element, query_conditions_exceed_key_attributes,
+    validation_error, validation_errors, validation_errors_detected,
 };
 
 use serde::ser::{SerializeMap as _, Serializer as _};

@@ -34,9 +34,16 @@ const DESCRIBE_STREAM_LIMIT_MAX: i64 = 100;
 /// Returns HTTP 500 for a `ShardFilter` without `Type` or `ShardId`, as the
 /// service does (`streams/describe_filter.rs`).
 pub async fn handle_describe_stream(
-    body: Value,
+    mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
+    // An absent or null StreamArn is answered as an empty one, after any
+    // member of the wrong type (measured 2026-12-18).
+    if let Some(members) = body.as_object_mut()
+        && members.get("StreamArn").is_none_or(Value::is_null)
+    {
+        members.insert("StreamArn".to_owned(), Value::String(String::new()));
+    }
     let filter = describe_filter::read(&body);
     let input: DescribeStreamInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
@@ -602,8 +609,14 @@ pub async fn handle_get_records(
 ) -> Result<Value, DynamoDbError> {
     let input: GetRecordsInput = serde_json::from_value(body)
         .map_err(|e| DynamoDbError::SerializationException(e.to_string()))?;
+    // Before the Limit checks (measured 2026-12-18 beside Limit 0).
+    let Some(shard_iterator) = input.shard_iterator.as_deref() else {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::error::MISSING_SHARD_ITERATOR.to_owned(),
+        ));
+    };
 
-    let it = decode_shard_iterator(&input.shard_iterator)
+    let it = decode_shard_iterator(shard_iterator)
         .ok_or_else(|| DynamoDbError::ValidationException("Invalid ShardIterator".to_owned()))?;
 
     // Check iterator expiration (15 minutes).
@@ -638,7 +651,7 @@ pub async fn handle_get_records(
         return Err(no_stream_arn_error(&it));
     };
 
-    let limit = get_records_limit(input.limit, &input.shard_iterator)?;
+    let limit = get_records_limit(input.limit, shard_iterator)?;
 
     // All iterator types are resolved to AFTER_SEQUENCE_NUMBER at
     // GetShardIterator time. Empty seq means "read from beginning".
@@ -849,3 +862,6 @@ mod tests;
 
 #[cfg(all(test, feature = "partiql"))]
 mod describe_limit_tests;
+
+#[cfg(all(test, feature = "partiql"))]
+mod missing_member_tests;
