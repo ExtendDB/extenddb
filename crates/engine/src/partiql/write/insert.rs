@@ -19,7 +19,7 @@ use super::{
 use crate::create_table::storage_err_to_dynamo;
 use crate::partiql::authorize::Gate;
 use crate::partiql::{SingleRequest, common, item_depth};
-use crate::{DispatchResult, OperationContext, handle_put_item};
+use crate::{DispatchResult, OperationContext};
 
 // --- INSERT ---------------------------------------------------------------
 
@@ -41,9 +41,13 @@ pub(super) async fn run_insert(
         body["ReturnConsumedCapacity"] = json!(rcc);
     }
 
-    let result = handle_put_item(body, ctx).await.map_err(|e| {
-        crate::partiql::bare_expression_error(item_depth::item_nesting_error(map_insert_error(e)))
-    });
+    let result = crate::put_item::handle_put_item_with(body, ctx, false)
+        .await
+        .map_err(|e| {
+            crate::partiql::bare_expression_error(item_depth::item_nesting_error(map_insert_error(
+                e,
+            )))
+        });
     Ok(reshape(result?))
 }
 
