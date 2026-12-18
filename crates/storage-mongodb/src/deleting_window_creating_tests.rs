@@ -119,7 +119,8 @@ async fn make_due(engine: &MongoEngine, name: &str) {
 }
 
 /// The `CreateTable` answer, `DescribeTable` and the catalog report the GSI
-/// `CREATING` while its table is. A cycle of the GSI backfill worker leaves it
+/// `CREATING` while its table is, and `ACTIVE` at once for a table created at
+/// a delay of 0. A cycle of the GSI backfill worker leaves the `CREATING` GSI
 /// alone, the pass that activates the table activates the GSI with it, and the
 /// pass leaves a table that is not due, and its GSI, `CREATING`. A description
 /// built from a table document read before the activation committed reports
