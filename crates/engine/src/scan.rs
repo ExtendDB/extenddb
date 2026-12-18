@@ -46,14 +46,7 @@ pub async fn handle_scan(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    // Request-time checks on the raw body, in the service's order: the Limit,
-    // Segment and TotalSegments ranges, the table name of a table ARN, the
-    // ReturnConsumedCapacity enum, the expression and non-expression parameter
-    // mix, the ExpressionAttributeNames checks, every number in
-    // ExpressionAttributeValues, the set faults, the Select enum. They run
-    // before typed deserialization so a field that does not deserialize does
-    // not stop the ones before it; a field of the wrong JSON type is reported
-    // ahead of them; see `scan_request`.
+    // Request-time checks on the raw body, in the service's order; see `scan_request`.
     crate::scan_request::validate_scan_request_body(&body)?;
     crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
