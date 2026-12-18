@@ -27,11 +27,18 @@
 //! (measured the same day: a GSI create on `g2` described `Country`, `Price`,
 //! `g2`, `pk`, `yy` and `zone`, and a PutItem with `yy` N was refused).
 //!
+//! While the new index allocates its resources (`CREATING` with
+//! `Backfilling` false) a write is not checked against the stored type of
+//! `yy` (measured 2026-12-18: a PutItem giving `yy` an N, NULL or SS value
+//! and an `UpdateItem` `SET yy = :n` answered 200 in that phase, and the type
+//! mismatch once the index reported `Backfilling` true or was ACTIVE).
+//!
 //! Definitions are compared as sorted lists, so the assertions hold whatever
 //! order a description lists them in and a duplicated definition fails them.
 
 use crate::vector_index_search::{
-    skip_unless_supported, wait_for_active, wait_for_vector_index_active,
+    set_allocation_phase_delay, skip_unless_supported, wait_for_active,
+    wait_for_vector_index_active,
 };
 use crate::vector_index_unsupported::call;
 use crate::vector_index_unsupported::table_name;
@@ -486,5 +493,97 @@ async fn gsi_create_after_a_vector_create_keeps_its_definitions() {
         ),
         "PutItem with yy N: {text}"
     );
+    crate::vector_index_search::delete_table_after_builds(&name).await;
+}
+
+/// A write sent while `vix2` allocates its resources is not checked against
+/// the stored type of `yy`; once `vix2` is ACTIVE it is.
+#[tokio::test]
+async fn a_write_while_the_index_allocates_is_not_checked_against_its_definitions() {
+    if skip_unless_supported().await {
+        return;
+    }
+    // The allocation phase is held open by the test lever, so the writes
+    // below land in it rather than racing it. The body runs as a task so a
+    // panic in it cannot skip the reset: the lever is global.
+    set_allocation_phase_delay(4000).await;
+    let outcome = tokio::spawn(write_while_allocating_body()).await;
+    set_allocation_phase_delay(0).await;
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+async fn write_while_allocating_body() {
+    let name = table_name("vupd-defs-alloc");
+    let body = format!(
+        r#"{{
+        "TableName": "{name}",
+        "AttributeDefinitions": [{{"AttributeName": "pk", "AttributeType": "S"}}],
+        "KeySchema": [{{"AttributeName": "pk", "KeyType": "HASH"}}],
+        "BillingMode": "PAY_PER_REQUEST"
+    }}"#
+    );
+    let (status, text) = call("CreateTable", &body).await;
+    assert_eq!(status, 200, "CreateTable failed: {text}");
+    wait_for_active(&name).await;
+    create_vix2(
+        &name,
+        r#"{"AttributeName": "yy", "AttributeType": "S"},
+           {"AttributeName": "qq", "AttributeType": "S"}"#,
+        Some(r#"{"AttributeName": "yy", "SearchSchemaElementType": "HASH"}"#),
+    )
+    .await;
+    let emb = vector(&[0.1, 0.2, 0.3]);
+    let writes = |tag: &str| {
+        let put = |pk: &str, yy: &str| {
+            (
+                "PutItem",
+                format!(
+                    r#"{{"TableName": "{name}", "Item": {{"pk": {{"S": "{tag}-{pk}"}},
+                       "yy": {yy}, "emb2": {{"L": {emb}}}}}}}"#
+                ),
+            )
+        };
+        [
+            (put("n", r#"{"N": "1"}"#), "N"),
+            (put("null", r#"{"NULL": true}"#), "NULL"),
+            (put("ss", r#"{"SS": ["a"]}"#), "SS"),
+            (
+                (
+                    "UpdateItem",
+                    format!(
+                        r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "{tag}-u"}}}},
+                           "UpdateExpression": "SET yy = :n",
+                           "ExpressionAttributeValues": {{":n": {{"N": "1"}}}}}}"#
+                    ),
+                ),
+                "N",
+            ),
+        ]
+    };
+    for ((operation, request), actual) in writes("c") {
+        let (status, text) = call(operation, &request).await;
+        assert_eq!(status, 200, "{operation} with yy {actual} while allocating: {text}");
+    }
+    let vix2 = describe(&name).await["VectorIndexes"]
+        .as_array()
+        .and_then(|all| all.iter().find(|v| v["IndexName"] == "vix2").cloned())
+        .expect("vix2 is described");
+    assert_eq!(
+        (vix2["IndexStatus"].as_str(), vix2["Backfilling"].as_bool()),
+        (Some("CREATING"), Some(false)),
+        "the writes must land in the allocation phase: {vix2}"
+    );
+    wait_for_vector_index_active(&name, "vix2").await;
+    for ((operation, request), actual) in writes("a") {
+        let (status, text) = call(operation, &request).await;
+        assert_eq!(status, 400, "{operation} with yy {actual} once ACTIVE: {text}");
+        let expected = format!(
+            "One or more parameter values were invalid. Attribute 'yy' type mismatch. \
+             Expected: S, Actual: {actual}. IndexName: vix2"
+        );
+        assert!(text.contains(&expected), "{operation} with yy {actual}: {text}");
+    }
     crate::vector_index_search::delete_table_after_builds(&name).await;
 }

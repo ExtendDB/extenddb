@@ -126,6 +126,7 @@ fn vector_table(name: &str) -> TableKeyInfo {
     TableKeyInfo {
         vector_indexes: vec![VectorIndexKeyInfo {
             active: true,
+            allocating: false,
             index_name: "v".to_owned(),
             dimensions: 3,
             vector_attribute_name: "vec".to_owned(),

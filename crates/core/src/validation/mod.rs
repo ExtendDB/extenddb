@@ -498,6 +498,8 @@ fn validate_index_lists_not_empty(
 mod empty_index_list_tests;
 #[cfg(test)]
 mod vector_create_order_tests;
+#[cfg(test)]
+mod vector_phase_tests;
 
 /// The table's key definitions, then the faults of the local secondary
 /// indexes in the order the service reports them before a provisioned GSI

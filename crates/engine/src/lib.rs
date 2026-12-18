@@ -119,6 +119,7 @@ mod ttl;
 mod update_item;
 mod update_table;
 mod vector_gate;
+mod vector_phase;
 mod warm_throughput;
 #[cfg(feature = "partiql")]
 use partiql::PartiqlExecutor;
@@ -617,15 +618,16 @@ impl OperationContext {
         &self,
         table_name: &str,
     ) -> Result<TableKeyInfo, extenddb_storage::error::StorageError> {
-        if let Some(result) = self.authorized_table_key_info(table_name) {
-            return result;
-        }
-        if let Some(ref lookup) = self.table_key_info_lookup {
-            return lookup.lookup(&self.account_id, table_name).await;
-        }
-        self.storage
-            .table_key_info(&self.account_id, table_name)
-            .await
+        let key_info = if let Some(result) = self.authorized_table_key_info(table_name) {
+            result
+        } else if let Some(ref lookup) = self.table_key_info_lookup {
+            lookup.lookup(&self.account_id, table_name).await
+        } else {
+            self.storage
+                .table_key_info(&self.account_id, table_name)
+                .await
+        };
+        vector_phase::current(self, key_info).await
     }
 
     /// `TableKeyInfo` for a batch or transaction handler: the auth layer's
@@ -637,12 +639,15 @@ impl OperationContext {
         &self,
         table_name: &str,
     ) -> Result<TableKeyInfo, extenddb_storage::error::StorageError> {
-        if let Some(result) = self.authorized_table_key_info(table_name) {
-            return result;
-        }
-        self.storage
-            .table_key_info(&self.account_id, table_name)
-            .await
+        let key_info = match self.authorized_table_key_info(table_name) {
+            Some(result) => result,
+            None => {
+                self.storage
+                    .table_key_info(&self.account_id, table_name)
+                    .await
+            }
+        };
+        vector_phase::current(self, key_info).await
     }
 }
 
