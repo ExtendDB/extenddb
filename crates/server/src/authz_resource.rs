@@ -83,6 +83,7 @@ use extenddb_core::error::DynamoDbError;
 use serde_json::Value;
 
 pub(crate) mod cross_account;
+pub(crate) mod sub_resource_name;
 
 /// Partition and service are fixed to this deployment's; see module docs.
 const PARTITION: &str = "aws";
@@ -738,7 +739,9 @@ pub(crate) fn authz_targets(
         // reads `TableCreationParameters.TableName` as a name even when it is
         // an ARN, and authorizes `table/<value as written>` in the caller's
         // account (measured 2026-11-03); the engine creates the table under
-        // the value as written too.
+        // the value as written too. A name that reads as a sub-resource path,
+        // a table ARN among them, never reaches this point:
+        // `sub_resource_name::deny` refuses it to every caller (#797).
         "ImportTable" => {
             let t = input
                 .get("TableCreationParameters")
