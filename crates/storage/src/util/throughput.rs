@@ -128,8 +128,9 @@ mod tests {
         );
     }
 
-    /// After a raise to 9/11: a request that lowers a unit and raises none
-    /// keeps the instant, as the stored units do.
+    /// After a raise to 9/11, and after a switch from `PAY_PER_REQUEST` to
+    /// 9/11: a request that lowers a unit and raises none keeps the instant
+    /// and the end of its window, as the stored units do.
     #[test]
     fn a_lowering_after_a_raise_keeps_the_instant() {
         let raised = TableThroughputRecord {
@@ -138,20 +139,26 @@ mod tests {
             last_increase_date_time: Some(1_794_674_043.024),
             reported_until: None,
         };
-        for units in [(4, 6), (9, 6), (9, 11)] {
-            let requested = ProvisionedThroughput {
-                read_capacity_units: units.0,
-                write_capacity_units: units.1,
-            };
-            assert_eq!(
-                TableThroughputRecord::for_update(Some(raised), true, &requested, None),
-                TableThroughputRecord {
+        let switched = TableThroughputRecord {
+            reported_until: Some(1_794_674_044.024),
+            ..raised
+        };
+        for stored in [raised, switched] {
+            for units in [(4, 6), (9, 6), (9, 11)] {
+                let requested = ProvisionedThroughput {
                     read_capacity_units: units.0,
                     write_capacity_units: units.1,
-                    ..raised
-                },
-                "{units:?}"
-            );
+                };
+                assert_eq!(
+                    TableThroughputRecord::for_update(Some(stored), true, &requested, None),
+                    TableThroughputRecord {
+                        read_capacity_units: units.0,
+                        write_capacity_units: units.1,
+                        ..stored
+                    },
+                    "{units:?}"
+                );
+            }
         }
     }
 }
