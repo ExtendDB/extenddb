@@ -660,6 +660,7 @@ TXN_MEMBERS = {
             BEGINS_WITH_N,
         ),
         ([("UPDATE", "(begins_with(1, c) OR size(size(s)) = 1)", None)], BEGINS_WITH_N),
+        ([("DELETE", "begins_with(1, c) AND size(1) = 1 AND d = d", None)], BEGINS_WITH_N),
     ],
 )
 def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
