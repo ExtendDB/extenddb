@@ -11,8 +11,10 @@ use extenddb_storage::error::StorageError;
 
 use super::tx_helpers_token_tests::{ACCOUNT, FP_A, FP_B, drop_schema, scratch, send};
 use super::tx_token::{
-    TOKEN_LOCK_SEED, check_idempotency_token_in_tx, test_pause, token_lock_keys,
+    TOKEN_LOCK_SEED, check_idempotency_token_in_tx, delete_expired_tokens, test_pause,
+    token_lock_keys,
 };
+use crate::workers::TOKEN_CLEANUP_AGE_SECS;
 
 /// Set the creation time of the token's committed row to `age` ago.
 async fn age_row(pool: &sqlx::PgPool, token: &str, age: &str) {
@@ -73,6 +75,45 @@ async fn a_committed_token_answers_from_its_row_for_ten_minutes() {
         matches!(after, Err(StorageError::IdempotentReplay { .. })),
         "the second request after its commit: {after:?}"
     );
+    drop_schema(pool, &schema).await;
+}
+
+/// The cleanup worker keeps a committed row for the token's window: the
+/// cleanup at the worker's age leaves a row 9 min 50 s old, which the same
+/// request still replays from, and deletes one 10 min 10 s old.
+#[tokio::test]
+async fn the_cleanup_worker_keeps_a_committed_token_for_its_window() {
+    let Some((pool, schema)) = scratch("cleanup").await else {
+        return;
+    };
+    let token = format!("tok-{schema}");
+    let mut first = pool.begin().await.expect("begin the first send");
+    check_idempotency_token_in_tx(&mut first, ACCOUNT, &token, FP_A)
+        .await
+        .expect("the first send takes the token");
+    first.commit().await.expect("commit the first send");
+
+    age_row(&pool, &token, "9 minutes 50 seconds").await;
+    let deleted = delete_expired_tokens(&pool, TOKEN_CLEANUP_AGE_SECS)
+        .await
+        .expect("cleanup at 9 min 50 s");
+    assert_eq!(deleted, 0, "rows deleted at 9 min 50 s");
+    let replay = send(&pool, ACCOUNT, &token, FP_A, Duration::ZERO).await;
+    assert!(
+        matches!(
+            replay,
+            Err(StorageError::IdempotentReplay {
+                created_at: Some(_)
+            })
+        ),
+        "same request after the cleanup at 9 min 50 s: {replay:?}"
+    );
+
+    age_row(&pool, &token, "10 minutes 10 seconds").await;
+    let deleted = delete_expired_tokens(&pool, TOKEN_CLEANUP_AGE_SECS)
+        .await
+        .expect("cleanup at 10 min 10 s");
+    assert_eq!(deleted, 1, "rows deleted at 10 min 10 s");
     drop_schema(pool, &schema).await;
 }
 

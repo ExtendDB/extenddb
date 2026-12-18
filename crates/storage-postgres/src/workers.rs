@@ -243,6 +243,10 @@ pub(crate) async fn stream_record_cleanup_worker(
     }
 }
 
+/// The age at which the cleanup worker deletes a token row: the end of the
+/// token's window, so a row the token statements still read is kept.
+pub(crate) const TOKEN_CLEANUP_AGE_SECS: i64 = crate::data::TOKEN_WINDOW_SECS;
+
 pub(crate) async fn idempotency_token_cleanup_worker(
     storage: Arc<PostgresEngine>,
     metrics: Arc<MetricsCollector>,
@@ -251,12 +255,13 @@ pub(crate) async fn idempotency_token_cleanup_worker(
     use extenddb_core::metrics::QuerySource;
 
     const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
-    const MAX_AGE_SECONDS: i64 = 600;
 
     while tick(&token, CLEANUP_INTERVAL).await {
         let cycle_start = std::time::Instant::now();
 
-        match DataEngine::cleanup_expired_idempotency_tokens(&*storage, MAX_AGE_SECONDS).await {
+        match DataEngine::cleanup_expired_idempotency_tokens(&*storage, TOKEN_CLEANUP_AGE_SECS)
+            .await
+        {
             Ok(0) => {
                 #[allow(clippy::cast_precision_loss)]
                 let cycle_us = cycle_start.elapsed().as_micros() as f64;

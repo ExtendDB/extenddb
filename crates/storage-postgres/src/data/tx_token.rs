@@ -141,11 +141,12 @@ pub(super) mod test_pause {
     }
 }
 
-/// How long a committed token answers from its row: a send within this
-/// interval of the row's `created_at` replays or answers
+/// How long a committed token answers from its row, in seconds: a send
+/// within this interval of the row's `created_at` replays or answers
 /// `IdempotentMismatch`, and a later one runs as a new request. The token
-/// statements bind it as a PostgreSQL `interval`.
-const TOKEN_WINDOW: &str = "10 minutes";
+/// statements bind it through `make_interval`, and the cleanup worker
+/// deletes a row once it is older (`workers::TOKEN_CLEANUP_AGE_SECS`).
+pub(crate) const TOKEN_WINDOW_SECS: i64 = 600;
 
 /// How many passes a send that lost the token lock makes while the holder
 /// it reads in `pg_locks` is ending (no request lock) or gone (its
@@ -184,11 +185,11 @@ async fn committed_fingerprint(
     sqlx::query_as(
         "SELECT fingerprint, EXTRACT(EPOCH FROM created_at)::FLOAT8 FROM idempotency_tokens \
          WHERE account_id = $1 AND token = $2 \
-         AND created_at > NOW() - $3::interval",
+         AND created_at > NOW() - make_interval(secs => $3::integer)",
     )
     .bind(account_id)
     .bind(token)
-    .bind(TOKEN_WINDOW)
+    .bind(TOKEN_WINDOW_SECS)
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_error)
@@ -300,7 +301,7 @@ pub(super) async fn check_idempotency_token_passes(
             VALUES ($1, $2, $3)
             ON CONFLICT (account_id, token) DO UPDATE
                 SET fingerprint = $3, created_at = NOW()
-                WHERE idempotency_tokens.created_at <= NOW() - $4::interval
+                WHERE idempotency_tokens.created_at <= NOW() - make_interval(secs => $4::integer)
             RETURNING fingerprint, TRUE AS inserted,
                 EXTRACT(EPOCH FROM created_at)::FLOAT8 AS created_epoch
           )
@@ -310,14 +311,14 @@ pub(super) async fn check_idempotency_token_passes(
           FROM idempotency_tokens
           WHERE account_id = $1
             AND token = $2
-            AND created_at > NOW() - $4::interval
+            AND created_at > NOW() - make_interval(secs => $4::integer)
             AND NOT EXISTS (SELECT 1 FROM ins)
           LIMIT 1",
         )
         .bind(account_id)
         .bind(token)
         .bind(fingerprint)
-        .bind(TOKEN_WINDOW)
+        .bind(TOKEN_WINDOW_SECS)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db_error)?;
@@ -336,4 +337,20 @@ pub(super) async fn check_idempotency_token_passes(
     Err(StorageError::Transient(
         "the idempotency token row was neither inserted nor read".to_owned(),
     ))
+}
+
+/// Delete the token rows older than `max_age_seconds`; the number deleted.
+pub(super) async fn delete_expired_tokens(
+    pool: &sqlx::PgPool,
+    max_age_seconds: i64,
+) -> Result<u64, StorageError> {
+    // Cast i64 to integer for PG 15 compat; safe for realistic values (<68 years).
+    let result = sqlx::query(
+        "DELETE FROM idempotency_tokens WHERE created_at < NOW() - make_interval(secs => $1::integer)",
+    )
+    .bind(max_age_seconds)
+    .execute(pool)
+    .await
+    .map_err(|e| StorageError::Internal(e.to_string()))?;
+    Ok(result.rows_affected())
 }

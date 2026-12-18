@@ -378,17 +378,8 @@ impl PostgresEngine {
         &self,
         max_age_seconds: i64,
     ) -> Result<u64, StorageError> {
-        // Cast i64→integer for PG 15 compat; safe for realistic values (<68 years).
         // P54 Bug 1: idempotency_tokens lives in the data database.
-        let result = sqlx::query(
-            "DELETE FROM idempotency_tokens WHERE created_at < NOW() - make_interval(secs => $1::integer)",
-        )
-        .bind(max_age_seconds)
-        .execute(&self.data_pool)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-        Ok(result.rows_affected())
+        super::tx_token::delete_expired_tokens(&self.data_pool, max_age_seconds).await
     }
 }
 
