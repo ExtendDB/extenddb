@@ -31,7 +31,7 @@ fn input_error(e: serde_json::Error) -> DynamoDbError {
 /// out: the service reads it as a missing member, not as the wrong type, and
 /// a missing member, an enum value outside its set and a number out of range
 /// are reported after the checks that follow.
-fn is_type_fault(msg: &str) -> bool {
+pub(crate) fn is_type_fault(msg: &str) -> bool {
     msg.contains("invalid type: ") && !msg.contains("invalid type: null")
 }
 

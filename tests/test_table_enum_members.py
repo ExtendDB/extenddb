@@ -463,6 +463,8 @@ ROWS += [
      TABLE_CLASS),
     ("ct-table-class-stream", "CreateTable",
      {**PLAIN, "StreamSpecification": {}, "TableClass": "BOGUS"}, TABLE_CLASS),
+    ("ut-table-class-stream", "UpdateTable",
+     {"StreamSpecification": {}, "TableClass": "BOGUS"}, TABLE_CLASS),
     ("ct-table-class-no-key-schema", "CreateTable",
      {**{k: v for k, v in PLAIN.items() if k != "KeySchema"}, "TableClass": "BOGUS"},
      TABLE_CLASS),
@@ -478,6 +480,13 @@ ROWS += [
      {**PLAIN, "TableClass": "BOGUS", "SSESpecification": "x"}, SERIALIZATION),
     ("ut-sse-string-table-class", "UpdateTable",
      {"SSESpecification": "x", "TableClass": "BOGUS"}, SERIALIZATION),
+    # Beside a BillingMode fault too (measured 18 Nov 2026, and on UpdateTable
+    # 2 Dec 2026).
+    ("ct-billing-table-class-tags", "CreateTable",
+     {**PLAIN, "BillingMode": "BOGUS", "TableClass": "BOGUS", "Tags": "x"}, SERIALIZATION),
+    ("ut-billing-table-class-defs", "UpdateTable",
+     {"BillingMode": "BOGUS", "TableClass": "BOGUS", "AttributeDefinitions": "x"},
+     SERIALIZATION),
 ]
 
 

@@ -30,9 +30,22 @@ pub async fn handle_update_table(
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     // Per-member enum validation precedes everything else, including the table
-    // lookup, matching the measured service ordering. The service answers a
-    // TableClass outside its set ahead of the BillingMode fault.
-    let table_class = crate::nested_enums::table_class_fault(&body);
+    // lookup, matching the measured service ordering. A member of the wrong
+    // JSON type answers first, then the table name, as on CreateTable
+    // (measured 2026-12-02). Then a TableClass outside its set, ahead of the
+    // rest of the request: the BillingMode fault, a missing StreamEnabled,
+    // and a KeyType or AttributeType outside its set, which the typed read
+    // refuses (measured 2026-11-18, 2026-11-25 and 2026-12-18).
+    let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
+    let read = UpdateTableInput::deserialize(&body).map_err(crate::deserialize_error);
+    if let Some(fault) = crate::nested_enums::table_class_fault(&body)
+        && let Some(name) = body.get("TableName").and_then(Value::as_str)
+        && !matches!(&read, Err(DynamoDbError::SerializationException(m))
+            if crate::create_table::is_type_fault(m))
+    {
+        extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
+        return Err(fault);
+    }
     crate::validate_enum_fields(
         &body,
         &[
@@ -47,23 +60,9 @@ pub async fn handle_update_table(
                 clause: crate::EnumClause::Named("tableThroughputMode"),
             },
         ],
-    )
-    .map_err(|e| table_class.clone().unwrap_or(e))?;
+    )?;
 
     crate::require_stream_enabled_member(&body)?;
-    let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
-    let read = UpdateTableInput::deserialize(&body).map_err(crate::deserialize_error);
-    // The service checks the table name before it answers the table class
-    // fault, as on CreateTable (measured 2026-12-02). A member of the wrong
-    // JSON type answers first, and a KeyType or AttributeType outside its
-    // set, which the typed read refuses, after (measured 2026-12-18).
-    if let Some(fault) = table_class
-        && let Some(name) = body.get("TableName").and_then(Value::as_str)
-        && !matches!(read, Err(DynamoDbError::SerializationException(_)))
-    {
-        extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
-        return Err(fault);
-    }
     let mut input = read?;
     enum_faults.check()?;
     input.resolve_table_throughput_mode();

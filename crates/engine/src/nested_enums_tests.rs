@@ -819,6 +819,10 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             plain(class(json!({"StreamSpecification": {}}))),
             TABLE_CLASS,
         ),
+        (
+            update(class(json!({"StreamSpecification": {}}))),
+            TABLE_CLASS,
+        ),
         ((operation, keyless), TABLE_CLASS),
         ((operation, nameless), missing_name),
         (create(json!({"TableClass": "standard"})), TABLE_CLASS),
@@ -840,6 +844,12 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         None,
     ));
     rows.push((update(class(json!({"SSESpecification": "x"}))), None));
+    // Beside a BillingMode fault too (measured 2026-11-18, and on UpdateTable
+    // 2026-12-02).
+    let billing = || json!({"BillingMode": "BOGUS", "TableClass": "BOGUS"});
+    rows.push((plain(with(billing(), json!({"Tags": "x"}))), None));
+    let defs_x = json!({"AttributeDefinitions": "x"});
+    rows.push((update(with(billing(), defs_x)), None));
     rows
 }
 
