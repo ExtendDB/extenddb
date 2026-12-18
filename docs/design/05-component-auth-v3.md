@@ -484,8 +484,9 @@ The `[server].account_id` config key is used only when `provider = "none"`. When
 ## 14. Error Fidelity
 
 Auth-related DynamoDB errors:
-- `UnrecognizedClientException`: invalid access key or signature mismatch
+- `UnrecognizedClientException`: invalid access key or security token
 - `IncompleteSignatureException`: malformed Authorization header
+- `InvalidSignatureException`: signature or credential scope does not match the request
 - `MissingAuthenticationTokenException`: no Authorization header
 - `ExpiredTokenException`: expired session credentials
 - `AccessDeniedException`: policy evaluation denied the request
