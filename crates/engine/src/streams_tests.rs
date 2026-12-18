@@ -152,6 +152,7 @@ fn a_get_records_page_ends_with_the_record_that_brings_it_to_512_kib() {
             old_image: None,
             sequence_number: String::new(),
             size_bytes,
+            page_bytes: None,
             stream_view_type: StreamViewType::KeysOnly,
         },
         user_identity: None,

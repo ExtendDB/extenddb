@@ -55,6 +55,7 @@ pub use stream::{
     GetShardIteratorInput, GetShardIteratorOutput, ListStreamsInput, ListStreamsOutput,
     SequenceNumberRange, Shard, ShardIteratorType, StreamDescription, StreamEventName,
     StreamRecord, StreamRecordData, StreamStatus, StreamSummary, UserIdentity,
+    stream_record_page_bytes, stream_record_size_bytes,
 };
 pub use table::{
     BillingMode, BillingModeSummary, CreateGsiAction, CreateTableInput, CreateTableOutput,

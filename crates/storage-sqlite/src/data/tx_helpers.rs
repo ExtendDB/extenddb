@@ -13,7 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use extenddb_core::types::{
     AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, StreamViewType,
-    TableKeyInfo, item_size_bytes,
+    TableKeyInfo, stream_record_page_bytes, stream_record_size_bytes,
 };
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
@@ -209,7 +209,7 @@ pub(super) async fn write_stream_record_in_tx(
     .then(|| old_item.cloned())
     .flatten();
 
-    let size_bytes = i64::try_from(item_size_bytes(source)).unwrap_or(i64::MAX);
+    let size_bytes = stream_record_size_bytes(&keys, new_image.as_ref(), old_image.as_ref());
 
     // Hash the partition key to a shard.
     let pk_name = &key_info.key_schema[0].attribute_name;
@@ -265,6 +265,7 @@ pub(super) async fn write_stream_record_in_tx(
             old_image,
             sequence_number: seq.clone(),
             size_bytes,
+            page_bytes: stream_record_page_bytes(source),
             stream_view_type: capture.view_type,
         },
         user_identity: capture.user_identity.clone(),

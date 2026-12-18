@@ -711,6 +711,7 @@ pub async fn handle_get_records(
     let width = ctx.storage.sequence_number_width();
     for r in &mut records {
         r.dynamodb.sequence_number = reported_number(&r.dynamodb.sequence_number, width);
+        r.dynamodb.page_bytes = None;
     }
 
     let output = GetRecordsOutput {
@@ -748,7 +749,8 @@ const GET_RECORDS_RECORD_BYTES: i64 = 436;
 /// How many of `records` one `GetRecords` page holds once they reach the page
 /// total: the records up to and including the one that brings the total to
 /// [`GET_RECORDS_PAGE_BYTES`]. A record counts [`GET_RECORDS_RECORD_BYTES`]
-/// plus its stored `SizeBytes` (the size of the item its write left), and a
+/// plus its stored `PageBytes` (the size of the item its write left; `SizeBytes`
+/// for a record stored before `PageBytes` existed), and a
 /// REMOVE record counts [`GET_RECORDS_RECORD_BYTES`] alone. `None` while the
 /// records stay under the total. A page always holds its first record.
 ///
@@ -778,7 +780,7 @@ fn records_in_page(records: &[StreamRecord]) -> Option<usize> {
             let size = if r.event_name == StreamEventName::Remove {
                 0
             } else {
-                r.dynamodb.size_bytes
+                r.dynamodb.page_bytes.unwrap_or(r.dynamodb.size_bytes)
             };
             total = total
                 .saturating_add(size)
