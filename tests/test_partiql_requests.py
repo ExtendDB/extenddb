@@ -591,9 +591,12 @@ def test_an_empty_client_request_token_is_too_short(client, table):
 # doubles the table to 32, and the keys of one bucket keep the order the
 # request lists them in. In a table of 64 buckets, nine keys in one bucket
 # make it a tree, whose root comes first (measured 2026-12-17). The tree of
-# the seventh map orders hashes of both signs as signed numbers. In the last
-# map ten keys of one 32-bit hash make a tree, which orders them by
-# String.compareTo on UTF-16 units (measured 2026-12-18).
+# the seventh map orders hashes of both signs as signed numbers. In the
+# eighth map ten keys of one 32-bit hash make a tree, which orders them by
+# String.compareTo on UTF-16 units. The tree of the ninth map holds eight
+# keys of one hash and four keys of other hashes. In the last map 11 keys of
+# one bucket double a table of 16 buckets to 32 and 64, and the eleventh key
+# makes the tree (measured 2026-12-18).
 
 
 def _map(*names: str) -> dict:
@@ -631,10 +634,16 @@ def _names(text: str) -> tuple:
              "n\U0010fc00BB\ue000\u5fe1Aa,n\ue000\u5fe1BB\U0010fc00BB,n\ue000\u5fe1Aa\ue000\u5fe1BB,"
              "n\U0010fc00Aa\ue000\u5fe1Aa,n\ue000\u5fe1Aa\U0010fc00Aa,n\U0010fc00Aa\U0010fc00BB,"
              "n\U0010fc00Aa\U0010fc00Aa,n\ue000\u5fe1Aa\U0010fc00BB,tol,ald,alf,xmq,xqw,zgo,ymv,mzr,tcs,irt,yhe,"
-             "zdc,jyk,hfz,tjt"))],
+             "zdc,jyk,hfz,tjt")),
+     (_names("gwn,irqr,zrxksp,biekem,ff,gnBBAaBB,jbm,zyur,hh,gnAaAaAa,yuojv,qgz,gnAaBBAa,fylzwq,dub,ybcc,gnBBAaAa,"
+             "gnBBBBAa,lird,thu,gnBBBBBB,hyf,gnAaBBBB,gnAaAaBB,tukkj"),
+      _names("gnBBAaBB,ff,hh,gnAaAaAa,gnAaAaBB,yuojv,gnAaBBAa,gnBBAaAa,gnAaBBBB,gnBBBBAa,gnBBBBBB,thu,fylzwq,ybcc,"
+             "lird,zrxksp,zyur,qgz,biekem,dub,tukkj,jbm,hyf,irqr,gwn")),
+     (_names("acf,agj,akn,aor,asv,awz,bac,beg,bik,bmo,bqs"), _names("aor,acf,agj,akn,asv,awz,bac,beg,bik,bmo,bqs"))],
     ids=["three keys", "four keys", "three keys in four buckets", "six keys in eight buckets",
          "nine keys in one bucket of sixteen", "nine keys in a tree",
-         "ten keys in a tree with hashes of both signs", "ten keys of one hash in a tree"],
+         "ten keys in a tree with hashes of both signs", "ten keys of one hash in a tree",
+         "eight keys of one hash and four others in a tree", "eleven keys in a tree after two doublings"],
 )
 def test_a_batch_past_its_limit_echoes_a_map_in_the_service_order(client, table, sent, printed):
     plain = _select(table)
