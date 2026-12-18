@@ -3,12 +3,9 @@
 
 //! Data table operations for Cassandra.
 
+use crate::cassandra_util::CassandraSession;
 use crate::cassandra_util::PolicySession as _;
 use crate::cassandra_util::Stmt;
-use cdrs_tokio::cluster::TcpConnectionManager;
-use cdrs_tokio::cluster::session::Session;
-use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
-use cdrs_tokio::transport::TransportTcp;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::Item;
 use extenddb_storage::error::StorageError;
@@ -20,9 +17,11 @@ mod data_engine;
 pub mod ddl;
 mod delete_item;
 pub mod index;
+mod marked_rows;
 mod put_get_item;
 mod query;
 mod query_helpers;
+mod rows;
 mod scan;
 mod sk_range;
 mod transact_stream;
@@ -51,12 +50,6 @@ pub(crate) fn resolve_expr_to_av(
     }
 }
 
-type CassandraSession = Session<
-    TransportTcp,
-    TcpConnectionManager,
-    RoundRobinLoadBalancingStrategy<TransportTcp, TcpConnectionManager>,
->;
-
 /// Deserialize an `item_data` text value into an `Item`.
 pub(crate) fn json_to_item(text: String) -> Result<Item, StorageError> {
     serde_json::from_str(&text).map_err(|e| StorageError::Internal(e.to_string()))
@@ -70,12 +63,17 @@ pub(crate) fn json_to_item(text: String) -> Result<Item, StorageError> {
 /// `unscaled` value (a varint), representing `unscaled * 10^(-scale)`.
 /// `BigDecimal::as_bigint_and_exponent()` yields exactly that pair (the exponent
 /// is the scale), so the mapping is lossless for arbitrary precision.
+///
+/// bigdecimal's `BigInt` is num-bigint 0.4 and the driver's is num-bigint 0.5,
+/// so this function converts the unscaled value through its two's-complement
+/// bytes.
 pub(crate) fn bigdecimal_to_cql_decimal(
     n: &bigdecimal::BigDecimal,
 ) -> cdrs_tokio::types::decimal::Decimal {
     let (unscaled, scale) = n.as_bigint_and_exponent();
     #[allow(clippy::cast_possible_truncation)]
     let scale_i32 = scale as i32;
+    let unscaled = num_bigint::BigInt::from_signed_bytes_be(&unscaled.to_signed_bytes_be());
     cdrs_tokio::types::decimal::Decimal::new(unscaled, scale_i32)
 }
 
@@ -97,10 +95,12 @@ async fn run(
     kind: Stmt,
     values: cdrs_tokio::query::QueryValues,
 ) -> Result<cdrs_tokio::frame::Envelope, StorageError> {
+    use crate::cassandra_util::FromDbError as _;
+
     session
         .run(kind, query, values)
         .await
-        .map_err(|e| StorageError::Internal(format!("Query failed: {e}")))
+        .map_err(|e| StorageError::from_driver(format!("Query failed: {e}"), kind, &e))
 }
 
 /// Execute a statement of `kind` with `(pk, sk)` bound parameters.
@@ -135,26 +135,6 @@ pub(crate) async fn query_with_pk_sk_txnid(
         query,
         Stmt::Lwt,
         cdrs_tokio::query_values!(pk, sk_to_value(sk), txn_id),
-    )
-    .await
-}
-
-/// Execute an LWT with `(txn_id_bytes, txn_timestamp, pk, sk)` bound parameters.
-///
-/// Used for: prepare UPDATE existing item.
-pub(crate) async fn query_with_txnid_ts_pk_sk(
-    session: &CassandraSession,
-    query: &str,
-    txn_id: cdrs_tokio::types::value::Bytes,
-    txn_timestamp: i64,
-    pk: &str,
-    sk: &SortKeyValue,
-) -> Result<cdrs_tokio::frame::Envelope, StorageError> {
-    run(
-        session,
-        query,
-        Stmt::Lwt,
-        cdrs_tokio::query_values!(txn_id, txn_timestamp, pk, sk_to_value(sk)),
     )
     .await
 }
@@ -242,4 +222,72 @@ pub(crate) async fn select_by_pk_at(
         .unwrap_or_default();
 
     Ok(rows.into_iter().next())
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::bigdecimal_to_cql_decimal;
+
+    /// Each row: the DynamoDB number text, the unscaled value the Cassandra
+    /// `decimal` must carry (its sign included) and the scale. The rows cover
+    /// the sign, zero, the 38 significant digits DynamoDB allows and both ends
+    /// of its exponent range (1E-130 to 9.9999999999999999999999999999999999999E+125).
+    const CASES: &[(&str, &str, i32)] = &[
+        ("0", "0", 0),
+        ("1", "1", 0),
+        ("-1", "-1", 0),
+        ("-42.5", "-425", 1),
+        ("123.456", "123456", 3),
+        ("-0.0000000001", "-1", 10),
+        (
+            "99999999999999999999999999999999999999",
+            "99999999999999999999999999999999999999",
+            0,
+        ),
+        (
+            "-99999999999999999999999999999999999999",
+            "-99999999999999999999999999999999999999",
+            0,
+        ),
+        ("1E-130", "1", 130),
+        ("-1E-130", "-1", 130),
+        (
+            "9.9999999999999999999999999999999999999E+125",
+            "99999999999999999999999999999999999999",
+            -88,
+        ),
+        (
+            "-9.9999999999999999999999999999999999999E+125",
+            "-99999999999999999999999999999999999999",
+            -88,
+        ),
+        // -128 and -32768 have the top bit set in their first byte, so an
+        // unsigned read of the bytes would give 128 and 32768. 128 needs a
+        // leading zero byte.
+        ("-128", "-128", 0),
+        ("128", "128", 0),
+        ("-32768", "-32768", 0),
+    ];
+
+    #[test]
+    fn bigdecimal_to_cql_decimal_keeps_sign_digits_and_scale() {
+        for (text, unscaled, scale) in CASES {
+            let n: bigdecimal::BigDecimal = text.parse().expect(text);
+            let d = bigdecimal_to_cql_decimal(&n);
+            assert_eq!(
+                d.unscaled.to_string(),
+                *unscaled,
+                "unscaled value of {text}"
+            );
+            assert_eq!(d.scale, *scale, "scale of {text}");
+            // The wire bytes are the two's-complement form of the unscaled
+            // value, which bigdecimal and the driver must agree on.
+            let (u, _) = n.as_bigint_and_exponent();
+            assert_eq!(
+                d.unscaled.to_signed_bytes_be(),
+                u.to_signed_bytes_be(),
+                "bytes of {text}"
+            );
+        }
+    }
 }

@@ -68,11 +68,12 @@ pub(super) async fn run(
         Statement::Insert(insert) => run_insert(ctx, insert, req, gate).await,
         Statement::Update(update) => run_update(ctx, update, req, gate).await,
         Statement::Delete(delete) => run_delete(ctx, delete, req, gate).await,
-        Statement::Exists(_) => Err(exists_outside_transaction()),
-        // SELECT is dispatched to the read executor by the caller; reaching
-        // here is a routing bug, not a client error.
-        Statement::Select(_) => Err(DynamoDbError::InternalServerError(
-            "SELECT routed to the write executor".to_owned(),
+        // SELECT is dispatched to the read executor by the caller, and the
+        // parse refuses EXISTS outside a transaction (see
+        // `parse_for_execute_statement`); reaching here is a routing bug,
+        // not a client error.
+        Statement::Select(_) | Statement::Exists(_) => Err(DynamoDbError::InternalServerError(
+            "SELECT or EXISTS routed to the write executor".to_owned(),
         )),
     }
 }
@@ -99,20 +100,10 @@ pub(super) async fn check_translation(
             }
             build_delete_parts(ctx, delete, params).await.map(drop)
         }
-        Statement::Exists(_) => Err(exists_outside_transaction()),
-        Statement::Select(_) => Err(DynamoDbError::InternalServerError(
-            "SELECT routed to the write executor".to_owned(),
+        Statement::Select(_) | Statement::Exists(_) => Err(DynamoDbError::InternalServerError(
+            "SELECT or EXISTS routed to the write executor".to_owned(),
         )),
     }
-}
-
-/// `EXISTS(SELECT ...)` is a condition check for an `ExecuteTransaction`
-/// member. `ExecuteStatement` refuses it, and a `BatchExecuteStatement`
-/// member reports it as its error (measured 2026-11-02).
-pub(super) fn exists_outside_transaction() -> DynamoDbError {
-    DynamoDbError::ValidationException(
-        "EXISTS can only be used in ExecuteTransaction write requests.".to_owned(),
-    )
 }
 
 // --- response shaping -----------------------------------------------------
@@ -241,6 +232,76 @@ fn wire_key(
         );
     }
     Ok(key)
+}
+
+/// The member that the `ClientRequestToken` of an `ExecuteTransaction` write
+/// is compared by: `member`, the `TransactWriteItems` member that `stmt` runs
+/// as, with the condition the service compares the statement by in place of
+/// the one it runs. The service compares the `WHERE` without its key
+/// equalities and as written (see `ExprBuilder::compared`): an `UPDATE` as
+/// `attribute_exists` of the partition key `AND` that, a `DELETE` and an
+/// `EXISTS` as that alone (measured 2026-12-17). An `INSERT` is compared by
+/// the member it runs as. The evaluator keeps its own member, whose condition
+/// is written for the evaluator (see `expr_bridge::condition_text`).
+///
+/// # Errors
+///
+/// The errors the member's own translation gives, which it passed.
+pub(super) async fn compared_member(
+    ctx: &OperationContext,
+    stmt: &Statement,
+    params: &[AttributeValue],
+    mut member: Value,
+) -> Result<Value, DynamoDbError> {
+    let (table, where_clause, action) = match stmt {
+        Statement::Update(update) => (&update.table, update.where_clause.as_ref(), "Update"),
+        Statement::Delete(delete) => (&delete.table, Some(&delete.where_clause), "Delete"),
+        Statement::Exists(select) => (
+            &select.from.table,
+            select.where_clause.as_ref(),
+            "ConditionCheck",
+        ),
+        Statement::Insert(_) | Statement::Select(_) => return Ok(member),
+    };
+    let (Some(where_clause), Some(Value::Object(op))) = (where_clause, member.get_mut(action))
+    else {
+        return Ok(member);
+    };
+    let key_info = ctx
+        .table_key_info(table)
+        .await
+        .map_err(crate::create_table::storage_err_to_dynamo)?;
+    let (pk_name, sk_name) = key_names(&key_info)?;
+    let residual = match common::where_key(where_clause, pk_name, sk_name, params) {
+        common::WhereKey::Pinned { residual, .. } => Some(residual),
+        _ => None,
+    };
+    let map = |op: &Map<String, Value>, key| op.get(key).and_then(Value::as_object).cloned();
+    let mut names = map(op, "ExpressionAttributeNames").unwrap_or_default();
+    let mut values = map(op, "ExpressionAttributeValues").unwrap_or_default();
+    let mut builder = ExprBuilder::following(&names, &values);
+    let compared = builder.compared(where_clause, residual.as_deref(), params)?;
+    let condition = if action == "Update" {
+        let exists = format!("attribute_exists({})", builder.name(pk_name));
+        Some(match compared {
+            Some(further) => format!("({exists} AND {further})"),
+            None => exists,
+        })
+    } else {
+        compared
+    };
+    match condition {
+        Some(condition) => op.insert("ConditionExpression".to_owned(), Value::String(condition)),
+        None => op.remove("ConditionExpression"),
+    };
+    names.extend(builder.names);
+    values.extend(builder.values);
+    op.insert("ExpressionAttributeNames".to_owned(), Value::Object(names));
+    op.insert(
+        "ExpressionAttributeValues".to_owned(),
+        Value::Object(values),
+    );
+    Ok(member)
 }
 
 /// Build a condition expression from residual WHERE terms, or `None` when there

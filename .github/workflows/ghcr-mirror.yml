@@ -12,8 +12,8 @@
 # Why this exists at all: GHCR's only acceptable credential is the
 # workflow-scoped GITHUB_TOKEN, which exists only inside an Actions run, so
 # the GHCR copy cannot be a manual push (and a PAT is not an option). Every
-# run is human-gated by the protected `ghcr` environment: reviewer approval,
-# main-only, no stored secrets.
+# run is human-gated by the approval job (release-approval, prevent self-review)
+# and runs in the `ghcr` environment: main-only, no stored secrets.
 #
 # The digest input is the contract with the manual verification that precedes
 # this job: the operator supplies the digest they verified, and this job
@@ -67,10 +67,31 @@ env:
   DST_REPO: ghcr.io/extenddb/${{ inputs.image }}
 
 jobs:
+  # One approval for every run: a required reviewer of release-approval,
+  # other than the person who started it (packaging/README.md,
+  # "Approvals"). Every run is dispatched by a person.
+  approval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release-approval
+    permissions:
+      contents: read  # the approval action
+      actions: read   # the run's approvals
+    steps:
+      - name: Check out the approval action
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/actions/second-person-approval
+          persist-credentials: false
+
+      - name: A second person approved this run
+        uses: ./.github/actions/second-person-approval
+
   mirror:
+    needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: ghcr          # required reviewers, prevent self-review, main only
+    environment: ghcr          # main only; the approval job gates a person's run
     # The workflow-level permissions block pins GITHUB_TOKEN read-only; this
     # job is the only thing that pushes, so it alone gets packages: write.
     permissions:

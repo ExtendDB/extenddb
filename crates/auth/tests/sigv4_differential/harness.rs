@@ -448,7 +448,7 @@ pub fn server_canonical_request(wire: &Wire) -> String {
     let value = wire
         .value("authorization")
         .expect("an authorization header");
-    let parsed = parse::parse_authorization(value).expect("the server parses the header");
+    let parsed = parse::parse_authorization(value, false).expect("the server parses the header");
     canonical::canonical_request(
         "POST",
         "/",
