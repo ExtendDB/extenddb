@@ -70,6 +70,7 @@ pub mod update_window_conformance;
 pub mod vector_catalog;
 pub mod vector_filter;
 pub mod vector_lifecycle;
+pub mod vector_score;
 
 pub use backend::{Backend, BackendAlreadySet, backend_name, set_backend, try_backend};
 pub use backup_catalog::{

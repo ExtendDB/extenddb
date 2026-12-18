@@ -30,6 +30,17 @@ pub async fn handle_put_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    handle_put_item_with(body, ctx, true).await
+}
+
+/// [`handle_put_item`], applying the exact vector decimal bound
+/// `[-3.4028235E38, 3.4028235E38]` when `strict_vector_bound` is set (classic
+/// `PutItem`), or the finite `f32` rule when unset (PartiQL `INSERT`).
+pub(crate) async fn handle_put_item_with(
+    body: Value,
+    ctx: &OperationContext,
+    strict_vector_bound: bool,
+) -> Result<DispatchResult, DynamoDbError> {
     // Validate table name from raw body first (takes priority over enum errors)
     if let Some(table_name) = body.get("TableName").and_then(|v| v.as_str()) {
         extenddb_core::validation::table_name_length::validate_item_table_name(
@@ -66,7 +77,7 @@ pub async fn handle_put_item(
             },
             crate::EnumField {
                 json_name: "ReturnItemCollectionMetrics",
-                valid: &["SIZE", "NONE"],
+                valid: crate::COLLECTION_METRICS_VALUES,
                 clause: crate::EnumClause::Named("returnItemCollectionMetrics"),
             },
         ],
@@ -123,9 +134,6 @@ pub async fn handle_put_item(
     // and 2026-12-14). A value of 32 wrappers is checked after a condition
     // path into a key attribute, below.
     extenddb_core::validation::number::operations::put_item_values(&input)?;
-    // A legacy Expected value's number is read ahead of the condition
-    // (measured 2026-11-11).
-    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
     // Values over the size limit come next, with or without a condition
     // (measured 2026-12-13).
     extenddb_core::expression::check_expression_values_size(
@@ -239,11 +247,19 @@ pub async fn handle_put_item(
             .flat_map(std::collections::HashMap::values),
     )?;
 
-    extenddb_core::validation::validate_vector_write(
-        &input.item,
-        &key_info.vector_indexes,
-        &key_info.attribute_definitions,
-    )?;
+    if strict_vector_bound {
+        extenddb_core::validation::validate_vector_write_strict(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    } else {
+        extenddb_core::validation::validate_vector_write(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    }
 
     let return_old = input.return_values == ReturnValues::AllOld;
     let capacity_requested =

@@ -2,16 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """UpdateTable refuses a VectorIndexUpdates element with no action, a vector
-index Create whose KEYS_ONLY projection lists NonKeyAttributes, and a request
+index Create whose KEYS_ONLY projection lists NonKeyAttributes, a request
 that creates or deletes a global secondary index beside a vector index Create
-or Delete. The table keeps its indexes.
+or Delete, and an index Create of a name that an index of the table has. The
+table keeps its indexes.
 
 Measured in us-east-1 on 2026-12-17, each request twice with the same answer
 both times, on a PAY_PER_REQUEST table keyed on pk, with tenant defined, the
 GSI by-tenant on tenant and the vector index idx-drop on embedding.
 DescribeTable was the same before and after each request. The rows with an
 element with no action were measured on 2026-11-13 to 2026-11-20 and on
-2026-12-17 the same way, and they run on ExtendDB only. The other rows hold
+2026-12-17 the same way, and they run on ExtendDB only. The rows of an index
+Create of a name that the table has were measured the same way on
+2026-12-18. The other rows hold
 the order of these rules. A switch to PROVISIONED beside a vector index action
 comes after the billing mode rule and the index rules. The element, attribute
 definition and projection rules come after it, element by element, and before
@@ -118,6 +121,7 @@ ONE_UPDATE_PER_INDEX = (
     "ValidationException",
     f"{INVALID}Only one vector index update per index is allowed simultaneously. Index: vix",
 )
+INDEX_EXISTS = ("ValidationException", "Attempting to create an index which already exists")
 # {table} is the name the row is sent to.
 TABLE_NOT_FOUND = (
     "ResourceNotFoundException",
@@ -451,6 +455,18 @@ ROWS = {
             "StreamSpecification": {"StreamEnabled": False},
         },
         INDEX_WITH_STREAM_CHANGE,
+    ),
+    "a-vector-create-of-a-vector-index-name": (
+        {"VectorIndexUpdates": [vector_create("idx-drop")]},
+        INDEX_EXISTS,
+    ),
+    "a-vector-create-of-a-gsi-name": (
+        {"VectorIndexUpdates": [vector_create("by-tenant")]},
+        INDEX_EXISTS,
+    ),
+    "a-gsi-create-of-a-vector-index-name": (
+        {"AttributeDefinitions": TITLE, "GlobalSecondaryIndexUpdates": [gsi_create("idx-drop")]},
+        INDEX_EXISTS,
     ),
     # Last: before this change, ExtendDB applied this request and enabled the stream.
     "a-vector-create-beside-a-stream-enable": (
