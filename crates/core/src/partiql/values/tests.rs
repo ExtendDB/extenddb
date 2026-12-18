@@ -10,6 +10,14 @@ fn written(sql: &str) -> Result<(), String> {
     check_written_values(&parse(sql).expect("the statement parses"), sql)
 }
 
+/// The answer of the parse and then of the walk of the written values: a set
+/// written with a member's text twice is refused by the parse, one that
+/// repeats only a value by the walk.
+fn parsed_then_written(sql: &str) -> Result<(), String> {
+    let stmt = parse(sql).map_err(|e| e.message)?;
+    check_written_values(&stmt, sql)
+}
+
 fn condition_values(sql: &str) -> Result<(), String> {
     check_condition_values_in(&parse(sql).expect("the statement parses"), sql)
 }
@@ -494,7 +502,7 @@ fn a_set_with_a_member_written_twice_is_refused_at_its_path() {
         ),
     ] {
         assert_eq!(
-            written(sql),
+            parsed_then_written(sql),
             Err(format!(
                 "One or more parameter values were invalid: Input collection [{list}] \
                  contains duplicates! under {path}"
@@ -507,7 +515,7 @@ fn a_set_with_a_member_written_twice_is_refused_at_its_path() {
         "UPDATE \"t\" SET ss = set_add(ss, <<'a', 'a'>>) WHERE pk = 'p'",
     ] {
         assert_eq!(
-            written(sql),
+            parsed_then_written(sql),
             Err(
                 "One or more parameter values were invalid: Input collection [a, a] \
                  contains duplicates."
@@ -548,7 +556,7 @@ fn a_set_written_with_a_member_twice_is_met_in_the_order_written() {
             "root",
         ),
     ] {
-        assert_eq!(written(sql), refused("1.0, 1", path), "{sql}");
+        assert_eq!(parsed_then_written(sql), refused("1.0, 1", path), "{sql}");
     }
     let sql = format!(
         "UPDATE \"tbl\" SET a = 1 WHERE {key} AND m = {{'k': <<1.0, 1>>, 'j': <<1, 1.0>>}}"
@@ -558,16 +566,55 @@ fn a_set_written_with_a_member_twice_is_met_in_the_order_written() {
         "UPDATE \"tbl\" SET a = <<5, 5>> WHERE {key} AND m = {{'z': <<1.0, 1>>, 'a': <<2, 2>>}}"
     );
     assert_eq!(
-        condition_values(&sql).and_then(|()| written(&sql)),
+        condition_values(&sql).and_then(|()| parsed_then_written(&sql)),
         refused("1.0, 1", "root.z"),
         "{sql}"
     );
     let sql = "UPDATE \"tbl\" SET v = {'z': <<'x', 'x'>>, 'a': <<'y', 'y'>>} WHERE pk = 'h'";
     assert_eq!(
-        written(sql),
+        parsed_then_written(sql),
         Err(
             "One or more parameter values were invalid: Input collection [x, x] \
              contains duplicates."
+                .to_owned()
+        )
+    );
+}
+
+/// Two maps at one path with the same names are each read in their own
+/// written order (measured 2026-12-17).
+#[test]
+fn two_maps_with_the_same_names_at_one_path_are_each_met_in_their_written_order() {
+    let refused = |list: &str, path: &str| {
+        Err(format!(
+            "One or more parameter values were invalid: Input collection [{list}] \
+             contains duplicates! under {path}"
+        ))
+    };
+    let key = "pk = 'h' AND sk = 's'";
+    let maps = "{'z': 1, 'a': 2}, w = {'a': <<3, 3.0>>, 'z': <<4, 4.0>>}";
+    let sql = format!("UPDATE \"tbl\" SET v = {maps} WHERE {key}");
+    assert_eq!(written(&sql), refused("3, 3.0", "root.a"), "{sql}");
+    let sql = format!(
+        "UPDATE \"tbl\" SET a = 1 WHERE {key} AND m = {{'z': 1, 'a': 2}} \
+         AND n = {{'a': <<3, 3.0>>, 'z': <<4, 4.0>>}}"
+    );
+    assert_eq!(condition_values(&sql), refused("3, 3.0", "root.a"), "{sql}");
+    let sql = "INSERT INTO \"tbl\" VALUE {'pk': 'a', 'v': {'z': 1, 'a': 2}, \
+               'w': {'a': <<3, 3.0>>, 'z': <<4, 4.0>>}}";
+    assert_eq!(written(sql), refused("3, 3.0", "root.a"), "{sql}");
+}
+
+/// A set without a repeat is not refused for a repeating set at another
+/// path that has the same members (measured 2026-12-17).
+#[test]
+fn a_set_is_refused_for_its_own_repeat_not_for_one_at_another_path() {
+    let sql = "UPDATE \"tbl\" SET v = {'a': <<1, 2>>, 'b': <<1, 1.0, 2>>} WHERE pk = 'h'";
+    assert_eq!(
+        written(sql),
+        Err(
+            "One or more parameter values were invalid: Input collection [1, 1.0, 2] \
+             contains duplicates! under root.b"
                 .to_owned()
         )
     );

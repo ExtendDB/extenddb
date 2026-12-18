@@ -755,6 +755,50 @@ mod tests {
     }
 
     #[test]
+    fn a_set_written_with_a_member_twice_before_a_set_call_is_refused_first() {
+        // (measured 2026-12-17 through the three operations)
+        for (sql, expected) in [
+            (
+                "UPDATE \"tbl\" SET y = <<1, 1>>, x = set_add(z, <<'a'>>) WHERE pk = 'p'",
+                "One or more parameter values were invalid: Input collection [1, 1] \
+                 contains duplicates! under root",
+            ),
+            (
+                "UPDATE \"tbl\" SET y = <<'b', 'b'>>, x = set_add(z, <<'a'>>) WHERE pk = 'p'",
+                "One or more parameter values were invalid: Input collection [b, b] \
+                 contains duplicates.",
+            ),
+            (
+                "UPDATE \"tbl\" SET y = <<1, 1>>, x = set_delete(z, <<'a'>>) WHERE pk = 'p'",
+                "One or more parameter values were invalid: Input collection [1, 1] \
+                 contains duplicates! under root",
+            ),
+            (
+                "UPDATE \"tbl\" SET y = {'k': <<2, 2>>}, x = set_add(z, <<'a'>>) WHERE pk = 'p'",
+                "One or more parameter values were invalid: Input collection [2, 2] \
+                 contains duplicates! under root.k",
+            ),
+        ] {
+            assert_eq!(
+                parse(sql)
+                    .map_err(|e| e.message)
+                    .and_then(|s| check_statement(&s, &[], sql)),
+                Err(expected.to_owned()),
+                "{sql}"
+            );
+        }
+        // A set written after the call keeps the call's refusal.
+        let sql = "UPDATE \"tbl\" SET x = set_add(z, <<'a'>>), y = <<1, 1>> WHERE pk = 'p'";
+        assert_eq!(
+            checked(sql, &[]),
+            Err(
+                "The first argument to SET_ADD must equal the assignment value at 1:22:7"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
     fn statement_checks_run_overlapping_update_paths_last() {
         assert_eq!(
             checked("UPDATE \"tbl\" SET q = 1, q = 2 WHERE pk = 'a'", &[]),

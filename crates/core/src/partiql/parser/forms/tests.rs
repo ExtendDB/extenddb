@@ -162,6 +162,41 @@ fn a_call_after_one_whose_first_argument_is_not_its_target_is_not_checked() {
     }
 }
 
+/// A set written with a member twice ahead of the call is refused first
+/// (measured 2026-12-17: the set_add and set_delete texts answer the
+/// duplicate texts of the service on all three operations).
+#[test]
+fn a_set_written_with_a_member_twice_before_the_call_is_refused_first() {
+    for (sql, refusal) in [
+        (
+            "y = <<1, 1>>, x = set_add(z, <<'a'>>)",
+            "One or more parameter values were invalid: Input collection [1, 1] \
+             contains duplicates! under root",
+        ),
+        (
+            "y = <<'b', 'b'>>, x = set_add(z, <<'a'>>)",
+            "One or more parameter values were invalid: Input collection [b, b] \
+             contains duplicates.",
+        ),
+        (
+            "y = <<1, 1>>, x = set_delete(z, <<'a'>>)",
+            "One or more parameter values were invalid: Input collection [1, 1] \
+             contains duplicates! under root",
+        ),
+        (
+            "y = {'k': <<2, 2>>}, x = set_add(z, <<'a'>>)",
+            "One or more parameter values were invalid: Input collection [2, 2] \
+             contains duplicates! under root.k",
+        ),
+    ] {
+        assert_eq!(
+            err(&format!("{SET_AT}{sql} WHERE pk = 'p'")),
+            refusal,
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn a_refusal_that_stops_the_parse_after_the_call_comes_after_it() {
     const SET_ADD: &str = "The first argument to SET_ADD must equal the assignment value at 1:20:7";

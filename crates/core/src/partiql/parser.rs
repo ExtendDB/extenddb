@@ -262,6 +262,7 @@ fn parse_attempt_into(
         brackets: Brackets::Refused,
         bracket_groups: None,
         shapes: Vec::new(),
+        walk_refusal_read: [false; 4],
     };
     p.refuse_exists = refuse_exists && p.at_exists_statement();
 
@@ -365,6 +366,9 @@ struct Parser {
     bracket_groups: Option<usize>,
     /// The maps and sets read so far, as written (see [`Shape`]).
     shapes: Vec<Shape>,
+    /// Per part of the statement, whether an empty bag, or a set that repeats
+    /// only a value, has been read in it (see `Parser::walk_refusal_first`).
+    walk_refusal_read: [bool; 4],
 }
 
 impl Parser {

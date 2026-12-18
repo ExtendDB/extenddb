@@ -87,23 +87,30 @@ def test_a_number_set_refusal_lists_the_members_in_the_order_written(
     assert _message(dynamodb_client, statement) == duplicates(members, path)
 
 
-def _message_by(client, operation, statement):
+def _message_by(client, operation, statement, parameters=None):
     """The refusal text `operation` answers for `statement`, without the
     prefix ExecuteTransaction puts ahead of it."""
+    member = {"Statement": statement}
+    if parameters:
+        member["Parameters"] = parameters
     if operation == "BatchExecuteStatement":
-        response = client.batch_execute_statement(Statements=[{"Statement": statement}])
+        response = client.batch_execute_statement(Statements=[member])
         err = response["Responses"][0]["Error"]
         assert err["Code"] == "ValidationError", err
         return err["Message"]
     if operation == "ExecuteTransaction":
         with pytest.raises(ClientError) as e:
-            client.execute_transaction(TransactStatements=[{"Statement": statement}])
+            client.execute_transaction(TransactStatements=[member])
         err = e.value.response["Error"]
         assert err["Code"] == "ValidationException", err
         prefix = "Validation failed in TransactStatements[0]: "
         assert err["Message"].startswith(prefix), err["Message"]
         return err["Message"][len(prefix) :]
-    return _message(client, statement)
+    with pytest.raises(ClientError) as e:
+        client.execute_statement(**member)
+    err = e.value.response["Error"]
+    assert err["Code"] == "ValidationException", err["Message"]
+    return err["Message"]
 
 
 KEY = "pk = 'h' AND sk = 's'"
@@ -146,3 +153,86 @@ def test_a_set_of_distinct_numbers_is_not_refused(dynamodb_client, ctable):
         TableName=ctable, Key={"pk": {"S": "fix886-ok"}, "sk": {"S": "s"}}, ConsistentRead=True
     )["Item"]
     assert sorted(item["v"]["NS"], key=float) == ["1", "1.5", "10"]
+
+
+STRINGS_BB = f"{PREFIX}b, b] contains duplicates."
+N, S = {"N": "1"}, {"S": "q"}
+
+# A set written with a member twice is refused in its written place: ahead of
+# what is written after it, behind what is written before it, and a map or a
+# set is met in the order written (measured on the service 2026-12-17 through
+# the three operations, each statement twice). (statement, parameters, text)
+WRITTEN_PLACE = [
+    # ahead of a parameter, an empty path component, a path component the
+    # condition refuses and a group the parser cannot read
+    (f"UPDATE \"{{t}}\" SET v = <<1, 1>>, w = <<1, ?>> WHERE {KEY}", [N], duplicates("1, 1")),
+    (
+        "INSERT INTO \"{t}\" VALUE {{'pk': 'n2', 'sk': 's', 'v': <<'x', 'x'>>, 'w': <<'y', ?>>}}",
+        [S],
+        f"{PREFIX}x, x] contains duplicates.",
+    ),
+    (f"UPDATE \"{{t}}\" SET v = <<1, 1>>, a.\"\" = 1 WHERE {KEY}", None, duplicates("1, 1")),
+    (f"UPDATE \"{{t}}\" SET v = <<2, 2>>, w = a.b.c[*] WHERE {KEY}", None, duplicates("2, 2")),
+    (
+        f"UPDATE \"{{t}}\" SET v = <<2, 2>>, w = (x IS MISSING) WHERE {KEY}",
+        None,
+        duplicates("2, 2"),
+    ),
+    # ahead of a SET_ADD or SET_DELETE call written after it
+    (
+        f"UPDATE \"{{t}}\" SET y = <<1, 1>>, x = set_add(z, <<'a'>>) WHERE {KEY}",
+        None,
+        duplicates("1, 1"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET y = <<'b', 'b'>>, x = set_add(z, <<'a'>>) WHERE {KEY}",
+        None,
+        STRINGS_BB,
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET y = <<1, 1>>, x = set_delete(z, <<'a'>>) WHERE {KEY}",
+        None,
+        duplicates("1, 1"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET y = {{{{'k': <<2, 2>>}}}}, x = set_add(z, <<'a'>>) WHERE {KEY}",
+        None,
+        duplicates("2, 2", "root.k"),
+    ),
+    # two maps of one clause with the same names, each in its written order
+    (
+        f"UPDATE \"{{t}}\" SET v = {{{{'z': 1, 'a': 2}}}}, "
+        f"w = {{{{'a': <<3, 3.0>>, 'z': <<4, 4.0>>}}}} WHERE {KEY}",
+        None,
+        duplicates("3, 3.0", "root.a"),
+    ),
+    (
+        f"UPDATE \"{{t}}\" SET a = 1 WHERE {KEY} AND m = {{{{'z': 1, 'a': 2}}}} "
+        "AND n = {{'a': <<3, 3.0>>, 'z': <<4, 4.0>>}}",
+        None,
+        duplicates("3, 3.0", "root.a"),
+    ),
+    (
+        "INSERT INTO \"{t}\" VALUE {{'pk': 'n3', 'sk': 's', 'v': {{'z': 1, 'a': 2}}, "
+        "'w': {{'a': <<3, 3.0>>, 'z': <<4, 4.0>>}}}}",
+        None,
+        duplicates("3, 3.0", "root.a"),
+    ),
+    # a set is refused for its own repeat, not for one at another path
+    (
+        f"UPDATE \"{{t}}\" SET v = {{{{'a': <<1, 2>>, 'b': <<1, 1, 2>>}}}} WHERE {KEY}",
+        None,
+        duplicates("1, 1, 2", "root.b"),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "operation", ["ExecuteStatement", "BatchExecuteStatement", "ExecuteTransaction"]
+)
+@pytest.mark.parametrize("template, parameters, message", WRITTEN_PLACE)
+def test_a_set_written_with_a_member_twice_is_refused_in_its_written_place(
+    dynamodb_client, ctable, operation, template, parameters, message
+):
+    statement = template.format(t=ctable)
+    assert _message_by(dynamodb_client, operation, statement, parameters) == message

@@ -7,6 +7,113 @@ use super::*;
 use crate::partiql::ast::PathStep;
 use crate::partiql::number::OVERFLOW_MESSAGE;
 
+#[test]
+fn duplicate_bag_members_are_named() {
+    assert_eq!(
+        err("INSERT INTO \"t\" VALUE {'pk':'a','s':<<'a','a'>>}"),
+        "One or more parameter values were invalid: Input collection [a, a] contains duplicates."
+    );
+}
+
+#[test]
+fn a_number_set_with_a_member_written_twice_is_refused_at_its_path() {
+    for (sql, list, path) in [
+        (
+            "UPDATE \"t\" SET v = <<1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "UPDATE \"t\" SET v = <<+1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1, 1>>}",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','m':{'v':<<1, 1>>}}",
+            "1, 1",
+            "root.v",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':[<<2, 1, 1>>]}",
+            "2, 1, 1",
+            "root[0]",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1e2, 1e2>>}",
+            "1E+2, 1E+2",
+            "root",
+        ),
+    ] {
+        assert_eq!(
+            err(sql),
+            format!(
+                "One or more parameter values were invalid: Input collection [{list}] \
+                 contains duplicates! under {path}"
+            ),
+            "{sql}"
+        );
+    }
+}
+
+const DUPLICATES_1: &str = "One or more parameter values were invalid: Input collection [1, 1] \
+     contains duplicates! under root";
+
+/// A set written with a member twice is refused in its written place among
+/// the refusals the parser defers, ahead of what is written after it
+/// (measured 2026-12-17 through the three operations).
+#[test]
+fn a_set_written_with_a_member_twice_is_refused_ahead_of_what_comes_after_it() {
+    for (sql, refusal) in [
+        (
+            "UPDATE \"t\" SET v = <<1, 1>>, w = <<1, ?>> WHERE pk = 'a'",
+            DUPLICATES_1,
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk': 'n2', 'v': <<'x', 'x'>>, 'w': <<'y', ?>>}",
+            "One or more parameter values were invalid: Input collection [x, x] \
+             contains duplicates.",
+        ),
+        (
+            "UPDATE \"t\" SET v = <<1, 1>>, a.\"\" = 1 WHERE pk = 'a'",
+            DUPLICATES_1,
+        ),
+        (
+            "UPDATE \"t\" SET v = <<2, 2>>, w = a.b.c[*] WHERE pk = 'a'",
+            "One or more parameter values were invalid: Input collection [2, 2] \
+             contains duplicates! under root",
+        ),
+        (
+            "UPDATE \"t\" SET v = <<2, 2>>, w = (x IS MISSING) WHERE pk = 'a'",
+            "One or more parameter values were invalid: Input collection [2, 2] \
+             contains duplicates! under root",
+        ),
+    ] {
+        assert_eq!(err(sql), refusal, "{sql}");
+    }
+}
+
+/// An empty bag, a number out of range or a set that repeats only a value
+/// is refused by the walk of the values in written order, so the parser does
+/// not refuse a later set that repeats a member's text (measured 2026-12-15).
+#[test]
+fn a_walk_refusal_written_before_a_repeating_set_is_left_to_the_walk() {
+    for sql in [
+        "UPDATE \"t\" SET v = {'b': <<>>, 'z': <<1, 1>>} WHERE pk = 'a'",
+        "UPDATE \"t\" SET v = {'z': <<1.0, 1, 1e200>>, 'a': <<2, 2>>} WHERE pk = 'a'",
+        "UPDATE \"t\" SET v = {'z': <<1.0, 1>>, 'a': <<2, 2>>} WHERE pk = 'a'",
+        "UPDATE \"t\" SET a = 1e200, v = <<2, 2>> WHERE pk = 'a'",
+        "UPDATE \"t\" SET a = <<5, 5>> WHERE pk = 'a' AND m = <<1.0, 1>>",
+        "UPDATE \"t\" SET a = <<5, 5>> WHERE pk = 'a' AND m = <<>>",
+    ] {
+        assert!(parse(sql).is_ok(), "{sql}");
+    }
+}
+
 /// The refusal of the first `?` inside a literal, at its column.
 fn parameter_in_literal(sql: &str, path: &str) -> String {
     let column = sql.find('?').unwrap() + 1;
