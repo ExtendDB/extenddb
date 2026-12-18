@@ -4,7 +4,7 @@
 //! `UpdateTable` operation handler.
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::types::{BillingMode, UpdateTableInput};
+use extenddb_core::types::{BillingMode, OnDemandThroughput, UpdateTableInput};
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -332,6 +332,7 @@ pub async fn handle_update_table(
     // Kept for the post-condition check below, since `input` is moved into the
     // backend call.
     let vector_index_updates = input.vector_index_updates.clone();
+    let sent_on_demand = input.on_demand_throughput.clone();
     let mut desc = ctx
         .storage
         .update_table(&ctx.account_id, input)
@@ -355,6 +356,7 @@ pub async fn handle_update_table(
         .await;
 
     desc.prepare_for_response();
+    answer_sent_minus_one(&mut desc.on_demand_throughput, sent_on_demand.as_ref());
     let output = extenddb_core::types::UpdateTableOutput {
         table_description: desc,
     };
@@ -411,6 +413,36 @@ fn list_deleting_indexes(
             })
         {
             list.insert(place.min(list.len()), entry);
+        }
+    }
+}
+
+/// Put each -1 that the request sets into the `UpdateTable` answer. The
+/// backend stores such a member as absent
+/// ([`UpdateTableInput::on_demand_after`]), and `DynamoDB` reports the -1 in
+/// its answer only (measured in us-east-1 on 2026-12-15).
+fn answer_sent_minus_one(
+    answer: &mut Option<OnDemandThroughput>,
+    sent: Option<&OnDemandThroughput>,
+) {
+    let Some(sent) = sent
+        .filter(|s| s.max_read_request_units == Some(-1) || s.max_write_request_units == Some(-1))
+    else {
+        return;
+    };
+    let answer = answer.get_or_insert(OnDemandThroughput::UNSET);
+    for (sent, answer) in [
+        (
+            sent.max_read_request_units,
+            &mut answer.max_read_request_units,
+        ),
+        (
+            sent.max_write_request_units,
+            &mut answer.max_write_request_units,
+        ),
+    ] {
+        if sent == Some(-1) {
+            *answer = sent;
         }
     }
 }

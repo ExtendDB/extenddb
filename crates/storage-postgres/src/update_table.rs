@@ -195,10 +195,11 @@ impl PostgresEngine {
             Option<bool>,
             f64,
             Option<String>,
+            Option<serde_json::Value>,
         )> = sqlx::query_as(
             "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
              provisioned_throughput, table_class, status_transition_at > NOW() AS in_window, \
-             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates \
+             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates, on_demand_throughput \
              FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
         )
         .bind(account_id)
@@ -218,6 +219,7 @@ impl PostgresEngine {
             in_window,
             now,
             stored_class_updates,
+            stored_on_demand,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         refuse_unless_active(&status, &input.table_name)?;
 
@@ -501,10 +503,13 @@ impl PostgresEngine {
             .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
-        // Apply on-demand throughput change.
-        if let Some(odt) = &input.on_demand_throughput {
+        // Apply on-demand throughput change, merged over the ceilings read
+        // under the row lock, as the description parses them.
+        let stored_on_demand = stored_on_demand.and_then(|v| serde_json::from_value(v).ok());
+        if let Some(odt) = input.on_demand_after(stored.pay_per_request, stored_on_demand.as_ref())
+        {
             let odt_json =
-                serde_json::to_value(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
+                serde_json::to_value(&odt).map_err(|e| StorageError::Internal(e.to_string()))?;
             sqlx::query(
                 "UPDATE tables SET on_demand_throughput = $1 \
                  WHERE account_id = $2 AND table_name = $3",
