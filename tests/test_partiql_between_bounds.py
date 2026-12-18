@@ -160,6 +160,14 @@ ROWS = [
     ("SELECT * FROM \"t\" WHERE size(z) = 2 AND score BETWEEN 9 AND 1", None, ORDER),
     (f"DELETE FROM \"t\" WHERE {K} AND begins_with(z, 'z') AND y BETWEEN 9 AND 1 AND a = a", None, ORDER),
     ("SELECT * FROM \"t\" WHERE y BETWEEN ? AND ? OR size(z) = 1", MIXED, TYPES),
+    # A call refused for an operand type, after and before an operand that an
+    # ordering operator refuses, in a DELETE, and beside a key attribute in
+    # the filter of a read by key (measured 2026-12-18).
+    ("SELECT * FROM \"t\" WHERE b < true AND begins_with(z, 1)", None, LESS_BOOL),
+    ("SELECT * FROM \"t\" WHERE begins_with(z, 1) AND b < true", None, BEGINS_WITH),
+    ("DELETE FROM \"t\" WHERE pk = 'p' AND sk = 'r1' AND b = begins_with(a, 1)", None, BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE pk = 'p' AND begins_with(a, 1) AND samesk = sk", None, BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE pk = 'p' AND size(size(a)) = sk", None, SIZE_N),
     # Beside other parts of the statement.
     (f"UPDATE \"t\" SET a = 1e126 WHERE {K} AND y BETWEEN 9 AND 1", None, ORDER),
     (f"UPDATE \"t\" SET a = 1, a = 2 WHERE {K} AND y BETWEEN 9 AND 1", None, ORDER),
@@ -247,6 +255,8 @@ BATCHES = [
     *[([statement], [message]) for statement, message in SYNTAX_AFTER_A_CALL],
     *[([statement], [message]) for statement, message in READ_AFTER_A_CALL],
     (["SELECT * FROM \"t\" WHERE y BETWEEN 9 AND 1", f"SELECT * FROM \"t\" WHERE {K}"], [ORDER, ITEM_READ]),
+    # A call refused for an operand type (measured 2026-12-18).
+    (["UPDATE \"t\" SET q = 1 WHERE pk = 'p' AND sk = 'r1' AND b = begins_with(a, 1)"], [BEGINS_WITH]),
 ]
 
 # Through ExecuteTransaction: (statements, the position of the refused one,
