@@ -149,8 +149,7 @@ impl Parser {
                 }
             }
         }
-        let types = |index: usize| self.parameter_types.get(index).copied().flatten();
-        if ordering_fault(expr, &types)
+        if ordering_fault(expr, &self.parameter_values)
             || matches!(expr, WhereExpr::BeginsWith(first, prefix)
                 if self.call_fault("begins_with", &[first, prefix]))
             || matches!(expr, WhereExpr::AttributeType(first, other)

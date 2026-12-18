@@ -7,10 +7,10 @@
 //! OR with a condition on a key attribute on either side, and at every IN on a
 //! key attribute (one disjunct per value), and AND distributes over the split.
 //! A condition that tests another attribute, with a key attribute after it
-//! (`a = sk`, `a IN [sk]`), is not on a key attribute and splits no OR
-//! (measured 2026-12-12: `pk = 'p' AND (a = b OR samesk = sk)` is refused for
-//! sk in the filter, not as overlapping). The service then takes the
-//! disjuncts in order (measured 2026-11-02):
+//! (`a = sk`, `a IN [sk]`, `contains(a, sk)`), is not on a key attribute and
+//! splits no OR (measured 2026-12-12: `pk = 'p' AND (a = b OR samesk = sk)`
+//! is refused for sk in the filter, not as overlapping). The service then
+//! takes the disjuncts in order (measured 2026-11-02):
 //!
 //! * A disjunct reads by key when it holds one distinct equality of the
 //!   partition key with a literal or parameter and no other predicate on the
