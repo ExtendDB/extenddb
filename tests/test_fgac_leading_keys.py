@@ -1369,6 +1369,14 @@ class TestLeadingKeys:
                 num_table: {"Keys": [{"pk": {"N": str(1000 + i)}} for i in range(41)]}}),
             "BatchGetItem 101 tables": lambda c: c.batch_get_item(RequestItems={
                 f"{table}-{i}": {"Keys": [other_key]} for i in range(101)}),
+            # The fault of a body over the total comes ahead of the count
+            # (measured 2026-12-17), so ahead of authorization too.
+            "BatchGetItem two tables with a projection fault": lambda c: c.batch_get_item(
+                RequestItems={
+                    table: {"Keys": [{"pk": {"S": OTHER}, "sk": {"S": f"o{i}"}}
+                                     for i in range(60)],
+                            "ProjectionExpression": "a,,b"},
+                    num_table: {"Keys": [{"pk": {"N": str(1000 + i)}} for i in range(41)]}}),
             "BatchWriteItem 26 tables": lambda c: c.batch_write_item(RequestItems={
                 f"{table}-{i}": [{"PutRequest": {"Item": other_key}}] for i in range(26)}),
             "TransactWriteItems empty": lambda c: c.transact_write_items(TransactItems=[]),
