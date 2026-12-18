@@ -156,6 +156,54 @@ impl MongoEngine {
         }
         Ok(removed)
     }
+
+    /// Activate the `CREATING` table whose document has `_id` `id` and
+    /// `table_id`, and its `CREATING` indexes, in one transaction, so a
+    /// `DescribeTable` reads them `ACTIVE` together. The service reports a GSI
+    /// created with its table `CREATING` until the table is `ACTIVE`, and then
+    /// both `ACTIVE` in the same answer (measured in us-east-1 on
+    /// 2026-12-18). UpdateTable adds no index to a table that is not
+    /// `ACTIVE`, and a restore target has no transition time, so each
+    /// `CREATING` index of a table due here was created with it. A write in
+    /// the transaction that meets another transaction's write fails at once
+    /// with a write conflict. Returns whether this call activated the table.
+    async fn activate_table(&self, id: Bson, table_id: &str) -> mongodb::error::Result<bool> {
+        let mut session = self.client.start_session().await?;
+        session
+            .start_transaction()
+            .with_options(
+                mongodb::options::TransactionOptions::builder()
+                    .write_concern(crate::majority_write_concern(self.client.write_concern()))
+                    .build(),
+            )
+            .await?;
+        let activated = self
+            .catalog_db
+            .collection::<Document>("tables")
+            .update_one(
+                doc! { "_id": id, "table_id": table_id, "table_status": "CREATING" },
+                doc! {
+                    "$set": { "table_status": "ACTIVE" },
+                    "$unset": { "status_transition_at": "" },
+                },
+            )
+            .session(&mut session)
+            .await?
+            .matched_count
+            == 1;
+        if activated {
+            self.catalog_db
+                .collection::<Document>("indexes")
+                .update_many(
+                    doc! { "_id.table_id": table_id, "index_status": "CREATING" },
+                    doc! { "$set": { "index_status": "ACTIVE" } },
+                )
+                .session(&mut session)
+                .await?;
+        }
+        session.commit_transaction().await?;
+        Ok(activated)
+    }
 }
 
 impl WorkerStore for MongoEngine {
@@ -186,7 +234,9 @@ impl WorkerStore for MongoEngine {
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?
             {
-                let Some(id) = table_doc.get("_id").cloned() else {
+                let (Some(id), Ok(table_id)) =
+                    (table_doc.get("_id").cloned(), table_doc.get_str("table_id"))
+                else {
                     continue;
                 };
                 let table_name = table_doc
@@ -196,18 +246,14 @@ impl WorkerStore for MongoEngine {
                     .unwrap_or_default()
                     .to_owned();
 
-                tables_coll
-                    .update_one(
-                        doc! { "_id": id, "table_status": "CREATING" },
-                        doc! {
-                            "$set": { "table_status": "ACTIVE" },
-                            "$unset": { "status_transition_at": "" },
-                        },
-                    )
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-                transitions.push((table_name, "CREATING → active"));
+                // A write conflict aborts the transaction with nothing
+                // written, and the next pass activates the table.
+                match self.activate_table(id, table_id).await {
+                    Ok(true) => transitions.push((table_name, "CREATING → active")),
+                    Ok(false) => {}
+                    Err(e) if crate::data_engine::is_transient_write_conflict(&e) => {}
+                    Err(e) => return Err(StorageError::Internal(e.to_string())),
+                }
             }
 
             // DELETING → removed: deletes a DeleteTable left unfinished.
