@@ -24,7 +24,8 @@
 //! 6. a LIMIT clause;
 //! 7. the first problem the walk of the WHERE condition meets (below);
 //! 8. the IN list limit and the operator count of the condition, whichever
-//!    the condition meets first;
+//!    the condition meets first, the operator count after the operand type
+//!    refusal of a `size` call met before it;
 //! 9. the refusals in an UPDATE's SET and REMOVE clauses and in an INSERT's
 //!    value, wherever they are written, then those after the condition. A
 //!    `set_add` or `set_delete` whose first argument is not its target is
@@ -156,6 +157,12 @@ pub(super) struct Findings {
     /// The refusal of the first IN list with too many members, when the
     /// condition meets it before its 301st operator.
     in_operands: Option<String>,
+    /// The operand type refusal of the first `size` call that
+    /// `Parser::call_fault` refuses, when the condition meets it before its
+    /// 301st operator. It comes ahead of the operator count (measured
+    /// 2026-12-18: `size(1) = 1` then 151 terms joined by OR names `size`).
+    /// Within the count, the checks of the condition report it.
+    size_operand_type: Option<String>,
     /// The first refusal in an UPDATE's SET and REMOVE clauses or an INSERT's
     /// value.
     values: Option<String>,
@@ -451,6 +458,14 @@ impl Parser {
         }
     }
 
+    /// Note the operand type refusal of a `size` call (see
+    /// [`Findings::size_operand_type`]).
+    pub(super) fn note_size_operand_type(&mut self, refusal: &str) {
+        if self.within_operator_limit() {
+            keep_first(&mut self.found.size_operand_type, refusal);
+        }
+    }
+
     /// Forget the refusals found so far, for a statement refused by its form.
     pub(super) fn forget_findings(&mut self) {
         self.found = Findings::default();
@@ -512,9 +527,10 @@ impl Parser {
             refusal = refusal.or(found.walk);
         }
         if reached > Part::Where && condition {
-            refusal = refusal
-                .or(found.in_operands)
-                .or_else(|| (!self.within_operator_limit()).then(too_many_operators));
+            refusal = refusal.or(found.in_operands).or_else(|| {
+                (!self.within_operator_limit())
+                    .then(|| found.size_operand_type.unwrap_or_else(too_many_operators))
+            });
         }
         let mut set_call = None;
         if reached >= Part::Values {

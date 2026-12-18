@@ -581,6 +581,8 @@ class TestConditionFunctions:
             ("size(1) = 1", OPERAND_TYPE.format("size", "N")),
             ("size(true) = 1", OPERAND_TYPE.format("size", "BOOL")),
             ("size(size(s)) = 1", OPERAND_TYPE.format("size", "N")),
+            # Ahead of a repeated first operand written after it.
+            ("size(1) = 1 AND d = d", OPERAND_TYPE.format("size", "N")),
         ],
     )
     def test_partiql_where_clause_gets_the_same_refusal(self, dynamodb_client, table, call, message):

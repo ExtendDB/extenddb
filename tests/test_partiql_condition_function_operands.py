@@ -352,6 +352,11 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, 1) AND d = d",
             BEGINS_WITH_N,
         ),
+        # Measured 2026-12-18 (#1209).
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND size(1) = 1 AND d = d",
+            OPERAND_TYPE.format("size", "N"),
+        ),
         (
             "SELECT * FROM \"{t}-none\" WHERE pk = '{k}' AND b = contains(a, a)",
             REPEAT.format("contains", "[a]"),
@@ -556,6 +561,17 @@ BOOL_TRUE = [{"BOOL": True}]
             [{"B": b"x"}],
             REPEAT.format("contains", "[a]"),
         ),
+        # Measured 2026-12-18 (#1209): so is a size() parameter.
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND size(?) = 1 AND d = d",
+            BOOL_TRUE,
+            OPERAND_TYPE.format("size", "BOOL"),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND size(?) = 1 AND d = d",
+            [{"NULL": True}],
+            OPERAND_TYPE.format("size", "NULL"),
+        ),
     ],
 )
 def test_a_prefix_parameter_written_before_a_repeat_is_checked_for_its_type(
@@ -605,6 +621,10 @@ def test_a_prefix_parameter_written_before_a_repeat_in_a_batch(dynamodb_client, 
             ["b = attribute_exists(1) AND b = contains(a, a)"],
             DOCUMENT_PATH.format("attribute_exists"),
         ),
+        # Measured 2026-12-18 (#1209).
+        (["size(1) = 1 AND begins_with(c, 1)"], OPERAND_TYPE.format("size", "N")),
+        (["size(1) = 1 AND b = contains(a, a)"], OPERAND_TYPE.format("size", "N")),
+        (["size(1) = 1 AND d = d"], OPERAND_TYPE.format("size", "N")),
     ],
 )
 def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(

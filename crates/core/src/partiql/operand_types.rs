@@ -192,10 +192,7 @@ fn refused_call(name: &str, args: &[&Operand], params: &[AttributeValue], orderi
         }
         _ => false,
     };
-    let known_type = |arg: &&Operand| match arg {
-        Operand::Function(..) => Some("N"),
-        arg => arg.value_in(params).map(attribute_type_code),
-    };
+    let known_type = |arg: &&Operand| operand_code(arg, params);
     (ordering && name != "size")
         || args.iter().any(refused_operand)
         || check_call_operands(
@@ -208,6 +205,17 @@ fn refused_call(name: &str, args: &[&Operand], params: &[AttributeValue], orderi
             None,
         )
         .is_err()
+}
+
+/// The type code of an operand whose type is known before the item is read,
+/// for [`check_call_operands`]: the type of a literal or of the parameter
+/// `params` binds a `?` to, and N for a `size` call. A path may hold any
+/// type.
+pub(super) fn operand_code(arg: &Operand, params: &[AttributeValue]) -> Option<&'static str> {
+    match arg {
+        Operand::Function(name, _) => (name == "size").then_some("N"),
+        arg => arg.value_in(params).map(attribute_type_code),
+    }
 }
 
 /// The operator as the message names it, or `None` for `=` and `<>`, which
