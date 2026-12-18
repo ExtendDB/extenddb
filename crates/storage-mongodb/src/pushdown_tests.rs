@@ -35,6 +35,31 @@ fn attribute_exists_is_pushable() {
 }
 
 #[test]
+fn a_call_as_the_first_operand_is_not_pushable() {
+    let maps = maps_with(&[
+        (":t", AttributeValue::S("BOOL".into())),
+        (":s", AttributeValue::S("x".into())),
+    ]);
+    for (name, value) in [("attribute_type", ":t"), ("contains", ":s")] {
+        let expr = Expr::Function {
+            name: name.into(),
+            args: vec![
+                Expr::Function {
+                    name: "attribute_exists".into(),
+                    args: vec![path("a")],
+                },
+                Expr::Placeholder(value.into()),
+            ],
+        };
+        assert_eq!(
+            is_pushable(&expr, &maps),
+            Pushable::No("first operand not a document path"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn dotted_attribute_alias_is_not_pushable() {
     let expr = Expr::Compare {
         left: Box::new(path("#name")),

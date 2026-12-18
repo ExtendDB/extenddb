@@ -159,6 +159,12 @@ fn unsafe_attribute_reason(expr: &Expr, maps: &ExpressionMaps) -> Option<&'stati
 
 fn walk(expr: &Expr, maps: &ExpressionMaps) -> Pushable {
     match expr {
+        // The compiler reads the first operand of a function as a document
+        // path. A PartiQL statement can give a condition function there,
+        // which the evaluator reads as a BOOL (#2131).
+        Expr::Function { args, .. } if !matches!(args.first(), Some(Expr::Path(_))) => {
+            Pushable::No("first operand not a document path")
+        }
         Expr::Function { name, args } => match name.to_lowercase().as_str() {
             "attribute_exists" | "attribute_not_exists" => {
                 // Always pushable; missing-path semantics match MongoDB's

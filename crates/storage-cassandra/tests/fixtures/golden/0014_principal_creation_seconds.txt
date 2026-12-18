@@ -1,0 +1,8 @@
+-- kind, name, created_at stored by an earlier release, created_at read after migration 14
+user	with-millis	1765316646123	2025-12-09T21:44:06Z
+user	whole	1765316646000	2025-12-09T21:44:06Z
+role	with-millis	1765316646999	2025-12-09T21:44:06Z
+role	whole	1765316647000	2025-12-09T21:44:07Z
+-- notes
+set created_at of 1 row(s) of iam_users to whole seconds
+set created_at of 1 row(s) of iam_roles to whole seconds

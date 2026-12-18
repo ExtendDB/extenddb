@@ -159,6 +159,31 @@ fn validate_update_index_name(
     )
 }
 
+/// Check the index name of every action in every element.
+/// `handle_update_table` runs this before the table's capacity bound, when
+/// the request carries a table `ProvisionedThroughput`. [`validate_gsi_updates`]
+/// checks the names again in its own order, so a request without a table
+/// figure keeps the order of the element rules.
+///
+/// # Errors
+///
+/// `ValidationException` naming the first name that fails.
+pub(crate) fn validate_gsi_update_names(input: &UpdateTableInput) -> Result<(), DynamoDbError> {
+    let updates = input.global_secondary_index_updates.iter().flatten();
+    for (position, update) in updates.enumerate() {
+        for (action, name) in [
+            ("create", update.create.as_ref().map(|c| &c.index_name)),
+            ("update", update.update.as_ref().map(|u| &u.index_name)),
+            ("delete", update.delete.as_ref().map(|d| &d.index_name)),
+        ] {
+            if let Some(name) = name {
+                validate_update_index_name(name, position, action)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Apply the element rules to `input`.
 ///
 /// # Errors
@@ -519,16 +544,21 @@ mod tests {
 
     /// A created index whose key attribute is not in AttributeDefinitions is
     /// refused with the sentence the service picks by the member's shape
-    /// (measured 2026-10-25 and 2026-11-25): absent names the index, fewer
-    /// definitions than the index has keys has its own sentence, and
-    /// otherwise the sentence lists every key of the index and every
-    /// definition.
+    /// (measured 2026-10-25, 2026-10-26 and 2026-11-25): absent names the
+    /// index, then fewer definitions than the index has keys, a HASH and a
+    /// RANGE on one name, a name defined twice, and last the sentence that
+    /// lists every key of the index and every definition.
     #[test]
     fn a_created_gsi_on_an_undefined_key_attribute_is_refused_by_member_shape() {
         const FEWER: &str = "Invalid KeySchema: Some index key attribute have no definition";
+        const SAME_NAME: &str =
+            "Both the Hash Key and the Range Key element in the KeySchema have the same name";
         const LISTED: &str = "One or more parameter values were invalid: Some index key \
                               attributes are not defined in AttributeDefinitions. Keys: [r, g], \
                               AttributeDefinitions: [r, pk]";
+        const LISTED_PK_G: &str = "One or more parameter values were invalid: Some index key \
+                                   attributes are not defined in AttributeDefinitions. Keys: \
+                                   [r, g], AttributeDefinitions: [pk, g]";
         const ABSENT: &str = "One or more parameter values were invalid: AttributeDefinitions \
                               is not specified for index: gix";
         let input = |keys: [&str; 2], defs: Option<&str>| -> UpdateTableInput {
@@ -558,6 +588,11 @@ mod tests {
             (["g", "r"], Some("g"), FEWER),
             (["g", "r"], Some("other"), FEWER),
             (["r", "g"], Some("r pk"), LISTED),
+            (["g", "r"], Some("pk g"), LISTED_PK_G),
+            (["g", "r"], Some("g g"), "Attribute Name is duplicated: g"),
+            (["g", "g"], Some("g"), FEWER),
+            (["g", "g"], Some("g g"), SAME_NAME),
+            (["g", "g"], Some("g x"), SAME_NAME),
         ];
         for (keys, defs, expected) in cases {
             assert_eq!(
@@ -701,7 +736,7 @@ mod tests {
                 _ => unreachable!("{clauses:?}"),
             };
             assert_eq!(
-                message(validate_gsi_updates(&input(Value::Array(updates)))),
+                message(validate_gsi_update_names(&input(Value::Array(updates)))),
                 expected,
                 "{path}, {} characters",
                 name.chars().count()

@@ -12,7 +12,7 @@ use serde_json::Value;
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Projection, Token,
-    has_duplicate_key_condition, tokenize_for,
+    deep_path_roots, has_duplicate_key_condition, tokenize_for,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::QueryInput;
@@ -33,6 +33,9 @@ pub(super) struct CheckedRequest {
     /// The names of a desugared `AttributesToGet`.
     pub(super) extra_proj_names: HashMap<String, String>,
     pub(super) compiled_projection: Option<Projection>,
+    /// The attributes the projection's paths into a map member or a list
+    /// element start at (see `deep_path_roots`).
+    pub(super) projection_roots: Vec<String>,
 }
 
 /// Read a `Query` body and refuse its faults that come before the table is
@@ -65,8 +68,14 @@ pub(super) fn check_request(
 
     let has_cond_op = input.conditional_operator.is_some();
 
+    // Values over the size limit come first, ahead of an empty
+    // FilterExpression or KeyConditionExpression (measured 2026-12-15).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        limits,
+    )?;
     // An empty FilterExpression, then an empty KeyConditionExpression, is
-    // rejected up front, before the expression-parameter-usage checks and
+    // rejected next, before the expression-parameter-usage checks and
     // the Select check (matching real DynamoDB; see
     // `expression_helpers::empty`).
     crate::expression_helpers::empty::refuse_empty_expression(
@@ -144,6 +153,14 @@ pub(super) fn check_request(
                         &filter,
                         ExpressionKind::Filter,
                         limits.max_expression_operators,
+                    )?;
+                    // The size of the filter with its names and values
+                    // follows the count (measured 2026-12-15).
+                    extenddb_core::expression::check_resolved_expression_size(
+                        expr,
+                        &maps,
+                        ExpressionKind::Filter,
+                        limits,
                     )?;
                     (Some(filter), None)
                 }
@@ -241,6 +258,10 @@ pub(super) fn check_request(
         )?;
     }
     select_check?;
+    let projection_roots = match projection {
+        Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
+        None => Vec::new(),
+    };
     Ok(CheckedRequest {
         input,
         maps,
@@ -249,6 +270,7 @@ pub(super) fn check_request(
         key_condition_expression,
         extra_proj_names,
         compiled_projection,
+        projection_roots,
     })
 }
 

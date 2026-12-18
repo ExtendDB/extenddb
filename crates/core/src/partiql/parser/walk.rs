@@ -24,9 +24,41 @@
 //! 6. a LIMIT clause;
 //! 7. the first problem the walk of the WHERE condition meets (below);
 //! 8. the IN list limit and the operator count of the condition, whichever
-//!    the condition meets first;
+//!    the condition meets first, the operator count after the operand type
+//!    refusal of a `size` call met before it;
 //! 9. the refusals in an UPDATE's SET and REMOVE clauses and in an INSERT's
-//!    value, wherever they are written, then those after the condition.
+//!    value, wherever they are written, then those after the condition. A
+//!    `set_add` or `set_delete` whose first argument is not its target is
+//!    reported by the engine instead, after a repeated first operand and
+//!    the engine's checks of the condition, and ahead of its checks of the
+//!    SET values. A later `set_add` or `set_delete` is not checked, and a
+//!    refusal that stops the parse after the call, outside the condition,
+//!    comes after it (measured 2026-12-16: a syntax error, `a IN 1`, a
+//!    number refused in the condition, `a = a`, `x > true`, `<<1, 1>>` and
+//!    refused BETWEEN bounds in the condition come first, and in a
+//!    transaction member an `attribute_exists(1)`; a negative zero and
+//!    `1e126` in a later SET value, the argument count, an empty bag or a
+//!    second argument that is not a set in a later call, and `<<1, 1>>`,
+//!    `<<1, 'a'>>`, `{1: 2}` and `a.*` as a later SET value, after it). The
+//!    parser stops with a syntax error that the service does not raise at
+//!    `count(*)`, `y + 1 + 1`, `y * 2`, `y < 1`, `y AND z`, `y IN [1]`,
+//!    `y NOT IN [1]`, `NOT y`, a whole CASE, `y[0 + 1]`, `[y + 1]`,
+//!    `[a.b]`, `[NOT y]`, `[size(z)]` and `{'k': y + 1}` as a later SET
+//!    value (#887). The service reads them, and the call comes ahead of
+//!    that syntax error there too. It gives its own syntax error for
+//!    `CASE y`, `PIVOT y`, `(1 1)` and `[1 1]`, and for `y *`, `y IN` and
+//!    `y BETWEEN 1` before WHERE (measured 2026-12-16; see
+//!    [`Parser::note_unread_value`]). The condition after a SET value that
+//!    stops the parse is not read, so its faults are not reported there,
+//!    where the service reports them first (measured 2026-12-16 with `a =
+//!    a` and with BETWEEN bounds out of order);
+//! 10. the operator count of the SET values, which the parser leaves to the
+//!     engine: it comes after a repeated first operand and after the
+//!     engine's checks of a statement that parses, then a `?` with no
+//!     parameter, and ahead of the table lookup. It is not reported when
+//!     arithmetic on a literal, or on a `?` bound to a value, that is not a
+//!     number is read before it and no more than 300 groups and calls are
+//!     open round it (see [`Parser::note_arithmetic`]).
 //!
 //! Measured: an alias on the table before a FROM path refusal and before the
 //! name rule, and an empty FROM path component and a path of three
@@ -41,9 +73,23 @@
 //! members in the condition; the walk before the IN limit and the count;
 //! the count before a SET value, a SET parameter, a unary plus, an IS test
 //! and a parameter inside a list in a SET clause, in both UPDATE forms; the
-//! walk of the condition before a SET clause written before it. Not
-//! measured: an INSERT's value against the name rule, and a DELETE of an
-//! index against the name rule (it keeps its place in 3).
+//! walk of the condition before a SET clause written before it; with 301
+//! SET operators, a number that breaks an item number rule or is a negative
+//! zero, a call an update cannot make or an unknown function, a literal
+//! nested too deep, a `?` with no parameter, a bag of two types, an empty
+//! bag, a set with a member twice, an empty path component and a repeated
+//! first operand before the count, wherever they are written, and a sign
+//! before the count only when its operand ends before the 301st operator,
+//! not counting a `+` or `-` whose right operand holds the sign (2026-11-28,
+//! 2026-11-29, 2026-12-12, 2026-12-13 and 2026-12-14); with 301 SET
+//! operators, an ordering comparison of a boolean and an empty bag in the
+//! condition and two SET paths that overlap before the count, and
+//! arithmetic on a string, a boolean, a null, a list, a map or a bag, as a
+//! literal or as the value of a `?` (a binary and a binary set too), before
+//! the count only when it holds no more than the 301st operator (2026-12-13,
+//! on a table that exists and on one that does not). Not measured: an
+//! INSERT's value against the name rule, and a DELETE of an index against
+//! the name rule (it keeps its place in 3).
 //!
 //! In the SET clause, a sign before a value that is not a number comes after
 //! the number literals of the clause that break an item number rule, in
@@ -83,7 +129,7 @@
 //! A refusal the parse stops at comes after those found before it that come
 //! ahead of its part of the statement in this order.
 
-use super::limits::{MAX_IN_OPERANDS, too_many_in_operands, too_many_operators};
+use super::limits::{MAX_IN_OPERANDS, MAX_OPERATORS, too_many_in_operands, too_many_operators};
 use super::operands::SignedNumber;
 use super::{
     EXISTS_OUTSIDE_TRANSACTION, IN_OPERANDS, PARAMETER_COUNT_MISMATCH, PResult, ParseError, Parser,
@@ -111,12 +157,24 @@ pub(super) struct Findings {
     /// The refusal of the first IN list with too many members, when the
     /// condition meets it before its 301st operator.
     in_operands: Option<String>,
+    /// The operand type refusal of the first `size` call that
+    /// `Parser::call_fault` refuses, when the condition meets it before its
+    /// 301st operator. It comes ahead of the operator count (measured
+    /// 2026-12-18: `size(1) = 1` then 151 terms joined by OR names `size`).
+    /// Within the count, the checks of the condition report it.
+    size_operand_type: Option<String>,
     /// The first refusal in an UPDATE's SET and REMOVE clauses or an INSERT's
     /// value.
     values: Option<String>,
     /// Whether [`Findings::values`] is the refusal of a sign before a SET
     /// value.
     values_is_sign: bool,
+    /// Whether [`Findings::values`] is the refusal of a SET call's first
+    /// argument (see [`Parser::defer_set_call`]).
+    pub(super) values_is_set_call: bool,
+    /// Whether the parse stopped at a SET value that the service reads (see
+    /// [`Parser::note_unread_value`]).
+    unread_value: bool,
     /// The first number literal in a SET value that breaks an item number
     /// rule, or the first negative zero decimal in the clause when it comes
     /// ahead of those numbers (see [`Parser::note_number`]).
@@ -125,17 +183,31 @@ pub(super) struct Findings {
     /// breaks an item number rule. The engine reports that number once the
     /// statement parses.
     value_rule_number: bool,
+    /// Whether arithmetic on a literal, or on a `?` bound to a value, that is
+    /// not a number was read before the operator count of the SET values (see
+    /// [`Parser::note_arithmetic`]).
+    arithmetic_type_first: bool,
     /// The first refusal of a repeated first operand in the WHERE condition.
     /// It is reported once every other check made while the statement is
-    /// parsed has passed, and ahead of the table lookup and of the engine's
-    /// checks (a DELETE keyed `pk = pk`, a missing index and a batch SELECT
+    /// parsed has passed, ahead of the operator count of the SET values
+    /// (measured 2026-12-12), the table lookup and the engine's checks (a
+    /// DELETE keyed `pk = pk`, a missing index and a batch SELECT
     /// give this refusal; a number overflow, a missing parameter and a
     /// projection refusal keep their own; measured 2026-12-07).
     pub(super) distinct_operand: Option<String>,
-    /// Set once a predicate holds an operand an ordering operator refuses
-    /// before any repeat is found: the service reports that refusal, so no
-    /// repeat is kept after it (see `Parser::refuse_repeated_first_operand`).
+    /// Set once a predicate holds an operand an ordering operator refuses,
+    /// or a call with a fault of its own, before any repeat is found: the
+    /// service reports that refusal, so no repeat is kept after it (see
+    /// `Parser::refuse_repeated_first_operand`).
     pub(super) ordering_fault_first: bool,
+    /// Set once a call has an operand type that the checks of the condition
+    /// refuse and the parse leaves to them (see `Parser::call_fault`). A
+    /// `size` call refused after it is left to them too.
+    pub(super) call_type_deferred: bool,
+    /// In a member of an `ExecuteTransaction` request, the refusal of the
+    /// first call with a fault of its own found where a repeat could be (see
+    /// `Parser::call_fault`). It is reported where a repeat is.
+    pub(super) call_fault: Option<String>,
     /// The first refusal found after the WHERE condition.
     after_where: Option<String>,
 }
@@ -188,13 +260,91 @@ impl Parser {
 
     /// Keep the refusal of a sign before a value that is not a number. In a
     /// SET clause it comes after the clause's number literals that break an
-    /// item number rule (see [`Parser::note_set_number`]).
+    /// item number rule (see [`Parser::note_set_number`]), and after the
+    /// operator count of the SET values when the sign's operand takes them
+    /// past it (measured 2026-11-29 and 2026-12-13, see [`Parser::resolve`]).
+    /// A call whose arguments hold the sign, and a `+` or `-` whose right
+    /// operand holds it, are counted before the sign is read. The service
+    /// reports the sign ahead of them (measured 2026-12-14: `'x' + -b` as the
+    /// 301st operator gets the sign's text), and its walk meets the arguments
+    /// of a call before the call (measured 2026-11-02, see the module
+    /// comment), so this check does not count them.
     pub(super) fn defer_sign(&mut self, message: &str) {
+        if self.part() == Part::Values && self.value_operators - self.open_operators > MAX_OPERATORS
+        {
+            return;
+        }
         if self.part() == Part::Values && self.found.values.is_none() {
             self.found.values = Some(message.to_owned());
             self.found.values_is_sign = true;
         } else {
             self.defer(message);
+        }
+    }
+
+    /// Keep the refusal of a `set_add` or `set_delete` whose first argument
+    /// is not the assignment target, and read on: the engine reports it
+    /// after the checks of the condition (see the module comment), unless a
+    /// refusal of the SET and REMOVE clauses written before it comes first.
+    pub(super) fn defer_set_call(&mut self, message: String) {
+        if self.found.values.is_none() {
+            self.found.values = Some(message);
+            self.found.values_is_set_call = true;
+        }
+    }
+
+    /// Note a form of a SET value that the service reads and the parser
+    /// refuses with a syntax error, where the parse stops: `count(*)`, a call,
+    /// a path or `NOT` in a list, a map or a bag, a run of NOTs before an
+    /// operand, a CASE before WHEN, or an operator after an operand or a
+    /// literal (see [`Parser::note_unread_operator`]) (#887). A held SET call
+    /// refusal comes ahead of that syntax error (see [`Parser::resolve`]).
+    pub(super) fn note_unread_value(&mut self) {
+        if self.part() == Part::Values {
+            self.found.unread_value = true;
+        }
+    }
+
+    /// Note the operands of a `+` or a `-` in a SET value, once both are
+    /// read. The translation refuses an operand that is a literal, or a `?`
+    /// bound to a value, that is not a number for its type, after the table
+    /// lookup. The service reports that refusal before the table lookup and
+    /// ahead of the operator count of the SET values when the operator and
+    /// its operands hold no more than the 301st operator, and the count
+    /// otherwise (measured 2026-12-13 with each literal type and each
+    /// parameter type on either side). The count is then not reported, and
+    /// the statement reaches the translation (see [`Parser::resolve`]). The
+    /// calls and the `+` and `-` open round the operator were counted before
+    /// it, and this check does not count them: the service counts an
+    /// operator after what it holds, as for a sign (see
+    /// [`Parser::defer_sign`]).
+    ///
+    /// This applies only when no more than 300 groups and calls are open
+    /// round the operator, and when the SET value holds no more than 301
+    /// operators so far. Before it reaches the refused operand, the
+    /// translation goes through each `+` and `-` whose left operand is one
+    /// of those groups and calls, through the operators round the operand,
+    /// and through the operators written before it in the SET value. The
+    /// two bounds keep that walk within a 2 MiB stack (see the engine's
+    /// write tests). Inside more groups and calls the count is reported,
+    /// where the service gives the operand type (measured 2026-12-13 at 301,
+    /// 400 and 1000 groups, and at 151 and 300 calls round as many groups).
+    /// Past 301 operators of the SET value the count is reported too; the
+    /// service's answer there is not measured.
+    pub(super) fn note_arithmetic(&mut self, left: &Operand, right: &Operand) {
+        let not_a_number = |operand: &Operand| match operand {
+            Operand::Parameter(index) => self.parameter_not_numbers.get(*index) == Some(&true),
+            operand => operand.not_a_number(&[]).is_some(),
+        };
+        // The SET value is itself an open operand, so 300 groups and calls
+        // round the operator make 301.
+        if self.part() == Part::Values
+            && self.value_operators - self.open_operators <= MAX_OPERATORS + 1
+            && self.value_operators - self.value_start <= MAX_OPERATORS + 1
+            && self.nesting.groups() + self.nesting.operands() <= MAX_OPERATORS + 1
+            && (not_a_number(left) || not_a_number(right))
+        {
+            self.found.arithmetic_type_first = true;
         }
     }
 
@@ -312,6 +462,14 @@ impl Parser {
         }
     }
 
+    /// Note the operand type refusal of a `size` call (see
+    /// [`Findings::size_operand_type`]).
+    pub(super) fn note_size_operand_type(&mut self, refusal: &str) {
+        if self.within_operator_limit() {
+            keep_first(&mut self.found.size_operand_type, refusal);
+        }
+    }
+
     /// Forget the refusals found so far, for a statement refused by its form.
     pub(super) fn forget_findings(&mut self) {
         self.found = Findings::default();
@@ -328,13 +486,30 @@ impl Parser {
 
     /// The answer for a statement once it has been read, in the order the
     /// module documents. `result` is what the parse returned.
-    pub(super) fn resolve(&mut self, result: PResult<Statement>) -> PResult<Statement> {
+    pub(super) fn resolve(&mut self, mut result: PResult<Statement>) -> PResult<Statement> {
         let found = std::mem::take(&mut self.found);
         let call = self.select_list_call.take();
         // The parts read in full: all of them, or those before the part a
         // refusal stopped the parse in.
         let reached = match &result {
-            Err(e) if e.is_syntax() => return result,
+            // A syntax error comes first, apart from one at a SET value that
+            // the service reads, after a held SET call refusal (see the
+            // module comment).
+            //
+            // shortcut: the parse stops at that SET value, so a syntax error
+            // written after it, or a fault of the condition that the service
+            // reports first, is not seen: `y * 2 3` gets the held refusal. A
+            // form that no mark names, such as a CASE in a list, keeps its
+            // syntax error. Neither is measured. Upgrade when the parser
+            // reads every SET value the service reads (#887).
+            Err(e) if e.is_syntax() => {
+                return match found.values {
+                    Some(call) if found.values_is_set_call && found.unread_value => {
+                        Err(ParseError::new(call))
+                    }
+                    _ => result,
+                };
+            }
             Ok(Statement::Exists(_)) if self.refuse_exists => {
                 return Err(ParseError::new(EXISTS_OUTSIDE_TRANSACTION));
             }
@@ -356,13 +531,21 @@ impl Parser {
             refusal = refusal.or(found.walk);
         }
         if reached > Part::Where && condition {
-            refusal = refusal
-                .or(found.in_operands)
-                .or_else(|| (!self.within_operator_limit()).then(too_many_operators));
+            refusal = refusal.or(found.in_operands).or_else(|| {
+                (!self.within_operator_limit())
+                    .then(|| found.size_operand_type.unwrap_or_else(too_many_operators))
+            });
         }
+        let mut set_call = None;
         if reached >= Part::Values {
             let values = match found.values {
                 Some(sign) if found.values_is_sign => Some(found.set_number.unwrap_or(sign)),
+                // A refusal that stopped the parse after the call comes after
+                // it; a syntax error was answered above.
+                Some(call) if found.values_is_set_call && result.is_ok() => {
+                    set_call = Some(call);
+                    None
+                }
                 values => values,
             };
             refusal = refusal.or(values);
@@ -370,14 +553,22 @@ impl Parser {
         if reached >= Part::AfterWhere {
             refusal = refusal.or(found.after_where);
         }
-        // A repeated first operand comes last of the checks made at parse
+        // A repeated first operand comes after the other checks made at parse
         // time, in every statement that parses and has a WHERE condition. A
         // refusal that stops the parse (a call with a wrong argument, as in
         // `a = @a AND attribute_exists(1)`) comes first here; the service
         // reports the repeat for those (measured 2026-12-08), which is not
-        // changed.
+        // changed. A call with a fault of its own, kept for a transaction
+        // member in place of a repeat, comes at the same place.
         if result.is_ok() && condition {
-            refusal = refusal.or(found.distinct_operand);
+            refusal = refusal.or(found.distinct_operand).or(found.call_fault);
+        }
+        // The engine reports the operator count of the SET values after the
+        // refusals above and after its own checks of the statement.
+        if let Ok(Statement::Update(update)) = &mut result {
+            update.operator_count_refused =
+                self.value_operators > MAX_OPERATORS && !found.arithmetic_type_first;
+            update.set_call_refusal = set_call;
         }
         // A statement that parses leaves its call to the engine.
         if stopped_at_in {

@@ -43,9 +43,10 @@
 //! serde_json's `preserve_order` feature, and name order in a build without
 //! it, such as `cargo test -p extenddb-core`. The second pass visits them in
 //! the order the service checks them, the order a Java `HashMap` of the map
-//! yields them, and the members of one bucket in the order of the first pass
-//! (see [`crate::map_order::hash_map_order`]; measured 2026-11-12 and
-//! 2026-11-19).
+//! yields them (see [`crate::map_order::hash_map_order`]; measured
+//! 2026-11-12, 2026-11-19 and 2026-12-18). The members of one bucket come in
+//! the order of the first pass until the bucket becomes a red-black tree,
+//! which lists its root first.
 
 use serde::Deserialize;
 use serde_json::{Map, Value};

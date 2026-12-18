@@ -87,6 +87,28 @@ fn index_create(name: &str, read: i64) -> Op {
     }))
 }
 
+/// An `UpdateTable` of the missing table `lim-x` at 5 read and 1000000000001
+/// write units, with `update` as its one index update.
+fn past_the_bound(update: Value) -> Op {
+    Op::Update(json!({
+        "TableName": "lim-x",
+        "ProvisionedThroughput": throughput(5, 1_000_000_000_001),
+        "GlobalSecondaryIndexUpdates": [update],
+    }))
+}
+
+/// The member constraint on the index name of the first index update.
+fn index_name(action: &str, name: &str, constraint: &str) -> Option<(&'static str, String)> {
+    Some((
+        "ValidationException",
+        format!(
+            "1 validation error detected: Value '{name}' at \
+             'globalSecondaryIndexUpdates.1.member.{action}.indexName' failed to satisfy \
+             constraint: Member must {constraint}"
+        ),
+    ))
+}
+
 fn per_table(unit: &str, requested: i64) -> String {
     format!(
         "The requested {unit}, {requested}, is above the per table maximum for the account in \
@@ -122,6 +144,24 @@ fn rows() -> Vec<Row> {
     let limit = |message| Some(("LimitExceededException", message));
     let mut undefined_key = provisioned("lim-a", 101, 1);
     undefined_key["AttributeDefinitions"][0]["AttributeName"] = json!("x");
+    let short = "have length greater than or equal to 3";
+    let mut create_ab = gix(1);
+    create_ab["IndexName"] = json!("ab");
+    let bound = || {
+        Some((
+            "ValidationException",
+            "Given value 1000000000001 for WriteCapacityUnits is out of bounds".to_owned(),
+        ))
+    };
+    let mut two_hash_keys = provisioned("lim-x", 5, 1_000_000_000_001);
+    two_hash_keys["KeySchema"] = json!([
+        { "AttributeName": "pk", "KeyType": "HASH" },
+        { "AttributeName": "sk", "KeyType": "HASH" },
+    ]);
+    two_hash_keys["AttributeDefinitions"] = json!([
+        { "AttributeName": "pk", "AttributeType": "S" },
+        { "AttributeName": "sk", "AttributeType": "S" },
+    ]);
     vec![
         (
             "an undefined key at 101 RCU",
@@ -181,7 +221,7 @@ fn rows() -> Vec<Row> {
             index_create("lim-a", 11),
             Some((
                 "ValidationException",
-                "One or more parameter values were invalid: Index already exists: gix".to_owned(),
+                "Attempting to create an index which already exists".to_owned(),
             )),
         ),
         ("a third table, on-demand", on_demand("lim-c"), None),
@@ -197,6 +237,62 @@ fn rows() -> Vec<Row> {
                 "ResourceInUseException",
                 "Table already exists: lim-a".to_owned(),
             )),
+        ),
+        // The table bound of 1000000000000 units against the checks around
+        // it, measured in us-east-1 in December 2026 on a table that does not
+        // exist, twice each. The minimum and an index name answer first. The
+        // bound answers before an empty index update and before CreateTable's
+        // key schema checks.
+        (
+            "UpdateTable at 9223372036854775808 RCU and 0 WCU",
+            Op::Update(json!({
+                "TableName": "lim-x",
+                "ProvisionedThroughput": {
+                    "ReadCapacityUnits": 9_223_372_036_854_775_808_u64,
+                    "WriteCapacityUnits": 0,
+                },
+            })),
+            Some((
+                "ValidationException",
+                "1 validation error detected: Value '0' at \
+                 'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member \
+                 must have value greater than or equal to 1"
+                    .to_owned(),
+            )),
+        ),
+        (
+            "two HASH keys at 1000000000001 WCU",
+            Op::Create(two_hash_keys),
+            bound(),
+        ),
+        (
+            "an index Delete named ab at 1000000000001 WCU",
+            past_the_bound(json!({ "Delete": { "IndexName": "ab" } })),
+            index_name("delete", "ab", short),
+        ),
+        (
+            "an index Create named ab at 1000000000001 WCU",
+            past_the_bound(json!({ "Create": create_ab })),
+            index_name("create", "ab", short),
+        ),
+        (
+            "an index Update named ab at 1000000000001 WCU",
+            past_the_bound(json!({ "Update": { "IndexName": "ab" } })),
+            index_name("update", "ab", short),
+        ),
+        (
+            "an index Delete named a$b at 1000000000001 WCU",
+            past_the_bound(json!({ "Delete": { "IndexName": "a$b" } })),
+            index_name(
+                "delete",
+                "a$b",
+                "satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+            ),
+        ),
+        (
+            "an empty index update at 1000000000001 WCU",
+            past_the_bound(json!({})),
+            bound(),
         ),
     ]
 }
