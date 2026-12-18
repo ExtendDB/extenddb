@@ -1375,25 +1375,15 @@ async fn a_vector_only_table_converges_through_the_delayed_queue() {
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
 }
 
-/// A query vector small enough to underflow single-precision arithmetic must still
-/// produce a NUMBER for every hit's score.
+/// A query vector whose squared norm is zero in single precision still scores every
+/// hit as a NUMBER, the one the service answers.
 ///
-/// The search engine computes its own zero test in double precision, so a vector with
-/// components around 1e-30 is correctly treated as non-zero. pgvector's cosine
-/// operator, however, accumulates both norms in single precision, so on the same input
-/// its own norm underflows to zero and the distance comes back NaN for any stored
-/// vector that is not parallel to the query. `serde_json` renders a non-finite double
-/// as `null` rather than failing, so the response is a 200 carrying
-/// `"Score": null`, which is off-contract for a typed client deserialising a double.
-///
-/// Both stored vectors are here for a reason: the parallel one gives an infinity that
-/// the operator clamps, which is already correct, so only the orthogonal one exposes
-/// the NaN. Asserting on both is what makes this a test of the whole result set rather
-/// than of the lucky row.
-///
-/// The components are client input, narrowed to f32 by validation, so any embedding
-/// with tiny activations reaches this. It is not a hostile input and the service
-/// accepts it.
+/// Every component of `[1e-30, 0, 0, 0]` is a finite f32 that validation accepts, but
+/// its single-precision square rounds to zero. At 4 dimensions the service answered
+/// `1.0` for every stored vector (measured 2026-12-17: `[0.6, 0.8, 0, 0]` and
+/// `[-0.6, -0.8, 0, 0]`, 4 of 4 searches each). pgvector's own norm underflows here
+/// too, and its cosine operator gives NaN for some stored vectors, which `serde_json`
+/// renders as `null` on a 200 response.
 #[tokio::test]
 async fn a_tiny_query_vector_still_scores_every_hit_as_a_number() {
     if skip_unless_supported().await {
@@ -1402,8 +1392,8 @@ async fn a_tiny_query_vector_still_scores_every_hit_as_a_number() {
     let name = table_name("pos_tiny_query");
     create_vector_table(&name, 4, "COSINE", false).await;
 
-    put_vector(&name, "parallel", None, &[1.0, 0.0, 0.0, 0.0]).await;
-    put_vector(&name, "orthogonal", None, &[0.0, 1.0, 0.0, 0.0]).await;
+    put_vector(&name, "near", None, &[0.6, 0.8, 0.0, 0.0]).await;
+    put_vector(&name, "far", None, &[-0.6, -0.8, 0.0, 0.0]).await;
     search_until_count(&name, &[1.0, 0.0, 0.0, 0.0], 10, None, 2).await;
 
     let response = search(&name, &[1e-30, 0.0, 0.0, 0.0], 10, None).await;
@@ -1428,47 +1418,16 @@ async fn a_tiny_query_vector_still_scores_every_hit_as_a_number() {
         );
     }
 
-    // The semantic half, and the only observable that distinguishes a computed
-    // ranking from the zero-vector answer. A tiny vector is not a zero vector: the
-    // row parallel to it is nearly identical, so its cosine distance is ~0, and the
-    // orthogonal row is exactly 1.0. A backend that treats the query as zero returns
-    // 1.0 for BOTH and still passes every assertion above, which is precisely the
-    // state one backend was in: it reported a ranking it had not computed.
-    //
-    // These two values are safe to pin forever, and the reason is worth stating for
-    // whoever is tempted to weaken them: they are the metric's DEFINITION at 0 and 90
-    // degrees, not an implementation's current behaviour. Cosine distance is exactly 0
-    // for a parallel pair and exactly 1 for an orthogonal one whatever the magnitudes
-    // involved, so no correct implementation can fail this, and widening the shared
-    // norm helper to f64, which is the obvious later tidy-up, changes neither number.
-    let pks = hit_pks(&response);
-    assert_eq!(
-        pks,
-        vec!["parallel", "orthogonal"],
-        "the parallel row must rank first: {response}"
-    );
-    let score_of = |pk: &str| -> f64 {
-        hits.iter()
+    // The measured answer for each stored vector.
+    for pk in ["near", "far"] {
+        let score = hits
+            .iter()
             .find(|h| h.pointer("/Item/pk/S").and_then(|v| v.as_str()) == Some(pk))
             .and_then(|h| h.get("Score"))
             .and_then(serde_json::Value::as_f64)
-            .unwrap_or_else(|| panic!("no score for {pk}: {response}"))
-    };
-    assert!(
-        score_of("parallel") < 1e-6,
-        "a tiny query parallel to the stored vector is a ~0 cosine distance, not the \
-         zero-vector answer: got {}",
-        score_of("parallel")
-    );
-    assert!(
-        (score_of("orthogonal") - 1.0).abs() < 1e-6,
-        "and orthogonal to it is exactly 1.0 on both backends: by the metric on \
-         SQLite, which computes in f64, and by the NaN substitute on PostgreSQL, \
-         where pgvector's own f32 norm underflows and the operator divides zero by \
-         zero. Either way not by the zero-vector guard, which cannot fire because \
-         the query norm is computed in f64: got {}",
-        score_of("orthogonal")
-    );
+            .unwrap_or_else(|| panic!("no score for {pk}: {response}"));
+        assert_eq!(score, 1.0, "the service answers 1.0 for {pk}: {response}");
+    }
 
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
 }

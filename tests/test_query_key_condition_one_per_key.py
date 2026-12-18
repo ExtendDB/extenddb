@@ -26,7 +26,7 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import scoped_table
+from conftest import _is_real_dynamodb, scoped_table
 
 ONE_PER_KEY = (
     "Invalid KeyConditionExpression: "
@@ -40,6 +40,10 @@ REDUNDANT_PARENS = "Invalid KeyConditionExpression: The expression has redundant
 BEGINS_WITH_N = (
     "Invalid KeyConditionExpression: Incorrect operand type for operator or "
     "function; operator or function: begins_with, operand type: N"
+)
+NOT_KEY_FIRST = (
+    "Invalid condition in KeyConditionExpression: "
+    "begins_with operator must have the key attribute as its first operand"
 )
 FILTER_BEGINS_WITH_N = (
     "Invalid FilterExpression: Incorrect operand type for operator or "
@@ -72,6 +76,18 @@ EQ_ARGUMENTS = (
     "Invalid number of argument(s) for the EQ ComparisonOperator"
 )
 UNUSED_U = "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}"
+SIZE_OF = (
+    "Invalid KeyConditionExpression: Incorrect operand type for operator or "
+    "function; operator or function: size, operand type: {}"
+)
+# ExtendDB refuses size() of an N, BOOL or NULL value as a begins_with
+# operand of type N, where the service names size and the value's type (#1209).
+SIZE_OPERAND_TYPE = pytest.mark.xfail(
+    not _is_real_dynamodb(),
+    reason="#1209: begins_with and N, not size and the type of the value",
+    raises=AssertionError,
+    strict=True,
+)
 
 
 def _undefined(reference: str, expression: str = "KeyConditionExpression") -> str:
@@ -298,10 +314,13 @@ class TestDuplicateAheadOfRequestChecks:
 
 class TestReferenceAndOperatorOrder:
     """The first undefined reference in the order the expression is written
-    (C, 2026-11-11, and the 2026-11-10 rows on a table keyed on pk alone), and
+    (C, 2026-11-11, and the 2026-11-10 rows on a table keyed on pk alone),
     `<>`, `contains` and `begins_with` with and without a duplicate (D, E,
-    2026-11-11)."""
+    2026-11-11), and a `:value` or a `size` call as the first operand of
+    `begins_with` (F, 2026-12-18, also on a table that does not exist)."""
 
+    N_FIRST = "pk = :a AND begins_with(:n, sk)"
+    S_FIRST = "pk = :a AND begins_with(:b, sk)"
     ROWS = [
         ("C1", _q("pk = :q AND #u = :c"), _undefined(":q")),
         ("C2", _q("sk = :b AND pk = :a"), _undefined(":b")),
@@ -327,9 +346,85 @@ class TestReferenceAndOperatorOrder:
         # The service answers a syntax error; the prefix match also checks that
         # the operator is not what is reported.
         ("E10", _q("pk = :a AND sk <> :b AND", "a b"), KCE_PREFIX),
+        # The type of the first operand, after an undefined value written
+        # before it and ahead of an unused value, on an index too. A string or
+        # a binary value is refused after every undefined value.
+        ("F1", _q(N_FIRST, "a n", TableName=MISSING_TABLE), BEGINS_WITH_N),
+        ("F2", _q(N_FIRST, "a n"), BEGINS_WITH_N),
+        (
+            "F3",
+            _q("pk = :a AND begins_with(size(sk), :b)", "a b", TableName=MISSING_TABLE),
+            BEGINS_WITH_N,
+        ),
+        ("F4", _q(N_FIRST, "a n z", TableName=MISSING_TABLE), BEGINS_WITH_N),
+        ("F5", _q(N_FIRST, "a"), _undefined(":n")),
+        ("F6", _q("pk = :q AND begins_with(:n, sk)", "n"), _undefined(":q")),
+        ("F7", _q(N_FIRST, "a n", IndexName=GSI), BEGINS_WITH_N),
+        ("F8", _q(N_FIRST, "a n", TableName=MISSING_TABLE, IndexName=GSI), BEGINS_WITH_N),
+        ("F9", _q(S_FIRST, "a b"), NOT_KEY_FIRST),
+        (
+            "F10",
+            _q("pk = :a AND begins_with(:x, sk)", {":a": A, ":x": {"B": b"ab"}},
+               TableName=MISSING_TABLE),
+            NOT_KEY_FIRST,
+        ),
+        ("F11", _q(S_FIRST, "a b z", TableName=MISSING_TABLE), NOT_KEY_FIRST),
+        ("F12", _q("begins_with(:b, sk) AND pk = :q", "b"), _undefined(":q")),
+        ("F13", _q("pk = :q AND begins_with(:b, sk)", "b"), _undefined(":q")),
+        # A value as the second operand too, a second condition on sk, and a
+        # nested path as the second operand.
+        ("F14", _q("pk = :a AND begins_with(:b, :c)", "a b c"), NOT_KEY_FIRST),
+        ("F15", _q("pk = :a AND begins_with(:b, :n)", "a b n"), BEGINS_WITH_N),
+        ("F16", _q("pk = :a AND sk = :c AND begins_with(:b, sk)", "a b c"), NOT_KEY_FIRST),
+        ("F17", _q("pk = :a AND begins_with(:b, sk.x)", "a b"), NOT_KEY_FIRST),
+        # The call is refused at its place among the clauses, and ahead of `<>`
+        # and `contains` wherever they are written. `size()` of an S value as
+        # the first operand is a number. The service names `size` for an N, a
+        # BOOL and a NULL value.
+        ("F18", _q("pk <> :a AND begins_with(:b, sk)", "a b"), NOT_KEY_FIRST),
+        ("F19", _q("begins_with(:b, sk) AND pk <> :a", "a b"), NOT_KEY_FIRST),
+        ("F20", _q("contains(pk, :a) AND begins_with(:b, sk)", "a b"), NOT_KEY_FIRST),
+        ("F21", _q("begins_with(:b, sk) AND contains(pk, :a)", "a b"), NOT_KEY_FIRST),
+        ("F22", _q("pk = :a AND pk = :c AND begins_with(:b, sk)", "a b c"), ONE_PER_KEY),
+        ("F23", _q("pk = :a AND begins_with(:b, sk) AND pk = :c", "a b c"), NOT_KEY_FIRST),
+        ("F24", _q("begins_with(:b, sk) AND pk = :a AND pk = :c", "a b c"), NOT_KEY_FIRST),
+        ("F25", _q("begins_with(:b, sk) AND pk.x = :a", "a b"), NOT_KEY_FIRST),
+        ("F26", _q("pk = :a AND begins_with(size(:v), :w)", "a v w"), BEGINS_WITH_N),
+        ("F27", _q("pk = :a AND pk = :c AND begins_with(:b, sk) AND pk.x = :a", "a b c"), ONE_PER_KEY),
+        (
+            "F28",
+            _q("pk = :a AND begins_with(size(:n), :b)", "a n b"),
+            SIZE_OF.format("N"),
+            SIZE_OPERAND_TYPE,
+        ),
+        (
+            "F29",
+            _q("pk = :a AND begins_with(size(:x), :b)", {":a": A, ":x": {"BOOL": True}, ":b": B}),
+            SIZE_OF.format("BOOL"),
+            SIZE_OPERAND_TYPE,
+        ),
+        (
+            "F30",
+            _q("pk = :a AND begins_with(size(:x), :b)", {":a": A, ":x": {"NULL": True}, ":b": B}),
+            SIZE_OF.format("NULL"),
+            SIZE_OPERAND_TYPE,
+        ),
+        # `#name` references in and beside the call, and the S first operand
+        # on the index and ahead of an unused name.
+        ("F31", _q("pk = :a AND begins_with(:b, #u)", "a b"), _undefined("#u")),
+        ("F32", _q("#u = :a AND begins_with(:n, sk)", "a n"), _undefined("#u")),
+        (
+            "F33",
+            _q("#p = :a AND pk = :c AND begins_with(:b, sk)", "a b c", {"#p": "pk"}),
+            ONE_PER_KEY,
+        ),
+        ("F34", _q("pk = :a AND begins_with(size(#s), :b)", "a b", {"#s": "sk"}), BEGINS_WITH_N),
+        ("F35", _q("pk = :a AND begins_with(:b, #s)", "a b", {"#s": "sk"}), NOT_KEY_FIRST),
+        ("F36", _q(S_FIRST, "a b", IndexName=GSI), NOT_KEY_FIRST),
+        ("F37", _q(S_FIRST, "a b", {"#j": "pk"}), NOT_KEY_FIRST),
     ]
 
-    @pytest.mark.parametrize("row", ROWS, ids=[r[0] for r in ROWS])
+    @pytest.mark.parametrize("row", [pytest.param(r[:3], marks=r[3:], id=r[0]) for r in ROWS])
     def test_refused(self, dynamodb_client, range_table, row):
         _, request, want = row
         _refused(dynamodb_client, range_table, request, want)

@@ -15,7 +15,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
-use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare};
+use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare, older_form};
 use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -181,6 +181,24 @@ pub(crate) async fn handle_request(
             return error_response(&e, &request_id);
         }
     };
+
+    // A PutItem, UpdateItem or DeleteItem that the service reads in its older
+    // form gets the member checks of that form ahead of the table name gate in
+    // `authorize_request` (see `extenddb_engine::check_older_form_members`).
+    // A request that `cross_account::find` names another account's table in
+    // skips them, so `authorize_request` answers it as main does: with the
+    // cross-account refusal when the ARN passes the table name gate. The
+    // service refuses such an ARN with `AccessDeniedException` ahead of the
+    // member faults (measured 2026-12-17, us-east-1, PutItem at 204 JSON
+    // levels with a `ReturnValues` fault).
+    let older = older_form(&operation, depth, &input);
+    if older
+        && crate::authz_resource::cross_account::find(&operation, &input, &account_id).is_none()
+        && let Err(e) = extenddb_engine::check_older_form_members(&operation, &input, &state.limits)
+    {
+        record_refused_request(&state.metrics, &e, &account_id, &operation);
+        return error_response(&e, &request_id);
+    }
 
     // A SearchVectors request is checked before it is authorized, as far as
     // the checks need no table: the body, IndexName, SearchVector, TopK, the
@@ -421,7 +439,7 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
-    let bare_nesting = expected_nesting_is_bare(&operation, depth, &input);
+    let bare_nesting = expected_nesting_is_bare(older, &input);
 
     // --- Dispatch segment ---
     // The throttle events of a batch whose every entry a backend throttled:
