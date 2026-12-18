@@ -163,6 +163,7 @@ fn writes(tag: &str) -> Vec<(&'static str, &'static str, Value, &'static str)> {
                "UpdateExpression": "SET yy = :n",
                "ExpressionAttributeValues": {":n": {"N": "1"}}})
     };
+    #[cfg_attr(not(feature = "partiql"), allow(unused_mut))]
     let mut out = vec![
         ("PutItem N", "PutItem", put("pn", n.clone()), "N"),
         (
