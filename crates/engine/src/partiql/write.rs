@@ -98,12 +98,36 @@ pub(super) async fn check_translation(
             {
                 return Err(invalid_delete_returning(returning));
             }
-            build_delete_parts(ctx, delete, params).await.map(drop)
+            build_delete_parts(ctx, delete, params).await?;
+            returning_refusal(delete.returning_refusal.as_deref())
         }
         Statement::Select(_) | Statement::Exists(_) => Err(DynamoDbError::InternalServerError(
             "SELECT or EXISTS routed to the write executor".to_owned(),
         )),
     }
+}
+
+/// The RETURNING refusal the parser held for `stmt`, if any.
+pub(super) fn held_returning_refusal(stmt: &Statement) -> Option<&str> {
+    match stmt {
+        Statement::Update(update) => update.returning_refusal.as_deref(),
+        Statement::Delete(delete) => delete.returning_refusal.as_deref(),
+        _ => None,
+    }
+}
+
+/// The refusal of a RETURNING clause the parser held (see
+/// `UpdateStatement::returning_refusal`). A statement reports it once its
+/// table, parameters and key have passed, as the service does, and before
+/// it is authorized.
+///
+/// # Errors
+///
+/// The held refusal, when there is one.
+fn returning_refusal(refusal: Option<&str>) -> Result<(), DynamoDbError> {
+    refusal.map_or(Ok(()), |text| {
+        Err(DynamoDbError::ValidationException(text.to_owned()))
+    })
 }
 
 // --- response shaping -----------------------------------------------------
