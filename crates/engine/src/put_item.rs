@@ -77,7 +77,7 @@ pub(crate) async fn handle_put_item_with(
             },
             crate::EnumField {
                 json_name: "ReturnItemCollectionMetrics",
-                valid: &["SIZE", "NONE"],
+                valid: crate::COLLECTION_METRICS_VALUES,
                 clause: crate::EnumClause::Named("returnItemCollectionMetrics"),
             },
         ],
