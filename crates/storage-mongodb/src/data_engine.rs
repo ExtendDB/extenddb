@@ -2545,7 +2545,9 @@ impl MongoEngine {
                     if let Some(existing_doc) = existing {
                         let stored_fp = existing_doc.get_str("fingerprint").unwrap_or_default();
                         return Err(if stored_fp == key.fingerprint {
-                            StorageError::IdempotentReplay
+                            StorageError::IdempotentReplay {
+                                created_at: token_created_at(&existing_doc),
+                            }
                         } else {
                             StorageError::IdempotentMismatch
                         });
@@ -2599,7 +2601,9 @@ impl MongoEngine {
                             return Err(
                                 match winner.as_ref().and_then(|d| d.get_str("fingerprint").ok()) {
                                     Some(fp) if fp == key.fingerprint => {
-                                        StorageError::IdempotentReplay
+                                        StorageError::IdempotentReplay {
+                                            created_at: winner.as_ref().and_then(token_created_at),
+                                        }
                                     }
                                     _ => StorageError::IdempotentMismatch,
                                 },
@@ -4123,6 +4127,13 @@ pub(crate) enum CommitOutcome {
     /// The transaction aborted without committing. The caller may re-run
     /// its body in the next loop iteration. Carries the driver's error text.
     RerunBody(String),
+}
+
+/// The `created_at` of a token document, read as `TableKeyInfo::creation_date_time`
+/// is read (`table_engine.rs`): epoch milliseconds, as seconds.
+fn token_created_at(doc: &Document) -> Option<f64> {
+    let created_at = doc.get_datetime("created_at").ok()?;
+    Some(crate::backup_catalog::datetime_epoch_secs(*created_at))
 }
 
 /// Detect a duplicate-key error (E11000, code 11000).

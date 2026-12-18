@@ -494,18 +494,21 @@ pub(super) async fn check_idempotency_token_in_tx(
     token: &str,
     fingerprint: &str,
 ) -> Result<(), StorageError> {
-    let row: Option<(String, bool)> = sqlx::query_as(
+    // `created_at` is read as `TableKeyInfo::creation_date_time` is read
+    // (`ddl.rs`): epoch seconds of the `TIMESTAMPTZ`, microseconds.
+    let row: Option<(String, bool, f64)> = sqlx::query_as(
         r"WITH ins AS (
             INSERT INTO idempotency_tokens (account_id, token, fingerprint)
             VALUES ($1, $2, $3)
             ON CONFLICT (account_id, token) DO UPDATE
                 SET fingerprint = $3, created_at = NOW()
                 WHERE idempotency_tokens.created_at <= NOW() - INTERVAL '10 minutes'
-            RETURNING fingerprint, TRUE AS inserted
+            RETURNING fingerprint, TRUE AS inserted,
+                EXTRACT(EPOCH FROM created_at)::FLOAT8 AS created_epoch
           )
-          SELECT fingerprint, inserted FROM ins
+          SELECT fingerprint, inserted, created_epoch FROM ins
           UNION ALL
-          SELECT fingerprint, FALSE AS inserted
+          SELECT fingerprint, FALSE AS inserted, EXTRACT(EPOCH FROM created_at)::FLOAT8
           FROM idempotency_tokens
           WHERE account_id = $1
             AND token = $2
@@ -521,8 +524,12 @@ pub(super) async fn check_idempotency_token_in_tx(
     .map_err(db_error)?;
 
     match row {
-        Some((_, true)) | None => Ok(()),
-        Some((stored, false)) if stored == fingerprint => Err(StorageError::IdempotentReplay),
-        Some((_, false)) => Err(StorageError::IdempotentMismatch),
+        Some((_, true, _)) | None => Ok(()),
+        Some((stored, false, created_at)) if stored == fingerprint => {
+            Err(StorageError::IdempotentReplay {
+                created_at: Some(created_at),
+            })
+        }
+        Some((_, false, _)) => Err(StorageError::IdempotentMismatch),
     }
 }

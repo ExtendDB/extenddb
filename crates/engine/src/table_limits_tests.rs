@@ -221,7 +221,7 @@ fn rows() -> Vec<Row> {
             index_create("lim-a", 11),
             Some((
                 "ValidationException",
-                "One or more parameter values were invalid: Index already exists: gix".to_owned(),
+                "Attempting to create an index which already exists".to_owned(),
             )),
         ),
         ("a third table, on-demand", on_demand("lim-c"), None),

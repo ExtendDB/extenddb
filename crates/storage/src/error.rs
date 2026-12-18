@@ -52,8 +52,12 @@ pub enum StorageError {
     ConditionFailed(Option<Item>),
     #[error("Transaction canceled")]
     TransactionCanceled(Vec<CancellationReason>),
+    /// A committed token with the same fingerprint. `created_at` is when the
+    /// backend stored the token, as seconds since the Unix epoch in the same
+    /// form as `TableKeyInfo::creation_date_time`, or `None` when the stored
+    /// row carries no time the backend can read.
     #[error("Idempotent replay")]
-    IdempotentReplay,
+    IdempotentReplay { created_at: Option<f64> },
     #[error("Idempotent parameter mismatch")]
     IdempotentMismatch,
     /// A single-item write met a concurrent writer that the backend could not
