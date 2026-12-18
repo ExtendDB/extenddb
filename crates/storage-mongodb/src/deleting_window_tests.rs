@@ -19,8 +19,12 @@
 //! is finished by the call's own task or by the control plane, never left
 //! `DELETING`.
 
+#[path = "deleting_window_entry_tests.rs"]
+mod entry;
 #[path = "deleting_window_finish_tests.rs"]
 mod finish;
+#[path = "deleting_window_race_tests.rs"]
+mod race;
 #[path = "deleting_window_ttl_tests.rs"]
 mod ttl;
 
