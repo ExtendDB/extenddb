@@ -131,7 +131,8 @@ async fn a_consistent_read_string_reaches_the_read_as_its_boolean() {
             "Statement": format!("SELECT payload FROM \"{EVENTS}\".\"{LSI}\" WHERE pk = 'device-1'"),
             "ConsistentRead": sent,
         });
-        ctx.execute_statement(body)
+        let _ = ctx
+            .execute_statement(body)
             .await
             .unwrap_or_else(|e| panic!("{sent:?} failed before storage: {e:?}"));
         let reads = storage.reads();
