@@ -147,11 +147,11 @@ impl Parser {
                 }
             }
         }
-        if ordering_fault(expr, &self.parameter_values)
-            || matches!(expr, WhereExpr::BeginsWith(first, prefix)
+        if matches!(expr, WhereExpr::BeginsWith(first, prefix)
                 if self.call_fault("begins_with", &[first, prefix]))
             || matches!(expr, WhereExpr::AttributeType(first, other)
                 if self.call_fault("attribute_type", &[first, other]))
+            || ordering_fault(expr, &self.parameter_values)
         {
             self.found.ordering_fault_first = true;
             return;
@@ -192,10 +192,12 @@ impl Parser {
     /// parameter or another `size` call, which is checked first (measured
     /// 2026-12-18: `size(1) = 1 AND d = d` and `size(?) = 1 AND d = d` with
     /// a BOOL parameter name `size`). The operand types of `begins_with` and
-    /// `attribute_type` are left to the checks of the condition (#2164), and
-    /// so is the operand type of a `size` call written after one of them
-    /// that those checks refuse (measured 2026-12-18: `begins_with(1, c) AND
-    /// size(1) = 1` names `begins_with` in an `ExecuteTransaction` member).
+    /// `attribute_type` are left to the statement checks, which
+    /// [`ordering_fault`] asks for, and so is the operand type of a `size`
+    /// call written after one of them that those checks refuse, in the same
+    /// predicate too (measured 2026-12-18: `begins_with(1, c) AND size(1) =
+    /// 1` and `c IN [begins_with(1, c), size(1)]` name `begins_with` in an
+    /// `ExecuteTransaction` member).
     ///
     /// In a member of an `ExecuteTransaction` request the fault is the
     /// statement's refusal, without the prefix that names an expression, and
@@ -204,8 +206,11 @@ impl Parser {
     /// with `b = contains(a, a)` after the call, or followed by a member with
     /// `b = contains(a, a)`, and one with `begins_with(c, 1)` followed by
     /// that member, are each refused for the call in
-    /// `TransactStatements[0]`). `ExecuteStatement` and `BatchExecuteStatement`
-    /// leave the fault to the checks of the condition.
+    /// `TransactStatements[0]`). In `ExecuteStatement` and
+    /// `BatchExecuteStatement` the statement checks refuse an operand type or
+    /// a type name before the table lookup (see `operand_types`), and the
+    /// checks of the condition refuse an operand count or a document path
+    /// after it.
     fn call_fault(&mut self, name: &str, args: &[&Operand]) -> bool {
         if !forms::CONDITION_FUNCTIONS.contains(&name) {
             return false;

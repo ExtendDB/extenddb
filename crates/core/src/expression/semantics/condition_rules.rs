@@ -239,16 +239,15 @@ fn walk_condition_function(
 /// filter and a key condition, ahead of the operator count). Without
 /// it, only the value of the second operand is checked for its type. The
 /// `PartiQL` parser refuses a call with it only for `size`, on a call taken
-/// as an operand (see `Parser::call_fault`). So the parse keeps a repeat
-/// written after `begins_with(1, c)`, where the service refuses the number
-/// first (#2164). The semantic pass of the condition a statement is
-/// translated into makes the checks with it.
+/// as an operand (see `Parser::call_fault`). The checks a `PartiQL`
+/// statement gets before the table lookup give it for every call (see
+/// `partiql::operand_types`), and so does the semantic pass of the
+/// condition a statement is translated into.
 ///
 /// `distinct_first` refuses the first operand of a function of two operands
 /// when the second operand repeats it (see `distinct_first_operand`). The
-/// semantic pass gives it. The `PartiQL` parser gives `None`, because a fault
-/// found here is a fault of the call there, which `ExecuteStatement` leaves to
-/// the semantic pass after the table lookup (see `Parser::call_fault`). The
+/// semantic pass gives it. The `PartiQL` parser and the statement checks give
+/// `None`, because a fault found here is a fault of the call there. The
 /// parser keeps a repeat with its own check, which refuses it before the
 /// table lookup (see `Parser::refuse_repeated_first_operand`).
 pub(crate) fn check_call_operands<'a, T>(
