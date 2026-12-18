@@ -908,6 +908,13 @@ mod tests {
                 make_expected(None, None, Some(deep(n("bob")))),
                 number("bob"),
             ),
+            (
+                ExpectedAttributeValue {
+                    exists: Some(true),
+                    ..make_expected(None, None, Some(n("bob")))
+                },
+                number("bob"),
+            ),
         ];
         for (tested, want) in rows {
             let label = format!("{tested:?}");

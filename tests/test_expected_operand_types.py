@@ -143,6 +143,10 @@ MISSING = [
     ("put-list-without-operator-abc", "put", {"a": {"AttributeValueList": [_n("abc")]}}, ONLY.format("a")),
     ("update-list-without-operator-abc", "update", {"a": {"AttributeValueList": [_n("abc")]}}, ONLY.format("a")),
     ("delete-exists-true-list-abc", "delete", {"a": {"Exists": True, "AttributeValueList": [_n("abc")]}}, ONLY.format("a")),
+    # The number of a `Value` beside `Exists` true is read too.
+    ("put-exists-true-value-bob", "put", {"a": {"Exists": True, "Value": _n("bob")}}, NOT_A_NUMBER.format("bob")),
+    ("update-exists-true-value-bob", "update", {"a": {"Exists": True, "Value": _n("bob")}}, NOT_A_NUMBER.format("bob")),
+    ("delete-exists-true-value-bob", "delete", {"a": {"Exists": True, "Value": _n("bob")}}, NOT_A_NUMBER.format("bob")),
 ]
 
 # ExtendDB sends the ConditionalOperator text without the prefix.
@@ -155,6 +159,9 @@ CONDOP_TEXT = pytest.mark.xfail(
 CONDOP = "1 validation error detected: ConditionalOperator can only be used when Filter or Expected has two or more elements"
 EAV = "1 validation error detected: ExpressionAttributeValues can only be specified when using expressions"
 EAN = "1 validation error detected: ExpressionAttributeNames can only be specified when using expressions"
+SIZE = "1 validation error detected: ExpressionAttributeValues exceeds max size"
+# 2 MiB and one byte in one value: over the size limit of ExpressionAttributeValues.
+BIG = _s("x" * (2 * 1024 * 1024 + 1))
 # The number `bob` in the `Value` of `a` beside a fault of another member, on
 # a table name that no table carries: the other fault comes first.
 # (id, write, members, message, marks)
@@ -167,6 +174,10 @@ NUMBER_BESIDE = [
     ("delete-values-without-expression", "delete", {"ExpressionAttributeValues": {":v": _s("x")}}, EAV, ()),
     ("update-value-number", "update", {"ExpressionAttributeValues": {":v": _n("abc")}}, NOT_A_NUMBER.format("abc"), ()),
     ("update-add-a-string", "update", {"AttributeUpdates": {"c": {"Action": "ADD", "Value": _s("z")}}}, INVALID + "ADD action is not supported for the type S", ()),
+    ("update-delete-a-number", "update", {"AttributeUpdates": {"c": {"Action": "DELETE", "Value": _n("1")}}}, INVALID + "DELETE action with value is not supported for the type N", ()),
+    ("put-values-over-2-mib", "put", {"ExpressionAttributeValues": {":big": BIG}}, SIZE, ()),
+    ("update-values-over-2-mib", "update", {"ExpressionAttributeValues": {":big": BIG}}, SIZE, ()),
+    ("delete-values-over-2-mib", "delete", {"ExpressionAttributeValues": {":big": BIG}}, SIZE, ()),
 ]
 
 # Shapes the checks accept: (id, Expected, whether the UpdateItem of k1 runs).

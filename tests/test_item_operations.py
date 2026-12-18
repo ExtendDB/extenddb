@@ -837,6 +837,21 @@ class TestNestingDepth:
             EXPECTED_NESTED,
             id="in-number-deep-bad-number",
         ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(33), {"N": "bob"}]}},
+            EXPECTED_NESTED,
+            id="eq-deep-then-bad-number",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "BETWEEN", "AttributeValueList": [_deep_map(33), {"N": "bob"}]}},
+            EXPECTED_NESTED,
+            id="between-deep-then-bad-number",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "IN", "AttributeValueList": [_deep_map(33), {"NS": ["bob"]}]}},
+            EXPECTED_NESTED,
+            id="in-deep-then-ns-bad-number",
+        ),
         # The field checks of the entry come ahead of its numbers.
         pytest.param(
             {"a": {"Value": _deep_map(33), "ComparisonOperator": "IN", "AttributeValueList": [{"N": "bob"}]}},
