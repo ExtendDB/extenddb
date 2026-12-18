@@ -90,13 +90,17 @@ pub(crate) fn concurrent_owner_error(ttl_enabled: bool) -> StorageError {
 /// its base row (`claimed_row_times`).
 ///
 /// The delete leaves the claim columns to the conditional release, so its
-/// tombstones cover no claim a later writer takes (#1585). A put or update
-/// that stalled past its claim writes at the time it pinned before this
-/// request claimed, so the item's cells go no lower than this request's
-/// pinned time, and that write stays deleted.
+/// tombstones cover no claim a later writer takes (#1585). Every write this
+/// version makes to the row is stamped with a Paxos ballot, a claimed put's
+/// or update's batch with its claim's (`data::claim_time`), so the item's
+/// tombstones go at the later of the cells' write times and this request's
+/// own claim's ballot. A put or update that stalled past its claim writes at
+/// its claim's ballot, below this request's, and stays deleted. A later
+/// claim's ballot is above this request's, so no later write lands below the
+/// tombstones, whatever the host's clock reads.
 struct ClaimedRowTimes {
     /// The latest of the write times of `item_data` and `version` and the
-    /// request's pinned time; none when the row holds neither cell.
+    /// claim's ballot; none when the row holds neither cell.
     item: Option<i64>,
     /// The write time of `created_to_prepare`. Only transactions write it, at
     /// their Paxos ballot, so it is below this request's claim. A row that a
@@ -135,18 +139,26 @@ impl ClaimedRowTimes {
         batch
     }
 
+    /// The write timestamp of the rest of the batch: index tombstones carry
+    /// their own, and the queue entries and stream record take this one, no
+    /// lower than the claim's ballot, so they land above the entries a claimed
+    /// put or update wrote at its own claim's ballot.
+    fn batch_at(&self, pinned: i64) -> i64 {
+        self.item.or(self.claim).unwrap_or(pinned)
+    }
+
     /// Hold the claim until the coordinator's clock has passed the time the
-    /// item's cells are deleted at, and at most `AHEAD_WARNING_MICROS`. The
-    /// wait counts from `pinned_at`, the instant the request pinned its time
-    /// after the claim answered. The coordinator chose the claim's ballot
-    /// before the claim's first Paxos round, so with the clocks in step the
-    /// pinned time is above the ballot in nearly every call, and the wait is
-    /// the claim's latency plus 1 ms. A lead of this host's clock over the
-    /// coordinator's adds to the wait. Without the wait, a Paxos write after
-    /// the release could land below the tombstone and stay hidden.
+    /// item's cells are deleted at, when that time is above the claim's
+    /// ballot, and at most `AHEAD_WARNING_MICROS`. Only a cell that an earlier
+    /// version of ExtendDB wrote at the application clock can sit above the
+    /// ballot; every other write is stamped with a ballot below this
+    /// request's claim, and the tombstones then sit at the ballot and need no
+    /// wait. The wait counts from `pinned_at`, the instant the request pinned
+    /// its time after the claim answered. Without the wait, a Paxos write
+    /// after the release could land below such a tombstone and stay hidden.
     async fn wait_for_coordinator(&self, pinned_at: tokio::time::Instant) {
         if let (Some(item), Some(claim)) = (self.item, self.claim)
-            && item >= claim
+            && item > claim
         {
             let wait = item - claim + 1_000;
             static LAST_WARNED: std::sync::atomic::AtomicI64 =
@@ -510,6 +522,7 @@ impl CassandraEngine {
             let ttl_claim = if allowed_prepared_txn_id.is_some() {
                 allowed_prepared_txn_id
             } else if ttl_config.is_some() {
+                crate::test_hooks::claim_clock::before_delete_claim(&key_info.account_id).await;
                 self.acquire_ttl_mutation_claim(key_info, key, old_item_opt.as_ref())
                     .await?
             } else {
@@ -553,7 +566,7 @@ impl CassandraEngine {
                     &data_keyspace,
                     &ddb_table,
                     &pk_text,
-                    chrono::Utc::now().timestamp_millis(),
+                    super::claim_time::host_clock(&key_info.account_id) / 1_000,
                 )
                 .await?;
                 let fence_cql = format!(
@@ -654,10 +667,14 @@ impl CassandraEngine {
                     sk_to_value(&sk),
                 ]);
                 // Only a claimed row reaches this batch (an unclaimed delete
-                // took the fence above). The batch carries the pinned mutation
-                // timestamp, as the claimed write path's does, and the base
-                // row's deletes carry their own (`ClaimedRowTimes`); the queue
-                // entries carry the version-domain stamp for the worker.
+                // took the fence above). The base row's deletes carry their own
+                // timestamps and the rest of the batch the claim's ballot or
+                // later (`ClaimedRowTimes`). The index tombstones carry the
+                // host clock reading pinned after the claim, as on main: with
+                // the hosts' clocks in step it is above the index rows of a
+                // write that landed between the delete's read and its claim.
+                // The queue entries carry the version-domain stamp for the
+                // worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
@@ -673,7 +690,6 @@ impl CassandraEngine {
                         &pk_text,
                         Some((&sk, sk_col)),
                         ttl_claim,
-                        mutation_timestamp,
                     )
                     .await
                 {
@@ -684,14 +700,14 @@ impl CassandraEngine {
                     }
                 };
                 let mut batch = times.delete_base_row(
-                    batch().with_timestamp(mutation_timestamp),
+                    batch().with_timestamp(times.batch_at(mutation_timestamp)),
                     &format!("{data_keyspace}.{ddb_table}"),
                     &format!("pk = ? AND {sk_col} = ?"),
                     &delete_qv,
                 );
 
                 if !indexes.is_empty()
-                    && let Err(error) = super::index::sync_indexes(
+                    && let Err(error) = super::index::sync_indexes_at(
                         &mut batch,
                         &data_keyspace,
                         &key_info.key_schema,
@@ -700,6 +716,7 @@ impl CassandraEngine {
                         old_item_opt.as_ref(),
                         None,
                         sys_delay,
+                        Some(mutation_timestamp),
                     )
                 {
                     held.release().await;
@@ -830,6 +847,7 @@ impl CassandraEngine {
             let ttl_claim = if allowed_prepared_txn_id.is_some() {
                 allowed_prepared_txn_id
             } else if ttl_config.is_some() {
+                crate::test_hooks::claim_clock::before_delete_claim(&key_info.account_id).await;
                 self.acquire_ttl_mutation_claim(key_info, key, old_item_opt.as_ref())
                     .await?
             } else {
@@ -860,7 +878,7 @@ impl CassandraEngine {
                     &data_keyspace,
                     &ddb_table,
                     &pk_text,
-                    chrono::Utc::now().timestamp_millis(),
+                    super::claim_time::host_clock(&key_info.account_id) / 1_000,
                 )
                 .await?;
                 let fence_cql = format!(
@@ -961,10 +979,14 @@ impl CassandraEngine {
                     cdrs_tokio::types::value::Value::from(pk_text.as_str()),
                 ]);
                 // Only a claimed row reaches this batch (an unclaimed delete
-                // took the fence above). The batch carries the pinned mutation
-                // timestamp, as the claimed write path's does, and the base
-                // row's deletes carry their own (`ClaimedRowTimes`); the queue
-                // entries carry the version-domain stamp for the worker.
+                // took the fence above). The base row's deletes carry their own
+                // timestamps and the rest of the batch the claim's ballot or
+                // later (`ClaimedRowTimes`). The index tombstones carry the
+                // host clock reading pinned after the claim, as on main: with
+                // the hosts' clocks in step it is above the index rows of a
+                // write that landed between the delete's read and its claim.
+                // The queue entries carry the version-domain stamp for the
+                // worker.
                 let delete_stamp =
                     match super::version::next_row_version_at(version, mutation_timestamp) {
                         Ok(stamp) => stamp,
@@ -976,14 +998,7 @@ impl CassandraEngine {
                 // Read after the partition_max_delete_timestamp write, which is a
                 // column of this row on a table without a sort key.
                 let times = match self
-                    .claimed_row_times(
-                        &data_keyspace,
-                        &ddb_table,
-                        &pk_text,
-                        None,
-                        ttl_claim,
-                        mutation_timestamp,
-                    )
+                    .claimed_row_times(&data_keyspace, &ddb_table, &pk_text, None, ttl_claim)
                     .await
                 {
                     Ok(times) => times,
@@ -993,14 +1008,14 @@ impl CassandraEngine {
                     }
                 };
                 let mut batch = times.delete_base_row(
-                    batch().with_timestamp(mutation_timestamp),
+                    batch().with_timestamp(times.batch_at(mutation_timestamp)),
                     &format!("{data_keyspace}.{ddb_table}"),
                     "pk = ?",
                     &delete_qv,
                 );
 
                 if !indexes.is_empty()
-                    && let Err(error) = super::index::sync_indexes(
+                    && let Err(error) = super::index::sync_indexes_at(
                         &mut batch,
                         &data_keyspace,
                         &key_info.key_schema,
@@ -1009,6 +1024,7 @@ impl CassandraEngine {
                         old_item_opt.as_ref(),
                         None,
                         sys_delay,
+                        Some(mutation_timestamp),
                     )
                 {
                     held.release().await;
@@ -1614,7 +1630,7 @@ impl CassandraEngine {
 
     /// The write times of the base row's cells, read while the delete holds
     /// `claim`, so no other writer changes them before its batch (#1585), with
-    /// the item's raised to the request's `pinned` time. A claim that expired
+    /// the item's raised to the claim's ballot. A claim that expired
     /// while the request stalled answers the retryable conflict: another
     /// owner can have written the row since.
     async fn claimed_row_times(
@@ -1624,7 +1640,6 @@ impl CassandraEngine {
         pk: &str,
         sk: Option<(&extenddb_storage::util::SortKeyValue, &str)>,
         claim: Option<uuid::Uuid>,
-        pinned: i64,
     ) -> Result<ClaimedRowTimes, StorageError> {
         let columns = if sk.is_some() {
             "prepared_txn_id, WRITETIME(item_data) AS item_at, WRITETIME(version) AS version_at, \
@@ -1651,8 +1666,9 @@ impl CassandraEngine {
             return Err(concurrent_owner_error(true));
         };
         let at = |name: &str| -> Option<i64> { row.get_by_name(name).ok().flatten() };
+        let floor = at("claim_at").unwrap_or(i64::MIN);
         Ok(ClaimedRowTimes {
-            item: at("item_at").max(at("version_at")).map(|at| at.max(pinned)),
+            item: at("item_at").max(at("version_at")).map(|at| at.max(floor)),
             marker: at("marker_at"),
             partition_delete: at("partition_delete_at"),
             claim: at("claim_at"),

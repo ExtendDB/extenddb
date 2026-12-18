@@ -132,13 +132,19 @@ the ledger's image.
   after the delete began belongs to a write that started after the delete,
   which the delete is ordered before. Retrying into it deleted a concurrent
   create's item and widened the three-writer case below.
-- The TTL-claimed write path keeps the mutation timestamp it pins after taking
-  the claim as its batch timestamp, because the claim cells that batch clears
-  must not land above a later claim's Paxos timestamp; its version is computed
-  with that timestamp as the clock reading, so the stored version is never
-  below the cells the batch wrote. On a TTL table the index rows are therefore
-  ordered by the pinned wall-clock timestamps, and the claim is what serializes
-  the writers.
+- The TTL-claimed put or update stamps its batch with the Paxos ballot of its
+  own claim (ADR-0010), so the item's cells land between the writes before the
+  claim and the lightweight transactions after it. Its version is computed
+  with the host clock reading it takes after the claim, and its index
+  statements carry that version, as on the unclaimed path, so the index rows
+  of puts, updates and transactions on a TTL table are ordered by version,
+  and the claim is what serializes the writers. The claimed delete stamps its
+  index tombstones with the host clock reading it pins after its claim; with
+  the ExtendDB hosts' clocks apart, their order against an index row another
+  host wrote depends on those clocks. Index rows keep the host's clock and not
+  the ballot
+  because a transaction's commit derives its version, and its index stamps,
+  from the host's clock too.
 - Recovery that applies a commit fence stamps its index batch with the version
   it stored. When the fence does not apply, the row was either committed by the
   live path before the crash or taken by a later writer. A row that holds this

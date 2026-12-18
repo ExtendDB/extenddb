@@ -36,10 +36,13 @@
 //! ahead forward for the rest of the row's history, so the ExtendDB hosts'
 //! clocks must agree. A write that finds a version more than
 //! [`AHEAD_WARNING_MICROS`] ahead of its own clock logs a warning, at most
-//! once a minute. Only index rows carry the version as their write timestamp:
-//! the queue rows and stream records written beside them keep Cassandra's,
-//! so the GSI worker's delete of an applied queue entry, which carries
-//! Cassandra's timestamp, always lands above the entry.
+//! once a minute. Only index rows carry the version as their write timestamp.
+//! On an unclaimed write the queue rows and stream records written beside them
+//! keep Cassandra's timestamp, so the GSI worker's delete of an applied queue
+//! entry, which carries Cassandra's timestamp, lands above the entry. On a
+//! claimed write on a TTL table they carry the claim's Paxos ballot
+//! (`data::claim_time`), which Cassandra also takes from a coordinator's
+//! clock.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
