@@ -123,6 +123,13 @@ def fvtable(dynamodb_client, htable):
         ("pk = 'fv-1' AND b = attribute_exists(a)", ["fv-1"]),
         ("pk = 'fv-3' AND b = attribute_exists(a)", []),
         ("b = contains(a, size(a))" + OF_FV, ["fv-2", "fv-3"]),
+        # A call as an argument of contains or attribute_type (#2131).
+        ("contains(a, attribute_exists(b))" + OF_FV, []),
+        ("attribute_type(attribute_exists(a), 'BOOL')" + OF_FV, sorted(OPERAND_ITEMS)),
+        (
+            "begins_with(a, attribute_exists(b))",
+            ("ValidationException", BOOL_OPERAND.format("begins_with")),
+        ),
         ("pk < attribute_exists(a)", ("ValidationException", BOOL_OPERAND.format("<"))),
         ("n <= attribute_exists(a)", ("ValidationException", BOOL_OPERAND.format("<="))),
         ("n > contains(a, 'x')", ("ValidationException", BOOL_OPERAND.format(">"))),
@@ -176,6 +183,15 @@ def test_condition_function_as_a_comparison_operand(dynamodb_client, fvtable, co
         (
             "UPDATE \"{t}\" SET c = 1 WHERE pk = 'fw-w' AND b < attribute_exists(a)",
             ("ValidationException", BOOL_OPERAND.format("<")),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = 'fw-w' "
+            "AND attribute_type(attribute_exists(a), 'BOOL')",
+            None,
+        ),
+        (
+            "DELETE FROM \"{t}\" WHERE pk = 'fw-w' AND contains(attribute_exists(a), 1)",
+            CHECK_FAILED,
         ),
     ],
 )
@@ -600,6 +616,8 @@ def test_a_prefix_parameter_written_before_a_repeat_in_a_batch(dynamodb_client, 
             REPEAT.format("contains", "[a]"),
         ),
         (["b = attribute_exists(1)"], DOCUMENT_PATH.format("attribute_exists")),
+        # Measured 2026-12-18 (#2131).
+        (["begins_with(a, attribute_exists(b))"], BOOL_OPERAND.format("begins_with")),
         (["begins_with(c, 1)", "b = contains(a, a)"], BEGINS_WITH_N),
         (
             ["b = attribute_exists(1) AND b = contains(a, a)"],
