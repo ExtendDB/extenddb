@@ -113,7 +113,7 @@ where
     }
     let wrong_type = |value: &Value| match kind {
         MapKind::Names => !value.is_string() && !value.is_null(),
-        MapKind::Values => !value.is_null() && check_types(value).is_err(),
+        MapKind::Values => !value.is_null() && check_types(value, decode_padded_base64).is_err(),
     };
     for value in raw.values().filter(|value| wrong_type(value)) {
         convert(value.clone()).map_err(de::Error::custom)?;
@@ -136,6 +136,41 @@ where
         out.insert(key, converted);
     }
     Ok(Some(out))
+}
+
+/// Deserialize a `ReadCapacityUnits` or `WriteCapacityUnits` figure. This
+/// reader truncates a fraction toward zero and saturates a figure outside the
+/// 64-bit range. `DynamoDB` saturates an integer outside that range, and a
+/// figure whose integer part has 20 or more digits (measured 2026-11-14,
+/// 2026-11-18 and December 2026). It wraps a figure with a fraction or an
+/// exponent modulo 2^64 when its integer part has 19 digits and lies outside
+/// that range. In December 2026 `DynamoDB` read `9.3e18` as
+/// -9146744073709551616, where this reader reads 9223372036854775807. No
+/// wrapped figure lands in 1 to 1000000000000, so both refuse such a figure,
+/// with different texts.
+/// The saturation goes only as far as the largest 64-bit float, the largest
+/// number `serde_json` reads. A larger figure, such as `1e400`, gets the parse
+/// error `number out of range`, where `DynamoDB` reads it as
+/// 9223372036854775807 too (measured 2026-12-03).
+/// A figure with a fraction is read as a 64-bit float before the truncation,
+/// because the body is parsed before this reader runs. `DynamoDB` truncates
+/// the written decimal. So the answers differ where the float is the next
+/// integer up: `1.9999999999999999` reads as 2, where `DynamoDB` reads 1
+/// (measured in us-east-1 in December 2026). #1203 tracks the exact reading.
+///
+/// # Errors
+///
+/// Returns the deserializer error type when the value is not a number, or is
+/// a number past the largest 64-bit float.
+pub fn deserialize_capacity_units<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let number = serde_json::Number::deserialize(deserializer)?;
+    // `as` truncates a float toward zero and saturates it at the 64-bit bounds.
+    #[allow(clippy::cast_possible_truncation)]
+    let float = || number.as_f64().map_or(0, |v| v as i64);
+    Ok(number.as_i64().unwrap_or_else(float))
 }
 
 /// Deserialize `ExpressionAttributeNames`: keys are `#<ident>` (at most 255
@@ -220,15 +255,27 @@ where
 /// model cannot read: a value that is not a JSON object, or a member with a
 /// payload of the wrong JSON type.
 pub fn check_parameter_types(parameters: &[Value]) -> Result<(), String> {
-    parameters.iter().try_for_each(check_types)
+    parameters
+        .iter()
+        .try_for_each(|parameter| check_types(parameter, decode_padded_base64))
 }
 
-/// A `B` text and each `BS` member must carry their `=` padding. A PartiQL
-/// parameter without it is refused (measured 2026-11-21). An expression
-/// attribute value without it is readable, but it goes to the attribute value
-/// model ahead of the key checks, so a second fault in the same value, such as
-/// a `BS` whose members decode alike, is refused first (measured 2026-12-13).
-fn check_types(value: &Value) -> Result<(), String> {
+/// [`check_parameter_types`] of one wire attribute value, with `decode` for
+/// each `B` text and `BS` member. The `PartiQL` checks decode them with their
+/// `=` padding: a parameter without it is refused (measured 2026-11-21). An
+/// expression attribute value without it is readable, but it goes to the
+/// attribute value model ahead of the key checks, so a second fault in the
+/// same value, such as a `BS` whose members decode alike, is refused first
+/// (measured 2026-12-13).
+///
+/// # Errors
+///
+/// The refusal of `decode`, or the description of the first payload of the
+/// wrong JSON type.
+pub fn check_types(
+    value: &Value,
+    decode: fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     let Value::Object(members) = value else {
         return Err(AttributeValue::deserialize(value).err().map_or_else(
             || "an attribute value must be a JSON object".to_owned(),
@@ -238,7 +285,7 @@ fn check_types(value: &Value) -> Result<(), String> {
     for (tag, payload) in typed_members(members) {
         match (tag, payload) {
             ("S" | "N", Value::String(_)) | ("NULL" | "BOOL", Value::Bool(_)) => {}
-            ("B", Value::String(text)) => drop(decode_padded_base64(text)?),
+            ("B", Value::String(text)) => drop(decode(text)?),
             ("SS" | "NS", Value::Array(items)) => {
                 if items
                     .iter()
@@ -250,7 +297,7 @@ fn check_types(value: &Value) -> Result<(), String> {
             ("BS", Value::Array(items)) => {
                 for item in items {
                     match item {
-                        Value::String(text) => drop(decode_padded_base64(text)?),
+                        Value::String(text) => drop(decode(text)?),
                         Value::Null => {}
                         _ => return Err("BS member must be a base64 string".to_owned()),
                     }
@@ -258,12 +305,12 @@ fn check_types(value: &Value) -> Result<(), String> {
             }
             ("M", Value::Object(entries)) => {
                 for member in entries.values().filter(|member| !member.is_null()) {
-                    check_types(member)?;
+                    check_types(member, decode)?;
                 }
             }
             ("L", Value::Array(items)) => {
                 for item in items.iter().filter(|item| !item.is_null()) {
-                    check_types(item)?;
+                    check_types(item, decode)?;
                 }
             }
             (tag, _) => return Err(wrong_payload(tag)),

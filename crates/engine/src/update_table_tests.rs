@@ -4,6 +4,7 @@
 //! Unit tests for the `UpdateTable` request checks.
 
 use super::*;
+use extenddb_core::validation::index_budget::projected_after_index_updates;
 use extenddb_storage::error::StorageError;
 
 /// Enabling a stream without a view type is refused with the service's
@@ -113,8 +114,7 @@ fn a_stream_change_refuses_its_companions() {
 #[test]
 fn projected_total_counts_kept_indexes_and_created_ones() {
     use extenddb_core::types::{
-        GlobalSecondaryIndexUpdate, GsiDescription, LsiDescription, Projection, ProjectionType,
-        TableDescription,
+        GsiDescription, LsiDescription, Projection, ProjectionType, TableDescription,
     };
     let include = |n: usize| Projection {
         projection_type: ProjectionType::Include,
@@ -157,29 +157,69 @@ fn projected_total_counts_kept_indexes_and_created_ones() {
         }]),
         ..Default::default()
     };
-    let create = |n: usize| -> GlobalSecondaryIndexUpdate {
-        serde_json::from_value(serde_json::json!({ "Create": {
+    let create = |n: usize| {
+        serde_json::json!({ "Create": {
             "IndexName": "new", "KeySchema": [],
             "Projection": serde_json::to_value(include(n)).unwrap(),
-        }}))
+        }})
+    };
+    let delete = serde_json::json!({ "Delete": { "IndexName": "dropped" } });
+    let gsi_updates = |updates: serde_json::Value| -> UpdateTableInput {
+        serde_json::from_value(
+            serde_json::json!({"TableName": "t", "GlobalSecondaryIndexUpdates": updates}),
+        )
         .unwrap()
     };
-    let delete: GlobalSecondaryIndexUpdate =
-        serde_json::from_value(serde_json::json!({ "Delete": { "IndexName": "dropped" } }))
-            .unwrap();
 
-    assert_eq!(projected_after_gsi_updates(&existing, &[create(1)]), 101);
-    assert_eq!(
-        projected_after_gsi_updates(&existing, &[create(1), delete]),
-        51
-    );
+    let one = gsi_updates(serde_json::json!([create(1)]));
+    assert_eq!(projected_after_index_updates(&existing, &one), 101);
+    let with_delete = gsi_updates(serde_json::json!([create(1), delete]));
+    assert_eq!(projected_after_index_updates(&existing, &with_delete), 51);
     assert!(
-        extenddb_core::validation::validate_projected_attribute_total(projected_after_gsi_updates(
-            &existing,
-            &[create(1)]
-        ))
+        extenddb_core::validation::validate_projected_attribute_total(
+            projected_after_index_updates(&existing, &one)
+        )
         .is_err()
     );
+}
+
+/// A table's vector indexes, and a created one, count in the budget: an
+/// `INCLUDE` index of 19 names adds 20, a created `KEYS_ONLY` index adds its
+/// vector attribute and a created `ALL` index adds nothing (measured
+/// 2026-12-17).
+#[test]
+fn projected_total_counts_the_vector_indexes() {
+    let vector = |name: &str, projection: serde_json::Value| {
+        serde_json::json!({
+            "IndexName": name, "VectorAttribute": {"AttributeName": format!("{name}-emb")},
+            "Dimensions": 4, "DistanceFunction": "COSINE", "Projection": projection,
+        })
+    };
+    let names: Vec<String> = (0..19).map(|i| format!("v{i}")).collect();
+    let mut description = vector(
+        "vix",
+        serde_json::json!({"ProjectionType": "INCLUDE", "NonKeyAttributes": names}),
+    );
+    let fields = description.as_object_mut().unwrap();
+    fields.insert("IndexStatus".to_owned(), serde_json::json!("ACTIVE"));
+    fields.insert("IndexSizeBytes".to_owned(), serde_json::json!(0));
+    fields.insert("ItemCount".to_owned(), serde_json::json!(0));
+    fields.insert("IndexArn".to_owned(), serde_json::json!("arn"));
+    let existing = extenddb_core::types::TableDescription {
+        vector_indexes: Some(vec![serde_json::from_value(description).unwrap()]),
+        ..Default::default()
+    };
+    let vector_create = |projection: serde_json::Value| -> UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": "t",
+            "VectorIndexUpdates": [{"Create": vector("new", projection)}],
+        }))
+        .unwrap()
+    };
+    let keys_only = vector_create(serde_json::json!({"ProjectionType": "KEYS_ONLY"}));
+    assert_eq!(projected_after_index_updates(&existing, &keys_only), 21);
+    let all = vector_create(serde_json::json!({"ProjectionType": "ALL"}));
+    assert_eq!(projected_after_index_updates(&existing, &all), 20);
 }
 
 /// A backend that cannot serve the request reports a 400, not a 500.
@@ -371,7 +411,10 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         "Attempt to change a resource which is still in use: Table IOPS are currently being \
          updated. Table: t",
     ));
-    let taken = |message| Some(("ValidationException", message));
+    let taken = Some((
+        "ValidationException",
+        "Attempting to create an index which already exists",
+    ));
     let index_in_use = Some((
         "ResourceInUseException",
         "Attempt to change a resource which is still in use: Can't create or delete indexes \
@@ -384,20 +427,90 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         (TableStatus::Updating, creating("new"), index_in_use),
         (TableStatus::Updating, raising_and_creating, iops),
         (TableStatus::Updating, on_demand_and_creating, iops),
-        (
-            TableStatus::Active,
-            creating("g"),
-            taken("One or more parameter values were invalid: Index already exists: g"),
-        ),
-        (
-            TableStatus::Active,
-            creating("l"),
-            taken("One or more parameter values were invalid: Index already exists: l"),
-        ),
+        (TableStatus::Active, creating("g"), taken),
+        (TableStatus::Active, creating("l"), taken),
         (TableStatus::Active, creating("new"), None),
     ] {
         let got = refuse_ahead_of_the_maxima(&input, &existing(status)).err();
         let got = got.as_ref().map(|e| (e.error_type(), e.message()));
         assert_eq!(got, want, "{status:?} {input:?}");
+    }
+}
+
+/// A deleted GSI is listed `DELETING` in its place, with the members the
+/// service gives it (measured in us-east-1 on 2026-12-18), also when the
+/// store's answer has no `GlobalSecondaryIndexes` member. Its
+/// `ProvisionedThroughput` has the two units of the index, with
+/// `NumberOfDecreasesToday` 0 and no change times.
+#[test]
+fn a_deleted_gsi_is_listed_deleting_in_its_place() {
+    use extenddb_core::types::{
+        GsiDescription, Projection, ProjectionType, ProvisionedThroughputDescription,
+    };
+    let gsi = |name: &str| GsiDescription {
+        index_name: name.to_owned(),
+        key_schema: Vec::new(),
+        projection: Projection {
+            projection_type: ProjectionType::All,
+            non_key_attributes: None,
+        },
+        index_status: "ACTIVE".to_owned(),
+        provisioned_throughput: None,
+        index_size_bytes: 0,
+        item_count: 0,
+        index_arn: format!("arn/{name}"),
+        warm_throughput: None,
+        warm_throughput_record: None,
+    };
+    // An index whose throughput was raised and then lowered to 1 and 1.
+    let changed = GsiDescription {
+        provisioned_throughput: Some(ProvisionedThroughputDescription {
+            read_capacity_units: 1,
+            write_capacity_units: 1,
+            number_of_decreases_today: 1,
+            last_increase_date_time: Some(1.0),
+            last_decrease_date_time: Some(2.0),
+        }),
+        ..gsi("a")
+    };
+    let deleting = |name: &str, units: i64| {
+        serde_json::json!({"IndexName": name, "IndexStatus": "DELETING", "IndexSizeBytes": 0,
+                           "ItemCount": 0, "IndexArn": format!("arn/{name}"),
+                           "ProvisionedThroughput": {"ReadCapacityUnits": units,
+                                                     "WriteCapacityUnits": units,
+                                                     "NumberOfDecreasesToday": 0}})
+    };
+    let listed = |names: &[&str]| -> Vec<serde_json::Value> {
+        names
+            .iter()
+            .map(|n| serde_json::to_value(gsi(n)).unwrap())
+            .collect()
+    };
+    for (before, deleted, answer, want) in [
+        (vec![gsi("a")], "a", None, vec![deleting("a", 0)]),
+        (
+            vec![gsi("a"), gsi("b")],
+            "b",
+            Some(listed(&["a"])),
+            [listed(&["a"]), vec![deleting("b", 0)]].concat(),
+        ),
+        (
+            vec![gsi("a"), gsi("b"), gsi("c")],
+            "b",
+            Some(listed(&["a", "c"])),
+            [listed(&["a"]), vec![deleting("b", 0)], listed(&["c"])].concat(),
+        ),
+        (vec![changed], "a", None, vec![deleting("a", 1)]),
+    ] {
+        let mut out = serde_json::json!({"TableDescription": {"TableName": "t"}});
+        if let Some(answer) = answer {
+            out["TableDescription"]["GlobalSecondaryIndexes"] = answer.into();
+        }
+        list_deleting_indexes(&mut out, &before, &[deleted.to_owned()]);
+        assert_eq!(
+            out["TableDescription"]["GlobalSecondaryIndexes"],
+            serde_json::json!(want),
+            "{before:?}"
+        );
     }
 }

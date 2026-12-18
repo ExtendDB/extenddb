@@ -8,11 +8,15 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection};
+use extenddb_core::expression::{
+    ExpressionKind, ExpressionMaps, Projection, deep_path_roots, expression_paths,
+    refuse_read_path_into_key,
+};
 use extenddb_core::types::{
     IndexType, ProjectionType, ScanInput, ScanOutput, Select, TableKeyInfo,
     VECTOR_INDEX_BACKFILLING_SCAN_PREFIX, VECTOR_INDEX_SCAN_NOT_SUPPORTED,
 };
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use crate::OperationContext;
@@ -92,6 +96,7 @@ pub async fn handle_scan(
     // together, and Segment is below TotalSegments, is checked after the
     // expressions (see below).
     validate_scan_ranges(&input)?;
+    extenddb_core::validation::table_name_length::validate_table_arn_length(&input.table_name)?;
 
     extenddb_core::validation::validate_no_expression_param_mixing(
         &[
@@ -103,6 +108,12 @@ pub async fn handle_scan(
             ("ProjectionExpression", has_pe),
             ("FilterExpression", has_fe),
         ],
+    )?;
+    // Values over the size limit come next, ahead of an empty
+    // FilterExpression (measured 2026-12-15).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
     )?;
     // An empty FilterExpression comes next (see `expression_helpers::empty`).
     crate::expression_helpers::empty::refuse_empty_expression(
@@ -174,13 +185,22 @@ pub async fn handle_scan(
     // missing table and an unknown IndexName, and an undefined placeholder or
     // an operand of the wrong type beats the count). A legacy ScanFilter of
     // 160 conditions is accepted (measured 2026-10-25), so it is not counted.
+    // The size of the filter with its names and values follows the count
+    // (measured 2026-12-15).
     if filter_maps.is_none()
         && let Some(ref f) = filter
+        && let Some(text) = input.filter_expression.as_deref()
     {
         extenddb_core::expression::validate_operator_count(
             f,
             ExpressionKind::Filter,
             ctx.limits.max_expression_operators,
+        )?;
+        extenddb_core::expression::check_resolved_expression_size(
+            text,
+            &maps,
+            ExpressionKind::Filter,
+            &ctx.limits,
         )?;
     }
 
@@ -395,6 +415,15 @@ pub async fn handle_scan(
         key_info.clone()
     };
 
+    // A projection path, then a filter path, into a key attribute of the
+    // table or of the index scanned (measured 2026-12-12).
+    let key_paths = projection
+        .iter()
+        .flat_map(|(paths, _)| paths)
+        .map(Vec::as_slice)
+        .chain(filter.iter().flat_map(expression_paths));
+    refuse_read_path_into_key(&deep_path_roots(key_paths, &maps)?, &scan_key_info, false)?;
+
     // Validate Select vs ProjectionExpression and index requirements
     if let Some(Select::AllProjectedAttributes) = input.select
         && index_info.is_none()
@@ -486,6 +515,8 @@ pub async fn handle_scan(
         index_proj,
         base_key_schema: &key_info.key_schema,
     };
+    let strongly_consistent = input.consistent_read == Some(true);
+    let read_opts = ReadOptions::new(strongly_consistent);
     let page = read_page(
         input.limit,
         input.exclusive_start_key.as_ref(),
@@ -498,6 +529,7 @@ pub async fn handle_scan(
                 input.segment,
                 input.total_segments,
                 input.index_name.as_deref(),
+                read_opts,
             );
             let key_info = &key_info;
             Box::pin(async move { index_read_result(ctx, key_info, read.await).await })
@@ -508,7 +540,6 @@ pub async fn handle_scan(
 
     // Capacity metering: RCU based on the pre-projection size of the evaluated items.
     let pre_projection_bytes = page.evaluated_bytes;
-    let strongly_consistent = input.consistent_read == Some(true);
     let rcu = capacity_helpers::read_capacity_units(pre_projection_bytes, strongly_consistent);
 
     let output = ScanOutput {
@@ -516,9 +547,10 @@ pub async fn handle_scan(
         count: result.count,
         scanned_count: result.scanned_count,
         last_evaluated_key: result.last_evaluated_key,
-        consumed_capacity: capacity_helpers::read_capacity(
+        consumed_capacity: capacity_helpers::page_read_capacity(
             input.return_consumed_capacity,
             &input.table_name,
+            index_info.as_ref(),
             rcu,
         ),
     };

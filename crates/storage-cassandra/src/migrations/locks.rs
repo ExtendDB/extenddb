@@ -192,7 +192,15 @@ fn lwt_outcome(rows: &[Row], context: &str) -> Result<(bool, Option<String>), Mi
     Ok((applied, value))
 }
 
-async fn lwt(
+/// Send a lightweight transaction at `QUORUM` and `SERIAL`, and return
+/// whether it applied and the lock value it found. A row with no `value`
+/// column, such as a user or role row, gives `None`. Migration 14 also
+/// sends its writes through it.
+///
+/// # Errors
+///
+/// As [`send`], or the answer holds no `[applied]` row.
+pub(super) async fn lwt(
     session: &CassandraSession,
     cql: &str,
     values: cdrs_tokio::query::QueryValues,

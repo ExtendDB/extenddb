@@ -9,9 +9,11 @@ Fixtures live in conftest.py and are auto-discovered by pytest.
 
 from __future__ import annotations
 
+import base64
 import os
 import time
 import uuid
+import zlib
 
 import boto3
 import botocore.config
@@ -97,6 +99,20 @@ def describe_stream_not_found_message(stream_arn: str) -> str:
     """What DescribeStream answers for a stream ARN that names no stream of the
     caller's account (measured 2026-10-24): the ARN, and no trailing period."""
     return f"Requested resource not found: Stream: {stream_arn} not found"
+
+
+def forge_shard_iterator(shard_id: str, stream_arn: str) -> str:
+    """A GetRecords iterator in the form ExtendDB issues, naming `shard_id`
+    and `stream_arn`: the stream ARN, "1" and base64 of the fields followed
+    by the CRC-32 of the stream ARN, "|1|" and the fields
+    (`encode_shard_iterator`, crates/engine/src/streams.rs). The checksum
+    refuses an edited token, not a built one, so a test can build a token
+    that names any stream and shard. The service refuses every token it did
+    not issue. tests/conftest.py imports this helper for the suite in tests/."""
+    fields = f"{shard_id}|AFTER_SEQUENCE_NUMBER||{int(time.time())}|{uuid.uuid4().hex}".encode()
+    head = f"{stream_arn}|1|"
+    checksum = zlib.crc32(head.encode() + fields).to_bytes(4, "big")
+    return head + base64.standard_b64encode(fields + checksum).decode()
 
 
 def make_raw_client(endpoint_url: str | None, service_name: str = "dynamodb"):

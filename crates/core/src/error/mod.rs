@@ -4,7 +4,8 @@ mod messages;
 
 pub use messages::{
     ErrorMessageKey, INVALID_START_KEY, INVALID_STREAM_ARN, QUERY_KEY_CONDITION_NOT_SUPPORTED,
-    error_message, hash_attributes_without_equality, missed_key_schema_element, validation_error,
+    error_message, hash_attributes_without_equality, missed_key_schema_element,
+    missed_range_element, query_conditions_exceed_key_attributes, validation_error,
     validation_errors, validation_errors_detected,
 };
 
@@ -152,6 +153,11 @@ pub enum DynamoDbError {
     UnknownOperationException(String),
     #[error("{0}")]
     InternalServerError(String),
+    /// HTTP 500, `com.amazon.coral.service#InternalFailure` with no message.
+    /// DescribeStream answers so a `ShardFilter` without `Type` (measured in
+    /// us-east-1 on 2026-12-12: `{"__type":"com.amazon.coral.service#InternalFailure"}`).
+    #[error("internal failure")]
+    InternalFailure,
     #[error("{0}")]
     AccessDeniedException(String),
     /// SP-ERR-002: HTTP 400.
@@ -257,6 +263,10 @@ pub enum DynamoDbError {
     /// SP-ERR-002: `SigV4` signature mismatch. HTTP 400.
     #[error("{0}")]
     InvalidSignatureException(String),
+    /// A query string that cannot be read, such as a `%` not followed by two
+    /// hex digits. HTTP 400.
+    #[error("{0}")]
+    InvalidQueryStringException(String),
 }
 
 impl DynamoDbError {
@@ -302,6 +312,7 @@ impl DynamoDbError {
             // SP-ERR-002: real DynamoDB returns 400 for invalid/unknown credentials.
             | Self::UnrecognizedClientException(_)
             | Self::InvalidSignatureException(_)
+            | Self::InvalidQueryStringException(_)
             // SP-ERR-002: DynamoDB returns 400 for missing/incomplete auth
             // (unlike IAM which uses 403). Verified against real DynamoDB.
             | Self::MissingAuthenticationToken(_)
@@ -313,6 +324,7 @@ impl DynamoDbError {
             // SP-ERR-002: body too large is 413
             Self::RequestEntityTooLargeException(_) => 413,
             Self::InternalServerError(_) => 500,
+            Self::InternalFailure => 500,
             Self::ServiceUnavailable(_) => 503,
         }
     }
@@ -337,6 +349,7 @@ impl DynamoDbError {
             Self::SerializationException(_) => "SerializationException",
             Self::UnknownOperationException(_) => "UnknownOperationException",
             Self::InternalServerError(_) => "InternalServerError",
+            Self::InternalFailure => "InternalFailure",
             Self::AccessDeniedException(_) => "AccessDeniedException",
             Self::MissingAuthenticationToken(_) => "MissingAuthenticationTokenException",
             Self::IncompleteSignature(_) => "IncompleteSignatureException",
@@ -365,6 +378,7 @@ impl DynamoDbError {
             }
             Self::RequestTimeoutException(_) => "RequestTimeoutException",
             Self::InvalidSignatureException(_) => "InvalidSignatureException",
+            Self::InvalidQueryStringException(_) => "InvalidQueryStringException",
         }
     }
 
@@ -376,6 +390,7 @@ impl DynamoDbError {
     /// - `ValidationException` → `com.amazon.coral.validate#`
     /// - Infrastructure/auth errors → `com.amazon.coral.service#`
     ///   (`SerializationException`, `UnknownOperationException`,
+    ///   `InvalidQueryStringException`,
     ///   `MissingAuthenticationToken`, `IncompleteSignature`,
     ///   `InvalidSignatureException`)
     /// - `ThrottlingException` → `com.amazon.coral.availability#` (measured
@@ -395,6 +410,7 @@ impl DynamoDbError {
             Self::ValidationException(_) => "com.amazon.coral.validate#",
             Self::SerializationException(_)
             | Self::UnknownOperationException(_)
+            | Self::InvalidQueryStringException(_)
             | Self::MissingAuthenticationToken(_)
             | Self::IncompleteSignature(_)
             | Self::InvalidSignatureException(_) => "com.amazon.coral.service#",
@@ -402,6 +418,7 @@ impl DynamoDbError {
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
                 "com.amazonaws.dynamodb.streams.v20120810#"
             }
+            Self::InternalFailure => "com.amazon.coral.service#",
             _ => "com.amazonaws.dynamodb.v20120810#",
         };
         format!("{prefix}{}", self.error_type())
@@ -445,8 +462,10 @@ impl DynamoDbError {
             | Self::TransactionInProgressException(m)
             | Self::ItemCollectionSizeLimitExceededException(m)
             | Self::RequestTimeoutException(m)
-            | Self::InvalidSignatureException(m) => m,
+            | Self::InvalidSignatureException(m)
+            | Self::InvalidQueryStringException(m) => m,
             Self::TransactionCanceledException { message, .. } => message,
+            Self::InternalFailure => "",
         }
     }
 
@@ -672,6 +691,7 @@ mod tests {
             ),
             (DynamoDbError::IncompleteSignature(String::new()), 400),
             (DynamoDbError::InternalServerError(String::new()), 500),
+            (DynamoDbError::InternalFailure, 500),
             (DynamoDbError::LimitExceededException(String::new()), 400),
             (
                 DynamoDbError::ItemCollectionSizeLimitExceededException(String::new()),
@@ -746,6 +766,10 @@ mod tests {
             ),
             (DynamoDbError::TableNotFoundException(String::new()), 400),
             (DynamoDbError::InvalidSignatureException(String::new()), 400),
+            (
+                DynamoDbError::InvalidQueryStringException(String::new()),
+                400,
+            ),
         ];
         for (err, expected) in cases {
             assert_eq!(
@@ -828,6 +852,10 @@ mod tests {
             (
                 DynamoDbError::UnknownOperationException(String::new()),
                 r#"{"__type":"com.amazon.coral.service#UnknownOperationException"}"#,
+            ),
+            (
+                DynamoDbError::InternalFailure,
+                r#"{"__type":"com.amazon.coral.service#InternalFailure"}"#,
             ),
             (
                 DynamoDbError::UnknownOperationException(

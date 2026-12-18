@@ -98,11 +98,15 @@ Unique index on `table_id`. Partial index on `status_transition_at` where not nu
   "projection": { ... },
   "index_status": "ACTIVE|CREATING",
   "provisioned_throughput": { ... },
-  "backfill_cursor": <bson>       // present while index_status = CREATING
+  "backfill_cursor": <bson>,      // present while index_status = CREATING
+  "restore_batches": <int64>      // restore indexes: committed batch transactions
 }
 ```
 `backfill_cursor` is written by `gsi_backfill_worker` after every batch. The
-field is unset when the index flips to `ACTIVE`.
+field is unset when the index flips to `ACTIVE`. `restore_batches` is the
+fence of a restore index's batches (section 5.4): each batch's transaction
+increments it while the index is `CREATING`, also a rerun that inserts no
+row.
 
 ### 3.4 `tags`
 ```json
@@ -661,13 +665,20 @@ runs every 5 seconds:
 A restore target's indexes (`backfill_mode: "restore"`) take the same steps
 with three differences, since the target answers no read or write until it
 is `ACTIVE`. A batch also ends at 16 MiB of base documents. Its rows go to
-the index collection in one unordered `insert_many`, and a row the
-collection already holds (same `_id`, same content) is replaced by `_id`
-without an upsert. And the worker runs up to two restore jobs at once, over
-every restore in progress on the server, not per table: one restore's GSI
-and LSI fill side by side, and two restores running together share the two
-slots. A live job writes each row in its own claim transaction, one job at a
-time, after the cycle's restore jobs.
+the index collection in one transaction: it reads which rows are present,
+inserts the others with one `insert_many`, and last, before the commit,
+increments `restore_batches` on the index's catalog document, filtered on
+the index being a `CREATING` restore index. A batch that finds the index
+`ACTIVE` or gone aborts, so none of its rows lands. From the increment to
+the commit the transaction holds the catalog document, so the update that
+turns the index `ACTIVE` comes after the batch's rows, or commits first and
+the batch conflicts, runs again and finds it `ACTIVE`. Two servers on one
+catalog can run the same job; a batch that one of them delays past the
+moment the other turns the table `ACTIVE` writes no row. And the worker runs
+up to two restore jobs at once, over every restore in progress on the
+server, not per table: one restore's GSI and LSI fill side by side, and two
+restores running together share the two slots. A live job writes each row in
+its own claim transaction, one job at a time, after the cycle's restore jobs.
 
 Live writes during the backfill window continue to hit `sync_indexes_in_session`,
 which writes to CREATING indexes too: index-catalog membership, not

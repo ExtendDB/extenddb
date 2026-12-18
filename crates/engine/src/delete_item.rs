@@ -6,6 +6,7 @@
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::{expression_paths, refuse_write_path_into_key};
 use extenddb_core::types::{DeleteItemInput, DeleteItemOutput, ReturnValues, item_size_bytes};
 
 use crate::OperationContext;
@@ -79,15 +80,21 @@ pub async fn handle_delete_item(
         ],
         &[("ConditionExpression", has_condition)],
     )?;
-    // The numbers in ExpressionAttributeValues follow the mixed-parameter
-    // check and precede the other expression checks (measured 2026-10-27). A
-    // value nested too deep comes ahead of a malformed number, as before this
-    // check; the service answered either on two sends.
-    // The later nesting check repeats this one and cannot fail after it.
+    // A value of 33 wrappers or more and the numbers in
+    // ExpressionAttributeValues follow the mixed-parameter check and precede
+    // the other expression checks (measured 2026-10-27 and 2026-12-14). A
+    // value of 32 wrappers is checked after a condition path into a key
+    // attribute.
     extenddb_core::validation::number::operations::delete_item_values(&input)?;
     // A legacy Expected value's number is read ahead of the condition
     // (measured 2026-11-11).
     extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
+    // Values over the size limit come next (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
     // The single-item write APIs name no expression in the values message and
     // wrap every expression-stage error in `1 validation error detected: `.
     extenddb_core::expression::validate_expression_param_usage(
@@ -107,17 +114,6 @@ pub async fn handle_delete_item(
             .as_ref()
             .map_or(0, std::collections::HashMap::len),
     )?;
-
-    // The nesting-depth limit applies to every ExpressionAttributeValue on the
-    // single-item write paths, condition-only placeholders included: measured
-    // 2026-08-24 (us-east-1), a 32-level value referenced solely by a
-    // ConditionExpression is rejected on PutItem, DeleteItem, and UpdateItem
-    // alike, while 31 levels is accepted. TransactWriteItems deliberately does
-    // NOT get this check: the same 32-level condition-only value is accepted
-    // inside a transaction on every sub-op shape (also measured).
-    if let Some(values) = &input.expression_attribute_values {
-        extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
-    }
 
     let (condition, maps) = resolve_condition(
         input.condition_expression.as_deref(),
@@ -161,6 +157,27 @@ pub async fn handle_delete_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
+    // A condition path into a key attribute comes after the key checks
+    // (measured 2026-12-12) and before a value of 32 wrappers (measured
+    // 2026-12-14).
+    if let Some(ref condition) = condition {
+        refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)?;
+    }
+    // The nesting-depth limit applies to every ExpressionAttributeValue on the
+    // single-item write paths, condition-only placeholders included: measured
+    // 2026-08-24 (us-east-1), a 32-level value referenced solely by a
+    // ConditionExpression is rejected on PutItem, DeleteItem, and UpdateItem
+    // alike, while 31 levels is accepted. TransactWriteItems deliberately does
+    // NOT get this check: the same 32-level condition-only value is accepted
+    // inside a transaction on every sub-op shape (also measured).
+    extenddb_core::validation::number::operations::single_write_values_nesting(
+        input
+            .expression_attribute_values
+            .iter()
+            .flat_map(std::collections::HashMap::values),
+    )?;
 
     let return_old = input.return_values == ReturnValues::AllOld;
 
@@ -203,8 +220,15 @@ pub async fn handle_delete_item(
 
     // Consumed capacity — INDEXES mode uses the deleted (old) item to determine
     // which indexes the delete propagated to. Index metadata comes from the
-    // (cached) `TableKeyInfo`, so no extra catalog round-trip is needed. If
-    // nothing was deleted, only base-table capacity is reported.
+    // (cached) `TableKeyInfo`; the catalog is read only for the phase of a
+    // vector index. If nothing was deleted, only base-table capacity is
+    // reported.
+    let allocating = crate::index_helpers::allocating_vector_indexes(
+        ctx,
+        &key_info,
+        input.return_consumed_capacity,
+    )
+    .await;
     let consumed_capacity = match old_item.as_ref() {
         Some(cc_item) => capacity_helpers::write_capacity_indexed(
             input.return_consumed_capacity,
@@ -214,6 +238,7 @@ pub async fn handle_delete_item(
             None,
             false,
             &key_info,
+            &allocating,
         ),
         None => {
             capacity_helpers::write_capacity(input.return_consumed_capacity, &input.table_name, wcu)
