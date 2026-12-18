@@ -209,7 +209,10 @@ pub(crate) fn indexable(
 
 /// The filter that selects every entry of the base item at `key` in an index
 /// collection, whatever its index key.
-fn base_key_filter(key: &Item, key_info: &TableKeyInfo) -> Result<Document, StorageError> {
+pub(crate) fn base_key_filter(
+    key: &Item,
+    key_info: &TableKeyInfo,
+) -> Result<Document, StorageError> {
     let mut filter = doc! { "base_pk": composite_pk_to_text(key, &key_info.key_schema)? };
     if let Some((sk_name, sk_type)) = sk_info(&key_info.key_schema, &key_info.attribute_definitions)
         && let Some(sk_value) = key.get(sk_name)

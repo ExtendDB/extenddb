@@ -2236,18 +2236,26 @@ impl MongoEngine {
             // knew of the index, and is accepted as DynamoDB accepts it in
             // the first moments after UpdateTable adds the index. A key the
             // index cannot hold (a number sort key of more than 34
-            // significant digits) refuses the write.
+            // significant digits) refuses the write. An old item with such a
+            // key, which an instance stored before it knew of the index, has
+            // no entry: the entries of its base key are deleted, so the item
+            // can still be deleted or rewritten.
             if let Some(old) = old_item
                 && index_recheck::indexable(old, &row.key_schema, &definitions)
             {
                 let projected_old =
                     project_item(old, &row.key_schema, &key_info.key_schema, &row.projection);
-                let old_filter = index_entry_filter(
+                let old_filter = match index_entry_filter(
                     &projected_old,
                     &row.key_schema,
                     &key_info.key_schema,
                     &definitions,
-                )?;
+                ) {
+                    Err(StorageError::Validation(_)) => {
+                        index_recheck::base_key_filter(old, key_info)?
+                    }
+                    other => other?,
+                };
                 // Propagate the error rather than swallowing it — RFC-0003
                 // §2.2 requires deleting the old entry when a write changes
                 // or removes a GSI key attribute, and RFC-0003 §9.1 forbids
