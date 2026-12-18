@@ -207,6 +207,9 @@ pub const INDEX_NAME_BOUNDS: (usize, usize) = (3, 255);
 #[cfg(test)]
 mod index_name_tests;
 
+#[cfg(test)]
+mod index_key_arithmetic_tests;
+
 /// The length bounds of an attribute name in a `KeySchema` or
 /// `AttributeDefinitions` member, in characters.
 const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
@@ -2497,11 +2500,66 @@ pub fn validate_index_key_literal_operands(
     attr_defs: &[AttributeDefinition],
     maps: &crate::expression::ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    use crate::expression::{PathElement, UpdateAction};
+    let dialect = if maps.finished_item_sizing {
+        IndexKeyDialect::ExecuteStatement
+    } else {
+        IndexKeyDialect::UpdateExpression
+    };
+    validate_index_key_literal_operands_as(actions, indexes, attr_defs, maps, dialect)
+}
+
+/// The API a statement came in by, which decides the `Actual` text of an
+/// arithmetic value and the order in which the faults of several index keys
+/// are reported (measured 2026-12-18; the service varies the order of the
+/// names inside the braces from request to request).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKeyDialect {
+    /// `UpdateItem` and `TransactWriteItems`: `{N,HD,DOUBLE,FLOAT}`. The
+    /// indexes are walked in name order, each one's key attributes in key
+    /// schema order, whatever the order of the actions.
+    UpdateExpression,
+    /// `ExecuteStatement`: five names, no `DECIMAL`.
+    ExecuteStatement,
+    /// `ExecuteTransaction` and `BatchExecuteStatement`: six names.
+    PartiqlWrite,
+}
+
+impl IndexKeyDialect {
+    fn arithmetic_types(self) -> &'static str {
+        match self {
+            Self::UpdateExpression => "{N,HD,DOUBLE,FLOAT}",
+            Self::ExecuteStatement => "{HD, N, FLOAT, DOUBLE, INT}",
+            Self::PartiqlWrite => PARTIQL_WRITE_ARITHMETIC_TYPES,
+        }
+    }
+}
+
+/// The `Actual` text of an arithmetic value in `ExecuteTransaction` and
+/// `BatchExecuteStatement`.
+pub const PARTIQL_WRITE_ARITHMETIC_TYPES: &str = "{HD, DECIMAL, N, FLOAT, DOUBLE, INT}";
+
+/// [`validate_index_key_literal_operands`] for the dialect of the caller. A
+/// `PartiQL` statement walks its assignments in the order written, and for
+/// each one the indexes in name order, as `UpdateItem` did before. The order
+/// in which the service walks the indexes of a `PartiQL` statement is a
+/// function of the index names that is not their order (measured 2026-12-18),
+/// and is not copied.
+///
+/// # Errors
+///
+/// As [`validate_index_key_literal_operands`].
+pub fn validate_index_key_literal_operands_as(
+    actions: &[crate::expression::UpdateAction],
+    indexes: &[IndexKeyRef<'_>],
+    attr_defs: &[AttributeDefinition],
+    maps: &crate::expression::ExpressionMaps,
+    dialect: IndexKeyDialect,
+) -> Result<(), DynamoDbError> {
+    use crate::expression::{Expr, PathElement, UpdateAction};
     if indexes.is_empty() {
         return Ok(());
     }
-    let ordered = ordered_indexes(indexes);
+    let mut assigned = Vec::new();
     for action in actions {
         let (path, operand, is_set) = match action {
             UpdateAction::Set { path, value } => (path, value, true),
@@ -2524,42 +2582,70 @@ pub fn validate_index_key_literal_operands(
         let Some(actual) = literal_operand_type(operand, maps) else {
             continue;
         };
+        let arithmetic = is_set && matches!(operand, Expr::Arithmetic { .. });
+        assigned.push((attr, actual, is_set, arithmetic));
+    }
+    let ordered = ordered_indexes(indexes);
+    let fault_of = |idx: &IndexKeyRef<'_>, ks: &KeySchemaElement, assigned_one: usize| {
+        let (attr, actual, is_set, arithmetic) = assigned[assigned_one];
+        if ks.attribute_name != attr {
+            return None;
+        }
+        let expected = attr_defs
+            .iter()
+            .find(|ad| ad.attribute_name == attr)
+            .map(|ad| ad.attribute_type)?;
+        // SET must supply the declared type. ADD of a number onto a number
+        // key keeps the type and passes here (a string operand to ADD is an
+        // expression-level error the parser reports); ADD or DELETE of a
+        // set, or ADD of a number onto a string or binary key, cannot leave
+        // a scalar of the declared type.
+        let ok = if is_set {
+            scalar_type_tag(expected) == actual
+        } else {
+            match actual {
+                "N" => expected == ScalarAttributeType::N,
+                "SS" | "NS" | "BS" => false,
+                // Any other operand type is an expression-level operand
+                // error the evaluator reports.
+                _ => true,
+            }
+        };
+        let actual = if arithmetic {
+            dialect.arithmetic_types()
+        } else {
+            actual
+        };
+        (!ok).then(|| {
+            DynamoDbError::ValidationException(format!(
+                "One or more parameter values were invalid: Type mismatch for Index Key {} Expected: {} Actual: {} IndexName: {}",
+                attr,
+                scalar_type_tag(expected),
+                actual,
+                idx.index_name
+            ))
+        })
+    };
+    if dialect == IndexKeyDialect::UpdateExpression {
+        // The first fault by index, then by key schema order within the
+        // index, whatever the order of the actions and the kind of operand
+        // (measured 2026-12-18).
         for idx in &ordered {
             for ks in idx.key_schema {
-                if ks.attribute_name != attr {
-                    continue;
-                }
-                let Some(expected) = attr_defs
-                    .iter()
-                    .find(|ad| ad.attribute_name == attr)
-                    .map(|ad| ad.attribute_type)
-                else {
-                    continue;
-                };
-                // SET must supply the declared type. ADD of a number onto a
-                // number key keeps the type and passes here (a string operand
-                // to ADD is an expression-level error the parser reports);
-                // ADD or DELETE of a set, or ADD of a number onto a string or
-                // binary key, cannot leave a scalar of the declared type.
-                let ok = if is_set {
-                    scalar_type_tag(expected) == actual
-                } else {
-                    match actual {
-                        "N" => expected == ScalarAttributeType::N,
-                        "SS" | "NS" | "BS" => false,
-                        // Any other operand type is an expression-level
-                        // operand error the evaluator reports.
-                        _ => true,
+                for n in 0..assigned.len() {
+                    if let Some(err) = fault_of(idx, ks, n) {
+                        return Err(err);
                     }
-                };
-                if !ok {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "One or more parameter values were invalid: Type mismatch for Index Key {} Expected: {} Actual: {} IndexName: {}",
-                        attr,
-                        scalar_type_tag(expected),
-                        actual,
-                        idx.index_name
-                    )));
+                }
+            }
+        }
+    } else {
+        for n in 0..assigned.len() {
+            for idx in &ordered {
+                for ks in idx.key_schema {
+                    if let Some(err) = fault_of(idx, ks, n) {
+                        return Err(err);
+                    }
                 }
             }
         }

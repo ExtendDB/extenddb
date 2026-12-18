@@ -36,6 +36,7 @@ use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{Projection, Returning, SelectStatement};
 use extenddb_core::partiql::parser::parse_for_request;
 use extenddb_core::types::CancellationReason;
+use extenddb_core::validation::PARTIQL_WRITE_ARITHMETIC_TYPES;
 
 use super::common;
 use super::expr_bridge::ExprBridge;
@@ -506,6 +507,14 @@ fn remap_write_error(err: DynamoDbError, is_insert: &[bool]) -> DynamoDbError {
         } => {
             let mut reasons = cancellation_reasons;
             for (i, reason) in reasons.iter_mut().enumerate() {
+                // A GSI still being created is checked by the storage layer
+                // with the text of `TransactWriteItems`.
+                if let Some(message) = reason.message.as_mut() {
+                    *message = message.replace(
+                        "Actual: {N,HD,DOUBLE,FLOAT} ",
+                        &format!("Actual: {PARTIQL_WRITE_ARITHMETIC_TYPES} "),
+                    );
+                }
                 if is_insert.get(i) == Some(&true) && reason.code == "ConditionalCheckFailed" {
                     *reason = common::duplicate_item_reason();
                 }
@@ -559,6 +568,28 @@ mod tests {
         reject_returning(&parse(sql).unwrap(), index)
             .err()
             .map(|e| e.message().to_owned())
+    }
+
+    #[test]
+    fn an_arithmetic_index_key_fault_of_the_storage_check_gets_the_partiql_text() {
+        let stored = CancellationReason::validation_error(
+            "One or more parameter values were invalid: Type mismatch for Index Key sa \
+             Expected: S Actual: {N,HD,DOUBLE,FLOAT} IndexName: gsi_b",
+        );
+        let DynamoDbError::TransactionCanceledException {
+            cancellation_reasons,
+            ..
+        } = remap_write_error(cancellation(vec![stored]), &[false])
+        else {
+            panic!("a cancellation stays a cancellation");
+        };
+        assert_eq!(
+            cancellation_reasons[0].message.as_deref(),
+            Some(
+                "One or more parameter values were invalid: Type mismatch for Index Key sa \
+                 Expected: S Actual: {HD, DECIMAL, N, FLOAT, DOUBLE, INT} IndexName: gsi_b"
+            )
+        );
     }
 
     #[test]

@@ -781,7 +781,8 @@ class TestLiteralVersusComputedIndexKeyValues:
     ):
         # Measured 2026-12-14, on this item and on a missing item. For a sum the
         # service names a set of number types after Actual: (#702), so the rows
-        # check the text before and after it.
+        # check the text before and after it. The set is asserted in
+        # test_index_key_arithmetic_type.py.
         key = _key(sk)
         dynamodb_client.put_item(TableName=indexed_table, Item={**key, "sidx": {"S": "x"}})
         with pytest.raises(ClientError) as exc_info:
