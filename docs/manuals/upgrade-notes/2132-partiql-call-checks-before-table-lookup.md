@@ -7,6 +7,7 @@
 - `[1] < size(1)` and `size(1) = 1 AND b < true` get the refusal for `size`. 1.2.0 answered the operand type of `<`.
 - `UPDATE "t" SET x = set_add(z, <<'a'>>) WHERE pk = 'a' AND begins_with(z, 1)` gets the refusal for `begins_with`. 1.2.0 answered the refusal of the `set_add` first argument.
 - `SELECT * FROM "t" WHERE pk = 'w' AND begins_with(1, c) AND d = d` gets the refusal for `begins_with`. 1.2.0 answered the repeated first operand `[d]`.
+- In `BatchExecuteStatement`, `UPDATE "t" SET c = 1 WHERE pk = 'w' AND size(1) = 1` beside another statement on the same item gets the refusal for `size` as its error, and the other statement runs (#2480). 1.2.0 answered `Provided list of item keys contains duplicates` for the batch.
 
 These calls still get their refusal after the table lookup (#1407, #1415):
 
