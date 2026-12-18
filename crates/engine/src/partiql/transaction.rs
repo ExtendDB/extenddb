@@ -200,6 +200,20 @@ async fn check_member(
             {
                 reject_returning(stmt, i)?;
             }
+            // A held RETURNING refusal (see `write::held_returning_refusal`)
+            // comes after the member's table, as the refusal above does. A key
+            // fault of the member cancels the request later, and which of the
+            // two the service reports first is not measured.
+            if let Some(refusal) = write::held_returning_refusal(stmt)
+                && ctx
+                    .table_key_info(common::statement_table(stmt))
+                    .await
+                    .is_ok()
+            {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "Validation failed in TransactStatements[{i}]: {refusal}"
+                )));
+            }
             Ok(())
         }
     }

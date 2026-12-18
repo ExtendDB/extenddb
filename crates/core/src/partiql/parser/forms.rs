@@ -67,6 +67,7 @@ impl Parser {
             returning,
             operator_count_refused: false,
             set_call_refusal: None,
+            returning_refusal: None,
         })
     }
 

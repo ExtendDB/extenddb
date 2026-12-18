@@ -425,6 +425,7 @@ impl Parser {
             returning,
             operator_count_refused: false,
             set_call_refusal: None,
+            returning_refusal: None,
         })
     }
 
@@ -459,15 +460,18 @@ impl Parser {
             table,
             where_clause,
             returning,
+            returning_refusal: None,
         })
     }
 
     /// The RETURNING clause of an UPDATE or a DELETE. A clause that does not
     /// start with `(MODIFIED | ALL) (NEW | OLD)` is a syntax error with one
     /// text. After a valid element, the tails in `element_tail` have their own
-    /// measured texts; any other tail keeps the caller's "Unexpected token
-    /// after expression". Measured on us-east-1 for both statements and all
-    /// three operations (#2226 review, #2240).
+    /// measured texts: those the service gives bare are kept in
+    /// [`Findings::returning`] and come after the statement's other checks
+    /// (see [`UpdateStatement::returning_refusal`]); any other tail keeps the
+    /// caller's "Unexpected token after expression". Measured on us-east-1
+    /// for both statements and all three operations (#2226 review, #2240).
     pub(super) fn returning(&mut self) -> PResult<Option<Returning>> {
         if !self.eat_keyword("RETURNING") {
             return Ok(None);
@@ -477,61 +481,91 @@ impl Parser {
             return Err(Self::returning_element());
         }
         let new = self.old_or_new()?;
-        self.element_tail()?;
-        Ok(Some(match (modified, new) {
-            (false, false) => Returning::AllOld,
-            (false, true) => Returning::AllNew,
-            (true, false) => Returning::ModifiedOld,
-            (true, true) => Returning::ModifiedNew,
-        }))
+        let mut elements = 1;
+        let mut more = self.element_tail(true)?;
+        // The service reads every element before it refuses a second one.
+        while more && self.eat(&TokenKind::Comma) {
+            if matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof) {
+                return Err(Self::returning_element());
+            }
+            // shortcut: a second element that does not start with
+            // `(MODIFIED | ALL) (NEW | OLD)` keeps the caller's text (not
+            // measured); the third and later get the element text (measured
+            // with `* , ALL NEW * , x`). Upgrade when the second is measured.
+            let starts = (self.eat_keyword("MODIFIED") || self.eat_keyword("ALL"))
+                && (self.eat_keyword("OLD") || self.eat_keyword("NEW"));
+            if !starts {
+                return Err(if elements == 1 {
+                    self.trailing_error()
+                } else {
+                    Self::returning_element()
+                });
+            }
+            elements += 1;
+            more = self.element_tail(false)?;
+        }
+        if elements > 1 {
+            self.found.returning.get_or_insert_with(|| {
+                "Invalid syntax with multiple returning elements in RETURNING clause".to_owned()
+            });
+        }
+        Ok(if self.found.returning.is_some() {
+            None
+        } else {
+            Some(match (modified, new) {
+                (false, false) => Returning::AllOld,
+                (false, true) => Returning::AllNew,
+                (true, false) => Returning::ModifiedOld,
+                (true, true) => Returning::ModifiedNew,
+            })
+        })
     }
 
-    /// What follows `(MODIFIED | ALL) (NEW | OLD)`: the `*`, then the end of
-    /// the statement. Only the shapes below are measured (us-east-1, #2226
-    /// review and #2240); everything else is left to the caller.
-    fn element_tail(&mut self) -> PResult<()> {
-        fn after(p: &Parser, n: usize) -> Option<&TokenKind> {
-            p.tokens.get(p.pos + n).map(|t| &t.kind)
-        }
-        let ends =
-            |k: Option<&TokenKind>| matches!(k, None | Some(TokenKind::Semicolon | TokenKind::Eof));
+    /// What follows `(MODIFIED | ALL) (NEW | OLD)`: the `*`, then a comma or
+    /// the end of the statement. Returns whether the `*` was read and the
+    /// list may go on. Only the shapes below are measured (us-east-1, #2226
+    /// review and #2240); everything else is left to the caller. A tail with
+    /// no `*` is read for its own text only in the first element.
+    fn element_tail(&mut self, first: bool) -> PResult<bool> {
+        let ends = |k: Option<&TokenKind>| matches!(k, None | Some(TokenKind::Eof));
         if self.eat(&TokenKind::Star) {
-            match self.peek().kind {
-                // `ALL NEW * *`: the second `*` is an infix operator.
-                TokenKind::Star if ends(after(self, 1)) => {
+            // `ALL NEW * *`: the second `*` is an infix operator with nothing
+            // after it, and with a `;` after it a term that is not one.
+            if matches!(self.peek().kind, TokenKind::Star) {
+                let next = self.tokens.get(self.pos + 1).map(|t| &t.kind);
+                if ends(next) {
                     return Err(ParseError::well_formed(
                         "Missing right-hand side expression of infix operator",
                     ));
                 }
-                TokenKind::Comma => {
-                    if ends(after(self, 1)) {
-                        return Err(Self::returning_element());
-                    }
-                    // shortcut: only `, ALL NEW *` is measured as the second
-                    // element; other second elements keep the caller's text.
-                    let word = |n, w: &str| matches!(after(self, n), Some(TokenKind::Ident(x)) if x.eq_ignore_ascii_case(w));
-                    if word(1, "ALL")
-                        && word(2, "NEW")
-                        && matches!(after(self, 3), Some(TokenKind::Star))
-                    {
-                        return Err(ParseError::well_formed(
-                            "Invalid syntax with multiple returning elements in RETURNING clause",
-                        ));
-                    }
+                if matches!(next, Some(TokenKind::Semicolon)) {
+                    return Err(ParseError::well_formed("Unexpected term"));
                 }
-                _ => {}
             }
-        } else if ends(Some(&self.peek().kind)) {
+            return Ok(true);
+        }
+        if !first {
+            return Err(self.trailing_error());
+        }
+        if matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof) {
             // `ALL OLD` with no `*` (#2240).
             return Err(ParseError::well_formed("Unexpected term"));
-        } else if matches!(&self.peek().kind, TokenKind::QuotedIdent(_))
-            || matches!(&self.peek().kind, TokenKind::Ident(w) if word_class(w) == WordClass::Name)
-        {
-            return Err(ParseError::well_formed(
-                "Expected '*' after ( MODIFIED | ALL ) ( NEW | OLD ) in RETURNING clause",
-            ));
         }
-        Ok(())
+        if matches!(
+            &self.peek().kind,
+            TokenKind::QuotedIdent(_) | TokenKind::Number(_)
+        ) || matches!(&self.peek().kind, TokenKind::Ident(w)
+                if word_class(w) == WordClass::Name || w.eq_ignore_ascii_case("true"))
+        {
+            self.found.returning.get_or_insert_with(|| {
+                "Expected '*' after ( MODIFIED | ALL ) ( NEW | OLD ) in RETURNING clause".to_owned()
+            });
+            // The service refuses after it has read the rest of the statement.
+            while !matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof) {
+                self.bump();
+            }
+        }
+        Ok(false)
     }
 
     fn returning_element() -> ParseError {
