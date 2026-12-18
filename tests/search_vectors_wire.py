@@ -188,6 +188,16 @@ def put_setting(key: str, value: str) -> None:
     assert resp.status_code == 200, f"PUT {url}: {resp.status_code} {resp.text}"
 
 
+def get_setting(key: str) -> str:
+    """Read the ExtendDB setting ``key`` through the management API."""
+    api = _settings_api(key)
+    assert api is not None, f"setting {key} needs EXTENDDB_ADMIN_PASSWORD"
+    url, auth = api
+    resp = requests.get(url, auth=auth, timeout=30, verify=False)
+    assert resp.status_code == 200, f"GET {url}: {resp.status_code} {resp.text}"
+    return resp.json()["value"]
+
+
 def expected_grammar() -> str | None:
     """``equality`` or ``extended`` from the setting; ``None`` when it cannot be read.
 

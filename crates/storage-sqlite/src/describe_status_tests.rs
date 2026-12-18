@@ -5,8 +5,10 @@
 //! table's status while the control-plane pass activates both. Measured in
 //! us-east-1 on 2026-12-15, two tables polled every 0.5 s: every answer while
 //! the table was `CREATING` reported the index `CREATING`, and the first
-//! answer with the index `ACTIVE` reported the table `ACTIVE`. A vector index
-//! that `UpdateTable` adds reports `Backfilling` false first.
+//! answer with the index `ACTIVE` reported the table `ACTIVE`. A GSI created
+//! with its table does the same (measured in us-east-1 on 2026-12-18, six
+//! tables polled every 1.5 s). A vector index that `UpdateTable` adds reports
+//! `Backfilling` false first.
 
 use extenddb_core::types::{
     CreateTableInput, DescribeTableInput, DistanceFunction, IndexStatus, Projection,
@@ -62,7 +64,9 @@ fn input() -> CreateTableInput {
     input
 }
 
-async fn states(engine: &SqliteEngine) -> (TableStatus, IndexStatus) {
+/// The table's status, the vector index's and the GSI's, as `DescribeTable`
+/// reports them.
+async fn states(engine: &SqliteEngine) -> (TableStatus, IndexStatus, String) {
     let desc = engine
         .describe_table(
             ACCOUNT,
@@ -73,24 +77,67 @@ async fn states(engine: &SqliteEngine) -> (TableStatus, IndexStatus) {
         .await
         .expect("describe");
     let index = desc.vector_indexes.expect("the vector index")[0].index_status;
-    (desc.table_status, index)
+    let gsi = desc.global_secondary_indexes.expect("the GSI")[0]
+        .index_status
+        .clone();
+    (desc.table_status, index, gsi)
 }
 
 /// A `DescribeTable` that has read the table row `CREATING` when the pass
-/// activating the table and its vector index commits reports the index
-/// `CREATING` too: it reads every catalog row from one snapshot.
+/// activating the table and its indexes commits reports the indexes
+/// `CREATING` too: it reads every catalog row from one snapshot. The startup
+/// rebuild of `CREATING` GSIs leaves the GSI alone while the table is
+/// `CREATING`, and the pass leaves the GSI of a table that is not due
+/// `CREATING`.
 #[tokio::test]
 async fn a_description_read_across_the_activation_reports_one_status() {
     let (engine, _dir) = file_engine(60).await;
+    let mut with_gsi = input();
+    with_gsi.attribute_definitions.push(
+        serde_json::from_value(serde_json::json!({"AttributeName": "g", "AttributeType": "S"}))
+            .expect("attribute"),
+    );
+    with_gsi.global_secondary_indexes = Some(vec![
+        serde_json::from_value(serde_json::json!({
+            "IndexName": "by-g",
+            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "KEYS_ONLY"}
+        }))
+        .expect("GSI"),
+    ]);
+    // A second table that is not due when the pass runs.
+    let later = "describe_pause_later";
+    let mut second = with_gsi.clone();
+    second.table_name = later.to_owned();
+    engine
+        .create_table_impl(ACCOUNT, second, false)
+        .await
+        .expect("create the table that is not due");
     let created = engine
-        .create_table_impl(ACCOUNT, input(), false)
+        .create_table_impl(ACCOUNT, with_gsi, false)
         .await
         .expect("create");
-    assert_eq!(created.table_status, TableStatus::Creating);
     assert_eq!(
-        states(&engine).await,
-        (TableStatus::Creating, IndexStatus::Creating)
+        (
+            created.table_status,
+            created.global_secondary_indexes.expect("the GSI")[0]
+                .index_status
+                .as_str()
+        ),
+        (TableStatus::Creating, "CREATING")
     );
+    let creating = (
+        TableStatus::Creating,
+        IndexStatus::Creating,
+        "CREATING".to_owned(),
+    );
+    assert_eq!(states(&engine).await, creating);
+    assert_eq!(
+        engine.reconcile_incomplete_gsis().await.expect("reconcile"),
+        0,
+        "the GSI has no build"
+    );
+    assert_eq!(states(&engine).await, creating);
 
     let mut pause = crate::describe_pause::arm(TABLE);
     let reached = pause.take_reached();
@@ -113,14 +160,33 @@ async fn a_description_read_across_the_activation_reports_one_status() {
         pause.resume();
     };
     let ((), held) = tokio::join!(activate, states(&engine));
-    assert_eq!(
-        held,
-        (TableStatus::Creating, IndexStatus::Creating),
-        "the description held across the activation"
-    );
+    assert_eq!(held, creating, "the description held across the activation");
     assert_eq!(
         states(&engine).await,
-        (TableStatus::Active, IndexStatus::Active)
+        (
+            TableStatus::Active,
+            IndexStatus::Active,
+            "ACTIVE".to_owned()
+        )
+    );
+    let not_due = engine
+        .describe_table(
+            ACCOUNT,
+            DescribeTableInput {
+                table_name: later.to_owned(),
+            },
+        )
+        .await
+        .expect("describe the table that is not due");
+    assert_eq!(
+        (
+            not_due.table_status,
+            not_due.global_secondary_indexes.expect("the GSI")[0]
+                .index_status
+                .as_str()
+        ),
+        (TableStatus::Creating, "CREATING"),
+        "the pass leaves the GSI of a table that is not due CREATING"
     );
 }
 

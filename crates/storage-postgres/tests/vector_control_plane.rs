@@ -516,9 +516,10 @@ async fn create_table_records_a_vector_index_as_active_and_echoes_it() {
     s.cleanup().await;
 }
 
-/// `table` as `DescribeTable` reports it (the table's and `vidx`'s status), and
-/// `vidx`'s catalog status. Neither carries a `backfilling` value.
-async fn with_table_states(s: &Scratch, table: &str) -> (TableStatus, IndexStatus, String) {
+/// `table` as `DescribeTable` reports it (the table's, `vidx`'s and the GSI
+/// `by-g`'s status), and `vidx`'s catalog status. Neither index carries a
+/// `backfilling` value.
+async fn with_table_states(s: &Scratch, table: &str) -> (TableStatus, IndexStatus, String, String) {
     let id = table_id(&s.catalog, table).await;
     let desc = s
         .engine
@@ -532,6 +533,9 @@ async fn with_table_states(s: &Scratch, table: &str) -> (TableStatus, IndexStatu
         .expect("describe the table");
     let index = &desc.vector_indexes.expect("the index is reported")[0];
     assert_eq!(index.backfilling, None);
+    let gsi = desc.global_secondary_indexes.expect("the GSI is reported")[0]
+        .index_status
+        .clone();
     let (status, backfilling): (String, Option<bool>) =
         sqlx::query_as("SELECT index_status, backfilling FROM vector_indexes WHERE table_id = $1")
             .bind(&id)
@@ -539,18 +543,34 @@ async fn with_table_states(s: &Scratch, table: &str) -> (TableStatus, IndexStatu
             .await
             .expect("read the vector index row");
     assert_eq!(backfilling, None);
-    (desc.table_status, index.index_status, status)
+    (desc.table_status, index.index_status, status, gsi)
 }
 
-/// At a control-plane delay above zero, a vector index created with its table
-/// is CREATING while the table is: in the `CreateTable` answer, in `DescribeTable`
-/// and in its catalog row, as the service reports it (measured in us-east-1 on
-/// 2026-12-12). The stuck-build sweep, at startup and at runtime, leaves it
-/// alone, and the pass that activates the table activates the index with it
-/// and leaves a table that is not due, and its index, CREATING.
+/// `create_input` with the vector index `vidx` and the GSI `by-g` on `g`.
+fn with_indexes(table: &str) -> CreateTableInput {
+    let mut input = create_input(table, vec![vector_spec("vidx", 4, Some("pk"))]);
+    input.attribute_definitions.extend(string_attr("g"));
+    input.global_secondary_indexes = Some(vec![GsiInput {
+        index_name: "by-g".to_owned(),
+        key_schema: hash_key("g"),
+        projection: projection(ProjectionType::KeysOnly),
+        provisioned_throughput: None,
+        warm_throughput: None,
+    }]);
+    input
+}
+
+/// At a control-plane delay above zero, a vector index and a GSI created with
+/// their table are CREATING while the table is: in the `CreateTable` answer, in
+/// `DescribeTable` and in their catalog rows, as the service reports them
+/// (measured in us-east-1, the vector index on 2026-12-12 and the GSI on
+/// 2026-12-18). The stuck-build sweep, at startup and at runtime, leaves them
+/// alone, and the pass that activates the table activates the indexes with it
+/// and leaves a table that is not due, and its indexes, CREATING. `DeleteTable`
+/// of that table is not refused as a table with an index build in flight.
 #[tokio::test]
-async fn a_vector_index_created_with_its_table_is_active_with_the_table() {
-    let test = "a_vector_index_created_with_its_table_is_active_with_the_table";
+async fn an_index_created_with_its_table_is_active_with_the_table() {
+    let test = "an_index_created_with_its_table_is_active_with_the_table";
     if base_conn().is_none() {
         return skip(test);
     }
@@ -564,28 +584,34 @@ async fn a_vector_index_created_with_its_table_is_active_with_the_table() {
 
     let desc = s
         .engine
-        .create_table(
-            ACCOUNT,
-            create_input("t_with", vec![vector_spec("vidx", 4, Some("pk"))]),
-        )
+        .create_table(ACCOUNT, with_indexes("t_with"))
         .await
-        .expect("create a table with a vector index");
+        .expect("create a table with a vector index and a GSI");
     let echoed = &desc.vector_indexes.expect("the index is echoed")[0];
+    let echoed_gsi = &desc.global_secondary_indexes.expect("the GSI is echoed")[0];
     assert_eq!(
-        (desc.table_status, echoed.index_status, echoed.backfilling),
-        (TableStatus::Creating, IndexStatus::Creating, None)
+        (
+            desc.table_status,
+            echoed.index_status,
+            echoed.backfilling,
+            echoed_gsi.index_status.as_str()
+        ),
+        (
+            TableStatus::Creating,
+            IndexStatus::Creating,
+            None,
+            "CREATING"
+        )
     );
     s.engine
-        .create_table(
-            ACCOUNT,
-            create_input("t_later", vec![vector_spec("vidx", 4, Some("pk"))]),
-        )
+        .create_table(ACCOUNT, with_indexes("t_later"))
         .await
-        .expect("create a second table with a vector index");
+        .expect("create a second table with a vector index and a GSI");
     let id = table_id(&s.catalog, "t_with").await;
     let creating = (
         TableStatus::Creating,
         IndexStatus::Creating,
+        "CREATING".to_owned(),
         "CREATING".to_owned(),
     );
     assert_eq!(with_table_states(&s, "t_with").await, creating);
@@ -617,6 +643,7 @@ async fn a_vector_index_created_with_its_table_is_active_with_the_table() {
         (
             TableStatus::Active,
             IndexStatus::Active,
+            "ACTIVE".to_owned(),
             "ACTIVE".to_owned()
         )
     );
@@ -625,16 +652,28 @@ async fn a_vector_index_created_with_its_table_is_active_with_the_table() {
         creating,
         "the table that is not due"
     );
+    s.engine
+        .delete_table(
+            ACCOUNT,
+            DeleteTableInput {
+                table_name: "t_later".to_owned(),
+            },
+        )
+        .await
+        .expect("delete the CREATING table");
 
     s.cleanup().await;
 }
 
-/// A `DescribeTable` that has read the table row `CREATING` when the pass
-/// activating the table and its vector index commits reports the index
-/// `CREATING` too, as the service does (measured in us-east-1 on 2026-12-15:
-/// every answer while the table was `CREATING` reported the index `CREATING`).
-/// The description is held between its table read and its index read by a lock
-/// on `indexes`, which the activation does not touch.
+/// A `DescribeTable` that has read the table row `CREATING` when the
+/// activation of the table and its indexes commits reports the indexes
+/// `CREATING` too, as the service does (measured in us-east-1: every answer
+/// while the table was `CREATING` reported the vector index `CREATING` on
+/// 2026-12-15, and the GSI on 2026-12-18). The description is held between
+/// its table read and its index reads by a lock on `indexes`. The activation
+/// pass writes `indexes` too and would wait on that lock, so the transaction
+/// that holds the lock makes the pass's writes and commits them; the test
+/// above runs the pass itself.
 #[tokio::test]
 async fn a_description_read_across_the_activation_reports_one_status() {
     let test = "a_description_read_across_the_activation_reports_one_status";
@@ -649,18 +688,10 @@ async fn a_description_read_across_the_activation_reports_one_status() {
         .await
         .expect("set the control-plane delay");
     s.engine
-        .create_table(
-            ACCOUNT,
-            create_input("t_held", vec![vector_spec("vidx", 4, Some("pk"))]),
-        )
+        .create_table(ACCOUNT, with_indexes("t_held"))
         .await
-        .expect("create a table with a vector index");
+        .expect("create a table with a vector index and a GSI");
     let id = table_id(&s.catalog, "t_held").await;
-    sqlx::query("UPDATE tables SET status_transition_at = NOW() WHERE table_id = $1")
-        .bind(&id)
-        .execute(&s.catalog)
-        .await
-        .expect("make the transition due");
 
     let mut lock = s.catalog.begin().await.expect("begin the lock");
     sqlx::query("LOCK TABLE indexes IN ACCESS EXCLUSIVE MODE")
@@ -696,27 +727,33 @@ async fn a_description_read_across_the_activation_reports_one_status() {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        // The pass runs while this test holds ACCESS EXCLUSIVE on `indexes`:
-        // a pass that came to write `indexes` would wait on that lock.
-        let done = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            s.engine.process_control_plane_transitions(),
-        )
-        .await
-        .expect(
-            "the control-plane pass did not finish in 30 s while the test holds \
-             ACCESS EXCLUSIVE on indexes: it waits on the test's own lock",
-        )
-        .expect("a control-plane pass");
-        assert_eq!(done, [("t_held".to_owned(), "CREATING \u{2192} active")]);
-        lock.rollback().await.expect("release the lock");
+        // The rows the pass activates, in one commit that also releases the
+        // lock.
+        for statement in [
+            "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL \
+             WHERE table_id = $1",
+            "UPDATE indexes SET index_status = 'ACTIVE' WHERE table_id = $1",
+            "UPDATE vector_indexes SET index_status = 'ACTIVE' WHERE table_id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(&id)
+                .execute(&mut *lock)
+                .await
+                .expect("activate the table and its indexes");
+        }
+        lock.commit().await.expect("commit the activation");
     };
     let (held, ()) = tokio::join!(describe, activate);
     let held = held.expect("describe the table");
     let index = &held.vector_indexes.expect("the index is reported")[0];
+    let gsi = &held.global_secondary_indexes.expect("the GSI is reported")[0];
     assert_eq!(
-        (held.table_status, index.index_status),
-        (TableStatus::Creating, IndexStatus::Creating),
+        (
+            held.table_status,
+            index.index_status,
+            gsi.index_status.as_str()
+        ),
+        (TableStatus::Creating, IndexStatus::Creating, "CREATING"),
         "the description held across the activation"
     );
     assert_eq!(
@@ -724,6 +761,7 @@ async fn a_description_read_across_the_activation_reports_one_status() {
         (
             TableStatus::Active,
             IndexStatus::Active,
+            "ACTIVE".to_owned(),
             "ACTIVE".to_owned()
         )
     );
