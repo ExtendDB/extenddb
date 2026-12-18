@@ -35,10 +35,12 @@ use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
 };
 use extenddb_core::validation::number::{NOT_A_NUMBER, NUMBER_SET_DUPLICATES, has_equal_numbers};
+use serde::Deserialize as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 mod condition_values;
+pub(crate) mod input_faults;
 pub(crate) mod unreadable;
 
 use condition_values::validate_condition_value_numbers;
@@ -300,13 +302,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         return unreadable_value_checks(body, values.unwrap_or(&Map::new()));
     }
 
-    if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
-        && limit < 1
-    {
-        return Err(DynamoDbError::ValidationException(
-            LIMIT_BELOW_ONE.to_owned(),
-        ));
-    }
+    input_faults::limit_and_attributes_to_get(body)?;
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
         extenddb_core::validation::table_name_length::validate_table_arn_length(name)?;
     }
@@ -601,7 +597,16 @@ fn number_fault(text: &str) -> Option<Fault<'_>> {
 fn validate_expression_attribute_value_numbers(
     values: &Map<String, Value>,
 ) -> Result<(), DynamoDbError> {
-    refuse_first_fault(sorted_entries(values).into_iter().map(|(_, value)| value))
+    refuse_first_fault(sorted_entries(values).into_iter().map(|(_, value)| value))?;
+    // A value 33 levels deep is refused with the item nesting text, ahead of
+    // every expression check, whether an expression reads the value or not
+    // (measured 2026-12-18, `L` and `M` alike).
+    sorted_entries(values)
+        .into_iter()
+        .filter_map(|(_, value)| AttributeValue::deserialize(value).ok())
+        .try_for_each(|value| {
+            extenddb_core::validation::validate_expression_value_nesting_depth(&value)
+        })
 }
 
 /// Refuse the first fault [`first_fault`] finds in `values`, with its
@@ -682,3 +687,6 @@ mod unreadable_tests;
 
 #[cfg(test)]
 mod names_tests;
+
+#[cfg(test)]
+mod input_faults_tests;

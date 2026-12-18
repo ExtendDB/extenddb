@@ -45,6 +45,7 @@ pub(super) fn check_request(
     limits: &LimitsConfig,
 ) -> Result<CheckedRequest, DynamoDbError> {
     crate::query_key_values::validate_query_request_body(&body)?;
+    crate::query_key_values::input_faults::read_limit_as_int32(&mut body);
     // The service checks Select after Limit, the request's parameters and the
     // expression checks below (measured 2026-11-11 and 2026-12-08), so an
     // invalid Select is left out of the typed input and its error waits for
@@ -258,6 +259,7 @@ pub(super) fn check_request(
         )?;
     }
     select_check?;
+    crate::query_key_values::input_faults::start_key_numbers(&input)?;
     let projection_roots = match projection {
         Some((ref paths, _)) => deep_path_roots(paths.iter().map(Vec::as_slice), &maps)?,
         None => Vec::new(),

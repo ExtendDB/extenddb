@@ -37,6 +37,14 @@ pub async fn handle_get_item(
 ) -> Result<DispatchResult, DynamoDbError> {
     let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
+    // An empty AttributesToGet comes first (measured 2026-12-18, with a
+    // ProjectionExpression, a missing table and a key of the wrong shape).
+    if input.attributes_to_get.as_ref().is_some_and(Vec::is_empty) {
+        return Err(
+            crate::query_key_values::input_faults::empty_attributes_to_get("AttributesToGet"),
+        );
+    }
+
     // A number the service cannot read in the key is reported ahead of the
     // projection checks, the table lookup and the key schema checks
     // (measured 2026-10-27).
