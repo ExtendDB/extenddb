@@ -569,8 +569,8 @@ mod tests {
     /// A refused write whose state read now lets the request pass was refused
     /// for another reason: the table was not ACTIVE at that moment, or, on
     /// Cassandra, the TTL generation changed and changed back. It answers as a
-    /// table that is not ACTIVE. A state that still refuses the
-    /// request keeps its answer. `ttl_race_tests.rs` checks the handler.
+    /// table that is not ACTIVE. A state that still refuses the request keeps
+    /// its answer. `ttl_race_tests.rs` checks the handler.
     #[test]
     fn a_refused_write_on_a_state_that_now_passes_is_a_table_not_active() {
         use TimeToLiveStatus::{Disabled, Enabled};

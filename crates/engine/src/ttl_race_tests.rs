@@ -172,10 +172,10 @@ async fn an_enable_naming_another_attribute_is_refused() {
 }
 
 /// A refused write whose state read now lets the request pass is answered as
-/// a write on a table that is not ACTIVE, for an enable and for a
-/// disable. This goes through the handler: a handler that gave the retry
-/// answer of `conflict_answer` here would pass the unit test of
-/// `lost_write_answer` and fail this one.
+/// a write on a table that is not ACTIVE, for an enable and for a disable.
+/// This goes through the handler: a handler that gave the retry answer of
+/// `conflict_answer` here would pass the unit test of `lost_write_answer` and
+/// fail this one.
 #[tokio::test]
 async fn a_refused_write_on_a_state_that_passes_is_a_table_not_active() {
     let slot = std::sync::Mutex::new(None);

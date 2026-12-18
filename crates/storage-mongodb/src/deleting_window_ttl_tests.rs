@@ -120,9 +120,10 @@ async fn update_ttl_during_the_window_is_served() {
 
 /// A disable applies only while TTL is on for the attribute it names. A second
 /// disable, and a disable naming another attribute than the one in force, get
-/// `ConditionFailed` on an `ACTIVE` table and on a `DELETING` one, and leave
-/// the stored state alone. A table in another status than `ACTIVE` or
-/// `DELETING` gets `TableNotActive` for an enable and for a disable.
+/// `ConditionFailed` on an `ACTIVE` table and leave the stored state alone. A
+/// second disable gets `ConditionFailed` on a `DELETING` table too. A table in
+/// another status than `ACTIVE` or `DELETING` gets `TableNotActive` for an
+/// enable and for a disable.
 #[tokio::test]
 async fn a_refused_ttl_write_is_a_lost_race_on_an_active_or_deleting_table() {
     let Some(f) = Fixture::new().await else {

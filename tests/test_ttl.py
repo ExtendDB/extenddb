@@ -188,12 +188,11 @@ class TestUpdateTimeToLiveOnAnotherAttribute:
     on DynamoDB 2026-11-21 in us-east-1).
 
     The rows with ``settle`` False send the request right after the enable,
-    without waiting for ENABLING to end. DynamoDB answered them the same way
-    when sent on 13 Dec 2026 in us-east-1, twice each on new tables.
-    PostgreSQL and Cassandra report
+    without waiting for ENABLING to end. PostgreSQL and Cassandra report
     ENABLING there until the backfill of the empty table lands, so the row
     checks the answer they give while they report ENABLING. SQLite and MongoDB
-    report ENABLED at once.
+    report ENABLED at once. DynamoDB gave both rows the answers in the table
+    when they were sent on 13 Dec 2026 in us-east-1, twice each on new tables.
     """
 
     @pytest.mark.parametrize(
