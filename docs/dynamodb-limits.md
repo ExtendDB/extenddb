@@ -4,7 +4,7 @@ description: "Each DynamoDB service quota and whether ExtendDB enforces it."
 
 # Limits
 
-Last updated: 2026-10-19
+Last updated: 2026-12-16
 
 Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html)
 
@@ -27,6 +27,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Per-account WCU (provisioned) | 80,000 | Partial | `LimitsConfig::per_account_max_wcu`, configurable. CreateTable, ImportTable and UpdateTable check it. RestoreTableFromBackup does not check it. |
 | Minimum throughput per table/GSI | 1 RCU / 1 WCU | Enforced | `validate_provisioned_throughput` rejects < 1 |
 | Provisioned capacity decrease limit | 27 per day (4 + 1/hour) | Not enforced | No decrease tracking implemented |
+| Table class changes | 2 per table in 30 days | Enforced | UpdateTable counts the changes of a table's class. After two in 30 days, it refuses a `TableClass` that names `STANDARD` or `STANDARD_INFREQUENT_ACCESS` with no other member, the class in force included, with `LimitExceededException`. A `TableClass` equal to the class in force and the class that CreateTable sets are not counted. UpdateTable serves a `TableClass` beside another member or outside that set and does not count it |
 | Reserved capacity per account | 1,000,000 units | N/A | ExtendDB has no reserved capacity concept |
 
 ## Tables
@@ -37,6 +38,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Table size | No practical limit | Enforced | ExtendDB has no table size limit |
 | Table name length | 3 to 255 characters | Enforced | `validate_table_name`, `LimitsConfig` |
 | Table name character set | `[a-zA-Z0-9_.-]` | Enforced | `validate_table_name_chars` |
+| Key attribute name length | 1 to 255 characters | Partial | `validate_key_attribute_name_lengths` checks the key schemas and attribute definitions of a CreateTable. UpdateTable's GSI `Create`, ImportTable and RestoreTableFromBackup do not check the length. DynamoDB also refuses a key attribute name of more than 255 UTF-8 bytes, which ExtendDB accepts |
 
 ## Items
 
@@ -71,9 +73,11 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Condition expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Update expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
 | Key condition expression size | 4 KB | Enforced | `check_expression_size`, `LimitsConfig::max_expression_length_bytes` |
+| Condition or filter expression with its names and values | 1 MB (1,048,576 bytes): the text plus, once per use, each name and value it holds | Enforced | `check_resolved_expression_size`, `LimitsConfig::max_resolved_expression_bytes`; not applied to PartiQL statements |
 | Operators and functions in an expression | 300 | Enforced | `validate_operator_count`, `LimitsConfig::max_expression_operators`; condition, filter and key condition expressions, not on TransactWriteItems |
+| Operands of an `IN` list | 100 | Enforced | `MAX_IN_OPERANDS`. The semantic pass (`walk_condition`) checks it after the operands of the list in condition, filter and key condition expressions, TransactWriteItems included. The PartiQL parser and the SearchVectors filter walk check the same limit. The legacy `ScanFilter`, `QueryFilter` and `Expected` are not counted, as on DynamoDB (measured 2026-12-15) |
 | Expression attribute names | 2 MB total | Not enforced | Per-entry key/value validated (`serde_helpers`); no aggregate size validation |
-| Expression attribute values | 2 MB total | Not enforced | Per-entry key/value validated (`serde_helpers`); no aggregate size validation |
+| Expression attribute values | 2 MB (2,097,152 bytes) total, each placeholder counted with its value | Enforced | `check_expression_values_size`, `LimitsConfig::max_expression_values_bytes`; not applied to PartiQL statements |
 
 ## Batch Operations
 
@@ -91,6 +95,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 |-------|---------------|--------|-------|
 | TransactWriteItems: max items | 100 | Enforced | `MAX_TRANSACT_WRITE_ITEMS` in `transact_write_items.rs` |
 | TransactGetItems: max items | 100 | Enforced | `MAX_TRANSACT_GET_ITEMS` in `transact_get_items.rs` |
+| TransactGetItems and ExecuteTransaction reads: response size | 4 MB | Enforced | `check_response_size` in `transact_get_items.rs`. Each returned item (after the projection) counts 8 bytes. Each of its attributes counts 1 byte, its name after the varint of the name's length, and its value. A string, number or binary value counts its size after the varint of that size, `BOOL` 1 byte and `NULL` none. A set counts the varint of its element count and each element's size after the varint of that size. A list or a map counts `P` bytes and the varint of `P`. `P` is the varint of the element count, the varint of the list's or map's item size, and `E`. `E` gives each element 1 byte and its value, and each map entry also its name after the varint of its length. A key with no item, and an item with no attribute, count 4 bytes. Over 4 MiB answers `ValidationException` "Payload in response is too large." (measured 2026-12-13 on 29 configurations of every attribute type). The 2026-12-15 measurements add lists and maps with an item size of 127, 128, 16,383 and 16,384 bytes. They also add a list, a string set and a map of 16,384 elements. |
 | Transaction request size | 4 MB | Not enforced | No aggregate request size validation |
 | Items per transaction across tables | No limit on table count | Enforced | ExtendDB supports cross-table transactions |
 
@@ -101,6 +106,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Simultaneous shard readers | 2 (1 for global tables) | Not enforced | No concurrent reader tracking |
 | Max write capacity with streams (provisioned) | 40,000 WCU | Enforced | Same as table WCU limit |
 | GetRecords: max records per call | 1,000 | Enforced | A `Limit` under 1 answers `1 validation error detected: Value at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1`, a `Limit` over 1000 answers `One or more parameter values were invalid: Limit should be less than or equal to 1000` (both measured 2026-10-25) |
+| GetRecords: size of a page | The page ends with the record that brings it to about 512 KiB, each INSERT record counting its item's size plus about 436 bytes | Enforced | `records_in_page` in `crates/engine/src/streams.rs`: a record counts its stored `SizeBytes` plus 436 bytes, a REMOVE record 436 bytes, and the page ends at 524,288 bytes. `handle_get_records` reads storage in batches of 16, 32, 64 and more records until the page total or the `Limit`. Measured 2026-12-16 on INSERT records of one shard: five 389,131-byte items come in pages of 2, 2 and 1, three of 260,000 bytes in one page, three of 262,000 bytes in pages of 2 and 1, 100 of 10,000 bytes in pages of 51 and 49. The 524,288 bytes and the 436 bytes a record are a fit to these pages, which with 436 bytes a record allow a total above 523,322 and up to 524,312 bytes. The service sometimes ends a page sooner, at a point that the request does not show. KEYS_ONLY, OLD_IMAGE and NEW_AND_OLD_IMAGES records count like NEW_IMAGE ones. MODIFY and REMOVE records: see "`GetRecords` page size" in `differences-from-dynamodb.md` |
 | Shard iterator lifetime | 15 minutes | Enforced | Iterators older than 15 minutes are rejected with `ExpiredIteratorException` |
 
 ## API-Level Limits
@@ -168,13 +174,13 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 | Secondary Indexes | 5 | 0 | 1 | 0 |
 | Query/Scan | 2 | 0 | 5 | 0 |
 | Batch Operations | 3 | 0 | 2 | 0 |
-| Transactions | 3 | 0 | 1 | 0 |
+| Transactions | 4 | 0 | 1 | 0 |
 | Streams | 3 | 0 | 1 | 0 |
 | API-Level | 3 | 0 | 1 | 1 |
 | Import/Export/Backup | 2 | 2 | 0 | 7 |
 | Global Tables | 0 | 0 | 0 | 2 |
 | Contributor Insights | 0 | 0 | 0 | 1 |
-| **Total** | **36** | **2** | **12** | **13** |
+| **Total** | **37** | **2** | **12** | **13** |
 
 ### Unenforced Limits Requiring Tracking
 
@@ -182,7 +188,7 @@ The following unenforced limits are tracked in the repository's [technical debt 
 
 1. **Provisioned capacity decrease limit** (27/day): would require per-table decrease counter with hourly replenishment
 2. **LSI item collection size** (10 GB): requires per-partition size tracking in storage layer
-3. **Expression aggregate size limits** (2 MB total expression attribute names/values): requires aggregate byte-length tracking across all expression parameters. (Per-expression 4 KB limits for condition/filter/projection/update/key-condition are enforced via `check_expression_size`.)
+3. **Expression aggregate size limits**: the 2 MB total of names and values together requires adding the names to `check_expression_values_size`. The 1 MB limit of an update expression or a key condition expression with the values it uses, and of a projection expression with the names it uses, requires `check_resolved_expression_size` on those expressions. (The 2 MB values limit, the 1 MB condition and filter limit, and the per-expression 4 KB limits for condition/filter/projection/update/key-condition are enforced.)
 4. **BatchGetItem response size** (16 MB): requires aggregate response size tracking
 5. **BatchWriteItem request size** (16 MB): requires aggregate request size tracking
 6. **Transaction request size** (4 MB): requires aggregate request size tracking

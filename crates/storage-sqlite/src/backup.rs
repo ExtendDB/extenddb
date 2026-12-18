@@ -3433,28 +3433,7 @@ mod restore_tests {
             });
         assert!(target.is_dir(), "cargo target directory must exist");
         let path = target.join(format!("backup-test-{}.sqlite", uuid::Uuid::new_v4()));
-        let engine = SqliteEngine::new(
-            path.to_str().expect("UTF-8 path"),
-            pool_size,
-            "us-east-1",
-            409_600,
-        )
-        .await
-        .expect("file engine");
-        crate::migrations::apply_for_tests(&engine.pool).await;
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('control_plane_delay_seconds', '0') ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-            .execute(&engine.pool)
-            .await
-            .expect("delay");
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('index_propagation_delay_ms', '0') ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-            .execute(&engine.pool)
-            .await
-            .expect("propagation");
-        sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES (?, 'default')")
-            .bind(ACCOUNT)
-            .execute(&engine.pool)
-            .await
-            .expect("account");
+        let engine = crate::test_engine::file_engine(&path, pool_size, 0, ACCOUNT).await;
         (engine, path)
     }
 

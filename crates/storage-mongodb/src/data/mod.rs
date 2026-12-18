@@ -6,6 +6,7 @@
 //! Contains document conversion, collection naming, and key extraction utilities.
 
 pub mod key_fields;
+pub(crate) mod stored;
 
 use bson::{Document, doc};
 
@@ -341,7 +342,8 @@ pub fn sk_suffix(sk_type: ScalarAttributeType) -> &'static str {
 }
 
 /// Convert a `MongoDB` document back to a `DynamoDB` Item.
-pub fn document_to_item(doc: &Document) -> Result<Item, StorageError> {
+pub fn document_to_item<D: std::borrow::Borrow<Document>>(doc: &D) -> Result<Item, StorageError> {
+    let doc = doc.borrow();
     let item_data = doc
         .get("item_data")
         .ok_or_else(|| StorageError::Internal("Document missing item_data field".to_string()))?;

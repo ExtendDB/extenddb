@@ -111,13 +111,14 @@ impl PostgresEngine {
         data::index_table_name(index_id)
     }
 
-    /// `DescribeTable`'s read of the definition, on a connection taken for the
-    /// four statements and nothing else: the table row and its index rows are
-    /// not read in one transaction, so a concurrent `UpdateTable` committing
-    /// between them can show a row with an index set from a moment later. That
-    /// is what the service's eventually consistent `DescribeTable` also allows.
-    /// The snapshot engine (`snapshot_engine.rs`) is the caller that needs one
-    /// instant and gets it: it calls [`Self::build_table_description_on`] on
+    /// `DescribeTable`'s read of the definition, in one `REPEATABLE READ READ
+    /// ONLY` transaction, so the table row and its index rows come from one
+    /// snapshot. The control-plane pass activates a table and the vector
+    /// indexes created with it in one statement; read in separate statements,
+    /// the table row could come from before it and the vector index rows from
+    /// after it, reporting the index `ACTIVE` on a `CREATING` table, which the
+    /// service never reports. The snapshot engine (`snapshot_engine.rs`)
+    /// calls [`Self::build_table_description_on`] instead, on
     /// the connection that holds the `tables` row `FOR SHARE` (separate data
     /// database) or inside its `REPEATABLE READ` transaction (one shared
     /// database). The end of `update_table` calls this one, after its own
@@ -127,13 +128,18 @@ impl PostgresEngine {
         account_id: &str,
         table_name: &str,
     ) -> Result<TableDescription, StorageError> {
-        let mut conn = self
+        let mut tx = self
             .pool
-            .acquire()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        self.build_table_description_on(&mut conn, account_id, table_name)
+        let desc = self
+            .build_table_description_on(&mut tx, account_id, table_name)
+            .await?;
+        tx.commit()
             .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(desc)
     }
 
     /// Build the description through one catalog connection, so a caller

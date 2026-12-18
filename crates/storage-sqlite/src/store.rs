@@ -260,7 +260,7 @@ impl SqliteEngine {
     ///
     /// Returns `Some(password)` when a new admin user was created with a
     /// generated password (so the caller can surface it once), or `None` when
-    /// the admin already existed or the password came from the environment.
+    /// the catalog had an admin or the password came from the environment.
     // Called only by the server's startup (`server_backend.rs`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn bootstrap_dev_rows(
@@ -317,23 +317,19 @@ impl SqliteEngine {
             .await
             .map_err(|e| internal(format!("record default account id: {e}")))?;
 
-        // Admin user. An admin that exists is left as it is, whatever the
-        // two variables hold, so a start against a database that already has
-        // its admin does not read them more strictly than it ever did. A value
-        // that is not UTF-8 names no admin here, as before.
-        let username = admin_user
-            .as_deref()
-            .and_then(std::ffi::OsStr::to_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("admin")
-            .to_owned();
-        let admin_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_users WHERE admin_name = ?)")
-                .bind(&username)
-                .fetch_one(&self.pool)
+        // Admin user: written only into a catalog that has no admin, as
+        // `init` writes one. A start that finds an admin writes none and
+        // refuses neither variable, whatever they hold; it warns about them.
+        let admins: Vec<String> =
+            sqlx::query_scalar("SELECT admin_name FROM admin_users ORDER BY admin_name")
+                .fetch_all(&self.pool)
                 .await
-                .map_err(|e| internal(format!("check admin user: {e}")))?;
-        if admin_exists {
+                .map_err(|e| internal(format!("check admin users: {e}")))?;
+        if !admins.is_empty() {
+            let (user, password) = (admin_user.as_deref(), admin_password.as_deref());
+            for warning in crate::server_backend::kept_admin_warnings(user, password, &admins) {
+                tracing::warn!("{warning}");
+            }
             return Ok(None);
         }
         // The admin is written from here on: the variables must pass the
@@ -437,25 +433,31 @@ impl SqliteEngine {
         }
     }
 
-    /// Milliseconds to hold a new vector index in the resource-allocation phase.
+    /// How long a new vector index stays in the resource-allocation phase:
+    /// `control_plane_delay_seconds`, or the `vector_allocation_phase_delay_ms`
+    /// test lever when that is longer.
     ///
-    /// A test lever, zero in production, read live for the same reason the batch
-    /// delay is. Held inside the detached build task rather than in the request
-    /// path, because the phase is only observable to a client after `UpdateTable`
-    /// has returned.
-    pub(crate) async fn vector_allocation_phase_delay(&self) -> u64 {
-        let live: Result<Option<(String,)>, _> =
-            sqlx::query_as("SELECT value FROM settings WHERE key = ?")
-                .bind(extenddb_core::settings_keys::VECTOR_ALLOCATION_PHASE_DELAY_MS)
-                .fetch_optional(&self.pool)
-                .await;
-        match live {
-            Ok(row) => row.and_then(|(v,)| v.parse::<u64>().ok()).unwrap_or(0),
-            Err(e) => {
+    /// Both are read live, for the same reason the batch delay is. Held inside
+    /// the detached build task rather than in the request path, because the
+    /// phase is only observable to a client after `UpdateTable` has returned.
+    pub(crate) async fn vector_allocation_phase_delay(&self) -> std::time::Duration {
+        let lever: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+            .bind(extenddb_core::settings_keys::VECTOR_ALLOCATION_PHASE_DELAY_MS)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap_or_else(|e| {
                 tracing::debug!("vector_allocation_phase_delay: live read failed, using 0: {e:?}");
-                0
-            }
+                None
+            });
+        let control_plane = match self.pool.acquire().await {
+            Ok(mut conn) => Self::control_plane_delay_secs(&mut conn).await.ok(),
+            Err(_) => None,
         }
+        .unwrap_or(crate::DEFAULT_CONTROL_PLANE_DELAY_SECONDS);
+        extenddb_storage::vector_lifecycle::allocation_phase(
+            lever.as_ref().map(|(v,)| v.as_str()),
+            control_plane,
+        )
     }
 
     /// Handle to the GSI propagation notifier, woken after an enqueue.
