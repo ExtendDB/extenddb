@@ -378,9 +378,9 @@ pub(crate) async fn hit_rows(
     };
     {
         let mut read = statement.bind(
-            sqlx::query_as::<_, (String, Vector, Option<crate::data::ItemJson>)>(sqlx::AssertSqlSafe(
-                sql.as_str(),
-            )),
+            sqlx::query_as::<_, (String, Vector, Option<crate::data::ItemJson>)>(
+                sqlx::AssertSqlSafe(sql.as_str()),
+            ),
             0,
         );
         if let Some(rids) = kept {
