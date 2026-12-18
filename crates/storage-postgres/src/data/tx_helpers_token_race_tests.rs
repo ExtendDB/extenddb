@@ -126,9 +126,12 @@ async fn concurrent_replays_of_a_committed_token_all_replay() {
         commit(&pool, &token, FP_A).await;
         let answers = burst(&pool, &token, &[FP_A; 8]).await;
         assert!(
-            answers
-                .iter()
-                .all(|a| matches!(a, Err(StorageError::IdempotentReplay { .. }))),
+            answers.iter().all(|a| matches!(
+                a,
+                Err(StorageError::IdempotentReplay {
+                    created_at: Some(_)
+                })
+            )),
             "round {round}: {answers:?}"
         );
     }
@@ -172,7 +175,12 @@ async fn concurrent_sends_of_another_request_all_answer_mismatch() {
                 );
             } else {
                 assert!(
-                    matches!(answer, Err(StorageError::IdempotentReplay { .. })),
+                    matches!(
+                        answer,
+                        Err(StorageError::IdempotentReplay {
+                            created_at: Some(_)
+                        })
+                    ),
                     "round {round}, send {i} after the commit: {answer:?}"
                 );
             }

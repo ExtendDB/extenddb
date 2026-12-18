@@ -85,7 +85,12 @@ async fn a_send_during_a_committing_send_answers_in_progress() {
 
     let third = request.run(&engine, &table.key_info, &token).await;
     assert!(
-        matches!(third, Err(StorageError::IdempotentReplay { .. })),
+        matches!(
+            third,
+            Err(StorageError::IdempotentReplay {
+                created_at: Some(_)
+            })
+        ),
         "third send: {third:?}"
     );
     assert!(exists(&engine, &table.key_info, "a").await);
@@ -259,7 +264,12 @@ async fn a_stale_row_delete_leaves_a_reservation_made_since() {
     first.await.expect("join").expect("the first send commits");
     let replay = request.run(&engine, &table.key_info, &token).await;
     assert!(
-        matches!(replay, Err(StorageError::IdempotentReplay { .. })),
+        matches!(
+            replay,
+            Err(StorageError::IdempotentReplay {
+                created_at: Some(_)
+            })
+        ),
         "after the commit: {replay:?}"
     );
 }
