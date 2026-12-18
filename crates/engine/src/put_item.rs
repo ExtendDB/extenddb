@@ -134,9 +134,6 @@ pub(crate) async fn handle_put_item_with(
     // and 2026-12-14). A value of 32 wrappers is checked after a condition
     // path into a key attribute, below.
     extenddb_core::validation::number::operations::put_item_values(&input)?;
-    // A legacy Expected value's number is read ahead of the condition
-    // (measured 2026-11-11).
-    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
     // Values over the size limit come next, with or without a condition
     // (measured 2026-12-13).
     extenddb_core::expression::check_expression_values_size(

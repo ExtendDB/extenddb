@@ -544,16 +544,21 @@ mod tests {
 
     /// A created index whose key attribute is not in AttributeDefinitions is
     /// refused with the sentence the service picks by the member's shape
-    /// (measured 2026-10-25 and 2026-11-25): absent names the index, fewer
-    /// definitions than the index has keys has its own sentence, and
-    /// otherwise the sentence lists every key of the index and every
-    /// definition.
+    /// (measured 2026-10-25, 2026-10-26 and 2026-11-25): absent names the
+    /// index, then fewer definitions than the index has keys, a HASH and a
+    /// RANGE on one name, a name defined twice, and last the sentence that
+    /// lists every key of the index and every definition.
     #[test]
     fn a_created_gsi_on_an_undefined_key_attribute_is_refused_by_member_shape() {
         const FEWER: &str = "Invalid KeySchema: Some index key attribute have no definition";
+        const SAME_NAME: &str =
+            "Both the Hash Key and the Range Key element in the KeySchema have the same name";
         const LISTED: &str = "One or more parameter values were invalid: Some index key \
                               attributes are not defined in AttributeDefinitions. Keys: [r, g], \
                               AttributeDefinitions: [r, pk]";
+        const LISTED_PK_G: &str = "One or more parameter values were invalid: Some index key \
+                                   attributes are not defined in AttributeDefinitions. Keys: \
+                                   [r, g], AttributeDefinitions: [pk, g]";
         const ABSENT: &str = "One or more parameter values were invalid: AttributeDefinitions \
                               is not specified for index: gix";
         let input = |keys: [&str; 2], defs: Option<&str>| -> UpdateTableInput {
@@ -583,6 +588,11 @@ mod tests {
             (["g", "r"], Some("g"), FEWER),
             (["g", "r"], Some("other"), FEWER),
             (["r", "g"], Some("r pk"), LISTED),
+            (["g", "r"], Some("pk g"), LISTED_PK_G),
+            (["g", "r"], Some("g g"), "Attribute Name is duplicated: g"),
+            (["g", "g"], Some("g"), FEWER),
+            (["g", "g"], Some("g g"), SAME_NAME),
+            (["g", "g"], Some("g x"), SAME_NAME),
         ];
         for (keys, defs, expected) in cases {
             assert_eq!(
