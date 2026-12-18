@@ -38,10 +38,11 @@ const PAGE_BYTES: u64 = crate::read_helpers::PAGE_BYTE_BUDGET as u64;
 ///   sk > 'a')` with `Limit` 1 gives [a/x], [a/y], then [b/x]);
 /// * once the last disjunct is read there is no NextToken, so a read of one
 ///   item never has one;
-/// * a page stops before a whole item that would take it past 1 MB, and the
-///   item is left for a later page (four items of about 380 KB, `pk IN
-///   ['a', 'b', 'c', 'd']` without `Limit`, give [a, b] with a NextToken,
-///   then [c, d]).
+/// * a page of whole item reads by full key stops before an item that
+///   would take it past 1 MB, and the item is left for a later page (four
+///   items of about 380 KB on a table with a hash key only, `pk IN ['a',
+///   'b', 'c', 'd']` without `Limit`, give [a, b] with a NextToken, then
+///   [c, d]).
 ///
 /// The disjuncts of a page share one budget of [`PAGE_BYTES`], counted on
 /// the items read as a Query's page counts them, before the projection and
@@ -52,8 +53,7 @@ const PAGE_BYTES: u64 = crate::read_helpers::PAGE_BYTE_BUDGET as u64;
 /// ['a', 'b']` gives [a/1, a/2, b/1] with the key b/1 and a NextToken, then
 /// [b/2]; with partitions a, b and c of one such item, `pk IN ['a', 'b',
 /// 'c']` gives all three in the first page). A Query that ends its own page
-/// at 1 MB stops before that item (see `read_helpers::read_page`), so the
-/// page reads that item with one more Query.
+/// at 1 MB ends it on that item (see `read_helpers::read_page`).
 ///
 /// A page visits at most 10 disjuncts (see `visits::PAGE_VISITS`), and the
 /// rules above apply within that cap (measured 2026-11-03: `pk IN [...]`
@@ -241,23 +241,14 @@ impl Reader<'_> {
             BudgetEnd::Within(result) => {
                 let limited = units.is_some_and(|u| evaluated >= u);
                 match page.add(result, read).0 {
+                    // The Query read to its end and its last item took the
+                    // page past 1 MB: the page ends there.
+                    None if page.bytes() > PAGE_BYTES => Ok(QueryEnd::RanPastBudget),
                     None => Ok(QueryEnd::Ran(evaluated)),
                     Some(key) if limited => Ok(QueryEnd::AtLimit(key)),
-                    Some(key) => {
-                        // The Query ended its own page at 1 MB, before the
-                        // item that takes this page past it: the page keeps
-                        // that item.
-                        let paging = Paging {
-                            start: Some(&key),
-                            limit: Some(1),
-                            ..Paging::default()
-                        };
-                        let result = self.query(read, paging, true).await?;
-                        Ok(match page.add(result, read) {
-                            (Some(key), _) => QueryEnd::AtBudget(key),
-                            (None, more) => QueryEnd::Ran(evaluated + more),
-                        })
-                    }
+                    // The Query ended its own page at 1 MB, on the item that
+                    // takes this page past it.
+                    Some(key) => Ok(QueryEnd::AtBudget(key)),
                 }
             }
             BudgetEnd::Past(result) => Ok(match page.add(result, read).0 {

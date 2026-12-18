@@ -464,6 +464,7 @@ pub async fn handle_query(
         maps: &combined_maps,
         lek_key_schema: &lek_key_schema,
         select: input.select.as_ref(),
+        key_at_budget: false,
         index_proj,
         base_key_schema: &key_info.key_schema,
     };

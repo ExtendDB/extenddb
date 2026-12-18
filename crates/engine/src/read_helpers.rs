@@ -95,6 +95,9 @@ pub struct PostRead<'a> {
     /// base key, plus the index key on an index read.
     pub lek_key_schema: &'a [KeySchemaElement],
     pub select: Option<&'a Select>,
+    /// Whether a page that ends at the byte budget always carries a
+    /// `LastEvaluatedKey` (a Scan) or only when more data may follow (a Query).
+    pub key_at_budget: bool,
     pub index_proj: Option<&'a IndexInfo>,
     pub base_key_schema: &'a [KeySchemaElement],
 }
@@ -105,13 +108,6 @@ pub struct PostRead<'a> {
 pub struct PageReadResult {
     pub post: PostReadResult,
     pub evaluated_bytes: usize,
-}
-
-/// Outcome of offering one item to the accumulator.
-enum Pushed {
-    Evaluated,
-    /// The item was not evaluated: it would take the page past its budget.
-    PageFull,
 }
 
 /// Applies `FilterExpression`, `ProjectionExpression`, `Select`, and the page
@@ -140,19 +136,14 @@ impl<'a> PostReadAccumulator<'a> {
         }
     }
 
-    /// Evaluate `item` unless doing so would exceed the page budget.
-    ///
-    /// The first item of a page is always evaluated, so a page always makes
-    /// progress. The budget applies to evaluated bytes whether or not the
+    /// Evaluate `item`, including the item that takes the page past the
+    /// budget: the service keeps that item and ends the page on it (measured
+    /// 2026-12-18). The budget applies to evaluated bytes whether or not the
     /// item passes the filter: a page whose items all fail the filter still
     /// ends at the budget, with `Count` 0 and a `LastEvaluatedKey`, as the
     /// service does.
-    fn push(&mut self, item: &Item) -> Result<Pushed, DynamoDbError> {
-        let item_bytes = item_size_bytes(item);
-        if self.scanned_count > 0 && self.evaluated_bytes + item_bytes > PAGE_BYTE_BUDGET {
-            return Ok(Pushed::PageFull);
-        }
-        self.evaluated_bytes += item_bytes;
+    fn push(&mut self, item: &Item) -> Result<(), DynamoDbError> {
+        self.evaluated_bytes += item_size_bytes(item);
         self.scanned_count += 1;
         self.last_processed_key = Some(extract_key(item, self.post.lek_key_schema));
 
@@ -166,7 +157,7 @@ impl<'a> PostReadAccumulator<'a> {
                 }
             })?;
             if !passed {
-                return Ok(Pushed::Evaluated);
+                return Ok(());
             }
         }
 
@@ -182,7 +173,7 @@ impl<'a> PostReadAccumulator<'a> {
             };
             self.result_items.push(projected);
         }
-        Ok(Pushed::Evaluated)
+        Ok(())
     }
 
     /// Items to request next so the remaining budget fills in one round trip,
@@ -235,7 +226,7 @@ impl<'a> PostReadAccumulator<'a> {
 /// counts it in neither `Count` nor `ScannedCount` nor the `Limit`, and goes
 /// on from it (see [`extenddb_storage::read_rows`]).
 ///
-/// The page ends when the next item would exceed [`PAGE_BYTE_BUDGET`], when
+/// The page ends on the item that takes it past [`PAGE_BYTE_BUDGET`], when
 /// `limit` items have been evaluated (always with a `LastEvaluatedKey`, as the
 /// service does), or when storage is exhausted. Storage is
 /// asked for at most one chunk beyond what the page needs, so the memory and
@@ -277,17 +268,26 @@ where
             .await
             .map_err(storage_err_to_dynamo)?;
 
-        for row in &rows {
+        for (at, row) in rows.iter().enumerate() {
             // A backend that returns more than it was asked for must not push
             // the page past Limit.
             if limit.is_some_and(|l| acc.scanned_count >= l) {
                 return Ok(acc.finish(true));
             }
             match row {
-                ReadRow::Item(item) => match acc.push(item)? {
-                    Pushed::Evaluated => {}
-                    Pushed::PageFull => return Ok(acc.finish(true)),
-                },
+                ReadRow::Item(item) => {
+                    acc.push(item)?;
+                    if acc.evaluated_bytes > PAGE_BYTE_BUDGET {
+                        // A Query returns a key only when data may follow the
+                        // crossing item; a Scan always does (measured
+                        // 2026-12-18).
+                        let more = post.key_at_budget
+                            || at + 1 < rows.len()
+                            || storage_lek.is_some()
+                            || limit.is_some_and(|l| acc.scanned_count >= l);
+                        return Ok(acc.finish(more));
+                    }
+                }
                 ReadRow::Held(_) => held_seen += 1,
             }
         }
@@ -298,11 +298,6 @@ where
         // a key, and the next page is empty with none).
         if limit.is_some_and(|l| acc.scanned_count >= l) {
             return Ok(acc.finish(true));
-        }
-        // The budget is spent to the byte: the next item, whatever its size,
-        // would not fit, so there is nothing to fetch.
-        if acc.evaluated_bytes >= PAGE_BYTE_BUDGET {
-            return Ok(acc.finish(storage_lek.is_some()));
         }
         if storage_lek.is_none() {
             return Ok(acc.finish(false));
@@ -423,6 +418,7 @@ mod tests {
             maps: &maps,
             lek_key_schema: &schema,
             select: None,
+            key_at_budget: false,
             index_proj: None,
             base_key_schema: &schema,
         };
@@ -452,8 +448,10 @@ mod tests {
         let s = store(100_000, 4_000);
         let page = run(&s, None, None, None);
         let items = page.post.items.unwrap();
-        assert!(page.evaluated_bytes <= PAGE_BYTE_BUDGET);
-        assert!(items.len() >= 250 && items.len() <= 262, "{}", items.len());
+        // The last item evaluated is the one that takes the page past 1 MB.
+        assert!(page.evaluated_bytes > PAGE_BYTE_BUDGET);
+        assert!(page.evaluated_bytes <= PAGE_BYTE_BUDGET + 4_100);
+        assert!(items.len() >= 250 && items.len() <= 265, "{}", items.len());
         assert_eq!(
             pk_of(page.post.last_evaluated_key.as_ref().unwrap()),
             pk_of(items.last().unwrap())
@@ -466,20 +464,96 @@ mod tests {
 
     #[test]
     fn page_ends_at_the_budget_inside_a_chunk_and_names_the_last_evaluated_item() {
-        // 300 KB items: three fit, the fourth would exceed 1 MB.
+        // 300 KB items: the fourth takes the page past 1 MB and is kept.
         let s = store(10, 300_000);
         let page = run(&s, None, None, None);
-        assert_eq!(page.post.scanned_count, 3);
-        assert_eq!(page.post.count, 3);
+        assert_eq!(page.post.scanned_count, 4);
+        assert_eq!(page.post.count, 4);
         assert_eq!(
             pk_of(page.post.last_evaluated_key.as_ref().unwrap()),
-            "00000002"
+            "00000003"
         );
-        // Resuming from that key yields the next three.
+        // Resuming from that key yields the next four.
         let next = run(&s, None, page.post.last_evaluated_key.as_ref(), None);
         let next_items = next.post.items.unwrap();
-        assert_eq!(pk_of(&next_items[0]), "00000003");
-        assert_eq!(next_items.len(), 3);
+        assert_eq!(pk_of(&next_items[0]), "00000004");
+        assert_eq!(next_items.len(), 4);
+    }
+
+    #[test]
+    fn the_item_that_crosses_the_budget_last_in_the_range_gives_a_key_to_a_scan_only() {
+        // Measured 2026-12-18: a Query whose key condition closes the range on
+        // the crossing item (sk <= k03) returns no key, a Scan returns one. A
+        // Query of an open range that ends there varies on the service.
+        let s = store(4, 300_000);
+        let schema = pk_schema();
+        let maps = ExpressionMaps::default();
+        for scan in [false, true] {
+            let post = PostRead {
+                filter: None,
+                projection: None,
+                maps: &maps,
+                lek_key_schema: &schema,
+                select: None,
+                key_at_budget: scan,
+                index_proj: None,
+                base_key_schema: &schema,
+            };
+            let page = block_on(read_page(None, None, &post, |c, n| s.fetch(c, n))).unwrap();
+            assert_eq!(page.post.count, 4);
+            assert_eq!(page.post.last_evaluated_key.is_some(), scan);
+        }
+    }
+
+    #[test]
+    fn a_crossing_item_at_the_end_of_a_chunk_keeps_the_key_while_storage_has_more() {
+        // 129 items of about 8.2 KB: the 128th, the last row of the first
+        // chunk, takes the page past 1 MB and the 129th is still in storage.
+        let s = store(129, 8_200);
+        let page = run(&s, None, None, None);
+        assert_eq!(page.post.scanned_count, 128);
+        assert_eq!(
+            pk_of(page.post.last_evaluated_key.as_ref().unwrap()),
+            "00000127"
+        );
+        let next = run(&s, None, page.post.last_evaluated_key.as_ref(), None);
+        assert_eq!(next.post.scanned_count, 1);
+        assert!(next.post.last_evaluated_key.is_none());
+    }
+
+    #[test]
+    fn a_limit_reached_on_the_crossing_item_returns_a_key() {
+        // Limit 4 over four items of 300 KB: the fourth is the crossing item
+        // and the last row. The Limit rule gives the key, as for small items.
+        let s = store(4, 300_000);
+        let page = run(&s, Some(4), None, None);
+        assert_eq!(page.post.scanned_count, 4);
+        assert_eq!(
+            pk_of(page.post.last_evaluated_key.as_ref().unwrap()),
+            "00000003"
+        );
+        let more = run(&s, Some(5), None, None);
+        assert!(more.post.last_evaluated_key.is_none());
+    }
+
+    #[test]
+    fn a_page_that_reaches_the_budget_to_the_byte_has_not_crossed_it() {
+        let two = items(2, 0);
+        let first = item_size_bytes(&two[0]);
+        let mut filler = items(1, PAGE_BYTE_BUDGET - first - item_size_bytes(&two[1]));
+        filler[0].insert("pk".to_owned(), AttributeValue::S("00000001".to_owned()));
+        let all = vec![two[0].clone(), filler.remove(0), items(3, 0)[2].clone()];
+        assert_eq!(
+            item_size_bytes(&all[0]) + item_size_bytes(&all[1]),
+            PAGE_BYTE_BUDGET
+        );
+        let s = Store {
+            items: all,
+            reads: Rc::default(),
+        };
+        // The third item is the one that crosses, so the page keeps it.
+        let page = run(&s, None, None, None);
+        assert_eq!(page.post.scanned_count, 3);
     }
 
     #[test]
@@ -498,13 +572,14 @@ mod tests {
             maps: &maps,
             lek_key_schema: &schema,
             select: None,
+            key_at_budget: false,
             index_proj: None,
             base_key_schema: &schema,
         };
         let page = block_on(read_page(None, None, &post, |c, n| s.fetch(c, n))).unwrap();
         assert_eq!(page.post.count, 0);
         assert!(page.post.items.unwrap().is_empty());
-        assert!(page.evaluated_bytes <= PAGE_BYTE_BUDGET);
+        assert!(page.evaluated_bytes > PAGE_BYTE_BUDGET);
         assert!(page.post.scanned_count < 1_000, "scanned the whole table");
         assert!(page.post.last_evaluated_key.is_some());
     }
@@ -546,8 +621,8 @@ mod tests {
         // 100 byte items: about 9,000 fit in a page.
         let s = store(50_000, 80);
         let page = run(&s, None, None, None);
-        assert!(page.evaluated_bytes <= PAGE_BYTE_BUDGET);
-        assert!(page.evaluated_bytes > PAGE_BYTE_BUDGET - 200);
+        assert!(page.evaluated_bytes > PAGE_BYTE_BUDGET);
+        assert!(page.evaluated_bytes < PAGE_BYTE_BUDGET + 200);
         let reads = s.reads.borrow();
         assert_eq!(reads[0].1, FIRST_CHUNK);
         assert!(
@@ -585,6 +660,7 @@ mod tests {
             maps: &maps,
             lek_key_schema: &schema,
             select: Some(&select),
+            key_at_budget: false,
             index_proj: None,
             base_key_schema: &schema,
         };
@@ -607,6 +683,7 @@ mod tests {
             maps: &maps,
             lek_key_schema: &schema,
             select: None,
+            key_at_budget: false,
             index_proj: None,
             base_key_schema: &schema,
         };
@@ -652,6 +729,7 @@ mod tests {
             maps: &maps,
             lek_key_schema: &schema,
             select: None,
+            key_at_budget: false,
             index_proj: None,
             base_key_schema: &schema,
         };
