@@ -73,8 +73,8 @@ MongoDB, whose commands take the maintenance claim):
   read, the next sync adopts it;
 - prefixes whose manifests a server of another region wrote are adopted
   under this server's region: ListBackups names it, DescribeBackup answers
-  either spelling, and a restore and a DeleteBackup by the other region's
-  spelling work;
+  that spelling and not the other region's, and a restore and a DeleteBackup
+  by the listed ARN work;
 - `--adopt-store` on a root whose file names another catalog refuses, with
   nothing written, while this catalog's newest backup has no manifest under
   it, and adopts the root once the manifest is back;
@@ -185,6 +185,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
+import boto3
 import pytest
 from botocore.exceptions import ClientError
 
@@ -2862,9 +2863,11 @@ def test_sync_adopts_another_regions_prefix_under_this_servers_region(deployment
     server): sync adopts both, exit 0, with a warning naming the manifest's
     region, and the rows carry this server's region. ListBackups, with and
     without `TableName`, lists them in this server's region; DescribeBackup
-    answers either spelling; a restore named by the other region's spelling
-    reaches ACTIVE with every item, and DeleteBackup by that spelling
-    deletes the backup. The manifests keep their spelling."""
+    answers that spelling and refuses the other region's with
+    BackupNotFoundException naming it, as the service refuses another
+    region's spelling of an ARN; a restore named by the listed ARN reaches
+    ACTIVE with every item, and DeleteBackup by it deletes the backup. The
+    manifests keep their spelling."""
     _sync_cell(deployment)
     d = deployment
     server, ddb, creds = _started(d, str(tmp_path / "serve.log"))
@@ -2904,19 +2907,83 @@ def test_sync_adopts_another_regions_prefix_under_this_servers_region(deployment
             listed = sorted(s["BackupArn"] for s in ddb.list_backups(**kwargs)["BackupSummaries"])
             assert set((first, second)) <= set(listed), (kwargs, listed)
             assert not any(f":{other}:" in a for a in listed), (kwargs, listed)
-        for spelling in (first, spelled[first]):
-            details = ddb.describe_backup(BackupArn=spelling)["BackupDescription"]["BackupDetails"]
-            assert details["BackupStatus"] == "AVAILABLE" and details["BackupName"] == "nightly", details
-            print(f"DescribeBackup {spelling}: BackupArn {details['BackupArn']}")
+        details = ddb.describe_backup(BackupArn=first)["BackupDescription"]["BackupDetails"]
+        assert details["BackupStatus"] == "AVAILABLE" and details["BackupName"] == "nightly", details
+        with pytest.raises(ClientError) as respelt:
+            ddb.describe_backup(BackupArn=spelled[first])
+        error = respelt.value.response["Error"]
+        assert error["Code"] == "BackupNotFoundException", error
+        assert error["Message"] == f"Backup not found: {spelled[first]}", error
         target = f"{name}-r"
-        resp = ddb.restore_table_from_backup(TargetTableName=target, BackupArn=spelled[first])["TableDescription"]
+        resp = ddb.restore_table_from_backup(TargetTableName=target, BackupArn=first)["TableDescription"]
         assert resp["TableStatus"] == "CREATING", resp
         _wait_active(ddb, target)
         assert _count(ddb, target) == HAND_BUILT_ITEMS
-        deleted = ddb.delete_backup(BackupArn=spelled[second])["BackupDescription"]["BackupDetails"]
+        deleted = ddb.delete_backup(BackupArn=second)["BackupDescription"]["BackupDetails"]
         assert deleted["BackupStatus"] == "DELETED", deleted
         with pytest.raises(ClientError) as gone:
             ddb.describe_backup(BackupArn=second)
+        assert gone.value.response["Error"]["Code"] == "BackupNotFoundException", gone.value.response
+    finally:
+        server.stop()
+
+
+def test_a_backup_created_under_an_earlier_region_keeps_its_listed_arn(deployment, tmp_path):
+    """A backup created while `server.region` was eu-west-1 keeps that region
+    in its ARN after the server moves to us-east-1: ListBackups reports it,
+    and DescribeBackup and DeleteBackup by that ARN answer as for any backup;
+    RestoreTableFromBackup by it, with the SSESpecificationOverride the
+    service asks of a restore by an ARN in another region, reaches ACTIVE
+    with every item. The same ARN
+    rewritten in the server's region names nothing: BackupNotFoundException
+    naming it, and DeleteBackup by it keeps the backup."""
+    d = deployment
+    env = {**os.environ, "EXTENDDB__SERVER__REGION": "eu-west-1"}
+    server = _Server(d.config, str(tmp_path / "serve-eu.log"), env=env)
+    try:
+        _wait_health(
+            d.port,
+            lambda h: h.get("components", {}).get("backup_store", {}).get("status") == "healthy",
+            server=server,
+        )
+        creds = _provision(d.port, d.cert, ADMIN_PASSWORD)
+        eu = boto3.client(
+            "dynamodb",
+            endpoint_url=f"https://127.0.0.1:{d.port}",
+            region_name="eu-west-1",
+            aws_access_key_id=creds["AWS_ACCESS_KEY_ID"],
+            aws_secret_access_key=creds["AWS_SECRET_ACCESS_KEY"],
+            verify=False,
+        )
+        name, earlier = _small_backed_up_table(eu, "earlier")
+    finally:
+        server.stop()
+    assert earlier.split(":")[3] == "eu-west-1", earlier
+    respelt = earlier.replace(":eu-west-1:", ":us-east-1:", 1)
+
+    server, ddb, creds = _started(d, str(tmp_path / "serve.log"))
+    try:
+        listed = [s["BackupArn"] for s in ddb.list_backups(TableName=name)["BackupSummaries"]]
+        assert listed == [earlier], listed
+        details = ddb.describe_backup(BackupArn=earlier)["BackupDescription"]["BackupDetails"]
+        assert details["BackupArn"] == earlier and details["BackupStatus"] == "AVAILABLE", details
+        for call in (ddb.describe_backup, ddb.delete_backup):
+            with pytest.raises(ClientError) as missing:
+                call(BackupArn=respelt)
+            error = missing.value.response["Error"]
+            assert error["Code"] == "BackupNotFoundException", error
+            assert error["Message"] == f"Backup not found: {respelt}", error
+        target = f"{name}-r"
+        resp = ddb.restore_table_from_backup(
+            TargetTableName=target, BackupArn=earlier, SSESpecificationOverride={}
+        )["TableDescription"]
+        assert resp["TableStatus"] == "CREATING", resp
+        _wait_active(ddb, target)
+        assert _count(ddb, target) == HAND_BUILT_ITEMS
+        deleted = ddb.delete_backup(BackupArn=earlier)["BackupDescription"]["BackupDetails"]
+        assert deleted["BackupStatus"] == "DELETED", deleted
+        with pytest.raises(ClientError) as gone:
+            ddb.describe_backup(BackupArn=earlier)
         assert gone.value.response["Error"]["Code"] == "BackupNotFoundException", gone.value.response
     finally:
         server.stop()
