@@ -358,27 +358,13 @@ fn permissions_boundary_and_session_policy_take_their_own_version() {
 }
 
 #[test]
-fn explicit_deny_matches_arc_takes_the_document_version() {
+fn deny_source_arc_takes_the_document_version() {
     let arcs = |docs: Vec<PolicyDocument>| -> Vec<std::sync::Arc<PolicyDocument>> {
         docs.into_iter().map(std::sync::Arc::new).collect()
     };
     let ctx = owner("alice").with("aws:username", vec!["alice"]);
     let deny_2008 = arcs(deny_if(V2008, "StringEquals", OWNER, "${aws:username}"));
-    assert!(!explicit_deny_matches_arc(
-        &deny_2008,
-        None,
-        None,
-        "dynamodb:GetItem",
-        BLUE,
-        &ctx
-    ));
+    assert!(!deny_source_arc(&deny_2008, None, None, "dynamodb:GetItem", BLUE, &ctx).explicit);
     let deny_2012 = arcs(deny_if(V2012, "StringEquals", OWNER, "${aws:username}"));
-    assert!(explicit_deny_matches_arc(
-        &deny_2012,
-        None,
-        None,
-        "dynamodb:GetItem",
-        BLUE,
-        &ctx
-    ));
+    assert!(deny_source_arc(&deny_2012, None, None, "dynamodb:GetItem", BLUE, &ctx).explicit);
 }

@@ -78,33 +78,81 @@ pub fn evaluate_policies_arc(
     )
 }
 
-/// Returns true if an explicit Deny statement in any identity policy,
-/// permissions boundary, or session policy matches the action, resource and
-/// context. The server uses this only to choose the AccessDenied message form;
-/// it does not change the authorization decision, which `evaluate_policies_arc`
-/// already made.
+/// The policy type a denial names, which the service writes into the
+/// AccessDenied message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyKind {
+    /// The user's, its groups' or the role's own policies.
+    Identity,
+    /// The user's or the role's permissions boundary.
+    PermissionsBoundary,
+    /// The inline policy of a role session.
+    Session,
+}
+
+/// Why a denied request was denied: the policy type the message names, and
+/// whether a Deny statement in it matched (`explicit`) or no Allow did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DenySource {
+    pub kind: PolicyKind,
+    pub explicit: bool,
+}
+
+/// The policy type a denial names. Each type is checked on its own, identity
+/// policies first, then the permissions boundary, then the session policy; the
+/// first that does not grant the request is named, explicit when one of its
+/// Deny statements matches. The live service names the identity policies when
+/// they have no Allow, even when the session policy denies the action
+/// (measured 2026-12-18). The server uses this only to choose the message; the
+/// decision is the one `evaluate_policies_arc` already made.
 #[must_use]
-pub fn explicit_deny_matches_arc(
+pub fn deny_source_arc(
     identity_policies: &[std::sync::Arc<PolicyDocument>],
     permissions_boundary: Option<&PolicyDocument>,
     session_policy: Option<&PolicyDocument>,
     action: &str,
     resource_arn: &str,
     context: &impl ConditionContext,
-) -> bool {
-    identity_policies
+) -> DenySource {
+    let refusal = |policies: &[&PolicyDocument]| {
+        let applies = |stmt: &Statement, policy: &PolicyDocument, effect: Effect| {
+            stmt.effect == effect
+                && action_matches(stmt, action)
+                && resource_matches(policy, stmt, resource_arn, context)
+        };
+        let denies = policies.iter().any(|policy| {
+            policy.statements.iter().any(|stmt| {
+                applies(stmt, policy, Effect::Deny) && deny_conditions_apply(policy, stmt, context)
+            })
+        });
+        let allows = policies.iter().any(|policy| {
+            policy.statements.iter().any(|stmt| {
+                applies(stmt, policy, Effect::Allow)
+                    && allow_conditions_grant(policy, stmt, context)
+            })
+        });
+        (denies || !allows).then_some(denies)
+    };
+    let identity: Vec<&PolicyDocument> = identity_policies
         .iter()
         .map(std::sync::Arc::as_ref)
-        .chain(permissions_boundary)
-        .chain(session_policy)
-        .any(|policy| {
-            policy.statements.iter().any(|stmt| {
-                stmt.effect == Effect::Deny
-                    && action_matches(stmt, action)
-                    && resource_matches(policy, stmt, resource_arn, context)
-                    && deny_conditions_apply(policy, stmt, context)
-            })
-        })
+        .collect();
+    [
+        (PolicyKind::Identity, Some(identity)),
+        (
+            PolicyKind::PermissionsBoundary,
+            permissions_boundary.map(|p| vec![p]),
+        ),
+        (PolicyKind::Session, session_policy.map(|p| vec![p])),
+    ]
+    .into_iter()
+    .find_map(|(kind, policies)| refusal(&policies?).map(|explicit| DenySource { kind, explicit }))
+    // Every type grants only when the request is allowed, which no caller
+    // asks about; name the identity policies then.
+    .unwrap_or(DenySource {
+        kind: PolicyKind::Identity,
+        explicit: false,
+    })
 }
 
 fn evaluate_with<'a, I>(
