@@ -71,6 +71,7 @@ pub mod update_window_conformance;
 pub mod vector_catalog;
 pub mod vector_filter;
 pub mod vector_lifecycle;
+pub mod vector_score;
 
 pub use backend::{Backend, BackendAlreadySet, backend_name, set_backend, try_backend};
 pub use backup_catalog::{
@@ -136,7 +137,7 @@ use extenddb_core::types::{
 use error::StorageError;
 
 /// Default fixed width for stream record sequence numbers in characters (left-padded).
-pub(crate) const DEFAULT_SEQ_NUMBER_WIDTH: usize = 21;
+pub const DEFAULT_SEQ_NUMBER_WIDTH: usize = 21;
 
 // Type aliases for complex return types used in trait methods.
 /// Result of an update/put/delete that may return old and/or new item images.

@@ -159,6 +159,8 @@ macro_rules! sqlite_row_attr {
     ($($other:tt)*) => {};
 }
 
+#[cfg(feature = "test-hooks")]
+mod activation_pause;
 mod admin_store;
 mod authorization_store;
 mod backup;

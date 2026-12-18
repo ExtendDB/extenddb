@@ -6,7 +6,7 @@
 use std::fmt;
 
 use extenddb_core::types::Item;
-use extenddb_core::validation::vector_components;
+use extenddb_core::validation::vector_components_strict;
 
 use super::meta::{VectorIndexMeta, item_is_indexable};
 
@@ -86,7 +86,7 @@ pub fn classify_backfill_row(
     }
     let vector_ok = item
         .get(&meta.vector_attribute_name)
-        .and_then(vector_components)
+        .and_then(vector_components_strict)
         .is_some_and(|c| c.len() == meta.dimensions);
     if !vector_ok {
         tracing::warn!(
@@ -97,4 +97,48 @@ pub fn classify_backfill_row(
         return BackfillRow::Poison;
     }
     BackfillRow::Index(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use extenddb_core::types::AttributeValue;
+    use extenddb_core::validation::vector_components;
+
+    #[test]
+    fn classify_backfill_row_omits_decimal_bound_poison_while_vector_components_allows_f32_max() {
+        let meta = VectorIndexMeta {
+            index_id: "vix".to_owned(),
+            vector_attribute_name: "emb".to_owned(),
+            dimensions: 3,
+            projection: extenddb_core::types::Projection {
+                projection_type: extenddb_core::types::ProjectionType::All,
+                non_key_attributes: None,
+            },
+            hash_attribute_name: None,
+            search_schema_attribute_names: Vec::new(),
+        };
+        let over_json =
+            r#"{"pk":{"S":"k1"},"emb":{"L":[{"N":"3.40282356E38"},{"N":"0"},{"N":"0"}]}}"#;
+        assert!(matches!(
+            classify_backfill_row(over_json, &meta, &"0"),
+            BackfillRow::Poison
+        ));
+        let over_attr = AttributeValue::L(vec![
+            AttributeValue::N("3.40282356E38".to_owned()),
+            AttributeValue::N("0".to_owned()),
+            AttributeValue::N("0".to_owned()),
+        ]);
+        assert_eq!(
+            vector_components(&over_attr),
+            Some(vec![f32::MAX, 0.0, 0.0])
+        );
+
+        let exact_json =
+            r#"{"pk":{"S":"k2"},"emb":{"L":[{"N":"3.4028235E38"},{"N":"0"},{"N":"0"}]}}"#;
+        assert!(matches!(
+            classify_backfill_row(exact_json, &meta, &"1"),
+            BackfillRow::Index(_)
+        ));
+    }
 }

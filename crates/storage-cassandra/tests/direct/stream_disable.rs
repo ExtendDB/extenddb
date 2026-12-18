@@ -559,6 +559,7 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
             None,
             Some((None, None)),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -599,6 +600,7 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
             &table_id,
             None,
             Some((None, None)),
+            None,
             None,
         )
         .await

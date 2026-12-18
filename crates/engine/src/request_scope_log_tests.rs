@@ -128,7 +128,7 @@ fn sites() -> Vec<Site> {
         },
         Site {
             name: "create_table::storage_err_to_dynamo, IdempotentReplay",
-            error: || StorageError::IdempotentReplay,
+            error: || StorageError::IdempotentReplay { created_at: None },
             map: crate::create_table::storage_err_to_dynamo,
             status: 500,
             message: "Unexpected idempotency error in generic error handler",

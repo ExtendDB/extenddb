@@ -353,6 +353,10 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
             "the MongoDB store reads the creation time of a user or role to the millisecond, as \
              it stores it, so no aws:userid changes",
         ),
+        MigrationId::TableClassUpdates => Migration::NotApplicable(
+            "the catalog collections have no validator, so a table document carries a \
+             table_class_updates field without a schema change",
+        ),
     }
 }
 

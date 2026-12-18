@@ -353,6 +353,15 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
                 m0014_principal_creation_seconds::SOURCE,
             )],
         },
+        MigrationId::TableClassUpdates => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations/catalog",
+                "0015_table_class_updates.cql"
+            )],
+        },
     }
 }
 

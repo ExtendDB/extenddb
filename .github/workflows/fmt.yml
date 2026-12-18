@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 # Supersede an in-flight run of the SAME pull request when a new push arrives,
 # so repeated pushes do not stack up on a capped pool. Non-PR runs get a group
 # unique to the run (run_id): merge-group runs reuse a ref across re-queues,

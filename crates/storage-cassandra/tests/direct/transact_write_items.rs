@@ -468,7 +468,9 @@ async fn test_idempotency_token_replay() {
     assert!(
         matches!(
             result,
-            Err(extenddb_storage::error::StorageError::IdempotentReplay)
+            Err(extenddb_storage::error::StorageError::IdempotentReplay {
+                created_at: Some(_)
+            })
         ),
         "Expected IdempotentReplay, got: {:?}",
         result

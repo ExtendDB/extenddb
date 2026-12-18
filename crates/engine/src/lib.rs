@@ -77,6 +77,8 @@ mod item_authorizer;
 mod legacy_filter;
 mod list_tables;
 mod nested_enums;
+mod older_form;
+pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
@@ -157,6 +159,7 @@ pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
     handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,
 };
+pub use streams::{list_streams_member_error, list_streams_start_arn_in_bounds};
 pub use tagging::{handle_list_tags_of_resource, handle_tag_resource, handle_untag_resource};
 pub use transact_get_items::handle_transact_get_items;
 pub use transact_write_items::handle_transact_write_items;
@@ -414,6 +417,14 @@ pub(crate) const RETURN_VALUES_BARE_CLAUSE: &str = "Failed to satisfy constraint
 pub(crate) const RETURN_VALUES_MEMBERS: &[&str] =
     &["NONE", "ALL_OLD", "ALL_NEW", "UPDATED_OLD", "UPDATED_NEW"];
 
+/// The full `ReturnValues` enum set, in the order the service lists it in a
+/// fault that names the member.
+pub(crate) const RETURN_VALUES_LISTED: &[&str] =
+    &["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"];
+
+/// The values of `ReturnItemCollectionMetrics`, as the service lists them.
+pub(crate) const COLLECTION_METRICS_VALUES: &[&str] = &["SIZE", "NONE"];
+
 /// Pre-validate enum fields in a JSON body and return a combined error if
 /// multiple are invalid, in the order listed. Whether an operation aggregates
 /// its enum violations or stops at the first is per operation on the service
@@ -473,13 +484,11 @@ pub(crate) fn enum_constraint(valid: &[&str]) -> String {
 pub(crate) fn validate_put_delete_return_values(
     body: &serde_json::Value,
 ) -> Result<(), DynamoDbError> {
-    // Full ReturnValues enum set, in the order real DynamoDB reports it.
-    const ALL: &[&str] = &["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"];
     if let Some(rv) = body.get("ReturnValues").and_then(serde_json::Value::as_str) {
         if rv == "NONE" || rv == "ALL_OLD" {
             return Ok(());
         }
-        if ALL.contains(&rv) {
+        if RETURN_VALUES_LISTED.contains(&rv) {
             return Err(DynamoDbError::ValidationException(
                 "ReturnValues can only be ALL_OLD or NONE".to_owned(),
             ));
@@ -487,7 +496,7 @@ pub(crate) fn validate_put_delete_return_values(
         return Err(DynamoDbError::ValidationException(format!(
             "1 validation error detected: Value '{rv}' at 'returnValues' failed to satisfy \
              constraint: Member must satisfy enum value set: [{}]",
-            ALL.join(", ")
+            RETURN_VALUES_LISTED.join(", ")
         )));
     }
     Ok(())
