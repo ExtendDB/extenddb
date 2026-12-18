@@ -16,6 +16,9 @@ mod bootstrapper;
 mod catalog_json;
 mod catalog_store;
 pub mod config;
+mod connect_options;
+#[cfg(test)]
+mod connect_options_sites_tests;
 mod create_table;
 mod credential_store;
 mod data;
@@ -178,14 +181,14 @@ pub fn backend() -> extenddb_storage::Backend {
         settings_store: |connection_string| {
             let connection_string = connection_string.to_string();
             Box::pin(async move {
+                use extenddb_storage::settings_store::SettingsStoreError;
+                let options = connect_options::parse(&connection_string).map_err(|e| {
+                    SettingsStoreError::ConnectionFailed(connect_options::not_a_url(e))
+                })?;
                 let pool = pool_options()
-                    .connect(&connection_string)
+                    .connect_with(options)
                     .await
-                    .map_err(|e| {
-                        extenddb_storage::settings_store::SettingsStoreError::ConnectionFailed(
-                            e.to_string(),
-                        )
-                    })?;
+                    .map_err(|e| SettingsStoreError::ConnectionFailed(e.to_string()))?;
                 Ok(Box::new(PostgresCatalogStore::new(pool))
                     as Box<
                         dyn extenddb_storage::management_store::SettingsStore,
@@ -195,14 +198,14 @@ pub fn backend() -> extenddb_storage::Backend {
         management_store: |connection_string| {
             let connection_string = connection_string.to_string();
             Box::pin(async move {
+                use extenddb_storage::management_store_factory::ManagementStoreError;
+                let options = connect_options::parse(&connection_string).map_err(|e| {
+                    ManagementStoreError::ConnectionFailed(connect_options::not_a_url(e))
+                })?;
                 let pool = pool_options()
-                    .connect(&connection_string)
+                    .connect_with(options)
                     .await
-                    .map_err(|e| {
-                        extenddb_storage::management_store_factory::ManagementStoreError::ConnectionFailed(
-                            e.to_string(),
-                        )
-                    })?;
+                    .map_err(|e| ManagementStoreError::ConnectionFailed(e.to_string()))?;
                 Ok(Box::new(PostgresCatalogStore::new(pool))
                     as Box<
                         dyn extenddb_storage::management_store::ManagementStore,
@@ -216,13 +219,13 @@ pub fn backend() -> extenddb_storage::Backend {
                 // Statement logging is off, as on the store's data pool, so a
                 // catalog read that waits on a lock does not print a
                 // slow-statement line in the middle of the command's report.
-                let pool = async {
-                    let options: sqlx::postgres::PgConnectOptions = connection_string.parse()?;
-                    let options = sqlx::ConnectOptions::disable_statement_logging(options);
-                    sqlx::PgPool::connect_with(options).await
-                }
-                .await
-                .map_err(|e| DiagnosticsStoreError::ConnectionFailed(e.to_string()))?;
+                let options = connect_options::parse(&connection_string).map_err(|e| {
+                    DiagnosticsStoreError::ConnectionFailed(connect_options::not_a_url(e))
+                })?;
+                let options = sqlx::ConnectOptions::disable_statement_logging(options);
+                let pool = sqlx::PgPool::connect_with(options)
+                    .await
+                    .map_err(|e| DiagnosticsStoreError::ConnectionFailed(e.to_string()))?;
                 Ok(Box::new(PostgresCatalogStore::new(pool))
                     as Box<dyn extenddb_storage::diagnostics::DiagnosticsStore>)
             })
@@ -464,12 +467,14 @@ impl PostgresEngine {
 
         // P79/P6: Set min_connections to avoid cold-start latency on first requests.
         let min_conns = pool_size.min(2);
+        let options = connect_options::parse(&config.connection_string)
+            .map_err(|e| StorageError::Connection(connect_options::not_a_url(e)))?;
         let pool = pool_options()
             .max_connections(pool_size)
             .min_connections(min_conns)
             .test_before_acquire(false)
             .max_lifetime(std::time::Duration::from_secs(1800))
-            .connect(&config.connection_string)
+            .connect_with(options)
             .await
             .map_err(|e| StorageError::Connection(e.to_string()))?;
 
@@ -491,16 +496,21 @@ impl PostgresEngine {
             unread_parameters::warn_once(data_conn, unread_parameters::STORED_DATA);
         }
         let data_pool = match row.as_deref() {
-            Some(data_conn) if !data_conn.is_empty() => pool_options()
-                .max_connections(pool_size)
-                .min_connections(min_conns)
-                .test_before_acquire(false)
-                .max_lifetime(std::time::Duration::from_secs(1800))
-                .connect(data_conn)
-                .await
-                .map_err(|e| {
+            Some(data_conn) if !data_conn.is_empty() => {
+                let failed = |e: &dyn std::fmt::Display| {
                     StorageError::Connection(format!("data database connection failed: {e}"))
-                })?,
+                };
+                let options = connect_options::parse(data_conn)
+                    .map_err(|e| failed(&connect_options::not_a_url(e)))?;
+                pool_options()
+                    .max_connections(pool_size)
+                    .min_connections(min_conns)
+                    .test_before_acquire(false)
+                    .max_lifetime(std::time::Duration::from_secs(1800))
+                    .connect_with(options)
+                    .await
+                    .map_err(|e| failed(&e))?
+            }
             _ => {
                 shared_data_pool = true;
                 pool.clone()
@@ -1073,17 +1083,20 @@ fn server_components_factory(
         } else {
             max_catalog_connections
         };
+        let failed = |e: &dyn std::fmt::Display| BackendError::ConnectionFailed {
+            backend: "postgres".to_string(),
+            details: format!("Failed to create catalog pool: {e}"),
+        };
+        let options = connect_options::parse(&connection_string)
+            .map_err(|e| failed(&connect_options::not_a_url(e)))?;
         let catalog_pool = pool_options()
             .max_connections(catalog_pool_size)
             .min_connections(catalog_pool_size.min(2))
             .test_before_acquire(false)
             .max_lifetime(std::time::Duration::from_secs(1800))
-            .connect(&connection_string)
+            .connect_with(options)
             .await
-            .map_err(|e| BackendError::ConnectionFailed {
-                backend: "postgres".to_string(),
-                details: format!("Failed to create catalog pool: {e}"),
-            })?;
+            .map_err(|e| failed(&e))?;
 
         let catalog_store = Arc::new(PostgresCatalogStore::with_secret_keys(
             catalog_pool.clone(),

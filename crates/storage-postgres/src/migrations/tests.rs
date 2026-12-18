@@ -93,3 +93,47 @@ fn the_baseline_files_keep_the_legacy_index_names_and_guards() {
         );
     }
 }
+
+/// The issue's string: a raw `&` in the password parameter makes `RETPW`
+/// the value of `sslmode`.
+const REFUSED: &str =
+    "postgresql://extenddb@127.0.0.1:1/extenddb_catalog?password=SEC&sslmode=RETPW";
+
+/// `text` names `sslmode` and quotes no part of the password.
+fn assert_names_sslmode_only(text: &str) {
+    assert!(text.contains("sslmode parameter"), "{text}");
+    assert!(!text.contains("RETPW"), "{text}");
+    assert!(!text.contains("SEC"), "{text}");
+    assert!(!text.contains("password="), "{text}");
+}
+
+#[tokio::test]
+async fn a_catalog_string_sqlx_refuses_is_named_without_its_value() {
+    use extenddb_storage::migrations::{CatalogMigrations, Target};
+    let target = Target::at(REFUSED);
+    let lock = super::PostgresCatalogMigrations
+        .lock(&target, std::time::Duration::from_secs(1))
+        .await;
+    let Err(refused) = lock else {
+        panic!("the lock is refused");
+    };
+    let text = refused.to_string();
+    assert!(text.contains("the catalog connection string"), "{text}");
+    assert_names_sslmode_only(&text);
+}
+
+#[test]
+fn a_data_row_sqlx_refuses_is_named_without_its_value() {
+    let target = super::PostgresTarget::new(sqlx::postgres::PgConnectOptions::new(), "data");
+    let row = REFUSED.to_owned();
+    let served = super::sessions::served_from(&target, Some(&row));
+    let Err(refused) = served else {
+        panic!("the row is refused");
+    };
+    let text = refused.to_string();
+    assert!(
+        text.contains("data_database_connection_string row"),
+        "{text}"
+    );
+    assert_names_sslmode_only(&text);
+}
