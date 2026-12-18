@@ -3,12 +3,14 @@
 
 //! `BatchGetItem` operation handler.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::map_order::hash_map_order;
 use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
@@ -24,31 +26,40 @@ use crate::request_limits;
 use crate::serialize_output;
 use crate::{DispatchMetrics, DispatchResult};
 
-/// Handle a `BatchGetItem` request.
-///
-/// Reads items from one or more tables by primary key. Each table's keys are
-/// fetched individually via `get_item`. `DynamoDB` limits: max 100 keys total,
-/// max 16 MB response size.
+/// Each table's compiled projection, if any, and the roots of its paths.
+type TableProjections = HashMap<String, (Option<Projection>, Vec<String>)>;
+
+/// The checks of a `BatchGetItem` body, which come ahead of every table
+/// lookup, in the service's order. The last one is the total key count (see
+/// `request_limits`), and the server runs them all before authorization for
+/// a body over that total. Returns the typed input and each table's
+/// projection.
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
-pub async fn handle_batch_get_item(
-    body: Value,
-    ctx: &OperationContext,
-) -> Result<DispatchResult, DynamoDbError> {
-    let input: BatchGetItemInput =
-        serde_json::from_value(null_false_keys_as_null(body)).map_err(crate::deserialize_error)?;
-
-    // Validate the table and key counts: RequestItems not empty, at most 100
-    // tables, at most 100 keys per table and in total, at least one key per
-    // table. The server runs the same checks before authorization.
-    let counts: Vec<(&str, Option<usize>)> = input
-        .request_items
-        .iter()
-        .map(|(table_name, ka)| (table_name.as_str(), Some(ka.keys.len())))
-        .collect();
-    request_limits::check_batch_counts("BatchGetItem", &counts)?;
+/// Returns `DynamoDbError` for the first check that fails.
+pub(crate) fn check_request(
+    body: Cow<'_, Value>,
+    limits: &LimitsConfig,
+) -> Result<(BatchGetItemInput, TableProjections), DynamoDbError> {
+    // The table and key counts: RequestItems not empty, at most 100 tables,
+    // at most 100 keys per table, at least one key per table, and the total,
+    // which comes last, below. The server runs them before authorization.
+    let (bounds, total) = request_limits::raw_checks("BatchGetItem", &body);
+    // Over the total, the deserializer's refusal answers as
+    // `request_limits::over_total` says. The keys are read again here,
+    // because the read below moves an owned body. Within the total the
+    // service reads a key without its padding.
+    let reread = total
+        .is_err()
+        .then(|| request_limits::reread_fault(key_values(&body["RequestItems"])))
+        .flatten();
+    let body = null_false_keys_as_null(body);
+    let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
+        Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
+        Ok(()) => fault,
+    })?;
+    bounds?;
 
     // A table name of a bad length comes ahead of the parameter, projection,
     // duplicate key, NULL key and number checks of every table (measured
@@ -56,7 +67,7 @@ pub async fn handle_batch_get_item(
     extenddb_core::validation::table_name_length::validate_request_items_keys(
         "BatchGetItem",
         input.request_items.keys(),
-        &ctx.limits,
+        limits,
     )?;
 
     // Reject mixing expression and non-expression parameters anywhere in the
@@ -81,7 +92,7 @@ pub async fn handle_batch_get_item(
     // Validate every table's projection and duplicate keys before
     // any existence lookup (Amazon DynamoDB validates the whole request first).
     // Compiled projections are reused below; per-key schema check stays in the loop.
-    let mut table_projections: HashMap<String, (Option<Projection>, Vec<String>)> = HashMap::new();
+    let mut table_projections = TableProjections::new();
     for (table_name, ka) in &input.request_items {
         extenddb_core::expression::validate_expression_param_usage(
             ka.expression_attribute_names.as_ref(),
@@ -93,28 +104,11 @@ pub async fn handle_batch_get_item(
             &[],
         )?;
 
-        let (effective_proj_str, extra_proj_names) = if ka.projection_expression.is_some() {
-            (ka.projection_expression.clone(), HashMap::new())
-        } else if let Some(attrs) = &ka.attributes_to_get {
-            let mut names_map = HashMap::new();
-            let placeholders: Vec<String> = attrs
-                .iter()
-                .enumerate()
-                .map(|(i, attr)| {
-                    let placeholder = format!("#_ag{i}");
-                    names_map.insert(placeholder.clone(), attr.clone());
-                    placeholder
-                })
-                .collect();
-            (Some(placeholders.join(", ")), names_map)
-        } else {
-            (None, HashMap::new())
-        };
+        let (effective_proj_str, extra_proj_names) = effective_projection(ka);
 
         let parsed_projection = if let Some(ref proj_str) = effective_proj_str {
             Some(crate::expression_helpers::parse_projection_expr(
-                proj_str,
-                &ctx.limits,
+                proj_str, limits,
             )?)
         } else {
             None
@@ -161,9 +155,10 @@ pub async fn handle_batch_get_item(
             }
             // A key value of type NULL is refused as the keys are compared:
             // after a duplicate earlier in the list, and ahead of the key
-            // numbers and the table lookup (measured 2026-12-13). A key that
-            // repeats an earlier one was checked as that one, so this check
-            // can follow the duplicate check.
+            // numbers, the total key count and the table lookup (measured
+            // 2026-12-13 and 2026-12-18). A key that repeats an earlier one
+            // was checked as that one, so this check can follow the
+            // duplicate check.
             if key
                 .values()
                 .any(|value| matches!(value, extenddb_core::types::AttributeValue::Null))
@@ -195,6 +190,25 @@ pub async fn handle_batch_get_item(
         let keys = &input.request_items[table_name].keys;
         extenddb_core::validation::number::operations::batch_get_keys(keys)?;
     }
+
+    total?;
+    Ok((input, table_projections))
+}
+
+/// Handle a `BatchGetItem` request.
+///
+/// Reads items from one or more tables by primary key. Each table's keys are
+/// fetched individually via `get_item`. `DynamoDB` limits: max 100 keys total,
+/// max 16 MB response size.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
+pub async fn handle_batch_get_item(
+    body: Value,
+    ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    let (input, table_projections) = check_request(Cow::Owned(body), &ctx.limits)?;
 
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
     let mut total_rcu: f64 = 0.0;
@@ -311,23 +325,17 @@ pub async fn handle_batch_get_item(
 /// it refuses a value of the wrong JSON type, a null key and a string `NULL`
 /// or `BOOL` (#984) where the body writes them. Inside an `L` or `M`,
 /// `{"NULL": false}` stays (#2143).
-fn null_false_keys_as_null(mut body: Value) -> Value {
+fn null_false_keys_as_null(body: Cow<'_, Value>) -> Cow<'_, Value> {
     let null_false = |value: &Value| value.get("NULL") == Some(&Value::Bool(false));
     // A shallow scan, which reads no `L` or `M`, finds a body with no top-level
-    // key value of type NULL. That body stays as it is.
-    let any_null = body
-        .get("RequestItems")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|tables| tables.values())
-        .filter_map(|table| table.get("Keys").and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_object)
-        .flat_map(|key| key.values())
-        .any(|value| value.get("NULL").is_some_and(Value::is_boolean));
-    if !any_null {
+    // key value of type NULL. That body stays as it is, and a borrowed body
+    // is not copied.
+    if !key_values(&body["RequestItems"])
+        .any(|value| value.get("NULL").is_some_and(Value::is_boolean))
+    {
         return body;
     }
+    let mut body = body.into_owned();
     // One walk classifies each key value once. `faults` holds the faults in
     // the order the service reads them, each with whether a refused set is
     // its only fault.
@@ -371,7 +379,7 @@ fn null_false_keys_as_null(mut body: Value) -> Value {
             *value = null_value();
         }
     }
-    body
+    Cow::Owned(body)
 }
 
 /// Whether `leaf` holds for a type descriptor and its payload in `value`, or
@@ -424,4 +432,42 @@ fn make_sets_readable(value: &mut Value) {
 
 fn serialize_key_for_dedup(key: &Item) -> Vec<u8> {
     serde_json::to_vec(key).unwrap_or_default()
+}
+
+/// The attribute values of the `Keys` of `RequestItems`, in the order the
+/// deserializer reads them.
+fn key_values(request_items: &Value) -> impl Iterator<Item = &Value> {
+    request_items
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .filter_map(|table| table["Keys"].as_array())
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(serde_json::Map::values)
+}
+
+/// The projection of one table: its `ProjectionExpression`, or its
+/// `AttributesToGet` as an expression of `#_ag<i>` placeholders with the
+/// names they stand for.
+fn effective_projection(
+    ka: &extenddb_core::types::KeysAndAttributes,
+) -> (Option<String>, HashMap<String, String>) {
+    if ka.projection_expression.is_some() {
+        (ka.projection_expression.clone(), HashMap::new())
+    } else if let Some(attrs) = &ka.attributes_to_get {
+        let mut names_map = HashMap::new();
+        let placeholders: Vec<String> = attrs
+            .iter()
+            .enumerate()
+            .map(|(i, attr)| {
+                let placeholder = format!("#_ag{i}");
+                names_map.insert(placeholder.clone(), attr.clone());
+                placeholder
+            })
+            .collect();
+        (Some(placeholders.join(", ")), names_map)
+    } else {
+        (None, HashMap::new())
+    }
 }

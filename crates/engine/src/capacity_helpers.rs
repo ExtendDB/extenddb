@@ -35,6 +35,31 @@ pub fn read_capacity(
     }
 }
 
+/// Build the `ConsumedCapacity` of a `Query` or `Scan` page, or `None` if not
+/// requested. With `INDEXES`, a read of a secondary index puts the units on
+/// that index's arm and 0 on the `Table` arm, and the total repeats them. A
+/// read of the table, and `TOTAL`, keep the shape of [`read_capacity`].
+#[must_use]
+pub fn page_read_capacity(
+    rcc: ReturnConsumedCapacity,
+    table_name: &str,
+    index: Option<&extenddb_core::types::IndexInfo>,
+    cu: f64,
+) -> Option<ConsumedCapacity> {
+    match (index, rcc) {
+        (Some(info), ReturnConsumedCapacity::Indexes) => {
+            CAPACITY_REQUEST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(ConsumedCapacity::read_on_index(
+                table_name,
+                &info.index_name,
+                cu,
+                info.index_type == extenddb_core::types::IndexType::Gsi,
+            ))
+        }
+        _ => read_capacity(rcc, table_name, cu),
+    }
+}
+
 /// Build a `ConsumedCapacity` for a write operation with real CU, or `None` if not requested.
 #[must_use]
 pub fn write_capacity(
@@ -58,8 +83,10 @@ pub fn write_capacity(
 /// `base_cu` is the base-table write capacity. `old_item` and `new_item`
 /// describe the index transition: inserts provide only the new item, deletes
 /// only the old item, and replacements/updates provide both. Index metadata
-/// comes from the cached `TableKeyInfo`.
+/// comes from the cached `TableKeyInfo`. The vector indexes named in
+/// `allocating` are charged nothing ([`vector_write_charges`]).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn write_capacity_indexed(
     rcc: ReturnConsumedCapacity,
     table_name: &str,
@@ -68,6 +95,7 @@ pub fn write_capacity_indexed(
     new_item: Option<&Item>,
     charge_unchanged_projection: bool,
     key_info: &TableKeyInfo,
+    allocating: &[String],
 ) -> Option<ConsumedCapacity> {
     match rcc {
         ReturnConsumedCapacity::None => None,
@@ -76,7 +104,7 @@ pub fn write_capacity_indexed(
             let (gsi, lsi) =
                 index_write_units(old_item, new_item, charge_unchanged_projection, key_info);
             let breakdown = rcc == ReturnConsumedCapacity::Indexes;
-            let vector = vector_write_charges(old_item, new_item, key_info);
+            let vector = vector_write_charges(old_item, new_item, key_info, allocating);
             Some(
                 ConsumedCapacity::write_indexed(table_name, base_cu, gsi, lsi, breakdown)
                     .with_vector_writes(vector, breakdown),
@@ -159,6 +187,10 @@ pub fn index_write_units(
 ///
 /// [`in_vector_index`]: extenddb_core::vector_capacity::in_vector_index
 ///
+/// An index named in `allocating` is charged nothing: a write while the index
+/// reports `CREATING` with `Backfilling` false carries no `VectorIndexes`
+/// member (measured 2026-12-16 and 2026-12-17).
+///
 /// Returns an empty map when nothing is charged; callers pass the result to
 /// [`ConsumedCapacity::with_vector_writes`], which omits empty maps to match
 /// the service's omit-rather-than-zero-fill behaviour.
@@ -167,6 +199,7 @@ pub fn vector_write_charges(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
     key_info: &TableKeyInfo,
+    allocating: &[String],
 ) -> Vec<(String, f64)> {
     use extenddb_core::vector_capacity::{
         ProjectedAttributes, in_vector_index, projected_entry_changed,
@@ -181,6 +214,9 @@ pub fn vector_write_charges(
 
     let mut charges = Vec::new();
     for vi in &key_info.vector_indexes {
+        if allocating.contains(&vi.index_name) {
+            continue;
+        }
         let search_attrs: Vec<&str> = vi
             .search_schema
             .iter()
@@ -408,16 +444,20 @@ pub fn transact_read_capacity<'a>(
     }
 }
 
-/// Write units per index name.
+/// Write units, or the `VectorWriteRequestBytes` of a vector index, per index
+/// name.
 pub type IndexUnits = std::collections::HashMap<String, f64>;
 
-/// Sum the index write units of a transaction's members per table.
+/// Sum the index writes of a transaction's members per table: the units of
+/// each global and local index, and the bytes of each vector index
+/// ([`vector_write_charges`]). `allocating` names, per table, the vector
+/// indexes that allocate resources, which are charged nothing.
 ///
 /// Each member is `(table name, table metadata, old image, new image)`; a
 /// member that wrote nothing (a `ConditionCheck`, a `Delete` of a missing item)
 /// has no image and adds nothing.
 #[must_use]
-pub fn transact_index_units<'a>(
+pub fn transact_index_units<'a, S: std::hash::BuildHasher>(
     members: impl Iterator<
         Item = (
             &'a str,
@@ -426,17 +466,22 @@ pub fn transact_index_units<'a>(
             Option<&'a Item>,
         ),
     >,
-) -> std::collections::HashMap<&'a str, (IndexUnits, IndexUnits)> {
-    let mut per_table: std::collections::HashMap<&str, (IndexUnits, IndexUnits)> =
+    allocating: &std::collections::HashMap<&str, Vec<String>, S>,
+) -> std::collections::HashMap<&'a str, (IndexUnits, IndexUnits, IndexUnits)> {
+    let mut per_table: std::collections::HashMap<&str, (IndexUnits, IndexUnits, IndexUnits)> =
         std::collections::HashMap::new();
     for (table, key_info, old, new) in members {
         let (gsi, lsi) = index_write_units(old, new, false, key_info);
-        let (table_gsi, table_lsi) = per_table.entry(table).or_default();
+        let (global, local, vector) = per_table.entry(table).or_default();
         for (name, cu) in gsi {
-            *table_gsi.entry(name).or_default() += cu;
+            *global.entry(name).or_default() += cu;
         }
         for (name, cu) in lsi {
-            *table_lsi.entry(name).or_default() += cu;
+            *local.entry(name).or_default() += cu;
+        }
+        let allocating = allocating.get(table).map(Vec::as_slice).unwrap_or_default();
+        for (name, bytes) in vector_write_charges(old, new, key_info, allocating) {
+            *vector.entry(name).or_default() += bytes;
         }
     }
     per_table
@@ -446,10 +491,11 @@ pub fn transact_index_units<'a>(
 ///
 /// Transactions differ from single-item/batch writes: real DynamoDB emits the
 /// granular `WriteCapacityUnits` sub-field, so this uses `ConsumedCapacity::transact_write`.
+/// Each table's vector index bytes are attached under `INDEXES` only.
 #[must_use]
 pub fn transact_write_capacity<'a>(
     rcc: ReturnConsumedCapacity,
-    table_cus: impl Iterator<Item = (&'a str, f64, IndexUnits, IndexUnits)>,
+    table_cus: impl Iterator<Item = (&'a str, f64, IndexUnits, IndexUnits, IndexUnits)>,
 ) -> Option<Vec<ConsumedCapacity>> {
     match rcc {
         ReturnConsumedCapacity::None => None,
@@ -458,8 +504,9 @@ pub fn transact_write_capacity<'a>(
             let indexes = rcc == ReturnConsumedCapacity::Indexes;
             Some(
                 table_cus
-                    .map(|(t, cu, gsi, lsi)| {
+                    .map(|(t, cu, gsi, lsi, vector)| {
                         ConsumedCapacity::transact_write(t, cu, gsi, lsi, indexes)
+                            .with_vector_writes(vector, indexes)
                     })
                     .collect(),
             )
@@ -601,12 +648,15 @@ mod tests {
                 ("t2", &t2, Some(&new), None),       // leaves gsi: 1
             ]
             .into_iter(),
+            &std::collections::HashMap::new(),
         );
         assert_eq!(units["t1"].0["gsi"], 4.0);
         assert_eq!(units["t1"].1["lsi"], 2.0);
         assert_eq!(units["t2"].0["gsi"], 1.0);
         assert!(units["t2"].1.is_empty());
-        assert!(transact_index_units(std::iter::empty()).is_empty());
+        assert!(
+            transact_index_units(std::iter::empty(), &std::collections::HashMap::new()).is_empty()
+        );
     }
 
     /// An Update that leaves the index key and the projected entry alone is
@@ -615,8 +665,51 @@ mod tests {
     fn a_transaction_member_that_leaves_its_index_entry_alone_costs_nothing() {
         let t = indexed_table("t");
         let same = item("a", Some("k"));
-        let units = transact_index_units([("t", &t, Some(&same), Some(&same))].into_iter());
-        assert!(units["t"].0.is_empty() && units["t"].1.is_empty());
+        let units = transact_index_units(
+            [("t", &t, Some(&same), Some(&same))].into_iter(),
+            &std::collections::HashMap::new(),
+        );
+        assert!(units["t"].0.is_empty() && units["t"].1.is_empty() && units["t"].2.is_empty());
+    }
+
+    /// A transaction's vector index bytes are its members' charges summed per
+    /// table and index, measured in us-east-1 on 2026-12-17: a `Put` of a new
+    /// item and an `Update` of the vector of another, both in the index,
+    /// report 2048, and a `ConditionCheck` adds nothing. An index that
+    /// allocates resources is charged nothing.
+    #[test]
+    fn a_transaction_sums_vector_bytes_per_index() {
+        let mut t = indexed_table("t");
+        t.vector_indexes
+            .push(extenddb_core::types::VectorIndexKeyInfo {
+                active: true,
+                index_name: "vix".to_owned(),
+                dimensions: 3,
+                vector_attribute_name: "embedding".to_owned(),
+                search_schema: vec![],
+                projection: Projection {
+                    projection_type: ProjectionType::All,
+                    non_key_attributes: None,
+                },
+            });
+        let with_vector = |pk: &str, first: &str| {
+            let mut item = item(pk, None);
+            let numbers = [first, "0", "0"].map(|n| AttributeValue::N(n.to_owned()));
+            item.insert("embedding".to_owned(), AttributeValue::L(numbers.to_vec()));
+            item
+        };
+        let put = with_vector("p", "1");
+        let (old, new) = (with_vector("u", "1"), with_vector("u", "0"));
+        let members = [
+            ("t", &t, None, Some(&put)),
+            ("t", &t, Some(&old), Some(&new)),
+            ("t", &t, None, None), // ConditionCheck
+        ];
+        let units = transact_index_units(members.into_iter(), &std::collections::HashMap::new());
+        assert_eq!(units["t"].2, IndexUnits::from([("vix".to_owned(), 2048.0)]));
+        let allocating = std::collections::HashMap::from([("t", vec!["vix".to_owned()])]);
+        let units = transact_index_units(members.into_iter(), &allocating);
+        assert!(units["t"].2.is_empty());
     }
 
     fn keys_only() -> Projection {
@@ -745,6 +838,7 @@ mod tests {
                      schema: &[(&str, SearchSchemaElementType)],
                      projection_type: ProjectionType,
                      non_key: Option<&str>| VectorIndexKeyInfo {
+            active: true,
             index_name: name.to_owned(),
             dimensions: 3,
             vector_attribute_name: "embedding".to_owned(),
@@ -799,11 +893,17 @@ mod tests {
                 .into_iter()
                 .map(|(name, bytes)| (name.to_owned(), bytes))
                 .collect();
-            let charged = vector_write_charges(old.as_ref(), new.as_ref(), &info);
+            let charged = vector_write_charges(old.as_ref(), new.as_ref(), &info, &[]);
             if charged != expected {
                 wrong.push(format!(
                     "{what}: charged {charged:?}, measured {expected:?}"
                 ));
+            }
+            // While every index allocates resources, a write charges nothing.
+            let allocating: Vec<String> = indexes.iter().map(|vi| vi.index_name.clone()).collect();
+            let charged = vector_write_charges(old.as_ref(), new.as_ref(), &info, &allocating);
+            if !charged.is_empty() {
+                wrong.push(format!("{what}, while allocating: charged {charged:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
