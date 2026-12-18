@@ -628,3 +628,40 @@ fn an_enable_closes_the_open_shards_of_every_earlier_stream() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_labelled_shard_names_the_view_type_and_a_legacy_one_takes_the_fallback() {
+    let labelled = shard_id(TID, OLD, StreamViewType::KeysOnly, 1).unwrap();
+    let legacy = format!("shardId-{TID}-{:016}", 1);
+    let other = shard_id("other-table-id", OLD, StreamViewType::NewImage, 1).unwrap();
+    let fallback = StreamViewType::OldImage;
+    assert_eq!(
+        shard_view_type(&labelled, fallback),
+        StreamViewType::KeysOnly
+    );
+    assert_eq!(shard_view_type(&legacy, fallback), fallback);
+    assert_eq!(shard_view_type(&other, fallback), StreamViewType::NewImage);
+    assert_eq!(shard_view_type("not-a-shard-id", fallback), fallback);
+}
+
+#[test]
+fn images_for_keeps_only_the_images_the_view_type_names() {
+    let old: Item = [(
+        "pk".to_owned(),
+        extenddb_core::types::AttributeValue::S("o".into()),
+    )]
+    .into();
+    let new: Item = [(
+        "pk".to_owned(),
+        extenddb_core::types::AttributeValue::S("n".into()),
+    )]
+    .into();
+    let at = |v| images_for(v, Some(&old), Some(&new));
+    assert_eq!(at(StreamViewType::KeysOnly), (None, None));
+    assert_eq!(at(StreamViewType::NewImage), (None, Some(new.clone())));
+    assert_eq!(at(StreamViewType::OldImage), (Some(old.clone()), None));
+    assert_eq!(
+        at(StreamViewType::NewAndOldImages),
+        (Some(old.clone()), Some(new.clone()))
+    );
+}

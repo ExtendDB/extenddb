@@ -12,8 +12,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use extenddb_core::types::{
-    AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, StreamViewType,
-    TableKeyInfo, item_size_bytes,
+    AttributeValue, Item, StreamEventName, StreamRecord, StreamRecordData, TableKeyInfo,
+    item_size_bytes,
 };
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
@@ -196,19 +196,6 @@ pub(super) async fn write_stream_record_in_tx(
         })
         .collect();
 
-    let new_image = matches!(
-        capture.view_type,
-        StreamViewType::NewImage | StreamViewType::NewAndOldImages
-    )
-    .then(|| new_item.cloned())
-    .flatten();
-    let old_image = matches!(
-        capture.view_type,
-        StreamViewType::OldImage | StreamViewType::NewAndOldImages
-    )
-    .then(|| old_item.cloned())
-    .flatten();
-
     let size_bytes = i64::try_from(item_size_bytes(source)).unwrap_or(i64::MAX);
 
     // Hash the partition key to a shard.
@@ -240,6 +227,12 @@ pub(super) async fn write_stream_record_in_tx(
     let idx = (crc32fast::hash(pk_str.as_bytes()) as usize) % shards.len();
     let shard_id = shards[idx].0.clone();
 
+    // The shard's stream decides the view type, not the capture, which can
+    // come from key info cached before the stream was replaced.
+    let view_type = extenddb_storage::stream_lineage::shard_view_type(&shard_id, capture.view_type);
+    let (old_image, new_image) =
+        extenddb_storage::stream_lineage::images_for(view_type, old_item, new_item);
+
     let seq = format!("{:021}", next_stream_seq(tx).await?);
     // One wall-clock read feeds both the record's ApproximateCreationDateTime
     // and the created_at column, so the two never disagree.
@@ -265,7 +258,7 @@ pub(super) async fn write_stream_record_in_tx(
             old_image,
             sequence_number: seq.clone(),
             size_bytes,
-            stream_view_type: capture.view_type,
+            stream_view_type: view_type,
         },
         user_identity: capture.user_identity.clone(),
     };
