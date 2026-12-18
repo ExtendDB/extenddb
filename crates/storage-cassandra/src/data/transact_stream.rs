@@ -21,7 +21,7 @@ use extenddb_core::types::Item;
 /// 24,000 bytes is under half of the default, which leaves room for the
 /// difference between this count and the size Cassandra measures, and for a
 /// server configured with a lower threshold.
-const SHARED_BATCH_BUDGET_BYTES: usize = 24_000;
+pub(super) const SHARED_BATCH_BUDGET_BYTES: usize = 24_000;
 
 /// The old image a transacted mutation's stream record carries, from the row as
 /// the commit phase read it.
@@ -104,7 +104,7 @@ pub(super) fn secondary_effect_batches(
 
 /// What a statement adds to a batch: its text (or prepared id) and the bytes of
 /// every value bound to it.
-fn statement_bytes(query: &BatchQuery) -> usize {
+pub(super) fn statement_bytes(query: &BatchQuery) -> usize {
     let subject = match &query.subject {
         BatchQuerySubj::QueryString(cql) => cql.len(),
         BatchQuerySubj::PreparedId(id) => id.serialized_len(),
