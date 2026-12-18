@@ -148,7 +148,7 @@ pub enum DynamoDbError {
     IdempotentParameterMismatchException(String),
     #[error("{0}")]
     SerializationException(String),
-    /// SP-ERR-002: HTTP 404.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     UnknownOperationException(String),
     #[error("{0}")]
@@ -163,10 +163,10 @@ pub enum DynamoDbError {
     /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     MissingAuthenticationToken(String),
-    /// SP-ERR-002: HTTP 403.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     IncompleteSignature(String),
-    /// SP-ERR-002: HTTP 403.
+    /// SP-ERR-002: HTTP 400.
     #[error("{0}")]
     UnrecognizedClientException(String),
     /// Returned when session credentials (ASIA*) have expired.
@@ -260,7 +260,7 @@ pub enum DynamoDbError {
     /// SP-ERR-002: Per-request timeout. HTTP 408.
     #[error("{0}")]
     RequestTimeoutException(String),
-    /// SP-ERR-002: `SigV4` signature mismatch. HTTP 403.
+    /// SP-ERR-002: `SigV4` signature mismatch. HTTP 400.
     #[error("{0}")]
     InvalidSignatureException(String),
     /// A query string that cannot be read, such as a `%` not followed by two
@@ -392,6 +392,7 @@ impl DynamoDbError {
     ///   (`SerializationException`, `UnknownOperationException`,
     ///   `InvalidQueryStringException`,
     ///   `MissingAuthenticationToken`, `IncompleteSignature`,
+    ///   `UnrecognizedClientException` (measured 2026-11-21),
     ///   `InvalidSignatureException`)
     /// - `ThrottlingException` → `com.amazon.coral.availability#` (measured
     ///   2026-10-20, 11 of 11, and 2026-10-24, 7,170 of 7,170 on-demand
@@ -413,6 +414,7 @@ impl DynamoDbError {
             | Self::InvalidQueryStringException(_)
             | Self::MissingAuthenticationToken(_)
             | Self::IncompleteSignature(_)
+            | Self::UnrecognizedClientException(_)
             | Self::InvalidSignatureException(_) => "com.amazon.coral.service#",
             Self::ThrottlingException { .. } => "com.amazon.coral.availability#",
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
@@ -779,6 +781,19 @@ mod tests {
                 err.error_type(),
                 expected
             );
+        }
+    }
+
+    /// The `__type` the service sends for `UnrecognizedClientException`
+    /// (us-east-1, 21 Nov 2026, each request sent twice).
+    #[test]
+    fn error_types_carry_the_namespace_the_service_sends() {
+        let rows = [(
+            DynamoDbError::UnrecognizedClientException(String::new()),
+            "com.amazon.coral.service#UnrecognizedClientException",
+        )];
+        for (err, expected) in rows {
+            assert_eq!(err.full_error_type(), expected);
         }
     }
 

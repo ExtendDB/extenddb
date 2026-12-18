@@ -26,7 +26,7 @@ from __future__ import annotations
 import pytest
 from botocore.exceptions import ClientError
 
-from conftest import _is_real_dynamodb, scoped_table
+from conftest import scoped_table
 
 ONE_PER_KEY = (
     "Invalid KeyConditionExpression: "
@@ -79,14 +79,6 @@ UNUSED_U = "Value provided in ExpressionAttributeValues unused in expressions: k
 SIZE_OF = (
     "Invalid KeyConditionExpression: Incorrect operand type for operator or "
     "function; operator or function: size, operand type: {}"
-)
-# ExtendDB refuses size() of an N, BOOL or NULL value as a begins_with
-# operand of type N, where the service names size and the value's type (#1209).
-SIZE_OPERAND_TYPE = pytest.mark.xfail(
-    not _is_real_dynamodb(),
-    reason="#1209: begins_with and N, not size and the type of the value",
-    raises=AssertionError,
-    strict=True,
 )
 
 
@@ -395,20 +387,21 @@ class TestReferenceAndOperatorOrder:
             "F28",
             _q("pk = :a AND begins_with(size(:n), :b)", "a n b"),
             SIZE_OF.format("N"),
-            SIZE_OPERAND_TYPE,
         ),
         (
             "F29",
             _q("pk = :a AND begins_with(size(:x), :b)", {":a": A, ":x": {"BOOL": True}, ":b": B}),
             SIZE_OF.format("BOOL"),
-            SIZE_OPERAND_TYPE,
         ),
         (
             "F30",
             _q("pk = :a AND begins_with(size(:x), :b)", {":a": A, ":x": {"NULL": True}, ":b": B}),
             SIZE_OF.format("NULL"),
-            SIZE_OPERAND_TYPE,
         ),
+        # A size() call of another size() call (measured 2026-12-18, #1209).
+        ("F38", _q("pk = :a AND begins_with(size(size(sk)), :b)", "a b"), SIZE_OF.format("N")),
+        ("F39", _q("pk = :a AND begins_with(size(size(:z)), :b)", "a z b"), SIZE_OF.format("N")),
+        ("F40", _q("pk = :a AND begins_with(size(size(:n)), :b)", "a n b"), SIZE_OF.format("N")),
         # `#name` references in and beside the call, and the S first operand
         # on the index and ahead of an unused name.
         ("F31", _q("pk = :a AND begins_with(:b, #u)", "a b"), _undefined("#u")),
@@ -424,7 +417,7 @@ class TestReferenceAndOperatorOrder:
         ("F37", _q(S_FIRST, "a b", {"#j": "pk"}), NOT_KEY_FIRST),
     ]
 
-    @pytest.mark.parametrize("row", [pytest.param(r[:3], marks=r[3:], id=r[0]) for r in ROWS])
+    @pytest.mark.parametrize("row", ROWS, ids=[r[0] for r in ROWS])
     def test_refused(self, dynamodb_client, range_table, row):
         _, request, want = row
         _refused(dynamodb_client, range_table, request, want)

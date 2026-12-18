@@ -3,10 +3,9 @@
 
 //! A write transaction's members: their TransactWriteItems form and their cancellation reasons.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::ExpressionKind;
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{InsertStatement, SelectStatement, UpdateStatement, WhereExpr};
@@ -16,10 +15,6 @@ use extenddb_core::validation::validate_item_keys;
 use super::not_found_reason;
 use crate::OperationContext;
 use crate::create_table::storage_err_to_dynamo;
-use crate::expression_helpers::{
-    build_expression_maps, parse_condition_checked, parse_update_expr_checked,
-};
-use crate::partiql::item_depth::from_wire_field;
 use crate::partiql::{SingleRequest, bare_expression_error, common, write};
 
 /// Translate one PartiQL write statement (at position `index`) into its
@@ -126,17 +121,16 @@ fn check_expressions(limits: &LimitsConfig, member: &Value) -> Result<(), Dynamo
     let Some(body) = member.as_object().and_then(|m| m.values().next()) else {
         return Ok(());
     };
-    let names = from_wire_field(body, "ExpressionAttributeNames")?;
-    let values = from_wire_field(body, "ExpressionAttributeValues")?;
-    let maps = build_expression_maps(Some(&names), Some(&values));
+    let empty = Map::new();
+    let map = |field| body.get(field).and_then(Value::as_object).unwrap_or(&empty);
     let text = |field| body.get(field).and_then(Value::as_str);
-    if let Some(condition) = text("ConditionExpression") {
-        parse_condition_checked(condition, &maps, limits, true, ExpressionKind::Condition)?;
-    }
-    if let Some(update) = text("UpdateExpression") {
-        parse_update_expr_checked(update, &maps, limits)?;
-    }
-    Ok(())
+    write::check_expressions(
+        limits,
+        text("ConditionExpression"),
+        text("UpdateExpression"),
+        map("ExpressionAttributeNames"),
+        map("ExpressionAttributeValues"),
+    )
 }
 
 /// The `ConditionCheck` member of an `EXISTS` statement at position
