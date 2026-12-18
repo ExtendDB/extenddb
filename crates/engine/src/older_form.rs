@@ -136,21 +136,24 @@ const TABLE_NAME: &str = "tableName";
 /// a missing or null `TableName`, or one of 0 or more than 1024 code points.
 /// When every member passes, it checks a `TableName` of more than 1024 UTF-16
 /// code units, and then a `TableName` that is not a table ARN against the
-/// name bounds, counted in UTF-16 code units, and the name pattern. A request
+/// name bounds, counted in UTF-16 code units, and the name pattern, or else a
+/// `TableName` that starts with `arn:` with `table_arn`. A request
 /// with a fault here and a value of the wrong JSON type gets the
 /// `SerializationException` of [`type_fault`] instead. Measured in us-east-1
-/// on 2026-12-17, each request twice, on table names that no table carries.
+/// on 2026-12-17, each request twice, on table names that no table carries,
+/// and on 2026-12-18 for the faults of `table_arn`.
 ///
 /// # Errors
 ///
 /// `ValidationException` that lists each member fault, or else the 1024
 /// fault of a `TableName` of more than 1024 UTF-16 code units, table ARNs
 /// included, or each fault of a table name that is not a table ARN, or the
-/// `SerializationException` of [`type_fault`].
+/// error of `table_arn`, or the `SerializationException` of [`type_fault`].
 pub fn check_older_form_members(
     operation: &str,
     body: &Value,
     limits: &LimitsConfig,
+    table_arn: impl FnOnce(&str) -> Result<(), DynamoDbError>,
 ) -> Result<(), DynamoDbError> {
     let members = match operation {
         "PutItem" => PUT_ITEM,
@@ -223,7 +226,8 @@ pub fn check_older_form_members(
                     found.add(name, TABLE_NAME, PATTERN_CLAUSE);
                 }
             }
-            _ => {}
+            Some(arn) => return table_arn(arn),
+            None => {}
         }
         found.into_result()
     });
@@ -408,7 +412,8 @@ mod tests {
             ),
         ];
         for (body, refusal) in rows {
-            let answer = check_older_form_members("PutItem", &body, &LimitsConfig::default());
+            let answer =
+                check_older_form_members("PutItem", &body, &LimitsConfig::default(), |_| Ok(()));
             match (answer, refusal) {
                 (Ok(()), None) | (Err(DynamoDbError::SerializationException(_)), Some("")) => {}
                 (Err(DynamoDbError::ValidationException(message)), Some(refusal)) => {
@@ -446,7 +451,8 @@ mod tests {
             (json!({"TableName": name, "Item": key}), length),
         ];
         for (body, refusal) in rows {
-            let answer = check_older_form_members("PutItem", &body, &LimitsConfig::default());
+            let answer =
+                check_older_form_members("PutItem", &body, &LimitsConfig::default(), |_| Ok(()));
             let Err(DynamoDbError::ValidationException(message)) = answer else {
                 panic!("{answer:?}");
             };
@@ -484,7 +490,8 @@ mod tests {
         for (mut body, text) in rows {
             body["TableName"] = json!("t");
             body["ConditionalOperator"] = json!("XOR");
-            let answer = check_older_form_members("PutItem", &body, &LimitsConfig::default());
+            let answer =
+                check_older_form_members("PutItem", &body, &LimitsConfig::default(), |_| Ok(()));
             let Err(DynamoDbError::SerializationException(message)) = answer else {
                 panic!("{body}: {answer:?}");
             };
@@ -493,6 +500,64 @@ mod tests {
                 format!("Start of structure or map found where not expected: {text}"),
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn a_table_arn_goes_to_table_arn_after_the_other_checks() {
+        // `PutItem` bodies, and whether `table_arn` is called. The service
+        // answered a member fault alone beside an ARN of a resource type
+        // other than `table`, the 1024 fault for a table ARN of 646 code
+        // points and 1246 UTF-16 code units, and `SerializationException`
+        // for a value of the wrong JSON type beside that ARN, and named the
+        // resource type otherwise (measured 2026-12-17 and 2026-12-18,
+        // us-east-1, each request twice). The long ARN passes the member
+        // check of 1024 code points, so the 1024 fault on UTF-16 code units
+        // answers it.
+        let arn = "arn:aws:dynamodb:us-east-1:123456789012:tabl/fix1876";
+        let long = format!(
+            "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
+            "\u{1F600}".repeat(600)
+        );
+        let key = json!({"pk": {"S": "a"}});
+        let rows = [
+            (json!({"TableName": arn, "Item": key}), true, "arn"),
+            (
+                json!({"TableName": arn, "Item": key, "ReturnValues": "BOGUS"}),
+                false,
+                "returnValues",
+            ),
+            (
+                json!({"TableName": arn, "Item": {"pk": {"S": 5}}}),
+                true,
+                "serialization",
+            ),
+            (json!({"TableName": long, "Item": key}), false, "1024"),
+            (json!({"TableName": "a!", "Item": key}), false, "pattern"),
+            (json!({"TableName": "fix1876", "Item": key}), false, "ok"),
+        ];
+        for (body, called, answer) in rows {
+            let seen = std::cell::Cell::new(None);
+            let result =
+                check_older_form_members("PutItem", &body, &LimitsConfig::default(), |a| {
+                    seen.set(Some(a.to_owned()));
+                    Err(DynamoDbError::ValidationException("arn".to_owned()))
+                });
+            assert_eq!(seen.take().is_some(), called, "{body}");
+            match result {
+                Ok(()) => assert_eq!(answer, "ok", "{body}"),
+                Err(DynamoDbError::SerializationException(_)) => {
+                    assert_eq!(answer, "serialization", "{body}");
+                }
+                Err(DynamoDbError::ValidationException(message)) => {
+                    assert!(
+                        !["ok", "serialization"].contains(&answer),
+                        "{body}: {message}"
+                    );
+                    assert!(message.contains(answer), "{body}: {message}");
+                }
+                Err(other) => panic!("{body}: {other:?}"),
+            }
         }
     }
 }
