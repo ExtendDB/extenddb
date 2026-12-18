@@ -260,6 +260,15 @@ halves rounded up separately, so `1.5` is 3 bytes and `3.14159` is 5. A list
 costs 3 bytes plus one per element; a map costs 3 bytes plus, per entry, the
 entry name, its value, and one more.
 
+How a read or a write is billed: by its item size, except on a table with a
+vector index. There each attribute that a vector index covers counts as its
+name plus 4 bytes per dimension of the index. That holds for a list of numbers,
+whatever its numbers, and for an S value stored before the index was created.
+The service refuses a write of another type. A GSI or LSI copy of the attribute
+is billed by the item size. The 1 MB page of a Query, a Scan or a PartiQL read
+ends by the item size (measured on 2026-12-15). The 400 KB limit keeps the item
+size (measured on 2026-11-13 and 2026-11-20).
+
 How a standalone `UpdateItem` is sized: against two limits of 409,600 bytes
 (measured on 2026-12-09, 2026-12-10 and 2026-12-12). The first is
 the finished item, with the key and the attributes the update leaves alone. The

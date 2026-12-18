@@ -380,8 +380,15 @@ async fn write_batch(
             // (measured 2026-12-17: a delete of a 1,536-byte item is billed
             // 2, a put of 100 bytes over 3,000 bytes 3, a delete of a key
             // with no item 1).
+            let billed = |item: &Item| {
+                capacity_helpers::billed_item_bytes(
+                    item,
+                    item_size_bytes(item),
+                    &key_info.vector_indexes,
+                )
+            };
             let item_wcu = capacity_helpers::write_capacity_units(
-                item_size_bytes(item_or_key).max(old_item.as_ref().map_or(0, item_size_bytes)),
+                billed(item_or_key).max(old_item.as_ref().map_or(0, billed)),
             );
 
             collect_icm_if_needed(

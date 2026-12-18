@@ -142,12 +142,19 @@ impl PreparedOp {
     /// over it, an `Update`, a `Delete` and a `ConditionCheck` of it are each
     /// billed 2 x 3 units, and a `ConditionCheck` of a missing item 2.
     pub(crate) fn write_bytes(&self, (old, new): (Option<&Item>, Option<&Item>)) -> usize {
+        let billed = |item: &Item| {
+            capacity_helpers::billed_item_bytes(
+                item,
+                item_size_bytes(item),
+                &self.key_info().vector_indexes,
+            )
+        };
         let request = match self {
-            Self::Put { item, .. } => item_size_bytes(item),
+            Self::Put { item, .. } => billed(item),
             Self::Delete { key, .. } | Self::Update { key, .. } => item_size_bytes(key),
             Self::ConditionCheck { .. } => 0,
         };
-        let image = |item: Option<&Item>| item.map_or(0, item_size_bytes);
+        let image = |item: Option<&Item>| item.map_or(0, billed);
         request.max(image(old)).max(image(new))
     }
 

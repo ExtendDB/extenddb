@@ -256,7 +256,11 @@ pub async fn handle_put_item(
     // Preserve the new item only when per-index accounting needs to compare it
     // with the replaced item after storage takes ownership.
     let new_item_for_capacity = needs_index_capacity.then(|| input.item.clone());
-    let new_item_bytes = item_size_bytes(&input.item);
+    let new_item_bytes = capacity_helpers::billed_item_bytes(
+        &input.item,
+        item_size_bytes(&input.item),
+        &key_info.vector_indexes,
+    );
 
     // Extract item collection metrics before item is moved into storage.
     let icm = capacity_helpers::item_metrics(
@@ -297,7 +301,9 @@ pub async fn handle_put_item(
 
     // Stream records are now captured atomically within the storage transaction.
 
-    let old_item_bytes = old_item.as_ref().map_or(0, item_size_bytes);
+    let old_item_bytes = old_item.as_ref().map_or(0, |item| {
+        capacity_helpers::billed_item_bytes(item, item_size_bytes(item), &key_info.vector_indexes)
+    });
     let wcu = capacity_helpers::write_capacity_units(new_item_bytes.max(old_item_bytes));
     let allocating = crate::index_helpers::allocating_vector_indexes(
         ctx,

@@ -11,7 +11,8 @@ use std::sync::atomic::AtomicU64;
 
 use extenddb_core::types::{
     ConsumedCapacity, Item, ItemCollectionMetrics, KeySchemaElement, Projection, ProjectionType,
-    ReturnConsumedCapacity, ReturnItemCollectionMetrics, TableKeyInfo, item_size_bytes,
+    ReturnConsumedCapacity, ReturnItemCollectionMetrics, TableKeyInfo, VectorIndexKeyInfo,
+    attribute_value_size, item_size_bytes,
 };
 
 /// Global counter for requests that used approximate consumed capacity.
@@ -541,6 +542,54 @@ pub fn write_capacity_units(item_size_bytes: usize) -> f64 {
     if kb1 == 0 { 1.0 } else { kb1 as f64 }
 }
 
+/// The size a read or a write of `item` is billed by on a table with
+/// `vector_indexes`, given its [`item_size_bytes`] `stored_bytes`. It is
+/// `stored_bytes`, with each attribute a vector index covers counted as its
+/// name plus
+/// [`BYTES_PER_DIMENSION`](extenddb_core::vector_capacity::BYTES_PER_DIMENSION)
+/// bytes per dimension of that index, whatever value it holds.
+///
+/// Measured in us-east-1 on 15 Dec 2026, with vector numbers stored in more and
+/// in fewer than 4 bytes each. A `PutItem` of 1,024 bytes at this size costs
+/// 1 write unit and one of 1,025 bytes 2, also when it replaces an item. A
+/// consistent `GetItem` of 4,096 bytes costs 1 read unit and one of 4,097
+/// bytes 2. The callers bill this size for `UpdateItem` (the larger of the
+/// old and the new item), `DeleteItem`, a `BatchWriteItem` put (the larger of
+/// the new and the replaced item) and delete, every member of
+/// `TransactWriteItems` (the larger of the item before and the item after it),
+/// `Query`, `Scan`, `BatchGetItem`, `TransactGetItems`, a failed `PartiQL`
+/// write and the table read behind a `PartiQL` read of an LSI. The measured
+/// values are lists of numbers and an S value of 2,000
+/// bytes stored before the index was created. That S counts 12 bytes under a
+/// three-dimension index. `DynamoDB` refuses a write of another type under
+/// the attribute. The 400 KB item limit, the 1 MB page of a `Query` or `Scan`,
+/// a `Query` or `Scan` of a secondary index and the units of a GSI or LSI copy
+/// keep [`item_size_bytes`].
+#[must_use]
+pub fn billed_item_bytes(
+    item: &Item,
+    stored_bytes: usize,
+    vector_indexes: &[VectorIndexKeyInfo],
+) -> usize {
+    let mut bytes = stored_bytes;
+    for (i, index) in vector_indexes.iter().enumerate() {
+        let name = &index.vector_attribute_name;
+        // An attribute that two indexes cover counts once.
+        let counted = vector_indexes[..i]
+            .iter()
+            .any(|seen| &seen.vector_attribute_name == name);
+        if let (false, Some(value)) = (counted, item.get(name)) {
+            // Dimensions is at most 4096, so the product is a small whole number.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let vector_bytes = (f64::from(index.dimensions)
+                * extenddb_core::vector_capacity::BYTES_PER_DIMENSION)
+                as usize;
+            bytes = bytes - attribute_value_size(value) + vector_bytes;
+        }
+    }
+    bytes
+}
+
 /// Build `ItemCollectionMetrics` for a write operation, or `None` if not requested
 /// or the table has no LSI (only tables with LSIs have item collections).
 ///
@@ -716,6 +765,95 @@ mod tests {
         Projection {
             projection_type: ProjectionType::KeysOnly,
             non_key_attributes: None,
+        }
+    }
+
+    fn vector_index(name: &str, attribute: &str, dimensions: u32) -> VectorIndexKeyInfo {
+        VectorIndexKeyInfo {
+            active: true,
+            index_name: name.to_owned(),
+            dimensions,
+            vector_attribute_name: attribute.to_owned(),
+            search_schema: vec![],
+            projection: keys_only(),
+        }
+    }
+
+    /// The billed sizes of the items measured in us-east-1 on 15 Dec 2026,
+    /// beside the size `item_size_bytes` gives them.
+    #[test]
+    fn a_vector_attribute_is_billed_at_four_bytes_per_dimension() {
+        let numbers = |n: usize, number: &str| {
+            AttributeValue::L(vec![AttributeValue::N(number.to_owned()); n])
+        };
+        let s = |text: &str, n: usize| AttributeValue::S(text.repeat(n));
+        let item_of = |members: Vec<(&str, AttributeValue)>| -> Item {
+            members
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect()
+        };
+        let n38 = "12345678901234567890123456789012345678";
+        let emb = [vector_index("vec-idx", "emb", 1024)];
+        let vix = [vector_index("vix", "embedding", 3)];
+        let twice = [
+            vector_index("vix", "embedding", 3),
+            vector_index("vkeys", "embedding", 3),
+        ];
+        let c3 = item_of(vec![
+            ("pk", s("c3", 1)),
+            ("embedding", numbers(3, n38)),
+            ("pad", s("p", 996)),
+        ]);
+        let rows: [(&str, Item, &[VectorIndexKeyInfo], usize, usize); 7] = [
+            (
+                "numbers shorter than 4 bytes",
+                item_of(vec![("pk", s("narrow", 1)), ("emb", numbers(1024, "0.1"))]),
+                &emb,
+                3086,
+                4107,
+            ),
+            (
+                "numbers longer than 4 bytes",
+                item_of(vec![
+                    ("pk", s("wide", 1)),
+                    ("emb", numbers(1024, "0.111111111111111111")),
+                ]),
+                &emb,
+                11276,
+                4105,
+            ),
+            ("38-digit numbers", c3.clone(), &vix, 1078, 1024),
+            (
+                "two indexes on the attribute",
+                c3.clone(),
+                &twice,
+                1078,
+                1024,
+            ),
+            ("no vector index", c3, &[], 1078, 1078),
+            (
+                "an S under the index",
+                item_of(vec![
+                    ("pk", s("s", 1)),
+                    ("embedding", s("e", 2000)),
+                    ("pad", s("p", 4069)),
+                ]),
+                &vix,
+                6084,
+                4096,
+            ),
+            (
+                "no covered attribute",
+                item_of(vec![("pk", s("q4", 1)), ("pad", s("p", 6000))]),
+                &emb,
+                6007,
+                6007,
+            ),
+        ];
+        for (case, item, indexes, stored, billed) in rows {
+            assert_eq!(item_size_bytes(&item), stored, "{case}");
+            assert_eq!(billed_item_bytes(&item, stored, indexes), billed, "{case}");
         }
     }
 
