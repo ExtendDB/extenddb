@@ -39,9 +39,10 @@
 //! The service also reports some faults first that ExtendDB does not check at
 //! all, so ExtendDB answers this sentence for them: a table
 //! `OnDemandThroughput` on a PROVISIONED table, an attribute defined twice, a
-//! `ResourcePolicy` that is not JSON, an unknown `TableClass`, an
-//! `SSESpecification` disabled with a `KMSMasterKeyId`, and more than 20
-//! `NonKeyAttributes` on one index.
+//! `ResourcePolicy` that is not JSON, and more than 20 `NonKeyAttributes` on
+//! one index. An unknown `TableClass` and the `SSESpecification` sentences
+//! also come first, and the `CreateTable` handler checks them before this
+//! rule (measured 2026-12-09 and 2026-12-18).
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{

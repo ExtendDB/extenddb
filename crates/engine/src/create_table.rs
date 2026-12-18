@@ -39,10 +39,6 @@ pub async fn handle_create_table(
     mut body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
-    // The service answers a TableClass outside its set ahead of the
-    // BillingMode fault, and after the table name and the tags (measured
-    // 2026-11-18 and 2026-12-14).
-    let table_class = crate::nested_enums::table_class_fault(&body);
     let enum_faults = crate::nested_enums::EnumFaults::create_table(&mut body)?;
     // The service refuses an `Enabled` string that it does not read as a
     // boolean while it reads the body: ahead of the table name, a missing
@@ -73,6 +69,14 @@ pub async fn handle_create_table(
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
         validate_table_name(name, &ctx.limits)?;
         validate_tags_member(&body)?;
+        // The service answers a TableClass outside its set after the table
+        // name and the tags, and ahead of the rest of the request: the
+        // BillingMode fault, a missing StreamEnabled or KeySchema, and a
+        // KeyType or AttributeType outside its set. A missing TableName
+        // answers first (measured 2026-11-18, 2026-12-14 and 2026-12-18).
+        if let Some(fault) = crate::nested_enums::table_class_fault(&body) {
+            return Err(fault);
+        }
     }
 
     crate::validate_enum_fields(
@@ -89,14 +93,10 @@ pub async fn handle_create_table(
                 clause: crate::EnumClause::Named("tableThroughputMode"),
             },
         ],
-    )
-    .map_err(|e| table_class.clone().unwrap_or(e))?;
+    )?;
 
     crate::require_stream_enabled_member(&body)?;
     let mut input = parsed?;
-    if let Some(fault) = table_class {
-        return Err(fault);
-    }
     enum_faults.check()?;
     input.resolve_table_throughput_mode();
 
@@ -110,8 +110,12 @@ pub async fn handle_create_table(
     // 2026-11-20 and 2026-11-24).
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;
-    validate_create_table_definition(&input, &ctx.limits)?;
+    // The service answers the `SSESpecification` sentences after the
+    // throughput checks of the table and ahead of the definition checks: the
+    // key schema, the attribute definitions, the indexes, a GSI's throughput
+    // and the stream (measured 2026-11-18, 2026-12-14 and 2026-12-18).
     check_sse_specification(input.sse_specification.as_ref())?;
+    validate_create_table_definition(&input, &ctx.limits)?;
 
     // An empty SearchSchema means the same as an absent one, so it is collapsed
     // here, once, rather than in each backend. Storing the empty list would make
@@ -188,6 +192,9 @@ fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
     let reason = match spec.get("Enabled").and_then(Value::as_bool) {
         Some(false) if sse_type.is_some() => "SSEType can not be specified if Enabled is false",
         Some(false) if key => "KMSMasterKeyId can not be specified if Enabled is false",
+        Some(true) if sse_type == Some("AES256") && key => {
+            "KMSMasterKeyId is only supported for KMS encryption type"
+        }
         Some(true) if sse_type == Some("AES256") => "SSEType AES256 is not supported",
         Some(true) if key && sse_type != Some("KMS") => {
             "SSEType KMS is required if KMSMasterKeyId is specified"
@@ -203,10 +210,10 @@ fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
 /// reads it as, so that the checks and the backends read the same value: a
 /// string of [`crate::query_key_values::boolean_text`], in any ASCII case.
 /// The service refuses any other string while it reads the body. Measured on
-/// UpdateTable on 2026-12-02, each body twice: `"FALSE"`, `"False"`, `"no"`,
-/// `"f"`, `"0"` and `"N"` read as false, `"TRUE"`, `"true"`, `"t"` and `"1"`
-/// as true, and `""`, `"on"` and `"maybe"` answer `Unexpected token received
-/// from parser`.
+/// UpdateTable on 2026-12-02, each body twice: `"FALSE"`, `"False"`,
+/// `"false"`, `"no"`, `"f"`, `"0"` and `"N"` read as false, `"TRUE"`,
+/// `"true"`, `"t"` and `"1"` as true, and `""`, `"on"` and `"maybe"` answer
+/// `Unexpected token received from parser`.
 fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
     let Some(enabled) = spec.and_then(|spec| spec.get_mut("Enabled")) else {
         return Ok(());

@@ -6,9 +6,9 @@
 Measured against Amazon DynamoDB in us-east-1 on 13 and 14 Nov 2026, and
 beside another such member or a member of the wrong JSON type on 17 and 18
 Nov and 2 Dec 2026. The TableClass and SSESpecification rows were measured on
-13, 14 and 18 Nov 2026, and on 14 Dec 2026 an empty KMSMasterKeyId and the
-rows beside the table name, tag, enum, stream and capacity checks. Each
-request went out twice with the same answer.
+13, 14 and 18 Nov 2026, on 14 Dec 2026 an empty KMSMasterKeyId and the rows
+beside the table name, tag, enum, stream and capacity checks, and on 18 Dec
+2026 the rows after those. Each request went out twice with the same answer.
 
 - The service answers ``ValidationException`` with the enum text, the member
   path and the set in its own order, at most ten faults.
@@ -17,18 +17,18 @@ request went out twice with the same answer.
   object.
   Its text there, such as "Unexpected field type", is not the text ExtendDB
   sends, so these rows check the exception only.
-- A TableClass outside its set gets the service's own sentence. A member of
-  the wrong JSON type and a table name of a bad length or a bad character
-  answer ahead of it, on CreateTable and on UpdateTable, and a refused tag
-  on CreateTable.
+- A TableClass outside its set, a lowercase one included, gets the
+  service's own sentence. A member of the wrong JSON type and a table name
+  of a bad length or a bad character answer ahead of it, on CreateTable and
+  on UpdateTable, and a refused tag on CreateTable.
   It answers ahead of every member fault.
 - CreateTable refuses an SSEType outside its set and a KMSMasterKeyId that
   is empty or of more than 2048 characters with the other member faults.
-  After them it refuses an SSESpecification whose members do not go
-  together.
-  It reads an Enabled written as a string as the service's UpdateTable
-  reads one, and records that boolean. This file has no CreateTable
-  measurement of a string read as a boolean, so those rows skip the service.
+  After them and the throughput checks of the table, and ahead of the key
+  schema, attribute definition and index checks, it refuses an
+  SSESpecification whose members do not go together.
+  It reads an Enabled written as a string as the service reads one, and
+  records that boolean.
 - UpdateTable refuses before it looks up the table. After a refused
   CreateTable no table exists. After a refused UpdateTable the table has no
   stream, and the same UpdateTable with ``NEW_IMAGE`` enables one.
@@ -44,7 +44,7 @@ import os
 import boto3
 import pytest
 
-from conftest import _is_real_dynamodb, wait_for_active, wait_for_deleted
+from conftest import wait_for_active, wait_for_deleted
 from raw_signed_request import signed_post
 
 REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
@@ -302,6 +302,9 @@ KEY_EMPTY = ONE + _clause("", "sSESpecification.kMSMasterKeyId",
                           "Member must have length greater than or equal to 1")
 NAME_256 = "t" * 256
 KMS_REQUIRED = _invalid("SSEType KMS is required if KMSMasterKeyId is specified")
+ALIAS = "alias/aws/dynamodb"
+KEY_AES256 = _invalid("KMSMasterKeyId is only supported for KMS encryption type")
+AES256 = _invalid("SSEType AES256 is not supported")
 BAD_TAG = [{"Key": "k!", "Value": "v"}]
 TAG_FAULT = "The Tag Key provided is invalid, Key: k!"
 
@@ -394,15 +397,87 @@ ROWS += [
      {**PLAIN, "TableClass": "BOGUS", "Tags": BAD_TAG}, TAG_FAULT),
     ("ct-sse-bogus-bad-tag", "CreateTable",
      {**_sse(Enabled=True, SSEType="BOGUS"), "Tags": BAD_TAG}, TAG_FAULT),
-    # The tag key that reads aws: once U+017F is read as s answers first, and
-    # the provisioned-capacity maximum after.
-    ("ct-sse-aes256-long-s-tag", "CreateTable",
-     {**_sse(Enabled=True, SSEType="AES256"), "Tags": [{"Key": "aw\u017f:foo", "Value": "v"}]},
-     "One or more parameter values were invalid"),
+    # A tag key prefixed aws: answers first (measured 18 Dec 2026), and the
+    # provisioned-capacity maximum after.
+    ("ct-sse-aes256-aws-tag", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"), "Tags": [{"Key": "aws:foo", "Value": "v"}]},
+     "Tag Key cannot be prefixed with aws:, Key: aws:foo"),
     ("ct-sse-aes256-capacity", "CreateTable",
      {**_sse(Enabled=True, SSEType="AES256"), "BillingMode": "PROVISIONED",
       "ProvisionedThroughput": {"ReadCapacityUnits": 40001, "WriteCapacityUnits": 1}},
      _invalid("SSEType AES256 is not supported")),
+    # Measured 18 Dec 2026. AES256 with a KMSMasterKeyId gets its own
+    # sentence, also beside an Enabled string read as true, and a null key is
+    # absent.
+    ("ct-sse-aes256-key", "CreateTable",
+     _sse(Enabled=True, SSEType="AES256", KMSMasterKeyId=ALIAS), KEY_AES256),
+    ("ct-sse-aes256-key-enabled-string", "CreateTable",
+     _sse(Enabled="true", SSEType="AES256", KMSMasterKeyId=ALIAS), KEY_AES256),
+    ("ct-sse-aes256-key-null", "CreateTable",
+     _sse(Enabled=True, SSEType="AES256", KMSMasterKeyId=None), AES256),
+    # The sentences come after the throughput checks of the table and ahead
+    # of the key schema, attribute definition and index checks.
+    ("ct-sse-aes256-unused-definition", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"), "AttributeDefinitions": _defs("pk", "g")},
+     AES256),
+    ("ct-sse-key-undefined-key", "CreateTable",
+     {**_sse(Enabled=True, KMSMasterKeyId=ALIAS),
+      "KeySchema": [{"AttributeName": "x", "KeyType": "HASH"}]},
+     KMS_REQUIRED),
+    ("ct-sse-type-disabled-two-hash-keys", "CreateTable",
+     {**_sse(Enabled=False, SSEType="KMS"), "AttributeDefinitions": _defs("pk", "sk"),
+      "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "HASH"}]},
+     _invalid("SSEType can not be specified if Enabled is false")),
+    ("ct-sse-aes256-lsi-undefined-key", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"), "AttributeDefinitions": _defs("pk", "sk"),
+      "KeySchema": HASH + [{"AttributeName": "sk", "KeyType": "RANGE"}],
+      "LocalSecondaryIndexes": [{**LSI, "Projection": {"ProjectionType": "ALL"}}]},
+     AES256),
+    ("ct-sse-key-disabled-gsi-undefined-key", "CreateTable",
+     {**_sse(Enabled=False, KMSMasterKeyId=ALIAS),
+      "GlobalSecondaryIndexes": [_index("gsi", "g", "ALL")]},
+     _invalid("KMSMasterKeyId can not be specified if Enabled is false")),
+    ("ct-sse-aes256-on-demand-throughput", "CreateTable",
+     {**_sse(Enabled=True, SSEType="AES256"),
+      "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}},
+     _invalid("Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when "
+              "BillingMode is PAY_PER_REQUEST")),
+    # A TableClass outside its set, a lowercase one included, answers ahead of
+    # a KeyType or AttributeType outside its set and of a missing
+    # StreamEnabled or KeySchema.
+    ("ct-table-class-attribute-type", "CreateTable",
+     {**PLAIN, "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "X"}],
+      "TableClass": "BOGUS"},
+     TABLE_CLASS),
+    ("ut-table-class-attribute-type", "UpdateTable",
+     {"AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "X"}],
+      "TableClass": "BOGUS"},
+     TABLE_CLASS),
+    ("ct-table-class-key-type", "CreateTable",
+     {**PLAIN, "KeySchema": [{"AttributeName": "pk", "KeyType": "HASHY"}], "TableClass": "BOGUS"},
+     TABLE_CLASS),
+    ("ut-table-class-key-type", "UpdateTable",
+     {"AttributeDefinitions": _defs("g"), "TableClass": "BOGUS",
+      "GlobalSecondaryIndexUpdates": [{"Create": {
+          **_index("gsi", "g", "ALL"), "KeySchema": [{"AttributeName": "g", "KeyType": "HASHY"}]}}]},
+     TABLE_CLASS),
+    ("ct-table-class-stream", "CreateTable",
+     {**PLAIN, "StreamSpecification": {}, "TableClass": "BOGUS"}, TABLE_CLASS),
+    ("ct-table-class-no-key-schema", "CreateTable",
+     {**{k: v for k, v in PLAIN.items() if k != "KeySchema"}, "TableClass": "BOGUS"},
+     TABLE_CLASS),
+    ("ct-table-class-lowercase", "CreateTable", {**TABLE, "TableClass": "standard"}, TABLE_CLASS),
+    ("ut-table-class-lowercase", "UpdateTable", {"TableClass": "standard"}, TABLE_CLASS),
+    # Nor does it hide an SSESpecification of the wrong JSON type, in either
+    # member order.
+    *[(f"ct-sse-{label}-table-class", "CreateTable",
+       {**PLAIN, "SSESpecification": spec, "TableClass": "BOGUS"}, SERIALIZATION)
+      for label, spec in [("string", "x"), ("array", [True]),
+                          ("type-object", {"Enabled": True, "SSEType": {}})]],
+    ("ct-table-class-sse-string", "CreateTable",
+     {**PLAIN, "TableClass": "BOGUS", "SSESpecification": "x"}, SERIALIZATION),
+    ("ut-sse-string-table-class", "UpdateTable",
+     {"SSESpecification": "x", "TableClass": "BOGUS"}, SERIALIZATION),
 ]
 
 
@@ -473,10 +548,8 @@ def test_refused_update_leaves_existing_table_without_stream(
     assert [s["StreamArn"] for s in streams] == [arn], streams
 
 
-# ExtendDB's answers, not the service's: DynamoDB's UpdateTable reads these
-# strings as true and false (measured 2 and 3 Dec 2026). This file has no
-# CreateTable measurement of them.
-@pytest.mark.skipif(_is_real_dynamodb(), reason="extenddb_only: CreateTable not measured")
+# DynamoDB's CreateTable reads "TRUE" as true and "no" as false (measured 18
+# Dec 2026).
 @pytest.mark.parametrize(
     ("spec", "expected"),
     [pytest.param({"Enabled": "TRUE", "SSEType": "KMS"}, ("ENABLED", "KMS"), id="true-kms"),

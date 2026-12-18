@@ -5,6 +5,7 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{BillingMode, UpdateTableInput};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -51,14 +52,19 @@ pub async fn handle_update_table(
 
     crate::require_stream_enabled_member(&body)?;
     let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
-    let mut input: UpdateTableInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let read = UpdateTableInput::deserialize(&body).map_err(crate::deserialize_error);
     // The service checks the table name before it answers the table class
-    // fault, as on CreateTable (measured 2026-12-02).
-    if let Some(fault) = table_class {
-        extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
+    // fault, as on CreateTable (measured 2026-12-02). A member of the wrong
+    // JSON type answers first, and a KeyType or AttributeType outside its
+    // set, which the typed read refuses, after (measured 2026-12-18).
+    if let Some(fault) = table_class
+        && let Some(name) = body.get("TableName").and_then(Value::as_str)
+        && !matches!(read, Err(DynamoDbError::SerializationException(_)))
+    {
+        extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
         return Err(fault);
     }
+    let mut input = read?;
     enum_faults.check()?;
     input.resolve_table_throughput_mode();
 

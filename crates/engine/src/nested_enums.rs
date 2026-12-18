@@ -197,12 +197,13 @@ impl EnumFaults {
         faults.member_types(body, UPDATE_TABLE)
     }
 
-    /// The record, or, when it replaced a value, the `SerializationException`
-    /// of a member of the wrong JSON type (see [`wrong_type`]), which the
-    /// service answers first. `members` are the members of the body that
-    /// [`TABLE`] does not hold.
+    /// The record, or, when it replaced a value or the body holds a
+    /// [`table_class_fault`], the `SerializationException` of a member of the
+    /// wrong JSON type (see [`wrong_type`]), which the service answers first
+    /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18). `members`
+    /// are the members of the body that [`TABLE`] does not hold.
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
-        if self.0.is_empty() {
+        if self.0.is_empty() && table_class_fault(body).is_none() {
             return Ok(self);
         }
         wrong_type(body, &[TABLE, members]).map_or(Ok(self), Err)
