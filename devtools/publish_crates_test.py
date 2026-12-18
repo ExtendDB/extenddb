@@ -466,12 +466,14 @@ class IndexTest(unittest.TestCase):
         for status in (404, 410, 451):
             with self.subTest(status=status):
                 error = urllib.error.HTTPError("https://index.crates.io/x", status, "gone", {}, None)
+                self.addCleanup(error.close)
                 self.assertIsNone(self.fetch(error)[0])
 
     def test_fetch_fails_on_any_other_answer(self) -> None:
         for status in (403, 500):
             with self.subTest(status=status):
                 error = urllib.error.HTTPError("https://index.crates.io/x", status, "no", {}, None)
+                self.addCleanup(error.close)
                 with self.assertRaisesRegex(self.module.Failure, f"answered {status} no"):
                     self.fetch(error)
 

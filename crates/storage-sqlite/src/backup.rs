@@ -87,7 +87,7 @@ use crate::backup_catalog::{JobSlots, SqliteJobClaim, generation_column, legacy_
 use crate::create_table::RestoreRegistration;
 use crate::data::{
     BoundValue, all_sort_key_info, data_table_name, index_table_name, insert_index_row_multi,
-    item_has_index_keys, project_item_for_index, sk_bound,
+    item_fits_index, project_item_for_index, sk_bound,
 };
 use crate::sqlite_util::{format_epoch_seconds, timestamp_epoch_seconds as ts_to_epoch};
 use crate::store::SqliteEngine;
@@ -489,7 +489,7 @@ impl SqliteEngine {
                 q.execute(&mut *tx).await.map_err(db_err)?;
 
                 for idx in &indexes {
-                    if !item_has_index_keys(&item, &idx.key_schema) {
+                    if !item_fits_index(&item, &idx.key_schema, &desc.attribute_definitions) {
                         continue;
                     }
                     let idx_sks = all_sort_key_info(&idx.key_schema, &desc.attribute_definitions);
@@ -3428,28 +3428,7 @@ mod restore_tests {
             });
         assert!(target.is_dir(), "cargo target directory must exist");
         let path = target.join(format!("backup-test-{}.sqlite", uuid::Uuid::new_v4()));
-        let engine = SqliteEngine::new(
-            path.to_str().expect("UTF-8 path"),
-            pool_size,
-            "us-east-1",
-            409_600,
-        )
-        .await
-        .expect("file engine");
-        crate::migrations::apply_for_tests(&engine.pool).await;
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('control_plane_delay_seconds', '0') ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-            .execute(&engine.pool)
-            .await
-            .expect("delay");
-        sqlx::query("INSERT INTO settings (key, value) VALUES ('index_propagation_delay_ms', '0') ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-            .execute(&engine.pool)
-            .await
-            .expect("propagation");
-        sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES (?, 'default')")
-            .bind(ACCOUNT)
-            .execute(&engine.pool)
-            .await
-            .expect("account");
+        let engine = crate::test_engine::file_engine(&path, pool_size, 0, ACCOUNT).await;
         (engine, path)
     }
 

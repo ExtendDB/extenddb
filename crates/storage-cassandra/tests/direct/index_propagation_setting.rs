@@ -16,6 +16,7 @@
 use extenddb_core::expression::{Expr, ExpressionMaps, KeyCondition, PathElement};
 use extenddb_core::types::{AttributeValue, Item, TableKeyInfo};
 use extenddb_storage::DataEngine as _;
+use extenddb_storage::ReadOptions;
 use extenddb_storage::management_store::SettingsStore;
 use extenddb_storage_cassandra::{CassandraCatalogStore, CassandraEngine};
 
@@ -30,7 +31,7 @@ struct Fixture {
     settings: CassandraCatalogStore,
     key_info: TableKeyInfo,
     account_keyspace: String,
-    /// Held so its keyspaces are queued for dropping when the test ends.
+    /// Held so its keyspaces are dropped when the test ends.
     /// Read only by the `test-hooks` test, for its keyspace prefix.
     #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     isolated: crate::helpers::IsolatedEngine,
@@ -88,6 +89,7 @@ impl Fixture {
                 None,
                 None,
                 Some(GSI),
+                ReadOptions::default(),
             )
             .await
             .map(|(items, _)| items.len())

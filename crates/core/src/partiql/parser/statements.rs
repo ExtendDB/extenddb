@@ -423,6 +423,8 @@ impl Parser {
             set_members: clauses.set_members,
             where_clause,
             returning,
+            operator_count_refused: false,
+            set_call_refusal: None,
         })
     }
 

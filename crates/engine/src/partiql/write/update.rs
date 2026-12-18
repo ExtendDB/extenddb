@@ -85,7 +85,7 @@ pub(super) async fn run_update(
     // The service sizes an UPDATE by its finished item alone, not by the
     // statement as it sizes UpdateItem (measured 2026-11-04).
     let finished_item_sizing = true;
-    let mut result = handle_update_item_with(body, ctx, finished_item_sizing)
+    let mut result = handle_update_item_with(body, ctx, finished_item_sizing, false)
         .await
         .map_err(crate::partiql::bare_expression_error)?;
     crate::partiql::returning::project_modified(&mut result.body, update)?;
@@ -159,7 +159,8 @@ fn request_actions(
 }
 
 /// Refuse an action that gives a secondary index key of the table a value
-/// of the wrong type as a literal operand, as `UpdateItem` does.
+/// of the wrong type through an operand whose type the statement fixes (a
+/// literal, `list_append`, arithmetic), as `UpdateItem` does.
 fn check_index_keys(
     actions: &[UpdateAction],
     key_info: &TableKeyInfo,

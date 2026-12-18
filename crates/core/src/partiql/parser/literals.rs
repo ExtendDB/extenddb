@@ -59,6 +59,7 @@ impl Parser {
             }
         }
         if !self.eat(&TokenKind::RBrace) {
+            self.note_unread_operator();
             return Err(ParseError::well_formed("Expected } to close map literal"));
         }
         Ok(map)
@@ -152,6 +153,7 @@ impl Parser {
             }
         }
         if !self.eat(&TokenKind::RBracket) {
+            self.note_unread_operator();
             return Err(ParseError::well_formed("Expected ] to close list literal"));
         }
         Ok(items)
@@ -210,6 +212,7 @@ impl Parser {
         // (measured 2026-11-02: `<<1.2.3>>`, a member followed by a second
         // number, in set_add and set_delete)
         if !self.eat(&TokenKind::RDoubleAngle) {
+            self.note_unread_operator();
             return Err(ParseError::well_formed(
                 "Expected RIGHT_DOUBLE_ANGLE_BRACKET",
             ));
@@ -307,7 +310,19 @@ impl Parser {
                     "true" => Ok(AttributeValue::Bool(true)),
                     "false" => Ok(AttributeValue::Bool(false)),
                     "null" => Ok(AttributeValue::Null),
-                    _ => Err(ParseError::well_formed("Expected a literal value")),
+                    _ => {
+                        // A call, a path or NOT, as in `[size(z)]`, `[a.b]`
+                        // and `[NOT y]`, which the service reads (#887).
+                        if l == "not"
+                            || matches!(
+                                self.peek().kind,
+                                TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket
+                            )
+                        {
+                            self.note_unread_value();
+                        }
+                        Err(ParseError::well_formed("Expected a literal value"))
+                    }
                 }
             }
             _ => Err(ParseError::well_formed("Expected a literal value")),
@@ -325,14 +340,15 @@ impl Parser {
         self.bump();
         let value = self.nested(Nest::Group, |p| p.literal_value(path))?;
         if !self.eat(&TokenKind::RParen) {
+            self.note_unread_operator();
             return Err(ParseError::well_formed("Expected RIGHT_PAREN"));
         }
         Ok(value)
     }
 
     /// Whether the current token, the word `word`, is a name standing alone
-    /// inside a literal. A name that starts a path or a call is not measured
-    /// there, and keeps the syntax error.
+    /// inside a literal. A name that starts a path or a call keeps the
+    /// syntax error (see [`Parser::literal_value`]).
     pub(super) fn at_name_in_literal(&self, word: &str) -> bool {
         word_class(word) == WordClass::Name
             && !matches!(

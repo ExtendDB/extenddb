@@ -3,14 +3,16 @@
 
 //! Runs stopped part way, as a migrator killed at that point stops, and the
 //! run after each, which finishes with the definitions of a fresh install;
-//! and migration 2's rewrite of a released catalog's policies and migration
-//! 6's backfill of its restore registrations, each compared with a committed
-//! dump. Each test uses keyspaces of its own prefix and drops
-//! them. Skipped without a node unless `EXTENDDB_TEST_CASSANDRA=required`.
+//! and migration 2's rewrite of a released catalog's policies, migration
+//! 6's backfill of its restore registrations and migration 14's creation
+//! times, each compared with a committed dump. Each test uses keyspaces of
+//! its own prefix and drops them. Skipped without a node unless
+//! `EXTENDDB_TEST_CASSANDRA=required`.
 //!
-//! With `EXTENDDB_BLESS_EXPECTED=1`, the migration 2 and migration 6 tests
-//! write `tests/fixtures/golden/0002_resource_tag_condition_keys.txt` and
-//! `tests/fixtures/golden/0006_backup_catalog_index.txt` instead of
+//! With `EXTENDDB_BLESS_EXPECTED=1`, the migration 2, 6 and 14 tests write
+//! `tests/fixtures/golden/0002_resource_tag_condition_keys.txt`,
+//! `tests/fixtures/golden/0006_backup_catalog_index.txt` and
+//! `tests/fixtures/golden/0014_principal_creation_seconds.txt` instead of
 //! comparing.
 
 #[path = "common/mod.rs"]
@@ -338,7 +340,6 @@ async fn stop_and_rerun(
         }
         assert_finished(session, &prefix, released, &at).await;
         drop(drops);
-        helpers::flush_pending_drops(session).await;
     }
     stopped
 }
@@ -376,7 +377,6 @@ async fn an_upgrade_stopped_inside_migrations_1_and_2_finishes_on_the_next_run()
     }
     assert_finished(&session, &prefix, true, "not stopped").await;
     drop(drops);
-    helpers::flush_pending_drops(&session).await;
     let catalog_1 = sent[0];
     let migration_1 = catalog_1 + sent[1];
     let all = migration_1 + sent[2];
@@ -616,6 +616,200 @@ async fn migration_6_backfills_a_released_catalogs_restore_registrations() {
         Some(catalog_id),
         "the catalog id is kept"
     );
+}
+
+/// Migration 14 on a catalog at migration 13 holding a user and a role whose
+/// creation times have a millisecond, and a user and a role whose creation
+/// times are whole seconds, as an earlier release stored them. The migration
+/// sets each time to the whole second that release read, so each principal
+/// keeps the `aws:userid` that release derived. Run again over the times as
+/// that release stored them, a run stopped after its first write and the run
+/// after it give the same times, and a run over the migrated times writes
+/// nothing.
+#[tokio::test]
+async fn migration_14_keeps_the_aws_userid_of_each_user_and_role() {
+    use extenddb_auth::policy::principal_id::{role_unique_id, user_unique_id};
+    use extenddb_storage::authorization_store::AuthorizationStore;
+    use time::format_description::well_known::Rfc3339;
+
+    if helpers::skip_without_cassandra() {
+        return;
+    }
+    let session = session().await;
+    let (prefix, _drops) = new_prefix("m14");
+    fresh_catalog(&session, &prefix).await;
+    let (done, _) = run_stopped_after(
+        &session,
+        &prefix,
+        usize::MAX,
+        true,
+        MigrationId::EscapeControlChars,
+    )
+    .await;
+    done.expect("migrate through migration 13");
+    let catalog = format!("{prefix}_catalog");
+    let store = CassandraCatalogStore::catalog_only(session.clone(), prefix.clone());
+    // Kind, name and creation time in milliseconds. The tables are
+    // iam_users and iam_roles, keyed by user_name and role_name.
+    let principals = [
+        ("user", "with-millis", 1_765_316_646_123_i64),
+        ("user", "whole", 1_765_316_646_000),
+        ("role", "with-millis", 1_765_316_646_999),
+        ("role", "whole", 1_765_316_647_000),
+    ];
+    let store_as_earlier_release = || {
+        let (session, catalog) = (&session, &catalog);
+        async move {
+            for (kind, name, millis) in principals {
+                cql(
+                    session,
+                    &format!(
+                        "INSERT INTO {catalog}.iam_{kind}s (account_id, {kind}_name, \
+                         created_at) VALUES ('{ACCOUNT}', '{name}', {millis})"
+                    ),
+                )
+                .await;
+            }
+        }
+    };
+    let rows_of = |query: String| {
+        let session = &session;
+        async move {
+            session
+                .query(query)
+                .await
+                .expect("read")
+                .response_body()
+                .expect("body")
+                .into_rows()
+                .unwrap_or_default()
+        }
+    };
+    let stored = |kind: &str, name: &str| {
+        let rows = rows_of(format!(
+            "SELECT created_at FROM {catalog}.iam_{kind}s WHERE account_id = '{ACCOUNT}' AND \
+             {kind}_name = '{name}'"
+        ));
+        async move {
+            let millis: i64 = rows
+                .await
+                .first()
+                .expect("the row")
+                .get_r_by_name("created_at")
+                .expect("created_at");
+            millis
+        }
+    };
+    let notes = || {
+        let rows = rows_of(format!(
+            "SELECT notes FROM {catalog}.extenddb_migrations WHERE id = 14"
+        ));
+        async move {
+            let notes: Option<String> = rows
+                .await
+                .first()
+                .expect("migration 14's row")
+                .get_by_name("notes")
+                .expect("notes");
+            notes.unwrap_or_default()
+        }
+    };
+    // Each principal's creation time as the store reads it, one line each,
+    // once it is checked to give the aws:userid the earlier release derived
+    // from the whole second.
+    let read_back = || {
+        let store = &store;
+        async move {
+            let mut text = String::new();
+            for (kind, name, millis) in principals {
+                let earlier = time::OffsetDateTime::from_unix_timestamp(millis / 1000)
+                    .expect("a time")
+                    .format(&Rfc3339)
+                    .expect("RFC 3339");
+                let (read, id): (_, fn(&str, &str, &str) -> String) = if kind == "user" {
+                    (
+                        store.fetch_user_created_at(ACCOUNT, name).await,
+                        user_unique_id,
+                    )
+                } else {
+                    (
+                        store.fetch_role_created_at(ACCOUNT, name).await,
+                        role_unique_id,
+                    )
+                };
+                let read = read.expect("read").expect("a creation time");
+                assert_eq!(
+                    id(ACCOUNT, name, &read),
+                    id(ACCOUNT, name, &earlier),
+                    "{kind} {name}: read {read}, an earlier release read {earlier}"
+                );
+                text.push_str(&format!("{kind}\t{name}\t{millis}\t{read}\n"));
+            }
+            text
+        }
+    };
+    // Delete migration 14's ledger row, so that the next run applies it again.
+    let forget = || {
+        let (session, catalog, prefix) = (&session, &catalog, &prefix);
+        async move {
+            let lock =
+                MigrationLock::acquire(session.clone(), catalog, LeaseTimes::DEFAULT, TIMEOUT)
+                    .await
+                    .expect("take the lock");
+            let forgot = {
+                let migrations = CassandraMigrations::locked_catalog_only(&lock, prefix);
+                Runner::new(&migrations, "test")
+                    .with_released_through(0)
+                    .forget(MigrationId::PrincipalCreationSeconds.number())
+                    .await
+            };
+            lock.release().await;
+            forgot.expect("forget migration 14");
+        }
+    };
+
+    store_as_earlier_release().await;
+    let (done, _) =
+        run_stopped_after(&session, &prefix, usize::MAX, true, MigrationId::LATEST).await;
+    done.expect("migration 14");
+    let read = read_back().await;
+    let text = format!(
+        "-- kind, name, created_at stored by an earlier release, created_at read after \
+         migration 14\n{read}-- notes\n{}\n",
+        notes().await
+    );
+    let path = format!(
+        "{}/tests/fixtures/golden/0014_principal_creation_seconds.txt",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    if std::env::var("EXTENDDB_BLESS_EXPECTED").as_deref() == Ok("1") {
+        std::fs::write(&path, &text).expect("write golden");
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_default();
+    assert_eq!(
+        expected, text,
+        "differs from {path}; regenerate with EXTENDDB_BLESS_EXPECTED=1"
+    );
+
+    // The budget covers the check before the body and the user's write, so
+    // the run stops before the role's.
+    forget().await;
+    store_as_earlier_release().await;
+    let (first, _) = run_stopped_after(&session, &prefix, 2, true, MigrationId::LATEST).await;
+    first.expect_err("the run is stopped");
+    assert_eq!(stored("user", "with-millis").await, 1_765_316_646_000);
+    assert_eq!(stored("role", "with-millis").await, 1_765_316_646_999);
+    let (rerun, _) =
+        run_stopped_after(&session, &prefix, usize::MAX, true, MigrationId::LATEST).await;
+    rerun.expect("the run after the stopped one");
+    assert_eq!(read_back().await, read);
+
+    forget().await;
+    let (again, _) =
+        run_stopped_after(&session, &prefix, usize::MAX, true, MigrationId::LATEST).await;
+    again.expect("a run over the migrated times");
+    assert_eq!(notes().await, "", "a run over the migrated times writes");
+    assert_eq!(read_back().await, read);
 }
 
 /// Migration 2's ledger row names every policy it rewrote, so on a catalog
