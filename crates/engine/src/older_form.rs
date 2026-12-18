@@ -27,6 +27,10 @@ use serde_json::{Map, Value};
 
 use crate::request_limits::Found;
 
+mod expressions;
+
+pub use expressions::check_older_form_expressions;
+
 /// A member that the older form checks, or the members of the entries of a
 /// map member.
 #[derive(Clone, Copy)]

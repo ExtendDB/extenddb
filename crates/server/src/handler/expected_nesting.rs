@@ -3,9 +3,11 @@
 //! The older form in which the service reads a `PutItem`, `UpdateItem` or
 //! `DeleteItem` whose members that the operation reads are 128 JSON levels
 //! deep or more ([`older_form`]): its member checks
-//! (`extenddb_engine::check_older_form_members`), and the nesting text of an
-//! `Expected` value and the texts of an `AttributeValueList` beside a `Value`
-//! or with no `ComparisonOperator`, without `1 validation error detected: `.
+//! (`extenddb_engine::check_older_form_members`), its parameter checks
+//! (`extenddb_engine::check_older_form_expressions`), and the nesting text,
+//! the empty attribute name text and the texts of an `AttributeValueList`
+//! beside a `Value` or with no `ComparisonOperator`, without
+//! `1 validation error detected: `.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::params::NESTING_MESSAGE;
@@ -26,24 +28,6 @@ pub(super) fn older_form(operation: &str, depth: usize, input: &Value) -> bool {
     depth >= 128
         && matches!(operation, "PutItem" | "UpdateItem" | "DeleteItem")
         && read_levels(operation, input) >= 128
-}
-
-/// Whether the texts of [`bare_nesting_text`] go without
-/// `1 validation error detected: `: a request in the [`older_form`] (`older`)
-/// that does not carry both `ExpressionAttributeValues` and an `Expected`.
-/// Beside both the service answers an `Expected` value with its usage text.
-/// A value nested past the limit in `ExpressionAttributeValues` has a text
-/// that names its key, which is not built yet (#1858). An item, key or
-/// `AttributeUpdates` value goes bare with or without those values (measured
-/// 2026-12-18, us-east-1: a `PutItem` item of 63 maps beside a condition and
-/// its values, and a `Key` of 63 maps beside an update expression and its
-/// values).
-pub(super) fn expected_nesting_is_bare(older: bool, input: &Value) -> bool {
-    older
-        && (input
-            .get("ExpressionAttributeValues")
-            .is_none_or(Value::is_null)
-            || input.get("Expected").is_none_or(Value::is_null))
 }
 
 /// The JSON levels of `input` counted over the members that the operation
@@ -92,19 +76,24 @@ fn read_levels(operation: &str, input: &Value) -> usize {
         .max(levels(input.get("ExpressionAttributeValues")))
 }
 
-/// `err` without `1 validation error detected: ` when it is the nesting text
-/// or the text of an `AttributeValueList` beside a `Value` or with no
+/// `err` without `1 validation error detected: ` when it is the nesting text,
+/// the empty attribute name text, or the text of an `AttributeValueList`
+/// beside a `Value` or with no
 /// `ComparisonOperator`, and unchanged otherwise. The service sends both
 /// `AttributeValueList` texts alone for a list of 62 nested maps, 129 levels,
 /// also beside `Exists` or a `ComparisonOperator`, and with the prefix for one
 /// of 61 maps, 127 levels (measured 2026-12-16, us-east-1).
 pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
+    // A `DeleteItem` key `{"": <63 maps>}` answers this text alone (measured
+    // 2026-12-18, us-east-1, each request twice).
+    const EMPTY_NAME: &str = "Empty attribute name";
     match err {
         DynamoDbError::ValidationException(message) => {
             let bare = message
                 .strip_prefix("1 validation error detected: ")
                 .filter(|text| {
                     *text == NESTING_MESSAGE
+                        || *text == EMPTY_NAME
                         || text.starts_with(VALUE_AND_LIST)
                         || text.starts_with(LIST_WITHOUT_OPERATOR)
                 })
@@ -117,7 +106,7 @@ pub(super) fn bare_nesting_text(err: DynamoDbError) -> DynamoDbError {
 
 #[cfg(test)]
 mod tests {
-    use super::{bare_nesting_text, expected_nesting_is_bare, older_form};
+    use super::{bare_nesting_text, older_form};
     use crate::request_parse::nesting_depth;
     use extenddb_core::error::DynamoDbError;
     use extenddb_core::partiql::params::NESTING_MESSAGE;
@@ -179,12 +168,13 @@ mod tests {
                 json!({"Expected": deep, "AttributeUpdates": {"c": {"Value": maps(63, &leaf)}}}),
                 [false, true, false],
             ),
-            // The `ExpressionAttributeValues` exclusion: the service answers
-            // this body with its usage text, not the nesting text (#1858).
+            // The older form's parameter checks answer this body with the
+            // usage text before any nesting text
+            // (`extenddb_engine::check_older_form_expressions`).
             (
                 "values-beside-value-maps-62",
                 json!({"Expected": {"a": {"Value": maps(62, &leaf)}}, "ExpressionAttributeValues": {}}),
-                [false; 3],
+                [true; 3],
             ),
         ];
         for (name, body, bare) in rows {
@@ -193,24 +183,16 @@ mod tests {
                 .into_iter()
                 .zip(bare)
             {
-                assert_eq!(
-                    expected_nesting_is_bare(older_form(op, depth, &body), &body),
-                    bare,
-                    "{name} {op}"
-                );
+                assert_eq!(older_form(op, depth, &body), bare, "{name} {op}");
             }
-            assert!(
-                !expected_nesting_is_bare(older_form("TransactWriteItems", depth, &body), &body),
-                "{name}"
-            );
+            assert!(!older_form("TransactWriteItems", depth, &body), "{name}");
         }
     }
 
     #[test]
     fn the_older_form_counts_the_expression_attribute_values() {
         // Each body, and whether `PutItem`, `UpdateItem` and `DeleteItem` read
-        // it in the older form (measured 2026-12-17, us-east-1). Without an
-        // `Expected` the nesting text goes bare in that form.
+        // it in the older form (measured 2026-12-17, us-east-1).
         let leaf = json!({"S": "leaf"});
         let set = json!({"SS": ["x"]});
         let rows = [
@@ -218,51 +200,24 @@ mod tests {
                 "values-maps-62",
                 json!({"ExpressionAttributeValues": {":v": maps(62, &leaf)}}),
                 false,
-                false,
             ),
             (
                 "values-maps-62-around-set",
                 json!({"ExpressionAttributeValues": {":v": maps(62, &set)}}),
-                true,
                 true,
             ),
             (
                 "value-maps-62-beside-values",
                 json!({"Expected": {"a": {"Value": maps(62, &leaf)}}, "ExpressionAttributeValues": {":v": leaf}}),
                 true,
-                false,
             ),
         ];
-        for (name, body, older, bare) in rows {
+        for (name, body, older) in rows {
             let depth = nesting_depth(body.to_string().as_bytes());
             for op in ["PutItem", "UpdateItem", "DeleteItem"] {
                 assert_eq!(older_form(op, depth, &body), older, "{name} {op}");
-                assert_eq!(
-                    expected_nesting_is_bare(older_form(op, depth, &body), &body),
-                    bare,
-                    "{name} {op}"
-                );
             }
             assert!(!older_form("TransactWriteItems", depth, &body), "{name}");
-        }
-    }
-
-    #[test]
-    fn an_item_or_key_goes_bare_beside_a_condition_and_its_values() {
-        // A `PutItem` item of 63 maps beside a condition and its values, and
-        // a `Key` of 63 maps beside an update expression and its values,
-        // answer the nesting text with no prefix (measured 2026-12-18,
-        // us-east-1). `Expected` beside values keeps the usage text.
-        let leaf = json!({"S": "leaf"});
-        let values = json!({":s": {"S": "s"}});
-        let put = json!({"Item": {"d": maps(63, &leaf)}, "ExpressionAttributeValues": values});
-        let update = json!({"Key": {"pk": maps(63, &leaf)}, "ExpressionAttributeValues": values});
-        for (op, body) in [("PutItem", put), ("UpdateItem", update)] {
-            let depth = nesting_depth(body.to_string().as_bytes());
-            assert!(
-                expected_nesting_is_bare(older_form(op, depth, &body), &body),
-                "{op}"
-            );
         }
     }
 
@@ -274,6 +229,7 @@ mod tests {
         };
         for bare in [
             NESTING_MESSAGE,
+            "Empty attribute name",
             "One or more parameter values were invalid: AttributeValueList can only be used with a ComparisonOperator for Attribute: a",
             "One or more parameter values were invalid: Value and AttributeValueList cannot be used together for Attribute: a",
         ] {

@@ -79,9 +79,10 @@ pub(crate) async fn handle_update_item_with(
     let input: UpdateItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
-    // A number the service cannot read in the key comes next, ahead of the
-    // parameter and expression checks, the table lookup and the key schema
-    // checks (measured 2026-10-27).
+    // A number the service cannot read in the key comes next, then an empty
+    // attribute name and a value nested past the limit in the key, ahead of
+    // the parameter and expression checks, the table lookup and the key
+    // schema checks (measured 2026-10-27 and 2026-12-18).
     extenddb_core::validation::number::operations::update_item_key(&input)?;
 
     // An attribute name over the size limit is input validation: it is
@@ -98,8 +99,8 @@ pub(crate) async fn handle_update_item_with(
     }
 
     // Validate Update/Condition expressions (and AttributeUpdates
-    // desugaring) before the existence check; key, item-content nesting, and
-    // the no-key-update checks stay after (post-existence on Amazon DynamoDB).
+    // desugaring) before the existence check; item-content nesting and the
+    // no-key-update checks stay after (post-existence on Amazon DynamoDB).
 
     let has_update_expr = input
         .update_expression
@@ -123,40 +124,6 @@ pub(crate) async fn handle_update_item_with(
     // A legacy Expected value's number is read ahead of the condition
     // (measured 2026-11-11).
     extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
-
-    // Desugar legacy AttributeUpdates into UpdateExpression if present.
-    let (effective_update_expr, extra_expr_values, extra_expr_names) =
-        if let Some(attr_updates) = &input.attribute_updates {
-            crate::attribute_updates::validate_action_value_types(attr_updates)?;
-            desugar_attribute_updates(attr_updates)?
-        } else {
-            (
-                input.update_expression.clone(),
-                HashMap::new(),
-                HashMap::new(),
-            )
-        };
-
-    // Merge extra expression values from desugaring with any existing ones.
-    let effective_expr_values = if extra_expr_values.is_empty() {
-        input.expression_attribute_values.clone()
-    } else {
-        let mut merged = input
-            .expression_attribute_values
-            .clone()
-            .unwrap_or_default();
-        merged.extend(extra_expr_values);
-        Some(merged)
-    };
-
-    // Merge extra expression attribute names from desugaring with any existing ones.
-    let effective_expr_names = if extra_expr_names.is_empty() {
-        input.expression_attribute_names.clone()
-    } else {
-        let mut merged = input.expression_attribute_names.clone().unwrap_or_default();
-        merged.extend(extra_expr_names);
-        Some(merged)
-    };
 
     // A value of 33 wrappers or more, then the numbers of
     // ExpressionAttributeValues, nested ones included, come ahead of an empty
@@ -192,6 +159,47 @@ pub(crate) async fn handle_update_item_with(
         &[],
     )
     .map_err(single_item_write_prefix)?;
+
+    // Desugar legacy AttributeUpdates into UpdateExpression if present. An
+    // AttributeUpdates value of 33 wrappers or more comes after the usage
+    // checks and an Action outside its value set, and ahead of the action's
+    // type check; one of 32 comes after that check. Both come ahead of the
+    // table lookup (measured 2026-12-18).
+    let (effective_update_expr, extra_expr_values, extra_expr_names) =
+        if let Some(attr_updates) = &input.attribute_updates {
+            let desugared = desugar_attribute_updates(attr_updates)?;
+            extenddb_core::validation::number::operations::attribute_updates_wrappers(&input)?;
+            crate::attribute_updates::validate_action_value_types(attr_updates)?;
+            extenddb_core::validation::number::operations::attribute_updates_nesting(&input)?;
+            desugared
+        } else {
+            (
+                input.update_expression.clone(),
+                HashMap::new(),
+                HashMap::new(),
+            )
+        };
+
+    // Merge extra expression values from desugaring with any existing ones.
+    let effective_expr_values = if extra_expr_values.is_empty() {
+        input.expression_attribute_values.clone()
+    } else {
+        let mut merged = input
+            .expression_attribute_values
+            .clone()
+            .unwrap_or_default();
+        merged.extend(extra_expr_values);
+        Some(merged)
+    };
+
+    // Merge extra expression attribute names from desugaring with any existing ones.
+    let effective_expr_names = if extra_expr_names.is_empty() {
+        input.expression_attribute_names.clone()
+    } else {
+        let mut merged = input.expression_attribute_names.clone().unwrap_or_default();
+        merged.extend(extra_expr_names);
+        Some(merged)
+    };
 
     // ConditionalOperator requires an Expected with two or more conditions.
     extenddb_core::validation::validate_conditional_operator_usage(

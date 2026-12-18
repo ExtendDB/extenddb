@@ -1788,6 +1788,8 @@ pub fn validate_update_item(
     validate_key_sizes(&input.key, key_schema, limits)?;
 
     if let Some(updates) = &input.attribute_updates {
+        // `number::operations::attribute_updates_nesting` refuses these ahead
+        // of the table lookup on the server path, so this cannot fail there.
         validate_attribute_values_nesting_depth(updates.values().filter_map(|u| u.value.as_ref()))?;
         // Legacy AttributeUpdates values carry the bare numeric-value message,
         // matching real DynamoDB (no ExpressionAttributeValues wrapper).

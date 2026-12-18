@@ -714,37 +714,6 @@ fn the_put_item_item_reports_a_malformed_number_before_a_value_nested_too_deep()
 }
 
 #[test]
-fn the_single_item_writes_prefix_the_nesting_of_an_item_key_and_legacy_update() {
-    // Measured 2026-12-18, us-east-1, each request twice: 31 maps are stored,
-    // 32 or more are refused with the prefix, for a PutItem item, a DeleteItem
-    // or UpdateItem key, and an AttributeUpdates value.
-    let prefixed = format!("1 validation error detected: {NESTING}");
-    let put_item =
-        |levels| put(json!({"TableName": "t", "Item": {"pk": {"S": "a"}, "x": deep(levels)}}));
-    put_item_item(&put_item(31)).unwrap();
-    assert_eq!(refused(put_item_item(&put_item(32))), prefixed);
-
-    let delete_key = |levels| delete(json!({"TableName": "t", "Key": {"pk": deep(levels)}}));
-    delete_item_key(&delete_key(31)).unwrap();
-    assert_eq!(refused(delete_item_key(&delete_key(32))), prefixed);
-
-    let update = |body: Value| -> UpdateItemInput { serde_json::from_value(body).unwrap() };
-    let update_key = |levels| update(json!({"TableName": "t", "Key": {"pk": deep(levels)}}));
-    update_item_key(&update_key(31)).unwrap();
-    assert_eq!(refused(update_item_key(&update_key(32))), prefixed);
-
-    let legacy = |levels| {
-        update(json!({
-            "TableName": "t",
-            "Key": {"pk": {"S": "a"}},
-            "AttributeUpdates": {"x": {"Action": "PUT", "Value": deep(levels)}},
-        }))
-    };
-    update_item_values(&legacy(31)).unwrap();
-    assert_eq!(refused(update_item_values(&legacy(32))), prefixed);
-}
-
-#[test]
 fn put_item_checks_its_item_without_expression_attribute_values() {
     // The item is checked whether or not the request carries values: measured
     // 2026-10-27, PutItem to a table that does not exist answers the item's
@@ -890,3 +859,5 @@ fn import_row_accepts_what_the_service_imports() {
     let zero = json!({"pk": {"S": "a"}, "n": {"N": "0E126"}});
     assert_eq!(import_row(&import_item(&zero)), Ok(()));
 }
+
+mod nesting;

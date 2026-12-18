@@ -15,7 +15,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
-use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare, older_form};
+use self::expected_nesting::{bare_nesting_text, older_form};
 use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -183,8 +183,10 @@ pub(crate) async fn handle_request(
     };
 
     // A PutItem, UpdateItem or DeleteItem that the service reads in its older
-    // form gets the member checks of that form ahead of the table name gate in
-    // `authorize_request` (see `extenddb_engine::check_older_form_members`).
+    // form gets the member checks, then the parameter checks, of that form
+    // ahead of the table name gate in `authorize_request` (see
+    // `extenddb_engine::check_older_form_members` and
+    // `check_older_form_expressions`).
     // A request that `cross_account::find` names another account's table in
     // skips them, so `authorize_request` answers it as main does: with the
     // cross-account refusal when the ARN passes the table name gate. The
@@ -195,6 +197,7 @@ pub(crate) async fn handle_request(
     if older
         && crate::authz_resource::cross_account::find(&operation, &input, &account_id).is_none()
         && let Err(e) = extenddb_engine::check_older_form_members(&operation, &input, &state.limits)
+            .and_then(|()| extenddb_engine::check_older_form_expressions(&operation, &input))
     {
         record_refused_request(&state.metrics, &e, &account_id, &operation);
         return error_response(&e, &request_id);
@@ -439,8 +442,6 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
-    let bare_nesting = expected_nesting_is_bare(older, &input);
-
     // --- Dispatch segment ---
     let dispatch_start = std::time::Instant::now();
     // An index read with key info older than the table runs once more (see
@@ -471,7 +472,10 @@ pub(crate) async fn handle_request(
             Err(e) => Err(e),
         };
     }
-    if bare_nesting {
+    // In the older form the nesting text goes without the prefix. The
+    // parameter checks above answer every body in that form that carries
+    // `ExpressionAttributeValues` beside `Expected` or with no expression.
+    if older {
         dispatch_result = dispatch_result.map_err(bare_nesting_text);
     }
     #[allow(clippy::cast_precision_loss)]

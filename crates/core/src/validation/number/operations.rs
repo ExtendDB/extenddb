@@ -90,14 +90,16 @@ pub fn batch_get_keys(keys: &[Item]) -> Result<(), DynamoDbError> {
         .map_err(bare)
 }
 
-/// Refuse a `DeleteItem` key holding a number the service cannot read.
+/// Refuse a `DeleteItem` key holding a number the service cannot read, then
+/// an empty attribute name, then a value nested past the item limit
+/// ([`key_names_then_nesting`]).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn delete_item_key(input: &DeleteItemInput) -> Result<(), DynamoDbError> {
     item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)?;
-    item_nesting(&input.key)
+    key_names_then_nesting(&input.key)
 }
 
 /// Refuse `DeleteItem` `ExpressionAttributeValues` holding a value of 33
@@ -111,14 +113,16 @@ pub fn delete_item_values(input: &DeleteItemInput) -> Result<(), DynamoDbError> 
     values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
-/// Refuse an `UpdateItem` key holding a number the service cannot read.
+/// Refuse an `UpdateItem` key holding a number the service cannot read, then
+/// an empty attribute name, then a value nested past the item limit
+/// ([`key_names_then_nesting`]).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn update_item_key(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
     item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)?;
-    item_nesting(&input.key)
+    key_names_then_nesting(&input.key)
 }
 
 /// Refuse `PutItem` `ExpressionAttributeValues` holding a value of 33
@@ -243,12 +247,6 @@ pub fn put_item_item(input: &PutItemInput) -> Result<(), DynamoDbError> {
     item_nesting(&input.item)
 }
 
-/// The nesting refusal of an item or key, with the prefix `PutItem`,
-/// `UpdateItem` and `DeleteItem` use.
-fn item_nesting(item: &Item) -> Result<(), DynamoDbError> {
-    crate::validation::validate_item_nesting_depth(item).map_err(|err| single_write(message(err)))
-}
-
 /// Refuse a `TransactGetItems` key holding a number the service cannot read,
 /// with no prefix. An empty `N` answers with the colon (measured
 /// 2026-11-11).
@@ -342,16 +340,7 @@ pub fn transact_write_item(item: &TransactWriteItem) -> Result<(), DynamoDbError
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn update_item_values(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
-    values_nesting_then_numbers(input.expression_attribute_values.as_ref())
-        .map_err(single_write)?;
-    // A legacy `AttributeUpdates` value nested as deep as an item may not is
-    // refused here, ahead of the table lookup (measured 2026-12-18).
-    single_write_values_nesting(
-        input
-            .attribute_updates
-            .iter()
-            .flat_map(|updates| updates.values().filter_map(|u| u.value.as_ref())),
-    )
+    values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
 /// Why `ImportTable` refuses a row holding a number the service cannot read.
@@ -602,6 +591,11 @@ fn bare(message: String) -> DynamoDbError {
 pub fn single_write(message: String) -> DynamoDbError {
     DynamoDbError::ValidationException(format!("{SINGLE_WRITE_PREFIX}{message}"))
 }
+
+mod nesting;
+
+pub use nesting::{attribute_updates_nesting, attribute_updates_wrappers};
+use nesting::{item_nesting, key_names_then_nesting};
 
 #[cfg(test)]
 mod tests;
