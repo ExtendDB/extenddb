@@ -13,7 +13,7 @@
 
 use cdrs_tokio::types::value::Value;
 use extenddb_core::types::{AttributeValue, Item};
-use extenddb_storage::DataEngine;
+use extenddb_storage::{DataEngine, ReadOptions};
 use extenddb_storage_cassandra::CassandraEngine;
 use futures::StreamExt;
 use std::collections::BTreeSet;
@@ -134,7 +134,15 @@ async fn test_scan_of_a_table_with_no_item_left() {
         .await;
     for limit in [None, Some(1), Some(7)] {
         let (items, last_key) = engine
-            .scan(&table.key_info, limit, None, None, None, None)
+            .scan(
+                &table.key_info,
+                limit,
+                None,
+                None,
+                None,
+                None,
+                ReadOptions::default(),
+            )
             .await
             .expect("scan");
         assert!(items.is_empty(), "limit {limit:?}: {:?}", ids(&items));
@@ -255,7 +263,15 @@ async fn test_scan_of_a_table_emptied_past_the_tombstone_threshold() {
     emptied_partitions(&engine, &table, 101_000).await;
     for limit in [Some(1000), Some(128)] {
         let (items, last_key) = engine
-            .scan(&table.key_info, limit, None, None, None, None)
+            .scan(
+                &table.key_info,
+                limit,
+                None,
+                None,
+                None,
+                None,
+                ReadOptions::default(),
+            )
             .await
             .expect("scan of an emptied table");
         assert!(items.is_empty(), "limit {limit:?}");

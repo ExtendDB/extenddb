@@ -11,8 +11,10 @@
 //! the service on 2026-10-14; each rule names the request that pinned it.
 //!
 //! Update expression, per node:
-//! - a document path: its elements in written order, every `#name` element
-//!   is defined and every list index is at most 2147483647 (measured
+//! - a document path: its elements in written order, each a bare reserved
+//!   word first (when `enforce_reserved_keywords` is on), then its `#name`
+//!   defined, and every list index is at most 2147483647 (`SET out.#u = :n`
+//!   reports `out`, `SET #u.out = :n` reports `#u`; measured
 //!   2026-12-13: `SET #n[2147483648] = :v` reports `#n`, `SET
 //!   l[2147483648].#n = :v` reports the index, and `SET a = :w,
 //!   l[2147483648] = :v` reports `:w`);
@@ -38,17 +40,34 @@
 //! - operands of a comparison, `BETWEEN`, or `IN` are walked first; a
 //!   function in operand position must be `size`, and `size` in condition
 //!   position is refused (`attribute_exists(pk) = :v`, `size(pk)`);
+//! - an `IN`: after its operands, at most 100 of them, counted as written
+//!   (measured 2026-12-15: 101 operands are refused with the count, after an
+//!   undefined name before the list and an undefined value in it, and before
+//!   an undefined name after it);
 //! - a function call: after its operands, the name must be one of the six
 //!   condition functions as written (`ATTRIBUTE_EXISTS(pk)` is refused),
 //!   `if_not_exists` and `list_append` are refused by name, the operand count
 //!   is fixed per function, `attribute_exists` and `attribute_not_exists`
 //!   take a document path (`attribute_type(:v, :t)` is accepted), a `:value`
 //!   operand of `begins_with` is a string or binary and a `size` call operand
-//!   is refused as a number, the first operand checked first, and the second
+//!   is refused as a number, the first operand checked first, the second
 //!   operand of `attribute_type` is a `:value` string naming a type (a `size`
-//!   call is refused as a number, a document path with the list of every type);
+//!   call is refused as a number, a document path with the list of every
+//!   type), and a `:value` operand of `size` is not a number, a BOOL or a
+//!   NULL, and a `size` call operand is refused as a number (measured
+//!   2026-12-18: `size(:v) < :l` names `size`);
 //! - a comparison or `BETWEEN` with an ordering operator: a placeholder
-//!   operand is a string, number, or binary.
+//!   operand is a string, number, or binary;
+//! - a `BETWEEN` with two value bounds, after the operand types: the bounds
+//!   are of one type and the lower bound is not above the upper bound
+//!   (measured 2026-12-14: `score BETWEEN :hi AND :lo AND a = a` reports the
+//!   bounds).
+//!
+//! A comparison, `BETWEEN` or `IN` after the operand types, and
+//! `begins_with`, `contains` or `attribute_type` after the operand count,
+//! refuse a first operand that is a document path repeated among the other
+//! operands once each `#name` is resolved (`a = a`, `#one = #two`, measured
+//! 2026-12-12).
 
 use super::kind::ExpressionKind;
 use crate::error::DynamoDbError;
@@ -124,9 +143,12 @@ mod condition_rules;
 mod errors;
 mod refs;
 #[cfg(test)]
+mod reserved_tests;
+#[cfg(test)]
 mod tests;
 mod update_rules;
 
+pub(crate) use condition_rules::check_call_operands;
 pub use condition_rules::validate_condition_semantics;
 pub(crate) use refs::check_path_refs;
 pub use update_rules::validate_update_semantics;

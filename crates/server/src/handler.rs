@@ -15,7 +15,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_engine::OperationContext;
 use serde_json::Value;
 
-use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare};
+use self::expected_nesting::{bare_nesting_text, expected_nesting_is_bare, older_form};
 use crate::AppState;
 use crate::request_helpers::{
     authorize_request, extract_operation, extract_table_name, metric_table_name,
@@ -129,6 +129,17 @@ pub(crate) async fn handle_request(
         return error_response(&e, &request_id);
     }
 
+    // A request signed in the Authorization header that also carries the
+    // X-Amz-Algorithm query parameter is refused here, after the checks above
+    // and before the header is verified (measured 2026-12-12, see
+    // extenddb_auth::sigv4::presigned_query).
+    if let Err(e) = extenddb_auth::sigv4::presigned_query::refuse_header_with_presigned_query(
+        uri.query(),
+        &headers,
+    ) {
+        return error_response(&e, &request_id);
+    }
+
     // --- Auth segment ---
     let auth_start = std::time::Instant::now();
     let identity = match state.auth.authenticate(&headers, &body).await {
@@ -171,6 +182,24 @@ pub(crate) async fn handle_request(
         }
     };
 
+    // A PutItem, UpdateItem or DeleteItem that the service reads in its older
+    // form gets the member checks of that form ahead of the table name gate in
+    // `authorize_request` (see `extenddb_engine::check_older_form_members`).
+    // A request that `cross_account::find` names another account's table in
+    // skips them, so `authorize_request` answers it as main does: with the
+    // cross-account refusal when the ARN passes the table name gate. The
+    // service refuses such an ARN with `AccessDeniedException` ahead of the
+    // member faults (measured 2026-12-17, us-east-1, PutItem at 204 JSON
+    // levels with a `ReturnValues` fault).
+    let older = older_form(&operation, depth, &input);
+    if older
+        && crate::authz_resource::cross_account::find(&operation, &input, &account_id).is_none()
+        && let Err(e) = extenddb_engine::check_older_form_members(&operation, &input, &state.limits)
+    {
+        record_refused_request(&state.metrics, &e, &account_id, &operation);
+        return error_response(&e, &request_id);
+    }
+
     // A SearchVectors request is checked before it is authorized, as far as
     // the checks need no table: the body, IndexName, SearchVector, TopK, the
     // expression maps, the projection and the search condition. They run once
@@ -178,7 +207,9 @@ pub(crate) async fn handle_request(
     // that lacks a required member, which the service names before it refuses
     // a name. Otherwise a table name outside its pattern answers first, from
     // `authorize_request`, and no length check applies to the table name here
-    // (#1462). The checked request goes to the engine at dispatch, so the
+    // (#1462). An `IndexName` of fewer than 3 or more than 255 characters
+    // answers ahead of that pattern check, as the gate passes it on to these
+    // checks. The checked request goes to the engine at dispatch, so the
     // checks run once. A failure is recorded in the request metrics as an
     // engine error is: the error, the request count and the latency segments,
     // the checks' time as the dispatch segment.
@@ -408,7 +439,7 @@ pub(crate) async fn handle_request(
     #[allow(clippy::cast_precision_loss)]
     let throttle_us = throttle_start.elapsed().as_micros() as f64;
 
-    let bare_nesting = expected_nesting_is_bare(&operation, depth, &input);
+    let bare_nesting = expected_nesting_is_bare(older, &input);
 
     // --- Dispatch segment ---
     let dispatch_start = std::time::Instant::now();
@@ -474,7 +505,7 @@ pub(crate) async fn handle_request(
     let response_start = std::time::Instant::now();
     let mut succeeded = false;
     let response = match dispatch_result {
-        Ok(result) => {
+        Ok(mut result) => {
             update_throttle_buckets(
                 &state.throttle,
                 &operation,
@@ -535,6 +566,7 @@ pub(crate) async fn handle_request(
             }
 
             succeeded = true;
+            extenddb_core::types::order_answer(&operation, &mut result.body);
             success_response(&result.body, &request_id)
         }
         Err(e) => {
@@ -545,7 +577,7 @@ pub(crate) async fn handle_request(
                 metric_table.as_deref(),
                 &operation,
             );
-            error_response(&e, &request_id)
+            extenddb_core::types::in_answer_order(&operation, || error_response(&e, &request_id))
         }
     };
     #[allow(clippy::cast_precision_loss)]

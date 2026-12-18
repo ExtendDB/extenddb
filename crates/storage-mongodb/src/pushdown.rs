@@ -129,10 +129,11 @@ fn unsafe_attribute_reason(expr: &Expr, maps: &ExpressionMaps) -> Option<&'stati
 
 fn walk(expr: &Expr, maps: &ExpressionMaps) -> Pushable {
     match expr {
-        // The compiler in condition.rs reads the first operand of every
-        // function as a document path.
+        // The compiler reads the first operand of a function as a document
+        // path. A PartiQL statement can give a condition function there,
+        // which the evaluator reads as a BOOL (#2131).
         Expr::Function { args, .. } if !matches!(args.first(), Some(Expr::Path(_))) => {
-            Pushable::No("function operand is not a document path")
+            Pushable::No("first operand not a document path")
         }
         Expr::Function { name, args } => match name.to_lowercase().as_str() {
             "attribute_exists" | "attribute_not_exists" => {
@@ -364,6 +365,31 @@ mod tests {
             args: vec![path("a")],
         };
         assert_eq!(is_pushable(&expr, &maps_with(&[])), Pushable::Yes);
+    }
+
+    #[test]
+    fn a_call_as_the_first_operand_is_not_pushable() {
+        let maps = maps_with(&[
+            (":t", AttributeValue::S("BOOL".into())),
+            (":s", AttributeValue::S("x".into())),
+        ]);
+        for (name, value) in [("attribute_type", ":t"), ("contains", ":s")] {
+            let expr = Expr::Function {
+                name: name.into(),
+                args: vec![
+                    Expr::Function {
+                        name: "attribute_exists".into(),
+                        args: vec![path("a")],
+                    },
+                    Expr::Placeholder(value.into()),
+                ],
+            };
+            assert_eq!(
+                is_pushable(&expr, &maps),
+                Pushable::No("first operand not a document path"),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -688,7 +714,7 @@ mod tests {
             let expr = parse_condition(&tokenize(condition).unwrap()).unwrap();
             assert_eq!(
                 is_pushable(&expr, &maps),
-                Pushable::No("function operand is not a document path"),
+                Pushable::No("first operand not a document path"),
                 "{condition}"
             );
         }
