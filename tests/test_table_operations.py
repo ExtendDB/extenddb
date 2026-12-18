@@ -884,6 +884,65 @@ GSI_DELETE_ROWS = {
 # Measured with the rows above.
 GSI_DELETING_MEMBERS = ("IndexArn", "IndexName", "IndexSizeBytes", "ItemCount")
 
+_ZERO_UNITS = {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}
+# Each row: the members of a table keyed on pk and sk (on demand unless the
+# row sets PROVISIONED), and the ProvisionedThroughput of each of its GSIs, by
+# name, in the CreateTable answer and in DescribeTable. Measured in us-east-1
+# on 18 Dec 2026, each shape twice: 0 and 0 on each GSI of an on-demand table,
+# also beside an OnDemandThroughput, and the request's units on a
+# provisioned one.
+GSI_THROUGHPUT_ROWS = {
+    "one-keys-only-gsi": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [_GSI1]},
+        {"gsi1": _ZERO_UNITS},
+    ),
+    "all-and-include-gsis": (
+        {"AttributeDefinitions": _defined(("g", "S"), ("h", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [
+             _index("gsiAll", ("g", "HASH"), projection={"ProjectionType": "ALL"}),
+             _index("gsiInclude", ("h", "HASH"), ("sk", "RANGE"),
+                    projection={"ProjectionType": "INCLUDE", "NonKeyAttributes": ["extra"]}),
+         ]},
+        {"gsiAll": _ZERO_UNITS, "gsiInclude": _ZERO_UNITS},
+    ),
+    "a-gsi-with-on-demand-throughput": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [dict(
+             _GSI1, OnDemandThroughput={"MaxReadRequestUnits": 5, "MaxWriteRequestUnits": 6})]},
+        {"gsi1": _ZERO_UNITS},
+    ),
+    "a-gsi-of-a-provisioned-table": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "BillingMode": "PROVISIONED", "ProvisionedThroughput": _ONE_AND_ONE,
+         "GlobalSecondaryIndexes": [dict(
+             _GSI1, ProvisionedThroughput={"ReadCapacityUnits": 2, "WriteCapacityUnits": 1})]},
+        {"gsi1": {**_ZERO_UNITS, "ReadCapacityUnits": 2, "WriteCapacityUnits": 1}},
+    ),
+}
+
+
+class TestCreateTableGsiThroughput:
+    """The ProvisionedThroughput of each GSI of a new table."""
+
+    @pytest.mark.parametrize("row", sorted(GSI_THROUGHPUT_ROWS))
+    def test_each_gsi_lists_its_throughput(
+        self, row, create_and_cleanup_table, dynamodb_client, unique_table_name
+    ):
+        """The CreateTable answer and DescribeTable list ProvisionedThroughput
+        on each GSI, by name: the service may list the GSIs of DescribeTable in
+        another order than the request."""
+        members, expected = GSI_THROUGHPUT_ROWS[row]
+        created = create_and_cleanup_table(unique_table_name, **members)["TableDescription"]
+        described = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+        for answer, desc in (("CreateTable", created), ("DescribeTable", described)):
+            listed = {g["IndexName"]: g.get("ProvisionedThroughput") for g in desc["GlobalSecondaryIndexes"]}
+            assert listed == expected, answer
+
 
 class TestUpdateTableGsiDeletion:
     """UpdateTable GSI deletion: the answer, and the refusal of a missing index."""
