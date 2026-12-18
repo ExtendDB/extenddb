@@ -188,12 +188,15 @@ def put_setting(key: str, value: str) -> None:
     assert resp.status_code == 200, f"PUT {url}: {resp.status_code} {resp.text}"
 
 
-def get_setting(key: str) -> str:
-    """Read the ExtendDB setting ``key`` through the management API."""
+def get_setting(key: str) -> str | None:
+    """Read the ExtendDB setting ``key`` through the management API, ``None``
+    when it was never written (404 ``Setting not found``)."""
     api = _settings_api(key)
     assert api is not None, f"setting {key} needs EXTENDDB_ADMIN_PASSWORD"
     url, auth = api
     resp = requests.get(url, auth=auth, timeout=30, verify=False)
+    if resp.status_code == 404 and resp.text == "Setting not found":
+        return None
     assert resp.status_code == 200, f"GET {url}: {resp.status_code} {resp.text}"
     return resp.json()["value"]
 

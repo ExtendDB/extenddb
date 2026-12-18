@@ -348,6 +348,10 @@ GSI_QUERY = {
 ON_DEMAND_WARM = {"ReadUnitsPerSecond": 12000, "WriteUnitsPerSecond": 4000}
 # The CREATING window of a GSI row's table on ExtendDB, in seconds.
 HELD_DELAY_S = "2"
+# The control_plane_delay_seconds an ExtendDB server uses when the setting was
+# never written. The settings API has no delete, so ``creating_held`` writes
+# this value back when it found the setting absent.
+SERVER_DEFAULT_DELAY_S = "0.25"
 GSI_MARKS = [
     pytest.mark.xfail(
         configured_backend() == "cassandra",
@@ -415,7 +419,8 @@ def indexes(table: dict) -> dict:
 def creating_held():
     """On ExtendDB, a CreateTable sent in the block leaves its table CREATING
     for ``HELD_DELAY_S`` seconds. The server reads the setting when it creates
-    the table, so the block sets it back at its end."""
+    the table, so the block sets it back at its end: to the value it read, or
+    to ``SERVER_DEFAULT_DELAY_S`` when the setting was never written."""
     if not ENDPOINT_VAR:
         yield
         return
@@ -425,7 +430,7 @@ def creating_held():
     try:
         yield
     finally:
-        put_setting(key, before)
+        put_setting(key, SERVER_DEFAULT_DELAY_S if before is None else before)
 
 
 @pytest.mark.parametrize("shape", [pytest.param(shape, marks=GSI_MARKS) for shape in GSI_TABLES])
