@@ -43,6 +43,8 @@ mod batch_write_item;
 pub mod capacity_helpers;
 mod create_table;
 mod decimal_digits;
+#[cfg(test)]
+mod deep_condition_tests;
 mod delete_item;
 mod delete_table;
 mod describe_endpoints;
@@ -73,6 +75,8 @@ mod item_authorizer;
 mod legacy_filter;
 mod list_tables;
 mod nested_enums;
+mod older_form;
+pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
@@ -398,6 +402,14 @@ pub(crate) const RETURN_VALUES_BARE_CLAUSE: &str = "Failed to satisfy constraint
 pub(crate) const RETURN_VALUES_MEMBERS: &[&str] =
     &["NONE", "ALL_OLD", "ALL_NEW", "UPDATED_OLD", "UPDATED_NEW"];
 
+/// The full `ReturnValues` enum set, in the order the service lists it in a
+/// fault that names the member.
+pub(crate) const RETURN_VALUES_LISTED: &[&str] =
+    &["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"];
+
+/// The values of `ReturnItemCollectionMetrics`, as the service lists them.
+pub(crate) const COLLECTION_METRICS_VALUES: &[&str] = &["SIZE", "NONE"];
+
 /// Pre-validate enum fields in a JSON body and return a combined error if
 /// multiple are invalid, in the order listed. Whether an operation aggregates
 /// its enum violations or stops at the first is per operation on the service
@@ -457,13 +469,11 @@ pub(crate) fn enum_constraint(valid: &[&str]) -> String {
 pub(crate) fn validate_put_delete_return_values(
     body: &serde_json::Value,
 ) -> Result<(), DynamoDbError> {
-    // Full ReturnValues enum set, in the order real DynamoDB reports it.
-    const ALL: &[&str] = &["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"];
     if let Some(rv) = body.get("ReturnValues").and_then(serde_json::Value::as_str) {
         if rv == "NONE" || rv == "ALL_OLD" {
             return Ok(());
         }
-        if ALL.contains(&rv) {
+        if RETURN_VALUES_LISTED.contains(&rv) {
             return Err(DynamoDbError::ValidationException(
                 "ReturnValues can only be ALL_OLD or NONE".to_owned(),
             ));
@@ -471,7 +481,7 @@ pub(crate) fn validate_put_delete_return_values(
         return Err(DynamoDbError::ValidationException(format!(
             "1 validation error detected: Value '{rv}' at 'returnValues' failed to satisfy \
              constraint: Member must satisfy enum value set: [{}]",
-            ALL.join(", ")
+            RETURN_VALUES_LISTED.join(", ")
         )));
     }
     Ok(())

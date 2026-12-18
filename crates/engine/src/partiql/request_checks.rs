@@ -32,9 +32,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::statement_length_refusal;
 
 use crate::int32_member;
-use crate::request_limits::{
-    AT_LEAST_ONE, MAX_CLIENT_REQUEST_TOKEN, length_constraint, validation_refusal,
-};
+use crate::request_limits::{AT_LEAST_ONE, Found, MAX_CLIENT_REQUEST_TOKEN, length_constraint};
 
 use echo::{Echo, echo_list, write_batch_member, write_transaction_member};
 
@@ -48,16 +46,6 @@ const MAX_TRANSACTION_STATEMENTS: usize = 100;
 
 /// The longest `NextToken`, in code points.
 const MAX_NEXT_TOKEN: usize = 32768;
-
-/// The constraint a member the request does not carry fails.
-const NOT_NULL: &str = "Member must not be null";
-
-/// The values of `ReturnValuesOnConditionCheckFailure`, as the service lists
-/// them.
-const ON_FAILURE_VALUES: &[&str] = &["ALL_OLD", "NONE"];
-
-/// The values of `ReturnConsumedCapacity`, as the service lists them.
-const CONSUMED_CAPACITY_VALUES: &[&str] = &["INDEXES", "TOTAL", "NONE"];
 
 /// The refusal a `BatchExecuteStatement` member gets for a statement that
 /// holds only whitespace (see [`is_blank_statement`]).
@@ -159,26 +147,7 @@ pub(super) fn check_execute_transaction(body: &Value) -> Result<(), DynamoDbErro
     found.into_result()
 }
 
-/// The failed constraints of one request, each worded as the service words
-/// it, in the order the service reports them.
-#[derive(Default)]
-struct Found(Vec<String>);
-
 impl Found {
-    /// A value that fails `constraint`, echoed as it was sent.
-    fn add(&mut self, value: &str, path: &str, constraint: &str) {
-        self.0.push(format!(
-            "Value '{value}' at '{path}' failed to satisfy constraint: {constraint}"
-        ));
-    }
-
-    /// A member the request does not carry.
-    fn null(&mut self, path: &str) {
-        self.0.push(format!(
-            "Value null at '{path}' failed to satisfy constraint: {NOT_NULL}"
-        ));
-    }
-
     /// A token of 1 to `max` code points.
     fn length(&mut self, value: Option<&Value>, path: &str, max: usize) {
         let Some(Value::String(token)) = value else {
@@ -187,40 +156,6 @@ impl Found {
         if let Some(constraint) = length_constraint(token, max) {
             self.add(token, path, &constraint);
         }
-    }
-
-    /// An enum member's value, which must be one of `values`.
-    fn one_of(&mut self, value: Option<&Value>, path: &str, values: &[&str]) {
-        if let Some(Value::String(value)) = value
-            && !values.contains(&value.as_str())
-        {
-            self.add(
-                value,
-                path,
-                &format!(
-                    "Member must satisfy enum value set: [{}]",
-                    values.join(", ")
-                ),
-            );
-        }
-    }
-
-    /// A request object's `ReturnValuesOnConditionCheckFailure`.
-    fn on_failure(&mut self, request: &Value, path: &str) {
-        self.one_of(
-            request.get("ReturnValuesOnConditionCheckFailure"),
-            path,
-            ON_FAILURE_VALUES,
-        );
-    }
-
-    /// The request's `ReturnConsumedCapacity`.
-    fn consumed_capacity(&mut self, body: &Value) {
-        self.one_of(
-            body.get("ReturnConsumedCapacity"),
-            "returnConsumedCapacity",
-            CONSUMED_CAPACITY_VALUES,
-        );
     }
 
     /// A request object's `Statement`: present, and 1 to 8192 code points.
@@ -287,14 +222,6 @@ impl Found {
             self.statement(member, &format!("{at}.statement"));
             self.parameters(member, &format!("{at}.parameters"));
         }
-    }
-
-    /// The [`validation_refusal`] of the failed constraints, if any.
-    fn into_result(self) -> Result<(), DynamoDbError> {
-        if self.0.is_empty() {
-            return Ok(());
-        }
-        Err(validation_refusal(self.0))
     }
 }
 

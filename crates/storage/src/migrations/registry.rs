@@ -122,13 +122,20 @@ migration_ids! {
     PrincipalCreationSeconds = 14, "principal_creation_seconds",
         "set the creation times of Cassandra users and roles to whole seconds, which keeps \
          their aws:userid";
+    /// Adds a nullable `table_class_updates` column to the `tables` catalog
+    /// table. It holds the times of a table's `TableClass` changes of the
+    /// last 30 days. After two changes in 30 days, UpdateTable refuses a
+    /// `TableClass` that names `STANDARD` or `STANDARD_INFREQUENT_ACCESS`
+    /// with no other member (#2013).
+    TableClassUpdates = 15, "table_class_updates",
+        "add a nullable table_class_updates column to the tables catalog";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:
 /// each backend pins their checksums, kinds and convergent flags, and
 /// `forget` refuses them. Each release PR raises it to the last id
 /// (CONTRIBUTING.md, "Adding a catalog migration", step 7).
-pub const RELEASED_THROUGH: u32 = 12;
+pub const RELEASED_THROUGH: u32 = 14;
 
 impl MigrationId {
     /// The highest id this binary carries.
