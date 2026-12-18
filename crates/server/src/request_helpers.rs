@@ -428,7 +428,7 @@ pub(crate) async fn authorize_request(
         // limits instead of by the body size. A TransactWriteItems item can name
         // up to four sub-operations here, each on its own table, before the
         // handler rejects it, so a transaction reads at most 400 tables.
-        extenddb_engine::check_request_item_counts(operation, input)?;
+        extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
 
         // Read each distinct table's key info from storage, not the cache, and
         // hand what was read to the engine. The engine resolves these tables

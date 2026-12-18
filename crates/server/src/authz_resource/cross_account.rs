@@ -339,8 +339,10 @@ fn answer(
 /// decision, with the answer in the module docs. `Ok` when every resource the
 /// request names by ARN is in `account_id`.
 ///
-/// A batch or transaction outside its count limits gets the count error
-/// first, and the ARN shape checks run as [`answer`] describes.
+/// A batch or transaction outside its count limits gets the refusal of
+/// `check_request_item_counts` first: the count, or for a batch over its
+/// total the first fault of its body. The ARN shape checks run as
+/// [`answer`] describes.
 pub(crate) async fn refuse(
     state: &AppState,
     identity: &AuthIdentity,
@@ -351,7 +353,7 @@ pub(crate) async fn refuse(
     let Some(other) = find(operation, input, account_id) else {
         return Ok(());
     };
-    extenddb_engine::check_request_item_counts(operation, input)?;
+    extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
     let OtherAccount::Resource {
         action,
         resource,

@@ -5,9 +5,10 @@
 
 use serde_json::Value;
 
-use extenddb_core::error::DynamoDbError;
+use extenddb_core::error::{DynamoDbError, query_conditions_exceed_key_attributes};
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::expression::PathElement;
+use extenddb_core::expression::key_condition_clause_count;
 use extenddb_core::expression::{deep_path_roots, expression_paths, refuse_read_path_into_key};
 use extenddb_core::types::{
     IndexType, KeyType, QueryOutput, Select, TableKeyInfo, VECTOR_INDEX_QUERY_NOT_SUPPORTED,
@@ -151,6 +152,31 @@ pub async fn handle_query(
         Some(Ok(kc)) if kc.lacks_hash_equality(&query_key_info.key_schema, &maps.names)
     );
 
+    // More clauses than key attributes answer the count message ahead of the
+    // HASH wording, a value type and the shape faults of the parser, on every
+    // key schema (measured 2026-12-14, two sends each, legacy KeyConditions
+    // too, and a three-attribute index). The Select checks are reported
+    // before it.
+    if !vector_index_named {
+        let clauses = match (&key_condition_expression, &input.key_conditions) {
+            (Some(Ok(kc)), _) => kc.clause_count(),
+            (Some(Err(_)), _) => input
+                .key_condition_expression
+                .as_deref()
+                .and_then(|expr| extenddb_core::expression::tokenize(expr).ok())
+                .map_or(0, |tokens| key_condition_clause_count(&tokens)),
+            (None, Some(kc)) => kc.len(),
+            (None, None) => 0,
+        };
+        let key_attributes = query_key_info.key_schema.len();
+        if clauses > key_attributes {
+            validate_select(&input)?;
+            return Err(DynamoDbError::ValidationException(
+                query_conditions_exceed_key_attributes(clauses, key_attributes),
+            ));
+        }
+    }
+
     // The key condition: parsed above from KeyConditionExpression, or
     // desugared here from legacy KeyConditions, which needs the key schema
     // and the attribute types of the queried table or index.
@@ -219,8 +245,9 @@ pub async fn handle_query(
     // checks (measured 2026-11-06). The classifier does not run the type check
     // there, and `validate_key_condition_types` reports the value below. `pk =
     // :n` on an S key with a second clause on a non-key attribute reports the
-    // type, not a missing key schema element (measured 2026-10-21). This path
-    // has no non-key rule, so that query also reaches the check below.
+    // type, not a missing key schema element (measured 2026-10-21). That
+    // query gets its type answer from `refuse_non_key_clause`, which checks
+    // the HASH value before it refuses the clause.
     // Legacy `KeyConditions` are checked by the classifier: against the key
     // schema's definitions on a multi-attribute key schema and against the
     // table's on a single-attribute one. The check below runs only where the
@@ -284,19 +311,7 @@ pub async fn handle_query(
 
     // Validate Select vs ProjectionExpression and index requirements (shared
     // with Scan so both reject the same combinations identically).
-    extenddb_core::validation::validate_select_projection(
-        input.select,
-        input
-            .projection_expression
-            .as_deref()
-            .is_some_and(|s| !s.is_empty()),
-        input
-            .attributes_to_get
-            .as_ref()
-            .is_some_and(|a| !a.is_empty()),
-        input.index_name.is_some(),
-        extenddb_core::validation::IS_QUERY,
-    )?;
+    validate_select(&input)?;
 
     // A key condition that skipped the classification above is refused here,
     // the key schema of the table or index queried picking the wording. An
@@ -305,6 +320,29 @@ pub async fn handle_query(
     // clause, or refused there, so it never lacks the HASH equality.
     if lacks_hash_equality {
         refuse_without_hash_equality(
+            &key_condition,
+            &query_key_info.key_schema,
+            &query_key_info.attribute_definitions,
+            effective_maps,
+        )?;
+    } else if let Some(kc) = input
+        .key_conditions
+        .as_ref()
+        .filter(|_| legacy_kc_maps.is_some())
+    {
+        // Legacy KeyConditions: an entry outside the key schema, after the
+        // Select checks (measured 2026-12-14, Select ALL_PROJECTED_ATTRIBUTES
+        // without an index answers its own message, Select COUNT the
+        // missed element).
+        if !multipart {
+            crate::legacy_filter::refuse_non_key_entry(kc, &query_key_info.key_schema)?;
+        }
+    } else {
+        // A clause on an attribute outside the key schema: the service names
+        // the RANGE attribute, after a wrong-typed value in the HASH clause
+        // and ahead of the ExclusiveStartKey and key size checks (measured
+        // 2026-12-14).
+        refuse_non_key_clause(
             &key_condition,
             &query_key_info.key_schema,
             &query_key_info.attribute_definitions,
@@ -586,14 +624,54 @@ fn refuse_without_hash_equality(
     attribute_definitions: &[extenddb_core::types::AttributeDefinition],
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
-    if !extenddb_core::types::is_multipart_key_schema(key_schema)
-        && let Some(hash) = key_schema.iter().find(|ks| ks.key_type == KeyType::Hash)
-    {
+    if !extenddb_core::types::is_multipart_key_schema(key_schema) {
+        check_hash_value_types(key_condition, key_schema, attribute_definitions, maps)?;
+    }
+    key_condition.refuse_without_hash_equality(key_schema, &maps.names)
+}
+
+/// Check the value type of every clause operand on the HASH attribute.
+fn check_hash_value_types(
+    key_condition: &extenddb_core::expression::KeyCondition,
+    key_schema: &[extenddb_core::types::KeySchemaElement],
+    attribute_definitions: &[extenddb_core::types::AttributeDefinition],
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    if let Some(hash) = key_schema.iter().find(|ks| ks.key_type == KeyType::Hash) {
         for (path, value) in key_condition.operands_naming(&hash.attribute_name, &maps.names) {
             check_key_value_type(path, value, attribute_definitions, maps)?;
         }
     }
-    key_condition.refuse_without_hash_equality(key_schema, &maps.names)
+    Ok(())
+}
+
+/// The Select and ProjectionExpression checks shared with Scan.
+fn validate_select(input: &extenddb_core::types::QueryInput) -> Result<(), DynamoDbError> {
+    extenddb_core::validation::validate_select_projection(
+        input.select,
+        input
+            .projection_expression
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        input
+            .attributes_to_get
+            .as_ref()
+            .is_some_and(|a| !a.is_empty()),
+        input.index_name.is_some(),
+        extenddb_core::validation::IS_QUERY,
+    )
+}
+
+/// Check the value type of the HASH clause, then refuse a sort key clause on
+/// an attribute that is not the RANGE attribute.
+fn refuse_non_key_clause(
+    key_condition: &extenddb_core::expression::KeyCondition,
+    key_schema: &[extenddb_core::types::KeySchemaElement],
+    attribute_definitions: &[extenddb_core::types::AttributeDefinition],
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    check_hash_value_types(key_condition, key_schema, attribute_definitions, maps)?;
+    key_condition.refuse_non_key_clause(key_schema, &maps.names)
 }
 
 /// Reject an explicitly empty `KeyConditionExpression` with DynamoDB's exact
