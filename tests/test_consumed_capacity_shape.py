@@ -106,7 +106,7 @@ def gsi_table(dynamodb_client):
     "case, stored, operation, granularity, members, expected",
     [pytest.param(*row, id=row[0]) for row in DELETE_ROWS],
 )
-def test_delete_billed_on_stored_item(
+def test_delete_billed_on_missing_or_stored_item(
     dynamodb_client, gsi_table, case, stored, operation, granularity, members, expected
 ):
     key = case.ljust(1511, "k")

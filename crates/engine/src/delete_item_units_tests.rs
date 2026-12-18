@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The write units a `DeleteItem` counts for the `ConsumedWriteCapacityUnits`
-//! metric and the write throttle. A delete that reads the item and finds none
-//! counts 1 unit (measured 2026-12-18 with keys of 11 and 1,511 characters).
-//! A delete that does not read the item (no `ReturnConsumedCapacity`, stream
-//! or `ALL_OLD`) counts the size of the key.
+//! metric and the write throttle, with or without `ReturnConsumedCapacity`:
+//! the size of the deleted item, or 1 unit for a key that holds no item
+//! (measured 2026-12-18 on the metric, with keys of 1,511 characters).
 
 use serde_json::json;
 
@@ -13,7 +12,7 @@ use crate::dispatch;
 use crate::test_context::catalog_context;
 
 #[tokio::test]
-async fn a_delete_counts_the_item_it_read_or_the_key_when_it_read_none() {
+async fn a_delete_counts_the_deleted_item_or_1_unit_for_none() {
     let dir = tempfile::tempdir().expect("a scratch directory");
     let ctx = catalog_context(&dir).await;
     let table = json!({
@@ -25,28 +24,56 @@ async fn a_delete_counts_the_item_it_read_or_the_key_when_it_read_none() {
     let _ = dispatch("CreateTable", table, &ctx, "")
         .await
         .expect("table");
-    // 1,513 bytes with the attribute name: 2 units.
+    // The key is 1,513 bytes with the attribute name (2 units), the item
+    // 3,000 bytes (3 units).
     let key = json!({"pk": {"S": "k".repeat(1511)}});
-    let put = json!({"TableName": "units", "Item": key});
-    let _ = dispatch("PutItem", put, &ctx, "").await.expect("put");
+    let item = json!({"pk": {"S": "k".repeat(1511)}, "d": {"S": "x".repeat(1486)}});
 
-    // The stored item is only its key, so the key's 2 units are its size.
-    let unread = json!({"TableName": "units", "Key": key});
-    let unread = dispatch("DeleteItem", unread, &ctx, "")
-        .await
-        .expect("delete");
-    // The key now holds no item: read and found missing, 1 unit.
-    let read = json!({"TableName": "units", "Key": key, "ReturnConsumedCapacity": "TOTAL"});
-    let read = dispatch("DeleteItem", read, &ctx, "")
-        .await
-        .expect("delete");
-
-    assert_eq!(
+    // (row, other request member, item stored first, metric units,
+    // `CapacityUnits`, `Attributes` is the item)
+    let rows = [
+        ("stored", None, true, 3.0, None, None),
+        ("missing", None, false, 1.0, None, None),
         (
-            unread.metrics.write_capacity_units,
-            read.metrics.write_capacity_units,
-            read.body["ConsumedCapacity"]["CapacityUnits"].as_f64(),
+            "missing, TOTAL",
+            Some(("ReturnConsumedCapacity", "TOTAL")),
+            false,
+            1.0,
+            Some(1.0),
+            None,
         ),
-        (2.0, 1.0, Some(1.0))
-    );
+        (
+            "stored, ALL_OLD",
+            Some(("ReturnValues", "ALL_OLD")),
+            true,
+            3.0,
+            None,
+            Some(true),
+        ),
+    ];
+    let mut answers = Vec::new();
+    for (row, member, stored, ..) in rows {
+        if stored {
+            let put = json!({"TableName": "units", "Item": item});
+            let _ = dispatch("PutItem", put, &ctx, "").await.expect("put");
+        }
+        let mut request = json!({"TableName": "units", "Key": key});
+        if let Some((name, value)) = member {
+            request[name] = json!(value);
+        }
+        let delete = dispatch("DeleteItem", request, &ctx, "")
+            .await
+            .expect("delete");
+        answers.push((
+            row,
+            delete.metrics.write_capacity_units,
+            delete.body["ConsumedCapacity"]["CapacityUnits"].as_f64(),
+            delete.body.get("Attributes").map(|old| *old == item),
+        ));
+    }
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|&(row, _, _, units, capacity, returned)| (row, units, capacity, returned))
+        .collect();
+    assert_eq!(answers, expected);
 }
