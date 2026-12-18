@@ -10,6 +10,8 @@
 #[macro_use]
 mod fault_log;
 mod attribute_updates;
+mod attributes_to_get;
+pub use attributes_to_get::refuse_before_authorization;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
 // compiled only off wasm, and there only with the `backup` feature (on by

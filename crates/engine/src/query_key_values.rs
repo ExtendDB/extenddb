@@ -31,6 +31,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionMaps, KeyCondition, PathElement, SortKeyCondition,
 };
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
     read_request,
@@ -77,7 +78,9 @@ pub(crate) const SELECT: &[&str] = &[
 /// The `Query` checks that run on the request body alone, before the body is
 /// deserialized and before the table is looked up, in the service's order:
 /// `Limit`, the `ReturnConsumedCapacity` enum, the expression and
-/// non-expression parameter mix, the `ExpressionAttributeNames` map (see
+/// non-expression parameter mix (an empty, oversized or repeated
+/// `AttributesToGet` name comes ahead of it, see
+/// [`crate::attributes_to_get`]), the `ExpressionAttributeNames` map (see
 /// `validate_names`), every number in `ExpressionAttributeValues`, then the
 /// numbers of the `QueryFilter` and then the `KeyConditions` values, unless
 /// the request fails a check that the service makes ahead of them (see
@@ -119,7 +122,11 @@ pub(crate) const SELECT: &[&str] = &[
 /// whose `dynamodb:LeadingKeys` fence cannot bind a number that does not parse
 /// gets the request's `ValidationException` rather than
 /// `AccessDeniedException`. That call goes through this function too, so it
-/// answers the shape fault first as well. It comes after the server's
+/// answers the shape fault first as well. A bad `AttributesToGet` name is
+/// answered here too, ahead of the IAM decision: DynamoDB gave a denied caller
+/// the name for a table that exists, for a `Query` with `KeyConditions`
+/// (us-east-1, 2026-12-13). Its answer for a missing table or for a caller no
+/// policy names is not on record. It comes after the server's
 /// cross-account refusal, so a `Query` that names a table ARN in another
 /// account answers `AccessDeniedException` without these checks, where the
 /// service makes them first for a body it can read (measured 2026-11-12: with
@@ -130,8 +137,11 @@ pub(crate) const SELECT: &[&str] = &[
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
-pub fn validate_query_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    shape_fault_ahead_of(body, query_request_checks(body))
+pub fn validate_query_request_body(
+    body: &Value,
+    limits: &LimitsConfig,
+) -> Result<(), DynamoDbError> {
+    shape_fault_ahead_of(body, query_request_checks(body, limits))
 }
 
 /// The `Select` enum check, with the shape fault rule of
@@ -320,7 +330,7 @@ const UNKNOWN_TYPE_DESCRIPTOR: &str = "unknown AttributeValue type descriptor";
 
 /// The `Query` checks in the service's order; see
 /// [`validate_query_request_body`].
-fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
+fn query_request_checks(body: &Value, limits: &LimitsConfig) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
@@ -328,7 +338,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         return unreadable_value_checks(
             body,
             values.unwrap_or(&Map::new()),
-            validate_no_parameter_mix,
+            &validate_no_parameter_mix,
         );
     }
 
@@ -355,6 +365,23 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         }],
     )?;
 
+    // An empty, oversized or repeated AttributesToGet name comes after the
+    // Limit and ReturnConsumedCapacity checks and ahead of the parameter mix.
+    // DynamoDB answers the name for a `KeyConditionExpression` or `KeyConditions`
+    // Query beside a `ProjectionExpression`, `FilterExpression`, `QueryFilter`,
+    // `ConditionalOperator` or, for `KeyConditionExpression`, `KeyConditions`
+    // (measured in us-east-1, Dec 2026, issue #1852 and the review of #2056).
+    // An unreadable value or a null name, checked above, still answers the mix
+    // first.
+    crate::attributes_to_get::check_raw(body, limits)?;
+    checks_after_the_name(body, values)
+}
+
+/// The `Query` checks that follow the `AttributesToGet` name walk.
+fn checks_after_the_name(
+    body: &Value,
+    values: Option<&Map<String, Value>>,
+) -> Result<(), DynamoDbError> {
     validate_no_parameter_mix(body)?;
     validate_names(body)?;
 
@@ -714,3 +741,6 @@ mod unreadable_tests;
 
 #[cfg(test)]
 mod names_tests;
+
+#[cfg(test)]
+mod attributes_to_get_order_tests;

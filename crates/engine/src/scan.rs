@@ -47,7 +47,7 @@ pub async fn handle_scan(
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
     // Request-time checks on the raw body, in the service's order; see `scan_request`.
-    crate::scan_request::validate_scan_request_body(&body)?;
+    crate::scan_request::validate_scan_request_body(&body, &ctx.limits)?;
     crate::expression_helpers::empty::defer_select_to_empty_filter(&mut body);
     let input: ScanInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
