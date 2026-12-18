@@ -116,6 +116,7 @@ impl Parser {
             self.value_start = self.value_operators;
             let value = self.operand()?;
             self.note_set_number(&value);
+            self.note_set_value_call(&value);
             // An IS test as the value parses and is refused (measured
             // 2026-11-02 with `SET a = b IS NULL`).
             if self.eat_keyword("IS") {
@@ -311,9 +312,13 @@ impl Parser {
         let TokenKind::Ident(name) = self.bump().kind else {
             return None;
         };
+        // The service refuses the call before it meets a bag in its arguments
+        // (measured 2026-12-10: `'v': size(<<>>)`).
+        let before = self.first_value_state();
         if let Err(e) = self.call_args() {
             return Some(e);
         }
+        self.restore_first_value(before);
         Some(ParseError::new(format!(
             "Unsupported data type: {} under key root at {at}",
             name.to_ascii_lowercase()
