@@ -113,6 +113,14 @@ jobs:
         run: cargo test -p extenddb-storage-cassandra --test ttl_integration -- --test-threads=1
         env:
           EXTENDDB_TEST_CASSANDRA: required
+      - name: TTL update state test
+        # update_ttl on an ACTIVE table whose TTL state changed returns
+        # ConditionFailed, and on a CREATING table TableNotActive
+        # (crates/storage-cassandra/tests/ttl_update_state.rs).
+        if: ${{ !cancelled() }}
+        run: cargo test -p extenddb-storage-cassandra --test ttl_update_state
+        env:
+          EXTENDDB_TEST_CASSANDRA: required
       - name: The catalog-check command test
         # `extenddb catalog-check` run as the Cassandra binary: it opens no
         # PostgreSQL connection, it refuses a catalog that no `init`
