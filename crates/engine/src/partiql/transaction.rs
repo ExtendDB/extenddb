@@ -145,11 +145,7 @@ pub(super) async fn run(
 /// projection list that names an identifier twice or two paths that
 /// overlap, and a `?` without a parameter (measured 2026-11-05).
 fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), DynamoDbError> {
-    let positional = |message: &str| {
-        DynamoDbError::ValidationException(format!(
-            "Validation failed in TransactStatements[{i}]: {message}"
-        ))
-    };
+    let positional = |message: &str| member_refusal(i, message);
     let statement = SingleRequest::without_parameters(obj)?.statement;
     if super::request_checks::is_blank_statement(&statement) {
         return Err(DynamoDbError::ValidationException(
@@ -168,6 +164,14 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
     super::check_parameter_count(&stmt, req.parameters.len())
         .map_err(|message| positional(&message))?;
     Ok((req, stmt))
+}
+
+/// The service's refusal of the member at position `i`: `message` after the
+/// prefix that names the member's position.
+fn member_refusal(i: usize, message: &str) -> DynamoDbError {
+    DynamoDbError::ValidationException(format!(
+        "Validation failed in TransactStatements[{i}]: {message}"
+    ))
 }
 
 /// The refusals the member at position `i` gets against its table, before
@@ -409,7 +413,7 @@ async fn run_write(
         tbody["ReturnConsumedCapacity"] = json!(rcc);
     }
 
-    match handle_compared_transact_write_items(tbody, compared, ctx).await {
+    match handle_compared_transact_write_items(tbody, compared, ctx, false).await {
         Ok(result) => Ok(reshape_write(result)),
         Err(e) => Err(remap_write_error(e, &is_insert)),
     }

@@ -244,6 +244,16 @@ pub async fn handle_update_table(
     // now, so they need the table too. One read serves every check below.
     let raises_capacity =
         extenddb_core::validation::provisioned_limits::changes_provisioned_capacity(&input);
+    // A GSI Delete is answered with the index listed in its place among the
+    // table's GSIs before the request (`list_deleting_indexes`), so it needs
+    // the table too.
+    let deleted_gsis: Vec<String> = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.delete.as_ref().map(|d| d.index_name.clone()))
+        .collect();
+    let mut gsis_before = Vec::new();
     if companion.is_some()
         || index_limit.is_err()
         || projects_attributes
@@ -251,6 +261,7 @@ pub async fn handle_update_table(
         || bare_update
         || switches_to_on_demand
         || raises_capacity
+        || !deleted_gsis.is_empty()
     {
         let existing = ctx
             .storage
@@ -312,6 +323,9 @@ pub async fn handle_update_table(
                 input.warm_throughput = Some(warm);
             }
         }
+        if !deleted_gsis.is_empty() {
+            gsis_before = existing.global_secondary_indexes.unwrap_or_default();
+        }
     }
 
     let table_name = input.table_name.clone();
@@ -344,7 +358,61 @@ pub async fn handle_update_table(
     let output = extenddb_core::types::UpdateTableOutput {
         table_description: desc,
     };
-    serialize_output(&output)
+    let mut out = serialize_output(&output)?;
+    list_deleting_indexes(&mut out, &gsis_before, &deleted_gsis);
+    Ok(out)
+}
+
+/// List each GSI in `deleted` in the answer `out` at `IndexStatus`
+/// `DELETING`, in its place in `before`, the table's GSIs before the request.
+/// The stores drop the index inside the request, so the description they
+/// return lacks it, and lacks `GlobalSecondaryIndexes` when it was the only
+/// one.
+///
+/// The service answers a GSI `Delete` with the index in its place at
+/// `DELETING`, the other GSIs unchanged. The entry has only `IndexArn`,
+/// `IndexName`, `IndexSizeBytes`, `IndexStatus`, `ItemCount` and a
+/// `ProvisionedThroughput` with the index's `ReadCapacityUnits` and
+/// `WriteCapacityUnits`, `NumberOfDecreasesToday` 0 and no change times. It
+/// has no `OnDemandThroughput`, `WarmThroughput` or `Backfilling` member,
+/// also when the index had one (measured in us-east-1 on 2026-12-18).
+/// `DescribeTable` lists the index `DELETING` too until it is gone, less than
+/// 10 seconds on an empty table. No store keeps a `DELETING` index, so this
+/// server's `DescribeTable` omits it.
+fn list_deleting_indexes(
+    out: &mut Value,
+    before: &[extenddb_core::types::GsiDescription],
+    deleted: &[String],
+) {
+    for (place, gsi) in before.iter().enumerate() {
+        if !deleted.contains(&gsi.index_name) {
+            continue;
+        }
+        let pt = gsi.provisioned_throughput.as_ref();
+        let entry = serde_json::json!({
+            "IndexName": gsi.index_name,
+            "IndexArn": gsi.index_arn,
+            "IndexSizeBytes": gsi.index_size_bytes,
+            "ItemCount": gsi.item_count,
+            "IndexStatus": "DELETING",
+            "ProvisionedThroughput": {
+                "ReadCapacityUnits": pt.map_or(0, |p| p.read_capacity_units),
+                "WriteCapacityUnits": pt.map_or(0, |p| p.write_capacity_units),
+                "NumberOfDecreasesToday": 0,
+            },
+        });
+        if let Some(list) = out
+            .get_mut("TableDescription")
+            .and_then(Value::as_object_mut)
+            .and_then(|d| {
+                d.entry("GlobalSecondaryIndexes")
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+            })
+        {
+            list.insert(place.min(list.len()), entry);
+        }
+    }
 }
 
 /// Enabling a stream requires a view type. The sentence is the service's
@@ -506,9 +574,14 @@ fn update_table_err_to_dynamo(
         // The service words a DELETING table differently from the other
         // non-ACTIVE statuses (measured 2026-10-24).
         StorageError::TableBeingDeleted(name) => crate::create_table::table_being_deleted(&name),
-        StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: Index already exists: {name}"
-        )),
+        // The service gives a global secondary index `Create` of a name that
+        // an ACTIVE index holds the text of a vector index `Create` of one,
+        // whichever index family holds the name (measured 2026-12-18). A name
+        // that an index still CREATING holds gets `ResourceInUseException`
+        // from the service (#2378), which this arm cannot tell apart.
+        StorageError::IndexAlreadyExists(_) => DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_INDEX_ALREADY_EXISTS.to_owned(),
+        ),
         StorageError::IndexNotFound(name) => DynamoDbError::ResourceNotFoundException(format!(
             "Requested resource not found: Index {name} for table {table_name}"
         )),

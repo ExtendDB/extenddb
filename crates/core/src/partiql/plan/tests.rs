@@ -186,6 +186,9 @@ fn the_sort_key_holds_one_key_condition_or_nothing() {
         "pk = 'a' AND sk <> pk",
         "pk = 'a' AND sk <> a.b",
         "pk = 'a' AND sk <> a[0]",
+        // So is contains with the sort key or a value first.
+        "pk = 'a' AND contains(sk, a)",
+        "pk = 'a' AND contains('x', sk)",
     ] {
         assert_eq!(reading(condition, KEYS), (vec![], false), "{condition}");
     }
@@ -406,6 +409,11 @@ fn disjuncts_are_read_in_order_until_the_first_scan() {
             vec!["a +1", "a +1"],
             true,
         ),
+        (
+            "pk = 'a' AND (b = c OR contains(size(a), sk))",
+            vec!["a +1", "a +1"],
+            true,
+        ),
         ("pk = 'a' AND (b = c OR sk <> a)", vec!["a +1"], false),
         ("pk = 'a' AND (b = c OR pk < a)", vec!["a +1"], false),
         // An OR that also tests a key attribute under a NOT is a scan.
@@ -469,6 +477,12 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         ("pk = 'a' AND (b = c OR a = pk)", path("pk")),
         ("pk = 'a' AND (a = pk OR a = sk)", path("sk")),
         ("pk = 'a' AND (b = c OR (b = 1 AND a = sk))", path("sk")),
+        ("pk = 'a' AND contains(a, sk)", path("sk")),
+        ("pk = 'a' AND (b = c OR contains(a, sk))", path("sk")),
+        ("pk = 'a' AND contains(a, pk)", path("pk")),
+        ("pk = 'a' AND contains(a.b, sk)", path("sk")),
+        ("pk = 'a' AND contains(size(a), sk)", path("sk")),
+        ("pk = 'a' AND contains(size(a), pk)", path("pk")),
         // Such an OR that reads a path into a key gets the refusal of the path.
         ("pk = 'a' AND (sk.x = 1 OR a = sk)", scalar("sk")),
         ("pk = 'a' AND (b = c OR a.b = sk)", path("sk")),
@@ -530,6 +544,11 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         // stays in the filter.
         ("gk = 'g' AND gk < pk.x", GLOBAL, path("gk")),
         ("gk = 'g' AND gs <> sk.x", GLOBAL, path("gs")),
+        // A key of its table, or a function of one, first in contains is
+        // another attribute on an index.
+        ("gk = 'g' AND contains(pk, gs)", GLOBAL, path("gs")),
+        ("gk = 'g' AND contains(size(pk), gs)", GLOBAL, path("gs")),
+        ("gk = 'g' AND contains(size(a), gs)", GLOBAL, path("gs")),
         ("pk = 'a' AND lsk <> sk.x", LOCAL, path("lsk")),
     ] {
         assert_eq!(refusal(condition, keys), want, "{condition}");

@@ -388,12 +388,13 @@ impl PreparedOp {
 pub(crate) fn key_pass_failure(
     prepared: &[PreparedOp],
     limits: &LimitsConfig,
+    strict_vector_bound: bool,
 ) -> Result<Option<Vec<CancellationReason>>, DynamoDbError> {
     let mut check_paths = true;
     for (index, op) in prepared.iter().enumerate() {
         let bad_index_key = check_paths && op.supplies_bad_index_key();
-        let bad_vector =
-            check_paths && crate::transact_write_items::vector_write_check(op).is_err();
+        let bad_vector = check_paths
+            && crate::transact_write_items::vector_write_check(op, strict_vector_bound).is_err();
         let path_reason = || {
             let own_fault_first =
                 (bad_index_key || bad_vector) && matches!(op, PreparedOp::Update { .. });

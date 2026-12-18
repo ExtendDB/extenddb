@@ -58,8 +58,8 @@ async fn refuse_while_building(
 /// and a vector index could end up sharing a name on the same table, and with it
 /// a single index ARN.
 ///
-/// The error wording is the existing duplicate-index message. The service's own
-/// wording for the cross-family case is not measured, so it is not claimed here.
+/// The service answers a name that another family holds with the text it gives
+/// a name that the same family holds (measured 2026-12-18).
 async fn ensure_index_name_free(
     conn: &mut sqlx::SqliteConnection,
     table_id: &str,
@@ -99,13 +99,16 @@ impl SqliteEngine {
         // waiting for the build and then succeeding. It sees only a committed
         // CREATING row: a build that holds the lock but is still in its catalog
         // transaction is not seen, and the request then waits for that build
-        // and succeeds, as it did before this check.
+        // and succeeds, as it did before this check. A CREATING table's GSIs
+        // were created with it and have no build, and the status check under
+        // the lock refuses the request.
         if let Some(updates) = &input.global_secondary_index_updates
             && !updates.is_empty()
         {
             let building: Vec<String> = sqlx::query_scalar(
                 "SELECT i.index_name FROM indexes i JOIN tables t ON t.table_id = i.table_id \
-                 WHERE t.account_id = ? AND t.table_name = ? AND i.index_status = 'CREATING'",
+                 WHERE t.account_id = ? AND t.table_name = ? AND i.index_status = 'CREATING' \
+                   AND t.table_status = 'ACTIVE'",
             )
             .bind(account_id)
             .bind(&input.table_name)
@@ -1165,12 +1168,17 @@ impl SqliteEngine {
     /// it, then flips the catalog row to `ACTIVE`. This closes the non-atomic
     /// create+backfill gap (an `ACTIVE` index with no/partial data table can
     /// never be observed, and nothing is left permanently stuck in `CREATING`).
+    ///
+    /// Only an `ACTIVE` table's GSIs are candidates. A `CREATING` table's GSI
+    /// was created with the table, has no build, and becomes `ACTIVE` with the
+    /// table; rebuilding it would report it `ACTIVE` first.
     pub(crate) async fn reconcile_incomplete_gsis(&self) -> Result<usize, StorageError> {
         let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
             "SELECT i.index_id, i.table_id, i.key_schema, i.projection, \
                     t.key_schema, t.attribute_definitions \
              FROM indexes i JOIN tables t ON i.table_id = t.table_id \
-             WHERE i.index_status = 'CREATING' AND i.index_type = 'GSI'",
+             WHERE i.index_status = 'CREATING' AND i.index_type = 'GSI' \
+               AND t.table_status = 'ACTIVE'",
         )
         .fetch_all(&self.pool)
         .await
@@ -1613,7 +1621,13 @@ mod reconciler_tests {
                 .expect("table_id");
 
         // Simulate a crash mid-build: a CREATING GSI catalog row whose data table
-        // was never created.
+        // was never created, on an ACTIVE table, the only kind UpdateTable adds
+        // an index to.
+        sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_id = ?")
+            .bind(&table_id)
+            .execute(&engine.pool)
+            .await
+            .expect("an ACTIVE table");
         let ks = json!([{"AttributeName": "gsipk", "KeyType": "HASH"}]).to_string();
         let proj = json!({"ProjectionType": "ALL"}).to_string();
         sqlx::query(

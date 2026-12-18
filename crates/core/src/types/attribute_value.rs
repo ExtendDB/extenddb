@@ -163,6 +163,8 @@ pub const EMPTY_ATTRIBUTE_VALUE: &str =
     "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
 /// The deserializer's text for a value with more than one type descriptor.
 pub const MULTI_ATTRIBUTE_VALUE: &str = "Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes";
+/// The deserializer's text for an `SS` member that is not a string.
+pub const NULL_SET_MEMBER: &str = "One or more parameter values were invalid: An string set may not have a null string as a member";
 
 /// The service's texts for a `B` value or a `BS` member it cannot decode
 /// (measured 2026-11-20), with its spelling. See [`decode_base64`].
@@ -389,9 +391,7 @@ fn string_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
         .map(|v| {
             v.as_str()
                 .map(std::borrow::ToOwned::to_owned)
-                .ok_or_else(|| {
-                    "One or more parameter values were invalid: An string set may not have a null string as a member".to_owned()
-                })
+                .ok_or_else(|| NULL_SET_MEMBER.to_owned())
         })
         .collect::<Result<_, _>>()?;
     let values: Vec<String> = arr
