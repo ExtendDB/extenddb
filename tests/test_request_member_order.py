@@ -14,9 +14,9 @@ malformed keys in ExpressionAttributeValues and for two empty names, the
 service named either member from one send to the next, so no row pins them.
 Measured in us-east-1 on 2026-11-12 (Query, Scan, TransactWriteItems,
 ExecuteStatement), 2026-11-16 (GetItem, PutItem, UpdateItem), 2026-11-19
-(UpdateItem and ExecuteStatement) and 2026-12-13 (UpdateItem). Each row pins
-the service's status, error type and message for one body in one member
-order.
+(UpdateItem and ExecuteStatement), 2026-12-13 (UpdateItem) and 2026-12-17
+(UpdateItem). Each row pins the service's status, error type and message for
+one body in one member order.
 
 ExtendDB words a type fault with serde_json's text or with its own (#1012),
 so on ExtendDB a type-fault row checks that text instead. For two type faults
@@ -137,6 +137,23 @@ def _select(table: str, members: dict[str, Any]) -> dict[str, Any]:
         "Statement": f"SELECT * FROM \"{table}\" WHERE pk = 'p' AND x = ?",
         "Parameters": [{"M": members}],
     }
+
+
+# The members of the map with a tree bucket, in the order sent. The twelve
+# placeholders of three letters (TREE_EMPTY, in the order sent) are in bucket
+# 0 of 64.
+TREE_VALUES = (
+    ":bi,:acw,:bj,:azn,:anb,:bk,:axl,:bl,:aey,:apd,:bm,:aau,:avj,:bn,:arf,:bo,:ath,:bp,:bat,:bq,:bcv,:br,:bs,:bt,:bu,"
+    ":bv,:bw,:bx,:by,:bz"
+).split(",")
+TREE_EMPTY = [k for k in TREE_VALUES if len(k) == 4]
+
+
+def _update_all(table: str, keys: list[str], empty: list[str]) -> dict[str, Any]:
+    """An UpdateItem that sets one attribute from each of ``keys``, the
+    values of ``empty`` empty."""
+    expression = "SET " + ", ".join(f"a{i} = {k}" for i, k in enumerate(keys))
+    return _update(table, expression, {k: {} if k in empty else P for k in keys})
 
 
 def _one_map(name, operation, build, first, second, answers, extenddb_texts=None):
@@ -419,6 +436,17 @@ ROWS = [
         [("bad", {"N": "abc"})],
         [("a", deep(40)), ("x", {"S": "1"}), ("y", {"S": "1"})],
         NESTING,
+    ),
+    # Nine faulty members in bucket 0 of the 64 buckets of a map of 25 to 48
+    # make that bucket a tree, whose root is visited first (2026-12-17). The
+    # ninth empty value of bucket 0 makes the tree, with :anb at its root, and
+    # the next one, :ath, moves :arf to the root.
+    pytest.param(
+        "UpdateItem",
+        lambda t: _update_all(t, TREE_VALUES, TREE_EMPTY),
+        _empty(":arf"),
+        None,
+        id="update_twelve_empty_in_a_tree",
     ),
 ]
 

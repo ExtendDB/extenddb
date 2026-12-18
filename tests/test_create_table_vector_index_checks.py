@@ -8,9 +8,10 @@ Create over the budget, on a table whose vector index counts, and the
 refusals of a vector index Create that come ahead of the budget.
 
 Each row is a CreateTable or UpdateTable request that Amazon DynamoDB refused
-in us-east-1 on 17 Dec 2026, twice, with the same answer both times. No
-CreateTable row creates a table, and the UpdateTable rows go to three tables
-at the budget, which keep their indexes. The budget counts the
+in us-east-1 on 17 Dec 2026 (the rows unused-keys-in-a-tree and
+unused-keys-in-a-kept-tree on 18 Dec 2026), twice, with the same answer both
+times. No CreateTable row creates a table, and the UpdateTable rows go to
+three tables at the budget, which keep their indexes. The budget counts the
 ``NonKeyAttributes`` of each global and local
 secondary index, and for each vector index that projects ``INCLUDE`` or
 ``KEYS_ONLY`` the names of its ``NonKeyAttributes``, its vector attribute
@@ -162,8 +163,31 @@ NINE_16 = ["av", "af", "bw", "bg", "cx", "ch", "dy", "di", "ez"]
 NINE_32 = ["aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "ii"]
 
 
-def gsis_on(keys: list[str]) -> list[dict]:
-    return [gsi(f"gix{i:02d}", key) for i, key in enumerate(keys)]
+def gsis_on(keys: list[str], per: int = 1) -> list[dict]:
+    """A GSI on each run of ``per`` keys: at most four HASH keys, then RANGE keys."""
+    indexes = []
+    for i in range(0, len(keys), per):
+        index = gsi(f"gix{i // per:02d}", keys[i])
+        index["KeySchema"] = [
+            {"AttributeName": k, "KeyType": "HASH" if j < 4 else "RANGE"} for j, k in enumerate(keys[i:i + per])
+        ]
+        indexes.append(index)
+    return indexes
+
+
+# The keys used of a table with seven GSIs of eight keys or fewer, in the
+# order they are added.
+TREE_KEYS = (
+    "pk,acb,aac,aab,aae,aad,aag,aaf,aai,aah,aak,aaj,aam,aal,aao,aan,aaq,aap,aas,aar,aau,aat,aaw,aav,acc,aay,ass,aax,"
+    "aee,ahb,aww,aaz,bed,afb,aaa,afa,agg,adb,aqq,ada,amm,abb,akk,aba,aoo,abd,aii,abc,abf,bih,abe,bml,abh"
+).split(",")
+# The keys used of a table with seven GSIs of eight keys, in the order they
+# are added.
+KEPT_TREE_KEYS = (
+    "pk,cye,uhf,ltp,klc,dax,ugf,gst,zzt,xtw,ykw,zvm,ynh,hpm,ogx,mpz,byp,gqr,xyf,acz,arz,ekl,yyr,ams,jbx,fke,dnu,mzr,"
+    "lsg,ajy,blz,nbt,bsq,iyp,lgl,ant,jwm,emh,bne,bge,foi,eql,xyn,twc,wbr,wpy,lyu,ygj,umg,eup,hbe,kjq,nbu,kdy,bxo,gyr,"
+    "bsi"
+).split(",")
 
 ROWS = [
     # An empty list, an unused definition and the budget.
@@ -508,6 +532,42 @@ ROWS = [
         "unused-definitions-sized-up-front",
         body([ad(k) for k in NINE_32 + ["pk", "x1", "x2", "x3", "spare"]], GlobalSecondaryIndexes=gsis_on(NINE_32)),
         unused("bb, dd, ff, hh, spare, aa, cc, ee, gg, ii, x1, x2, pk, x3", "aa, bb, cc, dd, ee, ff, gg, hh, ii, pk"),
+    ),
+    # In a table of 64 buckets or more, nine names in one bucket make it a
+    # tree, whose root comes first. The keys used reach 64 buckets at the
+    # 25th name. Twelve names of bucket 0 follow: a tree at the ninth, then
+    # three that join it later. The 49th name doubles the set to 128, which
+    # splits the tree into a new tree of seven names and a list of five, and
+    # two more names join the new tree. The definitions start at 128 buckets,
+    # where the ninth name of bucket 0 makes a tree.
+    (
+        "unused-keys-in-a-tree",
+        body([ad(k) for k in TREE_KEYS + ["spare"]], GlobalSecondaryIndexes=gsis_on(TREE_KEYS[1:], per=8)),
+        unused(
+            "ass, acc, aww, bed, agg, akk, aoo, bih, bml, acb, ahb, adb, ada, aee, aaa, aqq, amm, aii, aac, aab, aae, "
+            "aad, aag, aaf, aai, aah, aak, aaj, aam, aal, aao, aan, aaq, aap, aas, aar, aau, aat, aaw, aav, aay, aax, "
+            "aaz, afb, afa, spare, abb, aba, abd, abc, abf, abe, abh, pk",
+            "ass, acc, aww, bed, bih, bml, agg, aoo, akk, acb, ahb, adb, ada, aqq, aee, aaa, aii, amm, aac, aab, aae, "
+            "aad, aag, aaf, aai, aah, aak, aaj, aam, aal, aao, aan, aaq, aap, aas, aar, aau, aat, aaw, aav, aay, aax, "
+            "aaz, afb, afa, abb, aba, abd, abc, abf, abe, abh, pk",
+        ),
+    ),
+    # Thirteen names of bucket 1 of 64 come as names 25 to 46 and make a tree
+    # at the ninth. When the 49th name doubles the set to 128, all thirteen go
+    # to bucket 65, so the tree stays whole, and three later names join it.
+    # The definitions start at 128 buckets, where the ninth name of bucket 65
+    # makes a tree.
+    (
+        "unused-keys-in-a-kept-tree",
+        body([ad(k) for k in KEPT_TREE_KEYS + ["spare"]], GlobalSecondaryIndexes=gsis_on(KEPT_TREE_KEYS[1:], per=8)),
+        unused(
+            "xyf, wbr, ekl, gst, lyu, xyn, ugf, bne, acz, dax, ygj, ogx, klc, ykw, dnu, hbe, cye, zvm, uhf, zzt, mpz, "
+            "bsi, nbu, fke, jbx, lsg, nbt, twc, wpy, bsq, iyp, foi, gyr, jwm, kdy, emh, eql, eup, bge, ams, gqr, umg, "
+            "lgl, yyr, bxo, spare, hpm, mzr, ant, arz, ltp, ajy, blz, ynh, kjq, byp, xtw, pk",
+            "xyf, wbr, ekl, gst, lyu, xyn, ugf, bne, acz, dax, ygj, ogx, klc, ykw, dnu, hbe, cye, zvm, uhf, zzt, mpz, "
+            "bsi, nbu, fke, jbx, lsg, nbt, twc, wpy, bsq, iyp, foi, gyr, jwm, kdy, emh, eql, eup, bge, ams, gqr, umg, "
+            "lgl, yyr, bxo, hpm, mzr, ant, arz, ltp, ajy, blz, ynh, kjq, byp, xtw, pk",
+        ),
     ),
 ]
 
