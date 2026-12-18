@@ -707,6 +707,24 @@ impl Parser {
 
     /// An operand that does not start with a sign, at the span `at`.
     fn unsigned_atom(&mut self, at: &str) -> PResult<Operand> {
+        if self.outside_transaction && self.in_where && self.in_exists && self.at_exists_statement()
+        {
+            // The FROM of the nested query is not the statement's table.
+            let table = self.table.clone();
+            self.exists_statement()?;
+            self.table = table;
+            // `E[0]` (measured 2026-12-15); other brackets keep their answer.
+            if matches!(self.peek().kind, TokenKind::LBracket)
+                && matches!(self.nth_kind(1), Some(TokenKind::Number(_)))
+                && matches!(self.nth_kind(2), Some(TokenKind::RBracket))
+            {
+                for _ in 0..3 {
+                    self.bump();
+                }
+                self.defer(&format!("Unexpected path component at {at}"));
+            }
+            return self.literal_steps(Operand::Literal(AttributeValue::Bool(true)), at);
+        }
         match self.peek().kind.clone() {
             TokenKind::LParen => self.operand_in_parentheses(),
             // A backtick literal parses and is refused at its position, by

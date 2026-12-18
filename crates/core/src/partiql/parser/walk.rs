@@ -14,8 +14,9 @@
 //!    the statement parses (measured 2026-11-13 and 2026-11-14). The parse
 //!    reads on past the refusal of an `attribute_exists` operand that is not
 //!    a path in such a statement, since a syntax error after it comes first
-//!    (measured 2026-11-18). Another refusal the parse stops at, such as
-//!    `a IN 1`, still comes first here, where the service answers the
+//!    (measured 2026-11-18). The same holds for `a IN 1` and `1 IS MISSING`
+//!    outside a transaction (measured 2026-12-15). Another refusal the
+//!    parse stops at still comes first here, where the service answers the
 //!    EXISTS text or a later syntax error (measured 2026-11-18, #1111);
 //! 3. a refusal of the statement's target, found before the WHERE condition
 //!    (an alias on the table, a FROM path);

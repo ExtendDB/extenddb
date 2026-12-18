@@ -210,7 +210,7 @@ impl Parser {
                     // A later syntax error comes first in a refused EXISTS
                     // statement (measured 2026-11-18, see `walk`), so the
                     // parse reads on.
-                    if !self.refuse_exists {
+                    if !(self.refuse_exists || self.in_exists) {
                         return Err(refusal);
                     }
                     self.defer(&refusal.message);

@@ -3,6 +3,7 @@
 
 //! The statements: SELECT, INSERT, UPDATE and DELETE, their targets and their clauses.
 
+use super::terms::BareForm;
 use super::{Brackets, PResult, ParseError, Parser};
 use crate::partiql::ast::{
     DeleteStatement, FromSource, InsertStatement, OrderBy, OrderTerm, Path, Projection, Returning,
@@ -31,7 +32,18 @@ impl Parser {
             self.bump();
             Ok(Statement::Update(self.update_led_by_from()?))
         } else if self.at_exists_statement() {
-            Ok(Statement::Exists(self.exists_statement()?))
+            let select = if self.outside_transaction {
+                self.bare_exists()?
+            } else {
+                self.exists_statement()?
+            };
+            // `EXISTS(...) AND 1 = 1` is refused as the EXISTS it holds
+            // (measured 2026-11-30 outside a transaction).
+            if self.outside_transaction && (self.is_keyword("AND") || self.is_keyword("OR")) {
+                let form = self.bare_rest(BareForm::Operator)?;
+                return self.refuse_bare(form);
+            }
+            Ok(Statement::Exists(select))
         } else {
             // A statement that starts with none of the statement keywords is
             // read as a bare expression and refused by what it is.
@@ -178,6 +190,18 @@ impl Parser {
             )
         {
             let message = format!("Unexpected path component at {line}:{column}:{root_len}");
+            // A nested EXISTS is read, so a syntax error in it comes first
+            // (measured 2026-12-15 outside a transaction).
+            if self.outside_transaction && self.in_exists && self.at_exists_statement() {
+                let table = self.table.clone();
+                self.exists_statement()?;
+                self.table = table;
+                deferred.get_or_insert(message);
+                return Ok(Path {
+                    root,
+                    steps: Vec::new(),
+                });
+            }
             self.bump();
             if !self.skip_parenthesized() {
                 return Err(ParseError::new(message));
@@ -233,6 +257,17 @@ impl Parser {
     }
 
     fn parse_from_source(&mut self) -> PResult<FromSource> {
+        // An EXISTS as the source, in an EXISTS, is read (measured
+        // 2026-12-15); the statement is refused as the EXISTS it holds.
+        if self.outside_transaction && self.in_exists && self.at_exists_statement() {
+            let table = self.table.clone();
+            self.exists_statement()?;
+            self.table = table;
+            return Ok(FromSource {
+                table: String::new(),
+                index: None,
+            });
+        }
         let table = match &self.peek().kind {
             // A quoted or an unquoted name (measured 2026-11-02: `FROM t` runs).
             TokenKind::QuotedIdent(s) => {

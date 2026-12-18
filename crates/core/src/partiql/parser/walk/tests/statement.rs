@@ -230,6 +230,204 @@ fn a_request_outside_a_transaction_refuses_exists_ahead_of_its_other_refusals() 
 }
 
 #[test]
+fn an_exists_in_any_position_is_refused_outside_a_transaction() {
+    use crate::partiql::parser::{EXISTS_OUTSIDE_TRANSACTION, parse_for_execute_statement};
+    // Measured 2026-11-30 on ExecuteStatement and BatchExecuteStatement.
+    let e = "EXISTS(SELECT * FROM \"t\" WHERE pk = 'a')";
+    let nested =
+        "EXISTS(SELECT * FROM \"t\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"t\" WHERE pk = 'a'))";
+    // ExecuteTransaction keeps its merge-base answer for each form.
+    let wf = |m: &str| Err(format!("{WF}{m}"));
+    for (sql, transaction) in [
+        (format!("({e})"), wf("Unexpected term")),
+        (format!("NOT {e}"), wf("Unexpected term")),
+        (
+            format!("{e} AND 1 = 1"),
+            wf("Unexpected token after expression"),
+        ),
+        (
+            format!("{e} OR 1 = 1"),
+            wf("Unexpected token after expression"),
+        ),
+        (nested.to_owned(), wf("Unexpected term")),
+        (format!("(({e}))"), wf("Unexpected term")),
+        (format!("NOT (({e}))"), wf("Unexpected term")),
+        (format!("(NOT {e})"), wf("Unexpected term")),
+        (format!("({e} = true)"), wf("Unexpected term")),
+        (
+            format!("{e} AND (1 = 1)"),
+            wf("Unexpected token after expression"),
+        ),
+        (format!("NOT {e} = true"), wf("Unexpected term")),
+        (format!("({e}) IN [true]"), wf("Unexpected term")),
+    ] {
+        assert_eq!(
+            parse_for_execute_statement(&sql, &[]).unwrap_err().message,
+            EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+        assert_eq!(
+            parse_for_request(&sql, &[])
+                .map(drop)
+                .map_err(|e| e.message),
+            transaction,
+            "{sql}"
+        );
+    }
+    // ExecuteTransaction answers an unclosed EXISTS with the parenthesis and
+    // defers the refusal of a presence operand behind a syntax error
+    // (measured 2026-12-15).
+    for (sql, message) in [
+        (
+            "EXISTS(SELECT * FROM \"tttttttttttt\" WHERE pk = 'a'",
+            "Expected RIGHT_PAREN",
+        ),
+        (
+            "EXISTS(SELECT * FROM \"tttttttttttt\" WHERE attribute_exists(1) AND pk = )",
+            "Unexpected term",
+        ),
+    ] {
+        assert_eq!(
+            parse_for_request(sql, &[]).map(drop).map_err(|e| e.message),
+            wf(message),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        parse_for_request("EXISTS(SELECT * FROM \"tttttttttttt\" WHERE sk IN 1)", &[])
+            .map(drop)
+            .map_err(|e| e.message),
+        Err(crate::partiql::parser::IN_OPERANDS.to_owned())
+    );
+    // The nested EXISTS, and the refusals of an IN and an IS MISSING that
+    // wait behind it, are for ExecuteStatement alone.
+    for sql in [
+        "EXISTS(SELECT * FROM \"tttttttttttt\" WHERE attribute_exists(1))",
+        "EXISTS(SELECT * FROM \"t\" WHERE 1 IN [EXISTS(SELECT * FROM \"t\" WHERE pk = 'a')])",
+        "EXISTS(SELECT * FROM \"t\" WHERE size(EXISTS(SELECT * FROM \"t\" WHERE pk = 'a')) = 1)",
+    ] {
+        assert_ne!(
+            parse_for_request(sql, &[]).map(drop).map_err(|e| e.message),
+            Err(EXISTS_OUTSIDE_TRANSACTION.to_owned()),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        parse_for_request(
+            "EXISTS(SELECT * FROM \"tttttttttttt\" WHERE attribute_exists(1))",
+            &[]
+        )
+        .map(drop)
+        .map_err(|e| e.message),
+        Err(
+            "Operator or function requires a document path; operator or function: attribute_exists"
+                .to_owned()
+        )
+    );
+    // A refusal inside the EXISTS is deferred behind the EXISTS text.
+    let inner = "EXISTS(SELECT * FROM \"t\" WHERE attribute_exists(1))";
+    for sql in [
+        format!("({inner})"),
+        format!("NOT {inner}"),
+        format!("{inner} AND 1 = 1"),
+        format!("(({e}))"),
+        format!("NOT (({e}))"),
+        format!("(NOT {e})"),
+        format!("({e} AND 1 = 1)"),
+        format!("({e} = true)"),
+        format!("{e} AND (1 = 1)"),
+        format!("{e} OR (pk = 'a')"),
+        format!("NOT {e} = true"),
+        format!("NOT {e} IN [1]"),
+        format!("NOT {e} BETWEEN 1 AND 2"),
+        format!("({e}) = true"),
+        format!("({e}) IN [true]"),
+        format!("{e} AND a = 1"),
+        // The refusals the parse stops at elsewhere wait in an EXISTS
+        // (measured 2026-12-15; `1 IS MISSING` is `attribute_not_exists`).
+        "NOT EXISTS(SELECT * FROM \"tttttttttttt\" WHERE sk IN 1)".to_owned(),
+        "NOT EXISTS(SELECT * FROM \"tttttttttttt\" WHERE 1 IS MISSING)".to_owned(),
+        "EXISTS(SELECT * FROM \"tttttttttttt\" WHERE sk IN 1)".to_owned(),
+        format!("EXISTS(SELECT * FROM \"tttttttttttt\" WHERE pk = 'a' AND {e} AND sk IN 1)"),
+        // A nested EXISTS with a path step, a bracket, a LIMIT or as the source.
+        format!("EXISTS(SELECT * FROM \"tttttttttttt\" WHERE {e}[0] = 1)"),
+        "EXISTS(SELECT * FROM \"tttttttttttt\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"tttttttttttt\" WHERE pk = 'a' LIMIT 1))"
+            .to_owned(),
+        format!("EXISTS(SELECT * FROM {e} WHERE pk = 'a')"),
+        // The flag of the outer EXISTS is back once the nested one is read.
+        format!("NOT EXISTS(SELECT * FROM \"tttttttttttt\" WHERE {e} AND attribute_exists(1))"),
+        // A nested EXISTS read by a path step, after a nested FROM.
+        "EXISTS(SELECT * FROM \"t\" WHERE EXISTS(SELECT * FROM \"t\" WHERE pk = 'a').a = 1)"
+            .to_owned(),
+        // The operators of the EXISTS do not count for the statement.
+        format!(
+            "NOT EXISTS(SELECT * FROM \"t\" WHERE a = 1{})",
+            " OR a = 1".repeat(150)
+        ),
+    ] {
+        assert_eq!(
+            parse_for_execute_statement(&sql, &[]).unwrap_err().message,
+            EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+    }
+    // A syntax error in the EXISTS, nested or not, still comes first.
+    for (sql, message) in [
+        (
+            "NOT EXISTS(SELECT * FROM \"t\" WHERE pk = )",
+            "Unexpected term",
+        ),
+        (
+            "(EXISTS(SELECT * FROM \"t\" WHERE attribute_exists(1) AND pk = ))",
+            "Unexpected term",
+        ),
+        (
+            "EXISTS(SELECT * FROM \"t\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"t\" WHERE pk = ))",
+            "Unexpected term",
+        ),
+        (
+            "(EXISTS(SELECT * FROM \"t\" WHERE pk = 'a')",
+            "Expected RIGHT_PAREN",
+        ),
+        (
+            "NOT EXISTS(SELECT * FROM \"t\" WHERE pk = 'a'",
+            "Expected RIGHT_PAREN",
+        ),
+        (
+            "EXISTS(SELECT * FROM \"t\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"t\" WHERE pk = 'a')",
+            "Expected RIGHT_PAREN",
+        ),
+        (
+            "NOT EXISTS(SELECT * FROM \"tttttttttttt\" WHERE sk IN 1 AND pk = )",
+            "Unexpected term",
+        ),
+        (
+            "NOT EXISTS(SELECT * FROM \"tttttttttttt\" WHERE 'x' IS NOT MISSING AND pk = )",
+            "Unexpected term",
+        ),
+        (
+            "EXISTS(SELECT * FROM \"tttttttttttt\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"tttttttttttt\" WHERE pk = 'a' LIMIT ))",
+            "Unexpected term",
+        ),
+        (
+            "NOT EXISTS(SELECT * FROM \"tttttttttttt\" WHERE pk = 'a' AND EXISTS(SELECT * FROM \"tttttttttttt\" WHERE pk = 'a') AND attribute_exists(1) AND pk = )",
+            "Unexpected term",
+        ),
+        // A nested EXISTS in a select list is read too.
+        (
+            "NOT EXISTS(SELECT EXISTS(SELECT FROM \"T\") FROM \"T\")",
+            "Expected identifier or an expression but found unexpected keyword 'from' in a select list.",
+        ),
+    ] {
+        assert_eq!(
+            parse_for_execute_statement(sql, &[]).unwrap_err().message,
+            format!("{WF}{message}"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn a_limit_clause_comes_after_the_table_name_rule_and_before_the_walk() {
     let members: Vec<String> = (0..101).map(|i| i.to_string()).collect();
     for condition in [
