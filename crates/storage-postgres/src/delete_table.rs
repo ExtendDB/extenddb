@@ -23,7 +23,7 @@ use extenddb_storage::error::StorageError;
 
 use crate::PostgresEngine;
 use crate::data::LockHolders;
-use crate::table_helpers::{IndexRow, TableRow};
+use crate::table_helpers::IndexRow;
 
 impl PostgresEngine {
     /// Core implementation of `delete_table` (H-5).
@@ -40,28 +40,22 @@ impl PostgresEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        // Lock and fetch the row atomically with SELECT ... FOR UPDATE. A
-        // DELETING row is fetched too, so DeleteTable of a table that is
-        // already being deleted is refused as the service refuses it, not
-        // answered as a table that does not exist.
-        let row: Option<TableRow> = sqlx::query_as(
-            r"SELECT table_name, key_schema, attribute_definitions, billing_mode,
-                      provisioned_throughput, stream_specification, table_status,
-                      EXTRACT(EPOCH FROM date_trunc('milliseconds', creation_date_time))::FLOAT8
-                          as creation_epoch,
-                      table_size_bytes, item_count, table_arn, table_id,
-                      deletion_protection_enabled, stream_label,
-                      table_class, sse_specification, on_demand_throughput,
-                      warm_throughput
-               FROM tables WHERE account_id = $1 AND table_name = $2
-                 AND table_status IN ('ACTIVE', 'CREATING', 'DELETING')
-               FOR UPDATE",
-        )
-        .bind(account_id)
-        .bind(&input.table_name)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
+        // Lock and fetch the row, waiting a bounded time for another
+        // session's lock on it (`delete_table_row.rs`).
+        let row =
+            match crate::delete_table_row::lock_table_row(&mut tx, account_id, &input.table_name)
+                .await
+            {
+                Ok(row) => row,
+                Err(e) => {
+                    // The explicit rollback ends the advisory lock before the
+                    // answer, so the next DeleteTable of the table queued
+                    // behind this one does not wait for the pool to roll the
+                    // dropped transaction back.
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+            };
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         if row.table_status == "DELETING" {
@@ -319,6 +313,8 @@ impl PostgresEngine {
                 // data tables leaked.
                 let engine = self.clone();
                 let table_arn = row.table_arn.clone();
+                let account = account_id.to_owned();
+                let table_name = row.table_name.clone();
                 let table_id = row.table_id.clone();
                 let task_index_ids = index_ids.clone();
                 let task_vector_index_ids = vector_index_ids.clone();
@@ -364,7 +360,8 @@ impl PostgresEngine {
                     // When another session holds it, a pass removes it: the
                     // pass that holds it, or the next one, which the wake
                     // starts, once the holder is done.
-                    if !remove_deleting_row(&engine.pool, &table_arn, &table_id).await? {
+                    let names = (account.as_str(), table_name.as_str());
+                    if !remove_deleting_row(&engine.pool, names, &table_arn, &table_id).await? {
                         engine.control_plane_notify.notify_one();
                     }
                     Ok(())
@@ -653,16 +650,29 @@ async fn drop_on_data_database(
 /// first and then waiting for a row a pass holds deadlocks with that pass
 /// when the table has tags. `Ok(false)`: the row is already removed, or
 /// another session holds it (a control-plane pass, or a request that returns
-/// at once on a `DELETING` row). Nothing is changed then, and the caller
+/// at once on a `DELETING` row), or the queued `DeleteTable`s below were not
+/// done within the row bound. Nothing is changed then, and the caller
 /// wakes the poller: the pass that holds the row removes it, or the next
 /// pass does once the holder is done.
+///
+/// The `DeleteTable`s of the table that queued behind the one that committed
+/// the row are waited for first (`wait_for_queued_deletes`), so each of them
+/// still sees the row `DELETING`. `names` is the account id and table name.
 async fn remove_deleting_row(
     catalog: &sqlx::PgPool,
+    names: (&str, &str),
     table_arn: &str,
     table_id: &str,
 ) -> Result<bool, StorageError> {
     let internal = |e: sqlx::Error| StorageError::Internal(e.to_string());
     let mut tx = catalog.begin().await.map_err(internal)?;
+    if !crate::delete_table_row::wait_for_queued_deletes(&mut tx, names.0, names.1)
+        .await
+        .map_err(internal)?
+    {
+        tx.rollback().await.map_err(internal)?;
+        return Ok(false);
+    }
     let locked: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM tables WHERE table_id = $1 AND table_status = 'DELETING' \
          FOR UPDATE SKIP LOCKED",
