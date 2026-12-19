@@ -1117,9 +1117,11 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
          (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET pk = 'z' WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
-        # Measured 2026-12-18: a statement whose condition is refused.
+        # Measured 2026-12-18: a statement whose condition is refused, on the
+        # item of the other statement. It is not charged, and it is not in
+        # the check for two statements on one item.
         ([UPDATE_A,
-          "UPDATE {t} SET a = 9 WHERE pk = '{ok2}' AND sk = 'b' AND begins_with(1, s)"],
+          "UPDATE {t} SET a = 9 WHERE pk = '{ok}' AND sk = 'b' AND begins_with(1, s)"],
          "TOTAL", (2.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET g = 1 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
