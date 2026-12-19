@@ -61,16 +61,21 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
                 .is_some_and(|key| matches!(key_comparison(key, *op, r, keys), Role::OnKey));
             comparison_role(&[l, r], scan, keys)
         }
-        WhereExpr::Between(v, low, high) => match bare_key(v, keys) {
-            Some(key) if is_value(low) && is_value(high) => {
-                if Some(key) == keys.sort {
-                    Role::Sort(SortCondition::Between(low, high))
-                } else {
-                    Role::OnKey
-                }
+        WhereExpr::Between(v, low, high) => {
+            if let Some(key) = size_of_key(&[v, low, high], keys) {
+                return Role::PathAndKey(key);
             }
-            key => comparison_role(&[v, low, high], key == Some(keys.partition), keys),
-        },
+            match bare_key(v, keys) {
+                Some(key) if is_value(low) && is_value(high) => {
+                    if Some(key) == keys.sort {
+                        Role::Sort(SortCondition::Between(low, high))
+                    } else {
+                        Role::OnKey
+                    }
+                }
+                key => comparison_role(&[v, low, high], key == Some(keys.partition), keys),
+            }
+        }
         WhereExpr::BeginsWith(v, prefix) => match bare_key(v, keys) {
             Some(key) if is_value(prefix) => {
                 if Some(key) == keys.sort {
@@ -86,10 +91,13 @@ pub(super) fn role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
         // list it is one more predicate on the key (measured 2026-11-02:
         // `pk = 'a' AND sk IN [a]` runs).
         WhereExpr::In(v, items) => {
+            let operands: Vec<&Operand> = std::iter::once(v).chain(items).collect();
+            if let Some(key) = size_of_key(&operands, keys) {
+                return Role::PathAndKey(key);
+            }
             if bare_key(v, keys).is_some() {
                 return Role::OnKey;
             }
-            let operands: Vec<&Operand> = std::iter::once(v).chain(items).collect();
             comparison_role(&operands, false, keys)
         }
         // `contains` with another attribute or a function of one first tests
@@ -230,8 +238,23 @@ fn negation_role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
             Some(key) => Role::KeyAndPath(key),
             None => Role::Filter,
         }
+    } else if let Some(key) = negated_size_key(expr.without_nots().1, keys) {
+        // The NOT forms of `size(<key>) IN` and `BETWEEN` are a filter on the
+        // key too, as without the NOT (see [`size_of_key`]).
+        Role::PathAndKey(key)
     } else {
         other_role(expr, keys)
+    }
+}
+
+/// The key a `size(<key>)` names in an IN or BETWEEN.
+fn negated_size_key<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Option<&'a str> {
+    match expr {
+        WhereExpr::Between(v, low, high) => size_of_key(&[v, low, high], keys),
+        WhereExpr::In(v, items) => {
+            size_of_key(&std::iter::once(v).chain(items).collect::<Vec<_>>(), keys)
+        }
+        _ => None,
     }
 }
 
@@ -317,6 +340,26 @@ fn mirror(op: CompareOp) -> CompareOp {
         CompareOp::Gt => CompareOp::Lt,
         CompareOp::Ge => CompareOp::Le,
     }
+}
+
+/// The key attribute a `size` call among `operands` takes as its argument
+/// (measured 2026-12-07 on #1673: `size(sk) IN [1]` and `size(sk) BETWEEN 1
+/// AND 1` are refused as a filter on a key, `size(sk) = 1` runs).
+// shortcut: only the first argument of `size` is read, so `size(sk, 1) IN [1]`
+// (a wrong operand count, whose service answer is not measured) is refused as
+// a filter on the key; read every argument if the service answers the arity error.
+fn size_of_key<'a>(operands: &[&'a Operand], keys: KeyNames<'_>) -> Option<&'a str> {
+    operands.iter().find_map(|op| match op {
+        Operand::Function(name, args) if name == "size" => {
+            args.first().and_then(|arg| match arg {
+                // A path into a key names the key too (measured 2026-12-16:
+                // `size(sk.x) IN [1]` and `size(sk[0]) IN [1]`).
+                Operand::Path(path) if keys.is_key(&path.root) => Some(path.root.as_str()),
+                _ => None,
+            })
+        }
+        _ => None,
+    })
 }
 
 /// The key attribute an operand names as a bare path.
