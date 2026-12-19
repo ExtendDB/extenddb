@@ -50,9 +50,12 @@
 //!   is fixed per function, `attribute_exists` and `attribute_not_exists`
 //!   take a document path (`attribute_type(:v, :t)` is accepted), a `:value`
 //!   operand of `begins_with` is a string or binary and a `size` call operand
-//!   is refused as a number, the first operand checked first, and the second
+//!   is refused as a number, the first operand checked first, the second
 //!   operand of `attribute_type` is a `:value` string naming a type (a `size`
-//!   call is refused as a number, a document path with the list of every type);
+//!   call is refused as a number, a document path with the list of every
+//!   type), and a `:value` operand of `size` is not a number, a BOOL or a
+//!   NULL, and a `size` call operand is refused as a number (measured
+//!   2026-12-18: `size(:v) < :l` names `size`);
 //! - a comparison or `BETWEEN` with an ordering operator: a placeholder
 //!   operand is a string, number, or binary;
 //! - a `BETWEEN` with two value bounds, after the operand types: the bounds

@@ -93,7 +93,7 @@ const CONDITIONAL_OPERATORS: &[&str] = &["OR", "AND"];
 
 /// The values of an `Expected` entry's `ComparisonOperator`, in the order of
 /// this form.
-const COMPARISON_OPERATORS: &[&str] = &[
+pub(crate) const COMPARISON_OPERATORS: &[&str] = &[
     "IN",
     "NULL",
     "BETWEEN",
