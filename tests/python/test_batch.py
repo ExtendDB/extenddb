@@ -473,8 +473,10 @@ VE = "ValidationException"
 # string, a null or an attribute value fault in another table, in either
 # order, and for an array where an object goes, and the table count clause
 # for an attribute value {"S": null}, {"BOOL": "true"} or {} alone (measured
-# 2026-12-02). The table names are random, so the order of the two values by
-# name changes from run to run.
+# 2026-12-02). It answered a SerializationException for a string with a phrase
+# of a ValidationException text, such as "may not be empty", where a boolean
+# goes (measured 2026-12-19). The table names are random, so the order of the
+# two values by name changes from run to run.
 @pytest.mark.parametrize(
     ("operation", "tables", "odd", "code"),
     [
@@ -534,6 +536,14 @@ VE = "ValidationException"
         pytest.param("BatchWriteItem", 26, {5: _put_x({"S": None})}, VE, id="write_s_null"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({"BOOL": "true"})}, VE, id="write_bool"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({})}, VE, id="write_empty_value"),
+        pytest.param("BatchGetItem", 101, {5: _read("may not be empty")}, SE, id="get_read_phrase"),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: _put_x({"BOOL": "parameter values were invalid"})},
+            SE,
+            id="write_bool_phrase",
+        ),
     ],
 )
 def test_batch_type_fault_over_the_table_count(

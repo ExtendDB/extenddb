@@ -645,17 +645,21 @@ fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
 /// [`reads_as_boolean`] says so, and no member that the request does not
 /// name. Each of these keeps the count clause: measured 2026-11-20,
 /// 2026-11-21 and 2026-12-02, and 2026-11-25 for `"TRUE"`, `"True"`, `"1"`,
-/// `"yes"`, `"FALSE"` and `"0"`.
+/// `"yes"`, `"FALSE"` and `"0"`. The text is serde's type error, which
+/// starts with `invalid type` and quotes the value, after the prefix of
+/// [`crate::serialization_exception`]. It is not read for the phrases of
+/// [`crate::deserialize_error`]: the service answers a
+/// `SerializationException` to a string such as `"may not be empty"` where a
+/// boolean goes (measured 2026-12-19).
 fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
     let request = if operation == "BatchGetItem" {
         &BATCH_GET
     } else {
         &BATCH_WRITE
     };
-    match crate::deserialize_error(other_type(body, request)?) {
-        fault @ DynamoDbError::SerializationException(_) => Some(fault),
-        _ => None,
-    }
+    Some(crate::serialization_exception(
+        other_type(body, request)?.to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -995,7 +999,9 @@ mod tests {
         // hold a fault that a typed parse stops at in an earlier table and a
         // value of another type in a later one, then the two in the other order.
         // Row 38, a table with no requests beside a map where a list goes,
-        // has the service's error type (measured 2026-12-18).
+        // has the service's error type (measured 2026-12-18). So do rows 39
+        // and 40, which hold a string with a phrase of a `ValidationException`
+        // text where a boolean goes (measured 2026-12-19).
         let many = names(101);
         // `n` tables of one item each, with the value of `odd` at its indexes.
         let body = |op: &str, n: usize, odd: &[(usize, Value)]| {
@@ -1098,6 +1104,13 @@ mod tests {
             (bw, 26, vec![(5, put_x(json!({"S": 1})))], ser()),
             (bw, 26, vec![(5, empty_value())], quoted()),
             (bw, 2, vec![(0, json!([])), (1, json!({"x": 1}))], ser()),
+            (bg, 101, vec![(5, read("may not be empty"))], ser()),
+            (
+                bw,
+                26,
+                vec![(5, put_x(json!({"BOOL": "parameter values were invalid"})))],
+                ser(),
+            ),
         ];
         let failed: Vec<String> = cases
             .into_iter()
