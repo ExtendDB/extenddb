@@ -1,13 +1,15 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A request whose index `Create` has a throughput below 1 or an empty key
-//! schema skips the member constraints and keeps the answers of the rules
+//! A request whose index `Create` has a throughput below 1, an empty key
+//! schema or a key `AttributeName` outside 1 to 255 characters skips the
+//! member constraints and keeps the answers of the rules
 //! after them: the table figures after the billing mode rules, the index
 //! names one at a time, and the `Create` sentence. DynamoDB lists the
 //! `Create`'s clauses with the others in one message (measured in us-east-1
-//! on 2026-12-18, twice per request, on a table name that does not exist,
-//! given beside each row); that difference is tracked in #2455.
+//! on 2026-12-18 and, for the key name, 2026-12-19, twice per request, on a
+//! table name that does not exist, given beside each row); those differences
+//! are tracked in #2455 and, for the key name, #2271.
 
 use std::sync::Arc;
 
@@ -23,6 +25,8 @@ const CREATE_BELOW_ONE: &str = "One or more parameter values were invalid: ReadC
      and WriteCapacityUnits must both be greater than or equal to 1 for index: gix";
 const EMPTY_KEY_SCHEMA: &str =
     "One or more parameter values were invalid: KeySchema must not be empty for GSI creation";
+const UNDEFINED_KEY: &str = "One or more parameter values were invalid: Some index key \
+     attributes are not defined in AttributeDefinitions. Keys: [{key}], AttributeDefinitions: [k0]";
 const AT_LEAST_ONE: &str = "Member must have value greater than or equal to 1";
 const SHORT: &str = "Member must have length greater than or equal to 3";
 
@@ -45,6 +49,20 @@ fn create(throughput: Value, key_count: usize) -> Value {
         action["ProvisionedThroughput"] = throughput;
     }
     json!({ "Create": action })
+}
+
+/// A `Create` of `gix` keyed on the one HASH element `key`, without a
+/// throughput.
+fn create_on(key: &str) -> Value {
+    json!({ "Create": {
+        "IndexName": "gix",
+        "KeySchema": [{ "AttributeName": key, "KeyType": "HASH" }],
+        "Projection": { "ProjectionType": "ALL" },
+    } })
+}
+
+fn undefined_key(key: &str) -> String {
+    UNDEFINED_KEY.replace("{key}", key)
 }
 
 fn update(name: &str, throughput: Value) -> Value {
@@ -109,9 +127,14 @@ fn keeps(updates: Value) -> bool {
 }
 
 /// The rule follows the `Create` checks of `validate_gsi_updates`: a figure
-/// below 1 in a given throughput, or no key element.
+/// below 1 in a given throughput, or no key element. A key name outside 1 to
+/// 255 characters counts too.
 #[test]
 fn a_create_keeps_its_sentence_by_the_create_rules() {
+    let k255 = "k".repeat(255);
+    let k256 = "k".repeat(256);
+    let e256 = "\u{e9}".repeat(256);
+    let e255 = "\u{e9}".repeat(255);
     for (what, updates, expected) in [
         ("a Create at 0 and 0", json!([create(pt(0, 0), 1)]), true),
         (
@@ -147,6 +170,30 @@ fn a_create_keeps_its_sentence_by_the_create_rules() {
         ),
         ("a Create of 9 keys", json!([create(Value::Null, 9)]), false),
         ("an Update at 0", json!([update("g2x", pt(0, 0))]), false),
+        ("a Create keyed on ''", json!([create_on("")]), true),
+        ("a Create keyed on 256 k", json!([create_on(&k256)]), true),
+        (
+            "a Create keyed on 256 e-acute",
+            json!([create_on(&e256)]),
+            true,
+        ),
+        (
+            "an Update at 0, then a Create keyed on ''",
+            json!([update("g2x", pt(0, 0)), create_on("")]),
+            true,
+        ),
+        (
+            "an Update at 0, then a Create keyed on 256 k",
+            json!([update("g2x", pt(0, 0)), create_on(&k256)]),
+            true,
+        ),
+        ("a Create keyed on 'z'", json!([create_on("z")]), false),
+        ("a Create keyed on 255 k", json!([create_on(&k255)]), false),
+        (
+            "a Create keyed on 255 e-acute",
+            json!([create_on(&e255)]),
+            false,
+        ),
     ] {
         assert_eq!(keeps(updates), expected, "{what}");
     }
@@ -167,7 +214,38 @@ async fn a_create_below_one_or_without_keys_keeps_the_earlier_answer() {
         "globalSecondaryIndexUpdates.1.member.update.indexName",
         SHORT,
     );
+    let k256 = "k".repeat(256);
     let rows: Vec<(&str, Value, String)> = vec![
+        // DynamoDB: 3 clauses, the Create's key name and then the Update's two.
+        (
+            "a Create keyed on '', then an Update at 0",
+            request(json!([create_on(""), update("g2x", pt(0, 0))]), json!({})),
+            undefined_key(""),
+        ),
+        // DynamoDB: 3 clauses, the Update's two and then the Create's key name.
+        (
+            "an Update at 0, then a Create keyed on ''",
+            request(json!([update("g2x", pt(0, 0)), create_on("")]), json!({})),
+            undefined_key(""),
+        ),
+        // DynamoDB: 3 clauses, the Create's key name and then the Update's two.
+        (
+            "a Create keyed on 256 characters, then an Update at 0",
+            request(
+                json!([create_on(&k256), update("g2x", pt(0, 0))]),
+                json!({}),
+            ),
+            undefined_key(&k256),
+        ),
+        // DynamoDB: 3 clauses, the Update's two and then the Create's key name.
+        (
+            "an Update at 0, then a Create keyed on 256 characters",
+            request(
+                json!([update("g2x", pt(0, 0)), create_on(&k256)]),
+                json!({}),
+            ),
+            undefined_key(&k256),
+        ),
         // DynamoDB: 4 clauses, the Create's two and then the Update's two.
         (
             "a Create at 0 and 0, then an Update at 0",
@@ -258,15 +336,20 @@ async fn a_create_below_one_or_without_keys_keeps_the_earlier_answer() {
     }
 }
 
-/// A Create at 1 and 1, or without a throughput, keeps the member answer
-/// (measured: the Update's two clauses).
+/// A Create at 1 and 1, without a throughput, or keyed on an undefined name
+/// of 1 or 255 characters keeps the member answer (measured: the Update's two
+/// clauses).
 #[tokio::test]
 async fn a_create_at_one_or_without_a_throughput_keeps_the_member_answer() {
     let ctx = context().await;
     let zero2 = both_zero("globalSecondaryIndexUpdates.2.member.update.provisionedThroughput");
+    let k255 = "k".repeat(255);
     for (what, first) in [
         ("a Create at 1 and 1", create(pt(1, 1), 1)),
         ("a Create without a throughput", create(Value::Null, 1)),
+        ("a Create keyed on 'z'", create_on("z")),
+        ("a Create keyed on 'zz'", create_on("zz")),
+        ("a Create keyed on 255 characters", create_on(&k255)),
     ] {
         let body = request(json!([first, update("g2x", pt(0, 0))]), json!({}));
         assert_eq!(

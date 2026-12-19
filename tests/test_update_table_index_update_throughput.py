@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import pytest
 from botocore.exceptions import ClientError
+from conftest import _is_real_dynamodb
 
 AT_LEAST_ONE = "Member must have value greater than or equal to 1"
 SHORT = "Member must have length greater than or equal to 3"
@@ -171,15 +172,11 @@ def test_an_update_at_one_or_more_reaches_the_table_lookup(
     assert err["Code"] == "ResourceNotFoundException", err
 
 
-CREATE_BELOW_ONE = ("One or more parameter values were invalid: ReadCapacityUnits and "
-                    "WriteCapacityUnits must both be greater than or equal to 1 for index: gix")
-EMPTY_KEY_SCHEMA = ("One or more parameter values were invalid: KeySchema must not be empty "
-                    "for GSI creation")
-
-
-def _create(read: int | None = None, write: int | None = None, keys: int = 1) -> dict:
+def _create(read: int | None = None, write: int | None = None, keys: int = 1,
+            key: str | None = None) -> dict:
+    names = [key] if key is not None else [f"k{i}" for i in range(keys)]
     create = {"IndexName": "gix",
-              "KeySchema": [{"AttributeName": f"k{i}", "KeyType": "HASH"} for i in range(keys)],
+              "KeySchema": [{"AttributeName": n, "KeyType": "HASH"} for n in names],
               "Projection": {"ProjectionType": "ALL"}}
     if read is not None:
         create["ProvisionedThroughput"] = _pt(read, write)
@@ -191,28 +188,87 @@ def _with_create(*updates: dict) -> dict:
             "GlobalSecondaryIndexUpdates": list(updates)}
 
 
-# A request whose index Create has a throughput below 1 or an empty key schema
-# keeps ExtendDB's sentence for that Create, ahead of the Update and index name
-# clauses above. DynamoDB lists the Create's clauses with the others in one
-# message (measured 2026-12-18: 4, 3, 3 and 2 clauses for these rows); that
-# difference is tracked in #2455.
+def _create_pt(position: int) -> str:
+    return f"globalSecondaryIndexUpdates.{position}.member.create.provisionedThroughput"
+
+
+def _key_name(value: str, position: int, constraint: str) -> str:
+    return _clause(
+        value, f"globalSecondaryIndexUpdates.{position}.member.create.keySchema.1.member.attributeName",
+        constraint)
+
+
+EMPTY = "Member must have length greater than or equal to 1"
+LONG = "Member must have length less than or equal to 255"
+K256 = "k" * 256
+
+# ExtendDB answers a request whose index Create has a throughput below 1, an
+# empty key schema or a key name outside 1 to 255 characters with its own
+# sentence for that Create, ahead of the clauses above. DynamoDB lists the
+# Create's clause with the others in one message, in member order (measured
+# 2026-12-18 and 2026-12-19, twice per request).
+CREATE_OWN_SENTENCE = pytest.mark.xfail(
+    not _is_real_dynamodb(),
+    reason="ExtendDB answers an index Create throughput below 1 or an empty key schema "
+           "with its own sentence (#2455)",
+    raises=AssertionError,
+    strict=True,
+)
+CREATE_KEY_NAME = pytest.mark.xfail(
+    not _is_real_dynamodb(),
+    reason="ExtendDB does not check an index Create key name length in UpdateTable (#2271)",
+    raises=AssertionError,
+    strict=True,
+)
 CREATE_CASES = [
-    ("a Create at 0 and 0, then an Update at 0",
-     _with_create(_create(0, 0), _update("g2x", 0, 0)), CREATE_BELOW_ONE),
-    ("a Create with an empty key schema, then an Update at 0",
-     _with_create(_create(keys=0), _update("g2x", 0, 0)), EMPTY_KEY_SCHEMA),
-    ("an Update at 0, then a Create at a read of 0",
-     _with_create(_update("g2x", 0, 0), _create(0, 5)), CREATE_BELOW_ONE),
-    ("a Create at a read of 0, then a short Delete name",
-     _with_create(_create(0, 5), {"Delete": {"IndexName": "ab"}}), CREATE_BELOW_ONE),
+    pytest.param(_with_create(_create(0, 0), _update("g2x", 0, 0)),
+                 [*_zero(_create_pt(1)), *_zero(_update_pt(2))],
+                 id="a Create at 0 and 0, then an Update at 0", marks=CREATE_OWN_SENTENCE),
+    pytest.param(_with_create(_create(keys=0), _update("g2x", 0, 0)),
+                 [_clause("[]", "globalSecondaryIndexUpdates.1.member.create.keySchema", EMPTY),
+                  *_zero(_update_pt(2))],
+                 id="a Create with an empty key schema, then an Update at 0",
+                 marks=CREATE_OWN_SENTENCE),
+    pytest.param(_with_create(_update("g2x", 0, 0), _create(0, 5)),
+                 [*_zero(_update_pt(1)),
+                  _clause("0", f"{_create_pt(2)}.readCapacityUnits", AT_LEAST_ONE)],
+                 id="an Update at 0, then a Create at a read of 0", marks=CREATE_OWN_SENTENCE),
+    pytest.param(_with_create(_create(0, 5), {"Delete": {"IndexName": "ab"}}),
+                 [_clause("0", f"{_create_pt(1)}.readCapacityUnits", AT_LEAST_ONE),
+                  _clause("ab", "globalSecondaryIndexUpdates.2.member.delete.indexName", SHORT)],
+                 id="a Create at a read of 0, then a short Delete name",
+                 marks=CREATE_OWN_SENTENCE),
+    pytest.param(_with_create(_create(key=""), _update("g2x", 0, 0)),
+                 [_key_name("", 1, EMPTY), *_zero(_update_pt(2))],
+                 id="a Create keyed on '', then an Update at 0", marks=CREATE_KEY_NAME),
+    pytest.param(_with_create(_update("g2x", 0, 0), _create(key="")),
+                 [*_zero(_update_pt(1)), _key_name("", 2, EMPTY)],
+                 id="an Update at 0, then a Create keyed on ''", marks=CREATE_KEY_NAME),
+    pytest.param(_with_create(_create(key=K256), _update("g2x", 0, 0)),
+                 [_key_name(K256, 1, LONG), *_zero(_update_pt(2))],
+                 id="a Create keyed on 256 characters, then an Update at 0",
+                 marks=CREATE_KEY_NAME),
+    pytest.param(_with_create(_update("g2x", 0, 0), _create(key=K256)),
+                 [*_zero(_update_pt(1)), _key_name(K256, 2, LONG)],
+                 id="an Update at 0, then a Create keyed on 256 characters",
+                 marks=CREATE_KEY_NAME),
 ]
 
 
-@pytest.mark.parametrize(("what", "request_members", "message"), CREATE_CASES,
-                         ids=[c[0] for c in CREATE_CASES])
-def test_a_create_below_one_or_without_keys_keeps_its_sentence(
-    dynamodb_client_no_validation, unique_table_name, what, request_members, message
+@pytest.mark.parametrize(("request_members", "clauses"), CREATE_CASES)
+def test_a_create_clause_answers_with_the_other_member_clauses(
+    dynamodb_client_no_validation, unique_table_name, request_members, clauses
 ):
     err = _refusal(dynamodb_client_no_validation, TableName=unique_table_name, **request_members)
-    assert err["Code"] == "ValidationException", (what, err)
-    assert err["Message"] == message, what
+    assert err["Code"] == "ValidationException", err
+    assert err["Message"] == _detected(clauses)
+
+
+@pytest.mark.parametrize("key", ["z", "zz", "k" * 255])
+def test_a_create_keyed_on_an_undefined_name_of_1_to_255_characters_keeps_the_member_answer(
+    dynamodb_client_no_validation, unique_table_name, key
+):
+    err = _refusal(dynamodb_client_no_validation, TableName=unique_table_name,
+                   **_with_create(_create(key=key), _update("g2x", 0, 0)))
+    assert err["Code"] == "ValidationException", err
+    assert err["Message"] == _detected(_zero(_update_pt(2)))

@@ -112,10 +112,11 @@ pub async fn handle_update_table(
     // The member constraints of the table throughput and the index updates
     // (a figure below 1, an index name of a bad length or pattern) answer in
     // one message before the billing mode rules (measured 2026-12-17). A
-    // request whose index Create has a throughput below 1 or an empty key
-    // schema skips them and keeps the earlier order below: the table figures
-    // after the billing mode rules, the index names one at a time, and the
-    // Create's own sentence in `validate_gsi_updates`.
+    // request whose index Create has a throughput below 1, an empty key
+    // schema or a key name outside 1 to 255 characters skips them and keeps
+    // the earlier order below: the table figures after the billing mode
+    // rules, the index names one at a time, and the Create's own sentence in
+    // `validate_gsi_updates`.
     let members_first = !crate::gsi_update_members::create_keeps_its_sentence(&input);
     if members_first {
         crate::gsi_update_members::refuse_member_faults(&input)?;

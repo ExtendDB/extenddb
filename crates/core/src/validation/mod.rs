@@ -185,7 +185,7 @@ mod index_name_tests;
 
 /// The length bounds of an attribute name in a `KeySchema` or
 /// `AttributeDefinitions` member, in characters.
-const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
+pub const KEY_ATTRIBUTE_NAME_BOUNDS: (usize, usize) = (1, 255);
 
 /// Refuse a `CreateTable` key attribute name outside 1 to 255 characters
 /// (`KEY_ATTRIBUTE_NAME_BOUNDS`), with one clause per name, in the order

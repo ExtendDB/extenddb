@@ -43,17 +43,28 @@
 //! them skips this check ([`create_keeps_its_sentence`]), so it keeps the
 //! answer of the earlier rules: the table figures, the index names and the
 //! `Create` sentence, each alone and in their earlier place (#2455).
+//!
+//! The same holds for a `Create` key `AttributeName` of 0 or more than 255
+//! characters. The service lists `Value '<name>' at 'globalSecondaryIndexUpdates.
+//! <i>.member.create.keySchema.<k>.member.attributeName' failed to satisfy
+//! constraint: Member must have length ...` in the element's place among
+//! these clauses (measured 2026-12-19 at 0 and 256 characters, before and
+//! after an `Update` at 0 and 0). ExtendDB does not check that length in
+//! `UpdateTable` (#2271), so such a request skips this check too and keeps
+//! the undefined key sentence it answered before.
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::UpdateTableInput;
-use extenddb_core::validation::{INDEX_NAME_BOUNDS, MemberFaults};
+use extenddb_core::validation::{INDEX_NAME_BOUNDS, KEY_ATTRIBUTE_NAME_BOUNDS, MemberFaults};
 use serde_json::Value;
 
-/// Whether an index `Create` of `input` has a throughput below 1 or an empty
-/// key schema, by the rules [`crate::gsi_updates::validate_gsi_updates`]
-/// applies to it: a `ProvisionedThroughput` with a figure below 1 (a `Create`
-/// without one passes), and a `KeySchema` with no element. When it does,
-/// `handle_update_table` does not call [`refuse_member_faults`].
+/// Whether an index `Create` of `input` has a throughput below 1, an empty
+/// key schema, or a key `AttributeName` outside 1 to 255 characters. The
+/// first two follow the rules [`crate::gsi_updates::validate_gsi_updates`]
+/// applies to a `Create`: a `ProvisionedThroughput` with a figure below 1 (a
+/// `Create` without one passes), and a `KeySchema` with no element. The
+/// length is counted in characters, as `CreateTable` counts it. When one
+/// holds, `handle_update_table` does not call [`refuse_member_faults`].
 pub(crate) fn create_keeps_its_sentence(input: &UpdateTableInput) -> bool {
     input
         .global_secondary_index_updates
@@ -67,6 +78,10 @@ pub(crate) fn create_keeps_its_sentence(input: &UpdateTableInput) -> bool {
             )
             .is_err()
                 || crate::gsi_create_keys::refuse_empty_key_schema(create).is_err()
+                || create.key_schema.iter().any(|key| {
+                    let (min, max) = KEY_ATTRIBUTE_NAME_BOUNDS;
+                    !(min..=max).contains(&key.attribute_name.chars().count())
+                })
         })
 }
 
