@@ -247,7 +247,7 @@ fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError>
             {
                 None
             }
-            ("Limit", Value::Number(_)) => None,
+            ("Limit" | "Segment" | "TotalSegments", Value::Number(_)) => None,
             ("ExpressionAttributeNames", Value::Object(names)) => read(
                 name,
                 Value::Object(

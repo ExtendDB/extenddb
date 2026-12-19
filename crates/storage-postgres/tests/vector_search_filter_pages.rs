@@ -233,3 +233,46 @@ async fn every_page_reads_the_snapshot_of_the_first() {
     })
     .await;
 }
+
+/// Copies of `p0` written beside the engine, more than the 21,056 rows that the reads
+/// in the order of the score's lower bound take for `top_k` 1. All of them score the
+/// same, so the reads take them in address order, and the last copy, the only one with
+/// `Price` 2, is left to the read of the rest of the partition.
+const COPIES: usize = 22_000;
+
+#[tokio::test]
+async fn the_read_of_the_rest_finds_a_match_after_the_ordered_reads() {
+    run(
+        "DOT_PRODUCT",
+        &[("p0", "US", 1.0, 2.0, Some("1"))],
+        async |f: &Fixture| {
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&f.data_url)
+                .await
+                .expect("connect to the data database");
+            let table: String = sqlx::query_scalar(
+                "SELECT tablename::text FROM pg_tables WHERE tablename LIKE '\\_ddb\\_vec\\_%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("find the vector table");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO \"{table}\" (part, base_pk, embedding, nrm, item_data) \
+                 SELECT part, base_pk || '-' || g, embedding, nrm, jsonb_set(jsonb_set(item_data, \
+                 '{{id,S}}', to_jsonb(base_pk || '-' || g)), '{{Price,N}}', \
+                 to_jsonb(CASE WHEN g = $1 THEN '2' ELSE '1' END)) \
+                 FROM \"{table}\", generate_series(1, $1) AS g ORDER BY g"
+            )))
+            .bind(i32::try_from(COPIES).expect("a row count"))
+            .execute(&pool)
+            .await
+            .expect("copy the row");
+            pool.close().await;
+            let v = values(&[("us", "S:US"), ("p", "2")]);
+            let hits = search(f, "Country = :us AND Price = :p", &v, &[1.0, 2.0], 1).await;
+            assert_eq!(hits, [(format!("p0-{COPIES}"), 5.0)]);
+        },
+    )
+    .await;
+}

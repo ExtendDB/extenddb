@@ -48,6 +48,7 @@ impl Serialize for AttributeValue {
             Self::N(v) => map.serialize_entry("N", v)?,
             Self::B(v) => map.serialize_entry("B", &BASE64.encode(v))?,
             Self::SS(v) => map.serialize_entry("SS", &v.iter().collect::<Vec<_>>())?,
+            Self::NS(v) if ITEM_API_ORDER.get() => map.serialize_entry("NS", &numeric_order(v))?,
             Self::NS(v) => map.serialize_entry("NS", &v.iter().collect::<Vec<_>>())?,
             Self::BS(v) => {
                 let encoded: Vec<String> = v.iter().map(|b| BASE64.encode(b)).collect();
@@ -60,6 +61,94 @@ impl Serialize for AttributeValue {
         }
         map.end()
     }
+}
+
+thread_local! {
+    /// Set while [`in_answer_order`] writes the error answer of an operation
+    /// that lists number sets by value.
+    static ITEM_API_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the answers of `operation` list the members of each `NS` in
+/// numeric order. `DynamoDB` lists them so in the items that `GetItem`,
+/// `Query`, `Scan`, `BatchGetItem`, `TransactGetItems` and `SearchVectors`
+/// return, in the `Attributes` of `PutItem`, `UpdateItem` and `DeleteItem`,
+/// and in the item of a failed condition of those writes and of
+/// `TransactWriteItems` (measured 2026-12-15 and 2026-12-16). Every other
+/// answer and the text that the backends store list them in the text order
+/// of the members, as 1.1.0 did. The answers of the `PartiQL` operations and
+/// stream records are among them, where `DynamoDB` uses another order
+/// (#2292). The `PartiQL` operations read and write through the handlers of
+/// these operations, so each transport applies the order to the answer of
+/// the operation that the request names.
+fn lists_number_sets_by_value(operation: &str) -> bool {
+    matches!(
+        operation,
+        "GetItem"
+            | "Query"
+            | "Scan"
+            | "BatchGetItem"
+            | "TransactGetItems"
+            | "SearchVectors"
+            | "PutItem"
+            | "UpdateItem"
+            | "DeleteItem"
+            | "TransactWriteItems"
+    )
+}
+
+/// Put the members of each `NS` in `answer`, the answer of `operation`, in
+/// numeric order when [`lists_number_sets_by_value`] says so. In these
+/// answers an object whose one member is `NS` holding strings is an `NS`
+/// value: an item maps attribute names to objects, and the `Responses` of
+/// `BatchGetItem` maps table names to lists of items.
+pub fn order_answer(operation: &str, answer: &mut serde_json::Value) {
+    fn order(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.len() == 1
+                    && let Some(serde_json::Value::Array(members)) = map.get_mut("NS")
+                    && members.iter().all(serde_json::Value::is_string)
+                {
+                    members.sort_by_cached_key(|n| {
+                        crate::expression::number_value(n.as_str().unwrap_or_default())
+                    });
+                } else {
+                    map.values_mut().for_each(order);
+                }
+            }
+            serde_json::Value::Array(values) => values.iter_mut().for_each(order),
+            _ => {}
+        }
+    }
+    if lists_number_sets_by_value(operation) {
+        order(answer);
+    }
+}
+
+/// Run `write`, which writes the error answer of `operation`, with the
+/// members of each `NS` it serializes in numeric order when
+/// [`lists_number_sets_by_value`] says so: the item of a failed condition.
+pub fn in_answer_order<R>(operation: &str, write: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ITEM_API_ORDER.set(self.0);
+        }
+    }
+    let _restore = Restore(ITEM_API_ORDER.replace(lists_number_sets_by_value(operation)));
+    write()
+}
+
+/// The members of an `NS` in the order the service lists them in an item
+/// that an item API returns: by value, as the expression evaluator compares
+/// numbers (measured 2026-12-15). A member that is not a number the service
+/// can store comes first, in text order: only a request that the number check
+/// refuses, or an item that an older release stored, can hold one.
+fn numeric_order(set: &BTreeSet<String>) -> Vec<&String> {
+    let mut members: Vec<&String> = set.iter().collect();
+    members.sort_by_cached_key(|n| crate::expression::number_value(n));
+    members
 }
 
 impl<'de> Deserialize<'de> for AttributeValue {
@@ -75,6 +164,8 @@ pub const EMPTY_ATTRIBUTE_VALUE: &str =
     "Supplied AttributeValue is empty, must contain exactly one of the supported datatypes";
 /// The deserializer's text for a value with more than one type descriptor.
 pub const MULTI_ATTRIBUTE_VALUE: &str = "Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes";
+/// The deserializer's text for an `SS` member that is not a string.
+pub const NULL_SET_MEMBER: &str = "One or more parameter values were invalid: An string set may not have a null string as a member";
 
 /// The service's texts for a `B` value or a `BS` member it cannot decode
 /// (measured 2026-11-20), with its spelling. See [`decode_base64`].
@@ -425,9 +516,7 @@ fn string_set(value: &serde_json::Value) -> Result<AttributeValue, String> {
         .map(|v| {
             v.as_str()
                 .map(std::borrow::ToOwned::to_owned)
-                .ok_or_else(|| {
-                    "One or more parameter values were invalid: An string set may not have a null string as a member".to_owned()
-                })
+                .ok_or_else(|| NULL_SET_MEMBER.to_owned())
         })
         .collect::<Result<_, _>>()?;
     let values: Vec<String> = arr

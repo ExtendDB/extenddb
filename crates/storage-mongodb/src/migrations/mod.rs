@@ -216,6 +216,24 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "8f75c4ecb2d85528b031853c48639403253a1da4c20e146e40dd9483810eeb89",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "d33fd352075013d84adf12a74556fcd6daac7737bb3237e772fa522fc27e3bfe",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
@@ -330,6 +348,14 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
             "string values already held U+0000, and a document's field names are escaped only \
              when one holds U+0000, which no earlier release could store, so every document an \
              earlier release wrote reads back as written",
+        ),
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the MongoDB store reads the creation time of a user or role to the millisecond, as \
+             it stores it, so no aws:userid changes",
+        ),
+        MigrationId::TableClassUpdates => Migration::NotApplicable(
+            "the catalog collections have no validator, so a table document carries a \
+             table_class_updates field without a schema change",
         ),
     }
 }

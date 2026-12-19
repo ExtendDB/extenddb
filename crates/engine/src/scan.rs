@@ -547,9 +547,10 @@ pub async fn handle_scan(
         count: result.count,
         scanned_count: result.scanned_count,
         last_evaluated_key: result.last_evaluated_key,
-        consumed_capacity: capacity_helpers::read_capacity(
+        consumed_capacity: capacity_helpers::page_read_capacity(
             input.return_consumed_capacity,
             &input.table_name,
+            index_info.as_ref(),
             rcu,
         ),
     };

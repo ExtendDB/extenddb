@@ -99,6 +99,68 @@ fn number_set_roundtrip() {
     assert_eq!(parsed, val);
 }
 
+/// In the error answer and the answer of an item API, an `NS` is listed in
+/// numeric order, whatever order it was read in, as the service lists the
+/// members of a set that an item API returns (measured 2026-12-15).
+/// Members whose nearest binary64 values are equal keep their exact
+/// order. A member that is not a number goes first. Elsewhere, and after
+/// such an answer, the members keep their text order.
+#[test]
+fn a_number_set_is_written_in_numeric_order() {
+    let low = "-12345678901234567890123456789012345679";
+    let high = "-12345678901234567890123456789012345678";
+    let below = "9999999999999999999999999999999999999.9";
+    let above = "10000000000000000000000000000000000001";
+    let tenth = "-0.1000000000000000055511151231257827";
+    for (read, written) in [
+        (
+            serde_json::json!(["10", "9", "-1", "1.5", "0", "1e2", "0.001", "-0.5"]),
+            serde_json::json!(["-1", "-0.5", "0", "0.001", "1.5", "9", "10", "100"]),
+        ),
+        (
+            serde_json::json!([
+                high, low, above, below, "-0.1", tenth, "-0", "2.5E-3", "-7E1"
+            ]),
+            serde_json::json!([low, high, "-70", tenth, "-0.1", "0", "0.0025", below, above]),
+        ),
+        (
+            serde_json::json!(["1", "abc", "-1"]),
+            serde_json::json!(["abc", "-1", "1"]),
+        ),
+    ] {
+        let value: AttributeValue =
+            serde_json::from_value(serde_json::json!({ "NS": read })).unwrap();
+        let json = in_answer_order("PutItem", || serde_json::to_value(&value)).unwrap();
+        assert_eq!(json, serde_json::json!({ "NS": written }), "{read}");
+        let AttributeValue::NS(set) = &value else {
+            unreachable!()
+        };
+        let text_order = serde_json::json!({ "NS": set.iter().collect::<Vec<_>>() });
+        let json = serde_json::to_value(&value).unwrap();
+        assert_eq!(json, text_order, "{read}");
+        let json = in_answer_order("ExecuteStatement", || serde_json::to_value(&value));
+        assert_eq!(json.unwrap(), text_order, "{read}");
+        // An attribute named `NS` holding an `NS`, and a map whose member
+        // `NS` holds an `SS`.
+        let strings = serde_json::json!({ "M": { "NS": { "SS": ["10", "9"] } } });
+        let mut answer =
+            serde_json::json!({ "Responses": { "tbl": [{ "NS": text_order, "m": strings }] } });
+        order_answer("BatchGetItem", &mut answer);
+        let item = &answer["Responses"]["tbl"][0];
+        assert_eq!(item["NS"], serde_json::json!({ "NS": written }), "{read}");
+        assert_eq!(item["m"], strings, "{read}");
+        let mut answer = serde_json::json!({ "Items": [{ "a": { "L": [text_order] } }] });
+        order_answer("ExecuteStatement", &mut answer);
+        assert_eq!(answer["Items"][0]["a"]["L"][0], text_order, "{read}");
+        let mut answer = serde_json::json!({ "SearchResults": [{ "Item": { "a": text_order } }] });
+        order_answer("SearchVectors", &mut answer);
+        assert_eq!(
+            answer["SearchResults"][0]["Item"]["a"]["NS"], written,
+            "{read}"
+        );
+    }
+}
+
 #[test]
 fn binary_set_roundtrip() {
     let mut set = BTreeSet::new();

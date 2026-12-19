@@ -18,6 +18,7 @@
 //! enabled stream with no shards, which records nothing and is replaced by a
 //! disable and an enable.
 
+use crate::data::stored::StoredDoc;
 use futures::TryStreamExt;
 use mongodb::bson::DateTime as BsonDateTime;
 use mongodb::bson::{self, Bson, Document, doc};
@@ -169,7 +170,7 @@ impl MongoEngine {
         select: fn(&str, &str, &[ShardRow]) -> Vec<String>,
     ) -> Result<(), StorageError> {
         let shards_coll = self.data_db.collection::<Document>("stream_shards");
-        let records_coll = self.data_db.collection::<Document>("stream_records");
+        let records_coll = self.data_db.collection::<StoredDoc>("stream_records");
         let rows = self
             .stream_shard_rows(std::slice::from_ref(&table_id.to_owned()))
             .await?;
@@ -186,7 +187,7 @@ impl MongoEngine {
             .map_err(internal)?;
         for shard in open {
             let id = shard.get_str("shard_id").map_err(internal)?;
-            let last: Option<Document> = records_coll
+            let last: Option<StoredDoc> = records_coll
                 .find(doc! { "shard_id": id })
                 .with_options(
                     FindOptions::builder()

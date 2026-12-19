@@ -5,11 +5,9 @@
 //! `LIKE` and their `NOT` forms, and `IS`; and what may follow a predicate.
 
 use super::{IN_OPERANDS, IS_LEFT_SIDE, LITERAL_ROOT, Nest, PResult, ParseError, Parser, forms};
-use crate::expression::ExpressionKind;
-use crate::expression::check_call_operands;
 use crate::partiql::ast::{CompareOp, Operand, Path, PathStep, TypeName, WhereExpr};
 use crate::partiql::lexer::{Token, TokenKind, WordClass, is_function_keyword, word_class};
-use crate::partiql::operand_types::ordering_fault;
+use crate::partiql::operand_types::{ordering_fault, statement_call_fault};
 use crate::types::AttributeValue;
 
 /// For each token, whether it opens a bracket, a brace, a parenthesis or a
@@ -149,8 +147,7 @@ impl Parser {
                 }
             }
         }
-        let types = |index: usize| self.parameter_types.get(index).copied().flatten();
-        if ordering_fault(expr, &types)
+        if ordering_fault(expr, &self.parameter_values)
             || matches!(expr, WhereExpr::BeginsWith(first, prefix)
                 if self.call_fault("begins_with", &[first, prefix]))
             || matches!(expr, WhereExpr::AttributeType(first, other)
@@ -189,8 +186,16 @@ impl Parser {
     /// the condition it is translated into refuse (see
     /// `check_call_operands`): an operand count the function does not take,
     /// an operand of `attribute_exists` or `attribute_not_exists` that is not
-    /// a document path, or a second operand of `begins_with` or
-    /// `attribute_type`, a literal or a parameter, that the function refuses.
+    /// a document path, a second operand of `begins_with` or
+    /// `attribute_type`, a literal or a parameter, that the function refuses,
+    /// or an operand of `size` of type N, BOOL or NULL, a literal, a
+    /// parameter or another `size` call, which is checked first (measured
+    /// 2026-12-18: `size(1) = 1 AND d = d` and `size(?) = 1 AND d = d` with
+    /// a BOOL parameter name `size`). The operand types of `begins_with` and
+    /// `attribute_type` are left to the checks of the condition (#2164), and
+    /// so is the operand type of a `size` call written after one of them
+    /// that those checks refuse (measured 2026-12-18: `begins_with(1, c) AND
+    /// size(1) = 1` names `begins_with` in an `ExecuteTransaction` member).
     ///
     /// In a member of an `ExecuteTransaction` request the fault is the
     /// statement's refusal, without the prefix that names an expression, and
@@ -205,22 +210,28 @@ impl Parser {
         if !forms::CONDITION_FUNCTIONS.contains(&name) {
             return false;
         }
-        let Err(fault) = check_call_operands(
-            name,
-            args,
-            ExpressionKind::Condition,
-            |arg| matches!(arg, Operand::Path(_)),
-            |arg| arg.value_in(&self.parameter_values),
-            None,
-            None,
-        ) else {
+        if name == "size"
+            && let [Operand::Function(inner, inner_args)] = args
+            && inner == "size"
+            && self.call_fault(inner, &inner_args.iter().collect::<Vec<_>>())
+        {
+            return true;
+        }
+        let params = &self.parameter_values;
+        let Some(message) = statement_call_fault(name, args, params, name == "size") else {
+            self.found.call_type_deferred |=
+                statement_call_fault(name, args, params, true).is_some();
             return false;
         };
+        // A `size` call of one operand has no fault here but its type.
+        if name == "size" && args.len() == 1 {
+            if self.found.call_type_deferred {
+                return true;
+            }
+            self.note_size_operand_type(&message);
+        }
         if self.refuse_call_faults {
-            let prefix = format!("Invalid {}: ", ExpressionKind::Condition);
-            let message = fault.message();
-            self.found.call_fault =
-                Some(message.strip_prefix(&prefix).unwrap_or(message).to_owned());
+            self.found.call_fault = Some(message);
         }
         true
     }

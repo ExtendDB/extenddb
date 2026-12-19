@@ -11,6 +11,7 @@ use super::super::projection::{render_path, resolve_paths};
 use super::super::resolver::{
     ANY_TYPE, ExpressionMaps, attribute_type_code, validate_ordering_operand_types,
 };
+use super::super::{MAX_IN_OPERANDS, too_many_in_operands};
 use super::check_condition_call_name;
 use super::errors::{
     operand_count_err, operand_type_err, requires_document_path, validation, with_kind,
@@ -26,11 +27,15 @@ use crate::types::AttributeValue;
 /// `Invalid FilterExpression:`). `list_index` is the first list index of the
 /// expression above 2147483647 (see `check_path_refs`). With
 /// `function_operands`, a condition function other than `size` may be an
-/// operand of a comparison, BETWEEN or IN, as the BOOL its condition gives,
-/// and its call is checked as a condition: the service runs a `PartiQL`
-/// statement with one (measured 2026-12-12: `b = attribute_exists(a)` selects
-/// the items whose `b` is that BOOL), and refuses one in an expression a
-/// caller writes.
+/// operand of a comparison, BETWEEN or IN, or of a call other than `size`,
+/// as the BOOL its condition gives, and its call is checked as a condition:
+/// the service runs a `PartiQL` statement with one (measured 2026-12-12:
+/// `b = attribute_exists(a)` selects the items whose `b` is that BOOL;
+/// measured 2026-12-18: `contains(attribute_exists(a), 1)` and
+/// `attribute_type(attribute_exists(a), 'BOOL')` run, and
+/// `begins_with(s, attribute_exists(a))` names `begins_with` and BOOL), and
+/// refuses one in an expression a caller writes. The operand of `size` keeps
+/// the refusal (#1434).
 ///
 /// # Errors
 ///
@@ -76,10 +81,13 @@ fn walk_condition(
             for item in list {
                 walk_condition_operand(item, list_index, maps, kind, function_operands)?;
             }
+            if list.len() > MAX_IN_OPERANDS {
+                return Err(validation(kind, &too_many_in_operands(list.len())));
+            }
             Ok(())
         }
         Expr::Function { name, args } => {
-            walk_condition_function(name, args, list_index, maps, kind, false)
+            walk_condition_function(name, args, list_index, maps, kind, false, function_operands)
         }
         // A bare path or placeholder in condition position is a syntax error
         // the grammar pass already reported; `Expected` desugaring never
@@ -127,7 +135,15 @@ fn walk_condition_operand(
         Expr::Placeholder(name) => check_value_defined(name, maps, kind),
         Expr::Function { name, args } => {
             let operand_position = !function_operands || name == "size";
-            walk_condition_function(name, args, list_index, maps, kind, operand_position)
+            walk_condition_function(
+                name,
+                args,
+                list_index,
+                maps,
+                kind,
+                operand_position,
+                function_operands,
+            )
         }
         _ => Ok(()),
     }
@@ -170,7 +186,9 @@ fn distinct_first_operand<'e>(
 /// position; the five boolean functions are refused in operand position:
 /// `attribute_type(pk, :v) = :v` reports the position, not the operand type),
 /// then the operand count, the document-path rule, a repeated first operand,
-/// and the operand types.
+/// and the operand types. With `function_operands`, an operand of a call
+/// other than `size` may be a condition function, as the BOOL its condition
+/// gives (see [`validate_condition_semantics`]).
 fn walk_condition_function(
     name: &str,
     args: &[Expr],
@@ -178,9 +196,16 @@ fn walk_condition_function(
     maps: &ExpressionMaps,
     kind: ExpressionKind,
     operand_position: bool,
+    function_operands: bool,
 ) -> Result<(), DynamoDbError> {
     for arg in args {
-        walk_condition_operand(arg, list_index, maps, kind, false)?;
+        walk_condition_operand(
+            arg,
+            list_index,
+            maps,
+            kind,
+            function_operands && name != "size",
+        )?;
     }
     check_condition_call_name(name, operand_position, kind)?;
     check_call_operands(
@@ -199,20 +224,22 @@ fn walk_condition_function(
 
 /// The checks on the operands of a condition function call: the operand
 /// count, the document path of `attribute_exists` and `attribute_not_exists`,
-/// a repeated first operand, the operand types of `begins_with` and
-/// `attribute_type`, and the type name `attribute_type` takes. `is_path`
-/// tells whether an operand is a document path, and `value` gives the value
-/// of an operand that has one.
+/// a repeated first operand, the operand types of `begins_with`,
+/// `attribute_type` and `size`, and the type name `attribute_type` takes.
+/// `is_path` tells whether an operand is a document path, and `value` gives
+/// the value of an operand that has one.
 ///
 /// `known_type` gives the type of an operand whose type is known before the
 /// item is read (see `operand_code`). With it, `begins_with` refuses the
 /// first such operand that is not S or B, the first operand first, and
 /// `attribute_type` refuses a second operand that has no value (measured
-/// 2026-12-12 in a `ConditionExpression` and a `FilterExpression`). Without
+/// 2026-12-12 in a `ConditionExpression` and a `FilterExpression`). `size`
+/// refuses an operand of type N, BOOL or NULL (measured 2026-12-18: a
+/// `:value` of each of these types and a `size` call, in a condition, a
+/// filter and a key condition, ahead of the operator count). Without
 /// it, only the value of the second operand is checked for its type. The
-/// `PartiQL` parser makes the checks without it on a call taken as an operand
-/// or a `begins_with` or `attribute_type` predicate (see
-/// `Parser::refuse_repeated_first_operand`). So the parse keeps a repeat
+/// `PartiQL` parser refuses a call with it only for `size`, on a call taken
+/// as an operand (see `Parser::call_fault`). So the parse keeps a repeat
 /// written after `begins_with(1, c)`, where the service refuses the number
 /// first (#2164). The semantic pass of the condition a statement is
 /// translated into makes the checks with it.
@@ -261,6 +288,12 @@ pub(crate) fn check_call_operands<'a, T>(
             let code = known_type(&args[1]).unwrap_or(ANY_TYPE);
             return Err(operand_type_err(kind, name, code));
         }
+        if name == "size"
+            && let Some(code) = known_type(&args[0])
+            && matches!(code, "N" | "BOOL" | "NULL")
+        {
+            return Err(operand_type_err(kind, name, code));
+        }
     }
     match (name, args.get(1).and_then(value)) {
         ("begins_with", Some(AttributeValue::S(_) | AttributeValue::B(_))) => Ok(()),
@@ -285,12 +318,14 @@ pub(crate) fn check_call_operands<'a, T>(
 }
 
 /// The type code of an operand whose type is known before the item is read:
-/// a `:value`'s own type, and `N` for a call, which can only be `size` once
-/// the operands are walked. A document path may hold any type.
+/// a `:value`'s own type, `N` for a `size` call, and BOOL for another call,
+/// which the walk takes only with `function_operands`. A document path may
+/// hold any type.
 fn operand_code(arg: &Expr, maps: &ExpressionMaps) -> Option<&'static str> {
     match arg {
         Expr::Placeholder(p) => maps.values.get(p).map(attribute_type_code),
-        Expr::Function { .. } => Some("N"),
+        Expr::Function { name, .. } if name == "size" => Some("N"),
+        Expr::Function { .. } => Some("BOOL"),
         _ => None,
     }
 }

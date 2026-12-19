@@ -735,7 +735,27 @@ class TestNestingDepth:
         "ValidationException",
         EXPECTED_NESTED[1].removeprefix("1 validation error detected: "),
     )
-    # ExtendDB answers an `Exists` fault with its own text (#1077).
+    # The texts of an `AttributeValueList` with no `ComparisonOperator` and of
+    # one beside a `Value`, which also lose the prefix from 128 levels.
+    LIST_ONLY = (
+        "ValidationException",
+        "1 validation error detected: One or more parameter values were invalid: "
+        "AttributeValueList can only be used with a ComparisonOperator for Attribute: a",
+    )
+    LIST_AND_VALUE = (
+        "ValidationException",
+        "1 validation error detected: One or more parameter values were invalid: "
+        "Value and AttributeValueList cannot be used together for Attribute: a",
+    )
+    LIST_ONLY_BARE = ("ValidationException", LIST_ONLY[1].removeprefix("1 validation error detected: "))
+    LIST_AND_VALUE_BARE = (
+        "ValidationException",
+        LIST_AND_VALUE[1].removeprefix("1 validation error detected: "),
+    )
+    # ExtendDB answers an `Exists` fault with its own text (#1077). A third
+    # member of a row's answer holds the words of the fault that this text
+    # holds too. The test checks them through `pytest.fail`, which the mark
+    # does not expect, so the mark covers the wording alone.
     EXISTS_TEXT = pytest.mark.xfail(
         not _is_real_dynamodb(),
         reason="ExtendDB answers an Exists fault with its own text (#1077)",
@@ -743,11 +763,17 @@ class TestNestingDepth:
         strict=True,
     )
 
+    EXPECTED_NUMBER = (
+        "ValidationException",
+        "1 validation error detected: The parameter cannot be converted to a numeric value: bob",
+    )
+
     # `Expected` maps for an item whose `a` is "x", with the answer of
     # PutItem, UpdateItem and DeleteItem. A value nested past the limit is
     # refused after its own numbers, after the field checks of every entry,
-    # and ahead of the operator and value count checks (us-east-1, 2026-12-12
-    # and 2026-12-14, each request twice).
+    # and ahead of the operator and value count checks. The values of a list
+    # are checked one after another, the numbers of each and then its depth
+    # (us-east-1, 2026-12-12, 2026-12-14 and 2026-12-18, each request twice).
     EXPECTED_DEPTH_ROWS = [
         pytest.param({"a": {"Value": _deep_map(33)}}, EXPECTED_NESTED, id="value-maps-33"),
         pytest.param({"a": {"Value": _deep_list(33)}}, EXPECTED_NESTED, id="value-lists-33"),
@@ -793,13 +819,58 @@ class TestNestingDepth:
             EXPECTED_NESTED,
             id="second-entry-33",
         ),
+        pytest.param({"a": {"Value": _deep_map(33, {"N": "bob"})}}, EXPECTED_NUMBER, id="number-inside-33"),
         pytest.param(
-            {"a": {"Value": _deep_map(33, {"N": "bob"})}},
+            {"a": {"ComparisonOperator": "IN", "AttributeValueList": [_deep_map(33), {"N": "bob"}]}},
+            EXPECTED_NESTED,
+            id="in-deep-then-bad-number",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "IN", "AttributeValueList": [{"N": "bob"}, _deep_map(33)]}},
+            EXPECTED_NUMBER,
+            id="in-bad-number-then-deep",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "IN", "AttributeValueList": [_deep_list(33), {"N": "bob"}]}},
+            EXPECTED_NESTED,
+            id="in-deep-lists-then-bad-number",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "IN", "AttributeValueList": [{"N": "1"}, _deep_map(33), {"N": "bob"}]}},
+            EXPECTED_NESTED,
+            id="in-number-deep-bad-number",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "AttributeValueList": [_deep_map(33), {"N": "bob"}]}},
+            EXPECTED_NESTED,
+            id="eq-deep-then-bad-number",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "BETWEEN", "AttributeValueList": [_deep_map(33), {"N": "bob"}]}},
+            EXPECTED_NESTED,
+            id="between-deep-then-bad-number",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "IN", "AttributeValueList": [_deep_map(33), {"NS": ["bob"]}]}},
+            EXPECTED_NESTED,
+            id="in-deep-then-ns-bad-number",
+        ),
+        # The field checks of the entry come ahead of its numbers.
+        pytest.param(
+            {"a": {"Value": _deep_map(33), "ComparisonOperator": "IN", "AttributeValueList": [{"N": "bob"}]}},
+            LIST_AND_VALUE,
+            id="deep-value-and-list-bad-number",
+        ),
+        pytest.param(
+            {"a": {"Exists": True, "ComparisonOperator": "IN", "AttributeValueList": [{"N": "bob"}]}},
             (
                 "ValidationException",
-                "1 validation error detected: The parameter cannot be converted to a numeric value: bob",
+                "1 validation error detected: One or more parameter values were invalid: "
+                "Exists and ComparisonOperator cannot be used together for Attribute: a",
+                "Exists and ComparisonOperator cannot be used together",
             ),
-            id="number-inside-33",
+            marks=EXISTS_TEXT,
+            id="exists-operator-bad-number",
         ),
         pytest.param({"a": {"Value": _deep_map(32)}}, EXPECTED_FAILED, id="value-maps-32"),
         pytest.param({"a": {"Value": _deep_list(32)}}, EXPECTED_FAILED, id="value-lists-32"),
@@ -886,7 +957,33 @@ class TestNestingDepth:
             EXPECTED_NESTED_BARE,
             id="list-maps-61-around-string-set",
         ),
+        pytest.param(
+            {"a": {"AttributeValueList": [_deep_map(62)]}}, LIST_ONLY_BARE, id="no-operator-list-maps-62"
+        ),
+        pytest.param(
+            {"a": {"Exists": True, "AttributeValueList": [_deep_map(62)]}},
+            LIST_ONLY_BARE,
+            id="exists-and-list-maps-62",
+        ),
+        pytest.param(
+            {"a": {"Value": {"S": "x"}, "AttributeValueList": [_deep_map(62)]}},
+            LIST_AND_VALUE_BARE,
+            id="value-and-list-maps-62",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "EQ", "Value": {"S": "x"}, "AttributeValueList": [_deep_map(62)]}},
+            LIST_AND_VALUE_BARE,
+            id="eq-value-and-list-maps-62",
+        ),
         # The request body holds 127 JSON levels.
+        pytest.param(
+            {"a": {"AttributeValueList": [_deep_map(61)]}}, LIST_ONLY, id="no-operator-list-maps-61"
+        ),
+        pytest.param(
+            {"a": {"Value": {"S": "x"}, "AttributeValueList": [_deep_map(61)]}},
+            LIST_AND_VALUE,
+            id="value-and-list-maps-61",
+        ),
         pytest.param(
             {"a": {"Value": _deep_map(61, {"SS": ["x"]})}},
             EXPECTED_NESTED,
@@ -926,8 +1023,11 @@ class TestNestingDepth:
         with pytest.raises(ClientError) as ei:
             self._write(client, op, nest_table, item["pk"]["S"], expected)
         err = ei.value.response["Error"]
+        code, message, *words = answer
+        if words and words[0] not in err["Message"]:
+            pytest.fail(f"not the fault of the entry: {err['Message']}")
         assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
-        assert (err["Code"], err["Message"]) == answer
+        assert (err["Code"], err["Message"]) == (code, message)
         stored = client.get_item(TableName=nest_table, Key={"pk": item["pk"]}, ConsistentRead=True)
         assert stored["Item"] == item
 
