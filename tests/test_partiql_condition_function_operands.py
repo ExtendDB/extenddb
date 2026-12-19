@@ -123,6 +123,13 @@ def fvtable(dynamodb_client, htable):
         ("pk = 'fv-1' AND b = attribute_exists(a)", ["fv-1"]),
         ("pk = 'fv-3' AND b = attribute_exists(a)", []),
         ("b = contains(a, size(a))" + OF_FV, ["fv-2", "fv-3"]),
+        # A call as an argument of contains or attribute_type (#2131).
+        ("contains(a, attribute_exists(b))" + OF_FV, []),
+        ("attribute_type(attribute_exists(a), 'BOOL')" + OF_FV, sorted(OPERAND_ITEMS)),
+        (
+            "begins_with(a, attribute_exists(b))",
+            ("ValidationException", BOOL_OPERAND.format("begins_with")),
+        ),
         ("pk < attribute_exists(a)", ("ValidationException", BOOL_OPERAND.format("<"))),
         ("n <= attribute_exists(a)", ("ValidationException", BOOL_OPERAND.format("<="))),
         ("n > contains(a, 'x')", ("ValidationException", BOOL_OPERAND.format(">"))),
@@ -176,6 +183,15 @@ def test_condition_function_as_a_comparison_operand(dynamodb_client, fvtable, co
         (
             "UPDATE \"{t}\" SET c = 1 WHERE pk = 'fw-w' AND b < attribute_exists(a)",
             ("ValidationException", BOOL_OPERAND.format("<")),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = 'fw-w' "
+            "AND attribute_type(attribute_exists(a), 'BOOL')",
+            None,
+        ),
+        (
+            "DELETE FROM \"{t}\" WHERE pk = 'fw-w' AND contains(attribute_exists(a), 1)",
+            CHECK_FAILED,
         ),
     ],
 )
@@ -351,6 +367,11 @@ def test_condition_function_as_an_operand_in_an_exists(dynamodb_client, htable, 
         (
             "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND begins_with(c, 1) AND d = d",
             BEGINS_WITH_N,
+        ),
+        # Measured 2026-12-18 (#1209).
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND size(1) = 1 AND d = d",
+            OPERAND_TYPE.format("size", "N"),
         ),
         (
             "SELECT * FROM \"{t}-none\" WHERE pk = '{k}' AND b = contains(a, a)",
@@ -556,6 +577,17 @@ BOOL_TRUE = [{"BOOL": True}]
             [{"B": b"x"}],
             REPEAT.format("contains", "[a]"),
         ),
+        # Measured 2026-12-18 (#1209): so is a size() parameter.
+        (
+            "SELECT * FROM \"{t}\" WHERE pk = '{k}' AND size(?) = 1 AND d = d",
+            BOOL_TRUE,
+            OPERAND_TYPE.format("size", "BOOL"),
+        ),
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND size(?) = 1 AND d = d",
+            [{"NULL": True}],
+            OPERAND_TYPE.format("size", "NULL"),
+        ),
     ],
 )
 def test_a_prefix_parameter_written_before_a_repeat_is_checked_for_its_type(
@@ -585,9 +617,17 @@ def test_a_prefix_parameter_written_before_a_repeat_in_a_batch(dynamodb_client, 
     assert _get(dynamodb_client, htable, "fp-b") == item
 
 
+TXN_MEMBERS = {
+    "UPDATE": "UPDATE \"{t}\" SET c = 1 WHERE pk = '{k}' AND {where}",
+    "DELETE": "DELETE FROM \"{t}\" WHERE pk = '{k}' AND {where}",
+    "EXISTS": "EXISTS(SELECT * FROM \"{t}\" WHERE pk = '{k}' AND {where})",
+}
+
+
 # In ExecuteTransaction a call with a fault of its own is refused in the
 # position of its member, ahead of a repeat in a later member (measured
-# 2026-12-14). Each condition is the WHERE of one UPDATE member.
+# 2026-12-14). Each condition is the WHERE of one UPDATE member, or a
+# (member kind, WHERE, parameters) row.
 @pytest.mark.parametrize(
     ("conditions", "message"),
     [
@@ -600,11 +640,45 @@ def test_a_prefix_parameter_written_before_a_repeat_in_a_batch(dynamodb_client, 
             REPEAT.format("contains", "[a]"),
         ),
         (["b = attribute_exists(1)"], DOCUMENT_PATH.format("attribute_exists")),
+        # Measured 2026-12-18 (#2131).
+        (["begins_with(a, attribute_exists(b))"], BOOL_OPERAND.format("begins_with")),
         (["begins_with(c, 1)", "b = contains(a, a)"], BEGINS_WITH_N),
         (
             ["b = attribute_exists(1) AND b = contains(a, a)"],
             DOCUMENT_PATH.format("attribute_exists"),
         ),
+        # Measured 2026-12-18 (#1209).
+        (["size(1) = 1 AND begins_with(c, 1)"], OPERAND_TYPE.format("size", "N")),
+        (["size(1) = 1 AND b = contains(a, a)"], OPERAND_TYPE.format("size", "N")),
+        (["size(1) = 1 AND d = d"], OPERAND_TYPE.format("size", "N")),
+        (["size(size(true)) = 1 AND d = d"], OPERAND_TYPE.format("size", "BOOL")),
+        (["size(size(a, b)) = 1 AND d = d"], OPERAND_COUNT.format("size", 2)),
+        (["size(1) = 1 AND begins_with(1, c)"], OPERAND_TYPE.format("size", "N")),
+        # A begins_with first operand of the wrong type written before a
+        # refused size call is the refusal (measured 2026-12-18, #1209).
+        ([("UPDATE", "begins_with(1, c) AND size(1) = 1", None)], BEGINS_WITH_N),
+        (
+            [("DELETE", "begins_with(true, c) AND size(1) = 1", None)],
+            OPERAND_TYPE.format("begins_with", "BOOL"),
+        ),
+        (
+            [("EXISTS", "begins_with(?, c) AND size(1) = 1", N_1), "attribute_exists(a)"],
+            BEGINS_WITH_N,
+        ),
+        ([("UPDATE", "begins_with(1, 'a') AND size(1) = 1", None)], BEGINS_WITH_N),
+        ([("DELETE", "c = begins_with(1, c) AND size(1) = 1", None)], BEGINS_WITH_N),
+        (
+            [("EXISTS", "begins_with(1, c) AND size(?) = 1", BOOL_TRUE), "attribute_exists(a)"],
+            BEGINS_WITH_N,
+        ),
+        ([("UPDATE", "begins_with(1, c) AND size(size(s)) = 1", None)], BEGINS_WITH_N),
+        ([("DELETE", "(begins_with(1, c) OR size(1) = 1)", None)], BEGINS_WITH_N),
+        (
+            [("EXISTS", "(begins_with(1, c) OR size(?) = 1)", BOOL_TRUE), "attribute_exists(a)"],
+            BEGINS_WITH_N,
+        ),
+        ([("UPDATE", "(begins_with(1, c) OR size(size(s)) = 1)", None)], BEGINS_WITH_N),
+        ([("DELETE", "begins_with(1, c) AND size(1) = 1 AND d = d", None)], BEGINS_WITH_N),
     ],
 )
 def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
@@ -613,10 +687,11 @@ def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
     items = [{"pk": {"S": pk}, **REPEAT_ITEM} for pk in ("ft-w", "ft-v")]
     for item in items:
         dynamodb_client.put_item(TableName=htable, Item=item)
-    statements = [
-        {"Statement": f"UPDATE \"{htable}\" SET c = 1 WHERE pk = '{item['pk']['S']}' AND {where}"}
-        for item, where in zip(items, conditions)
-    ]
+    statements = []
+    for item, member in zip(items, conditions):
+        kind, where, parameters = ("UPDATE", member, None) if isinstance(member, str) else member
+        text = TXN_MEMBERS[kind].format(t=htable, k=item["pk"]["S"], where=where)
+        statements.append({"Statement": text, **({"Parameters": parameters} if parameters else {})})
     error = _txn_refusal(dynamodb_client, statements)["Error"]
     assert (error["Code"], error["Message"]) == (
         "ValidationException",

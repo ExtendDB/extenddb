@@ -16,7 +16,8 @@
 //!
 //! - After the checks `validate_create_table_constraints` makes (the table's
 //!   own throughput, a throughput below 1, an index name), after a tag key
-//!   prefixed `aws:`, and after the table's own key schema shape.
+//!   prefixed `aws:`, after a name defined twice in `AttributeDefinitions`,
+//!   and after the table's own key schema shape.
 //! - After an empty key schema of any GSI, and after the member constraints of
 //!   a vector index (a missing `Projection`, its name, `Dimensions` below 1,
 //!   an empty vector attribute name). Its other rules (`Dimensions` above
@@ -60,19 +61,18 @@
 //!
 //! The service also reports some faults first that ExtendDB does not check at
 //! all, so ExtendDB answers this sentence for them: a table
-//! `OnDemandThroughput` on a PROVISIONED table, an attribute defined twice, a
-//! `ResourcePolicy` that is not JSON, an unknown `TableClass`, an
-//! `SSESpecification` disabled with a `KMSMasterKeyId`, and more than 20
-//! `NonKeyAttributes` on one index.
+//! `OnDemandThroughput` on a PROVISIONED table, a `ResourcePolicy` that is
+//! not JSON, an unknown `TableClass`, an `SSESpecification` disabled with a
+//! `KMSMasterKeyId`, and more than 20 `NonKeyAttributes` on one index.
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{
-    check_projection, validate_gsi_key_schema_list, validate_keys_defined,
+    check_projection, validate_gsi_key_schema_list, validate_index_key_definitions,
     validate_local_index_faults,
 };
 use crate::error::DynamoDbError;
 use crate::limits::LimitsConfig;
-use crate::types::{BillingMode, CreateTableInput, KeySchemaElement};
+use crate::types::{BillingMode, CreateTableInput};
 
 /// Refuse a PROVISIONED `CreateTable` whose GSI has no
 /// `ProvisionedThroughput`, after the checks the service makes first (see the
@@ -82,8 +82,8 @@ use crate::types::{BillingMode, CreateTableInput, KeySchemaElement};
 /// # Errors
 ///
 /// `ValidationException` for the first failed check.
-pub(super) fn validate_gsi_throughput_specified<'a>(
-    input: &'a CreateTableInput,
+pub(super) fn validate_gsi_throughput_specified(
+    input: &CreateTableInput,
     limits: &LimitsConfig,
     refuse_repeated_key_attribute: bool,
 ) -> Result<(), DynamoDbError> {
@@ -109,14 +109,14 @@ pub(super) fn validate_gsi_throughput_specified<'a>(
 
     // Each GSI listed before it, in turn: its key schema shape, its key
     // definitions, its projection.
-    let names = |keys: &'a [KeySchemaElement]| keys.iter().map(|k| k.attribute_name.as_str());
+    let recorded = !refuse_repeated_key_attribute;
     for gsi in &gsis[..position] {
         validate_gsi_key_schema_list(
             input,
             std::slice::from_ref(gsi),
             refuse_repeated_key_attribute,
         )?;
-        validate_keys_defined(names(&gsi.key_schema), &input.attribute_definitions)?;
+        validate_index_key_definitions(&gsi.key_schema, &input.attribute_definitions, recorded)?;
         check_projection(&gsi.projection)?;
     }
 
@@ -428,7 +428,7 @@ mod tests {
             "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }, { "AttributeName": "l", "KeyType": "RANGE" }],
             "Projection": { "ProjectionType": "INCLUDE" },
         }]);
-        assert!(message(body).contains("Keys: [pk]"));
+        assert!(message(body).contains("Keys: [sk, pk]"));
     }
 
     #[test]
