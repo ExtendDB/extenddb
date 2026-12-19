@@ -82,6 +82,10 @@ BEGINS_WITH_NUMBER = (
     "Incorrect operand type for operator or function; operator or function: begins_with, "
     "operand type: N"
 )
+SIZE_OF_NUMBER = (
+    "Incorrect operand type for operator or function; operator or function: size, "
+    "operand type: N"
+)
 CANCELLED = "Transaction cancelled, please refer cancellation reasons for specific reasons"
 TABLE_KEY_PATH = (
     "Key attributes must be scalars; list random access '[]' and map lookup '.' are not "
@@ -676,6 +680,15 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
         # Such an OR that also holds another predicate on a key attribute, here
         # one under a NOT, makes a scan, whose filter is checked first.
         ("pqtable", "pk = 'p' AND (NOT begins_with(sk, 1) OR samesk = sk)", BEGINS_WITH_NUMBER),
+        # Measured 2026-12-12 and 2026-12-18. A call refused for an operand
+        # type comes ahead of a key attribute in the filter.
+        ("pqtable", "pk = 'p' AND begins_with(a, 1) AND samesk = sk", BEGINS_WITH_NUMBER),
+        ("pqtable", "pk = 'p' AND samesk = sk AND begins_with(a, 1)", BEGINS_WITH_NUMBER),
+        ("pqtable", "pk = 'p' AND (begins_with(a, 1) OR samesk = sk)", BEGINS_WITH_NUMBER),
+        ("pqtable", "pk = 'p' AND size(size(a)) = 1", SIZE_OF_NUMBER),
+        ("pqtable", "pk = 'p' AND size(size(a)) = sk", SIZE_OF_NUMBER),
+        ("pqtable", "pk = 'p' AND contains(size(size(a)), samesk)", SIZE_OF_NUMBER),
+        ("pqtable", "pk = 'p' AND contains(size(size(a)), sk)", SIZE_OF_NUMBER),
         # Measured 2026-12-13. One key for the whole filter, whatever the term
         # order: the sort key on a table and a local index, the partition key
         # on a global index.

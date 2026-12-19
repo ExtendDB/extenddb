@@ -83,6 +83,10 @@ SIZE_COUNT = (
 )
 LESS_BOOL = "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL"
 SIZE_N = "Incorrect operand type for operator or function; operator or function: size, operand type: N"
+BETWEEN_BOOL = (
+    "Incorrect operand type for operator or function; operator or function: BETWEEN, "
+    "operand type: BOOL"
+)
 MIXED = [{"N": "1"}, {"S": "b"}]
 REVERSED = [{"N": "9"}, {"N": "1"}]
 UPDATE_K1 = "UPDATE \"t\" SET z = 'z' WHERE pk = 'k1' AND score BETWEEN 9 AND 1"
@@ -160,6 +164,14 @@ ROWS = [
     ("SELECT * FROM \"t\" WHERE size(z) = 2 AND score BETWEEN 9 AND 1", None, ORDER),
     (f"DELETE FROM \"t\" WHERE {K} AND begins_with(z, 'z') AND y BETWEEN 9 AND 1 AND a = a", None, ORDER),
     ("SELECT * FROM \"t\" WHERE y BETWEEN ? AND ? OR size(z) = 1", MIXED, TYPES),
+    # A call refused for an operand type, after and before an operand that an
+    # ordering operator refuses, in a DELETE, and beside a key attribute in
+    # the filter of a read by key (measured 2026-12-18).
+    ("SELECT * FROM \"t\" WHERE b < true AND begins_with(z, 1)", None, LESS_BOOL),
+    ("SELECT * FROM \"t\" WHERE begins_with(z, 1) AND b < true", None, BEGINS_WITH),
+    ("DELETE FROM \"t\" WHERE pk = 'p' AND sk = 'r1' AND b = begins_with(a, 1)", None, BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE pk = 'p' AND begins_with(a, 1) AND samesk = sk", None, BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE pk = 'p' AND size(size(a)) = sk", None, SIZE_N),
     # Beside other parts of the statement.
     (f"UPDATE \"t\" SET a = 1e126 WHERE {K} AND y BETWEEN 9 AND 1", None, ORDER),
     (f"UPDATE \"t\" SET a = 1, a = 2 WHERE {K} AND y BETWEEN 9 AND 1", None, ORDER),
@@ -175,6 +187,7 @@ ROWS = [
     (f"UPDATE \"t\" SET x = set_add(z, 1) WHERE {K} AND x > true", None, BOOL),
     (f"UPDATE \"t\" SET x = set_add(z, 1) WHERE {K} AND c = <<1, 1>>", None, DUPLICATES),
     (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND a IN 1", None, IN_OPERANDS),
+    (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND begins_with(z, 1)", None, BEGINS_WITH),
     (f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND", None, NO_RIGHT_SIDE),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = -0.0 WHERE {K}", None, SET_ADD),
     (f"UPDATE \"t\" SET x = set_add(z, 1), y = 1e126 WHERE {K}", None, SET_ADD),
@@ -208,17 +221,28 @@ ROWS = [
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND (y = 2 OR y BETWEEN ? AND ?)", REVERSED, ORDER),
 ]
 
-# Rows whose first fault is a call written before the bounds. The table must
-# exist for these: an extenddb server checks the call once it has read the
-# table.
-AFTER_A_CALL = [
+# Rows whose first fault is a call refused for an operand type, written before
+# the bounds, on a table and on a name no table carries.
+CALL_BEFORE_THE_BOUNDS = [
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND begins_with(z, 1) AND y BETWEEN 1 AND 'b'", BEGINS_WITH),
     ("SELECT * FROM \"t\" WHERE begins_with(z, 1) AND score BETWEEN 9 AND 1", BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE begins_with(z, size(z)) AND y BETWEEN 9 AND 1", BEGINS_WITH),
+]
+
+# Rows whose first fault is a call written before the bounds or before a
+# refused call, on a table. An extenddb server checks a call with the wrong
+# number of operands or a BOOL operand once it has read the table (#1407,
+# #1415). The last row is not measured on a name no table carries.
+AFTER_A_CALL = [
     ("SELECT * FROM \"t\" WHERE c < attribute_exists(x) AND y BETWEEN 1 AND 'b'", LESS_BOOL),
     ("SELECT * FROM \"t\" WHERE size(z, z) = 1 AND y BETWEEN 9 AND 1", SIZE_COUNT),
     ("SELECT * FROM \"t\" WHERE y BETWEEN 1 AND size(z, z) AND w BETWEEN 9 AND 1", SIZE_COUNT),
     ("SELECT * FROM \"t\" WHERE y IN (size(z, z), 2) AND w BETWEEN 9 AND 1", SIZE_COUNT),
-    ("SELECT * FROM \"t\" WHERE begins_with(z, size(z)) AND y BETWEEN 9 AND 1", BEGINS_WITH),
+    # Measured 2026-12-18.
+    (
+        "SELECT * FROM \"t\" WHERE y BETWEEN attribute_exists(z) AND 2 AND begins_with(z, 1)",
+        BETWEEN_BOOL,
+    ),
     # Measured 2026-12-18 (#1209).
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND size(1) = 1 AND y BETWEEN 9 AND 1", SIZE_N),
 ]
@@ -240,6 +264,8 @@ BATCHES = [
     *[([statement], [message]) for statement, message in SYNTAX_AFTER_A_CALL],
     *[([statement], [message]) for statement, message in READ_AFTER_A_CALL],
     (["SELECT * FROM \"t\" WHERE y BETWEEN 9 AND 1", f"SELECT * FROM \"t\" WHERE {K}"], [ORDER, ITEM_READ]),
+    # A call refused for an operand type (measured 2026-12-18).
+    (["UPDATE \"t\" SET q = 1 WHERE pk = 'p' AND sk = 'r1' AND b = begins_with(a, 1)"], [BEGINS_WITH]),
 ]
 
 # Through ExecuteTransaction: (statements, the position of the refused one,
@@ -337,6 +363,15 @@ def test_the_first_fault_in_written_order_is_reported(
 ):
     statement = _named(statement, tables, absent)
     assert _refusal(dynamodb_client, statement, parameters) == _expected(message, statement)
+
+
+@pytest.mark.parametrize("absent", [False, True], ids=["table", "absent-table"])
+@pytest.mark.parametrize(("statement", "message"), CALL_BEFORE_THE_BOUNDS)
+def test_a_refused_condition_function_written_before_the_bounds(
+    dynamodb_client, tables, statement, message, absent
+):
+    statement = _named(statement, tables, absent)
+    assert _refusal(dynamodb_client, statement, None) == message
 
 
 @pytest.mark.parametrize(("statement", "message"), AFTER_A_CALL)
