@@ -734,6 +734,7 @@ mod tests {
             DynamoDbError::ConditionalCheckFailedException(
                 "The conditional request failed".to_owned(),
                 None,
+                1.0,
             ),
             DynamoDbError::DuplicateItemException(
                 "Duplicate primary key exists in table".to_owned(),

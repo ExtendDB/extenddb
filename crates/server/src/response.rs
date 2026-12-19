@@ -249,7 +249,7 @@ mod tests {
         let collector = MetricsCollector::new();
         record_error_metrics(
             &collector,
-            &DynamoDbError::ConditionalCheckFailedException("failed".to_owned(), None),
+            &DynamoDbError::ConditionalCheckFailedException("failed".to_owned(), None, 1.0),
             ACCOUNT,
             Some("Orders"),
             "PutItem",
@@ -293,7 +293,7 @@ mod tests {
         let collector = MetricsCollector::new();
         record_error_metrics(
             &collector,
-            &DynamoDbError::ConditionalCheckFailedException("failed".to_owned(), None),
+            &DynamoDbError::ConditionalCheckFailedException("failed".to_owned(), None, 1.0),
             ACCOUNT,
             Some("Orders"),
             "PutItem",

@@ -127,8 +127,12 @@ pub enum DynamoDbError {
     /// `VECTOR_INDEX_COUNT_LIMIT_UPDATE`.
     #[error("{0}")]
     LimitExceededException(String),
+    /// HTTP 400. The message, the stored item the answer returns under
+    /// `ReturnValuesOnConditionCheckFailure` `ALL_OLD`, and the write units
+    /// the failed write consumed, which the answer does not carry (see
+    /// [`Self::condition_check_write_units`]).
     #[error("{0}")]
-    ConditionalCheckFailedException(String, Option<Item>),
+    ConditionalCheckFailedException(String, Option<Item>, f64),
     /// A PartiQL `INSERT` targeted a primary key that already exists.
     ///
     /// `INSERT` is create-only, so a duplicate full key fails with this error
@@ -439,7 +443,7 @@ impl DynamoDbError {
             | Self::TableInUseException(m)
             | Self::TableNotFoundException(m)
             | Self::LimitExceededException(m)
-            | Self::ConditionalCheckFailedException(m, _)
+            | Self::ConditionalCheckFailedException(m, ..)
             | Self::DuplicateItemException(m)
             | Self::IdempotentParameterMismatchException(m)
             | Self::SerializationException(m)
@@ -488,8 +492,19 @@ impl DynamoDbError {
     #[must_use]
     pub fn condition_check_item(&self) -> Option<&Item> {
         match self {
-            Self::ConditionalCheckFailedException(_, item) => item.as_ref(),
+            Self::ConditionalCheckFailedException(_, item, _) => item.as_ref(),
             _ => None,
+        }
+    }
+
+    /// For `ConditionalCheckFailedException`, the write units the failed
+    /// write consumed: those of the item its condition was checked on, or 1
+    /// for a key with no item. 0 for any other error.
+    #[must_use]
+    pub fn condition_check_write_units(&self) -> f64 {
+        match self {
+            Self::ConditionalCheckFailedException(_, _, units) => *units,
+            _ => 0.0,
         }
     }
 
@@ -684,7 +699,7 @@ mod tests {
         let cases: Vec<(DynamoDbError, u16)> = vec![
             (DynamoDbError::AccessDeniedException(String::new()), 400),
             (
-                DynamoDbError::ConditionalCheckFailedException(String::new(), None),
+                DynamoDbError::ConditionalCheckFailedException(String::new(), None, 1.0),
                 400,
             ),
             (
@@ -893,7 +908,7 @@ mod tests {
                 r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Item":{"pk":{"S":"e1222"}},"Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
             ),
             (
-                DynamoDbError::ConditionalCheckFailedException(failed.to_owned(), Some(item)),
+                DynamoDbError::ConditionalCheckFailedException(failed.to_owned(), Some(item), 1.0),
                 r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"e1222"}},"message":"The conditional request failed"}"#,
             ),
         ];
