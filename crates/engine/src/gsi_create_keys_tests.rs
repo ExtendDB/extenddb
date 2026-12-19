@@ -3,7 +3,9 @@
 
 //! The key schema rules of an `UpdateTable` index `Create`, through
 //! [`crate::gsi_updates::validate_gsi_updates`]. Every expected sentence was
-//! measured against Amazon DynamoDB on 2026-12-09 (see the module docs).
+//! measured against Amazon DynamoDB on 2026-12-09, except the rows of
+//! `the_repeated_name_rule_and_the_length_rule_answer_in_request_order`, which
+//! were measured on 2026-12-10 (see the module docs).
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -135,6 +137,46 @@ fn earlier_rules_and_elements_answer_before_the_length() {
     assert_eq!(message(validate_gsi_updates(&r)), too_long(&k));
 }
 
+/// The order of the repeated-name rule and the length rule, as the service
+/// answers it: a repeated name in an earlier `Create` answers before the
+/// length of a later one; a 9-element `Create` that comes first, or that
+/// itself names an attribute twice, answers the length sentence.
+#[test]
+fn the_repeated_name_rule_and_the_length_rule_answer_in_request_order() {
+    let nine = names("a", 0..9);
+    let mut defined = nine.clone();
+    defined.push("g".to_owned());
+    let repeat = || create("g1x", keys(["g".to_owned(), "g".to_owned()]));
+    let long = || create("g2x", keys(nine.clone()));
+    let mut twice = nine.clone();
+    twice[1] = twice[0].clone();
+
+    let rows = [
+        (
+            "a repeating Create before a 9-element one",
+            vec![repeat(), long()],
+            defined.clone(),
+            extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE.to_owned(),
+        ),
+        (
+            "a 9-element Create before a repeating one",
+            vec![long(), repeat()],
+            defined.clone(),
+            too_long(&nine),
+        ),
+        (
+            "one 9-element Create that names a0000000 twice",
+            vec![create("gix", keys(twice.clone()))],
+            nine.clone(),
+            too_long(&twice),
+        ),
+    ];
+    for (what, updates, definitions, expected) in rows {
+        let r = request(Value::Array(updates), Some(defs(definitions)));
+        assert_eq!(message(validate_gsi_updates(&r)), expected, "{what}");
+    }
+}
+
 /// The definition check costs one probe per key element: 2,000 `Create`
 /// actions of 8 elements each, keyed on the last 16,000 of 150,000
 /// definitions, are checked well inside the deadline. A scan of the whole
@@ -224,10 +266,10 @@ fn an_empty_key_schema_is_refused() {
     );
 }
 
-/// The sentence lists every key of the index and every definition in request
-/// order, comma and space separated.
+/// The sentence lists every key of the index and every definition, each list
+/// in the order of core's `key_definitions.rs`, comma and space separated.
 #[test]
-fn an_undefined_key_lists_the_definitions_in_request_order() {
+fn an_undefined_key_lists_every_key_and_every_definition() {
     let r = request(
         json!([create(
             "gix",
@@ -242,8 +284,8 @@ fn an_undefined_key_lists_the_definitions_in_request_order() {
     assert_eq!(
         message(validate_gsi_updates(&r)),
         "One or more parameter values were invalid: Some index key attributes are not \
-         defined in AttributeDefinitions. Keys: [a0000001, zz], AttributeDefinitions: [b, \
-         a0000001, c]"
+         defined in AttributeDefinitions. Keys: [a0000001, zz], AttributeDefinitions: \
+         [a0000001, b, c]"
     );
 }
 

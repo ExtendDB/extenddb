@@ -21,7 +21,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
     capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
-    warm_throughput_record_for_create, warm_throughput_record_json,
+    table_class_updates, warm_throughput_record_for_create, warm_throughput_record_json,
 };
 
 use crate::sqlite_util::{format_timestamp, timestamp_epoch_seconds};
@@ -58,8 +58,8 @@ async fn refuse_while_building(
 /// and a vector index could end up sharing a name on the same table, and with it
 /// a single index ARN.
 ///
-/// The error wording is the existing duplicate-index message. The service's own
-/// wording for the cross-family case is not measured, so it is not claimed here.
+/// The service answers a name that another family holds with the text it gives
+/// a name that the same family holds (measured 2026-12-18).
 async fn ensure_index_name_free(
     conn: &mut sqlx::SqliteConnection,
     table_id: &str,
@@ -99,13 +99,16 @@ impl SqliteEngine {
         // waiting for the build and then succeeding. It sees only a committed
         // CREATING row: a build that holds the lock but is still in its catalog
         // transaction is not seen, and the request then waits for that build
-        // and succeeds, as it did before this check.
+        // and succeeds, as it did before this check. A CREATING table's GSIs
+        // were created with it and have no build, and the status check under
+        // the lock refuses the request.
         if let Some(updates) = &input.global_secondary_index_updates
             && !updates.is_empty()
         {
             let building: Vec<String> = sqlx::query_scalar(
                 "SELECT i.index_name FROM indexes i JOIN tables t ON t.table_id = i.table_id \
-                 WHERE t.account_id = ? AND t.table_name = ? AND i.index_status = 'CREATING'",
+                 WHERE t.account_id = ? AND t.table_name = ? AND i.index_status = 'CREATING' \
+                   AND t.table_status = 'ACTIVE'",
             )
             .bind(account_id)
             .bind(&input.table_name)
@@ -294,6 +297,48 @@ impl SqliteEngine {
         if in_window && changes_capacity(&input, &stored) {
             return Err(capacity_change_in_window(&input.table_name));
         }
+        // Counted under the write lock, so of class changes sent at the same
+        // moment no more than the limit apply.
+        let class_updates = if input.table_class.is_some() {
+            let stored_updates: Option<String> =
+                sqlx::query_scalar("SELECT table_class_updates FROM tables WHERE table_id = ?")
+                    .bind(&table_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))?;
+            let updating = if in_window {
+                Some(Self::control_plane_delay_secs(&mut tx).await?)
+            } else {
+                None
+            };
+            match table_class_updates(
+                &input,
+                stored.table_class,
+                stored_updates.as_deref(),
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+                updating,
+            ) {
+                Ok(updates) => updates,
+                Err((refusal, store)) => {
+                    if let Some(updates) = store {
+                        update_col(
+                            &mut tx,
+                            account_id,
+                            &input.table_name,
+                            "table_class_updates",
+                            &updates,
+                        )
+                        .await?;
+                        tx.commit()
+                            .await
+                            .map_err(|e| StorageError::Internal(e.to_string()))?;
+                    }
+                    return Err(refusal);
+                }
+            }
+        } else {
+            None
+        };
         let opens_window = enters_updating(&input, &stored);
 
         // The end of the UPDATING window this request opens, written to
@@ -369,6 +414,16 @@ impl SqliteEngine {
         if let Some(tc) = &input.table_class {
             update_col(&mut tx, account_id, &input.table_name, "table_class", tc).await?;
         }
+        if let Some(updates) = &class_updates {
+            update_col(
+                &mut tx,
+                account_id,
+                &input.table_name,
+                "table_class_updates",
+                updates,
+            )
+            .await?;
+        }
         if let Some(odt) = &input.on_demand_throughput {
             let j =
                 serde_json::to_string(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -385,6 +440,22 @@ impl SqliteEngine {
         // WarmThroughput on the table and on updated indexes: stored as sent,
         // nothing acts on it. Validated by the engine against the current values.
         Self::store_warm_throughput_updates(&mut tx, account_id, &table_id, &input).await?;
+
+        // A vector index Create that projects attributes is checked against
+        // the budget of 100 after the index checks below, which the service
+        // answers first (measured 2026-12-17). The count starts from the
+        // indexes the table has before this request changes them.
+        let before_index_changes = if extenddb_core::validation::vector_projected_attribute_count(
+            extenddb_core::validation::index_budget::created_vector_indexes(&input),
+        ) > 0
+        {
+            Some(
+                self.build_table_description_on(&mut tx, account_id, &input.table_name)
+                    .await?,
+            )
+        } else {
+            None
+        };
 
         // GSI create/delete.
         let mut created: Vec<String> = Vec::new();
@@ -730,6 +801,14 @@ impl SqliteEngine {
                 }
             }
         }
+        if let Some(before) = &before_index_changes {
+            extenddb_core::validation::validate_projected_attribute_total(
+                extenddb_core::validation::index_budget::projected_after_index_updates(
+                    before, &input,
+                ),
+            )
+            .map_err(|e| StorageError::Validation(e.message().to_owned()))?;
+        }
 
         // The WebAssembly build cannot run a vector index backfill: it is a
         // detached tokio task timed by tokio's clock, and that build runs no
@@ -985,17 +1064,16 @@ impl SqliteEngine {
 
         let batch_delay =
             std::time::Duration::from_millis(self.vector_backfill_batch_delay().await);
-        // The floor on how long the index stays CREATING. Captured with the
-        // creation instant here rather than inside the task, so the hold
-        // measures from when the caller could first observe the index, and a
-        // live settings change mid-build does not move an in-flight deadline.
-        // The wait itself lives in the shared driver, beside the flip it delays.
+        // The floor on how long the index reports `Backfilling: true` before it
+        // is ACTIVE. Read here rather than inside the task, so a live settings
+        // change mid-build does not move an in-flight deadline. It counts from
+        // the flip to backfilling below, so the second phase is observable
+        // however long the first one lasts. The wait itself lives in the
+        // shared driver, beside the flip it delays.
         let min_creating =
             std::time::Duration::from_millis(self.vector_index_min_creating_ms().await);
-        let created_at = tokio::time::Instant::now();
 
-        let allocation_delay =
-            std::time::Duration::from_millis(self.vector_allocation_phase_delay().await);
+        let allocation_delay = self.vector_allocation_phase_delay().await;
         let owned_index_id = index_id.to_owned();
         let owned_index_name = create.index_name.clone();
 
@@ -1037,8 +1115,9 @@ impl SqliteEngine {
             }
             let _deregister = Deregister(registry, owned_index_id);
 
-            // Nothing waits and no branch is taken when the lever is unset, which is
-            // the same shape the shared driver uses for its own inter-batch pause.
+            // The resource-allocation phase, `Backfilling: false`. Nothing waits when
+            // the delay is zero, which is the same shape the shared driver uses for
+            // its own inter-batch pause.
             if !allocation_delay.is_zero() {
                 tokio::time::sleep(allocation_delay).await;
             }
@@ -1072,7 +1151,7 @@ impl SqliteEngine {
                 &owned_index_name,
                 extenddb_storage::vector_lifecycle::BACKFILL_BATCH,
                 batch_delay,
-                Some(created_at + min_creating),
+                Some(tokio::time::Instant::now() + min_creating),
             )
             .await;
         });
@@ -1089,12 +1168,17 @@ impl SqliteEngine {
     /// it, then flips the catalog row to `ACTIVE`. This closes the non-atomic
     /// create+backfill gap (an `ACTIVE` index with no/partial data table can
     /// never be observed, and nothing is left permanently stuck in `CREATING`).
+    ///
+    /// Only an `ACTIVE` table's GSIs are candidates. A `CREATING` table's GSI
+    /// was created with the table, has no build, and becomes `ACTIVE` with the
+    /// table; rebuilding it would report it `ACTIVE` first.
     pub(crate) async fn reconcile_incomplete_gsis(&self) -> Result<usize, StorageError> {
         let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
             "SELECT i.index_id, i.table_id, i.key_schema, i.projection, \
                     t.key_schema, t.attribute_definitions \
              FROM indexes i JOIN tables t ON i.table_id = t.table_id \
-             WHERE i.index_status = 'CREATING' AND i.index_type = 'GSI'",
+             WHERE i.index_status = 'CREATING' AND i.index_type = 'GSI' \
+               AND t.table_status = 'ACTIVE'",
         )
         .fetch_all(&self.pool)
         .await
@@ -1537,7 +1621,13 @@ mod reconciler_tests {
                 .expect("table_id");
 
         // Simulate a crash mid-build: a CREATING GSI catalog row whose data table
-        // was never created.
+        // was never created, on an ACTIVE table, the only kind UpdateTable adds
+        // an index to.
+        sqlx::query("UPDATE tables SET table_status = 'ACTIVE' WHERE table_id = ?")
+            .bind(&table_id)
+            .execute(&engine.pool)
+            .await
+            .expect("an ACTIVE table");
         let ks = json!([{"AttributeName": "gsipk", "KeyType": "HASH"}]).to_string();
         let proj = json!({"ProjectionType": "ALL"}).to_string();
         sqlx::query(
@@ -2598,5 +2688,76 @@ mod reconciler_tests {
             "VectorIndexUpdates": [{"Delete": {"IndexName": "vidx"}}]
         }))
         .expect("delete input")
+    }
+}
+
+#[cfg(test)]
+mod table_class_limit_tests {
+    use crate::SqliteEngine;
+    use extenddb_storage::error::StorageError;
+    use serde_json::json;
+
+    /// A `TableClass` refused at the limit stores the class changes dated
+    /// after `now` as `now`, in the transaction that decides the refusal, and
+    /// the class stays. Without that write, two changes dated 40 days ahead
+    /// would keep refusing a `TableClass` for 70 days (#2013).
+    #[tokio::test]
+    async fn a_refusal_at_the_limit_stores_changes_dated_ahead_as_now() {
+        let engine = SqliteEngine::new(":memory:", 1, "us-east-1", 409_600)
+            .await
+            .expect("engine");
+        crate::migrations::apply_for_tests(&engine.pool).await;
+        let account = "000000000000";
+        sqlx::query("INSERT INTO accounts (account_id, account_name) VALUES (?, 'default')")
+            .bind(account)
+            .execute(&engine.pool)
+            .await
+            .expect("account");
+        let input: extenddb_core::types::CreateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .expect("input");
+        engine
+            .create_table_impl(account, input, false)
+            .await
+            .expect("create table");
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let ahead = now + 40 * 24 * 60 * 60;
+        sqlx::query(
+            "UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL, \
+             table_class_updates = ? WHERE table_name = 't'",
+        )
+        .bind(format!("[{ahead},{ahead}]"))
+        .execute(&engine.pool)
+        .await
+        .expect("two changes dated 40 days ahead");
+
+        let update: extenddb_core::types::UpdateTableInput = serde_json::from_value(json!({
+            "TableName": "t",
+            "TableClass": "STANDARD_INFREQUENT_ACCESS"
+        }))
+        .expect("update input");
+        let refused = engine.update_table_impl(account, update).await;
+        assert!(
+            matches!(refused, Err(StorageError::LimitExceeded(_))),
+            "{refused:?}"
+        );
+        let (stored, class): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT table_class_updates, table_class FROM tables WHERE table_name = 't'",
+        )
+        .fetch_one(&engine.pool)
+        .await
+        .expect("read the row");
+        let stored: Vec<i64> =
+            serde_json::from_str(&stored.expect("stored changes")).expect("an array");
+        assert_eq!(stored.len(), 2, "{stored:?}");
+        assert!(
+            stored.iter().all(|at| (now..now + 60).contains(at)),
+            "{stored:?} not dated at {now}"
+        );
+        assert_eq!(class, None, "the class stays");
     }
 }

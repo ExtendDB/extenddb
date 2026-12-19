@@ -142,6 +142,11 @@ fn resolve_to_value<'a>(
         Expr::Path(elements) => Ok(resolve_path(elements, item, maps)?.map(Cow::Borrowed)),
         Expr::Placeholder(name) => Ok(Some(Cow::Borrowed(maps.resolve_value(name)?))),
         Expr::Function { name, args } if name == "size" => evaluate_size(args, item, maps),
+        // Any other condition function the semantic pass takes as an operand
+        // is the BOOL its condition gives (see `validate_condition_semantics`).
+        Expr::Function { name, args } => Ok(Some(Cow::Owned(AttributeValue::Bool(
+            evaluate_function(name, args, item, maps)?,
+        )))),
         _ => Err(DynamoDbError::ValidationException(
             "Invalid ConditionExpression: expected path or value".to_owned(),
         )),

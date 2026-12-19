@@ -657,6 +657,18 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
         ("pqtable", "pk = 'p' AND (a = b OR begins_with(samesk, sk))", FILTER_KEY.format("sk")),
         ("pqtable", "pk = 'p' AND (a = b OR samesk BETWEEN sk AND 'z')", FILTER_KEY.format("sk")),
         ("pqtable", "pk = 'p' AND (a = b OR samesk IN [sk])", FILTER_KEY.format("sk")),
+        # Measured 2026-12-18: contains with the key attribute second.
+        ("pqtable", "pk = 'p' AND contains(samesk, sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND (a = b OR contains(samesk, sk))", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND contains(samesk, pk)", FILTER_KEY.format("pk")),
+        ("pqtable", "pk = 'p' AND contains(a.b, sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND sk = 'r1' AND contains(samesk, sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND contains(size(a), sk)", FILTER_KEY.format("sk")),
+        ("pqtable", "pk = 'p' AND contains(size(a), pk)", FILTER_KEY.format("pk")),
+        ("pqtable", "pk = 'p' AND contains(size(samesk), sk)", FILTER_KEY.format("sk")),
+        ("ixtable.gix", "gk = 'g' AND contains(size(a), gs)", FILTER_KEY.format("gs")),
+        ("ixtable.gix", "gk = 'g' AND contains(pk, gs)", FILTER_KEY.format("gs")),
+        ("ixtable.gix", "gk = 'g' AND contains(size(pk), gs)", FILTER_KEY.format("gs")),
         ("gtable.gix", "g = 1 AND (b = c OR a = gs)", FILTER_KEY.format("gs")),
         ("htable", "pk = 'a' AND (b = 'y' OR a = pk)", FILTER_KEY.format("pk")),
         # Such an OR that reads a path into a key gets the refusal of the path.
@@ -837,6 +849,9 @@ G_ORS = " AND ".join(["(gk = 'g' OR gk = 'g')"] * 11)
         ("pqtable", "pk = 'p' AND NOT sk = samesk", ["p/r2", "p/r3"]),
         ("pqtable", "pk = 'p' AND contains(sk, samesk)", ["p/r1"]),
         ("pqtable", "pk = 'p' AND sk IN [samesk]", ["p/r1"]),
+        # Measured 2026-12-18: with no key condition, contains with the key
+        # attribute second filters the scan.
+        ("pqtable", "contains(samesk, sk)", ["p/r1", "q/r1"]),
         # Measured 2026-12-13. More disjuncts than a read by key may have.
         (
             "ixtable",
@@ -855,6 +870,59 @@ def test_a_key_attribute_compared_with_another_attribute_makes_a_scan(
     assert sorted("/".join(i[k]["S"] for k in ("pk", "sk") if k in i) for i in items) == rows
 
 
+# Measured 2026-12-18. With a value first, contains with the key attribute
+# second is a predicate on the key, and the statement is a scan.
+@pytest.mark.parametrize(
+    ("condition", "parameters"),
+    [
+        ("pk = 'p' AND contains('r1x', sk)", None),
+        ("pk = 'p' AND contains(?, sk)", [{"S": "r1x"}]),
+    ],
+    ids=["literal", "parameter"],
+)
+def test_contains_with_a_value_first_and_a_key_second_makes_a_scan(
+    dynamodb_client, pqtable, condition, parameters
+):
+    kwargs = {"Parameters": parameters} if parameters else {}
+    items = _items(dynamodb_client, f'SELECT * FROM "{pqtable}" WHERE {condition}', **kwargs)
+    assert [(i["pk"]["S"], i["sk"]["S"]) for i in items] == [("p", "r1")]
+
+
+# Measured 2026-12-18. A write keyed on the full key reads contains with the
+# key attribute second as a condition on the item.
+@pytest.mark.parametrize(
+    ("write", "samesk", "written", "stored"),
+    [
+        ("UPDATE {t} SET x = 1", "b", True, "1"),
+        ("UPDATE {t} SET x = 1", "z", False, "0"),
+        ("DELETE FROM {t}", "b", True, None),
+        ("DELETE FROM {t}", "z", False, "0"),
+    ],
+    ids=["update", "update-false", "delete", "delete-false"],
+)
+def test_a_write_reads_contains_with_a_key_second_as_a_condition_on_the_item(
+    dynamodb_client, ctable, write, samesk, written, stored
+):
+    pk = f"w-{uuid.uuid4().hex[:8]}"
+    key = {"pk": {"S": pk}, "sk": {"S": "b"}}
+    dynamodb_client.put_item(
+        TableName=ctable, Item={**key, "x": {"N": "0"}, "samesk": {"S": samesk}}
+    )
+    where = f"WHERE pk = '{pk}' AND sk = 'b' AND contains(samesk, sk)"
+    statement = write.format(t=f'"{ctable}"') + " " + where
+    if written:
+        assert _items(dynamodb_client, statement) == []
+    else:
+        with pytest.raises(ClientError) as e:
+            dynamodb_client.execute_statement(Statement=statement)
+        assert e.value.response["Error"] == {
+            "Code": "ConditionalCheckFailedException",
+            "Message": "The conditional request failed",
+        }
+    after = dynamodb_client.get_item(TableName=ctable, Key=key, ConsistentRead=True).get("Item")
+    assert (after["x"]["N"] if after else None) == stored
+
+
 @pytest.mark.parametrize(
     ("table", "condition"),
     [
@@ -865,6 +933,9 @@ def test_a_key_attribute_compared_with_another_attribute_makes_a_scan(
         ("pqtable", "pk = 'p' AND (a = b OR sk = samesk)"),
         ("pqtable", "pk = 'p' AND (a = b OR size(a) = sk)"),
         ("pqtable", "pk = 'p' AND (sk = 'r1' OR samesk = sk)"),
+        # Measured 2026-12-18: the same with contains.
+        ("pqtable", "pk = 'p' AND (a = b OR contains(size(a), sk))"),
+        ("pqtable", "pk = 'p' AND (contains(samesk, sk) OR sk = 'r1')"),
         # Measured 2026-12-13: 2048 disjuncts that read p/r1 by key.
         ("ixtable", f"pk = 'p' AND sk = 'r1' AND {P_ORS}"),
     ],

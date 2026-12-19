@@ -7,7 +7,8 @@ use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::types::{CreateTableInput, CreateTableOutput};
 use extenddb_core::validation::{
     validate_create_table_constraints, validate_create_table_definition,
-    validate_folded_tag_prefix, validate_table_name, validate_tags_member,
+    validate_folded_tag_prefix, validate_key_attribute_name_lengths, validate_table_name,
+    validate_tags_member,
 };
 
 use crate::OperationContext;
@@ -95,6 +96,15 @@ pub async fn handle_create_table(
     // before it. It reports the key schema, attribute definition and stream
     // errors and a GSI's throughput on an on-demand table after it (measured
     // 2026-11-20 and 2026-11-24).
+    //
+    // A key attribute name of a bad length comes after the table name and
+    // before that tag key, the billing checks, a key with no definition and
+    // a third key schema element (measured 2026-12-15). The service lists
+    // its clauses in one message with those of the other member constraint
+    // faults, by member position (#1109). Here the first check that fails
+    // answers alone: the `BillingMode` check above, then this one, then the
+    // index names and the capacity.
+    validate_key_attribute_name_lengths(&input)?;
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;
     validate_create_table_definition(&input, &ctx.limits)?;
@@ -203,9 +213,12 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             "{}{name}",
             extenddb_core::types::VECTOR_INDEX_BACKFILLING_SCAN_PREFIX
         )),
-        StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: Index already exists: {name}"
-        )),
+        // Only UpdateTable raises this error today, and
+        // `update_table_err_to_dynamo` maps it. This arm gives the same text,
+        // so the error has one text.
+        StorageError::IndexAlreadyExists(_) => DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_INDEX_ALREADY_EXISTS.to_owned(),
+        ),
         // Raised by the backup catalog's claim alone, whose caller handles
         // it; here it is a programming error, reported without the row.
         StorageError::AlreadyExists(msg) => {
@@ -261,7 +274,7 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
         }
         StorageError::Validation(msg) => DynamoDbError::ValidationException(msg),
         StorageError::NoOpUpdate(msg) => DynamoDbError::ValidationException(msg),
-        e @ (StorageError::IdempotentReplay | StorageError::IdempotentMismatch) => {
+        e @ (StorageError::IdempotentReplay { .. } | StorageError::IdempotentMismatch) => {
             // These are handled directly by the transact_write_items caller.
             // If they reach here, it's a programming error.
             log_storage_fault!(e, "Unexpected idempotency error in generic error handler");

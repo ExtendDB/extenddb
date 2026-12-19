@@ -287,26 +287,51 @@ async fn the_record_names_the_table_only_when_the_name_passes_the_rules() {
 }
 
 /// The refusals after authentication record the account it produced: an
-/// authorization refusal (a table ARN of another account) and the
-/// point-in-time recovery refusal.
+/// authorization refusal (a table ARN of another account), the
+/// point-in-time recovery refusal and the member checks of a `PutItem` read
+/// in its older form.
 #[tokio::test]
-async fn authorization_and_point_in_time_recovery_refusals_are_recorded_with_the_account() {
+async fn refusals_after_authentication_are_recorded_with_the_account() {
     let (state, account_id, observer) = observed_state(false).await;
+    let deep = (0..62).fold(json!({"S": "leaf"}), |v, _| json!({"M": {"a": v}}));
     let rows = [
         (
             "GetItem",
             json!({"TableName": "arn:aws:dynamodb:us-east-1:111122223333:table/t01", "Key": {"pk": {"S": "1"}}}),
             "AccessDeniedException",
+            Some("t01"),
+            None,
         ),
         (
             "RestoreTableToPointInTime",
             json!({"SourceTableName": "t01", "TargetTableName": "t02", "UseLatestRestorableTime": true}),
             "PointInTimeRecoveryUnavailableException",
+            None,
+            None,
+        ),
+        (
+            "PutItem",
+            json!({
+                "TableName": "observed-older",
+                "Item": {"pk": {"S": "1"}},
+                "Expected": {"a": {"Value": deep}},
+                "ReturnValues": "BOGUS",
+                "ConditionalOperator": "XOR",
+            }),
+            "ValidationException",
+            Some("observed-older"),
+            // Only the older form lists the operators in this order.
+            Some("[OR, AND]"),
         ),
     ];
-    for (i, (operation, body, error_type)) in rows.iter().enumerate() {
-        let (status, _) = fire(&state, operation, body).await;
+    for (i, (operation, body, error_type, table, text)) in rows.iter().enumerate() {
+        let (status, answer) =
+            super::throttle_wire_tests::call(&state, operation, body.clone()).await;
         assert_eq!(status, 400, "{operation}");
+        if let Some(text) = text {
+            let answer = answer.to_string();
+            assert!(answer.contains(text), "{operation}: {answer}");
+        }
         let records = observer.records();
         assert_eq!(records.len(), i + 1, "{operation}");
         let r = &records[i];
@@ -316,6 +341,7 @@ async fn authorization_and_point_in_time_recovery_refusals_are_recorded_with_the
             Some(account_id.as_str()),
             "{operation}"
         );
+        assert_eq!(r.table_name.as_deref(), *table, "{operation}");
     }
 }
 
