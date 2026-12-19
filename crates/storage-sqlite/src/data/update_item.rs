@@ -50,7 +50,9 @@ impl SqliteEngine {
         // a GSI until the UpdateTable that adds it returns; a write that read the
         // cache before then and takes the write lock after the build sees the GSI
         // only in this read, and such an operand of the wrong type for it gets
-        // the same per-index wording.
+        // the same per-index wording. An empty index key written through
+        // AttributeUpdates is judged here alone (the engine leaves it to this
+        // read), so an index another server deleted is not enforced.
         if !indexes.is_empty() {
             validation::validate_index_key_literal_operands(
                 actions,
@@ -58,6 +60,14 @@ impl SqliteEngine {
                 super::index::fresh_attr_defs(&indexes, &key_info.attribute_definitions),
                 maps,
             )
+            .and_then(|()| {
+                validation::validate_legacy_index_key_not_empty(
+                    actions,
+                    &index_key_refs(&indexes),
+                    maps,
+                    self.max_item_size_bytes,
+                )
+            })
             .map_err(|e| StorageError::Validation(e.to_string()))?;
         }
 
@@ -193,3 +203,7 @@ impl SqliteEngine {
 #[cfg(test)]
 #[path = "update_item_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "update_item_legacy_tests.rs"]
+mod legacy_tests;
