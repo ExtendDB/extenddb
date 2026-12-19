@@ -646,7 +646,7 @@ fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
 /// name. Each of these keeps the count clause: measured 2026-11-20,
 /// 2026-11-21 and 2026-12-02, and 2026-11-25 for `"TRUE"`, `"True"`, `"1"`,
 /// `"yes"`, `"FALSE"` and `"0"`. The text is serde's type error, which
-/// starts with `invalid type` and quotes the value, after the prefix of
+/// starts with `invalid type` and quotes a string value, after the prefix of
 /// [`crate::serialization_exception`]. It is not read for the phrases of
 /// [`crate::deserialize_error`]: the service answers a
 /// `SerializationException` to a string such as `"may not be empty"` where a
