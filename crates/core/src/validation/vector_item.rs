@@ -116,6 +116,18 @@ fn validate_vector_write_with_bound(
         {
             validate_vector_attribute_with_bound(value, index, strict_decimal_bound)?;
         }
+        // An index still allocating its resources is not checked for the type
+        // of a search-schema attribute (measured 2026-12-18: writes giving the
+        // HASH attribute an N, NULL or SS value answered 200 early while the
+        // index reported `Backfilling` false, and the type mismatch once it
+        // reported `Backfilling` true or was ACTIVE). The service can start
+        // refusing toward the end of allocation, before `Backfilling` reads
+        // true; this check switches exactly at `Backfilling` true.
+        let definitions = if index.allocating {
+            &[]
+        } else {
+            attribute_definitions
+        };
         for element in &index.search_schema {
             if let Some(value) = item.get(&element.attribute_name)
                 && before.get(&element.attribute_name) != Some(value)
@@ -124,7 +136,7 @@ fn validate_vector_write_with_bound(
                     &element.attribute_name,
                     element.element_type,
                     value,
-                    attribute_definitions,
+                    definitions,
                     &index.index_name,
                 )?;
             }
@@ -424,6 +436,7 @@ mod tests {
     fn index() -> VectorIndexKeyInfo {
         VectorIndexKeyInfo {
             active: true,
+            allocating: false,
             index_name: "ProductIndex".to_owned(),
             dimensions: 5,
             vector_attribute_name: "ProductEmbedding".to_owned(),
@@ -639,6 +652,7 @@ mod tests {
     fn probe_index() -> VectorIndexKeyInfo {
         VectorIndexKeyInfo {
             active: true,
+            allocating: false,
             index_name: "vidx".to_owned(),
             dimensions: 4,
             vector_attribute_name: "emb".to_owned(),

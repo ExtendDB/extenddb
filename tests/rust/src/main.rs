@@ -131,6 +131,8 @@ mod vector_index_search;
 #[cfg(test)]
 mod vector_index_unsupported;
 #[cfg(test)]
+mod vector_index_update_attribute_definitions;
+#[cfg(test)]
 mod vector_index_update_rules;
 #[cfg(test)]
 mod vector_index_write_capacity;

@@ -209,6 +209,7 @@ pub fn vector_index_key_info(
             search_schema,
             projection,
             active: row.index_status == "ACTIVE",
+            allocating: row.index_status == "CREATING" && row.backfilling != Some(true),
         });
     }
     Ok(out)
@@ -337,6 +338,24 @@ mod tests {
         let info = vector_index_key_info(vec![row("ACTIVE")]).unwrap();
         assert_eq!(info[0].search_schema.len(), 1);
         assert_eq!(info[0].search_schema[0].attribute_name, "pk");
+    }
+
+    #[test]
+    fn key_info_marks_only_an_index_before_its_backfill_as_allocating() {
+        for (status, backfilling, allocating) in [
+            ("CREATING", Some(false), true),
+            ("CREATING", None, true),
+            ("CREATING", Some(true), false),
+            ("ACTIVE", None, false),
+        ] {
+            let mut r = row(status);
+            r.backfilling = backfilling;
+            let info = vector_index_key_info(vec![r]).unwrap();
+            assert_eq!(
+                info[0].allocating, allocating,
+                "{status} with Backfilling {backfilling:?}"
+            );
+        }
     }
 
     #[test]

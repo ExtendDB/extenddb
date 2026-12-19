@@ -33,6 +33,7 @@ mod vector_validated {
     fn index() -> VectorIndexKeyInfo {
         VectorIndexKeyInfo {
             active: true,
+            allocating: false,
             index_name: "vidx".to_owned(),
             dimensions: DIMS,
             vector_attribute_name: "emb".to_owned(),
@@ -182,6 +183,7 @@ mod vector_validated {
     fn search_schema_attribute_wrong_type_is_rejected() {
         let index = VectorIndexKeyInfo {
             active: true,
+            allocating: false,
             index_name: "vidx".to_owned(),
             dimensions: DIMS,
             vector_attribute_name: "emb".to_owned(),
@@ -218,6 +220,7 @@ mod vector_validated {
     fn search_schema_type_mismatch_message_matches_the_service_exactly() {
         let index = VectorIndexKeyInfo {
             active: true,
+            allocating: false,
             index_name: "vidx".to_owned(),
             dimensions: DIMS,
             vector_attribute_name: "emb".to_owned(),
@@ -257,6 +260,7 @@ mod vector_validated {
     fn unrelated_update_is_not_rejected_by_a_pre_existing_mistyped_value() {
         let index = VectorIndexKeyInfo {
             active: true,
+            allocating: false,
             index_name: "vidx".to_owned(),
             dimensions: DIMS,
             vector_attribute_name: "emb".to_owned(),

@@ -73,6 +73,7 @@ fn table(name: &str) -> TableKeyInfo {
     let vector_indexes = (name == "vec")
         .then(|| VectorIndexKeyInfo {
             active: true,
+            allocating: false,
             index_name: "aa-vix".to_owned(),
             dimensions: 4,
             vector_attribute_name: "emb".to_owned(),
