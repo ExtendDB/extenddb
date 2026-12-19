@@ -261,6 +261,7 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
         StorageError::ConditionFailed(_) => DynamoDbError::ConditionalCheckFailedException(
             "The conditional request failed".to_owned(),
             None,
+            0.0,
         ),
         StorageError::TransactionCanceled(reasons) => {
             let reason_strs: Vec<String> = reasons.iter().map(|r| r.code.clone()).collect();
@@ -313,8 +314,8 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
 /// [`StorageError::Service`]: extenddb_storage::error::StorageError::Service
 pub(crate) fn service_err_to_dynamo(e: DynamoDbError) -> DynamoDbError {
     match e {
-        DynamoDbError::ConditionalCheckFailedException(msg, _) => {
-            DynamoDbError::ConditionalCheckFailedException(msg, None)
+        DynamoDbError::ConditionalCheckFailedException(msg, _, units) => {
+            DynamoDbError::ConditionalCheckFailedException(msg, None, units)
         }
         other => other,
     }
@@ -332,7 +333,11 @@ pub(crate) fn table_being_deleted(name: &str) -> DynamoDbError {
 
 /// Like [`storage_err_to_dynamo`], but includes the old item in
 /// `ConditionalCheckFailedException` when `ReturnValuesOnConditionCheckFailure`
-/// is `ALL_OLD`.
+/// is `ALL_OLD`, and the write units the failed write consumed: those of the
+/// stored item its condition was checked on, or 1 for a key with no item,
+/// whatever item the write would have stored (measured 2026-12-19 on the
+/// `ConsumedWriteCapacityUnits` metric for `DeleteItem`, `PutItem` and
+/// `UpdateItem`).
 pub(crate) fn storage_err_to_dynamo_with_ccf(
     e: extenddb_storage::error::StorageError,
     ccf: extenddb_core::types::ReturnValuesOnConditionCheckFailure,
@@ -341,6 +346,10 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
     use extenddb_storage::error::StorageError;
     match e {
         StorageError::ConditionFailed(item) => {
+            let units = crate::capacity_helpers::write_capacity_units(
+                item.as_ref()
+                    .map_or(0, extenddb_core::types::item_size_bytes),
+            );
             let return_item = if ccf == ReturnValuesOnConditionCheckFailure::AllOld {
                 item
             } else {
@@ -349,15 +358,24 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
             DynamoDbError::ConditionalCheckFailedException(
                 "The conditional request failed".to_owned(),
                 return_item,
+                units,
             )
         }
-        // A backend-classified conditional check error keeps its message, and
-        // its item crosses only when the caller asked for ALL_OLD, which only
-        // this mapper can see. Without ALL_OLD the generic mapping drops it.
-        StorageError::Service(DynamoDbError::ConditionalCheckFailedException(msg, item))
-            if ccf == ReturnValuesOnConditionCheckFailure::AllOld =>
-        {
-            DynamoDbError::ConditionalCheckFailedException(msg, item)
+        // A backend-classified conditional check error keeps its message and
+        // takes the write units of its item, as `ConditionFailed` does. Its
+        // item crosses only when the caller asked for ALL_OLD, which only this
+        // mapper can see. Without ALL_OLD, `service_err_to_dynamo` drops it.
+        StorageError::Service(DynamoDbError::ConditionalCheckFailedException(msg, item, _)) => {
+            let units = crate::capacity_helpers::write_capacity_units(
+                item.as_ref()
+                    .map_or(0, extenddb_core::types::item_size_bytes),
+            );
+            let error = DynamoDbError::ConditionalCheckFailedException(msg, item, units);
+            if ccf == ReturnValuesOnConditionCheckFailure::AllOld {
+                error
+            } else {
+                service_err_to_dynamo(error)
+            }
         }
         other => storage_err_to_dynamo(other),
     }
@@ -456,7 +474,8 @@ mod storage_error_mapping_tests {
         let message = "The stored item does not match the condition.";
         let mut item = Item::new();
         item.insert("pk".to_owned(), AttributeValue::S("stored".to_owned()));
-        let error = DynamoDbError::ConditionalCheckFailedException(message.to_owned(), Some(item));
+        let error =
+            DynamoDbError::ConditionalCheckFailedException(message.to_owned(), Some(item), 0.0);
         let got = storage_err_to_dynamo_with_ccf(
             StorageError::Service(error),
             ReturnValuesOnConditionCheckFailure::AllOld,
@@ -465,5 +484,26 @@ mod storage_error_mapping_tests {
             client_body(&got),
             r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"stored"}},"message":"The stored item does not match the condition."}"#
         );
+    }
+
+    /// A backend's conditional check error takes the write units of its item,
+    /// with or without `ALL_OLD`, as the engine's own `ConditionFailed` does,
+    /// whatever units the backend set.
+    #[test]
+    fn a_backend_conditional_check_error_takes_the_units_of_its_item() {
+        let mut item = Item::new();
+        item.insert("pk".to_owned(), AttributeValue::S("s".repeat(1_500)));
+        for ccf in [
+            ReturnValuesOnConditionCheckFailure::AllOld,
+            ReturnValuesOnConditionCheckFailure::None,
+        ] {
+            let error = DynamoDbError::ConditionalCheckFailedException(
+                "failed".to_owned(),
+                Some(item.clone()),
+                0.0,
+            );
+            let got = storage_err_to_dynamo_with_ccf(StorageError::Service(error), ccf);
+            assert_eq!(got.condition_check_write_units(), 2.0, "{ccf:?}");
+        }
     }
 }
