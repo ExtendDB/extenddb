@@ -417,6 +417,17 @@ fn a_call_with_a_fault_of_its_own_written_first_keeps_no_repeat() {
         ("attribute_type(a, 1) AND d = d", none, None),
         ("b IN [attribute_exists(1), contains(a, a)]", none, None),
         ("n BETWEEN begins_with(a) AND contains(a, a)", none, None),
+        // Measured 2026-12-19: so is a call that the statement checks refuse
+        // for an operand type, ahead of a repeat in the same predicate.
+        ("c IN [begins_with(1, c), contains(a, a)]", none, None),
+        ("c IN [begins_with(?, c), contains(a, a)]", &n[..], None),
+        ("c IN [begins_with(size(b), c), contains(a, a)]", none, None),
+        (
+            "c IN [attribute_type(a, size(b)), contains(a, a)]",
+            none,
+            None,
+        ),
+        ("x BETWEEN begins_with(1, c) AND contains(a, a)", none, None),
         // Measured 2026-12-18 (#1209): an N or BOOL operand of `size` is the
         // fault of the call. A `size` call of a path or a string is not.
         ("size(1) = 1 AND d = d", none, None),
@@ -515,6 +526,12 @@ fn a_transaction_member_is_refused_for_a_call_with_a_fault_of_its_own() {
         ("(begins_with(1, c) OR size(1) = 1)", &[][..]),
         // In one predicate too (measured 2026-12-18).
         ("c IN [begins_with(1, c), size(1)]", &[][..]),
+        // And after a call that the statement checks leave to the checks
+        // after the table lookup (measured 2026-12-18, #2517).
+        (
+            "begins_with(1, attribute_exists(c)) AND size(1) = 1",
+            &[][..],
+        ),
     ] {
         let sql = format!("UPDATE \"tbl\" SET c = 1 WHERE pk = 'w' AND {condition}");
         assert!(parse_for_request(&sql, parameters).is_ok(), "{condition}");

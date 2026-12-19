@@ -116,7 +116,11 @@ impl Parser {
     /// `b = begins_with(a)`, `b = attribute_type(a, 1)`, `b = size(a, b)`,
     /// `attribute_type(a, 1)`, `attribute_type(a, 'X')` and `attribute_type(a,
     /// ?)` with an N or a BOOL parameter before `b = contains(a, a)`, and
-    /// `attribute_type(a, 1) AND d = d`, name their own fault).
+    /// `attribute_type(a, 1) AND d = d`, name their own fault). So does a
+    /// call taken as an operand that `statement_call_fault` refuses for an
+    /// operand type, ahead of a repeat later in the same predicate (measured
+    /// 2026-12-19: `c IN [begins_with(1, c), contains(a, a)]` names
+    /// `begins_with` and N).
     pub(super) fn refuse_repeated_first_operand(&mut self, expr: &WhereExpr) {
         if !self.in_where
             || self.found.distinct_operand.is_some()
@@ -134,7 +138,8 @@ impl Parser {
             let Operand::Function(name, args) = operand else {
                 continue;
             };
-            if self.call_fault(name, &args.iter().collect::<Vec<_>>()) {
+            let args: Vec<&Operand> = args.iter().collect();
+            if self.call_fault(name, &args) {
                 self.found.ordering_fault_first = true;
                 return;
             }
@@ -145,6 +150,10 @@ impl Parser {
                 if self.found.distinct_operand.is_some() {
                     return;
                 }
+            }
+            if statement_call_fault(name, &args, &self.parameter_values, true).is_some() {
+                self.found.ordering_fault_first = true;
+                return;
             }
         }
         if matches!(expr, WhereExpr::BeginsWith(first, prefix)
