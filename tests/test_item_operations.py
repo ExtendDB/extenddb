@@ -752,13 +752,14 @@ class TestNestingDepth:
         "ValidationException",
         LIST_AND_VALUE[1].removeprefix("1 validation error detected: "),
     )
-    # ExtendDB answers an `Exists` fault with its own text (#1077). A third
-    # member of a row's answer holds the words of the fault that this text
-    # holds too. The test checks them through `pytest.fail`, which the mark
-    # does not expect, so the mark covers the wording alone.
-    EXISTS_TEXT = pytest.mark.xfail(
+    # ExtendDB answers an `Exists` fault and an unknown `ComparisonOperator`
+    # with its own text (#1077). A third member of a row's answer holds the
+    # words of the fault that this text holds too. The test checks them
+    # through `pytest.fail`, which the mark does not expect, so the mark
+    # covers the wording alone.
+    OWN_TEXT = pytest.mark.xfail(
         not _is_real_dynamodb(),
-        reason="ExtendDB answers an Exists fault with its own text (#1077)",
+        reason="ExtendDB answers an Exists fault and an unknown operator with its own text (#1077)",
         raises=AssertionError,
         strict=True,
     )
@@ -766,6 +767,13 @@ class TestNestingDepth:
     EXPECTED_NUMBER = (
         "ValidationException",
         "1 validation error detected: The parameter cannot be converted to a numeric value: bob",
+    )
+    EXPECTED_OPERATOR = (
+        "ValidationException",
+        "1 validation error detected: Value 'FOO' at 'expected.a.member.comparisonOperator' failed to "
+        "satisfy constraint: Member must satisfy enum value set: [IN, NULL, BETWEEN, LT, NOT_CONTAINS, "
+        "EQ, GT, NOT_NULL, NE, LE, BEGINS_WITH, GE, CONTAINS]",
+        "FOO",
     )
 
     # `Expected` maps for an item whose `a` is "x", with the answer of
@@ -869,7 +877,7 @@ class TestNestingDepth:
                 "Exists and ComparisonOperator cannot be used together for Attribute: a",
                 "Exists and ComparisonOperator cannot be used together",
             ),
-            marks=EXISTS_TEXT,
+            marks=OWN_TEXT,
             id="exists-operator-bad-number",
         ),
         pytest.param({"a": {"Value": _deep_map(32)}}, EXPECTED_FAILED, id="value-maps-32"),
@@ -937,9 +945,26 @@ class TestNestingDepth:
                 "ValidationException",
                 "1 validation error detected: One or more parameter values were invalid: "
                 "Value cannot be used when Exists is false for Attribute: z",
+                "Value cannot be used when Exists is",
             ),
-            marks=EXISTS_TEXT,
+            marks=OWN_TEXT,
             id="deep-then-exists-false-with-value",
+        ),
+        # An unknown operator in `a` beside a value of 32 levels in a later
+        # entry: the value passes the depth check, and the operator is
+        # refused (us-east-1, 2026-12-19, four sends of each request on each
+        # operation).
+        pytest.param(
+            {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "x"}]}, "b": {"Value": _deep_map(32)}},
+            EXPECTED_OPERATOR,
+            marks=OWN_TEXT,
+            id="unknown-operator-then-maps-32",
+        ),
+        pytest.param(
+            {"a": {"ComparisonOperator": "FOO", "AttributeValueList": [{"S": "x"}]}, "b": {"Value": _deep_list(32)}},
+            EXPECTED_OPERATOR,
+            marks=OWN_TEXT,
+            id="unknown-operator-then-lists-32",
         ),
         # The request body holds 128 JSON levels or more.
         pytest.param({"a": {"Value": _deep_map(62)}}, EXPECTED_NESTED_BARE, id="value-maps-62"),
