@@ -660,3 +660,130 @@ fn a_delete_returning_all_with_nothing_after_it_is_a_syntax_error() {
         "Invalid returning clause"
     );
 }
+
+#[test]
+fn a_bare_count_star_is_an_unsupported_call_agg() {
+    for sql in [
+        "count(*)",
+        "COUNT( * )",
+        "count(*);",
+        "(count(*))",
+        "((count(*)))",
+        "( count(*) )",
+        "(count(*));",
+    ] {
+        assert_eq!(err(sql), "Unsupported operation: CallAgg", "{sql}");
+    }
+    // After NOT and OR the statement is a condition, refused as one.
+    for sql in ["NOT count(*)", "x OR count(*)"] {
+        assert_eq!(
+            err(sql),
+            crate::partiql::parser::EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        err("count(*); x"),
+        wf("Unexpected token after semicolon. (Only one query is allowed.)")
+    );
+    // After `count(*)`, AND/OR give the EXISTS text and any other word, `,`
+    // or `?` gives the trailing-token text (measured 2026-12-16).
+    for sql in [
+        "count(*) OR x",
+        "count(*) AND x",
+        "(count(*)) OR x",
+        "count(*)\tor x",
+    ] {
+        assert_eq!(
+            err(sql),
+            crate::partiql::parser::EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+    }
+    for sql in [
+        "count(*)x",
+        "(count(*))x",
+        "count(*), 1",
+        "count(*) FROM \"t\"",
+        "count(*) ?",
+    ] {
+        assert_eq!(err(sql), wf("Unexpected token after expression"), "{sql}");
+    }
+    // An operator after the call is read as an operator expression: the EXISTS
+    // text, and the IsType text for IS (measured 2026-12-17).
+    for sql in [
+        "count(*) = 1",
+        "count(*) <> 1",
+        "count(*) + 1",
+        "count(*) * 1",
+        "count(*) IN [1]",
+        "count(*) NOT IN [1]",
+        "count(*) BETWEEN 1 AND 2",
+        "count(*) LIKE 'a'",
+        "x AND count(*) = 1",
+    ] {
+        assert_eq!(
+            err(sql),
+            crate::partiql::parser::EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+    }
+    assert_eq!(err("count(*) IS MISSING"), "Unsupported operation: IsType");
+    // Head answers, not measured on the service: they pin the guard of
+    // `count_star_operator_follows` (each token of the shape, `NOT` only
+    // before `IN`, case, spacing, a comment, a trailing `;` or `?`).
+    for sql in [
+        "count(1) = 1",
+        "count(x) = 1",
+        "COUNT(*) = 1",
+        "count ( * ) <> 1",
+        "count(*) IS NOT MISSING",
+        "count(*) = 1;",
+        "count(*) -- c\n= 1",
+        "count(*) = ?",
+    ] {
+        assert_eq!(
+            err(sql),
+            crate::partiql::parser::EXISTS_OUTSIDE_TRANSACTION,
+            "{sql}"
+        );
+    }
+    for sql in [
+        "sum(*) = 1",
+        "count(* 1) = 1",
+        "count(* 1 = 1",
+        "count(*) NOT LIKE 'a'",
+        "count(*) NOT BETWEEN 1 AND 2",
+    ] {
+        assert_eq!(err(sql), wf("Unexpected term"), "{sql}");
+    }
+    assert_eq!(
+        err("count(*) +"),
+        wf("Missing right-hand side expression of infix operator")
+    );
+    // `(count(*) OR x)` answers the EXISTS text on the service; a group is
+    // read as an operand here, not a condition, so it keeps main's answer.
+    assert_eq!(err("(count(*) OR x)"), wf("Unexpected term"));
+    // The parentheses must close one for one.
+    for sql in ["((count(*))", "(count(*)))"] {
+        assert_ne!(err(sql), "Unsupported operation: CallAgg", "{sql}");
+    }
+    // The call inside more than MAX_GROUP_DEPTH groups keeps the nesting
+    // refusal; the service answers CallAgg at 1999, 2000 and 2500 groups and
+    // a 500 from 2001, so only up to the cap is the call.
+    let deep = |n: usize| format!("{}count(*){}", "(".repeat(n), ")".repeat(n));
+    for n in [1999, 2000] {
+        assert_eq!(err(&deep(n)), "Unsupported operation: CallAgg", "{n}");
+    }
+    for n in [2001, 3000, 4000] {
+        assert_eq!(
+            err(&deep(n)),
+            wf("expression nesting depth exceeded"),
+            "{n}"
+        );
+    }
+    // Only `count` over `*` with matching parentheses is the call.
+    for sql in ["sum(*)", "count(1)", "(count(*)", "count(*))"] {
+        assert_ne!(err(sql), "Unsupported operation: CallAgg", "{sql}");
+    }
+}

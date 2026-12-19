@@ -16,6 +16,7 @@
 //! (`SELECT <w> FROM ...`). Where such a form reads to its end, the answer is
 //! not measured and the word keeps the term error of its class.
 
+use super::limits::MAX_GROUP_DEPTH;
 use super::{Brackets, PResult, ParseError, Parser};
 use crate::partiql::ast::{Operand, Path, Statement};
 use crate::partiql::lexer::{TokenKind, WordClass, word_class};
@@ -316,7 +317,50 @@ impl Parser {
     }
 
     fn bare_term(&mut self) -> PResult<BareForm> {
-        let operand = self.operand()?;
+        // `count(*)` as a whole statement, with any matching parentheses
+        // around it, is refused as an aggregate call (measured 2026-11-16 and
+        // 2026-12-15). It is read wherever a term starts, so `NOT count(*)`
+        // and `x OR count(*)` reach it too. shortcut: only `count`, and after it only the
+        // operators listed at `count_star_operator_follows`; other aggregates,
+        // `*` elsewhere and the unlisted operators are not measured and keep
+        // their current answers. Extend the list when one is measured.
+        // The count stops one past MAX_GROUP_DEPTH, so a deeper statement
+        // keeps the nesting refusal (the service answers it with a 500).
+        let depth = (0..=MAX_GROUP_DEPTH)
+            .take_while(|&n| matches!(self.nth_kind(n), Some(TokenKind::LParen)))
+            .count();
+        if depth <= MAX_GROUP_DEPTH
+            && matches!(self.nth_kind(depth), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case("count"))
+            && matches!(self.nth_kind(depth + 1), Some(TokenKind::LParen))
+            && matches!(self.nth_kind(depth + 2), Some(TokenKind::Star))
+            && (depth + 3..2 * depth + 4)
+                .all(|n| matches!(self.nth_kind(n), Some(TokenKind::RParen)))
+            && self.count_star_ends(2 * depth + 4)
+        {
+            for _ in 0..2 * depth + 4 {
+                self.bump();
+            }
+            return Ok(BareForm::Term("CallAgg"));
+        }
+        // `count(*)` followed by a measured operator is read as an operand
+        // here and the operator below decides the answer.
+        let call = self.count_star_operator_follows();
+        let operand = if call {
+            for _ in 0..4 {
+                self.bump();
+            }
+            if self.is_keyword("NOT") {
+                self.bump();
+            }
+            if self.eat(&TokenKind::Plus) {
+                self.require_rhs()?;
+                self.operand()?;
+                return Ok(BareForm::Operator);
+            }
+            Operand::Literal(AttributeValue::Null)
+        } else {
+            self.operand()?
+        };
         // `*` outside a condition is left to the caller (see `operand`).
         if self.eat(&TokenKind::Star) {
             self.require_rhs()?;
@@ -370,6 +414,40 @@ impl Parser {
             // expression (measured 2026-11-02 with `size(x)`).
             Operand::Function(..) | Operand::Arith(..) => BareForm::Operator,
         })
+    }
+
+    /// Whether a `count(*)` starts here and an operator the service answers
+    /// follows it (measured 2026-12-17: `=`, `<>`, `+`, `*`, `IN`, `NOT IN`,
+    /// `BETWEEN`, `LIKE`, `IS`). The other operators are not measured and
+    /// keep their answer.
+    fn count_star_operator_follows(&self) -> bool {
+        let word = |n: usize, w: &str| matches!(self.nth_kind(n), Some(TokenKind::Ident(x)) if x.eq_ignore_ascii_case(w));
+        word(0, "count")
+            && matches!(self.nth_kind(1), Some(TokenKind::LParen))
+            && matches!(self.nth_kind(2), Some(TokenKind::Star))
+            && matches!(self.nth_kind(3), Some(TokenKind::RParen))
+            && (matches!(
+                self.nth_kind(4),
+                Some(TokenKind::Eq | TokenKind::Ne | TokenKind::Plus | TokenKind::Star)
+            ) || ["IS", "IN", "BETWEEN", "LIKE"].iter().any(|w| word(4, w))
+                || (word(4, "NOT") && word(5, "IN")))
+    }
+
+    /// Whether the token at `n`, after a `count(*)`, leaves the call to be
+    /// refused as `CallAgg`: the end, a `;`, `,`, `?`, or a word other than an
+    /// operator keyword (measured 2026-12-16: `count(*)x`, `count(*), 1`,
+    /// `count(*) FROM "t"`, `count(*) AND x`). An operator after it is read
+    /// by [`Self::count_star_operator_follows`].
+    fn count_star_ends(&self, n: usize) -> bool {
+        match self.nth_kind(n) {
+            Some(TokenKind::Eof | TokenKind::Semicolon | TokenKind::Comma | TokenKind::Param) => {
+                true
+            }
+            Some(TokenKind::Ident(w)) => !["IS", "NOT", "IN", "BETWEEN", "LIKE"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k)),
+            _ => false,
+        }
     }
 
     /// Consume a semicolon that ends the statement: the service accepts one
