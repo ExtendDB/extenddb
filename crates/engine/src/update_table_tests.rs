@@ -401,7 +401,10 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
     raising_and_creating.provisioned_throughput = raising.provisioned_throughput.clone();
     let mut on_demand_and_creating = creating("new");
     on_demand_and_creating.billing_mode = Some(BillingMode::PayPerRequest);
-    let in_use = Some(("ResourceInUseException", "Table t is not in ACTIVE state"));
+    let in_use = Some((
+        "ResourceInUseException",
+        "Attempt to change a resource which is still in use: Table is being created: t",
+    ));
     let being_deleted = Some((
         "ResourceInUseException",
         "Attempt to change a resource which is still in use: Table is being deleted: t",
@@ -435,6 +438,19 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
         let got = got.as_ref().map(|e| (e.error_type(), e.message()));
         assert_eq!(got, want, "{status:?} {input:?}");
     }
+    // A CREATING restore target keeps the store's sentence (#2157).
+    let mut restoring = existing(TableStatus::Creating);
+    restoring.restore_summary = Some(extenddb_core::types::RestoreSummary {
+        source_backup_arn: None,
+        source_table_arn: None,
+        restore_date_time: 0.0,
+        restore_in_progress: true,
+    });
+    let got = refuse_ahead_of_the_maxima(&creating("new"), &restoring).err();
+    assert_eq!(
+        got.as_ref().map(|e| (e.error_type(), e.message())),
+        Some(("ResourceInUseException", "Table t is not in ACTIVE state"))
+    );
 }
 
 /// A deleted GSI is listed `DELETING` in its place, with the members the

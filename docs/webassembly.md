@@ -70,8 +70,11 @@ to crates.io.
       `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan`,
       `SearchVectors`, `BatchGetItem`, `BatchWriteItem`, `TransactGetItems` and
       `TransactWriteItems` on the table with `ResourceNotFoundException`
-      "Requested resource not found"; `UpdateTable` and `UpdateTimeToLive` with
-      `ResourceInUseException` "Table &lt;name&gt; is not in ACTIVE state"; and
+      "Requested resource not found"; `UpdateTable`, and `CreateTable` of the
+      table's name, with `ResourceInUseException` "Attempt to change a resource
+      which is still in use: Table is being created: &lt;name&gt;";
+      `UpdateTimeToLive` with `ResourceInUseException` "Table &lt;name&gt; is
+      not in ACTIVE state"; and
       `TagResource`, `UntagResource` and `ListTagsOfResource` on the table's
       ARN or its stream's with `ResourceNotFoundException` "Requested resource
       not found: ResourceArn: &lt;arn&gt; not found". Every other operation gets the

@@ -332,11 +332,19 @@ pub async fn handle_update_table(
     // Kept for the post-condition check below, since `input` is moved into the
     // backend call.
     let vector_index_updates = input.vector_index_updates.clone();
-    let mut desc = ctx
-        .storage
-        .update_table(&ctx.account_id, input)
-        .await
-        .map_err(|e| update_table_err_to_dynamo(e, &table_name))?;
+    let mut desc = match ctx.storage.update_table(&ctx.account_id, input).await {
+        Ok(desc) => desc,
+        // The service answers a table that CreateTable is still creating with
+        // its own sentence (measured 2026-12-18 for an index Create and a
+        // DeletionProtectionEnabled change). A restore target (#2157) and a
+        // table that is no longer CREATING keep the store's answer.
+        Err(extenddb_storage::error::StorageError::TableNotActive(name))
+            if crate::create_table::being_created(ctx, &name).await =>
+        {
+            return Err(crate::create_table::table_being_created(&name));
+        }
+        Err(e) => return Err(update_table_err_to_dynamo(e, &table_name)),
+    };
 
     // A declared-capable backend must not silently drop the vector index change.
     // Checked against the description it returned, so this cannot be opted out of.
@@ -488,7 +496,8 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
 /// UPDATING tables). The other is an index `Create` naming an index the table
 /// holds. The backend makes its own checks again when it applies the change.
 ///
-/// - A CREATING table gets `TableNotActive` and a DELETING table gets
+/// - A CREATING table gets the `Table is being created` sentence, a CREATING
+///   restore target `TableNotActive`, and a DELETING table
 ///   `TableBeingDeleted`, the backend's answers to those stored statuses.
 /// - An UPDATING table is inside the window of an earlier change, and storage
 ///   keeps it `ACTIVE`. An index `Create` with no table `ProvisionedThroughput`
@@ -529,6 +538,11 @@ fn refuse_ahead_of_the_maxima(
             )))
         }
         TableStatus::Updating => Some(extenddb_storage::util::capacity_change_in_window(table)),
+        // A table that CreateTable is still creating has its own sentence
+        // (measured 2026-12-18), and a restore target keeps the store's.
+        TableStatus::Creating if crate::create_table::is_being_created(existing) => {
+            return Err(crate::create_table::table_being_created(table));
+        }
         TableStatus::Creating => Some(StorageError::TableNotActive(table.clone())),
         TableStatus::Deleting => Some(StorageError::TableBeingDeleted(table.clone())),
     };

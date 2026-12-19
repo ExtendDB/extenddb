@@ -450,3 +450,98 @@ async fn create_table_and_update_table_apply_the_account_limits() {
         Some(("ResourceInUseException", "Table already exists: lim-a"))
     );
 }
+
+/// A `CreateTable` of the name of a `CREATING` table, and an `UpdateTable`
+/// that the store refuses. A table that `CreateTable` is creating gets the
+/// `Table is being created` sentence (measured 2026-12-18), and a restore
+/// target keeps the answers it had (#2157).
+#[tokio::test]
+async fn a_creating_restore_target_keeps_its_refusals() {
+    use extenddb_storage::backup_catalog::{
+        BackupRow, BackupStatus, RestoreRegistrationRow, StoreIdentity, StoreKind,
+    };
+    let config = extenddb_storage_sqlite::SqliteConfig {
+        path: ":memory:".to_owned(),
+        pool_size: 1,
+    };
+    let components = (extenddb_storage_sqlite::backend().server_components)(
+        &config,
+        "us-east-1",
+        extenddb_storage::server_components::ServerComponentsOptions::default(),
+    )
+    .await
+    .expect("an in-memory catalog opens");
+    // No worker runs here, so both tables stay CREATING.
+    let catalog = components.catalog_store;
+    catalog
+        .set_setting("control_plane_delay_seconds", "600")
+        .await
+        .expect("the delay is set");
+    let account = catalog
+        .default_account_id()
+        .await
+        .expect("the account is read")
+        .expect("a default account");
+    let ctx = crate::test_context::context_on(components.engine, &account);
+    assert_eq!(send(&ctx, on_demand("made")).await, None);
+
+    // The restore target, as RestoreTableFromBackup registers it.
+    let backup_id = extenddb_storage::util::new_backup_id();
+    let row = BackupRow {
+        backup_arn: extenddb_storage::util::backup_arn("us-east-1", &account, "src", &backup_id),
+        backup_id,
+        account_id: account.clone(),
+        table_name: "src".to_owned(),
+        backup_name: "b".to_owned(),
+        status: BackupStatus::Available,
+        store: StoreIdentity {
+            store_kind: StoreKind::Filesystem,
+            store_root: "/backups".to_owned(),
+            store_id: "store-1".to_owned(),
+        },
+        size_bytes: 0,
+        item_count: 0,
+        created_at: 1.0,
+        completed_at: None,
+        failure_reason: None,
+        source_table_details_json: json!({}),
+        owner_generation: 0,
+        heartbeat_at: 0.0,
+    };
+    assert!(ctx.storage.insert_backup_row(&row).await.expect("a backup"));
+    let registration = RestoreRegistrationRow {
+        backup: row.key(),
+        source_table_arn: format!("arn:aws:dynamodb:us-east-1:{account}:table/src"),
+        restore_date_time: row.created_at,
+        store: row.store.clone(),
+        spool_host: None,
+        owner_generation: 0,
+    };
+    let Op::Create(target) = on_demand("restored") else {
+        unreachable!()
+    };
+    let target = serde_json::from_value(target).expect("a request");
+    let (_restored, _claim) = ctx
+        .storage
+        .claim_restore(&account, target, &registration)
+        .await
+        .expect("the restore target");
+
+    let in_use = |message: String| Some((400, "ResourceInUseException".to_owned(), message));
+    let being_created = in_use(
+        "Attempt to change a resource which is still in use: Table is being created: made"
+            .to_owned(),
+    );
+    for (name, update, create) in [
+        ("made", being_created.clone(), being_created),
+        (
+            "restored",
+            in_use("Table restored is not in ACTIVE state".to_owned()),
+            in_use("Table already exists: restored".to_owned()),
+        ),
+    ] {
+        let protection = json!({ "TableName": name, "DeletionProtectionEnabled": false });
+        assert_eq!(send(&ctx, Op::Update(protection)).await, update, "{name}");
+        assert_eq!(send(&ctx, on_demand(name)).await, create, "{name}");
+    }
+}
