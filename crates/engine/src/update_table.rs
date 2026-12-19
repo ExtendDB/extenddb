@@ -79,10 +79,7 @@ pub async fn handle_update_table(
     )?;
     // Same per-index rules CreateTable applies, so a malformed index is rejected
     // identically whichever path it arrives by.
-    extenddb_core::validation::validate_vector_index_updates(
-        input.vector_index_updates.as_ref(),
-        input.attribute_definitions.as_deref().unwrap_or_default(),
-    )?;
+    extenddb_core::validation::validate_vector_index_updates(input.vector_index_updates.as_ref())?;
     // Same collapse CreateTable applies, for the same reason: an index added by
     // either path must reach every backend in one shape.
     for update in input.vector_index_updates.iter_mut().flatten() {
@@ -151,6 +148,13 @@ pub async fn handle_update_table(
     {
         return Err(e);
     }
+    // An index name answers before the capacity bound, and the bound before
+    // an empty index update (measured on a missing table). The order of a
+    // name against the other element rules beside the bound is not measured.
+    if let Some(tp) = &input.provisioned_throughput {
+        crate::gsi_updates::validate_gsi_update_names(&input)?;
+        extenddb_core::validation::provisioned_limits::check_table_capacity_bounds(tp)?;
+    }
 
     // The index rules answer before the stream rules and the table
     // WarmThroughput rule below, and after the billing mode and throughput
@@ -162,6 +166,22 @@ pub async fn handle_update_table(
     // PAY_PER_REQUEST with throughput and a table throughput of 0 each
     // answered before the stream rule and the index length).
     crate::gsi_updates::validate_gsi_updates(&input)?;
+
+    // A switch to PROVISIONED beside a vector index Create or Delete gets the
+    // text the stores give for a table with vector indexes, before the table
+    // is read: after the throughput and index update rules above and before
+    // the vector index rules below (measured 2026-12-15 on a table that does
+    // not exist). The stores keep the checks that need the table.
+    if matches!(input.billing_mode, Some(BillingMode::Provisioned)) && has_vector_updates {
+        return Err(DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_TABLE_REQUIRES_PAY_PER_REQUEST_MODE.to_owned(),
+        ));
+    }
+
+    // The service answers the element, attribute definition and ProjectionType
+    // rules of the vector index changes, element by element, after the rules
+    // above and before the stream rules below (measured 2026-12-17).
+    extenddb_core::validation::validate_vector_index_actions(&input)?;
 
     validate_stream_specification(&input)?;
     // A disable carries no view type (measured 2026-10-24 on a never-streamed
@@ -203,10 +223,16 @@ pub async fn handle_update_table(
         ));
     }
     let companion = stream_change_companion(&input);
+    // The service answers the one online index limit after the stream rules,
+    // the table lookup and the stream change sentence (measured 2026-12-17).
+    let index_limit = extenddb_core::validation::online_index_limit(&input);
 
     // A created GSI's projected attributes count toward the table's limit
-    // together with the indexes it already has: the total CreateTable checks,
-    // and so the total a restore of this table's backups checks.
+    // together with the indexes it already has, its vector indexes included
+    // (measured 2026-12-17): the total CreateTable checks, and so the total a
+    // restore of this table's backups checks. The SQLite and PostgreSQL
+    // stores check a vector index Create against the same total, after their
+    // own checks of it, which the service answers first (measured 2026-12-17).
     let projects_attributes = input
         .global_secondary_index_updates
         .as_ref()
@@ -232,12 +258,24 @@ pub async fn handle_update_table(
     // now, so they need the table too. One read serves every check below.
     let raises_capacity =
         extenddb_core::validation::provisioned_limits::changes_provisioned_capacity(&input);
+    // A GSI Delete is answered with the index listed in its place among the
+    // table's GSIs before the request (`list_deleting_indexes`), so it needs
+    // the table too.
+    let deleted_gsis: Vec<String> = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.delete.as_ref().map(|d| d.index_name.clone()))
+        .collect();
+    let mut gsis_before = Vec::new();
     if companion.is_some()
+        || index_limit.is_err()
         || projects_attributes
         || touches_warm
         || bare_update
         || switches_to_on_demand
         || raises_capacity
+        || !deleted_gsis.is_empty()
     {
         let existing = ctx
             .storage
@@ -264,11 +302,12 @@ pub async fn handle_update_table(
         if let Some(companion) = companion {
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
-        if let Some(updates) = &input.global_secondary_index_updates
-            && projects_attributes
-        {
+        index_limit?;
+        if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
-                projected_after_gsi_updates(&existing, updates),
+                extenddb_core::validation::index_budget::projected_after_index_updates(
+                    &existing, &input,
+                ),
             )?;
         }
         if bare_update {
@@ -290,6 +329,16 @@ pub async fn handle_update_table(
         if raises_capacity {
             refuse_ahead_of_the_maxima(&input, &existing)?;
             crate::table_limits::enforce_update_table(ctx, &input, &existing).await?;
+            // After every validation, as for the switch above: the client
+            // cannot send WarmThroughput beside ProvisionedThroughput.
+            if let Some(warm) =
+                crate::warm_throughput::provisioned_change_warm_throughput(&input, &existing)
+            {
+                input.warm_throughput = Some(warm);
+            }
+        }
+        if !deleted_gsis.is_empty() {
+            gsis_before = existing.global_secondary_indexes.unwrap_or_default();
         }
     }
 
@@ -323,7 +372,61 @@ pub async fn handle_update_table(
     let output = extenddb_core::types::UpdateTableOutput {
         table_description: desc,
     };
-    serialize_output(&output)
+    let mut out = serialize_output(&output)?;
+    list_deleting_indexes(&mut out, &gsis_before, &deleted_gsis);
+    Ok(out)
+}
+
+/// List each GSI in `deleted` in the answer `out` at `IndexStatus`
+/// `DELETING`, in its place in `before`, the table's GSIs before the request.
+/// The stores drop the index inside the request, so the description they
+/// return lacks it, and lacks `GlobalSecondaryIndexes` when it was the only
+/// one.
+///
+/// The service answers a GSI `Delete` with the index in its place at
+/// `DELETING`, the other GSIs unchanged. The entry has only `IndexArn`,
+/// `IndexName`, `IndexSizeBytes`, `IndexStatus`, `ItemCount` and a
+/// `ProvisionedThroughput` with the index's `ReadCapacityUnits` and
+/// `WriteCapacityUnits`, `NumberOfDecreasesToday` 0 and no change times. It
+/// has no `OnDemandThroughput`, `WarmThroughput` or `Backfilling` member,
+/// also when the index had one (measured in us-east-1 on 2026-12-18).
+/// `DescribeTable` lists the index `DELETING` too until it is gone, less than
+/// 10 seconds on an empty table. No store keeps a `DELETING` index, so this
+/// server's `DescribeTable` omits it.
+fn list_deleting_indexes(
+    out: &mut Value,
+    before: &[extenddb_core::types::GsiDescription],
+    deleted: &[String],
+) {
+    for (place, gsi) in before.iter().enumerate() {
+        if !deleted.contains(&gsi.index_name) {
+            continue;
+        }
+        let pt = gsi.provisioned_throughput.as_ref();
+        let entry = serde_json::json!({
+            "IndexName": gsi.index_name,
+            "IndexArn": gsi.index_arn,
+            "IndexSizeBytes": gsi.index_size_bytes,
+            "ItemCount": gsi.item_count,
+            "IndexStatus": "DELETING",
+            "ProvisionedThroughput": {
+                "ReadCapacityUnits": pt.map_or(0, |p| p.read_capacity_units),
+                "WriteCapacityUnits": pt.map_or(0, |p| p.write_capacity_units),
+                "NumberOfDecreasesToday": 0,
+            },
+        });
+        if let Some(list) = out
+            .get_mut("TableDescription")
+            .and_then(Value::as_object_mut)
+            .and_then(|d| {
+                d.entry("GlobalSecondaryIndexes")
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+            })
+        {
+            list.insert(place.min(list.len()), entry);
+        }
+    }
 }
 
 /// Enabling a stream requires a view type. The sentence is the service's
@@ -351,9 +454,12 @@ fn validate_stream_specification(input: &UpdateTableInput) -> Result<(), DynamoD
 /// deletes an index, sets an index's `WarmThroughput`, or changes deletion
 /// protection. `None` when the request carries no stream change or no such
 /// companion; an index `Update` without `WarmThroughput` is not one (measured
-/// 2026-11-11). With both the billing and the index companion present the
-/// IOPS sentence is answered (measured); the order of the WarmThroughput and
-/// deletion-protection sentences against the others is not measured.
+/// 2026-11-11). A vector index `Create` or `Delete` is an index change too,
+/// alone, beside another one, and beside `DeletionProtectionEnabled`
+/// (measured 2026-12-17). With both the billing and the index companion
+/// present the IOPS sentence is answered (measured); the order of the
+/// `WarmThroughput` and deletion-protection sentences against the others is
+/// not measured.
 fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
     use extenddb_core::validation::{
         DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, INDEX_CHANGE_WITH_STREAM_CHANGE,
@@ -370,6 +476,11 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
         .iter()
         .flatten()
         .any(|u| u.create.is_some() || u.delete.is_some())
+        || input
+            .vector_index_updates
+            .iter()
+            .flatten()
+            .any(|u| u.create.is_some() || u.delete.is_some())
     {
         return Some(INDEX_CHANGE_WITH_STREAM_CHANGE);
     }
@@ -455,41 +566,6 @@ fn refuse_ahead_of_the_maxima(
     }
 }
 
-/// The table's projected `NonKeyAttributes` once `updates` apply: its LSIs,
-/// its GSIs that are not deleted, and the GSIs created.
-fn projected_after_gsi_updates(
-    existing: &extenddb_core::types::TableDescription,
-    updates: &[extenddb_core::types::GlobalSecondaryIndexUpdate],
-) -> usize {
-    let deleted = |name: &str| {
-        updates
-            .iter()
-            .filter_map(|u| u.delete.as_ref())
-            .any(|d| d.index_name == name)
-    };
-    extenddb_core::validation::projected_non_key_attribute_count(
-        existing
-            .global_secondary_indexes
-            .iter()
-            .flatten()
-            .filter(|g| !deleted(&g.index_name))
-            .map(|g| &g.projection)
-            .chain(
-                existing
-                    .local_secondary_indexes
-                    .iter()
-                    .flatten()
-                    .map(|l| &l.projection),
-            )
-            .chain(
-                updates
-                    .iter()
-                    .filter_map(|u| u.create.as_ref())
-                    .map(|c| &c.projection),
-            ),
-    )
-}
-
 /// Map a backend failure from `update_table` onto the wire error.
 ///
 /// A named function rather than an inline closure so every arm is reachable from
@@ -497,7 +573,7 @@ fn projected_after_gsi_updates(
 /// yet returns `Unsupported` or `IndexesInUse` from `update_table`, and the
 /// vector capability gate refuses vector requests before the backend is called
 /// at all, so a wire test cannot provoke either one today.
-fn update_table_err_to_dynamo(
+pub(crate) fn update_table_err_to_dynamo(
     e: extenddb_storage::error::StorageError,
     table_name: &str,
 ) -> DynamoDbError {
@@ -512,9 +588,14 @@ fn update_table_err_to_dynamo(
         // The service words a DELETING table differently from the other
         // non-ACTIVE statuses (measured 2026-10-24).
         StorageError::TableBeingDeleted(name) => crate::create_table::table_being_deleted(&name),
-        StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: Index already exists: {name}"
-        )),
+        // The service gives a global secondary index `Create` of a name that
+        // an ACTIVE index holds the text of a vector index `Create` of one,
+        // whichever index family holds the name (measured 2026-12-18). A name
+        // that an index still CREATING holds gets `ResourceInUseException`
+        // from the service (#2378), which this arm cannot tell apart.
+        StorageError::IndexAlreadyExists(_) => DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_INDEX_ALREADY_EXISTS.to_owned(),
+        ),
         StorageError::IndexNotFound(name) => DynamoDbError::ResourceNotFoundException(format!(
             "Requested resource not found: Index {name} for table {table_name}"
         )),
@@ -530,6 +611,7 @@ fn update_table_err_to_dynamo(
         // request. The backend supplies the whole message because only it knows
         // the state.
         StorageError::IndexesInUse(msg) => DynamoDbError::ResourceInUseException(msg),
+        StorageError::Service(e) => crate::create_table::service_err_to_dynamo(e),
         other => {
             tracing::error!(internal_error = %other, "storage internal error");
             DynamoDbError::InternalServerError("Internal server error".to_owned())

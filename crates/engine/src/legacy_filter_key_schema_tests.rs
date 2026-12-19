@@ -400,3 +400,36 @@ fn query_filter_may_not_name_a_key_of_the_queried_schema() {
         reject_query_filter_on_key(&kc(vec![("gsk", cond("EQ", vec![s("x")]))]), &gsi).is_err()
     );
 }
+
+/// A non-key entry is left to `refuse_non_key_entry`, which names the RANGE
+/// attribute (measured 2026-12-14: `{pk, zz}` on a pk/sk table answers
+/// `missed key schema element: sk`; on a table with no RANGE attribute the
+/// handler's count rule answers first, so the HASH attribute is the fallback).
+#[test]
+fn a_non_key_entry_is_refused_naming_the_range_attribute() {
+    let ss = ss_schema();
+    let hash_only = schema(&[("pk", KeyType::Hash, ScalarAttributeType::S)]);
+    let entries = || {
+        kc(vec![
+            ("pk", cond("EQ", vec![s("a")])),
+            ("zz", cond("EQ", vec![s("x")])),
+        ])
+    };
+    assert!(key_error(&entries(), &ss).is_none());
+    for (key_schema, hash_or_range) in [(&ss.0, "sk"), (&hash_only.0, "pk")] {
+        assert_eq!(
+            refuse_non_key_entry(&entries(), key_schema)
+                .unwrap_err()
+                .to_string(),
+            DynamoDbError::ValidationException(format!(
+                "Query condition missed key schema element: {hash_or_range}"
+            ))
+            .to_string()
+        );
+    }
+    let key_only = kc(vec![
+        ("pk", cond("EQ", vec![s("a")])),
+        ("sk", cond("EQ", vec![s("b")])),
+    ]);
+    assert!(refuse_non_key_entry(&key_only, &ss.0).is_ok());
+}

@@ -114,10 +114,10 @@
 //!   before it, and a record of the windows its retries slept below with the
 //!   sleeps skipped, so a test can see which windows a call that loses every
 //!   attempt waits in, and how many;
-//! * a lead on the timestamp `update_item_impl` and `put_item_impl` pin for
-//!   their claimed batch, the shape of an application host whose clock runs
-//!   ahead of the Cassandra coordinator's, so a test can see what that batch
-//!   hides.
+//! * a lead on the timestamp `update_item_impl`, `put_item_impl` and
+//!   `delete_item_impl` pin for their claimed batch, the shape of an
+//!   application host whose clock runs ahead of the Cassandra coordinator's,
+//!   so a test can see what that batch hides.
 
 use std::time::Duration;
 
@@ -202,7 +202,7 @@ mod armed {
         pub(super) lose_maintenance_insert_answer: bool,
         pub(super) before_maintenance_takeover: Option<Arc<Pause>>,
         pub(super) before_takeover_write: HashMap<String, Arc<Pause>>,
-        pub(super) read_timeouts: HashMap<String, usize>,
+        pub(super) read_timeouts: HashMap<String, (usize, usize)>,
         pub(super) before_restore_takeover: HashMap<String, Arc<Pause>>,
         pub(super) before_restore_registration: HashMap<String, Arc<Pause>>,
         pub(super) restore_batch_size: HashMap<String, usize>,
@@ -243,6 +243,7 @@ mod armed {
         pub(super) after_first_commit: HashMap<String, Arc<Pause>>,
         pub(super) commit_failures: HashMap<String, usize>,
         pub(super) before_ledger_read: HashMap<String, Arc<Pause>>,
+        pub(super) after_ttl_claim: HashMap<String, Arc<Pause>>,
     }
 
     pub(super) static HOOKS: LazyLock<Mutex<Hooks>> = LazyLock::new(Mutex::default);
@@ -356,12 +357,14 @@ pub fn set_heartbeat_interval(account_id: &str, interval: Duration) {
     });
 }
 
-/// Make the next `count` reads of the data table `table` (`<keyspace>.items_<id>`)
-/// answer a `ReadTimeout` without reaching Cassandra.
+/// Make `count` reads whose CQL names `table` (`<keyspace>.<table>`, or the
+/// start of such a name, such as `<keyspace>.items_` for every data table),
+/// the ones after its next `after` reads, answer a `ReadTimeout` without
+/// reaching Cassandra. The reads are those sent with `PolicySession::run`.
 #[cfg(feature = "test-hooks")]
-pub fn time_out_reads(table: &str, count: usize) {
+pub fn time_out_reads(table: &str, after: usize, count: usize) {
     armed::with_hooks(|hooks| {
-        hooks.read_timeouts.insert(table.to_owned(), count);
+        hooks.read_timeouts.insert(table.to_owned(), (after, count));
     });
 }
 
@@ -1262,15 +1265,22 @@ pub(crate) fn heartbeat_interval(account_id: &str) -> Duration {
 pub(crate) fn read_timeout(query: &str) -> Option<cdrs_tokio::error::Error> {
     #[cfg(feature = "test-hooks")]
     {
-        let table = armed::with_hooks(|hooks| {
-            let table = hooks
+        let timed_out = armed::with_hooks(|hooks| {
+            let (_, (after, count)) = hooks
                 .read_timeouts
-                .keys()
-                .find(|table| query.contains(table.as_str()))?
-                .clone();
-            take_loss(&mut hooks.read_timeouts, &table).then_some(())
+                .iter_mut()
+                .find(|(table, _)| query.contains(table.as_str()))?;
+            if *after > 0 {
+                *after -= 1;
+                None
+            } else if *count > 0 {
+                *count -= 1;
+                Some(())
+            } else {
+                None
+            }
         });
-        if table.is_some() {
+        if timed_out.is_some() {
             return Some(read_error(0x1200));
         }
     }
@@ -1383,9 +1393,9 @@ pub(crate) async fn after_deleted_write(backup_arn: &str) {
     let _ = backup_arn;
 }
 
-/// Pause the next put or update on tables of `account_id` that holds a TTL
-/// claim, after its batch and before the release of the claim. The pause is
-/// taken once and then disarmed.
+/// Pause the next release of a TTL claim on tables of `account_id`, which a
+/// put or update makes after its batch. The pause is taken once and then
+/// disarmed.
 #[cfg(feature = "test-hooks")]
 pub fn pause_before_ttl_release(account_id: &str) -> std::sync::Arc<Pause> {
     let pause = std::sync::Arc::new(Pause::new());
@@ -1397,14 +1407,28 @@ pub fn pause_before_ttl_release(account_id: &str) -> std::sync::Arc<Pause> {
     pause
 }
 
-/// Hold here if a test armed a pause before the TTL claim release of a put
-/// or update on tables of `account_id`.
+/// Hold here if a test armed a pause before a TTL claim release on tables of
+/// `account_id`.
 pub(crate) async fn before_ttl_release(account_id: &str) {
     #[cfg(feature = "test-hooks")]
     if let Some(pause) = armed::with_hooks(|hooks| hooks.before_ttl_release.remove(account_id)) {
         pause.hold().await;
     }
     let _ = account_id;
+}
+
+/// Take every free permit of the releases that `engine` runs for dropped
+/// requests (`HeldClaim` in `data/delete_item.rs`), as when that many are in
+/// flight. The permits return when the guard drops.
+#[cfg(feature = "test-hooks")]
+pub fn take_ttl_release_permits(
+    engine: &crate::engine::CassandraEngine,
+) -> tokio::sync::OwnedSemaphorePermit {
+    let permits = std::sync::Arc::clone(&engine.ttl_release_permits);
+    let free = u32::try_from(permits.available_permits()).expect("the permits fit in u32");
+    permits
+        .try_acquire_many_owned(free)
+        .expect("the permits are free")
 }
 
 /// Hold here if a test armed a pause for the tombstone removal of
@@ -1589,18 +1613,44 @@ pub fn take_update_item_sleeps(account_id: &str) -> Vec<u64> {
     })
 }
 
-/// Stamp the claimed batch of every `update_item_impl` and `put_item_impl`
-/// call on tables of `account_id` `lead` ahead of the clock reading it pins,
-/// until
+/// Stamp the claimed batch of every `update_item_impl`, `put_item_impl` and
+/// `delete_item_impl` call on tables of `account_id`, and the start time of
+/// every `transact_write_items_impl` call in the account, `lead_micros` ahead
+/// of the clock reading it pins (behind it when negative), until
 /// [`clear_update_item_losses`].
 #[cfg(feature = "test-hooks")]
-pub fn lead_update_item_timestamps(account_id: &str, lead: Duration) {
+pub fn lead_update_item_timestamps(account_id: &str, lead_micros: i64) {
     armed::with_hooks(|hooks| {
-        hooks.update_item_timestamp_lead.insert(
-            account_id.to_owned(),
-            i64::try_from(lead.as_micros()).expect("a lead below 292,000 years"),
-        );
+        hooks
+            .update_item_timestamp_lead
+            .insert(account_id.to_owned(), lead_micros);
     });
+}
+
+/// Pause the next claimed write on tables of `account_id` right after it
+/// pins its mutation timestamp: a put or update before its batch, a delete
+/// before it reads the row's write times. A test takes the claim away in the
+/// gap, as its expiry would, and lets another writer in. Taken once, then
+/// disarmed.
+#[cfg(feature = "test-hooks")]
+pub fn pause_after_ttl_claim(account_id: &str) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause::new());
+    armed::with_hooks(|hooks| {
+        hooks
+            .after_ttl_claim
+            .insert(account_id.to_owned(), std::sync::Arc::clone(&pause));
+    });
+    pause
+}
+
+/// Hold here if a test armed a pause after the TTL claim of a write on
+/// tables of `account_id`.
+pub(crate) async fn after_ttl_claim(account_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(pause) = armed::with_hooks(|hooks| hooks.after_ttl_claim.remove(account_id)) {
+        pause.hold().await;
+    }
+    let _ = account_id;
 }
 
 /// Disarm the lost writes, lost claims and timestamp lead armed for
@@ -1653,8 +1703,9 @@ fn take_loss(losses: &mut std::collections::HashMap<String, usize>, account_id: 
     }
 }
 
-/// The microseconds a test asked `update_item_impl` and `put_item_impl` on
-/// `account_id` to add to the timestamp they pin for their claimed batch; 0
+/// The microseconds a test asked `update_item_impl`, `put_item_impl` and
+/// `delete_item_impl` on `account_id` to add to the timestamp they pin for
+/// their claimed batch, and `transact_write_items_impl` to its start time; 0
 /// when none is armed.
 pub(crate) fn update_item_timestamp_lead_micros(account_id: &str) -> i64 {
     #[cfg(feature = "test-hooks")]

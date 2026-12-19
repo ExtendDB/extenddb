@@ -7,7 +7,8 @@ use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
 use extenddb_core::types::{CreateTableInput, CreateTableOutput};
 use extenddb_core::validation::{
     validate_create_table_constraints, validate_create_table_definition,
-    validate_folded_tag_prefix, validate_table_name, validate_tags_member,
+    validate_folded_tag_prefix, validate_key_attribute_name_lengths, validate_table_name,
+    validate_tags_member,
 };
 
 use crate::OperationContext;
@@ -108,6 +109,15 @@ pub async fn handle_create_table(
     // before it. It reports the key schema, attribute definition and stream
     // errors and a GSI's throughput on an on-demand table after it (measured
     // 2026-11-20 and 2026-11-24).
+    //
+    // A key attribute name of a bad length comes after the table name and
+    // before that tag key, the billing checks, a key with no definition and
+    // a third key schema element (measured 2026-12-15). The service lists
+    // its clauses in one message with those of the other member constraint
+    // faults, by member position (#1109). Here the first check that fails
+    // answers alone: the `BillingMode` check above, then this one, then the
+    // index names and the capacity.
+    validate_key_attribute_name_lengths(&input)?;
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;
     // The service answers the `SSESpecification` sentences after the
@@ -271,9 +281,12 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             "{}{name}",
             extenddb_core::types::VECTOR_INDEX_BACKFILLING_SCAN_PREFIX
         )),
-        StorageError::IndexAlreadyExists(name) => DynamoDbError::ValidationException(format!(
-            "One or more parameter values were invalid: Index already exists: {name}"
-        )),
+        // Only UpdateTable raises this error today, and
+        // `update_table_err_to_dynamo` maps it. This arm gives the same text,
+        // so the error has one text.
+        StorageError::IndexAlreadyExists(_) => DynamoDbError::ValidationException(
+            extenddb_core::types::VECTOR_INDEX_ALREADY_EXISTS.to_owned(),
+        ),
         // Raised by the backup catalog's claim alone, whose caller handles
         // it; here it is a programming error, reported without the row.
         StorageError::AlreadyExists(msg) => {
@@ -329,7 +342,7 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
         }
         StorageError::Validation(msg) => DynamoDbError::ValidationException(msg),
         StorageError::NoOpUpdate(msg) => DynamoDbError::ValidationException(msg),
-        StorageError::IdempotentReplay | StorageError::IdempotentMismatch => {
+        StorageError::IdempotentReplay { .. } | StorageError::IdempotentMismatch => {
             // These are handled directly by the transact_write_items caller.
             // If they reach here, it's a programming error.
             tracing::error!("Unexpected idempotency error in generic error handler");
@@ -352,6 +365,26 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             tracing::error!(internal_error = %msg, "storage internal error");
             DynamoDbError::InternalServerError("Internal server error".to_owned())
         }
+        StorageError::Service(e) => service_err_to_dynamo(e),
+    }
+}
+
+/// The client error inside a [`StorageError::Service`], as every mapping in
+/// the engine returns it. The backend already classified the failure and
+/// chose the message, so the error keeps its variant and message, and it is
+/// not logged as a storage fault. The one rule the engine keeps for itself is
+/// the item on a conditional check error: it is dropped here, as the generic
+/// path drops the item of the engine's own `ConditionFailed`, and only
+/// [`storage_err_to_dynamo_with_ccf`] returns it, to a request that set
+/// `ReturnValuesOnConditionCheckFailure` to `ALL_OLD`.
+///
+/// [`StorageError::Service`]: extenddb_storage::error::StorageError::Service
+pub(crate) fn service_err_to_dynamo(e: DynamoDbError) -> DynamoDbError {
+    match e {
+        DynamoDbError::ConditionalCheckFailedException(msg, _) => {
+            DynamoDbError::ConditionalCheckFailedException(msg, None)
+        }
+        other => other,
     }
 }
 
@@ -385,6 +418,14 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
                 "The conditional request failed".to_owned(),
                 return_item,
             )
+        }
+        // A backend-classified conditional check error keeps its message, and
+        // its item crosses only when the caller asked for ALL_OLD, which only
+        // this mapper can see. Without ALL_OLD the generic mapping drops it.
+        StorageError::Service(DynamoDbError::ConditionalCheckFailedException(msg, item))
+            if ccf == ReturnValuesOnConditionCheckFailure::AllOld =>
+        {
+            DynamoDbError::ConditionalCheckFailedException(msg, item)
         }
         other => storage_err_to_dynamo(other),
     }
@@ -457,9 +498,11 @@ mod input_error_tests {
 #[cfg(test)]
 mod storage_error_mapping_tests {
     use extenddb_core::error::DynamoDbError;
+    use extenddb_core::types::{AttributeValue, Item, ReturnValuesOnConditionCheckFailure};
     use extenddb_storage::error::StorageError;
 
-    use super::storage_err_to_dynamo;
+    use super::{storage_err_to_dynamo, storage_err_to_dynamo_with_ccf};
+    use crate::service_error_log_tests::client_body;
 
     /// A snapshot the backend discarded is retryable, like a transient error.
     #[test]
@@ -468,6 +511,27 @@ mod storage_error_mapping_tests {
         assert!(
             matches!(err, DynamoDbError::ServiceUnavailable(_)),
             "{err:?}"
+        );
+    }
+
+    /// Only this mapper reads `ReturnValuesOnConditionCheckFailure`: a
+    /// backend's conditional check error reaches a request that set it to
+    /// `ALL_OLD` with its own message and its item. The mappings that drop
+    /// the item, this one without `ALL_OLD` among them, are checked in
+    /// `service_error_log_tests`.
+    #[test]
+    fn a_backend_conditional_check_error_keeps_its_item_only_under_all_old() {
+        let message = "The stored item does not match the condition.";
+        let mut item = Item::new();
+        item.insert("pk".to_owned(), AttributeValue::S("stored".to_owned()));
+        let error = DynamoDbError::ConditionalCheckFailedException(message.to_owned(), Some(item));
+        let got = storage_err_to_dynamo_with_ccf(
+            StorageError::Service(error),
+            ReturnValuesOnConditionCheckFailure::AllOld,
+        );
+        assert_eq!(
+            client_body(&got),
+            r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"stored"}},"message":"The stored item does not match the condition."}"#
         );
     }
 }

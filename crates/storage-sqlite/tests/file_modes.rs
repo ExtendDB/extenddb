@@ -342,6 +342,14 @@ async fn the_migration_runner_reports_a_database_file_it_cannot_create() {
 /// SQLite creates take 0600 from the start. A thread reads their modes for as
 /// long as the open runs. A narrowing after the connect would repair the end
 /// state, so only these reads can see the sidecars' first mode.
+///
+/// The test waits for `init`'s connections to close before it starts, and
+/// does not remove the sidecars itself. `init` drops its pools, and each
+/// connection closes on its own thread after `init` returns. SQLite maps one
+/// `-shm` per database file and process: a sidecar removed while such a
+/// connection is still open stays mapped, and the runner's connection then
+/// shares the removed file and creates no `-shm`. The last connection to
+/// close removes both sidecars, so their absence shows that none is open.
 #[tokio::test]
 async fn the_migration_runner_creates_its_sidecars_at_0600_over_a_0644_database() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -351,25 +359,36 @@ async fn the_migration_runner_creates_its_sidecars_at_0600_over_a_0644_database(
     let dir = tmp.path();
     let path = database_path(dir);
     init(&path).await;
-    for name in ["x.sqlite-wal", "x.sqlite-shm"] {
-        let _ = std::fs::remove_file(dir.join(name));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while ["x.sqlite-wal", "x.sqlite-shm"]
+        .iter()
+        .any(|name| dir.join(name).exists())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a connection of init is still open: {:?}",
+            modes(dir)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     std::fs::set_permissions(dir.join("x.sqlite"), std::fs::Permissions::from_mode(0o644))
         .expect("chmod");
 
+    // Every file but the database and its lock file is a sidecar, so a
+    // sidecar of another name is read too.
     let stop = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(Mutex::new(BTreeMap::<String, u32>::new()));
     let watcher = {
         let (stop, seen, dir) = (Arc::clone(&stop), Arc::clone(&seen), dir.to_path_buf());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                for name in ["x.sqlite-wal", "x.sqlite-shm"] {
-                    if let Ok(meta) = std::fs::metadata(dir.join(name)) {
-                        let mode = meta.permissions().mode() & 0o777;
-                        let mut seen = seen.lock().expect("lock");
-                        let widest = seen.entry(name.to_owned()).or_insert(mode);
-                        *widest |= mode;
+                for (name, mode) in modes(&dir) {
+                    if name == "x.sqlite" || name == "x.sqlite.lock" {
+                        continue;
                     }
+                    let mut seen = seen.lock().expect("lock");
+                    let widest = seen.entry(name).or_insert(mode);
+                    *widest |= mode;
                 }
             }
         })

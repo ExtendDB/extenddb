@@ -197,6 +197,15 @@ pub(super) fn key_names(schema: &[KeySchemaElement]) -> (Option<&str>, Option<&s
     (partition, sort)
 }
 
+/// The partition and sort key names of a table's key schema, for the
+/// `KeyNames::table` of a read of one of its indexes.
+pub(super) fn table_keys(schema: &[KeySchemaElement]) -> Option<(&str, Option<&str>)> {
+    match key_names(schema) {
+        (Some(partition), sort) => Some((partition, sort)),
+        (None, _) => None,
+    }
+}
+
 /// The target table name of any parsed statement.
 pub(super) fn statement_table(stmt: &Statement) -> &str {
     match stmt {
@@ -228,6 +237,8 @@ pub(super) fn point_read_key(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     let analysis = WhereAnalysis::new(where_clause, keys, &value_of);
     // A key condition compared with a boolean is not measured in these
@@ -294,6 +305,8 @@ pub(super) fn where_key<'a>(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     let value_of = |op: &Operand| bound_value(op, params).cloned();
     let mut terms = Vec::new();
@@ -439,6 +452,8 @@ pub(super) fn condition_key_refusal(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     condition_key_path(&residual, keys).map(|key| format!("{CONDITION_KEY_REFUSAL}{key}"))
 }
@@ -561,10 +576,10 @@ impl StatementError {
                 include_table_name: true,
                 item: None,
             },
-            // Everything else a well-formed statement can raise per-statement is
-            // a validation error (partial key, bad value, key-type mismatch).
+            // Every other error keeps its class as the code the API Reference
+            // lists for a batch statement's error (see `batch_code`).
             other => Self {
-                code: "ValidationError",
+                code: batch_code(other),
                 message: other.message().to_owned(),
                 include_table_name: false,
                 item: None,
@@ -615,6 +630,27 @@ impl StatementError {
             entry.insert("TableName".to_owned(), Value::String(table.to_owned()));
         }
         Value::Object(entry)
+    }
+}
+
+/// The `Code` of a batch statement's error for an error that
+/// [`StatementError::from_error`] has no arm of its own for: the code the API
+/// Reference lists for its class (`BatchStatementError`), so a throttle or a
+/// fault that a backend reports for one statement keeps its class. Any other
+/// class is a validation error: the failures a well-formed statement raises
+/// on its own (partial key, bad value, key-type mismatch).
+fn batch_code(err: &DynamoDbError) -> &'static str {
+    match err {
+        DynamoDbError::ProvisionedThroughputExceededException { .. } => {
+            "ProvisionedThroughputExceeded"
+        }
+        DynamoDbError::ThrottlingException { .. } => "ThrottlingError",
+        DynamoDbError::RequestLimitExceeded { .. } => "RequestLimitExceeded",
+        DynamoDbError::ItemCollectionSizeLimitExceededException { .. } => {
+            "ItemCollectionSizeLimitExceeded"
+        }
+        DynamoDbError::InternalServerError { .. } => "InternalServerError",
+        _ => "ValidationError",
     }
 }
 

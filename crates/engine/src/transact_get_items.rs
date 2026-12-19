@@ -8,10 +8,10 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::Projection;
+use extenddb_core::expression::{Projection, deep_path_roots, refuse_read_path_into_key};
 use extenddb_core::types::{
-    CancellationReason, ItemResponse, TransactGetItemsInput, TransactGetItemsOutput,
-    item_size_bytes,
+    AttributeValue, CancellationReason, Item, ItemResponse, TransactGetItemsInput,
+    TransactGetItemsOutput, attribute_value_size, item_size_bytes,
 };
 use extenddb_core::validation;
 use extenddb_storage::TransactGetOp;
@@ -38,6 +38,20 @@ pub async fn handle_transact_get_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    transact_get(body, ctx, &[]).await
+}
+
+/// The read of [`handle_transact_get_items`]. The `PartiQL` read form sends no
+/// `ProjectionExpression` and passes `select`, the projection of each member's
+/// `SELECT` list (`None` for `SELECT *`). An item that holds none of the paths
+/// of a `SELECT` list is returned with no attribute, where a
+/// `ProjectionExpression` drops it, and a missing item is returned as no item
+/// (measured 2026-11-05).
+pub(crate) async fn transact_get(
+    body: Value,
+    ctx: &OperationContext,
+    select: &[Option<Projection>],
+) -> Result<DispatchResult, DynamoDbError> {
     let input: TransactGetItemsInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
@@ -54,6 +68,7 @@ pub async fn handle_transact_get_items(
     // (top-level ValidationException).
     // Measured against DynamoDB for #108.
     let mut projections: Vec<Option<Projection>> = Vec::with_capacity(input.transact_items.len());
+    let mut key_path_roots: Vec<Vec<String>> = Vec::with_capacity(input.transact_items.len());
     for tgi in &input.transact_items {
         if let Some(ref proj_str) = tgi.get.projection_expression {
             let maps = build_expression_maps(tgi.get.expression_attribute_names.as_ref(), None);
@@ -79,9 +94,14 @@ pub async fn handle_transact_get_items(
                 &HashSet::new(),
             )?;
             projections.push(Some(compiled));
+            key_path_roots.push(deep_path_roots(
+                projection.iter().map(Vec::as_slice),
+                &maps,
+            )?);
         } else {
             // No projection: transactions accept names with no expression.
             projections.push(None);
+            key_path_roots.push(Vec::new());
         }
         // A number the service cannot read in the key comes after this item's
         // projection checks and before the next item's (measured 2026-10-27).
@@ -116,6 +136,9 @@ pub async fn handle_transact_get_items(
             .and_then(|()| {
                 validation::validate_key_size_limits(&tgi.get.key, &ki.key_schema, &ctx.limits)
             })
+            // A projection path into a key attribute comes after the key
+            // checks of its item (measured 2026-12-12).
+            .and_then(|()| refuse_read_path_into_key(&key_path_roots[i], ki, false))
             .err()
             .map(|e| (i, e))
         });
@@ -187,17 +210,24 @@ pub async fn handle_transact_get_items(
     let returned_count = items.iter().filter(|opt| opt.is_some()).count() as u64;
 
     // Apply per-item projection using the projections compiled before the read.
+    let select = select
+        .iter()
+        .map(Option::as_ref)
+        .chain(std::iter::repeat(None));
     let responses: Vec<ItemResponse> = items
         .into_iter()
         .zip(projections)
-        .map(|(opt, proj)| {
-            let item = match proj {
-                Some(p) => opt.map(|item| p.apply(&item)).filter(|i| !i.is_empty()),
-                None => opt,
+        .zip(select)
+        .map(|((opt, proj), select)| {
+            let item = match (proj, select) {
+                (Some(p), _) => opt.map(|item| p.apply(&item)).filter(|i| !i.is_empty()),
+                (None, Some(p)) => opt.map(|item| p.apply(&item)),
+                (None, None) => opt,
             };
             ItemResponse { item }
         })
         .collect();
+    check_response_size(responses.iter().map(|r| r.item.as_ref()))?;
 
     let consumed_capacity = capacity_helpers::transact_read_capacity(
         input.return_consumed_capacity,
@@ -218,4 +248,105 @@ pub async fn handle_transact_get_items(
             ..Default::default()
         },
     })
+}
+
+/// Refuse a transaction read whose returned items are too large together.
+///
+/// Each returned item counts 8 bytes, and each of its attributes 1 byte, its
+/// name after the varint of the name's length, and its value as
+/// [`encoded_len`] counts it. An entry with no item, or with an item of no
+/// attribute (a `PartiQL` `SELECT` of attributes the item does not hold),
+/// counts 4 bytes. A projection makes the total count only what it returns.
+/// A total over 4 MiB is refused after the read, so every earlier check of
+/// the request comes first. Measured on `DynamoDB`, this count gives the
+/// bound to the byte: on 2026-12-13 for `TransactGetItems` and
+/// `ExecuteTransaction` reads of 29 configurations of every attribute type,
+/// and on 2026-12-15 for `TransactGetItems` reads of a list and a map whose
+/// item size is 127, 128, 16,383 or 16,384 bytes, and of a list, a string set
+/// and a map of 16,384 elements.
+///
+/// # Errors
+///
+/// `ValidationException` "Payload in response is too large." for a total
+/// over 4 MiB.
+fn check_response_size<'a>(
+    items: impl IntoIterator<Item = Option<&'a Item>>,
+) -> Result<(), DynamoDbError> {
+    let total: usize = items
+        .into_iter()
+        .map(|item| match item {
+            Some(item) if !item.is_empty() => {
+                8 + item
+                    .iter()
+                    .map(|(name, value)| 1 + with_len(name.len()) + encoded_len(value))
+                    .sum::<usize>()
+            }
+            _ => 4,
+        })
+        .sum();
+    if total > 4 * 1024 * 1024 {
+        return Err(DynamoDbError::ValidationException(
+            "Payload in response is too large.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes of `n` as a base-128 varint.
+fn varint_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// `n` bytes after their base-128 varint length.
+fn with_len(n: usize) -> usize {
+    varint_len(n) + n
+}
+
+/// What a value counts in the response size of [`check_response_size`].
+///
+/// A string, number or binary value counts its size (by the item size rules)
+/// after the varint of that size. `BOOL` counts 1 byte and `NULL` none. A set
+/// counts the varint of its element count, and each element its size after
+/// the varint of that size. A list or a map counts `P` bytes after the varint
+/// of `P`, where `P` is the varint of the element count, the varint of the
+/// list's or map's item size ([`attribute_value_size`]) and `E`, and `E`
+/// gives each element 1 byte and its encoded value (a map entry also its name
+/// after the varint of the name's length).
+fn encoded_len(value: &AttributeValue) -> usize {
+    match value {
+        AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_) => {
+            with_len(attribute_value_size(value))
+        }
+        AttributeValue::Bool(_) => 1,
+        AttributeValue::Null => 0,
+        AttributeValue::SS(set) => {
+            varint_len(set.len()) + set.iter().map(|s| with_len(s.len())).sum::<usize>()
+        }
+        AttributeValue::BS(set) => {
+            varint_len(set.len()) + set.iter().map(|b| with_len(b.len())).sum::<usize>()
+        }
+        AttributeValue::NS(set) => {
+            varint_len(set.len())
+                + set
+                    .iter()
+                    .map(|n| with_len(attribute_value_size(&AttributeValue::N(n.clone()))))
+                    .sum::<usize>()
+        }
+        AttributeValue::L(list) => {
+            let e: usize = list.iter().map(|v| 1 + encoded_len(v)).sum();
+            with_len(varint_len(list.len()) + varint_len(attribute_value_size(value)) + e)
+        }
+        AttributeValue::M(map) => {
+            let e: usize = map
+                .iter()
+                .map(|(k, v)| 1 + with_len(k.len()) + encoded_len(v))
+                .sum();
+            with_len(varint_len(map.len()) + varint_len(attribute_value_size(value)) + e)
+        }
+    }
 }

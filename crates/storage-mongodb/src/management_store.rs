@@ -64,6 +64,7 @@ fn now_bson() -> BsonDateTime {
 /// its sign-in name, `account_id/user_name`, and would count against the next
 /// user's first logins.
 fn principal_dependents(
+    keys: Option<&extenddb_storage::secret_keys::SecretKeys>,
     account_id: &str,
     principal_type: &str,
     principal_name: &str,
@@ -91,7 +92,10 @@ fn principal_dependents(
             ),
             (
                 "failed_logins",
-                doc! { "principal": format!("{account_id}/{principal_name}") },
+                doc! { "principal": extenddb_storage::login_principal::stored_principal(
+                    keys,
+                    &format!("{account_id}/{principal_name}"),
+                ) },
             ),
         ],
         "group" => vec![
@@ -230,7 +234,12 @@ impl MongoCatalogStore {
         let what = format!("delete_{principal_type}");
         self.delete_records(
             &what,
-            &principal_dependents(account_id, principal_type, principal_name),
+            &principal_dependents(
+                self.keys.as_deref(),
+                account_id,
+                principal_type,
+                principal_name,
+            ),
         )
         .await?;
         let result = self
@@ -269,7 +278,12 @@ impl MongoCatalogStore {
         let cleared = self
             .delete_records(
                 &what,
-                &principal_dependents(account_id, principal_type, principal_name),
+                &principal_dependents(
+                    self.keys.as_deref(),
+                    account_id,
+                    principal_type,
+                    principal_name,
+                ),
             )
             .await;
         if cleared.is_err() {
@@ -2603,7 +2617,8 @@ impl extenddb_storage::management_store::RateLimitStore for MongoCatalogStore {
         source_ip: &str,
         window_seconds: i64,
     ) -> BoxFuture<'_, OpResult<i64>> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.to_owned();
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("failed_logins");
@@ -2651,7 +2666,8 @@ impl extenddb_storage::management_store::RateLimitStore for MongoCatalogStore {
     }
 
     fn record_failed_login(&self, principal: &str, source_ip: Option<&str>) -> BoxFuture<'_, ()> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.map(std::borrow::ToOwned::to_owned);
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("failed_logins");

@@ -9,7 +9,6 @@
 
 use super::ast::{Operand, Statement};
 use super::lexer::{Token, TokenKind, WordClass, lex, word_class};
-use super::operand_types::unorderable_types;
 use super::{PARSE_ERROR_PREFIX, parse_error};
 use crate::types::AttributeValue;
 
@@ -23,7 +22,9 @@ mod statements;
 mod terms;
 mod walk;
 
-pub use limits::{MAX_STATEMENT_LENGTH, statement_length_refusal, too_many_operators};
+pub use limits::{
+    MAX_OPERATORS, MAX_STATEMENT_LENGTH, statement_length_refusal, too_many_operators,
+};
 use limits::{Nest, Nesting};
 use operands::Brackets;
 use walk::Findings;
@@ -130,7 +131,9 @@ pub fn parse(input: &str) -> PResult<Statement> {
 /// [`parse`] for a request that gives `parameters` as the values of the
 /// statement's `?` placeholders. A statement past the operator limit with more
 /// placeholders than that is refused for the parameter count rather than the
-/// operator count (measured 2026-11-02).
+/// operator count (measured 2026-11-02). It parses each member of an
+/// `ExecuteTransaction` request, so a call in the WHERE condition with a fault
+/// of its own is the statement's refusal (see `Parser::call_fault`).
 ///
 /// # Errors
 ///
@@ -142,7 +145,8 @@ pub fn parse_for_request(input: &str, parameters: &[AttributeValue]) -> PResult<
 /// [`parse_for_request`] for an ExecuteStatement request and for each
 /// statement of a BatchExecuteStatement request. Both refuse an
 /// `EXISTS(SELECT ...)` statement with no syntax error ahead of its other
-/// refusals. [`walk`] gives the order and its measurements.
+/// refusals, and both leave a call with a fault of its own to the checks of
+/// the condition. [`walk`] gives the order and its measurements.
 ///
 /// # Errors
 ///
@@ -211,7 +215,9 @@ fn parse_attempt_into(
         pos: 0,
         next_param: 0,
         parameters: parameters.map(<[AttributeValue]>::len),
-        parameter_types: parameters.map(unorderable_types).unwrap_or_default(),
+        parameter_values: parameters
+            .map(<[AttributeValue]>::to_vec)
+            .unwrap_or_default(),
         parameter_not_numbers: parameters
             .map(|values| {
                 (0..values.len())
@@ -220,6 +226,8 @@ fn parse_attempt_into(
             })
             .unwrap_or_default(),
         refuse_exists: false,
+        // `parse_for_request` alone parses for a request and lets EXISTS by.
+        refuse_call_faults: parameters.is_some() && !refuse_exists,
         found: Findings::default(),
         select_list_call: None,
         table: None,
@@ -278,15 +286,18 @@ struct Parser {
     /// How many parameters the request gives, when the statement is parsed
     /// for a request.
     parameters: Option<usize>,
-    /// For each parameter the request gives, its type code when an ordering
-    /// operator refuses it (see [`operand_types::ordering_fault`]).
-    parameter_types: Vec<Option<&'static str>>,
+    /// The values of the parameters the request gives, by position.
+    parameter_values: Vec<AttributeValue>,
     /// For each parameter the request gives, whether `+` and `-` refuse it
     /// for its type (see [`Operand::not_a_number`]).
     parameter_not_numbers: Vec<bool>,
     /// Whether the statement is an `EXISTS(SELECT ...)` that the request
     /// refuses (ExecuteStatement and BatchExecuteStatement).
     refuse_exists: bool,
+    /// Whether a call with a fault of its own in the WHERE condition is the
+    /// statement's refusal (see `Parser::call_fault`): for a member of an
+    /// `ExecuteTransaction` request, which [`parse_for_request`] parses.
+    refuse_call_faults: bool,
     /// The refusals found in a statement that is still being read (an alias,
     /// a refused `FROM` path). They are reported only once the statement
     /// parses; see [`walk`].

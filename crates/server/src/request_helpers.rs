@@ -143,12 +143,24 @@ pub(crate) fn metric_table_name(
 /// `StorageError::TableNotFound` and every other fault as a distinct error, so
 /// the two are told apart here rather than collapsed to `None`. Every fault
 /// class fails closed: none authorizes the request.
+///
+/// A backend-classified `ResourceNotFoundException` (`StorageError::Service`)
+/// is the backend's own not-found answer, so it is a missing table here as
+/// well. This read comes before the IAM decision, which needs the key schema
+/// for `dynamodb:LeadingKeys`, so its answer reaches callers the IAM decision
+/// would refuse. A missing table gives those callers the refusal; passed
+/// through, the backend's not-found would tell them that the table does not
+/// exist. Every other `Service` error fails closed with its own class, for
+/// the reason the transient and connection faults do.
 fn key_info_for_authz(
     result: Result<extenddb_core::types::TableKeyInfo, StorageError>,
 ) -> Result<Option<extenddb_core::types::TableKeyInfo>, DynamoDbError> {
     match result {
         Ok(info) => Ok(Some(info)),
-        Err(StorageError::TableNotFound(_)) => Ok(None),
+        Err(
+            StorageError::TableNotFound(_)
+            | StorageError::Service(DynamoDbError::ResourceNotFoundException(_)),
+        ) => Ok(None),
         Err(e) => Err(extenddb_engine::storage_err_to_dynamo(e)),
     }
 }
@@ -185,7 +197,7 @@ pub(crate) async fn authorize_request(
     if operation == "ImportTable" {
         extenddb_engine::check_import_table_name(input, &state.limits)?;
     }
-    crate::table_name_gate::check_table_name_chars(operation, input, account_id)?;
+    crate::table_name_gate::check_table_name_chars(operation, input, account_id, &state.region)?;
 
     let table_name = extract_table_name(input);
     let mut authorized_key_info = extenddb_engine::AuthorizedKeyInfo::new();
@@ -276,8 +288,8 @@ pub(crate) async fn authorize_request(
     //
     // A token that does not decode, or decodes to neither a current token nor
     // the pre-upgrade shape, is rejected with ValidationException "Invalid
-    // ShardIterator" before authorization. A pre-upgrade token (the four
-    // pre-stream-ARN fields with a parseable timestamp) is answered with
+    // ShardIterator" before authorization. A pre-upgrade token (one an
+    // earlier release issued, with a parseable timestamp) is answered with
     // ExpiredIteratorException before authorization, so a consumer reading
     // across the upgrade renews its iterator instead of failing on the
     // non-retryable "Invalid ShardIterator". The service answers an iterator it
@@ -416,7 +428,7 @@ pub(crate) async fn authorize_request(
         // limits instead of by the body size. A TransactWriteItems item can name
         // up to four sub-operations here, each on its own table, before the
         // handler rejects it, so a transaction reads at most 400 tables.
-        extenddb_engine::check_request_item_counts(operation, input)?;
+        extenddb_engine::check_request_item_counts(operation, input, &state.limits)?;
 
         // Read each distinct table's key info from storage, not the cache, and
         // hand what was read to the engine. The engine resolves these tables
@@ -588,12 +600,22 @@ mod tests {
 
     #[test]
     fn key_info_for_authz_missing_table_returns_none() {
-        let out = key_info_for_authz(Err(StorageError::TableNotFound("t".to_owned())))
-            .expect("a missing table is not a lookup failure");
-        assert!(
-            out.is_none(),
-            "a missing table must leave the leading key absent so the engine returns not-found"
-        );
+        // The backend's own not-found answer is a missing table too, so a
+        // caller the IAM decision refuses gets that refusal and does not learn
+        // from the backend that the table is missing.
+        for missing in [
+            StorageError::TableNotFound("t".to_owned()),
+            StorageError::Service(DynamoDbError::ResourceNotFoundException(
+                "Requested resource not found: Table: t not found".to_owned(),
+            )),
+        ] {
+            let out = key_info_for_authz(Err(missing.clone()))
+                .unwrap_or_else(|e| panic!("{missing:?} is not a lookup failure, got {e:?}"));
+            assert!(
+                out.is_none(),
+                "{missing:?} must leave the leading key absent so the engine returns not-found"
+            );
+        }
     }
 
     #[test]
@@ -637,6 +659,18 @@ mod tests {
         assert!(
             matches!(engine, DynamoDbError::ResourceInUseException(_)),
             "the engine maps TableNotActive to ResourceInUseException, got: {engine:?}"
+        );
+
+        // Any other backend-classified error fails closed with its own class
+        // and message.
+        let unavailable = DynamoDbError::ServiceUnavailable(
+            "The database is temporarily unavailable, retry shortly.".to_owned(),
+        );
+        let err = key_info_for_authz(Err(StorageError::Service(unavailable.clone())))
+            .expect_err("a backend-classified fault must fail closed");
+        assert_eq!(
+            extenddb_core::error::error_document(&err),
+            extenddb_core::error::error_document(&unavailable)
         );
     }
 

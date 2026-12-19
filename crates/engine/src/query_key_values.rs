@@ -239,7 +239,7 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
             {
                 None
             }
-            ("Limit", Value::Number(_)) => None,
+            ("Limit" | "Segment" | "TotalSegments", Value::Number(_)) => None,
             ("ExpressionAttributeNames", Value::Object(names)) => read(
                 name,
                 Value::Object(
@@ -315,6 +315,9 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
         return Err(DynamoDbError::ValidationException(
             LIMIT_BELOW_ONE.to_owned(),
         ));
+    }
+    if let Some(name) = body.get("TableName").and_then(Value::as_str) {
+        extenddb_core::validation::table_name_length::validate_table_arn_length(name)?;
     }
 
     // Query stops at the first invalid enum: ReturnConsumedCapacity ahead of

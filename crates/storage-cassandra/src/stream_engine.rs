@@ -137,12 +137,13 @@ impl StreamEngine for CassandraEngine {
                 cdrs_tokio::query_values!(shard_id.as_str()),
             );
 
+            let after_query = format!(
+                "SELECT sequence_number, record_data FROM {keyspace}.stream_records \
+                 WHERE shard_id = ? AND sequence_number > ? \
+                 LIMIT {limit}"
+            );
             let query = if after_sequence.is_some() {
-                format!(
-                    "SELECT sequence_number, record_data FROM {keyspace}.stream_records \
-                     WHERE shard_id = ? AND sequence_number > ? \
-                     LIMIT {limit}"
-                )
+                after_query.clone()
             } else {
                 format!(
                     "SELECT sequence_number, record_data FROM {keyspace}.stream_records \
@@ -211,7 +212,7 @@ impl StreamEngine for CassandraEngine {
                 _ => return Err(extenddb_storage::util::stream_does_not_exist()),
             };
 
-            let rows = result
+            let mut rows = result
                 .map_err(|e| StorageError::Internal(e.to_string()))?
                 .response_body()
                 .map_err(|e| StorageError::Internal(e.to_string()))?
@@ -222,17 +223,43 @@ impl StreamEngine for CassandraEngine {
             // shard's start for a fresh iterator on a later stream: the rows up
             // to the start are an earlier stream's and are skipped, and when no
             // row of the shard follows them the next iterator starts at the
-            // shard's start. The rows past a closed shard's end are a later
-            // stream's. The rows from the read limit on wait for a later call:
-            // a write of this server can still store a record below them.
+            // shard's start. Those rows count against the LIMIT, so a read that
+            // returned `limit` rows and began with them is sent again from the
+            // shard's start (at most two reads). The answer then holds fewer
+            // than `limit` records only when the shard has no more to return
+            // now, as `handle_get_records` expects. The rows past a closed
+            // shard's end are a later stream's. The rows from the read limit on
+            // wait for a later call: a write of this server can still store a
+            // record below them.
+            let first: Option<String> = match rows.first() {
+                Some(row) => Some(
+                    row.get_r_by_name("sequence_number")
+                        .map_err(|e| StorageError::Internal(e.to_string()))?,
+                ),
+                None => None,
+            };
+            let skipped_to_start = first.is_some_and(|s| s <= range.after);
+            if skipped_to_start && i64::try_from(rows.len()).is_ok_and(|n| n >= limit) {
+                rows = self
+                    .session
+                    .run(
+                        Stmt::Read,
+                        &after_query,
+                        cdrs_tokio::query_values!(range.physical.as_str(), range.after.as_str()),
+                    )
+                    .await
+                    .map_err(|e| StorageError::Internal(e.to_string()))?
+                    .response_body()
+                    .map_err(|e| StorageError::Internal(e.to_string()))?
+                    .into_rows()
+                    .unwrap_or_default();
+            }
             let mut records: Vec<StreamRecord> = Vec::new();
-            let mut skipped_to_start = false;
             for row in rows {
                 let sequence: String = row
                     .get_r_by_name("sequence_number")
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
                 if sequence <= range.after {
-                    skipped_to_start = true;
                     continue;
                 }
                 if sequence >= read_limit {

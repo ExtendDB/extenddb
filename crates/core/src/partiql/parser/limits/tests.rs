@@ -102,6 +102,32 @@ fn a_condition_may_hold_300_operators() {
 }
 
 #[test]
+fn the_operand_type_of_size_comes_ahead_of_the_count() {
+    // Measured 2026-12-18 (#1209): `size(1) = 1` then 151 terms joined by OR
+    // names `size`. A `size` call that the checks take keeps the count.
+    let size_type = |code: &str| {
+        format!(
+            "Incorrect operand type for operator or function; operator or function: size, \
+             operand type: {code}"
+        )
+    };
+    let terms = vec!["d = 1"; 151].join(" OR ");
+    for (call, want) in [
+        ("size(1)", size_type("N")),
+        ("size(true)", size_type("BOOL")),
+        ("size(size(s))", size_type("N")),
+        ("size(s)", too_many_operators()),
+        ("size('ab')", too_many_operators()),
+    ] {
+        assert_eq!(
+            err(&format!("{SELECT}{call} = 1 OR {terms}")),
+            want,
+            "{call}"
+        );
+    }
+}
+
+#[test]
 fn a_run_of_nots_keeps_its_parity() {
     let negations = |sql: &str| {
         let Ok(crate::partiql::Statement::Select(s)) = parse(sql) else {
@@ -924,6 +950,8 @@ fn the_deepest_statements_that_parse_are_walked_on_a_small_stack() {
             let keys = KeyNames {
                 partition: "pk",
                 sort: Some("sk"),
+                table: None,
+                global: false,
             };
             for (sql, statement) in statements {
                 let _ = statement.parameter_count();
