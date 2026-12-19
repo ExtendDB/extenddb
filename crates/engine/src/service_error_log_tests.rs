@@ -81,7 +81,11 @@ pub(crate) fn rows() -> Vec<(DynamoDbError, String)> {
         // The stored item stays out of the body: only a request that set
         // ReturnValuesOnConditionCheckFailure to ALL_OLD gets it.
         (
-            DynamoDbError::ConditionalCheckFailedException(condition.to_owned(), Some(stored), 0.0),
+            DynamoDbError::ConditionalCheckFailedException(
+                condition.to_owned(),
+                Some(Box::new(stored)),
+                0.0,
+            ),
             body("ConditionalCheckFailedException", condition),
         ),
     ]

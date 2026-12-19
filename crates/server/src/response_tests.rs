@@ -48,7 +48,11 @@ async fn the_members_follow_the_service_per_error() {
             r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Item":{"pk":{"S":"e1222"}},"Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
         ),
         (
-            DynamoDbError::ConditionalCheckFailedException(failed.into(), Some(old_item), 1.0),
+            DynamoDbError::ConditionalCheckFailedException(
+                failed.into(),
+                Some(Box::new(old_item)),
+                1.0,
+            ),
             r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"e1222"}},"message":"The conditional request failed"}"#,
         ),
         (

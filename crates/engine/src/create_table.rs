@@ -351,7 +351,7 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
                     .map_or(0, extenddb_core::types::item_size_bytes),
             );
             let return_item = if ccf == ReturnValuesOnConditionCheckFailure::AllOld {
-                item
+                item.map(Box::new)
             } else {
                 None
             };
@@ -367,7 +367,7 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
         // mapper can see. Without ALL_OLD, `service_err_to_dynamo` drops it.
         StorageError::Service(DynamoDbError::ConditionalCheckFailedException(msg, item, _)) => {
             let units = crate::capacity_helpers::write_capacity_units(
-                item.as_ref()
+                item.as_deref()
                     .map_or(0, extenddb_core::types::item_size_bytes),
             );
             let error = DynamoDbError::ConditionalCheckFailedException(msg, item, units);
@@ -474,8 +474,11 @@ mod storage_error_mapping_tests {
         let message = "The stored item does not match the condition.";
         let mut item = Item::new();
         item.insert("pk".to_owned(), AttributeValue::S("stored".to_owned()));
-        let error =
-            DynamoDbError::ConditionalCheckFailedException(message.to_owned(), Some(item), 0.0);
+        let error = DynamoDbError::ConditionalCheckFailedException(
+            message.to_owned(),
+            Some(Box::new(item)),
+            0.0,
+        );
         let got = storage_err_to_dynamo_with_ccf(
             StorageError::Service(error),
             ReturnValuesOnConditionCheckFailure::AllOld,
@@ -499,7 +502,7 @@ mod storage_error_mapping_tests {
         ] {
             let error = DynamoDbError::ConditionalCheckFailedException(
                 "failed".to_owned(),
-                Some(item.clone()),
+                Some(Box::new(item.clone())),
                 0.0,
             );
             let got = storage_err_to_dynamo_with_ccf(StorageError::Service(error), ccf);

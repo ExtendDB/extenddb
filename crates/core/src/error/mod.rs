@@ -130,9 +130,12 @@ pub enum DynamoDbError {
     /// HTTP 400. The message, the stored item the answer returns under
     /// `ReturnValuesOnConditionCheckFailure` `ALL_OLD`, and the write units
     /// the failed write consumed, which the answer does not carry (see
-    /// [`Self::condition_check_write_units`]).
+    /// [`Self::condition_check_write_units`]). The item is boxed so that this
+    /// variant is not the largest one: every `Result` that carries the error
+    /// is at least as large as the error, and a PartiQL translation holds
+    /// such a `Result` on each level of its recursion.
     #[error("{0}")]
-    ConditionalCheckFailedException(String, Option<Item>, f64),
+    ConditionalCheckFailedException(String, Option<Box<Item>>, f64),
     /// A PartiQL `INSERT` targeted a primary key that already exists.
     ///
     /// `INSERT` is create-only, so a duplicate full key fails with this error
@@ -492,7 +495,7 @@ impl DynamoDbError {
     #[must_use]
     pub fn condition_check_item(&self) -> Option<&Item> {
         match self {
-            Self::ConditionalCheckFailedException(_, item, _) => item.as_ref(),
+            Self::ConditionalCheckFailedException(_, item, _) => item.as_deref(),
             _ => None,
         }
     }
@@ -908,7 +911,11 @@ mod tests {
                 r#"{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Item":{"pk":{"S":"e1222"}},"Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}"#,
             ),
             (
-                DynamoDbError::ConditionalCheckFailedException(failed.to_owned(), Some(item), 1.0),
+                DynamoDbError::ConditionalCheckFailedException(
+                    failed.to_owned(),
+                    Some(Box::new(item)),
+                    1.0,
+                ),
                 r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"pk":{"S":"e1222"}},"message":"The conditional request failed"}"#,
             ),
         ];

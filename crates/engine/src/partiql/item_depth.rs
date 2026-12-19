@@ -297,7 +297,7 @@ async fn member_reason(
     };
     Ok(Some(match super::bare_expression_error(err) {
         DynamoDbError::ConditionalCheckFailedException(_, item, _) => {
-            CancellationReason::condition_check_failed_with_item(item)
+            CancellationReason::condition_check_failed_with_item(item.map(|item| *item))
         }
         DynamoDbError::ValidationException(message) => {
             CancellationReason::validation_error(message)
