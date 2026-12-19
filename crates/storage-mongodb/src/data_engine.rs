@@ -34,6 +34,7 @@ use crate::data::{
     pk_filter, sk_field_name, sk_suffix,
 };
 use crate::pushdown::{Pushable, is_pushable};
+use index_recheck::PriorImage;
 
 use extenddb_core::types::{Projection, ProjectionType};
 
@@ -52,6 +53,20 @@ fn native_attribute_name(path: &[PathElement], maps: &ExpressionMaps) -> Option<
     };
     let attr_name = resolve_name_ref(raw_name, maps).ok()?;
     update_create::is_plain_path_name(&attr_name).then(|| attr_name.into_owned())
+}
+
+/// The top-level attributes a native update changes. Every action of an
+/// update `try_build_native_update` accepted names one top-level attribute.
+fn native_changed_names(actions: &[UpdateAction], maps: &ExpressionMaps) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            UpdateAction::Set { path, .. }
+            | UpdateAction::Remove { path }
+            | UpdateAction::Add { path, .. }
+            | UpdateAction::Delete { path, .. } => native_attribute_name(path, maps),
+        })
+        .collect()
 }
 
 /// The most digits each operand of a numeric `ADD` can have on the native
@@ -520,6 +535,12 @@ impl MongoEngine {
                 {
                     Ok(old_doc) => {
                         let old_item = old_doc.as_ref().map(document_to_item).transpose()?;
+                        self.recheck_indexes_after_write(
+                            key_info,
+                            &item,
+                            PriorImage::Known(old_item.as_ref()),
+                        )
+                        .await;
                         return Ok(if return_old { old_item } else { None });
                     }
                     Err(e) if is_duplicate_key(&e) => {
@@ -792,6 +813,14 @@ impl MongoEngine {
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             let deleted_item = old_doc.as_ref().map(document_to_item).transpose()?;
+            if deleted_item.is_some() {
+                self.recheck_indexes_after_write(
+                    key_info,
+                    key,
+                    PriorImage::Known(deleted_item.as_ref()),
+                )
+                .await;
+            }
             return Ok(if return_old { deleted_item } else { None });
         }
 
@@ -993,6 +1022,14 @@ impl MongoEngine {
                     .with_options(opts)
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
+                if result.is_some() {
+                    self.recheck_indexes_after_write(
+                        key_info,
+                        key,
+                        PriorImage::Changed(native_changed_names(actions, maps)),
+                    )
+                    .await;
+                }
                 let new_item = if return_new {
                     result.as_ref().map(document_to_item).transpose()?
                 } else {
@@ -1052,6 +1089,12 @@ impl MongoEngine {
 
             if took_fast {
                 let result_doc = fast_filter.and_then(|d| d);
+                self.recheck_indexes_after_write(
+                    key_info,
+                    key,
+                    PriorImage::Changed(native_changed_names(actions, maps)),
+                )
+                .await;
                 let new_item = if return_new {
                     result_doc.as_ref().map(document_to_item).transpose()?
                 } else {
@@ -2035,40 +2078,44 @@ impl MongoEngine {
     /// (D-M10, matches postgres put_item.rs).
     async fn fetch_index_key_schemas(
         &self,
-        table_id: &str,
-    ) -> Result<Vec<(String, Vec<KeySchemaElement>)>, StorageError> {
+        key_info: &TableKeyInfo,
+    ) -> Result<IndexKeySchemas, StorageError> {
         use futures::TryStreamExt;
 
-        if let Some(false) = self.gsi_cache_get_fresh(table_id) {
-            return Ok(Vec::new());
+        if let Some(false) = self.gsi_cache_get_fresh(&key_info.table_id) {
+            return Ok(IndexKeySchemas::default());
         }
 
         let indexes_coll = self.catalog_db.collection::<Document>("indexes");
         let mut cursor = indexes_coll
-            .find(doc! { "_id.table_id": table_id })
+            .find(index_recheck::index_rows_filter(&key_info.table_id))
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        let mut out = Vec::new();
+        let mut rows = Vec::new();
         while let Some(idx_doc) = cursor
             .try_next()
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?
         {
-            let index_name = match idx_doc
-                .get_document("_id")
-                .and_then(|d| d.get_str("index_name"))
-            {
-                Ok(n) => n.to_string(),
-                Err(_) => continue,
-            };
-            let key_schema: Vec<KeySchemaElement> = match idx_doc.get("key_schema") {
-                Some(ks) => bson::from_bson(ks.clone()).unwrap_or_default(),
-                None => continue,
-            };
-            out.push((index_name, key_schema));
+            rows.extend(index_recheck::IndexRow::parse(&idx_doc));
         }
-        Ok(out)
+        if rows.is_empty() {
+            return Ok(IndexKeySchemas::default());
+        }
+        // Typed from the index rows, as index maintenance types the entries,
+        // so the checks refuse what maintenance could not index.
+        let attribute_definitions = self
+            .index_definitions(key_info, &rows, None)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(IndexKeySchemas {
+            pairs: rows
+                .into_iter()
+                .map(|r| (r.index_name, r.key_schema))
+                .collect(),
+            attribute_definitions,
+        })
     }
 
     /// Reject an item whose secondary-index key attributes have the
@@ -2084,19 +2131,24 @@ impl MongoEngine {
         key_info: &TableKeyInfo,
         item: &Item,
     ) -> Result<(), StorageError> {
-        let idx_pairs = self.fetch_index_key_schemas(&key_info.table_id).await?;
-        if idx_pairs.is_empty() {
+        let idx_pairs = self.fetch_index_key_schemas(key_info).await?;
+        if idx_pairs.pairs.is_empty() {
             return Ok(());
         }
         let refs: Vec<extenddb_core::validation::IndexKeyRef<'_>> = idx_pairs
+            .pairs
             .iter()
             .map(|(name, ks)| extenddb_core::validation::IndexKeyRef {
                 index_name: name.as_str(),
                 key_schema: ks.as_slice(),
             })
             .collect();
-        extenddb_core::validation::validate_index_keys(item, &refs, &key_info.attribute_definitions)
-            .map_err(|e| StorageError::Validation(e.to_string()))
+        extenddb_core::validation::validate_index_keys(
+            item,
+            &refs,
+            &idx_pairs.attribute_definitions,
+        )
+        .map_err(|e| StorageError::Validation(e.to_string()))
     }
 
     /// Secondary-index key checks on the item an UpdateExpression produced:
@@ -2108,11 +2160,12 @@ impl MongoEngine {
         key_info: &TableKeyInfo,
         item: &Item,
     ) -> Result<(), StorageError> {
-        let idx_pairs = self.fetch_index_key_schemas(&key_info.table_id).await?;
-        if idx_pairs.is_empty() {
+        let idx_pairs = self.fetch_index_key_schemas(key_info).await?;
+        if idx_pairs.pairs.is_empty() {
             return Ok(());
         }
         let refs: Vec<extenddb_core::validation::IndexKeyRef<'_>> = idx_pairs
+            .pairs
             .iter()
             .map(|(name, ks)| extenddb_core::validation::IndexKeyRef {
                 index_name: name.as_str(),
@@ -2122,7 +2175,7 @@ impl MongoEngine {
         extenddb_core::validation::validate_index_key_types_after_update(
             item,
             &refs,
-            &key_info.attribute_definitions,
+            &idx_pairs.attribute_definitions,
         )
         .map_err(|e| StorageError::Validation(e.to_string()))?;
         extenddb_core::validation::validate_index_key_not_empty(
@@ -2138,61 +2191,71 @@ impl MongoEngine {
         key_info: &TableKeyInfo,
         old_item: Option<&Item>,
         new_item: Option<&Item>,
-        cache_generation: u64,
+        cache_generation: crate::GsiObservation,
         session: &mut mongodb::ClientSession,
     ) -> Result<(), StorageError> {
-        if let Some(false) = self.gsi_cache_get_fresh(&key_info.table_id) {
-            return Ok(());
-        }
-
+        // The catalog is read inside the transaction even when the cache says
+        // the table has no indexes: the cache is per process, and another
+        // instance may have added an index since it was filled. The entries
+        // are typed from the index rows, not from `key_info`, which can come
+        // from a cache that predates an index (`index_recheck::IndexRow`).
         let indexes_coll = self.catalog_db.collection::<Document>("indexes");
         let mut cursor = indexes_coll
-            .find(doc! { "_id.table_id": &key_info.table_id })
+            .find(index_recheck::index_rows_filter(&key_info.table_id))
             .session(&mut *session)
             .await
             .map_err(crate::write_conflict::transaction_error)?;
-
-        let mut found_any = false;
+        let mut rows = Vec::new();
         while let Some(idx_doc) = cursor
             .next(session)
             .await
             .transpose()
             .map_err(crate::write_conflict::transaction_error)?
         {
-            found_any = true;
-            let index_id = match idx_doc.get_str("index_id") {
-                Ok(id) => id.to_string(),
-                Err(_) => continue,
-            };
-            let idx_key_schema: Vec<KeySchemaElement> = match idx_doc.get("key_schema") {
-                Some(ks) => bson::from_bson(ks.clone()).unwrap_or_default(),
-                None => continue,
-            };
-            let projection: Projection = match idx_doc.get("projection") {
-                Some(p) => bson::from_bson(p.clone()).unwrap_or(Projection {
-                    projection_type: ProjectionType::All,
-                    non_key_attributes: None,
-                }),
-                None => Projection {
-                    projection_type: ProjectionType::All,
-                    non_key_attributes: None,
-                },
-            };
+            rows.extend(index_recheck::IndexRow::parse(&idx_doc));
+        }
+        drop(cursor);
+        let found_any = !rows.is_empty();
+        let definitions = if found_any {
+            self.index_definitions(key_info, &rows, Some(&mut *session))
+                .await
+                .map_err(crate::write_conflict::transaction_error)?
+        } else {
+            Vec::new()
+        };
 
-            let idx_coll_name = data_collection_name(&index_id);
-            let idx_coll = self.data_db.collection::<StoredDoc>(&idx_coll_name);
+        for row in &rows {
+            let idx_coll = self
+                .data_db
+                .collection::<StoredDoc>(&data_collection_name(&row.index_id));
 
+            // An item whose index key is not of its declared type, or is
+            // empty, has no entry: there is none to delete for the old item,
+            // and none is written for the new one. Such a new item reaches
+            // here only from an instance whose index checks ran before it
+            // knew of the index, and is accepted as DynamoDB accepts it in
+            // the first moments after UpdateTable adds the index. A key the
+            // index cannot hold (a number sort key of more than 34
+            // significant digits) refuses the write. An old item with such a
+            // key, which an instance stored before it knew of the index, has
+            // no entry: the entries of its base key are deleted, so the item
+            // can still be deleted or rewritten.
             if let Some(old) = old_item
-                && item_has_index_keys(old, &idx_key_schema)
+                && index_recheck::indexable(old, &row.key_schema, &definitions)
             {
                 let projected_old =
-                    project_item(old, &idx_key_schema, &key_info.key_schema, &projection);
-                let old_filter = index_entry_filter(
+                    project_item(old, &row.key_schema, &key_info.key_schema, &row.projection);
+                let old_filter = match index_entry_filter(
                     &projected_old,
-                    &idx_key_schema,
+                    &row.key_schema,
                     &key_info.key_schema,
-                    &key_info.attribute_definitions,
-                )?;
+                    &definitions,
+                ) {
+                    Err(StorageError::Validation(_)) => {
+                        index_recheck::base_key_filter(old, key_info)?
+                    }
+                    other => other?,
+                };
                 // Propagate the error rather than swallowing it — RFC-0003
                 // §2.2 requires deleting the old entry when a write changes
                 // or removes a GSI key attribute, and RFC-0003 §9.1 forbids
@@ -2209,27 +2272,27 @@ impl MongoEngine {
             }
 
             if let Some(new) = new_item
-                && item_has_index_keys(new, &idx_key_schema)
+                && index_recheck::indexable(new, &row.key_schema, &definitions)
             {
                 let projected =
-                    project_item(new, &idx_key_schema, &key_info.key_schema, &projection);
-                let idx_doc = index_document(
+                    project_item(new, &row.key_schema, &key_info.key_schema, &row.projection);
+                let entry = index_document(
                     &projected,
-                    &idx_key_schema,
+                    &row.key_schema,
                     &key_info.key_schema,
-                    &key_info.attribute_definitions,
+                    &definitions,
                 )?;
                 let filter = index_entry_filter(
                     &projected,
-                    &idx_key_schema,
+                    &row.key_schema,
                     &key_info.key_schema,
-                    &key_info.attribute_definitions,
+                    &definitions,
                 )?;
                 let opts = mongodb::options::ReplaceOptions::builder()
                     .upsert(true)
                     .build();
                 idx_coll
-                    .replace_one(filter, StoredDoc(idx_doc))
+                    .replace_one(filter, StoredDoc(entry))
                     .with_options(opts)
                     .session(&mut *session)
                     .await
@@ -2503,7 +2566,7 @@ impl MongoEngine {
             // establish a snapshot that hides an intervening UpdateTable;
             // the guarded cache publication must compare against the
             // pre-transaction generation instead.
-            let cache_generations: Vec<u64> = ops
+            let cache_generations: Vec<crate::GsiObservation> = ops
                 .iter()
                 .map(|op| self.gsi_cache_generation(op.table_id()))
                 .collect();
@@ -2716,7 +2779,7 @@ impl MongoEngine {
     async fn execute_transact_write_op_in_session(
         &self,
         op: &OwnedTransactWriteOp,
-        cache_generation: u64,
+        cache_generation: crate::GsiObservation,
         session: &mut mongodb::ClientSession,
     ) -> Result<(Option<Item>, Option<Item>), TransactOpError> {
         use extenddb_core::types::CancellationReason;
@@ -2745,11 +2808,12 @@ impl MongoEngine {
                 // the service's cross-member precedence and decides between a
                 // cancellation and a top-level ValidationException.
                 let idx_pairs = self
-                    .fetch_index_key_schemas(&key_info.table_id)
+                    .fetch_index_key_schemas(key_info)
                     .await
                     .map_err(TransactOpError::Storage)?;
-                if !idx_pairs.is_empty() {
+                if !idx_pairs.pairs.is_empty() {
                     let idx_refs: Vec<extenddb_core::validation::IndexKeyRef<'_>> = idx_pairs
+                        .pairs
                         .iter()
                         .map(|(n, ks)| extenddb_core::validation::IndexKeyRef {
                             index_name: n.as_str(),
@@ -2759,7 +2823,7 @@ impl MongoEngine {
                     extenddb_core::validation::validate_index_key_types(
                         item,
                         &idx_refs,
-                        &key_info.attribute_definitions,
+                        &idx_pairs.attribute_definitions,
                     )
                     .map_err(|e| {
                         TransactOpError::Cancel(CancellationReason::key_type_mismatch(
@@ -2974,10 +3038,11 @@ impl MongoEngine {
                 // secondary-index key on the statement, ahead of the condition
                 // and ahead of applying any action.
                 let idx_pairs = self
-                    .fetch_index_key_schemas(&key_info.table_id)
+                    .fetch_index_key_schemas(key_info)
                     .await
                     .map_err(TransactOpError::Storage)?;
                 let idx_refs: Vec<extenddb_core::validation::IndexKeyRef<'_>> = idx_pairs
+                    .pairs
                     .iter()
                     .map(|(n, ks)| extenddb_core::validation::IndexKeyRef {
                         index_name: n.as_str(),
@@ -2987,7 +3052,7 @@ impl MongoEngine {
                 extenddb_core::validation::validate_index_key_literal_operands(
                     actions,
                     &idx_refs,
-                    &key_info.attribute_definitions,
+                    &idx_pairs.attribute_definitions,
                     maps,
                 )
                 .map_err(|e| {
@@ -3057,7 +3122,7 @@ impl MongoEngine {
                     extenddb_core::validation::validate_index_key_types_after_update(
                         &item,
                         &idx_refs,
-                        &key_info.attribute_definitions,
+                        &idx_pairs.attribute_definitions,
                     )
                     .map_err(|e| {
                         TransactOpError::Cancel(CancellationReason::key_type_mismatch(
@@ -3194,8 +3259,11 @@ impl MongoEngine {
     //   - is_pushable(cond, maps) == Pushable::Yes
     //
     // Under those guards, the write's atomicity is provided by MongoDB's
-    // single-document find_one_and_* operators — no session needed, no
-    // GSI sync, no stream record. The compiled filter merges with the
+    // single-document find_one_and_* operators: no session, no stream
+    // record, and no index maintenance unless the catalog check after the
+    // write finds an index another instance added, in which case it repairs
+    // the item's entries in a transaction of its own (`index_recheck`).
+    // The compiled filter merges with the
     // key filter so the operator matches only when both apply. On null
     // return, we follow up with a `find_one` against the key alone to
     // distinguish "key doesn't exist" from "condition failed".
@@ -3225,6 +3293,8 @@ impl MongoEngine {
 
         if let Some(doc) = old_doc {
             let old_item = document_to_item(&doc)?;
+            self.recheck_indexes_after_write(key_info, key, PriorImage::Known(Some(&old_item)))
+                .await;
             return Ok(if return_old { Some(old_item) } else { None });
         }
 
@@ -3360,6 +3430,8 @@ impl MongoEngine {
                         }
                         return Err(StorageError::Internal(e.to_string()));
                     }
+                    self.recheck_indexes_after_write(key_info, key, PriorImage::Known(None))
+                        .await;
                     Ok((None, if return_new { Some(new_item) } else { None }))
                 }
             };
@@ -3414,6 +3486,8 @@ impl MongoEngine {
             ));
         }
 
+        self.recheck_indexes_after_write(key_info, key, PriorImage::Known(Some(&existing_item)))
+            .await;
         let old_out = if return_old {
             Some(existing_item)
         } else {
@@ -4597,6 +4671,14 @@ fn next_string_prefix(s: &str) -> Option<String> {
     None
 }
 
+/// The key schema of every index of a table, by index name, and the
+/// attribute definitions to check their keys against.
+#[derive(Default)]
+struct IndexKeySchemas {
+    pairs: Vec<(String, Vec<KeySchemaElement>)>,
+    attribute_definitions: Vec<extenddb_core::types::AttributeDefinition>,
+}
+
 fn item_has_index_keys(item: &Item, idx_key_schema: &[KeySchemaElement]) -> bool {
     idx_key_schema
         .iter()
@@ -4650,9 +4732,19 @@ mod restore_backfill;
 #[path = "data_engine_update_create.rs"]
 mod update_create;
 
+#[path = "data_engine_index_recheck.rs"]
+pub(crate) mod index_recheck;
+
+#[path = "data_engine_index_reconcile.rs"]
+pub(crate) mod index_reconcile;
+
 #[cfg(test)]
 #[path = "data_engine_live_tests.rs"]
 mod live_tests;
+
+#[cfg(test)]
+#[path = "data_engine_index_recheck_tests.rs"]
+mod index_recheck_tests;
 
 #[cfg(test)]
 mod tests {

@@ -88,7 +88,10 @@ pub(crate) async fn stream_record_cleanup_worker(
 /// overwritten by a stale upsert — RFC-0003 §2.4. Unconditional writes
 /// use a sessionless fast path only when the generation-checked cache
 /// says the table has no indexes; an invalidated in-flight observation
-/// cannot publish that stale no-index result.
+/// cannot publish that stale no-index result. Such a write checks the
+/// catalog after it lands (`data_engine::index_recheck`), and an index that
+/// UpdateTable added gets one reconcile pass once every instance's cached
+/// "no indexes" for its table has expired (`data_engine::index_reconcile`).
 ///
 /// A restore target whose load stopped before its hand-over is not this
 /// worker's: its job record keeps a stale heartbeat, and the backup
@@ -97,13 +100,27 @@ pub(crate) async fn stream_record_cleanup_worker(
 /// taken over and its load resumed, and the hand-over comes from the resume.
 /// Returns once `shutdown` fires, at its next pause between cycles.
 pub(crate) async fn gsi_backfill_worker(storage: Arc<MongoEngine>, shutdown: CancellationToken) {
+    // When this worker first listed each index awaiting its reconcile pass
+    // (`data_engine::index_reconcile`).
+    let mut reconcile_first_seen = std::collections::HashMap::new();
+    // The passes this worker started; dropped, and so aborted, when the
+    // worker returns. An aborted pass's claim expires and another instance
+    // runs it.
+    let mut reconcile_tasks = tokio::task::JoinSet::new();
     while sleep_or_shutdown(&shutdown, GSI_BACKFILL_INTERVAL).await {
+        while reconcile_tasks.try_join_next().is_some() {}
         let indexes_coll = storage.catalog_db.collection::<Document>("indexes");
         let cursor = match indexes_coll
             .find(doc! {
                 "index_status": "CREATING",
                 "index_type": { "$in": ["GSI", "LSI"] },
             })
+            // A job is taken only once its row is majority committed, so
+            // every write the primary applied before the row is in the
+            // batch reads, which are `majority` too. A sessionless write
+            // that found no index row after it landed relies on this (see
+            // `data_engine::index_recheck`).
+            .read_concern(mongodb::options::ReadConcern::majority())
             .await
         {
             Ok(c) => c,
@@ -135,6 +152,16 @@ pub(crate) async fn gsi_backfill_worker(storage: Arc<MongoEngine>, shutdown: Can
         }
 
         finish_ready_restores(&storage).await;
+        if shutdown.is_cancelled() {
+            return;
+        }
+
+        crate::data_engine::index_reconcile::run_due_reconciles(
+            &storage,
+            &mut reconcile_first_seen,
+            &mut reconcile_tasks,
+        )
+        .await;
     }
 }
 
@@ -147,7 +174,10 @@ async fn run_logged_gsi_backfill_job(storage: &MongoEngine, job: &Document) {
     }
 }
 
-async fn run_gsi_backfill_job(storage: &MongoEngine, job: &Document) -> Result<(), StorageError> {
+pub(crate) async fn run_gsi_backfill_job(
+    storage: &MongoEngine,
+    job: &Document,
+) -> Result<(), StorageError> {
     let index_id = job
         .get_str("index_id")
         .map_err(|_| StorageError::Internal("missing index_id".to_owned()))?

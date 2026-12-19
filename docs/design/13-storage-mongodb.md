@@ -99,11 +99,22 @@ Unique index on `table_id`. Partial index on `status_transition_at` where not nu
   "index_status": "ACTIVE|CREATING",
   "provisioned_throughput": { ... },
   "backfill_cursor": <bson>,      // present while index_status = CREATING
-  "restore_batches": <int64>      // restore indexes: committed batch transactions
+  "restore_batches": <int64>,     // restore indexes: committed batch transactions
+  "key_attribute_definitions": [...], // UpdateTable GSIs: types of the key attributes
+  "reconcile_pending": true,      // UpdateTable GSIs: until the reconcile pass ran
+  "reconcile_claim_owner": "<uuid>",  // while an instance runs the pass
+  "reconcile_claimed_until": <date>   // end of that instance's claim
 }
 ```
 `backfill_cursor` is written by `gsi_backfill_worker` after every batch. The
-field is unset when the index flips to `ACTIVE`. `restore_batches` is the
+field is unset when the index flips to `ACTIVE`. `key_attribute_definitions`
+types the entries index maintenance writes, so an instance whose cached table
+key info predates the index writes them as the creating instance would; a row
+without it is typed from the table key info and, when that lacks a key
+attribute, from the table row in the catalog. `reconcile_pending` asks for the
+reconcile pass (section 5.4) and is unset when the pass has run, together
+with `reconcile_claim_owner` and `reconcile_claimed_until`, the claim of the
+instance running it. `restore_batches` is the
 fence of a restore index's batches (section 5.4): each batch's transaction
 increments it while the index is `CREATING`, also a rerun that inserts no
 row.
@@ -638,10 +649,27 @@ and for each index:
    the index collection (`index_document` + `replace_one` with
    `upsert: true`).
 
-The `gsi_cache` on `MongoEngine` (`DashMap<table_id, (has_gsi, inserted)>`)
+The `gsi_cache` on `MongoEngine` (`DashMap<table_id, (has_gsi, observed)>`)
 short-circuits the catalog walk when we know the table has no indexes.
-Cache entries expire after `GSI_CACHE_TTL` (60s) so out-of-band GSI
-changes on other ExtendDB instances converge within the window.
+Cache entries expire `GSI_CACHE_TTL` (60s) after the catalog read that
+produced them began. A GSI another instance adds is maintained within that
+window too: a write that skips index maintenance on a cached "no indexes"
+reads the table's index rows from the primary after it lands and, when it
+finds one, repairs the item's entries in a transaction that also writes the
+base document. Each GSI UpdateTable adds then gets one reconcile pass: once
+it is `ACTIVE` and `GSI_CACHE_TTL` plus a 30 second margin have passed since
+a backfill worker first saw its row, one instance claims the pass on the
+row for `RECONCILE_LEASE` (5 minutes on the server's clock, `$$NOW`,
+renewed after each batch) and runs it as a task beside its worker. The
+renewal and the clear match only the claim's owner; a pass whose renewal
+matches nothing has lost the claim and ends. The pass compares the index with the table,
+repairs every entry whose key or projected attributes differ from the item's
+in per-item transactions, and unsets `reconcile_pending` and the claim. It
+skips a base document that does not decode, as the backfill does, and ends
+once the index row is gone or the table is `DELETING`. A failed or
+interrupted pass keeps its claim until the lease ends, and then any instance
+runs it again. The pass repairs a write whose process stopped between the
+write and its check.
 
 **Async backfill.** `UpdateTable` GSI-create inserts the catalog
 document with `index_status: "CREATING"` and pre-creates the mongo
