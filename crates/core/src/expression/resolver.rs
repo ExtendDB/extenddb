@@ -364,7 +364,9 @@ pub fn validate_unused_attributes(
 /// step until one ends (they overlap) or until a step where one names a map
 /// member and the other a list index (they conflict). The paths are taken in
 /// expression order across all clauses. Path one is the last path that meets
-/// a later one, and path two is the earliest later path it meets.
+/// a later one, and path two is the earliest later path it meets. Measured
+/// 2026-11-12: `SET a = :v, b = :v, b.y = :v, a.x = :v` names `[b]` and
+/// `[b, y]`.
 ///
 /// # Errors
 ///

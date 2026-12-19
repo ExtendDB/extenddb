@@ -75,8 +75,8 @@ async fn refuse_while_building(
 /// and a vector index could end up sharing a name on the same table, and with it
 /// a single index ARN.
 ///
-/// The error wording is the existing duplicate-index message. The service's own
-/// wording for the cross-family case is not measured, so it is not claimed here.
+/// The service answers a name that another family holds with the text it gives
+/// a name that the same family holds (measured 2026-12-18).
 async fn ensure_index_name_free(
     conn: &mut sqlx::PgConnection,
     table_id: &str,
@@ -534,6 +534,22 @@ impl PostgresEngine {
         // nothing acts on it. Validated by the engine against the current values.
         Self::store_warm_throughput_updates(&mut tx, account_id, &table_id, &input).await?;
 
+        // A vector index Create that projects attributes is checked against
+        // the budget of 100 after the index checks below, which the service
+        // answers first (measured 2026-12-17). The count starts from the
+        // indexes the table has before this request changes them.
+        let before_index_changes = if extenddb_core::validation::vector_projected_attribute_count(
+            extenddb_core::validation::index_budget::created_vector_indexes(&input),
+        ) > 0
+        {
+            Some(
+                self.build_table_description_on(&mut tx, account_id, &input.table_name)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
         // Apply GSI updates (create/delete).
         // The WarmThroughput record each created GSI was inserted with, so the
         // restart before the response leaves a later Update's record alone.
@@ -878,6 +894,14 @@ impl PostgresEngine {
                         deleted_vector_index_ids.push(del_index_id);
                     }
                 }
+            }
+            if let Some(before) = &before_index_changes {
+                extenddb_core::validation::validate_projected_attribute_total(
+                    extenddb_core::validation::index_budget::projected_after_index_updates(
+                        before, &input,
+                    ),
+                )
+                .map_err(|e| StorageError::Validation(e.message().to_owned()))?;
             }
             Ok(())
         }

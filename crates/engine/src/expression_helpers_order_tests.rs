@@ -74,6 +74,12 @@ fn placeholder_and_operand_faults_beat_the_count() {
             format!("{} OR #v < :b", chain(150)),
             "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL",
         ),
+        // Measured 2026-12-18 (#1209), 304 operators.
+        (
+            "D1",
+            format!("{} OR size(:b) = :v", chain(151)),
+            "Incorrect operand type for operator or function; operator or function: size, operand type: BOOL",
+        ),
         // Under the cap, measured on Scan (2026-11-19; PutItem gives the same
         // text for w10 as [w12]): the first fault in the order of the text,
         // with the operands of a node before the node.
@@ -146,13 +152,14 @@ fn syntax_error_beats_the_count() {
     );
 }
 
-/// `#v` is defined; `:v`, `:p` and `:s` are S values.
+/// `#v` is defined; `:v`, `:p` and `:s` are S values and `:n` is an N.
 fn key_maps() -> ExpressionMaps {
     let names = HashMap::from([("#v".to_owned(), "v".to_owned())]);
     let values = HashMap::from([
         (":v".to_owned(), AttributeValue::S("x".to_owned())),
         (":p".to_owned(), AttributeValue::S("p1".to_owned())),
         (":s".to_owned(), AttributeValue::S("s1".to_owned())),
+        (":n".to_owned(), AttributeValue::N("1".to_owned())),
     ]);
     build_expression_maps(Some(&names), Some(&values))
 }
@@ -220,6 +227,53 @@ fn key_condition_syntax_errors_come_before_the_key_rules() {
         ("k05", "pk = :p OR OR sk = :s", syntax("OR", "OR OR sk")),
         ("k10", "NOT", syntax("<EOF>", "NOT")),
         ("k11", "pk = :p AND NOT NOT", syntax("<EOF>", "NOT")),
+    ];
+    let limits = LimitsConfig::default();
+    let maps = key_maps();
+    for (case, expr, want) in rows {
+        let err = parse_key_condition_expr(expr, &maps, &limits).unwrap_err();
+        assert!(
+            matches!(&err, DynamoDbError::ValidationException(msg)
+                if *msg == format!("Invalid KeyConditionExpression: {want}")),
+            "{case}: got {err:?}"
+        );
+    }
+}
+
+/// A clause that is a `size` call or starts with one: the semantic pass of a
+/// condition runs first, so the first fault in the order of the expression
+/// is reported, and a key condition with none gets the nested operation text
+/// (measured 2026-12-19 on Query, us-east-1, each twice; the cases are the
+/// rows of that measurement, with the S `:p` and `:v` here).
+#[test]
+fn key_condition_size_clause_gets_the_condition_checks_first() {
+    let size_of = |code: &str| {
+        format!(
+            "Incorrect operand type for operator or function; operator or function: size, operand type: {code}"
+        )
+    };
+    let rows = [
+        ("R01", "pk = :p AND size(:n) = :v", size_of("N")),
+        (
+            "R06",
+            "pk = :p AND size(:s) = :v",
+            "KeyConditionExpressions cannot contain nested operations".to_owned(),
+        ),
+        ("R09", "size(:n) = :v AND pk = :p", size_of("N")),
+        (
+            "R12",
+            "pk = :p AND size(:n) BETWEEN :v AND :v",
+            size_of("N"),
+        ),
+        ("R20", "pk = :p OR size(:n) = :v", size_of("N")),
+        ("R34", "pk = :p AND size(:n) IN (:v)", size_of("N")),
+        ("R35", "pk = :p AND NOT size(:n) = :v", size_of("N")),
+        (
+            "R37",
+            "pk = :p AND size(:n)",
+            "The function is not allowed to be used this way in an expression; function: size"
+                .to_owned(),
+        ),
     ];
     let limits = LimitsConfig::default();
     let maps = key_maps();

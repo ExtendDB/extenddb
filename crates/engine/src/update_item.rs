@@ -41,16 +41,19 @@ pub async fn handle_update_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    handle_update_item_with(body, ctx, false).await
+    handle_update_item_with(body, ctx, false, true).await
 }
 
 /// [`handle_update_item`], sizing the update by its finished item alone when
 /// `finished_item_sizing` is set, as the service sizes a PartiQL `UPDATE`
-/// (see `validate_update_item_size`).
+/// (see `validate_update_item_size`), and applying the exact vector decimal
+/// bound `[-3.4028235E38, 3.4028235E38]` when `strict_vector_bound` is set
+/// (classic `UpdateItem` whole-attribute `SET emb = ...`).
 pub(crate) async fn handle_update_item_with(
     body: Value,
     ctx: &OperationContext,
     finished_item_sizing: bool,
+    strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
     // Sequential rather than aggregated, deliberately: UpdateItem stops at the
     // FIRST invalid enum and reports one error, where PutItem and DeleteItem
@@ -73,7 +76,7 @@ pub(crate) async fn handle_update_item_with(
             clause: crate::EnumClause::Named("returnConsumedCapacity"),
         }],
     )?;
-    let input: UpdateItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: UpdateItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
@@ -117,9 +120,6 @@ pub(crate) async fn handle_update_item_with(
             ("ConditionExpression", has_condition),
         ],
     )?;
-    // A legacy Expected value's number is read ahead of the condition
-    // (measured 2026-11-11).
-    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
 
     // Desugar legacy AttributeUpdates into UpdateExpression if present.
     let (effective_update_expr, extra_expr_values, extra_expr_names) =
@@ -258,18 +258,31 @@ pub(crate) async fn handle_update_item_with(
     // An `Expected` map over the item size limit follows the key checks.
     crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
-    // Vector and search-schema attributes are deliberately NOT validated here.
-    // Their validity is a property of the stored value, and the stored value
-    // does not exist until the actions have been evaluated against the
-    // pre-update image, which only the storage layer holds. Validating
-    // expression forms here instead would silently miss every RHS that is not
-    // a bare placeholder (`list_append`, `if_not_exists`, attribute copies, and
-    // anything added later). The authoritative check is
-    // `expression::apply_update_validated`, which every backend applies to the
-    // evaluated image and which no expression form can bypass.
+    // Most vector and search-schema validation happens in storage via
+    // `expression::apply_update_validated` once the actions are evaluated
+    // against the pre-update image, so expression forms like `list_append`,
+    // `if_not_exists`, and attribute copies cannot bypass it. Below, classic
+    // `UpdateItem` additionally enforces DynamoDB's exact decimal bound
+    // (`[-3.4028235E38, 3.4028235E38]`) ahead of storage for whole-attribute
+    // bare-placeholder `SET attr = :v` assignments (the only `UpdateItem`
+    // shape where the service applies the decimal bound rather than the
+    // lenient finite-`f32` rule).
 
     // Validate that no update action targets a key attribute (REQ-DATA-003)
     validate_no_key_updates(&actions, &key_info, &maps)?;
+
+    // For classic `UpdateItem`, validate whole-attribute bare-placeholder
+    // `SET <vector attr> = :v` assignments strictly (including DynamoDB's
+    // `[-3.4028235E38, 3.4028235E38]` decimal bound) ahead of index-key,
+    // key-path, 32-level nesting, and condition checks, matching DynamoDB.
+    if strict_vector_bound && !key_info.vector_indexes.is_empty() {
+        let assigned = crate::transact_write_items::assigned_vector_attributes(&actions, &maps);
+        extenddb_core::validation::validate_vector_write_strict(
+            &assigned,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    }
 
     // A literal operand assigned to a secondary-index key must carry the key's
     // declared type, and so must a list_append or arithmetic value, whose type
@@ -312,11 +325,13 @@ pub(crate) async fn handle_update_item_with(
             refuse_operand_path_into_index_key(update_operand_paths(&actions), &maps, &key_info)
         });
     if let Err(refusal) = path_refusal {
-        extenddb_core::validation::validate_vector_write(
-            &crate::transact_write_items::assigned_vector_attributes(&actions, &maps),
-            &key_info.vector_indexes,
-            &key_info.attribute_definitions,
-        )?;
+        if !strict_vector_bound && !key_info.vector_indexes.is_empty() {
+            extenddb_core::validation::validate_vector_write(
+                &crate::transact_write_items::assigned_vector_attributes(&actions, &maps),
+                &key_info.vector_indexes,
+                &key_info.attribute_definitions,
+            )?;
+        }
         return Err(refusal);
     }
 
@@ -621,7 +636,8 @@ fn desugar_attribute_updates(
             other => {
                 return Err(DynamoDbError::ValidationException(format!(
                     "1 validation error detected: Value '{other}' at 'attributeUpdates.{attr_name}.member.action' \
-                     failed to satisfy constraint: Member must satisfy enum value set: [ADD, PUT, DELETE]"
+                     failed to satisfy constraint: {}",
+                    crate::enum_constraint(crate::older_form::UPDATE_ACTIONS)
                 )));
             }
         }
