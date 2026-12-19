@@ -963,9 +963,10 @@ impl MongoEngine {
         // repeated as an ACTIVE filter on the two catalog writes to the table
         // document below (the metadata `$set` and the attribute-definitions
         // `$set`): a table that leaves ACTIVE between this read and either
-        // write is refused there. The index inserts, the index collection
-        // creation and the stream shard creation are not conditioned on the
-        // table's status; only this first check guards them.
+        // write is refused there. A GSI create reads the table again after
+        // its index collection is made and removes both if the table left
+        // (`ddl_after_delete.rs`). The stream shard creation is not
+        // conditioned on the table's status; only this first check guards it.
         let table_doc = self
             .require_active_table(&tables_coll, &table_filter, &input.table_name)
             .await?;
@@ -1334,73 +1335,26 @@ impl MongoEngine {
             };
             for update in gsi_updates {
                 if let Some(create) = &update.create {
-                    // Fetch table_id
                     let desc = self
                         .describe_table_impl(account_id, &input.table_name)
                         .await?;
-                    let index_id = uuid::Uuid::new_v4().to_string();
-
-                    let key_schema_bson = bson::to_bson(&create.key_schema)
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
-                    let projection_bson = bson::to_bson(&create.projection)
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
-                    let pt_bson = create
-                        .provisioned_throughput
-                        .as_ref()
-                        .map(bson::to_bson)
-                        .transpose()
-                        .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-                    // Enter CREATING; the background gsi_backfill_worker
-                    // in ttl_worker.rs discovers this row, backfills the
-                    // base table, and flips the status to ACTIVE. Matches
-                    // DDB's async UpdateTable contract (§2.4 in RFC-0003).
-                    // Live writes during the backfill window sync through
-                    // sync_indexes (upserts) so the eventual state is
-                    // convergent regardless of interleaving.
-                    let (_, gsi_warm_bson) = crate::warm_throughput::warm_record_bson_for_create(
-                        create.warm_throughput.as_ref(),
-                        self.control_plane_delay_seconds().await,
-                    )?;
-                    let index_doc = doc! {
-                        "_id": { "table_id": &desc.table_id, "index_name": &create.index_name },
-                        "index_id": &index_id,
-                        "index_type": "GSI",
-                        "key_schema": key_schema_bson,
-                        "projection": projection_bson,
-                        "index_status": "CREATING",
-                        "provisioned_throughput": pt_bson.unwrap_or(bson::Bson::Null),
-                        "warm_throughput": gsi_warm_bson,
-                    };
-
-                    self.catalog_db
-                        .collection::<Document>("indexes")
-                        .insert_one(index_doc)
-                        .await
-                        .map_err(|e| {
-                            if e.to_string().contains("E11000") {
-                                StorageError::IndexAlreadyExists(create.index_name.clone())
-                            } else {
-                                StorageError::Internal(e.to_string())
-                            }
-                        })?;
-
-                    // Pre-create the mongo collection + query indexes
-                    // before the backfill worker starts writing — the
-                    // worker's upserts would work on an un-indexed
-                    // collection but subsequent GetItem/Query traffic
-                    // on the CREATING index would run coll-scans. D-m7.
-                    self.create_index_data_collection(
-                        &index_id,
-                        &create.key_schema,
-                        &desc.key_schema,
+                    // The table is read again after the collection is made,
+                    // as a DeleteTable can overtake the add
+                    // (`ddl_after_delete.rs`).
+                    crate::metadata_engine::ddl_after_delete::test_hold(
+                        crate::metadata_engine::ddl_after_delete::HoldPoint::GsiRead,
+                        &input.table_name,
+                    )
+                    .await;
+                    self.add_gsi_for_update(
+                        account_id,
+                        &desc,
+                        create,
                         merged_attr_defs
                             .as_deref()
                             .unwrap_or(&desc.attribute_definitions),
                     )
                     .await?;
-
-                    self.gsi_cache_set(&desc.table_id, true);
                 }
 
                 if let Some(delete) = &update.delete {
