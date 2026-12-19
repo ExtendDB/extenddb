@@ -425,14 +425,20 @@ monotonic within a shard and independent across shards.
 }
 ```
 
-- TTL index on `created_at` with `expireAfterSeconds = 540`.
+- TTL index on `created_at` (descending, `created_at_-1`) with
+  `expireAfterSeconds = 600`. Migration 1 created `created_at_1` with 540 s,
+  and migration 16 replaces it.
 - **Unique compound index on `(account_id, token)`.**
 
-The TTL is 540s (9 min), tighter than DDB's 10-min window. MongoDB's TTL
-monitor runs on a ~60s cadence, so worst-case retention with TTL = 540s
-is ≤10 min. The data-plane read path (`transact_write_items_impl`) also
-filters existing rows by `created_at` age < 600 000 ms so retention is
-correct regardless of TTL-monitor timing.
+A token stays in use for 10 minutes, as on the service. The service replays
+a retry at 570 s. It runs a request with the token at 610 s as a new one
+(measured in us-east-1 on 2026-12-19). The TTL index keeps a document for at
+least 600 s. MongoDB's TTL monitor runs about once a minute, so a document
+older than 600 s can still be there. The data-plane read path
+(`transact_write_items_impl`) reads a document older than 600 000 ms as
+absent. It stores the request's token with a `replace_one` upsert whose
+filter matches only such a document. The request then runs as a new one and
+starts a new window.
 
 The unique index closes a race window: two concurrent `TransactWriteItems`
 calls with the same token can both miss the other's uncommitted insert;
@@ -834,7 +840,7 @@ the existing-doc branch.
 Two TTL surfaces:
 
 **Storage-native TTL indexes**, configured at bootstrap:
-- `idempotency_tokens.created_at`: 540s (§4.6 for the rationale).
+- `idempotency_tokens.created_at`: 600s (§4.6 for the rationale).
 - `stream_records.created_at`: 24 h.
 - `iam_sessions.expires_at`: `expireAfterSeconds: 0`.
 
@@ -1180,7 +1186,7 @@ The backend implements every trait in `extenddb-storage`:
 | Stream retention | 24h TTL index on `stream_records.created_at` + hourly cleanup worker | Primary enforcement at storage; worker is defense in depth. |
 | WriteConflict handling | Retry with jittered exponential backoff (up to 1,000 attempts or 10 s, whichever comes first); TWI exhaustion → `TransactionCanceled` with synthetic `TransactionConflict` reasons | Bounded tail latency; DDB-canonical error surface. |
 | UpdateItem concurrency | Configured transaction read concern + `_v` version filter + retry; native fast-path always `$inc: {_v: 1}` | Prevents lost updates; snapshot mode additionally supplies a point-in-time read view. |
-| Idempotency retention | Unique `(account_id, token)` index + 540s TTL + 600 ms data-plane age filter | Unique-index race safety under every accepted read concern; ≤10-min worst-case retention regardless of TTL-monitor cadence. |
+| Idempotency retention | Unique `(account_id, token)` index + 600s TTL + 600 000 ms data-plane age filter that replaces an older document | Unique-index race safety under every accepted read concern; a token is in use for 10 minutes whatever the TTL monitor's cadence. |
 | Backups | Per-backup collection via server-side `$out` aggregation | No per-item driver traffic; metadata schema decoupled from collection name. |
 | Parallel scan | Application-side `crc32(pk) % segments` + lazy cursor | Rare feature; server-side bucketing would tax every write. Lazy iteration prevents item-drops under hot-key skew. |
 | Read preference | `primary` enforced at engine startup | `ConsistentRead=true` requires linearizable reads. |

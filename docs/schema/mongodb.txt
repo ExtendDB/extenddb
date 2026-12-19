@@ -63,7 +63,7 @@ index extenddb_data.extenddb_migrations _id_ key {"_id":1} options {}
 collection extenddb_data.idempotency_tokens type collection options {}
 index extenddb_data.idempotency_tokens _id_ key {"_id":1} options {}
 index extenddb_data.idempotency_tokens account_id_1_token_1 key {"account_id":1,"token":1} options {"unique":true}
-index extenddb_data.idempotency_tokens created_at_1 key {"created_at":1} options {"expireAfterSeconds":540}
+index extenddb_data.idempotency_tokens created_at_-1 key {"created_at":-1} options {"expireAfterSeconds":600}
 collection extenddb_data.stream_records type collection options {}
 index extenddb_data.stream_records _id_ key {"_id":1} options {}
 index extenddb_data.stream_records created_at_1 key {"created_at":1} options {"expireAfterSeconds":86400}

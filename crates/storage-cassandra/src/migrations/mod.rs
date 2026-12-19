@@ -362,6 +362,9 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
                 "0015_table_class_updates.cql"
             )],
         },
+        MigrationId::IdempotencyTokenTtl => Migration::NotApplicable(
+            "Cassandra stores a token with no expiry, so there is no TTL index to change",
+        ),
     }
 }
 

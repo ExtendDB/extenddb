@@ -16,10 +16,11 @@ use extenddb_storage::migrations::{
 use extenddb_storage_mongodb::migrations::{
     Definitions, MigrationLock, MongoMigrations, Timing, describe_store, lock,
 };
-use migrations_support::{ACCESS_KEY_ID_INDEX, Deployment, server};
+use migrations_support::{
+    ACCESS_KEY_ID_INDEX, BASELINE_TOKEN_TTL_INDEX, Deployment, TOKEN_TTL_INDEX, server,
+};
 
 const CATALOG_EXPECTED: &str = include_str!("../migrations/catalog/0001_baseline.expected.json");
-const DATA_EXPECTED: &str = include_str!("../migrations/data/0001_baseline.expected.json");
 
 async fn definitions(d: &Deployment) -> (Definitions, Definitions) {
     let migrations = MongoMigrations::open(&d.target, None).await.expect("open");
@@ -331,6 +332,8 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
             (13, d.target.catalog.clone()),
             (14, d.target.catalog.clone()),
             (15, d.target.catalog.clone()),
+            (16, d.target.catalog.clone()),
+            (16, d.target.data.clone()),
         ]
     );
     let not_applicable: Vec<u32> = report
@@ -370,6 +373,7 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
             (13, Outcome::NotApplicable),
             (14, Outcome::NotApplicable),
             (15, Outcome::NotApplicable),
+            (16, Outcome::Applied),
         ]
     );
     assert!(
@@ -377,8 +381,11 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
             .all(|r| r.applied_by == "test" && !r.applied_at.is_empty())
     );
     let data_rows = Deployment::documents(&d.data(), "extenddb_migrations").await;
-    assert_eq!(data_rows.len(), 1);
-    assert_eq!(data_rows[0].get_i64("_id"), Ok(1));
+    let data_ids: Vec<i64> = data_rows
+        .iter()
+        .map(|r| r.get_i64("_id").unwrap())
+        .collect();
+    assert_eq!(data_ids, [1, 16]);
     assert_eq!(
         d.setting("catalog_version").await,
         Some(MigrationId::LATEST.number().to_string())
@@ -391,9 +398,10 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
     let (catalog, data) = definitions(&d).await;
     if std::env::var("EXTENDDB_BLESS_EXPECTED").as_deref() == Ok("1") {
         let dir = env!("CARGO_MANIFEST_DIR");
-        // Migration 1's file keeps the collections migrations 5 and 10 drop
-        // and leaves out what migrations 6 and 10 add, which their own files
-        // hold, and the index migration 12 creates.
+        // Migration 1's files keep the collections migrations 5 and 10 drop
+        // and the TTL index migration 16 replaces. They leave out what
+        // migrations 6 and 10 add, which their own files hold, and the
+        // indexes migrations 12 and 16 create.
         let committed: Definitions = serde_json::from_str(CATALOG_EXPECTED).expect("catalog");
         let added: Definitions =
             serde_json::from_str(migrations_support::CATALOG_MIGRATION_6).expect("migration 6");
@@ -420,6 +428,18 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
         if let Some(access_keys) = catalog_at_1.get_mut("access_keys") {
             access_keys.indexes.remove(ACCESS_KEY_ID_INDEX);
         }
+        let mut data_at_1 = data.clone();
+        let committed_data: Definitions =
+            serde_json::from_str(migrations_support::DATA_BASELINE).expect("data");
+        let tokens = &mut data_at_1
+            .get_mut("idempotency_tokens")
+            .expect("idempotency_tokens")
+            .indexes;
+        tokens.remove(TOKEN_TTL_INDEX);
+        tokens.insert(
+            BASELINE_TOKEN_TTL_INDEX.to_owned(),
+            committed_data["idempotency_tokens"].indexes[BASELINE_TOKEN_TTL_INDEX].clone(),
+        );
         let at_10: Definitions =
             serde_json::from_str::<Definitions>(migrations_support::CATALOG_MIGRATION_10)
                 .expect("migration 10")
@@ -444,7 +464,7 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
                 "migrations/catalog/0001_baseline.expected.json",
                 &catalog_at_1,
             ),
-            ("migrations/data/0001_baseline.expected.json", &data),
+            ("migrations/data/0001_baseline.expected.json", &data_at_1),
             (
                 "tests/fixtures/0006_backup_catalog_index.expected.json",
                 &at_6,
@@ -456,9 +476,8 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
         }
     }
     let expected_catalog = migrations_support::expected_catalog();
-    let expected_data: Definitions = serde_json::from_str(DATA_EXPECTED).expect("data");
     assert_eq!(catalog, expected_catalog);
-    assert_eq!(data, expected_data);
+    assert_eq!(data, migrations_support::expected_data());
     d.drop_databases().await;
 }
 
@@ -479,9 +498,10 @@ async fn a_second_run_applies_nothing_and_reconverge_keeps_the_rows() {
     );
 
     let reconverged = d.reconverge().await.expect("reconverge");
-    // Migration 1's steps in the catalog and the data database, and
-    // migrations 5's, 6's, 10's and 12's in the catalog: 2 is not
-    // convergent, and 3, 4, 7, 8, 9, 11, 13, 14 and 15 do not apply on MongoDB.
+    // Migration 1's steps in the catalog and the data database, migrations
+    // 5's, 6's, 10's and 12's in the catalog, and migration 16's in both.
+    // Migration 2 is not convergent, and 3, 4, 7, 8, 9, 11, 13, 14 and 15 do
+    // not apply on MongoDB.
     let ran: Vec<(u32, String)> = reconverged
         .applied
         .iter()
@@ -496,6 +516,8 @@ async fn a_second_run_applies_nothing_and_reconverge_keeps_the_rows() {
             (6, d.target.catalog.clone()),
             (10, d.target.catalog.clone()),
             (12, d.target.catalog.clone()),
+            (16, d.target.catalog.clone()),
+            (16, d.target.data.clone()),
         ],
         "{reconverged:?}"
     );
@@ -600,12 +622,14 @@ async fn forget_clears_an_unreleased_id_and_migrate_applies_it_again() {
         .expect("forget 1");
     migrations.close().await;
     held.release().await;
-    // Migration 1 is gone from both ledgers, so the version is 0.
-    assert!(
-        Deployment::documents(&d.data(), "extenddb_migrations")
-            .await
-            .is_empty()
-    );
+    // Migration 1 is gone from both ledgers, so the version is 0. The data
+    // ledger keeps migration 16's row.
+    let data_ids: Vec<i64> = Deployment::documents(&d.data(), "extenddb_migrations")
+        .await
+        .iter()
+        .map(|r| r.get_i64("_id").unwrap())
+        .collect();
+    assert_eq!(data_ids, [16]);
     assert_eq!(d.setting("catalog_version").await.as_deref(), Some("0"));
     let CatalogStatus::Behind { version, pending } = d.status().await else {
         panic!("not behind");
@@ -637,24 +661,24 @@ async fn a_changed_checksum_a_newer_catalog_and_an_older_release_are_reported() 
         "notes": "", "applied_at": bson::DateTime::now(), "applied_by": "9.9.9" }
     };
     ledger
-        .insert_one(row(16, "breaking"))
+        .insert_one(row(17, "breaking"))
         .await
         .expect("insert");
     let status = d.status().await;
     assert_eq!(status.label(), "AheadIncompatible");
     assert_eq!(status.exit_code(), exit::AHEAD_INCOMPATIBLE);
     ledger
-        .delete_one(doc! { "_id": 16_i64 })
+        .delete_one(doc! { "_id": 17_i64 })
         .await
         .expect("delete");
     ledger
-        .insert_one(row(16, "additive"))
+        .insert_one(row(17, "additive"))
         .await
         .expect("insert");
     assert_eq!(d.status().await.label(), "AheadCompatible");
     assert!(d.migrate().await.expect("migrate").applied.is_empty());
     ledger
-        .delete_one(doc! { "_id": 16_i64 })
+        .delete_one(doc! { "_id": 17_i64 })
         .await
         .expect("delete");
 
@@ -735,6 +759,6 @@ async fn a_ledger_document_this_binary_cannot_read_stops_the_status() {
         .expect_err("an error");
     migrations.close().await;
     assert!(error.to_string().contains("\"sideways\""), "{error}");
-    assert_eq!(MigrationId::LATEST.number(), 15);
+    assert_eq!(MigrationId::LATEST.number(), 16);
     d.drop_databases().await;
 }

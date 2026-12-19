@@ -21,7 +21,6 @@ use extenddb_storage_mongodb::migrations::{Definitions, MongoMigrations, describ
 use migrations_support::{ACCESS_KEY_ID_INDEX, Deployment, fixture, server};
 use serde_json::Value;
 
-const DATA_EXPECTED: &str = include_str!("../migrations/data/0001_baseline.expected.json");
 const STATES: [&str; 4] = ["0.1.12", "0.1.13", "0.1.14", "dotted-ttl"];
 
 /// The per-table collections and their indexes, named after the catalog's
@@ -138,7 +137,7 @@ fn golden(name: &str, value: &Value) {
 async fn every_released_catalog_upgrades_to_the_definitions_of_a_fresh_install() {
     let Some(uri) = server() else { return };
     let expected_catalog = migrations_support::expected_catalog();
-    let expected_data: Definitions = serde_json::from_str(DATA_EXPECTED).unwrap();
+    let expected_data = migrations_support::expected_data();
     let fresh = Deployment::new(&uri, "freshkeys").await;
     fresh.create().await;
     let mut fresh_keys = setting_keys(&fresh).await;
@@ -163,7 +162,7 @@ async fn every_released_catalog_upgrades_to_the_definitions_of_a_fresh_install()
             panic!("{state} is not behind");
         };
         assert_eq!(version, None, "{state} has no ledger");
-        assert_eq!(pending.len(), 16, "{state}");
+        assert_eq!(pending.len(), 18, "{state}");
         let report = d.migrate().await.expect("migrate");
         assert_eq!(
             (report.from, report.to),
@@ -434,6 +433,58 @@ async fn migration_6_backfills_the_released_restore_registrations_as_the_golden_
         Some(catalog_id),
         "the catalog id is kept"
     );
+    d.drop_databases().await;
+}
+
+/// Migration 16's body on the oldest released data database. The committed
+/// golden file pins the indexes of `idempotency_tokens` before and after the
+/// upgrade, with the data ledger row's notes. A token document
+/// stored before the upgrade is kept. A reconverge runs migration 1's data
+/// body, which creates the 540 s index again, and then this body, which
+/// drops it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn migration_16_replaces_the_token_ttl_index_as_the_golden_file_records() {
+    let Some(uri) = server() else { return };
+    let d = Deployment::new(&uri, "golden16").await;
+    fixture::load(&d, &fixture::read("0.1.12")).await;
+    let tokens = d.data().collection::<Document>("idempotency_tokens");
+    let indexes = || async { index_texts(tokens.list_indexes().await.unwrap()).await };
+    let token = doc! {
+        "account_id": "123456789012",
+        "token": "golden16",
+        "fingerprint": "fp",
+        "created_at": bson::DateTime::now(),
+    };
+    tokens.insert_one(token.clone()).await.unwrap();
+    let before = indexes().await;
+    d.migrate().await.expect("migrate");
+    let after = indexes().await;
+    let notes: Vec<String> = Deployment::documents(&d.data(), "extenddb_migrations")
+        .await
+        .iter()
+        .filter(|r| r.get_i64("_id") == Ok(16))
+        .map(|r| r.get_str("notes").unwrap_or_default().to_owned())
+        .collect();
+    golden(
+        "0016_idempotency_token_ttl",
+        &serde_json::json!({ "before": before, "after": after, "notes": notes }),
+    );
+    let kept = tokens
+        .find_one(doc! { "token": "golden16" })
+        .projection(doc! { "_id": 0 })
+        .await
+        .unwrap();
+    assert_eq!(kept, Some(token));
+
+    let reconverged = d.reconverge().await.expect("reconverge");
+    let ran: Vec<u32> = reconverged
+        .applied
+        .iter()
+        .filter(|step| step.store_name == d.target.data)
+        .map(|step| step.id)
+        .collect();
+    assert_eq!(ran, [1, 16], "{reconverged:?}");
+    assert_eq!(indexes().await, after);
     d.drop_databases().await;
 }
 

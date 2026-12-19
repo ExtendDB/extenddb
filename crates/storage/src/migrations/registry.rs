@@ -129,6 +129,12 @@ migration_ids! {
     /// with no other member (#2013).
     TableClassUpdates = 15, "table_class_updates",
         "add a nullable table_class_updates column to the tables catalog";
+    /// Gives the MongoDB `idempotency_tokens` collection a TTL index of 600 s
+    /// in place of migration 1's 540 s. A `TransactWriteItems` token is then
+    /// kept for 10 minutes, as on the service (#2485).
+    IdempotencyTokenTtl = 16, "idempotency_token_ttl",
+        "keep MongoDB TransactWriteItems tokens for 10 minutes: a TTL index of 600 s in place \
+         of 540 s";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:
