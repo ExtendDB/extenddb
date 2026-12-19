@@ -84,8 +84,9 @@ extenddb-app = { path = "crates/app", version = "=1.2.0" }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 # 1.0.129 added `Value::sort_all_objects`, which the transaction token hash
-# calls.
-serde_json = "1.0.129"
+# calls. `float_roundtrip` reads each JSON number as the nearest `f64`, as the
+# service reads a timestamp member such as a `ListBackups` time bound.
+serde_json = { version = "1.0.129", features = ["float_roundtrip"] }
 toml = "0.8"
 # The text SearchVectors returns for each component of a vector.
 ryu = "1"

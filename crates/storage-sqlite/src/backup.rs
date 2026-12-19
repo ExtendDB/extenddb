@@ -5247,7 +5247,7 @@ mod restore_tests {
         }
 
         /// The listings: by account with an optional table and the time
-        /// bounds (lower inclusive, upper exclusive) in (created_at, ARN)
+        /// bounds (both inclusive) in (created_at, ARN)
         /// order, and by store and status.
         #[tokio::test]
         async fn the_listings_are_scoped_and_ordered() {
@@ -5306,7 +5306,7 @@ mod restore_tests {
                 .try_collect()
                 .await
                 .unwrap();
-            assert_eq!(names(bounded), ["b"], "lower inclusive, upper exclusive");
+            assert_eq!(names(bounded), ["b", "c"], "both bounds inclusive");
             let other: Vec<BackupRow> = engine
                 .list_account_backup_rows(OTHER_ACCOUNT, None, &TimeBounds::default())
                 .try_collect()

@@ -17,11 +17,13 @@ without its sort keys, and restoring it left the target in CREATING forever.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 
 import boto3
 import pytest
@@ -1537,8 +1539,8 @@ def test_list_backups_filters_on_backup_type_and_time_range(dynamodb_client):
 
     The bounds go out as whole epoch seconds (botocore's JSON timestamp
     serialization), so the backups are taken more than two seconds apart and
-    the bounds are placed between them; the inclusive lower and exclusive
-    upper edges at the millisecond are checked in the engine's unit tests.
+    the bounds are placed between them; the edges at the millisecond are
+    checked in test_list_backups_time_bounds_at_a_backup.
     """
     from datetime import datetime, timezone
 
@@ -1575,8 +1577,8 @@ def test_list_backups_filters_on_backup_type_and_time_range(dynamodb_client):
         assert listed(BackupType="SYSTEM") == []
         assert listed(BackupType="AWS_BACKUP") == []
 
-        between = int(t2)  # after the first backup, at or before the second
-        assert t1 < between <= t2
+        between = int(t1) + 1  # after the first backup, before the second
+        assert t1 < between < t2
         assert listed(TimeRangeLowerBound=at(between)) == [second]
         assert listed(TimeRangeUpperBound=at(between)) == [first]
         assert listed(TimeRangeLowerBound=at(int(t1)), TimeRangeUpperBound=at(int(t2) + 2)) == both
@@ -1670,6 +1672,146 @@ def test_list_backups_other_bad_types_and_limits_list_both_clauses(
         f"Value '{backup_type}' at 'backupType' failed to satisfy constraint: "
         "Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
     )
+
+
+_LOWER, _UPPER = "TimeRangeLowerBound", "TimeRangeUpperBound"
+_BEFORE = "Invalid Request: The supplied {} must not be before 1970-01-01T00:00:00Z"
+_AFTER = "Invalid Request: The supplied {} must not be after 5138-11-16T09:46:39.999Z"
+_REVERSED = (
+    "One or more parameter values were invalid: "
+    "Time range lower bound must be less than or equal to upper bound"
+)
+# (TimeRangeLowerBound, TimeRangeUpperBound, the ValidationException text),
+# None for a member left out or for an answer of 200 with no summaries, and
+# a str for a bound sent as written. Measured on DynamoDB in us-east-1 on 15
+# Dec 2026, each body twice. Each bound is read as the nearest double, then
+# as whole milliseconds with a half rounded up, in a 64-bit count that
+# saturates. The two counts are compared first, then the lower and then the
+# upper bound are checked against the epoch and against
+# 5138-11-16T09:46:39.999Z.
+_TIME_BOUND_CASES = [
+    (-0.0004, None, None),
+    (-0.0005, None, None),
+    (None, -0.0005, None),
+    (None, 99999999999.999, None),
+    (None, 99999999999.9994, None),
+    (-0.0005, 99999999999.9994, None),
+    (99999999999.999, 99999999999.999, None),
+    (2.5, 2.4999, None),
+    (0.0024, 0.0021, None),
+    (-0.0006, None, _BEFORE.format(_LOWER)),
+    (-0.0009, None, _BEFORE.format(_LOWER)),
+    (-0.001, None, _BEFORE.format(_LOWER)),
+    (None, -0.001, _BEFORE.format(_UPPER)),
+    (None, 99999999999.9995, _AFTER.format(_UPPER)),
+    (None, 99999999999.9999, _AFTER.format(_UPPER)),
+    (None, 100000000000, _AFTER.format(_UPPER)),
+    (99999999999.9995, None, _AFTER.format(_LOWER)),
+    (100000000000, None, _AFTER.format(_LOWER)),
+    (-1, 100000000000, _BEFORE.format(_LOWER)),
+    (-2, -1, _BEFORE.format(_LOWER)),
+    (100000000000, 200000000000, _AFTER.format(_LOWER)),  # account-ids: not an account ID
+    (0.0025, 0.0021, _REVERSED),
+    (100000000000, 1, _REVERSED),
+    (100000000000, -0.001, _REVERSED),
+    (1000000000000, 100000000000, _REVERSED),
+    (9.2e15, 9.1e15, _REVERSED),
+    (1e16, 9e15, _REVERSED),
+    (9.2234e15, 9.2233e15, _REVERSED),
+    # Both counts saturate and compare equal.
+    (9.2234e15, 9.22338e15, _AFTER.format(_LOWER)),
+    (9.3e15, 9.25e15, _AFTER.format(_LOWER)),
+    (1e17, 1e16, _AFTER.format(_LOWER)),
+    (1e21, 1e20, _AFTER.format(_LOWER)),
+    (-1e16, -1e17, _BEFORE.format(_LOWER)),
+    # 17 digits or more, each read in full.
+    ("1765432109.0674999", "1765432109067e-3", None),
+    ("1765432109.77149999999999999999", "1765432109771e-3", _REVERSED),
+    ("31536000.38850000000000000001", "31536000388e-3", _REVERSED),
+    ("99999999998.2575001", "99999999998257e-3", _REVERSED),
+    # The double times 1000 as a double: 4000.4999999999995 and 1000.5.
+    (4.0005, 4.0, None),
+    (1.0005, 1.0, _REVERSED),
+]
+# The listing of a table name that no table has.
+_NO_TABLE = f"list-bounds-{uuid.uuid4().hex[:10]}"
+
+
+@pytest.mark.parametrize(
+    ("lower", "upper", "refusal"),
+    _TIME_BOUND_CASES,
+    ids=[f"{lower}-{upper}" for lower, upper, _ in _TIME_BOUND_CASES],
+)
+def test_list_backups_time_bounds_as_the_service_reads_them(lower, upper, refusal):
+    """The body is sent raw so that each number reaches the server as
+    written: the SDK reads a timestamp member as a datetime first."""
+    body = _bounds_body(_NO_TABLE, lower, upper)
+    resp = _signed("ListBackups", body)
+    if refusal is None:
+        assert (resp.status_code, resp.json()) == (200, {"BackupSummaries": []}), body
+    else:
+        assert (resp.status_code, _error(resp)) == (400, ("ValidationException", refusal)), body
+
+
+def _bounds_body(table: str, lower, upper) -> bytes:
+    """A ListBackups body with each bound that is not None, a str as written."""
+    members = "".join(
+        f', "{member}": {at if isinstance(at, str) else json.dumps(at)}'
+        for member, at in ((_LOWER, lower), (_UPPER, upper))
+        if at is not None
+    )
+    return f'{{"TableName": "{table}"{members}}}'.encode()
+
+
+# (TimeRangeLowerBound, TimeRangeUpperBound) as seconds from the backup's
+# creation time, None for a member left out, and whether the backup is
+# listed. Measured on DynamoDB in us-east-1 on 15 Dec 2026, each body twice,
+# with a backup that already existed.
+_AT_A_BACKUP_CASES = [
+    (None, "0.0004", True),
+    (None, "0.0005", True),
+    (None, "0", True),
+    (None, "-0.0005", True),
+    (None, "-0.0006", False),
+    ("-0.0004", "0.0004", True),
+    ("0.0004", None, True),
+    ("0.0005", None, False),
+    ("0", "0", True),
+]
+
+
+@pytest.fixture(scope="module")
+def bounds_backup(dynamodb_client):
+    """(table, backup ARN, the backup's creation time in seconds as a Decimal)."""
+    source = f"list-bounds-{uuid.uuid4().hex[:10]}"
+    arn = None
+    try:
+        _simple_source(dynamodb_client, source)
+        arn = _create_backup(dynamodb_client, source)
+        created = _backup_creation_time(dynamodb_client, arn).timestamp()
+        yield source, arn, Decimal(round(created * 1000)) / 1000
+    finally:
+        _cleanup(dynamodb_client, arn, source)
+
+
+@pytest.mark.skipif(
+    _is_real_dynamodb(),
+    reason="creates a backup; the rows were measured with an existing one",
+)
+@pytest.mark.parametrize(
+    ("lower", "upper", "listed"),
+    _AT_A_BACKUP_CASES,
+    ids=[f"{lower}-{upper}" for lower, upper, _ in _AT_A_BACKUP_CASES],
+)
+def test_list_backups_time_bounds_at_a_backup(bounds_backup, lower, upper, listed):
+    """Both bounds are inclusive once rounded to the millisecond."""
+    table, arn, created = bounds_backup
+    at = [None if off is None else str(created + Decimal(off)) for off in (lower, upper)]
+    body = _bounds_body(table, *at)
+    resp = _signed("ListBackups", body)
+    assert resp.status_code == 200, resp.text
+    summaries = resp.json()["BackupSummaries"]
+    assert [s["BackupArn"] for s in summaries] == ([arn] if listed else []), body
 
 
 def _simple_source(client, name: str, **extra) -> None:
@@ -2851,8 +2993,9 @@ def test_list_backups_cursor_and_time_range_are_checked(dynamodb_client):
     ValidationException ("does not match the region", "does not match the
     table name predicate"); a time bound before the epoch is
     ValidationException; a lower bound above the upper bound is
-    ValidationException "Time range lower bound must be less than or equal to
-    upper bound" (all measured on DynamoDB).
+    ValidationException "One or more parameter values were invalid: Time
+    range lower bound must be less than or equal to upper bound" (all
+    measured on DynamoDB).
     """
     client = dynamodb_client
     source = f"restore-cursor-{uuid.uuid4().hex[:10]}"

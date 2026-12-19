@@ -356,8 +356,8 @@ pub struct RestoreTargetKey {
     pub table_id: String,
 }
 
-/// The `TimeRangeLowerBound` (inclusive) and `TimeRangeUpperBound`
-/// (exclusive) of ListBackups, epoch seconds, applied to `created_at`.
+/// The `TimeRangeLowerBound` and `TimeRangeUpperBound` of ListBackups, both
+/// inclusive, epoch seconds, applied to `created_at`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TimeBounds {
     pub lower: Option<f64>,
@@ -369,7 +369,7 @@ impl TimeBounds {
     #[must_use]
     pub fn contains(&self, created_at: f64) -> bool {
         self.lower.is_none_or(|lower| created_at >= lower)
-            && self.upper.is_none_or(|upper| created_at < upper)
+            && self.upper.is_none_or(|upper| created_at <= upper)
     }
 }
 
@@ -2350,14 +2350,14 @@ mod tests {
     }
 
     #[test]
-    fn time_bounds_are_lower_inclusive_and_upper_exclusive() {
+    fn time_bounds_are_inclusive() {
         let bounds = TimeBounds {
             lower: Some(10.0),
             upper: Some(20.0),
         };
         assert!(bounds.contains(10.0));
-        assert!(bounds.contains(19.999));
-        assert!(!bounds.contains(20.0));
+        assert!(bounds.contains(20.0));
+        assert!(!bounds.contains(20.001));
         assert!(!bounds.contains(9.999));
         assert!(TimeBounds::default().contains(0.0));
     }

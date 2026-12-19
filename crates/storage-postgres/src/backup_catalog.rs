@@ -711,7 +711,7 @@ impl BackupCatalog for PostgresEngine {
                 "SELECT {ROW_COLUMNS} FROM backup_index WHERE account_id = $1 \
                  AND ($2::TEXT IS NULL OR table_name = $2) \
                  AND ($3::FLOAT8 IS NULL OR created_at >= to_timestamp($3)) \
-                 AND ($4::FLOAT8 IS NULL OR created_at < to_timestamp($4)) \
+                 AND ($4::FLOAT8 IS NULL OR created_at <= to_timestamp($4)) \
                  ORDER BY created_at, backup_arn"
             )))
             .bind(account_id)

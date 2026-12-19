@@ -1016,7 +1016,7 @@ impl BackupCatalog for SqliteEngine {
                 "SELECT {ROW_COLUMNS} FROM backup_index WHERE account_id = ?1 \
                  AND (?2 IS NULL OR table_name = ?2) \
                  AND (?3 IS NULL OR created_at >= ?3) \
-                 AND (?4 IS NULL OR created_at < ?4) \
+                 AND (?4 IS NULL OR created_at <= ?4) \
                  ORDER BY created_at, backup_arn"
             )))
             .bind(account_id)
