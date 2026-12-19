@@ -615,8 +615,8 @@ static BATCH_WRITE: Member = Member::Struct(&[
 ]);
 
 /// serde's error for the first value in `value` of another JSON type than
-/// `member`. A null is an absent member, and a string that
-/// [`reads_as_boolean`] is a boolean.
+/// `member`, in the order the body holds its members. A null is an absent
+/// member, and a string that [`reads_as_boolean`] is a boolean.
 fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
     match (member, value) {
         (_, Value::Null) | (Member::Text, Value::String(_)) | (Member::Flag, Value::Bool(_)) => {
@@ -630,9 +630,9 @@ fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
         (Member::Map(inner), Value::Object(entries)) => {
             entries.values().find_map(|v| other_type(v, inner))
         }
-        (Member::Struct(members) | Member::Request(members), Value::Object(entries)) => members
+        (Member::Struct(members) | Member::Request(members), Value::Object(entries)) => entries
             .iter()
-            .find_map(|(name, inner)| other_type(entries.get(*name)?, inner)),
+            .find_map(|(name, v)| other_type(v, &members.iter().find(|(m, _)| m == name)?.1)),
         (Member::Text, _) => String::deserialize(value).err(),
         (Member::Flag, _) => bool::deserialize(value).err(),
         (Member::List(_), _) => Vec::<IgnoredAny>::deserialize(value).err(),
@@ -651,13 +651,17 @@ fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
 /// as a request with no members, and no member that the request does not
 /// name. Each of these keeps the count clause: measured 2026-11-20,
 /// 2026-11-21 and 2026-12-02, 2026-11-25 for `"TRUE"`, `"True"`, `"1"`,
-/// `"yes"`, `"FALSE"` and `"0"`, and 2026-12-19 for the empty array. The
-/// text is serde's type error, which
-/// starts with `invalid type` and quotes a string value, after the prefix of
-/// [`crate::serialization_exception`]. It is not read for the phrases of
-/// [`crate::deserialize_error`]: the service answers a
-/// `SerializationException` to a string such as `"may not be empty"` where a
-/// boolean goes (measured 2026-12-19).
+/// `"yes"`, `"FALSE"` and `"0"`, and 2026-12-19 for the empty array.
+///
+/// The text is serde's type error for the value of another type that the
+/// body holds first: the server parses a body with its members in the order
+/// the client wrote them. Of two such values, the service names the first
+/// too, such as a `ReturnConsumedCapacity` of `1` ahead of `RequestItems`
+/// (measured 2026-12-19). serde's text starts with `invalid type` and quotes
+/// a string value, after the prefix of [`crate::serialization_exception`].
+/// It is not read for the phrases of [`crate::deserialize_error`]: the
+/// service answers a `SerializationException` to a string such as
+/// `"may not be empty"` where a boolean goes (measured 2026-12-19).
 fn type_fault(operation: &str, body: &Value) -> Option<DynamoDbError> {
     let request = if operation == "BatchGetItem" {
         &BATCH_GET
@@ -1016,9 +1020,17 @@ mod tests {
         // a request with no members, so rows 34 and 43 get the count clause, as
         // row 4 does. It refuses an array that holds a value there (rows 44 and
         // 45), and an empty array in place of a key or an attribute value (rows
-        // 46 and 47).
+        // 46 and 47). Row 48 holds a `ReturnConsumedCapacity` of 1 ahead of
+        // `RequestItems` and a number as a later write request. The service
+        // names the member written first (measured 2026-12-19), so the row
+        // checks the text, which names the type `ReturnConsumedCapacity` takes.
+        // Rows 49 and 50 hold two values of another type in two tables and in
+        // one list. The service names the one written first there too
+        // (measured 2026-12-19).
         let many = names(101);
+        const AHEAD: usize = usize::MAX;
         // `n` tables of one item each, with the value of `odd` at its indexes.
+        // The members of a value at `AHEAD` go ahead of `RequestItems`.
         let body = |op: &str, n: usize, odd: &[(usize, Value)]| {
             let tables: Vec<(&str, usize)> = many[..n].iter().map(|t| (t.as_str(), 1)).collect();
             let mut body = if op == "BatchGetItem" {
@@ -1027,7 +1039,13 @@ mod tests {
                 bwi(&tables)
             };
             for (i, value) in odd {
-                body["RequestItems"][many[*i].as_str()] = value.clone();
+                if *i == AHEAD {
+                    let mut ahead = value.as_object().unwrap().clone();
+                    ahead.extend(body.as_object().unwrap().clone());
+                    body = Value::Object(ahead);
+                } else {
+                    body["RequestItems"][many[*i].as_str()] = value.clone();
+                }
             }
             body
         };
@@ -1148,6 +1166,27 @@ mod tests {
             (bw, 26, vec![(5, json!([[{}]]))], ser()),
             (bg, 101, vec![(5, json!({"Keys": [[]]}))], ser()),
             (bw, 26, vec![(5, put_x(json!({"L": [[]]})))], ser()),
+            (
+                bw,
+                26,
+                vec![
+                    (AHEAD, json!({"ReturnConsumedCapacity": 1})),
+                    (5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}}}, 1])),
+                ],
+                "Start of structure or map found where not expected: invalid type: integer `1`, expected a string".to_owned(),
+            ),
+            (
+                bw,
+                26,
+                vec![(3, json!(1)), (9, put_x(json!({"S": 1})))],
+                "Start of structure or map found where not expected: invalid type: integer `1`, expected a sequence".to_owned(),
+            ),
+            (
+                bw,
+                26,
+                vec![(5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}, "x": {"S": 1}}}}, 1]))],
+                "Start of structure or map found where not expected: invalid type: integer `1`, expected a string".to_owned(),
+            ),
         ];
         let failed: Vec<String> = cases
             .into_iter()
@@ -1155,6 +1194,9 @@ mod tests {
             .filter_map(|(row, (op, n, odd, expected))| {
                 let got = match check(op, &body(op, n, &odd)) {
                     Ok(()) => ok(),
+                    // A row that gives the text of its SerializationException
+                    // checks the text.
+                    Err(DynamoDbError::SerializationException(m)) if expected != ser() => m,
                     Err(DynamoDbError::SerializationException(_)) => ser(),
                     Err(DynamoDbError::ValidationException(m)) => m,
                     Err(other) => format!("{other:?}"),
