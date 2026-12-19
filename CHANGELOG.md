@@ -1,5 +1,56 @@
 # Changelog
 
+## [1.3.0](https://github.com/ExtendDB/extenddb/compare/v1.2.0...v1.3.0) (2026-12-19)
+
+
+### Features
+
+* **engine:** serve a batch partially when a backend throttles some entries ([#536](https://github.com/ExtendDB/extenddb/issues/536)) ([3bf0503](https://github.com/ExtendDB/extenddb/commit/3bf05037c8f4861e751092a221ea96106c187c25))
+
+
+### Bug fixes
+
+* **auth:** refuse a request whose role session is no longer stored ([#1913](https://github.com/ExtendDB/extenddb/issues/1913)) ([bd4e87e](https://github.com/ExtendDB/extenddb/commit/bd4e87e4490f4c876ed6e1ab30efbefbcc0f3c8e))
+* **core:** check the first operand of a key condition begins_with ([#2457](https://github.com/ExtendDB/extenddb/issues/2457)) ([2213275](https://github.com/ExtendDB/extenddb/commit/22132758ec7ef6e688798d06ebb72691ce02c0b4))
+* **core:** check the key schema definitions of CreateTable and UpdateTable ([#595](https://github.com/ExtendDB/extenddb/issues/595)) ([aff4dc5](https://github.com/ExtendDB/extenddb/commit/aff4dc569728f5ac68cbc396d2bcd2be53fbdaae))
+* **core:** list a tree bucket of a Java HashMap root first ([#2452](https://github.com/ExtendDB/extenddb/issues/2452)) ([26aa7a7](https://github.com/ExtendDB/extenddb/commit/26aa7a762108292c307d785a0b58f99c503a6926))
+* **core:** list the members of a number set in numeric order ([#2319](https://github.com/ExtendDB/extenddb/issues/2319)) ([ea3ae4d](https://github.com/ExtendDB/extenddb/commit/ea3ae4db2416ab1ad18b439f5a64d8f48f648a22))
+* **core:** refuse empty VectorIndexes and count vector index projections ([#2396](https://github.com/ExtendDB/extenddb/issues/2396)) ([502c985](https://github.com/ExtendDB/extenddb/commit/502c9857fa37ed9390ccb012673d1677b1987d0f))
+* **core:** refuse vector components above 3.4028235E38 that round to f32::MAX ([#2206](https://github.com/ExtendDB/extenddb/issues/2206)) ([ca0eeef](https://github.com/ExtendDB/extenddb/commit/ca0eeefb3bf2b5705a3fd7e5cc0d5699d2bba213))
+* **core:** refuse vector index updates that DynamoDB refuses ([#2385](https://github.com/ExtendDB/extenddb/issues/2385)) ([a6b418a](https://github.com/ExtendDB/extenddb/commit/a6b418a10ecdb56795dfd18151eab8e5c34cf6c5))
+* **core:** render a projected vector's numbers as DynamoDB does ([#2361](https://github.com/ExtendDB/extenddb/issues/2361)) ([8613bd3](https://github.com/ExtendDB/extenddb/commit/8613bd30200966e4f4f5575877094bf8523356f0))
+* **core:** send UnrecognizedClientException in the coral.service namespace ([#1330](https://github.com/ExtendDB/extenddb/issues/1330)) ([1bcb8ae](https://github.com/ExtendDB/extenddb/commit/1bcb8ae5ea4d222715d9e69fb49d0c364fb78b6a))
+* **engine:** answer an UpdateTable index Create of a taken name with DynamoDB's text ([#2469](https://github.com/ExtendDB/extenddb/issues/2469)) ([0d5427c](https://github.com/ExtendDB/extenddb/commit/0d5427c3941b9dfea7fafc0493beadac67333eab))
+* **engine:** answer the ListStreams member checks together, with the maximum length ([#2092](https://github.com/ExtendDB/extenddb/issues/2092)) ([22302e7](https://github.com/ExtendDB/extenddb/commit/22302e786126ef67180efdf2bc697f0496fd57ba))
+* **engine:** bill a delete of a key with no item 1 write unit ([#2483](https://github.com/ExtendDB/extenddb/issues/2483)) ([ff7b955](https://github.com/ExtendDB/extenddb/commit/ff7b9554fa645123acba37804e023f925945b277))
+* **engine:** charge no vector write for an item outside the search schema ([#2367](https://github.com/ExtendDB/extenddb/issues/2367)) ([4944c7e](https://github.com/ExtendDB/extenddb/commit/4944c7ec4000db7e4623758de8cf4a9de536fdd3))
+* **engine:** check a batch's total count after the faults of its body ([#2407](https://github.com/ExtendDB/extenddb/issues/2407)) ([ffad183](https://github.com/ExtendDB/extenddb/commit/ffad1833016cdf4469b5bec3a6c5f52b3c5ceafd))
+* **engine:** check the numbers of each Expected value, then its depth ([#2495](https://github.com/ExtendDB/extenddb/issues/2495)) ([4f4cdad](https://github.com/ExtendDB/extenddb/commit/4f4cdad939242961dc3a05d0ce67343483eb030c))
+* **engine:** compare a transaction token retry by what it writes ([#2404](https://github.com/ExtendDB/extenddb/issues/2404)) ([d71bf9e](https://github.com/ExtendDB/extenddb/commit/d71bf9ef91a0fdc75e4ade1c1db6d760be31d7fa))
+* **engine:** join large legacy condition maps and expressions in a balanced tree ([#1874](https://github.com/ExtendDB/extenddb/issues/1874)) ([678afc0](https://github.com/ExtendDB/extenddb/commit/678afc09854f097a1e5688fd7a911db22bb96088))
+* **engine:** list a deleted GSI at DELETING in the UpdateTable answer ([#2462](https://github.com/ExtendDB/extenddb/issues/2462)) ([ef84eec](https://github.com/ExtendDB/extenddb/commit/ef84eec650589349f719410169c43c3073d9b6d2))
+* **engine:** list each item collection of a batch write once ([#2393](https://github.com/ExtendDB/extenddb/issues/2393)) ([3ea7ec2](https://github.com/ExtendDB/extenddb/commit/3ea7ec2cbdcdb05c3bb54721880d4d8e140a4bc1))
+* **engine:** list each member fault of a deep single-item write ([#2442](https://github.com/ExtendDB/extenddb/issues/2442)) ([05da1bf](https://github.com/ExtendDB/extenddb/commit/05da1bfea8b5a339bb657ff5741ff317c3c94bac))
+* **engine:** list the item collections in a TransactWriteItems replay ([#2395](https://github.com/ExtendDB/extenddb/issues/2395)) ([2f50a31](https://github.com/ExtendDB/extenddb/commit/2f50a31dff1355ed4e6593806a31fb9d529b9a52))
+* **engine:** name the position of an ExecuteTransaction member's refusal ([#2467](https://github.com/ExtendDB/extenddb/issues/2467)) ([73fc7de](https://github.com/ExtendDB/extenddb/commit/73fc7de750c81d867c7138cf3fcb7d91e509ceed))
+* **engine:** put the units of a Scan of an index on the index arm ([#2403](https://github.com/ExtendDB/extenddb/issues/2403)) ([3578c36](https://github.com/ExtendDB/extenddb/commit/3578c36649cd90a42c6d645f58a8bb4f62f4b69d))
+* **engine:** report the vector index charge of batch and transaction writes ([#2391](https://github.com/ExtendDB/extenddb/issues/2391)) ([29fcccb](https://github.com/ExtendDB/extenddb/commit/29fcccbd2707fdb922ccc659305e3a1d019e58a3))
+* **expression:** answer a whitespace-only expression with the syntax error ([#2103](https://github.com/ExtendDB/extenddb/issues/2103)) ([69e5948](https://github.com/ExtendDB/extenddb/commit/69e59482bc717d54dbc779db91e7da0fda7bf69f))
+* keep the highest warm throughput after a capacity change ([#2357](https://github.com/ExtendDB/extenddb/issues/2357)) ([bc77aad](https://github.com/ExtendDB/extenddb/commit/bc77aade37d3612bb8d9bcbabd288a8f0f527815))
+* **partiql:** count the quotes of a called name in the select list ([#1379](https://github.com/ExtendDB/extenddb/issues/1379)) ([585f8fa](https://github.com/ExtendDB/extenddb/commit/585f8fa29477e509496d42cba263d4b112abaaf4))
+* **query:** refuse surplus and non-key clauses on a one-HASH key schema ([#2296](https://github.com/ExtendDB/extenddb/issues/2296)) ([9e8c13c](https://github.com/ExtendDB/extenddb/commit/9e8c13c41c11a5492b16eda8988a707736cf7d86))
+* **server:** refuse a BackupArn or TableName of another JSON type first ([#1291](https://github.com/ExtendDB/extenddb/issues/1291)) ([26f151e](https://github.com/ExtendDB/extenddb/commit/26f151e1a8faadb6f30f9e9ddba3c053af0c4ef3))
+* **storage-cassandra:** write, delete and move a large item's rows in batches Cassandra accepts ([#1775](https://github.com/ExtendDB/extenddb/issues/1775)) ([f0181ee](https://github.com/ExtendDB/extenddb/commit/f0181eedf9ca97a01b53af55f81fa5dc562e02f1))
+* **storage-mongodb:** list ProvisionedThroughput on each GSI in the CreateTable answer ([#2475](https://github.com/ExtendDB/extenddb/issues/2475)) ([a99c028](https://github.com/ExtendDB/extenddb/commit/a99c028b31fb720f95f7a00833176357a6f07055))
+* **storage:** a GSI created with its table is CREATING until the table is ACTIVE ([#2474](https://github.com/ExtendDB/extenddb/issues/2474)) ([059191f](https://github.com/ExtendDB/extenddb/commit/059191fabe7c77a4c09b4c1dece37e0d6dc9ced4))
+* **storage:** compute SearchVectors scores in single precision ([#2364](https://github.com/ExtendDB/extenddb/issues/2364)) ([dd16b09](https://github.com/ExtendDB/extenddb/commit/dd16b0997a5b953ff4aeaad39b8926ce3c3f82e8))
+* **storage:** hold an added vector index at Backfilling false first ([#2374](https://github.com/ExtendDB/extenddb/issues/2374)) ([8dfe4dc](https://github.com/ExtendDB/extenddb/commit/8dfe4dcf09795b0a5eaf854a40acf9d4e2d0aa0a))
+* **storage:** keep LastIncreaseDateTime when UpdateTable lowers the units ([#2489](https://github.com/ExtendDB/extenddb/issues/2489)) ([b87c41e](https://github.com/ExtendDB/extenddb/commit/b87c41eb1c6d109816bd560efc661223c0e916f9))
+* **storage:** refuse a TableClass after two class changes of a table in 30 days ([#2349](https://github.com/ExtendDB/extenddb/issues/2349)) ([67353f2](https://github.com/ExtendDB/extenddb/commit/67353f218998d4fcb47cc187435252954c5b256c))
+* **streams:** issue a shard iterator as the stream ARN, 1 and a checked third segment ([#2362](https://github.com/ExtendDB/extenddb/issues/2362)) ([a8f9035](https://github.com/ExtendDB/extenddb/commit/a8f903564ea4cd31e286d7550b6025e16c03e559))
+* **streams:** report a stream shard's start as 10^20 + 10^16, below its records ([#2353](https://github.com/ExtendDB/extenddb/issues/2353)) ([2f9ce98](https://github.com/ExtendDB/extenddb/commit/2f9ce9872747978f7a33e46f0a0dd4f94a8d768c))
+* **update:** resolve UpdateItem REMOVE paths against the pre-update item ([#2071](https://github.com/ExtendDB/extenddb/issues/2071)) ([27fb2a7](https://github.com/ExtendDB/extenddb/commit/27fb2a7e95f33eb9903944e7d982cf6fb0093777))
+
 ## [1.2.0](https://github.com/ExtendDB/extenddb/compare/v1.1.0...v1.2.0) (2026-12-16)
 
 

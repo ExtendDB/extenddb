@@ -725,6 +725,511 @@ deployment, even when no catalog migration is required.
 The notes for the next release are in `docs/manuals/upgrade-notes/` and move
 into this section when the release is made.
 
+### v1.3.0: a size() operand of type N, BOOL or NULL is refused
+
+**What changed** (#1209). A `size()` call whose operand is a `:value` of type N, BOOL or NULL, or another `size()` call, now gets `ValidationException` before ExtendDB reads an item, as DynamoDB answers. The text is `Incorrect operand type for operator or function; operator or function: size, operand type: <type>`, and the type of a `size()` call is `N`. The refusal applies to the conditions of PutItem, UpdateItem, DeleteItem and TransactWriteItems, and to the filters of Query and Scan. It also applies to the `WHERE` clause of a PartiQL statement on a table that exists. There the operand is a literal or a parameter of these types, or another `size()` call. A Query `KeyConditionExpression` gets it for such a call as the first operand of `begins_with`, as in `begins_with(size(:n), :b)` and `begins_with(size(size(sk)), :b)`, and when over the operator count. A clause such as `size(:n) = :b` still answers `KeyConditionExpressions cannot contain nested operations` (#2476). It comes ahead of the operator count and of the check for unused names and values. In a condition and a filter, it also comes ahead of the operand types of a comparison around the call, as in `size(:b) < :l`. In a PartiQL statement, such a comparison still answers its own operand type first, as in `size(true) < [1]` (#2479). In a PartiQL statement, the refusal comes ahead of a repeated first operand written after the call. It also comes ahead of the fault of a later call that is an operand, as in `b = contains(a, a)`. The same holds for a later `begins_with` or `attribute_type` with a refused operand or type name. A later `attribute_exists(1)` or `begins_with(c)` still answers its own refusal. It also comes ahead of the bounds of a later `BETWEEN`. 1.2.0 evaluated such a call in a condition, a filter and a PartiQL statement. A write answered `ConditionalCheckFailedException`, and TransactWriteItems answered `TransactionCanceledException` with the reason `ConditionalCheckFailed`. A Query or Scan returned no item, and so did a PartiQL `SELECT`. A PartiQL `UPDATE` or `DELETE` answered `ConditionalCheckFailedException`. BatchExecuteStatement gave such a statement the code `ConditionalCheckFailed`, and ExecuteTransaction cancelled with that reason. When the request also failed a later check, 1.2.0 answered that check. It answered `operator count: 304` for a filter, `302` for a key condition and `301` for a PartiQL statement. For an unused `#v` or `:u`, or an undefined `:q`, it named that reference. For `size(:b) < :l` it named `<` with `L`, and in PartiQL it answered the repeated first operand or the fault of the later call. `begins_with(size(:n), :v)` with an N `:n` and `begins_with(size(size(sk)), :b)` answered `Invalid KeyConditionExpression: expected ','`, and both now name `size`. The #2123 note gives the 1.2.0 answer to such a key condition. A `size()` call of an S, B, L, M or set `:value` is still evaluated.
+
+**Who is affected.** Clients and tests that send such a condition, filter, key condition or statement. No catalog migration or configuration change is required.
+
+### v1.3.0: Backup operations refuse a `BackupArn` or `TableName` of another JSON type first
+
+**What changed** (#1291, fixes #1263). A `BackupArn` on RestoreTableFromBackup, DescribeBackup and DeleteBackup, and a `TableName` on DescribeContinuousBackups and UpdateContinuousBackups, get `SerializationException` when the value is neither a JSON string nor null. The text is `Start of structure or map found where not expected: ` followed by the member's name, `BackupArn` or `TableName`. DynamoDB answers such a value with SerializationException too (measured on 21 November and 3 December 2026). This answer comes before every check of a member's value, on an UpdateContinuousBackups that enables point-in-time recovery too. On RestoreTableFromBackup, a `TargetTableName` of another JSON type is answered first. A null member is still an absent member.
+
+Before this change, the server read such a value as an absent member. A `BackupArn` got `1 validation error detected: Value null at 'backupArn' failed to satisfy constraint: Member must not be null`, and a `TableName` got `The parameter 'TableName' is required but was not present in the request`, unless another check of the request answered first.
+
+**Who is affected.** A client or a test that sends one of these members with another JSON type and matches the earlier error type or text. The HTTP status does not change. No catalog migration or configuration change is required. After a rollback, the server answers such a request as before.
+
+### v1.3.0: `UnrecognizedClientException` uses the `com.amazon.coral.service` namespace
+
+**What changed** (#1330, fixes #1303). The `__type` of `UnrecognizedClientException` is now `com.amazon.coral.service#UnrecognizedClientException`, as DynamoDB sends it for an access key that it does not know (measured 2026-11-21 and 2026-12-13). 1.2.0 sent `com.amazonaws.dynamodb.v20120810#UnrecognizedClientException`. The HTTP status and the message do not change.
+
+ExtendDB sends this error for an access key that it does not know, an inactive key and a temporary key with no session token. It also sends it for a session token that does not resolve, for a role session removed between authentication and authorization (#1524), and for an `X-Amz-Date` more than 15 minutes from the server clock. For the last of these, DynamoDB sends `com.amazon.coral.service#InvalidSignatureException`. Its message starts with `Signature expired:` for a date before the clock and with `Signature not yet current:` for a date after it (measured 2026-12-13). #805 tracks that difference.
+
+**Who is affected.** Clients that compare the whole `__type` string with the 1.2.0 value. The AWS SDKs remove the part up to `#`, so the error code that they report does not change. No catalog migration or configuration change is required.
+
+### v1.3.0: ListStreams answers its member checks as DynamoDB does
+
+**What changed** (#1333, #1334, #1335). `ListStreams` now lists the failed member constraints of one request together, `limit` first, under `2 validation errors detected`. DynamoDB Streams gives the same list for `Limit` below 1 beside an `ExclusiveStartStreamArn` of fewer than 37 characters (measured in us-east-1 on 2026-11-21) and beside one of more than 1024 characters, with the members sent in either order (measured on 2026-12-12). Both used to get the `limit` sentence alone when the gate passed the start ARN. When its table segment was outside the pattern, or U+0000 was in the table segment or the label, they got `Invalid StreamArn`. An `ExclusiveStartStreamArn` of fewer than 37 characters whose table segment is outside the pattern, or that holds U+0000 in the table segment or the label, used to get `Invalid StreamArn`. It now gets the length sentence, `Member must have length greater than or equal to 37`, like any other value of that length. An `ExclusiveStartStreamArn` of more than 1024 characters is now refused with `Member must have length less than or equal to 1024`, whatever its table segment or label. Before, a stream ARN with characters appended past 1024 returned a page of streams, and other values got `Invalid StreamArn`. A value of 37 to 1024 characters is answered as before. A caller without `dynamodb:ListStreams` permission still gets the validation answer before the permission decision for a start ARN of fewer than 37 or more than 1024 characters with a table segment outside the pattern, or U+0000 in the table segment or the label, now with the length sentence. Other values of that length reach the permission decision first, as before. No authorization decision changes.
+
+**Who is affected.** Clients that read the text of these refusals, clients that send a start ARN of more than 1024 characters and expect a page of streams, and callers without `ListStreams` permission that send such a start ARN, who now see the length sentence where they saw `Invalid StreamArn`. No catalog migration or configuration change is required.
+
+### v1.3.0: a request signed by a role session that is no longer stored is refused
+
+**What changed** (#1524). A request signed with a role session's credentials
+is refused when authorization finds the session no longer stored, which
+happens when the session is removed between authentication's read of the key
+and authorization's read of the session: by a DeleteRole on this server or on
+another that shares the catalog, or on MongoDB by the TTL index on a database
+clock ahead of the server's. A server that holds the session in its caches
+when another server deletes the role evaluates with the session's own cached
+data until those entries refresh (with the default cache settings, 30
+seconds under traffic and 60 at most), and then authentication refuses the
+key. The answer is
+`UnrecognizedClientException` with `The security token included in the
+request is invalid.`, the answer authentication gives once it no longer finds
+the key, and the answer Amazon DynamoDB gives for a session access key that
+does not resolve. 1.1.0 evaluated such a request with the role's policies and
+tags alone, without the session policy, the session tags and
+`aws:TokenIssueTime`, so it could allow a request the session policy denied.
+When the role was created again under its name, it evaluated the request with
+the new role's policies.
+
+**Who is affected.** Clients that keep using a role session's credentials
+after the session's role was deleted, or after MongoDB removed the session.
+Such a request that 1.1.0 allowed, or refused with `AccessDeniedException`,
+is now answered with `UnrecognizedClientException`. A request signed by a
+session that is still stored is answered as before. No catalog migration or
+configuration change is required.
+
+### v1.3.0: on Cassandra, a large item's write or delete runs as several batches
+
+**What changed** (fixes #1729). On Cassandra, a write's index rows, GSI queue rows, TTL rows and stream record went to the node in one logged batch. Cassandra refuses a batch that writes more than one partition key once its data passes `batch_size_fail_threshold` (50 KiB by default) with "Batch too large". A PutItem, UpdateItem or DeleteItem of a large item then answered 500 when two of the batch's rows on different partition keys carried the item: on a table with a stream and an index or TTL, with a GSI and an LSI, or with a GSI and TTL, from an item of about 25 KB (for example a GSI that projects the item and a stream). A table with only one of them, or with an LSI and TTL, was not affected. On a table without TTL a write left the item stored without its index rows and stream record, and a delete left the deleted item's index rows in place with no REMOVE record. On a table with TTL the write stored nothing and the delete left the item stored. A store-backed or in-catalog restore of such an item failed. These requests now succeed up to the 409,600-byte item limit, with the index rows and the stream record written. BatchWriteItem, PartiQL `INSERT`, `UPDATE` and `DELETE`, ImportTable, the TTL sweep and the GSI queue worker take the same paths.
+
+A request whose statements total at most 24,000 bytes (statement text plus bound values) sends the one batch it sent before. Past that, its statements run as several batches in a fixed order, one after another, and a request dropped part way, as when its client disconnects, still runs its remaining batches. That includes requests between 24,000 and 51,200 bytes, which Cassandra accepted as one batch before. Every copy of the item counts, so on a table with an index, a stream and TTL the split starts at an item of a few KB.
+
+- **A write without TTL** commits its base row first, then the index rows, the GSI queue rows and the stream record last.
+- **A write with TTL** keeps its claim on the item from the base row to its last batch, then releases it with a lightweight transaction, as a write within the budget does. Past the budget, a write whose new item has an expiry first records a TTL repair marker, and hands it to the TTL worker at the end. While the claim is held, another writer of the item and the TTL sweep wait. A claimed write past the budget costs one more round trip for each batch and three for the marker.
+- **A delete** first holds the item. Without TTL a lightweight transaction takes the item if it is still the one the delete read. The delete then removes the item with its index rows and GSI queue rows in one batch, writes the REMOVE record, and deletes the row, which ends the hold. The row's delete carries the write time of the hold, and the first batch and the record carry that time or, when later, the write time of the item's cells. The index tombstones carry the version the delete read. A later write of the item carries a later timestamp, so these steps leave the item; as within the budget, its index rows can fall under the delete's index tombstones when its host's clock trails the nodes'. With TTL the delete's claim is the hold, and the delete removes the item's cells as a claimed delete within the budget does: no lower than their write times and the time it pinned from its host's clock after the claim. It removes them with the index rows, GSI queue rows and TTL queue row in one batch, writes the REMOVE record, waits for the coordinator's clock to pass the cells' deletes (at most 1 s), and releases the claim. A claimed write carries its host's clock, so a later claimed write whose clock is at or below the time the delete removed the cells at is hidden by the delete, at every item size. A delete stopped before its first batch leaves the item stored with its index rows, and the hold until it expires. A delete stopped after its first batch leaves the item deleted and the hold until it expires, and the key then takes a write, or a TransactWriteItems Put, as an absent item's. While the item is held, a writer of the item waits, and a TransactWriteItems or TransactGetItems that includes it is canceled with a `TransactionConflict` reason.
+
+A writer that meets a claim or a hold on every attempt answers 400 `TransactionConflictException`. A failure between two batches answers with an error and leaves the earlier batches applied:
+
+- A write leaves the item stored with its later index rows, queue rows or stream record unwritten. Without TTL a failure after the base row's write left the same state before. On a TTL table the marker repairs the item's TTL queue row. A missing index row stays missing until the item's next write, and nothing writes a missing stream record.
+- A delete that fails before its first batch leaves the item stored with its index rows and its TTL queue row, and a retry deletes it. A delete that fails after it and before its REMOVE record leaves the item deleted with no REMOVE record, and nothing writes that record later. A delete that fails after the hold, or whose request is dropped after it, releases it. A hold whose answer was lost, a release that fails twice, or a process that stops while it holds an item, leaves the hold for up to 120 seconds, and a write of the item until then answers `TransactionConflictException`.
+
+TransactWriteItems and PartiQL `ExecuteTransaction` still send each member's index rows in one batch, with its stream record in that batch or, when the two together pass the budget, in a second batch (#1764), and the GSI backfill of UpdateTable still sends a page of index rows in one batch (#1765). They still answer "Batch too large" for large items. Raising `batch_size_fail_threshold` in `cassandra.yaml` lets those paths commit larger items; it does not change the split paths.
+
+**Who is affected.** Clients that store items larger than about 25 KB on Cassandra tables that combine a stream with an index or TTL, a GSI with an LSI, or a GSI with TTL, and operators who watch Cassandra's batch metrics: a request past the budget now sends several smaller batches in place of one. No catalog migration or configuration change is required.
+
+### v1.3.0: A whitespace-only expression is a syntax error
+
+**What changed** (#2103, fixes #1817). An expression member that holds only spaces, tabs, line feeds or carriage returns now answers `Invalid <Member>: Syntax error; token: "<EOF>", near: "<the whole input>"`, for example `near: " "` for an expression of one space. ExtendDB answered the parser's own text for a filter, key condition, condition or update expression. It served a `ProjectionExpression` of only spaces, tabs, line feeds or carriage returns and returned an empty item for each hit, and no item on TransactGetItems. PutItem, UpdateItem and DeleteItem carry the `1 validation error detected: ` prefix on the condition and update messages, as before.
+
+**Who is affected.** Clients that send an expression of only spaces, tabs, line feeds or carriage returns and read the error text or expect the request to succeed (a `ProjectionExpression` of that kind on Query, Scan, GetItem, BatchGetItem, TransactGetItems and SearchVectors). Such a `ProjectionExpression` now answers ahead of other faults in the same request, such as unused `ExpressionAttributeNames`, a wrong key, or on Query a wrong `Select`, in the order ExtendDB already uses for any other projection syntax error. On Scan, an invalid `Select` still answers first (#1391). On SearchVectors the refusal comes before the authorization decision, as for an empty `ProjectionExpression` or another projection syntax error, so a caller without permission gets `ValidationException` where it got `AccessDeniedException`. On the other operations the request is still answered after the authorization decision, so that caller gets `AccessDeniedException` as before. A caller without permission still gets `ValidationException` for a Query with an invalid `Select`, because ExtendDB answers that request before the authorization decision. The text is now the syntax error of the whitespace member in place of the `Select` text or the parser's text. No catalog migration or configuration change is required.
+
+### v1.3.0: `PutItem`, `UpdateItem` and `DeleteItem` list each member fault of a deep request
+
+**What changed** (refs #1858). DynamoDB reads a `PutItem`, `UpdateItem` or `DeleteItem` in an older form when the members that the operation reads hold 128 JSON levels or more. These members are the `Item` of a `PutItem`, the `Key` of an `UpdateItem` or `DeleteItem`, the `Value` of each `AttributeUpdates` entry of an `UpdateItem`, the `Value` and `AttributeValueList` of each `Expected` entry, and `ExpressionAttributeValues`. ExtendDB now checks such a request in the same way. The request gets one `ValidationException` that lists each member fault, in the order that DynamoDB gives for the operation, as `2 validation errors detected: A; B`. An enum fault names its member and the full value set, for example `Value 'BOGUS' at 'returnValues' failed to satisfy constraint: Member must satisfy enum value set: [ALL_NEW, UPDATED_OLD, ALL_OLD, NONE, UPDATED_NEW]`. The `ComparisonOperator` of each `Expected` entry and the `Action` of each `AttributeUpdates` entry are in the list too, at paths such as `expected.<entry>.member.comparisonOperator`. They come in the iteration order of a Java `HashMap` of the entries, not in the order of the request. A missing or null `Item` or `Key` is a fault in that list. So is a `TableName` that is missing, null or empty, or longer than 1024 code points. When no member fails, a `TableName` longer than 1024 UTF-16 code units gets that length fault alone. Otherwise ExtendDB checks the length and the pattern of a table name that is not a table ARN. It makes this check before any other check of the request. It counts the length in UTF-16 code units. Before this change ExtendDB answered the first fault, or the faults of its first check. It used the texts that it gives for a request that is not as deep. Such a request with a value of the wrong JSON type, at any depth of an operation member, gets `SerializationException`, as on DynamoDB. So does a `B` text or `BS` member without its full `=` padding, such as `YQ` or `YQ=`. ExtendDB skips an unknown type descriptor such as `X` and finds such a value before or after it. An `X` alone keeps the member faults. A null payload of a type descriptor is not such a value, nor is a null value of an `M`, `Item`, `Key` or `ExpressionAttributeValues`. The same holds for a null item of an `L` or `AttributeValueList` and a null entry of `Expected` or `AttributeUpdates`. These nulls keep the member faults, as on DynamoDB. A value of the wrong JSON type after such a null still gets `SerializationException`. A table ARN of another account that passes the table name rules still gets `AccessDeniedException`. ExtendDB makes none of these checks for a table ARN of another account. So such an ARN with 600 U+1F600 after `table/` gets `Table name of ARN must have length less than or equal to 255`, where DynamoDB lists the member faults or gives the 1024 length fault alone (#2444).
+
+**Who is affected.** Clients that send such a request with a member fault or a table name that fails the name rules. No catalog migration or configuration change is required.
+
+### v1.3.0: an Expected map over the item size limit is refused
+
+**What changed** (#1874). `PutItem`, `UpdateItem` and `DeleteItem` refuse an
+`Expected` map larger than 409,600 bytes, as Amazon DynamoDB does. The map is
+sized as an item is: the bytes of every attribute name, plus the size of every
+`Value` and `AttributeValueList` member. The answer is `ValidationException`
+with `Item size has exceeded the maximum allowed size`, and nothing is written.
+The refusal follows the table lookup and the key checks and comes before the
+condition is evaluated. A map of 409,600 bytes is evaluated. 1.1.0 evaluated a
+larger map and applied the write when the condition held. `ScanFilter` and
+`QueryFilter` keep no such limit.
+
+**Who is affected.** Clients that send an `Expected` map of more than 409,600
+bytes. A write that 1.1.0 applied, or answered with
+`ConditionalCheckFailedException`, is now refused. No catalog migration or
+configuration change is required.
+
+### v1.3.0: a Scan of a secondary index reports its units on the index under `ReturnConsumedCapacity` `INDEXES`
+
+**What changed** (fixes #1878). A Scan with an `IndexName` and `ReturnConsumedCapacity` `INDEXES` now reports `Table.CapacityUnits` 0 and puts the units under `GlobalSecondaryIndexes.<name>` or `LocalSecondaryIndexes.<name>`. `CapacityUnits` repeats them. Before, ExtendDB put all the units under `Table` and sent no index member. A Query of an index already answered this way. An ExecuteStatement `SELECT` that reads a whole secondary index runs as such a Scan and gets the same arms. The table reads that it adds for an attribute that a local secondary index does not project stay on the `Table` arm. Amazon DynamoDB puts the units on these arms (measured in us-east-1 on 2026-12-17). A Scan with `TOTAL` and a Scan of the table keep their answers. The number of units does not change, and it differs from the number DynamoDB reports (#2038, #1706). An LSI Scan that names an attribute the index does not project reads the index alone. DynamoDB also reads the table for it and puts those units on `Table` (#1812). All backends behave alike.
+
+**Who is affected.** Clients and billing tools that read `ConsumedCapacity.Table` from a Scan of an index with `INDEXES`. No catalog migration or configuration change is required.
+
+### v1.3.0: CreateTable refuses an empty VectorIndexes list and counts vector indexes in the budget of projected attributes
+
+**What changed** (fixes #1902). `CreateTable` refuses an empty `VectorIndexes` list with `ValidationException` and `One or more parameter values were invalid: List of VectorIndexes is empty`, where 1.2.0 created the table. The budget of 100 projected attributes across all indexes now counts each vector index that projects `INCLUDE` or `KEYS_ONLY`. Such an index adds the names of its `NonKeyAttributes`, its vector attribute and its `INLINE_FILTER` elements, each name once. A vector index that projects `ALL` adds nothing. `UpdateTable` counts them too, beside a GSI or vector index it creates. Over the budget, both operations answer `One or more parameter values were invalid: Number of projected attributes in all indexes exceeds limit of 100, number of projected attributes:<n>`, where 1.2.0 answered `... projected: <n>` or created the index. On a table with a global, local or vector index, an attribute definition that no key uses gets `One or more parameter values were invalid: Some AttributeDefinitions are not used. AttributeDefinitions: [<names>], keys used: [<names>]`. 1.2.0 answered `Number of attributes in KeySchema does not exactly match number of attributes defined in AttributeDefinitions: <table>`. `CreateTable` answers these checks, the stream rule, the vector index checks and the GSI count in the order of Amazon DynamoDB. Amazon DynamoDB gives these answers.
+
+**Who is affected.** A client or a test that creates a table with an empty `VectorIndexes` list. A `CreateTable` over 100 projected attributes once its vector indexes count is refused too. So is an index `Create` that takes a table with vector indexes over 100. Code that reads the texts above, or the answer to a request with two faults, sees the new answers. 1.2.0 already refused an unused attribute definition, so only its text changes. A table that 1.2.0 created keeps working. Its backup in a backup store restores, because a restore leaves the vector indexes out of the count. Without a backup store, `CreateBackup` refuses a table with a vector index, before and after this change. No catalog migration or configuration change is required.
+
+### v1.3.0: UpdateItem REMOVE paths name the item as it was before the update
+
+**What changed** (fixes #1908). The REMOVE paths of an `UpdateExpression` now name places in the item as it was before the update. `REMOVE l[0], l[1]` on a list of two elements leaves an empty list, where ExtendDB before this change left the second element. `REMOVE l[0], l[2]` on `[a, b, c, d]` leaves `[b, d]`, where it left `[b, c]`. A REMOVE of the index that a SET past the end of the list appended to removes nothing. An ADD or DELETE through an element that existed before the update acts on that element even when a REMOVE of a lower index runs in the same request: `REMOVE l[0] ADD l[1].n :v` adds to the element that was at index 1, where the ADD or DELETE acted on the element after it, or, when there was none, the ADD was refused and the DELETE changed nothing. A REMOVE, ADD or DELETE through an element that only a SET of the same request appended, at any depth below that element, as in `SET l[3] = :m ADD l[1].n :v`, `SET l[5] = :m REMOVE l[1].n` or `SET l[5] = :m REMOVE l[1].a.b` on a list of one, is now refused with `ValidationException`, where the request succeeded and stored the appended element. (An ADD more than one level below the appended element was already refused.) The stored item changes the same way in TransactWriteItems and in a PartiQL UPDATE. `UPDATED_OLD` and `UPDATED_NEW` answer the touched elements of one list as one list in index order, where they answered only the element of the clause written last.
+
+**Who is affected.** A client that removes several elements of one list in one update, or combines such a removal with SET, ADD or DELETE on the same list, gets a different stored item and different return values after the upgrade. A client that appends with SET and removes, adds or deletes through the appended element in the same request gets `ValidationException`. No catalog migration or configuration change is required.
+
+### v1.3.0: a transaction sent again under its ClientRequestToken in another form replays
+
+**What changed** (fixes #1916). TransactWriteItems and ExecuteTransaction compare a request sent again under a `ClientRequestToken` with the first request by what it writes. A retry that writes the same members in another form replays the first request, as DynamoDB does (measured 2026-12-17). Such a retry can have:
+
+- a number spelt `1.0` or `1e0` in place of `1`, or a binary value without its `=` padding
+- set members or update actions in another order
+- other spacing, keyword case or placeholders in an expression
+- the last terms of an `AND` or `OR` chain in parentheses, as in `a AND (b AND c)` for `a AND b AND c`, or parentheses around one term or around the whole condition
+- `ReturnValuesOnConditionCheckFailure` `NONE` in place of no setting
+- `ExpressionAttributeNames` or `ExpressionAttributeValues` on a member with no expression. Beside an expression, DynamoDB and ExtendDB refuse a name or a value that the expression does not use.
+
+An ExecuteTransaction statement compares as DynamoDB reads it. The `WHERE` counts without its key equality and as written, with each `AND` and `OR` chain nested from the left, and `NOT` and a comparison with `TRUE` or `FALSE` as written. An `UPDATE` counts as `attribute_exists` of the partition key `AND` that, and a `DELETE` or an `EXISTS` as that alone. So these retries replay:
+
+- `INSERT INTO t VALUE {'pk': 'k', 'a': 1}`, sent again as a `Put` of the item with `attribute_not_exists(pk)`
+- `UPDATE t SET c = 'z' WHERE pk = 'k' AND a = 'x' AND b = 'y' AND n = 5`, sent again as an `Update` with `attribute_exists(pk) AND ((a = :v AND b = :w) AND n = :o)`
+- `UPDATE ... WHERE pk = 'k' AND a IS NOT MISSING`, sent again as an `Update` with `attribute_exists(pk) AND NOT attribute_not_exists(a)`
+- `DELETE FROM t WHERE pk = 'k' AND a = 'x'`, sent again as a `Delete` with `a = :v`
+
+Before this change, each of these retries answered `IdempotentParameterMismatchException`. Other retries still answer `IdempotentParameterMismatchException`, as on DynamoDB. Examples are a retry with another value, and a retry with the terms of a condition in another order. Another example is a retry with the first terms of a chain in parentheses, as in `(a AND b) AND c`. A statement with `(a = 'x') = TRUE` sent again as a member with `a = :v` gets it too.
+
+Some ExecuteTransaction retries replayed before this change and now answer `IdempotentParameterMismatchException`, as on DynamoDB. Examples are a retry with the `WHERE` of a statement grouped another way, as in `a = 'x' AND (b = 'y' AND n = 5)` for `a = 'x' AND b = 'y' AND n = 5`, and a retry with `NOT zz IS NOT MISSING` written as `zz IS MISSING` (#2410). Another example is a retry with `(a = 'x') = TRUE` written as `a = 'x'`.
+
+**Who is affected.** A client or a test that expects `IdempotentParameterMismatchException` or a replay for one of these retries. During an upgrade or a downgrade, a token that the other version stored can answer `IdempotentParameterMismatchException` to an identical retry while the backend keeps the token. This applies to a request with any of these:
+
+- a `ConditionExpression` or an `UpdateExpression`
+- an `ExpressionAttributeNames` or `ExpressionAttributeValues` map
+- a number spelt other than as stored, or a `B` or `BS` value without its `=` padding
+- a set out of order, or `ReturnValuesOnConditionCheckFailure` `NONE`
+
+So it applies to every ExecuteTransaction write with an `INSERT`, `UPDATE` or `EXISTS` statement, or with a `DELETE` that has a condition beyond its key. PostgreSQL, SQLite and MongoDB keep a token for 10 minutes, and Cassandra keeps it with no expiry (#936). No catalog migration or configuration change is required.
+
+### v1.3.0: ExtendDB refuses a PartiQL BETWEEN with refused bounds before the table lookup
+
+**What changed** (#2332, refs #1920, fixes #2224). ExtendDB checks the bounds of each `BETWEEN` in the `WHERE` condition of a PartiQL statement before it looks up the table. It makes this check with the other checks of the statement. It refuses a `BETWEEN` whose two bounds are values of two types, or whose lower bound is above its upper bound, with the text DynamoDB gives. ExecuteStatement, BatchExecuteStatement and ExecuteTransaction make the check.
+
+Three answers change. On a table whose sort key `sk` is a number, `SELECT * FROM "t" WHERE pk = 'a' AND sk BETWEEN 9 AND 1` answered HTTP 200 with no items before this change, and now gets `ValidationException` with `The BETWEEN operator requires upper bound to be greater than or equal to lower bound; lower bound operand: AttributeValue: {N:9}, upper bound operand: AttributeValue: {N:1}`. A refused `BETWEEN` on a table that does not exist gets the bounds refusal instead of `ResourceNotFoundException`. A statement with more than one fault can get another one of its refusals. For example, `score BETWEEN 9 AND 1 AND a = a` now gets the bounds refusal. Before this change, ExtendDB named the repeated operand `a`.
+
+**Who is affected.** A client or a test that expects one of the earlier answers:
+
+- HTTP 200 for a `BETWEEN` on a sort key whose bounds are out of order.
+- `ResourceNotFoundException` for a refused `BETWEEN` on a table that does not exist.
+- The earlier refusal of a statement with more than one fault.
+
+No catalog migration or configuration change is required.
+
+### v1.3.0: a batch over its total count gets the fault of the request body first
+
+**What changed** (fixes #1924). ExtendDB answers a batch over its total count
+as Amazon DynamoDB does. Such a batch is a `BatchGetItem` of more than 100
+keys or a `BatchWriteItem` of more than 25 write requests, in all its tables.
+Each of its tables is under its own limit. ExtendDB checks the request body
+first.
+It answers `Too many items requested for the <operation> call` only when the
+body has none of these faults:
+
+- a value of another JSON type
+- an unknown `ReturnConsumedCapacity` or `ReturnItemCollectionMetrics`
+- a `ProjectionExpression` that does not parse, or that names a `#name` that
+  is not defined
+- an `ExpressionAttributeNames` entry that the expression does not use, or
+  that comes with no expression
+- expression and non-expression parameters in one request
+- a `BatchGetItem` key listed twice in one table
+- a `BatchGetItem` key value with two type descriptors
+- a number that cannot be read
+- an empty set
+- an attribute name over the size limit
+- a `B` value that Amazon DynamoDB does not read, such as `!`, `YR==` or
+  `!!!!`
+
+Amazon DynamoDB finds three faults while it counts the keys or write requests,
+in a table order of its own. They are a number that cannot be read, an empty
+set and a `BatchWriteItem` value with two type descriptors. It answers the
+count for such a fault past the limit in that order, and the fault's text
+otherwise (#2406). ExtendDB answers a number and an empty set with their own
+text wherever they sit in that order. Amazon DynamoDB reads some `B` values
+that ExtendDB refuses, such as `Y,Q=` or `_w==` (#1307, #2414). In a body with
+such a value, ExtendDB answers the count to a number anywhere and to an empty
+set after the value. 1.2.0 answered the count to both. Amazon DynamoDB answers
+either fault after the value (#2437). ExtendDB gives the count to two type
+descriptors in a `BatchWriteItem`, as 1.2.0 did.
+
+The count still comes ahead of a table that does not exist and a key that
+does not match the schema. It also comes ahead of a `BatchWriteItem` key listed
+twice. A `B` value that Amazon DynamoDB reads and ExtendDB refuses, such as
+`_w==` or `Y=Q=` (#1307, #2414), gets the count when it is the only fault.
+Amazon DynamoDB reads such a value when it ends in `=` and holds only bytes
+from `(` to DEL. The value must also decode once each byte outside the base64
+alphabet in its last group of four reads as `/`. A `B` value that leaves out
+its `=` padding, such as `YQ`, also gets the count when it is the only fault.
+
+Some faults make ExtendDB read the values of the body again, in request
+order. It answers the first fault of that second read, as Amazon DynamoDB
+does. These faults are a `B` value that ExtendDB refuses, a value of another
+JSON type and an unknown type descriptor. They are also two type descriptors,
+a value with no type descriptor and an `SS` member that is null. In the second
+read, a `B` value such as `YQ` gets `Base64 encoded length is expected a
+multiple of 4 bytes but found: 2`. A `B` value that Amazon DynamoDB reads
+passes, and any other refused `B` value gets its own text. A value of another
+JSON type gets its type fault. So `Y,Q=` and then `YQ` get the length text,
+and `_w==` and then `{"S": 1}` get the type fault. After `YQ`, an unknown enum
+value, an empty set, a `NULL` of false and a set member listed twice keep their
+own text. The server gives these answers before authorization, where it gave
+the count. 1.2.0 answered the count first.
+
+A dev-mode build of 1.2.0 answered the faults that its request deserializer
+and its `B` padding check find ahead of the count. So a dev-mode client that
+sent `YQ` over the total with no other fault got the base64 length text, and
+it now gets the count.
+
+**Who is affected.** Clients that send a batch over its total count with
+another fault in the body. They get the other fault instead of the count.
+Dev-mode clients that send a `B` value such as `YQ` over the total get the
+count instead of the base64 length text. No catalog migration or
+configuration change is required.
+
+### v1.3.0: A shard iterator is the stream ARN, `1` and a checked third segment, joined by `|`
+
+**What changed** (#1936). `GetShardIterator` and the `NextShardIterator` of `GetRecords` give a shard iterator in the form that DynamoDB gives: the stream ARN, `1`, and a third segment, joined by `|`. The third segment holds the shard, the position and the creation time with a checksum. `GetRecords` answers an edited iterator with `ValidationException` `Invalid ShardIterator`, as DynamoDB does (measured 2026-12-16). An earlier release gave one base64 string. `GetRecords` now answers such an iterator with `ExpiredIteratorException` `Shard iterator has expired`, the answer that DynamoDB gives to an iterator older than 15 minutes. A stream consumer then calls `GetShardIterator` again.
+
+**Who is affected.** A stream consumer that holds an iterator across the upgrade gets `ExpiredIteratorException` once. Renew it with `GetShardIterator`, `AFTER_SEQUENCE_NUMBER` and the sequence number of the last record that the consumer read. From that iterator, the consumer loses no record and reads none twice. After a rollback, or from a server of the earlier release during a rolling upgrade, `GetRecords` answers an iterator of this release with `ValidationException` `Invalid ShardIterator`. Restart each consumer that gets this error, with `GetShardIterator`, `AFTER_SEQUENCE_NUMBER` and the sequence number of the last record that it processed. A client that decoded an iterator to read the shard or the position must now decode the third segment only. That segment is base64 of fields joined by `|`, the shard first and the position third, followed by a 4-byte checksum. No catalog migration or configuration change is required, and the stored data does not change.
+
+### v1.3.0: SearchVectors returns the numbers of a projected vector in DynamoDB's text
+
+**What changed** (fixes #1937). A SearchVectors whose `ProjectionExpression` names the vector attribute returns each component as the shortest decimal that reads back as the stored 32-bit float. DynamoDB returns the same text (measured 2026-12-16). The text is plain with at least one fraction digit when the decimal exponent of those digits is between -6 and 12, for example `1.0`, `16777216.0` and `0.000001`. Otherwise it is scientific, with no `+` and no `.0`, for example `9.9e-7`, `1e13` and `3.4028235e38`. When two shortest decimals are equally near the stored value, the last digit is even: `2097152.25` reads back as `2097152.2`. A negative zero, which a component such as `-1e-46` narrows to, reads back as `-0.0`. Earlier releases returned an integral component with no fraction digit (`1`, `16777216`), returned every component in plain notation (`0.00000099`, `10000000000000`, `340282350000000000000000000000000000000`), and returned a negative zero as `0`.
+
+**Who is affected.** A client that compares the text of a projected vector's numbers. Each new text reads back as the 32-bit float that the index stores. GetItem, Query and Scan return the item's numbers as before. No catalog migration or configuration change is required.
+
+### v1.3.0: `UpdateTable` refuses three vector index changes that DynamoDB refuses
+
+**What changed** (fixes #1938). `UpdateTable` now refuses a `VectorIndexUpdates` element that carries neither `Create` nor `Delete`, with `ValidationException` and the text `One or more parameter values were invalid: One of VectorIndexUpdate.Create or VectorIndexUpdate.Delete must not be null`. Before this change ExtendDB ignored the element and answered the table description. A vector index `Create` whose `Projection` fails the rule that `CreateTable` applies, for example `KEYS_ONLY` with `NonKeyAttributes`, now gets the `ValidationException` that `CreateTable` gives, where ExtendDB created the index. A global secondary index `Create` or `Delete` beside a vector index `Create` or `Delete` now gets `LimitExceededException` with `Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table`, where ExtendDB applied both actions.
+
+ExtendDB checks these rules in DynamoDB's order. A switch to `PROVISIONED` beside a vector index `Create` or `Delete` gets `One or more parameter values were invalid: Tables with vector indexes must be in PAY_PER_REQUEST mode` before the table lookup, also on a table that does not exist. Then come the element rule, the attribute definition rules and the projection rule, element by element, before the stream rules. So an undefined `SearchSchema` attribute beside a billing mode fault or a global secondary index fault now gets that fault's text. A vector index `Create` or `Delete` beside a stream enable, or beside a stream disable on a table with a stream, now gets `One or more parameter values were invalid: You cannot create or delete index while changing stream status`. Before this change ExtendDB applied a `Create`, or the `Delete` of an existing index, together with the stream change. On a table without a stream, a stream disable beside a vector index `Create` still gets `Table has no stream to disable: TableName: <name>`, where DynamoDB answers the stream change text (#2384). The one online index limit comes after the stream rules and the table lookup. So two index actions on a table that does not exist get `ResourceNotFoundException` with ExtendDB's text `Requested resource not found`. For two vector index actions this is new: ExtendDB answered `LimitExceededException`. The limit does not count a request with a table `ProvisionedThroughput`. On a `PAY_PER_REQUEST` table such a request gets the text of the billing mode rules. On a `PROVISIONED` table a vector `Delete` gets `ResourceNotFoundException`, and a vector `Create` gets `Vector indexes are only supported for PAY_PER_REQUEST tables`.
+
+**Who is affected.** Clients that send such an `UpdateTable` request. No catalog migration or configuration change is required.
+
+### v1.3.0: SearchVectors computes each score in single precision
+
+**What changed** (fixes #1952). `SearchVectors` computed each `Score` in double precision from the stored 32-bit components. It now computes the score in 32-bit arithmetic, as Amazon DynamoDB does, and returns the 32-bit result. Most scores change in their last digits: for example, a cosine distance of `0.3999999904632572` is now `0.3999999761581421`. A Euclidean distance or dot product past the 32-bit range is now `3.4028234663852886e38` with its sign, as the service answers. A dot product whose 32-bit terms reach both infinities is now `-3.4028234663852886e38`. The PostgreSQL backend returned `1e308` above the range and `null` for a dot product below it. The SQLite backend returned the double-precision value. A cosine whose 32-bit squared norm is zero is now `1`, `0` or `2`, as the service answers. At 1 dimension a cosine is now `0` or `2`. Below 4 dimensions, a cosine whose 32-bit squared norm overflows next to a normal one is now `1`. On PostgreSQL, a cosine at 4 or more dimensions whose norms overflow changes from `1` to the true distance, for example `0` for `[1, 0, 0, 0]` against `[3e19, 0, 0, 0]`.
+
+On PostgreSQL, the score of each hit now comes from the stored vector and not from pgvector. A search reads the rows by a bound around pgvector's value and scores the rows that the bound cannot rule out. It keeps the best `TopK`, as on SQLite. So an answer no longer leaves out a row that scores better than a hit it returns.
+
+**Who is affected.** A client that compares `Score` values with values that an earlier release returned, or that stores them. Two hits whose scores differ by less than one unit in the last place of a 32-bit float can change order. On one host, with release builds, 128 dimensions and `TopK` 10, the median of 20 COSINE searches on PostgreSQL with 100,000 items was as follows. The host load was 24 to 33. A search took 70 to 100 milliseconds, against 52 to 87 before the change. A query scaled by 1e19 took 68 to 116 against 52 to 95. With a condition that 5 items match, it took 528 to 777 against 834 to 943 milliseconds. With 30,000 vectors of zeros among 50,000 items, it took 51 to 88 against 60 to 71 milliseconds. In medians of 12 searches at a host load of 9 to 13, a EUCLIDEAN search took 53 to 56 milliseconds against 48 to 66. A DOT_PRODUCT search took 54 against 47 to 49. In the same runs, a COSINE search of the 30,000 vectors of zeros took 44 to 53 milliseconds against 38 to 40. With 100,000 items of 3 dimensions, a COSINE search took 63 to 65 against 59. On SQLite with 10,000 items of 1,024 dimensions a COSINE search took 120 to 147 against 114 to 210 milliseconds. On a second host, 16 clients searched 100,000 COSINE rows on PostgreSQL. They got 45.1 and 53.0 searches per second, against 61.0 and 65.5 before the change.
+
+On PostgreSQL, some searches score every row of the partition. These are a EUCLIDEAN query whose norm is above about `4.6e18`, and a DOT_PRODUCT query above about `7.6e22`. They are also a COSINE query whose 32-bit squared norm is zero or, below 4 dimensions, overflows. Medians of 12 searches with 100,000 items at a host load of 9 to 13, against the times before the change, were as follows. The test query scaled by 1e19 took 300 to 301 milliseconds under EUCLIDEAN, against 47 to 49. Scaled by 1e23 under DOT_PRODUCT it took 215 to 217, against 46 to 53. Scaled by 1e-30 under COSINE it took 304 to 307, against 50 to 51. A COSINE overflow at 3 dimensions took 212 to 216, against 60 to 77. Where every row ties, as in the measured EUCLIDEAN and COSINE searches, the search reads every row twice. The bound also cannot rule out a row tied with the `TopK`-th score. So 21,800 copies of one vector among 23,415 rows took 122 to 133 milliseconds under COSINE and 122 to 128 under EUCLIDEAN. Before the change both took 27 to 28. Under DOT_PRODUCT, where the copies do not tie with the 10th hit, they took 30 to 34 against 24 to 27. With a condition that 100 of those rows match, each function took 147 to 156 against 109 to 128. Under EUCLIDEAN the vectors of zeros of a partition tie for an ordinary query. With 30,000 of them among 50,000 items, single searches took 270 to 333 milliseconds against 45 to 63. Those searches ran with and without a condition that 100 rows match. A DOT_PRODUCT query whose scores differ by less than about `1.7e-21` at 128 dimensions gets a bound that rules out no row. On that partition, single searches with the query scaled by 1e-30 took 325 to 367 milliseconds against 42 to 119, with and without the condition. A EUCLIDEAN query far from the data also gets a bound that rules out no row, because the bound grows with the distance. On a second host with 100,000 items, a query scaled by 1e3 took 91 to 93 milliseconds. Scaled by 1e4 it took 359 to 367, and by 1e16 436 to 465. Each took 18 to 23 before the change. A row whose stored norm is above about `1.1e15`, or for cosine below about `8.9e-16` and not all zeros, is always scored. No catalog migration or configuration change is required.
+
+### v1.3.0: UpdateTable lists a deleted GSI at DELETING in its answer
+
+**What changed** (refs #1962). An `UpdateTable` that deletes a global secondary index now answers with the index in `GlobalSecondaryIndexes` at `IndexStatus` `DELETING`, in the place the table listed it. The entry has only `IndexArn`, `IndexName`, `IndexSizeBytes`, `IndexStatus`, `ItemCount` and `ProvisionedThroughput`. Its `ProvisionedThroughput` has the index's `ReadCapacityUnits` and `WriteCapacityUnits`, with `NumberOfDecreasesToday` 0. DynamoDB answers the same way (measured 2026-12-18). Earlier releases left the index out of the answer, and left out `GlobalSecondaryIndexes` when the index was the table's only one. `DescribeTable` does not change: it no longer lists the index right after the request, where DynamoDB lists it `DELETING` until the index is gone.
+
+**Who is affected.** A client that reads the `UpdateTable` answer of an index delete, for example to check that the index is gone. A client that expects every listed index to carry `KeySchema` and `Projection`. No catalog migration and no configuration change is required.
+
+### v1.3.0: a write of an item outside a vector index's search schema reports no `VectorIndexes` charge
+
+**What changed** (fixes #1980). The change covers PutItem, UpdateItem, DeleteItem, and ExecuteStatement with an `INSERT`, `UPDATE` or `DELETE` statement. Under `ReturnConsumedCapacity` `INDEXES`, they now report `VectorWriteRequestBytes` for a vector index only when the item is in the index before or after the write. An item is in the index when it has the vector attribute and, if the index's `SearchSchema` has a HASH element, the HASH attribute. Before, ExtendDB also charged a write of an item that has the vector attribute and lacks the HASH attribute before and after the write. It charged at least 1,024 bytes when the write changed an attribute that the index projects. An overwrite with an identical item was not charged. The answer now has no `VectorIndexes` member, as Amazon DynamoDB answers for items written while the index exists (measured in us-east-1 on 2026-12-16 and 2026-12-17). ExtendDB checks that the attributes are present, not their values. An item stored before the index existed can have a malformed vector, or a HASH value of another type or an empty one. ExtendDB still charges a write to such an item, where DynamoDB reports no `VectorIndexes` (#2373). A write that removes the HASH attribute from an item in the index is now charged the size of the old item. Before, ExtendDB charged the size of the new item. A write that adds the HASH attribute is charged the size of the new item, as before. An `INLINE_FILTER` attribute is not needed for an item to be in the index. PostgreSQL and SQLite behave alike. MongoDB and Cassandra have no vector indexes.
+
+**Who is affected.** Clients and billing tools that read `VectorIndexes` from `ConsumedCapacity` on a table whose vector index has a `SearchSchema` HASH element. No catalog migration or configuration change is required.
+
+### v1.3.0: an item lists the members of a number set in numeric order
+
+**What changed** (fixes #1981). GetItem, Query, Scan, BatchGetItem, TransactGetItems and SearchVectors list the members of a number set (`NS`) in numeric order in the items they return. DynamoDB does the same (measured 2026-12-15 and 2026-12-16). The `Attributes` of PutItem, UpdateItem and DeleteItem, and the item of a failed condition of these writes and of TransactWriteItems, use the same order. For example, a set written as `["10", "9", "-1", "1e2"]` comes back as `["-1", "9", "10", "100"]`. Items that an earlier release stored come back in this order too. In 1.1.0, the members came back in the byte order of their texts, so `-0.5` came before `-1` and `100` came before `9`. PartiQL answers and stream records keep that order.
+
+**Who is affected.** A client or a test that reads the members of a number set from these operations in the order that 1.1.0 returned. A client that reads them as a set sees no change. The text that the backends store does not change, so a rolling upgrade and a downgrade need no extra step. No catalog migration or configuration change is required.
+
+### v1.3.0: A vector index that UpdateTable adds reports Backfilling false first
+
+**What changed** (fixes #1983 and #2375). On PostgreSQL and SQLite, a vector index that `UpdateTable` adds now has the two `CREATING` phases DynamoDB reports (measured 2026-12-16).
+
+- First, `DescribeTable` reports it with `Backfilling` false for `control_plane_delay_seconds` (default 0.25), like the `UpdateTable` answer. Earlier versions reported `Backfilling` true from the first `DescribeTable` on SQLite, and after about 40 to 70 ms on PostgreSQL (local measurements). `SearchVectors`, `Query` and `Scan` with this index name answer `ValidationException` "The table does not have the specified index: <name>" (measured 2026-08-20 for `Query` and `Scan`). Those two previously answered so only until the build task started. A `PutItem`, `UpdateItem` or `DeleteItem` with `ReturnConsumedCapacity` `INDEXES` has no `VectorIndexes` member for it (measured 2026-12-16 and 2026-12-17), where earlier versions charged it.
+- Then it reports `Backfilling` true until `ACTIVE`, for at least 1 s, no longer counted from the `UpdateTable`. `SearchVectors` now answers `ValidationException` "Cannot search backfilling vector index: <name>" here, where earlier versions kept the first answer. DynamoDB reported `Backfilling` false again for about 1 to 2 s before `ACTIVE` on 5 of 14 tables polled to the end (measured 2026-12-17). ExtendDB does not.
+
+`vector_allocation_phase_delay_ms` now lengthens the first phase only when it is longer than `control_plane_delay_seconds`.
+
+**Who is affected.** A client that reads `Backfilling` or the `VectorIndexes` member of `ConsumedCapacity`. A client that matches the message of a refused search, query or scan on an index that is not `ACTIVE`. A client that deletes an index right after adding it: for `control_plane_delay_seconds`, `UpdateTable` refuses that `Delete` with a `ResourceInUseException` saying "Index creation is in resource allocation phase". Earlier versions on SQLite accepted a `Delete` sent 0.01 s after the add. With a `control_plane_delay_seconds` of 0, the `UpdateTable` answer still reports `Backfilling` false. SQLite then reports `Backfilling` true from the first `DescribeTable`, as before. PostgreSQL reports false until its build task starts, under 80 ms after the request locally, and refuses a `Delete` meanwhile. A client reading a global secondary index right after a first-phase write. That write reaches it once the vector index is `ACTIVE`: 4.0 s later at a `control_plane_delay_seconds` of 3, measured locally. No catalog migration or configuration change is required.
+
+### v1.3.0: BatchWriteItem, TransactWriteItems and ExecuteTransaction report the `VectorIndexes` charge of their writes
+
+**What changed** (fixes #2007). Under `ReturnConsumedCapacity` `INDEXES`, the `ConsumedCapacity` entry of a BatchWriteItem, TransactWriteItems or ExecuteTransaction now has a `VectorIndexes` member when the request writes to a vector index. Each written item costs the `VectorWriteRequestBytes` that a PutItem, UpdateItem or DeleteItem of that item costs. The entry of each table gives the sum for each of its vector indexes. A ConditionCheck adds nothing. While a vector index that `UpdateTable` adds reports `Backfilling` false, a write charges that index nothing, as a PutItem does. Before, these entries had no `VectorIndexes` member. A BatchExecuteStatement entry still has none. Amazon DynamoDB answers the same way (measured in us-east-1 on 2026-12-17). PostgreSQL and SQLite behave alike. MongoDB and Cassandra have no vector indexes.
+
+**Who is affected.** Clients and billing tools that read `VectorIndexes` from the `ConsumedCapacity` of a BatchWriteItem, TransactWriteItems or ExecuteTransaction on a table with a vector index. No catalog migration or configuration change is required.
+
+### v1.3.0: UpdateTable keeps the highest warm throughput of a provisioned table after a capacity change
+
+**What changed** (#2010). An UpdateTable that sets `ProvisionedThroughput` now stores the table's `WarmThroughput`. Each side is the highest of four values: the stored value, the value the table reports, its units before the change and the new units. DynamoDB keeps the value the same way (measured 2026-12-16). Earlier releases reported the units of a table that never set `WarmThroughput`, so a decrease lowered the value. A switch from `PAY_PER_REQUEST` to `PROVISIONED` keeps 12000 read and 4000 write units, where earlier releases reported the new units. For `control_plane_delay_seconds` after the change, the UpdateTable answer and DescribeTable report the values from before it with `Status: ACTIVE`. UpdateTable checks a `WarmThroughput` request against those values. A capacity change sent while a `WarmThroughput` change reads `UPDATING` leaves that window unchanged.
+
+**Who is affected.** No catalog migration and no configuration change is required. The value goes into the stored `warm_throughput` record that a `WarmThroughput` request already writes. ExtendDB keeps no history of the units. The first capacity change after the upgrade starts from what the table reports and its units at that time. A table created at 5/7 with `WarmThroughput` 30/35 and raised to 40/10 before the upgrade reads 40/35 after a decrease to 4/6. A table lowered from 5/7 to 4/6 before the upgrade reads 4/6 after later decreases, where DynamoDB reads 5/7.
+
+A rollback to an earlier release keeps the stored values, and that release does not raise them when the units go up. The table then reports a warm throughput below its units. For example, a table created at 5/7 and lowered to 4/6 stores 5/7. After the rollback, a raise to 25/30 reports `WarmThroughput` 5/7 with units 25/30. An UpdateTable with `WarmThroughput` 25/30 raises the stored value to the units, and so does the first capacity change after the next upgrade. An earlier release reports the window of a capacity change, at most `control_plane_delay_seconds` long, with `Status: UPDATING`.
+
+### v1.3.0: UpdateTable refuses a TableClass after two class changes of a table in 30 days (catalog migration 15)
+
+**What changed** (fixes #2013). ExtendDB records the time of each change of a table's `TableClass`. After two changes in 30 days, UpdateTable refuses a `TableClass` that names `STANDARD` or `STANDARD_INFREQUENT_ACCESS` with no other member, the class in force included, with `LimitExceededException` and `Subscriber limit exceeded: Updates to TableClass are limited to 2 times in 30 day(s).`. The table keeps its class. A `TableClass` sent while a class change applies gets `ResourceInUseException` and `Attempt to change a resource which is still in use: Can't update table class when a table class update is in progress. Table: <name> TableClassUpdateInProgress: <class>`, where `<class>` is the class being applied, and the limit comes after this check. A `TableClass` equal to the class in force is not counted, and the class that CreateTable sets is not counted. Amazon DynamoDB gives these answers. ExtendDB stops counting a change 30 days after it, and a class change applies for `control_plane_delay_seconds`. Amazon DynamoDB refuses a class outside its set and a `TableClass` beside another member. ExtendDB serves them as 1.1.0 did and does not count them. Amazon DynamoDB also refuses a `TableClass` sent while a billing mode change applies. ExtendDB counts it and limits it as any other. 1.1.0 served each `TableClass` change. ExtendDB counts only the changes made after the upgrade.
+
+**Who is affected.** A client or a test that changes the class of one table more than two times in 30 days. Also a client or a test that sends a `TableClass` while a class change of the table applies. Catalog migration 15, `table_class_updates`, adds a nullable `table_class_updates` column to the `tables` catalog on SQLite, PostgreSQL and Cassandra, and the ledger records it as not applicable on MongoDB. Stop the servers, run `extenddb migrate --yes` with the new binary, then start the new servers. The migration is breaking: a server of an earlier release refuses the migrated catalog. No configuration change is required.
+
+### v1.3.0: BatchWriteItem lists each item collection once in ItemCollectionMetrics
+
+**What changed** (fixes #2025). With `ReturnItemCollectionMetrics` `SIZE`, BatchWriteItem lists each item collection that the batch writes once in the table's `ItemCollectionMetrics` list, however many Puts and Deletes of the batch reach it. DynamoDB does the same (measured 2026-12-17). Earlier releases added one entry for each write, so a batch with two writes into one item collection listed that collection twice. Each entry keeps `SizeEstimateRangeGB` `[0.0, 1.0]`.
+
+**Who is affected.** A client or a test that counts the entries of `ItemCollectionMetrics`, or that expects one entry for each write of a BatchWriteItem. No catalog migration or configuration change is required.
+
+### v1.3.0: A `TransactWriteItems` replay with `ReturnItemCollectionMetrics` `SIZE` lists the item collections
+
+**What changed** (#2026). A `TransactWriteItems` request sent again with the same `ClientRequestToken` and the same parameters is not applied a second time. With `ReturnItemCollectionMetrics` `SIZE`, the answer to that replay now has `ItemCollectionMetrics`, as on DynamoDB. It lists the item collections of the replay's write members. An earlier release answered the replay without the member. A request can have no member that writes to a table with a local secondary index. Its replay answers without the member, as before and as on DynamoDB.
+
+A table of the request can be deleted and created again under its name between the first send and the replay. The replay leaves out each table created after the first send. DynamoDB does the same when the table had no local secondary index at the first send. When the table had one and the new table has none, DynamoDB lists its item collections and the replay does not (#2405). A new table with a local secondary index again was not measured. On Cassandra, a token does not expire (#1759). A replay there more than about 10 minutes after the first send answers the listed item collections and writes nothing. DynamoDB applies the write again.
+
+**Who is affected.** A client that reads `ItemCollectionMetrics` from the answer to a retried `TransactWriteItems`. No catalog migration or configuration change is required.
+
+### v1.3.0: `DescribeStream` reports a stream shard's start as 100010000000000000000, below its records
+
+**What changed** (#2029). `DescribeStream` reports the `StartingSequenceNumber` `100010000000000000000` (10^20 + 10^16) for a shard whose stored start is zero, where an earlier release reported zero. On PostgreSQL, SQLite and MongoDB that is every shard. On Cassandra it is each shard of a table created with its stream. On Cassandra, `UpdateTable` starts a stream's shards one above the server's clock, in 23 digits, as before. On PostgreSQL, SQLite and MongoDB, `GetRecords` and `DescribeStream` report a record's number as 10^21 plus the stored number, in 22 digits, for example `1000000000000000000042`. The records that an earlier release stored get the same form. On Cassandra a record's number is its clock value, as before. `GetShardIterator` with `AT_SEQUENCE_NUMBER` or `AFTER_SEQUENCE_NUMBER` reads a number from 10^19 up to 10^21 from the shard's first record. The start minus 1, `100009999999999999999`, is in that range, so it reads from the first record, as it does on DynamoDB. It has 21 digits, the shortest `SequenceNumber` that `GetShardIterator` accepts. A number below 10^19 is one that an earlier release reported, and an iterator at it reads the same records as before the upgrade.
+
+**Who is affected.** A client that expects a shard to start at zero, or that compares a record's number with a number that an earlier release reported. The stored numbers do not change, so after a rollback the earlier release reads and writes the streams as before and reports the stored numbers. On PostgreSQL, SQLite and MongoDB, a client can send a number that this release reported to `GetShardIterator` on the earlier release. The iterator then reads no record of an open shard. On a closed shard, `AT_SEQUENCE_NUMBER` with such a number reads only the shard's last record, and `AFTER_SEQUENCE_NUMBER` reads none. A server of the earlier release gives the same answers during a rolling upgrade. An iterator that such a server issues for a number that this release reported holds that number as a stored position. The iterator then reads no record on an upgraded server either, and its `NextShardIterator` keeps that position. A consumer with such an iterator can call `GetShardIterator` again on an upgraded server. An iterator token from this release reads on the earlier release, because the token holds the stored number. A consumer that holds a number that this release reported can start from `TRIM_HORIZON` or `LATEST` instead. On Cassandra the record numbers are the same in both releases. No catalog migration or configuration change is required.
+
+### v1.3.0: `UpdateTable` answers an index `Create` of a taken name with DynamoDB's text
+
+**What changed** (fixes #2113). An `UpdateTable` whose global secondary index or vector index `Create` names an index that the table already has now gets `ValidationException` with the message `Attempting to create an index which already exists`, as Amazon DynamoDB answers. Before this change the message was `One or more parameter values were invalid: Index already exists: <name>`. The new message names no index. It is the same whichever ACTIVE index of the table holds the name: a global secondary index, a local secondary index or a vector index. When an index that is still CREATING holds the name, ExtendDB answers this `ValidationException` too, where DynamoDB answers `ResourceInUseException` (#2378). The error type and the HTTP status stay as they were, and the table does not change.
+
+**Who is affected.** A client or a test that matches the old message. No catalog migration or configuration change is required.
+
+### v1.3.0: An `ExecuteTransaction` member's refusal names its position
+
+**What changed** (fixes #2122 and #2001, measured 2026-12-18). In `ExecuteTransaction`, a refusal of a write member's SET values, WHERE condition or update expression starts with `Validation failed in TransactStatements[<i>]: `, where `<i>` is the member's position. It has no `Invalid ConditionExpression: ` or `Invalid UpdateExpression: ` label. DynamoDB answers the same. Before this change, ExtendDB gave these refusals the label of its `TransactWriteItems` step, or no prefix. These refusals change:
+
+- An arithmetic operand that is not a number, for example `SET n = n + [1]`. The text was `Incorrect operand type for operator or function; operator or function: +, operand type: L` and is now `Validation failed in TransactStatements[0]: Incorrect operand type for operator or function; operator or function: +, operand type: L`.
+- A `set_add` or `set_delete` parameter that is not a set.
+- A `list_append` operand that is not a list, for example `list_append(l, 1)`. The text started with `Invalid UpdateExpression: `.
+- A number as the first operand of `begins_with` in the WHERE of an `UPDATE`, for example `begins_with(1, s)`. The text started with `Invalid ConditionExpression: `.
+- A condition function as an operand of `<` in the WHERE of an `UPDATE`, a `DELETE` or an `EXISTS` member, for example `b < attribute_exists(a)`. The text started with `Invalid ConditionExpression: `.
+
+The order changes too. A refusal of a member's condition or update expression now comes ahead of the refusal of a later member's arithmetic operand. For example, `b < attribute_exists(a)` in one member comes ahead of `SET n = n + [1]` in the next one. Such a refusal also comes ahead of these answers for another member, before it or after it. Before this change, ExtendDB checked these expressions after it translated every member, so these answers came first:
+
+- A missing table cancelled the request with `TransactionCanceledException` and the reason `ResourceNotFound` for that member.
+- A key value of the wrong type cancelled the request with the reason `ValidationError`.
+- A value nested 32 levels deep in an `INSERT` cancelled the request with the reason `ValidationError`.
+- An item over 400 KB in an earlier member got `Item size has exceeded the maximum allowed size`.
+
+DynamoDB answers the member's refusal in each case. A refusal from the parse or the parameters of a later member still comes first, where DynamoDB answers the earlier member. Examples are an empty bag `<<>>` and an empty set parameter in the later member.
+
+`ExecuteStatement`, `BatchExecuteStatement` and `TransactWriteItems` keep their answers.
+
+**Who is affected.** A client or a test that matches the old `ExecuteTransaction` texts, or that expects one of the answers in the list above beside such a refusal. No catalog migration or configuration change is required.
+
+### v1.3.0: a key condition begins_with with a :value or a size() call first and a path or a :value second gets the DynamoDB operand checks
+
+**What changed** (#2123). In a Query `KeyConditionExpression`, `begins_with` can have a `:value`, or a `size()` call of a path or of a `:value`, as its first operand. When its second operand is a path or a `:value`, the Query now gets the `ValidationException` texts that DynamoDB gives for these operands. A `:value` of a type other than S or B gets `Invalid KeyConditionExpression: Incorrect operand type for operator or function; operator or function: begins_with, operand type: <type>`. A `size()` call of a path, or of an S, B, L, M or set `:value`, gets the same text with the type `N`. For `size()` of an N, BOOL or NULL `:value`, the text names `size` and the type of the value (#1209). An S or a B `:value` gets `Invalid condition in KeyConditionExpression: begins_with operator must have the key attribute as its first operand`. This refusal comes ahead of a `<>` or a `contains` clause. It also comes ahead of a nested path or a second condition on a key attribute after the `begins_with`. When the expression also has a `:value` or a `#name` that the request does not define, the request gets the refusal of that reference instead. A nested path before the `begins_with` gets the nested path refusal. DynamoDB answers the operand type text to two such requests: `begins_with(:n, sk) AND pk = :q` and `pk.x = :a AND begins_with(:n, sk)`, with `:n` a number and `:q` undefined. ExtendDB also refuses a later undefined `#name`, or a later clause such as `attribute_exists(pk)`, first, where DynamoDB answers the operand type text (#2458). ExtendDB 1.2.0 answered `Invalid KeyConditionExpression: expected attribute path` for a `:value` and `Invalid KeyConditionExpression: expected ','` for a `size()` call. Both versions refuse the request before they look up the table.
+
+**Who is affected.** Clients and tests that expect the 1.2.0 texts. No catalog migration or configuration change is required.
+
+### v1.3.0: A PartiQL `SELECT` read by key refuses `contains` with a key attribute second
+
+**What changed** (fixes #2127, measured 2026-12-18). In a PartiQL `SELECT` that reads by key, `contains(a, sk)` has another attribute first and a key attribute second. ExtendDB now reads it as it reads `a = sk`, and reads `contains(size(a), sk)` as it reads `size(a) = sk`. So ExtendDB refuses such a statement with `ValidationException` and the message `Filter Expression can only contain non-primary key attributes: Primary key attribute: <key>`, as DynamoDB does. Before this change, ExtendDB ran it as a scan and returned the matching items. For example, `SELECT * FROM "t" WHERE pk = 'p' AND contains(samesk, sk)` answered HTTP 200 with items, and now gets the refusal for `sk`. With a value or a key attribute first, `contains('x', sk)` and `contains(sk, samesk)` still run as a scan. A `SELECT` with no key condition keeps its answer, and so does the WHERE of an `UPDATE` or a `DELETE`.
+
+Inside an OR, the answer depends on the other conditions of the OR. ExtendDB and DynamoDB give these answers:
+
+- `pk = 'p' AND (a = b OR contains(samesk, sk))` gets the same refusal for `sk`.
+- `pk = 'p' AND (contains(samesk, sk) OR sk = 'r1')` and `pk = 'p' AND (a = b OR contains(size(a), sk))` get `ValidationException` with the message `Overlapping conditions with range keys are not supported in where clause`.
+- `pk = 'p' AND contains(samesk, sk) OR pk = 'q'` returns the items of partition `q` and a `NextToken`. The request with that `NextToken` gets the refusal for `sk`.
+
+For an `ExecuteStatement` request, ExtendDB authorizes such a statement as a read by key, as it authorizes `a = sk`. So `dynamodb:LeadingKeys` holds its partition key values, and `dynamodb:FullTableScan` is false. Before this change, ExtendDB authorized it as a scan, with `dynamodb:FullTableScan` true and no `dynamodb:LeadingKeys`. DynamoDB's IAM answer for such a statement is not measured. `ExecuteTransaction` and `BatchExecuteStatement` refuse such a `SELECT` before and after this change, because its WHERE does not hold the full primary key.
+
+**Who is affected.** A client or a test that expects items from such a statement, and a caller under a `dynamodb:LeadingKeys` or `dynamodb:FullTableScan` condition that sends one. No catalog migration or configuration change is required.
+
+### v1.3.0: A GSI created with its table is CREATING until the table is ACTIVE
+
+**What changed** (fixes #2129). On PostgreSQL and SQLite, a GSI that CreateTable creates with its table now has the status of the table. DynamoDB reports it so (measured 2026-12-18). The CreateTable answer reports each such GSI `CREATING` while the table is `CREATING`, and so does DescribeTable until the table and its GSIs turn `ACTIVE` together. Earlier versions reported the GSI `ACTIVE` while the table was `CREATING`. With a `control_plane_delay_seconds` of 0 the table is `ACTIVE` at once, and the answers report `ACTIVE` as before. The default is 0.25 seconds, so a deployment that does not set it sees the change. The GSIs of a restore target keep the status that earlier versions gave them.
+
+**Who is affected.** A client or tool that reads `IndexStatus` from these answers and expects `ACTIVE` while the table is `CREATING`. A client that waits for each GSI to report `ACTIVE` now waits until the table is `ACTIVE`, and its next request is then served. No catalog migration or configuration change is required.
+
+A multi-server PostgreSQL deployment during a rolling upgrade. A server of an earlier version activates a table without the GSIs that a server of this version created with it. Those GSIs then stay `CREATING` until the GSI build sweep of a server builds them, and the sweep runs every 60 seconds. Until then, ExtendDB refuses a Query or Scan on such a GSI as it does while UpdateTable builds a GSI. It refuses a DeleteTable of the table too. An older server refuses a DeleteTable of any table with a `CREATING` GSI. So it also refuses a DeleteTable of a `CREATING` table that a server of this version created. Until every server runs this version, an older server reports the GSIs of each table it creates `ACTIVE` while the table is `CREATING`.
+
+A downgrade to an earlier version, for each table that is still `CREATING` when the earlier version starts. On PostgreSQL, the earlier version activates the table and leaves its GSIs `CREATING` until the GSI build sweep, which runs every 60 seconds, builds them. Until then, a Query on such a GSI gets `Cannot read from backfilling global secondary index`, and the earlier version refuses a DeleteTable of the table. On SQLite, the earlier version rebuilds the GSIs of such a table when it starts, and reports them `ACTIVE` while the table is `CREATING`.
+
+### v1.3.0: A condition function as an argument of `contains` or `attribute_type` in PartiQL
+
+**What changed** (fixes #2131, measured 2026-12-18). In a PartiQL WHERE, `contains` takes a condition function other than `size` as either operand, and `attribute_type` takes one as its first operand. Examples are `contains(attribute_exists(a), 1)` and `attribute_type(attribute_exists(a), 'BOOL')`. The call is the BOOL that its condition gives. DynamoDB answers the same for each of the changes below:
+
+- `ExecuteStatement`, `BatchExecuteStatement` and `ExecuteTransaction` run such a statement. A write fails its condition or makes its change, and a `SELECT` returns the items whose condition holds. Before this change, each refused the statement with `The function is not allowed to be used this way in an expression; function: attribute_exists`.
+- `begins_with` refuses such a call as either operand, and `attribute_type` refuses one as its second operand. The text is `Incorrect operand type for operator or function; operator or function: begins_with, operand type: BOOL`, with the name of the function. Before this change, the text was the one above.
+
+The operand of `size` keeps the refusal `The function is not allowed to be used this way in an expression`, where DynamoDB names `size` and BOOL (#1434). A classic `ConditionExpression` keeps the refusal too, as on DynamoDB.
+
+**Who is affected.** A client or a test that expects the refusal of these statements. No catalog migration or configuration change is required.
+
+### v1.3.0: A refused condition in `BatchExecuteStatement` names no table
+
+**What changed** (fixes #2133, measured 2026-12-18). In `BatchExecuteStatement`, ExtendDB checks the WHERE condition and the update expression of an `UPDATE` or a `DELETE` statement when it translates the statement. Examples of a refusal are `begins_with(1, s)` and `b < attribute_exists(a)` in the WHERE, and `list_append(l, 1)` in the SET. DynamoDB answers the same for each of the changes below:
+
+- The statement's `Responses` entry has the `Error` and no `TableName`. Before this change, the entry had `"TableName"` too.
+- The statement counts as neither a read nor a write. A `SELECT` beside it runs. Before this change, the request failed with `Read and write requests together in the same batch is not supported.`
+- The statement is not in the check for two statements on one item. Another write of the same item runs. Before this change, the request failed with `Provided list of item keys contains duplicates`.
+- The refusal comes ahead of a key attribute update such as `SET pk = 'z'` and an index key value of the wrong type. It also comes ahead of a path into a key attribute such as `NOT pk.c = 1`. Before this change, each of those refusals came first, with `TableName`.
+
+The statement checks and the translation of the WHERE and the SET still come ahead of the refusal, where DynamoDB answers the refusal first (#2491). A missing table and a key value of the wrong type are two of them. `ExecuteStatement` and `ExecuteTransaction` keep their answers to these refusals.
+
+**Who is affected.** A client or a test that reads `TableName` from the entry of such a statement, or that expects one of the request failures above. No catalog migration or configuration change is required.
+
+### v1.3.0: PutItem, UpdateItem and DeleteItem check the numbers of an Expected value right before its depth
+
+**What changed** (#2135, #2177). `PutItem`, `UpdateItem` and `DeleteItem` check the numbers of a legacy `Expected` value right before its nesting depth. They check one value after another in list order, as Amazon DynamoDB does (measured 2026-12-18). ExtendDB 1.2.0 checked the numbers of every `Expected` value before the other checks of the `Expected` map and before the faults below. A number that does not parse now comes after these faults:
+
+- a value of 33 nested maps or lists ahead of it in the same `AttributeValueList`, which gets `1 validation error detected: Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit`
+- a field fault in any entry: `Exists` beside a `ComparisonOperator`, `Exists` false beside a `Value`, a `Value` beside an `AttributeValueList`, an `AttributeValueList` with no `ComparisonOperator`, or a `ComparisonOperator` with no value
+- an entry with neither a `Value` nor a `ComparisonOperator`
+- in an entry whose name sorts earlier: 33 levels, a wrong count of values, or a type the operator refuses
+- a `ConditionalOperator` beside one entry
+- `ExpressionAttributeValues` or `ExpressionAttributeNames` without an expression, and `ExpressionAttributeValues` over 2 MiB
+- on `UpdateItem`, a number that does not parse in `ExpressionAttributeValues`, and an `AttributeUpdates` `ADD` or `DELETE` of a type the action refuses
+- on `UpdateItem`, an `AttributeUpdates` `PUT` or `ADD` with no `Value`, and an unknown action
+
+A number inside a value of 33 levels still gets the number text. At 128 JSON levels or more, DynamoDB sends the nesting text instead (#1858). When two entries hold faults, DynamoDB answered either one from one request to the next. ExtendDB answers the entry that sorts first, except an unknown operator, which still follows other entries' numbers, as in 1.2.0. DynamoDB also put the entry with neither field ahead of a number. ExtendDB sends the `ConditionalOperator` text without the `1 validation error detected: ` prefix that DynamoDB sends (#1881). The `Exists` faults, the unknown operator and the entry with neither field get the texts of #1077. A `PUT` or `ADD` with no `Value` gets the text of #1899.
+
+**Who is affected.** Clients and tests that expect the number text for a request that also has one of these faults. No catalog migration or configuration change is required.
+
+### v1.3.0: Vector components above 3.4028235E38 refused on scoped writes and backfills
+
+**What changed** (#2205, #2206). `PutItem`, `TransactWriteItems` `Put`, and whole-attribute bare-placeholder `SET <vector attr> = :v` assignments in `UpdateItem` and `TransactWriteItems` `Update` now enforce DynamoDB's exact inclusive decimal bound `[-3.4028235E38, 3.4028235E38]` on vector components, refusing values such as `3.40282356E38` that round to `f32::MAX`. Other write paths (`BatchWriteItem`, PartiQL `INSERT`/`UPDATE`/`BatchExecuteStatement`/`ExecuteTransaction`, element-path updates, arithmetic, `list_append`, `if_not_exists`, and attribute copies) keep the finite-`f32` rule, matching DynamoDB.
+
+In classic `UpdateItem`, bare-placeholder `SET <vector attr> = :v` validation now runs ahead of index-key, key-path, 32-level nesting, and condition evaluation, so type, size, and range faults on the vector placeholder are reported ahead of `ConditionalCheckFailedException` and those later checks (matching DynamoDB). Vector index backfills also leave stored items whose components exceed `3.4028235E38` out of newly created indexes until a subsequent write indexes them.
+
+**Who is affected.** Clients sending vector components between `3.4028235E38` and `f32::MAX` via `PutItem`, `TransactWriteItems`, or whole-attribute `UpdateItem`; callers expecting `ConditionalCheckFailedException` or a later validation message ahead of an invalid bare-placeholder vector `SET` in `UpdateItem`; and tables backfilling a new vector index over previously stored items outside `[-3.4028235E38, 3.4028235E38]`. No catalog migration or configuration change is required.
+
+### v1.3.0: refusals order the names of a bucket that becomes a red-black tree as Amazon DynamoDB does
+
+**What changed** (fixes #2447). Some refusals list the members of a request map, or name one member, in the order of a Java `HashMap` of the map. When a name joins a bucket that holds eight names or more, Amazon DynamoDB doubles a table of fewer than 64 buckets. In a table of 64 buckets or more, it makes the bucket a red-black tree and lists the root of the tree first. A map of 25 members or more starts at 64 buckets. A smaller map starts with fewer buckets and can get to 64 by these doublings. So a map of 11 to 24 members can get a tree too. For example, the 11 names `acf`, `agj`, `akn`, `aor`, `asv`, `awz`, `bac`, `beg`, `bik`, `bmo` and `bqs` share one bucket. The ninth and tenth of them double a table of 16 buckets to 32 and then 64, and the eleventh makes the tree. ExtendDB now gives that order in these answers:
+
+- the echo of a statement list that `BatchExecuteStatement` or `ExecuteTransaction` refuses as too long
+- the first faulty value of `ExpressionAttributeValues`
+- the first faulty member of a PartiQL parameter map
+- the two lists of the `CreateTable` text `Some AttributeDefinitions are not used`
+
+ExtendDB checks the keys of both placeholder maps and the empty or null names in that order too, by its own choice. Their refusals can change in the same way. 1.2.0 listed the names of such a bucket in the order of the request. For example, an `UpdateItem` with 30 values, twelve of them empty and in one bucket of 64, now names `:arf`, as Amazon DynamoDB does. 1.2.0 named `:acw`, the first of the twelve in the request.
+
+**Who is affected.** A client or a test that reads one of these texts for such a map. The order changes only when a name joins a bucket that holds eight names or more while the table has 64 buckets or more. A map or list of 10 names or fewer never gets there. No catalog migration or configuration change is required.
+
+### v1.3.0: A delete of a key that holds no item costs 1 write unit
+
+**What changed** (fixes #2454 and #2488). Under `ReturnConsumedCapacity` `TOTAL` or `INDEXES`, a DeleteItem of a key that holds no item reports `CapacityUnits` 1, and `Table.CapacityUnits` 1 under `INDEXES`. Before, ExtendDB billed the size of the key, so a key of more than 1 KB cost 2 units or more. ExecuteStatement and BatchExecuteStatement `DELETE` statements run as a DeleteItem and change the same way. Amazon DynamoDB bills 1 unit for these deletes (measured in us-east-1 on 2026-12-18, with partition keys of 11 and 1,511 characters). ExtendDB still bills a delete of a stored item by the size of the item.
+
+For a DeleteItem, the `ConsumedWriteCapacityUnits` metric and the write throttle of the table now count the same units with or without `ReturnConsumedCapacity`. They count the size of the deleted item, or 1 unit for a key that holds no item. Before, a DeleteItem without `ReturnConsumedCapacity`, a stream or `ReturnValues` `ALL_OLD` counted the size of the key there, for a stored item too. Without `ReturnConsumedCapacity`, the Amazon DynamoDB metric counts 1 unit for each delete of a key of 1,511 characters that holds no item. It counts 3 units for each delete of an item of 3,000 bytes (measured in us-east-1 on 2026-12-18). ExecuteStatement and BatchExecuteStatement record no `ConsumedWriteCapacityUnits` and take no units from the write throttle, as before. All backends behave alike.
+
+**Who is affected.** Clients and billing tools that read `ConsumedCapacity` from deletes of keys over 1 KB that hold no item. Operators who read the `ConsumedWriteCapacityUnits` metric of deletes, or whose provisioned tables throttle deletes. No catalog migration or configuration change is required.
+
+### v1.3.0: MongoDB lists ProvisionedThroughput on each GSI in the CreateTable answer
+
+**What changed** (fixes #2463). On MongoDB, the `CreateTable` answer of an on-demand table now lists `ProvisionedThroughput` on each global secondary index, with `ReadCapacityUnits` 0, `WriteCapacityUnits` 0 and `NumberOfDecreasesToday` 0. Amazon DynamoDB answers the same way (measured 2026-12-18), and so do `DescribeTable` on MongoDB and the `CreateTable` answers of the other backends. Earlier releases left the member off each such index in the MongoDB `CreateTable` answer.
+
+**Who is affected.** A client on MongoDB that reads the `ProvisionedThroughput` of a GSI in the `CreateTable` answer of an on-demand table. No catalog migration and no configuration change is required.
+
+### v1.3.0: UpdateTable that lowers a raised table keeps its LastIncreaseDateTime
+
+**What changed** (fixes #2473). After an `UpdateTable` raises the units of a `PROVISIONED` table, an `UpdateTable` that lowers a unit and raises none now keeps `ProvisionedThroughput.LastIncreaseDateTime`. Its answer and each later `DescribeTable` report the instant that `DescribeTable` reported before the request. Amazon DynamoDB keeps the instant the same way (measured 2026-12-18). Earlier releases left the member out of these answers until the next raise, on every backend.
+
+**Who is affected.** A client that reads `LastIncreaseDateTime` after it lowers the units of a table that it raised before. No catalog migration and no configuration change is required.
+
+### v1.3.0: `BatchWriteItem` with `ReturnItemCollectionMetrics: SIZE` always returns `ItemCollectionMetrics`
+
+**What changed** (#536). A `BatchWriteItem` that asks for
+`ReturnItemCollectionMetrics: SIZE` returns `"ItemCollectionMetrics": {}` when
+no written item belongs to an item collection, as Amazon DynamoDB does. 1.1.0
+left the member out of that response. Without `SIZE`, the member is still
+absent.
+
+**Who is affected.** Clients that check whether a `BatchWriteItem` response
+has `ItemCollectionMetrics`. No catalog migration or configuration change is
+required.
+
+### v1.3.0: CreateTable and an UpdateTable index `Create` check the key schema against `AttributeDefinitions`
+
+**What changed** (#595, fixes #554 and #555). CreateTable and an UpdateTable GSI `Create` now answer `ValidationException` with DynamoDB's texts for these requests:
+
+- A name defined twice in `AttributeDefinitions` gets `Attribute Name is duplicated: <name>`, beside a table key schema that does not repeat a name. 1.2.0 accepted it, or answered another check.
+- A key schema with more keys than there are definitions gets `Invalid KeySchema: Some index key attribute have no definition`. 1.2.0 gave this answer already for an UpdateTable GSI `Create`, and for a CreateTable key schema that names one attribute in two elements. For a CreateTable key schema that names each attribute once, it answered another text.
+- A table key schema or an UpdateTable GSI `Create` whose HASH and RANGE elements name one attribute, in either order, gets `Both the Hash Key and the Range Key element in the KeySchema have the same name`. For the table key schema, 1.2.0 answered another text. For the GSI `Create`, it created the index.
+- A key with no definition gets a list of every key of the key schema and every definition, in DynamoDB's order. For CreateTable, 1.2.0 named only the first key with no definition and listed the definitions in request order. For an UpdateTable GSI `Create`, it listed every key and every definition in request order.
+
+These answers are for the default configuration, with `allow_multipart_table_keys` off. The multi-part table key preview changes two of them. With it on, the HASH and RANGE sentence does not apply to a table key schema whose two elements name one attribute. With fewer definitions than keys, CreateTable refuses such a schema with `Invalid KeySchema: Some index key attribute have no definition`, where 1.2.0 accepted it.
+
+A request with more than one fault can get another error than from 1.2.0, in the order DynamoDB reports the faults. ImportTable checks its `TableCreationParameters` with the checks of CreateTable, so it gets the same answers. DynamoDB's answers to these ImportTable requests are not measured.
+
+**Who is affected.** A client that sends one of these requests gets the new answer after the upgrade. A table that 1.2.0 or an earlier release created with a name defined twice, or with more index keys than definitions, keeps working. RestoreTableFromBackup restores the backups of such a table. No catalog migration or configuration change is required.
+
 ### v1.2.0: the key store refuses a slot count that does not fit
 
 **What changed.** Issue #1004. `serve` sizes its key store from `[auth.cache] max_entries`. On earlier releases a value too large for the store stopped `serve` at startup with a panic (`capacity overflow` or a layout error, exit status 101) or an allocator abort, in release and debug builds. Which of these happened depended on the value. `serve` now refuses to start, with a message that names `[auth.cache] max_entries`: from about 2^57, because the store does not fit in the address space, and below that when the machine cannot allocate the store in locked or in ordinary memory. `require_locked_memory` does not change these two refusals. `extenddb encryption-key reset` that stops after deleting access keys or sessions now lists, in its refusal, the IDs it deleted and the IDs whose delete it sent in the table where it stopped, which may still exist.
