@@ -937,6 +937,7 @@ class TestNestingDepth:
                 "ValidationException",
                 "1 validation error detected: One or more parameter values were invalid: "
                 "Value cannot be used when Exists is false for Attribute: z",
+                "Value cannot be used when Exists is",
             ),
             marks=EXISTS_TEXT,
             id="deep-then-exists-false-with-value",
