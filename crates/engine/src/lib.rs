@@ -75,6 +75,8 @@ mod item_authorizer;
 mod legacy_filter;
 mod list_tables;
 mod nested_enums;
+mod older_form;
+pub use older_form::check_older_form_members;
 #[cfg(feature = "partiql")]
 mod partiql;
 mod per_table_capacity;
@@ -102,6 +104,8 @@ mod scan;
 mod search_vectors;
 mod search_vectors_extended;
 mod search_vectors_params;
+#[cfg(test)]
+mod service_error_log_tests;
 mod start_key;
 pub mod stream_capture;
 mod streams;
@@ -110,6 +114,8 @@ mod streams_sequence_number;
 mod table_lifecycle;
 mod table_limits;
 mod tagging;
+#[cfg(test)]
+mod test_tracing;
 mod transact_get_items;
 mod transact_write_helpers;
 mod transact_write_items;
@@ -149,6 +155,7 @@ pub use streams::{ShardIterator, decode_shard_iterator, encode_shard_iterator};
 pub use streams::{
     handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,
 };
+pub use streams::{list_streams_member_error, list_streams_start_arn_in_bounds};
 pub use tagging::{handle_list_tags_of_resource, handle_tag_resource, handle_untag_resource};
 pub use transact_get_items::handle_transact_get_items;
 pub use transact_write_items::handle_transact_write_items;
@@ -301,7 +308,13 @@ pub(crate) fn serialize_output(
 ///
 /// Use this for storage calls that don't go through `storage_err_to_dynamo`
 /// (e.g., tagging, metadata operations that return `StorageError` directly).
+/// A [`StorageError::Service`] error is the backend's own classification of
+/// the failure and reaches the client through
+/// [`create_table::service_err_to_dynamo`], without the fault log line.
 pub(crate) fn sanitize_storage_error(e: extenddb_storage::error::StorageError) -> DynamoDbError {
+    if let extenddb_storage::error::StorageError::Service(e) = e {
+        return create_table::service_err_to_dynamo(e);
+    }
     tracing::error!(internal_error = %e, "storage internal error");
     DynamoDbError::InternalServerError("Internal server error".to_owned())
 }
@@ -400,6 +413,14 @@ pub(crate) const RETURN_VALUES_BARE_CLAUSE: &str = "Failed to satisfy constraint
 pub(crate) const RETURN_VALUES_MEMBERS: &[&str] =
     &["NONE", "ALL_OLD", "ALL_NEW", "UPDATED_OLD", "UPDATED_NEW"];
 
+/// The full `ReturnValues` enum set, in the order the service lists it in a
+/// fault that names the member.
+pub(crate) const RETURN_VALUES_LISTED: &[&str] =
+    &["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"];
+
+/// The values of `ReturnItemCollectionMetrics`, as the service lists them.
+pub(crate) const COLLECTION_METRICS_VALUES: &[&str] = &["SIZE", "NONE"];
+
 /// Pre-validate enum fields in a JSON body and return a combined error if
 /// multiple are invalid, in the order listed. Whether an operation aggregates
 /// its enum violations or stops at the first is per operation on the service
@@ -459,13 +480,11 @@ pub(crate) fn enum_constraint(valid: &[&str]) -> String {
 pub(crate) fn validate_put_delete_return_values(
     body: &serde_json::Value,
 ) -> Result<(), DynamoDbError> {
-    // Full ReturnValues enum set, in the order real DynamoDB reports it.
-    const ALL: &[&str] = &["ALL_NEW", "UPDATED_OLD", "ALL_OLD", "NONE", "UPDATED_NEW"];
     if let Some(rv) = body.get("ReturnValues").and_then(serde_json::Value::as_str) {
         if rv == "NONE" || rv == "ALL_OLD" {
             return Ok(());
         }
-        if ALL.contains(&rv) {
+        if RETURN_VALUES_LISTED.contains(&rv) {
             return Err(DynamoDbError::ValidationException(
                 "ReturnValues can only be ALL_OLD or NONE".to_owned(),
             ));
@@ -473,7 +492,7 @@ pub(crate) fn validate_put_delete_return_values(
         return Err(DynamoDbError::ValidationException(format!(
             "1 validation error detected: Value '{rv}' at 'returnValues' failed to satisfy \
              constraint: Member must satisfy enum value set: [{}]",
-            ALL.join(", ")
+            RETURN_VALUES_LISTED.join(", ")
         )));
     }
     Ok(())
@@ -496,6 +515,13 @@ pub struct DispatchMetrics {
     /// GSI/LSI name when the operation targets a secondary index.
     /// Used to attribute metrics to the specific index.
     pub index_name: Option<String>,
+    /// The throttle events of each table, by its catalog name, of a batch
+    /// that answered 200 with entries a backend throttled: one per throttled
+    /// request of a `BatchWriteItem`, and for a `BatchGetItem` one per started
+    /// 16 throttled keys of the table (`batch_get_item`'s
+    /// `read_throttle_events`). The server records each count as read or
+    /// write throttle events: its own bucket never saw them.
+    pub throttled_tables: std::collections::BTreeMap<String, u32>,
 }
 
 /// Result of an engine dispatch: the JSON response body plus sideband metrics.
@@ -647,6 +673,31 @@ pub async fn dispatch(
     ctx: &OperationContext,
     server_addr: &str,
 ) -> Result<DispatchResult, DynamoDbError> {
+    dispatch_with_throttle_events(
+        operation,
+        body,
+        ctx,
+        server_addr,
+        &mut std::collections::BTreeMap::new(),
+    )
+    .await
+}
+
+/// [`dispatch`], keeping the throttle events of a `BatchGetItem` or
+/// `BatchWriteItem` whose every entry a backend throttled in
+/// `throttled_tables`. Such a batch answers the throttle error alone; its
+/// events are those `DispatchMetrics::throttled_tables` carries on a 200.
+///
+/// # Errors
+///
+/// The error of the operation's handler.
+pub async fn dispatch_with_throttle_events(
+    operation: &str,
+    body: serde_json::Value,
+    ctx: &OperationContext,
+    server_addr: &str,
+    throttled_tables: &mut std::collections::BTreeMap<String, u32>,
+) -> Result<DispatchResult, DynamoDbError> {
     match operation {
         "CreateTable" => handle_create_table(body, ctx)
             .await
@@ -674,8 +725,8 @@ pub async fn dispatch(
         "Query" => handle_query(body, ctx).await,
         "Scan" => handle_scan(body, ctx).await,
         "SearchVectors" => handle_search_vectors(body, ctx).await,
-        "BatchGetItem" => handle_batch_get_item(body, ctx).await,
-        "BatchWriteItem" => handle_batch_write_item(body, ctx).await,
+        "BatchGetItem" => batch_get_item::batch_get_item(body, ctx, throttled_tables).await,
+        "BatchWriteItem" => batch_write_item::batch_write_item(body, ctx, throttled_tables).await,
         "TransactGetItems" => handle_transact_get_items(body, ctx).await,
         "TransactWriteItems" => handle_transact_write_items(body, ctx).await,
         "DescribeTimeToLive" => handle_describe_time_to_live(body, ctx)
@@ -794,3 +845,27 @@ mod backup_feature_off_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod backup_runtime_traits_tests;
+
+#[cfg(test)]
+mod sanitize_storage_error_tests {
+    use super::sanitize_storage_error;
+    use extenddb_core::error::DynamoDbError;
+    use extenddb_storage::error::StorageError;
+
+    // Control: every other variant is still redacted behind the fixed string.
+    #[test]
+    fn other_variants_are_redacted() {
+        for e in [
+            StorageError::Internal("driver text".to_owned()),
+            StorageError::Connection("host unreachable".to_owned()),
+            StorageError::Transient("pool timeout".to_owned()),
+        ] {
+            match sanitize_storage_error(e) {
+                DynamoDbError::InternalServerError(msg) => {
+                    assert_eq!(msg, "Internal server error");
+                }
+                other => panic!("expected InternalServerError, got {other:?}"),
+            }
+        }
+    }
+}

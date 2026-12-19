@@ -4,7 +4,7 @@
 //! `BatchWriteItem` operation handler.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -137,6 +137,18 @@ pub async fn handle_batch_write_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    batch_write_item(body, ctx, &mut BTreeMap::new()).await
+}
+
+/// [`handle_batch_write_item`], adding the throttled requests of each table,
+/// by catalog name, to `throttled_tables`. A 200 moves them to
+/// `DispatchMetrics::throttled_tables`; a batch whose every request was
+/// throttled answers the throttle error and leaves them there.
+pub(crate) async fn batch_write_item(
+    body: Value,
+    ctx: &OperationContext,
+    throttled_tables: &mut BTreeMap<String, u32>,
+) -> Result<DispatchResult, DynamoDbError> {
     let started = web_time::Instant::now();
     let input = check_request(Cow::Owned(body), &ctx.limits)?;
 
@@ -178,6 +190,7 @@ pub async fn handle_batch_write_item(
             &tables,
             lookups,
             &allocating,
+            throttled_tables,
         ),
     )
     .await
@@ -227,7 +240,9 @@ fn written_values(request_items: &Value) -> impl Iterator<Item = &Value> {
 /// earlier requests were applied.
 ///
 /// `allocating` names, per table, the vector indexes that allocate resources,
-/// which a write charges nothing.
+/// which a write charges nothing. `throttled_tables` gets the count of the
+/// throttled requests of each table.
+#[allow(clippy::too_many_arguments)]
 async fn write_batch(
     data: &dyn DataEngine,
     limits: &LimitsConfig,
@@ -236,6 +251,7 @@ async fn write_batch(
     tables: &[(&str, &[WriteRequest])],
     lookups: Vec<Result<TableKeyInfo, StorageError>>,
     allocating: &HashMap<&str, Vec<String>>,
+    throttled_tables: &mut BTreeMap<String, u32>,
 ) -> Result<DispatchResult, DynamoDbError> {
     let key_infos = check_batch(tables, lookups, limits)?;
 
@@ -268,7 +284,12 @@ async fn write_batch(
     // item answered 200 with that request in UnprocessedItems and the other
     // request applied, whichever came first. So every request is tried, and
     // the answer to one contended request does not depend on where it sat in
-    // the batch.
+    // the batch. A request the backend throttled is deferred the same way and
+    // echoed as sent (measured for PutRequest on an on-demand table,
+    // 2026-10-20: 18 of 80 batches returned 200 with 6 to 24 of 25 entries
+    // unprocessed; DeleteRequest documented, not measured). The service's
+    // lists came back in neither request nor sorted order; this server keeps
+    // request order.
     //
     // A batch of which no request applied is an error. The same measurement
     // answered 500 InternalServerError for batches whose requests were all on
@@ -279,8 +300,15 @@ async fn write_batch(
     // budget first, so a batch of 25 contended requests can spend 25 budgets
     // before it answers. On MongoDB the requests also share one contention
     // deadline, measured from the start of the batch (the request clock scope
-    // `handle_batch_write_item` opens), and no transaction retry starts once
-    // it has passed.
+    // `batch_write_item` opens), and no transaction retry starts once
+    // it has passed. When every request of the batch was throttled, the
+    // batch answers the first throttle error instead, with its
+    // ThrottlingReasons: the API reference documents
+    // ProvisionedThroughputExceededException or ThrottlingException for a
+    // batch that cannot process any item because of throttling (measured
+    // 2026-11-24, 3 of 3 all-throttled batches answered 400). A batch with
+    // nothing applied in which a request was deferred for another reason
+    // answers 503.
     //
     // The request faults the same page lists reject the whole batch before
     // anything is written. `check_batch` finds a missing table, a key that
@@ -301,6 +329,8 @@ async fn write_batch(
     // The error of the last request that was not applied, for the warning
     // logged once per batch below.
     let mut last_error = String::new();
+    // The first throttle error; `throttled_tables` counts the throttled requests.
+    let mut first_throttle: Option<DynamoDbError> = None;
 
     'tables: for (table_index, ((table_name, reqs), key_info)) in
         tables.iter().zip(&key_infos).enumerate()
@@ -380,6 +410,16 @@ async fn write_batch(
                         }
                         break 'tables;
                     }
+                    // `is_deferrable` takes a `Service` error only when it is
+                    // a throttle.
+                    if let StorageError::Service(e) = e {
+                        if first_throttle.is_none() {
+                            first_throttle = Some(e);
+                        }
+                        *throttled_tables
+                            .entry(key_info.table_name.clone())
+                            .or_default() += 1;
+                    }
                     unprocessed
                         .entry(table_name.to_owned())
                         .or_default()
@@ -429,7 +469,10 @@ async fn write_batch(
 
     if !unprocessed.is_empty() {
         let not_applied: usize = unprocessed.values().map(Vec::len).sum();
-        let outcome = if applied == 0 {
+        let all_throttled = throttled_tables.values().sum::<u32>() as usize == not_applied;
+        let outcome = if applied == 0 && all_throttled {
+            "every request was throttled and the batch answers the first throttle error"
+        } else if applied == 0 {
             "no request applied and the batch answers 503"
         } else {
             "they are returned in UnprocessedItems"
@@ -441,6 +484,11 @@ async fn write_batch(
             "BatchWriteItem: {not_applied} request(s) of the batch not applied; {outcome}"
         );
         if applied == 0 {
+            if let Some(e) = first_throttle
+                && all_throttled
+            {
+                return Err(e);
+            }
             return Err(DynamoDbError::ServiceUnavailable(
                 "Service is temporarily unavailable".to_owned(),
             ));
@@ -495,6 +543,7 @@ async fn write_batch(
         body,
         metrics: DispatchMetrics {
             write_capacity_units: wcu,
+            throttled_tables: std::mem::take(throttled_tables),
             ..Default::default()
         },
     })
@@ -514,6 +563,11 @@ async fn write_batch(
 /// not cleared by replaying the request, and a client's UnprocessedItems loop
 /// would spin on it. An internal error keeps answering HTTP 500, which is
 /// what it answered before this handler deferred anything.
+///
+/// A `Service` error that carries a throttle error (`is_throttle`) is
+/// deferred as well: the backend throttled the request, which is the first
+/// cause of UnprocessedItems the documentation lists. Every other `Service`
+/// error fails the batch with that error.
 ///
 /// The handler assumes that a deferred request was not applied. The client
 /// replays it, and the replay of a request that had committed would apply it
@@ -538,7 +592,7 @@ fn is_deferrable(e: &StorageError) -> bool {
         StorageError::TransactionConflict(_)
             | StorageError::Transient(_)
             | StorageError::Connection(_)
-    )
+    ) || matches!(e, StorageError::Service(e) if e.is_throttle())
 }
 
 /// The requests from `tables[table_index][request_index]` on, in batch order:

@@ -288,7 +288,8 @@ fn empty_names(body: &Value) -> impl Iterator<Item = (&String, &Value)> {
 /// The empty name refusal, naming one placeholder: the first empty or null
 /// name in the order the service walks the map ([`hash_map_order`]: the
 /// buckets of a Java `HashMap` sized from the map, and the names of one bucket
-/// in the order written). Measured on DynamoDB, each body in both member
+/// in the order written until the bucket becomes a red-black tree, which lists
+/// its root first). Measured on DynamoDB, each body in both member
 /// orders (2026-12-07 to 2026-12-09, by the reviewers of #1617):
 ///
 /// - `{"#a": null, "#b": null}`, `{"#a": null, "#b": ""}`, `{"#a": "", "#b":

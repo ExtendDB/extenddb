@@ -15,19 +15,24 @@
 //! handlers, so the measured classic semantics (condition evaluation, capacity,
 //! item sizing, error mapping) are reused rather than re-implemented.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::ExpressionKind;
+use extenddb_core::limits::LimitsConfig;
 use extenddb_core::partiql::Statement;
-use extenddb_core::partiql::ast::{Operand, Returning, WhereExpr};
+use extenddb_core::partiql::ast::{DeleteStatement, Operand, Returning, WhereExpr};
 use extenddb_core::partiql::plan::SCALAR_KEY_REFUSAL;
 use extenddb_core::types::{AttributeValue, ScalarAttributeType, TableKeyInfo};
 use extenddb_core::validation::IndexKeyRef;
 
 use super::authorize::Gate;
 use super::{SingleRequest, bind_parameter, common};
+use crate::expression_helpers::{
+    build_expression_maps, parse_condition_checked, parse_update_expr_checked,
+};
 use crate::{DispatchResult, OperationContext};
 
 use delete::run_delete;
@@ -35,7 +40,7 @@ use expr_builder::ExprBuilder;
 use insert::run_insert;
 use update::run_update;
 
-pub(super) use delete::build_delete_parts;
+pub(super) use delete::{DeleteParts, build_delete_parts};
 pub(super) use exists::build_exists_parts;
 pub(super) use insert::{PutParts, build_insert_parts, insert_refusal};
 pub(super) use update::{
@@ -78,32 +83,51 @@ pub(super) async fn run(
     }
 }
 
-/// Translate a parsed write statement into the request it runs as, without
-/// running it: the checks [`run`] makes before it authorizes the statement.
+/// Translate a `DELETE` into the request it runs as, without running it: the
+/// checks [`run`] makes before it authorizes the statement.
 ///
 /// # Errors
 ///
 /// The refusal [`run`] answers for a statement that fails one of them.
-pub(super) async fn check_translation(
+pub(super) async fn translate_delete(
     ctx: &OperationContext,
-    stmt: &Statement,
+    delete: &DeleteStatement,
     params: &[AttributeValue],
-) -> Result<(), DynamoDbError> {
-    match stmt {
-        Statement::Insert(insert) => build_insert_parts(ctx, insert, params).await.map(drop),
-        Statement::Update(update) => build_update_parts(ctx, update, params).await.map(drop),
-        Statement::Delete(delete) => {
-            if let Some(returning) = delete.returning
-                && returning != Returning::AllOld
-            {
-                return Err(invalid_delete_returning(returning));
-            }
-            build_delete_parts(ctx, delete, params).await.map(drop)
-        }
-        Statement::Select(_) | Statement::Exists(_) => Err(DynamoDbError::InternalServerError(
-            "SELECT or EXISTS routed to the write executor".to_owned(),
-        )),
+) -> Result<DeleteParts, DynamoDbError> {
+    if let Some(returning) = delete.returning
+        && returning != Returning::AllOld
+    {
+        return Err(invalid_delete_returning(returning));
     }
+    build_delete_parts(ctx, delete, params).await
+}
+
+/// Check the condition and the update expression of a write's request as
+/// `UpdateItem` and `DeleteItem` check them, the condition first. The names
+/// and values are the request's maps in wire form.
+///
+/// # Errors
+///
+/// The refusal of the condition or the update expression, with the label
+/// that names the expression, or the error of a map that does not read back
+/// (see [`from_wire`]).
+pub(super) fn check_expressions(
+    limits: &LimitsConfig,
+    condition: Option<&str>,
+    update: Option<&str>,
+    names: &Map<String, Value>,
+    values: &Map<String, Value>,
+) -> Result<(), DynamoDbError> {
+    let names: HashMap<String, String> = from_wire(names)?;
+    let values: HashMap<String, AttributeValue> = from_wire(values)?;
+    let maps = build_expression_maps(Some(&names), Some(&values));
+    if let Some(condition) = condition {
+        parse_condition_checked(condition, &maps, limits, true, ExpressionKind::Condition)?;
+    }
+    if let Some(update) = update {
+        parse_update_expr_checked(update, &maps, limits)?;
+    }
+    Ok(())
 }
 
 // --- response shaping -----------------------------------------------------
