@@ -563,6 +563,10 @@ enum Member {
     Map(&'static Member),
     /// An object with these members. Any other member is not read.
     Struct(&'static [(&'static str, Member)]),
+    /// A write request: a `Struct`, or an empty array, which the service reads
+    /// as a request with no members. An empty array is a fault at each other
+    /// place where an object goes (measured 2026-12-19).
+    Request(&'static [(&'static str, Member)]),
 }
 
 static ATTRIBUTE_VALUE: Member = Member::Struct(&[
@@ -595,7 +599,7 @@ static BATCH_GET: Member = Member::Struct(&[
 static BATCH_WRITE: Member = Member::Struct(&[
     (
         "RequestItems",
-        Member::Map(&Member::List(&Member::Struct(&[
+        Member::Map(&Member::List(&Member::Request(&[
             (
                 "PutRequest",
                 Member::Struct(&[("Item", Member::Map(&ATTRIBUTE_VALUE))]),
@@ -619,19 +623,20 @@ fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
             None
         }
         (Member::Flag, Value::String(text)) if reads_as_boolean(text) => None,
+        (Member::Request(_), Value::Array(values)) if values.is_empty() => None,
         (Member::List(inner), Value::Array(values)) => {
             values.iter().find_map(|v| other_type(v, inner))
         }
         (Member::Map(inner), Value::Object(entries)) => {
             entries.values().find_map(|v| other_type(v, inner))
         }
-        (Member::Struct(members), Value::Object(entries)) => members
+        (Member::Struct(members) | Member::Request(members), Value::Object(entries)) => members
             .iter()
             .find_map(|(name, inner)| other_type(entries.get(*name)?, inner)),
         (Member::Text, _) => String::deserialize(value).err(),
         (Member::Flag, _) => bool::deserialize(value).err(),
         (Member::List(_), _) => Vec::<IgnoredAny>::deserialize(value).err(),
-        (Member::Map(_) | Member::Struct(_), _) => {
+        (Member::Map(_) | Member::Struct(_) | Member::Request(_), _) => {
             HashMap::<String, IgnoredAny>::deserialize(value).err()
         }
     }
@@ -642,10 +647,12 @@ fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
 /// that ahead of the counts, whatever faults the other tables hold (measured
 /// 2026-11-20, 2026-11-21 and 2026-12-02). It reads a null as an absent
 /// member, a string where a boolean goes as a boolean when
-/// [`reads_as_boolean`] says so, and no member that the request does not
+/// [`reads_as_boolean`] says so, an empty array in place of a write request
+/// as a request with no members, and no member that the request does not
 /// name. Each of these keeps the count clause: measured 2026-11-20,
-/// 2026-11-21 and 2026-12-02, and 2026-11-25 for `"TRUE"`, `"True"`, `"1"`,
-/// `"yes"`, `"FALSE"` and `"0"`. The text is serde's type error, which
+/// 2026-11-21 and 2026-12-02, 2026-11-25 for `"TRUE"`, `"True"`, `"1"`,
+/// `"yes"`, `"FALSE"` and `"0"`, and 2026-12-19 for the empty array. The
+/// text is serde's type error, which
 /// starts with `invalid type` and quotes a string value, after the prefix of
 /// [`crate::serialization_exception`]. It is not read for the phrases of
 /// [`crate::deserialize_error`]: the service answers a
@@ -991,18 +998,25 @@ mod tests {
     #[test]
     fn malformed_entries_in_order() {
         // Measured 2026-11-20 and 2026-11-21, 2026-11-25 for rows 17 and 18,
-        // and 2026-12-02 for rows 4, 13, 15 and 17 to 37. Rows 0 to 3, 6, 7, 20
-        // and 21 to 36 have the service's error type. Rows 4, 13 to 15 and 37
-        // have its text outside the quoted map. Rows 8 to 10 and 16 to 19 pin
-        // this server's answer, which has the service's type only. Rows 5, 11
-        // and 12 are within the counts, where the check passes. Rows 22 to 31
-        // hold a fault that a typed parse stops at in an earlier table and a
-        // value of another type in a later one, then the two in the other order.
+        // and 2026-12-02 for rows 4, 13, 15, 17 to 33 and 35 to 37. Rows 0 to 3,
+        // 6, 7, 20, 21 to 33, 35 and 36 have the service's error type. Rows 13
+        // to 15 and 37 have its text outside the quoted map. Rows 4 and 34 have
+        // its error type and constraint: since 2026-12-18 it sends that clause
+        // without the quoted map (#2535). Rows 8 to 10 and 16 to 19 pin this
+        // server's answer, which has the service's type only. Rows 5, 11 and
+        // 12 are within the counts, where the check passes. Rows 22 to 31 hold
+        // a fault that a typed parse stops at in an earlier table and a value
+        // of another type in a later one, then the two in the other order.
         // Row 38, a table with no requests beside a map where a list goes,
         // has the service's error type (measured 2026-12-18). So do rows 39
-        // to 42 (measured 2026-12-19): rows 39 and 40 hold a string with a
-        // phrase of a `ValidationException` text where a boolean goes, and
-        // rows 41 and 42 a number at the second element of a list.
+        // to 47 (measured 2026-12-19). Rows 39 and 40 hold
+        // a string with a phrase of a `ValidationException` text where a
+        // boolean goes, and rows 41 and 42 a number at the second element of a
+        // list. The service reads an empty array in place of a write request as
+        // a request with no members, so rows 34 and 43 get the count clause, as
+        // row 4 does. It refuses an array that holds a value there (rows 44 and
+        // 45), and an empty array in place of a key or an attribute value (rows
+        // 46 and 47).
         let many = names(101);
         // `n` tables of one item each, with the value of `odd` at its indexes.
         let body = |op: &str, n: usize, odd: &[(usize, Value)]| {
@@ -1100,7 +1114,7 @@ mod tests {
                 ser(),
             ),
             (bg, 101, vec![(5, json!([]))], ser()),
-            (bw, 26, vec![(5, json!([[]]))], ser()),
+            (bw, 26, vec![(5, json!([[]]))], quoted()),
             (bw, 26, vec![(5, json!([{"PutRequest": []}]))], ser()),
             (bw, 26, vec![(5, put_x(json!({"S": 1})))], ser()),
             (bw, 26, vec![(5, empty_value())], quoted()),
@@ -1124,6 +1138,16 @@ mod tests {
                 vec![(5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}}}, 1]))],
                 ser(),
             ),
+            (
+                bw,
+                26,
+                vec![(5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}}}, []]))],
+                quoted().replace("t005=[WriteRequest]", "t005=[WriteRequest, WriteRequest]"),
+            ),
+            (bw, 26, vec![(5, json!([[1]]))], ser()),
+            (bw, 26, vec![(5, json!([[{}]]))], ser()),
+            (bg, 101, vec![(5, json!({"Keys": [[]]}))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"L": [[]]})))], ser()),
         ];
         let failed: Vec<String> = cases
             .into_iter()

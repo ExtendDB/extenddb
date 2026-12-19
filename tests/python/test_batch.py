@@ -466,18 +466,23 @@ VE = "ValidationException"
 # 2026-11-25 and 2026-12-02. It answered "x" with a SerializationException
 # (2026-11-21 and 2026-12-02). In these table count clauses it quoted the whole
 # request map at 'requestItems', for BatchGetItem too (2026-11-21, 2026-11-25
-# and 2026-12-02), where ExtendDB gives BatchGetItem's clause at
-# 'RequestItems'. Against DynamoDB the test checks the text outside the quoted
-# map byte for byte and that the map names every table. DynamoDB answered a
-# SerializationException for a value of another JSON type beside a boolean
-# string, a null or an attribute value fault in another table, in either
-# order, and for an array where an object goes, and the table count clause
-# for an attribute value {"S": null}, {"BOOL": "true"} or {} alone (measured
+# and 2026-12-02). Since 2026-12-18 it sends the BatchWriteItem clause at
+# 'RequestItems' with no quoted map when no attribute value holds a fault
+# (#2535). The test checks the error type and the constraint of the clause,
+# not the quoted map. DynamoDB answered a SerializationException for a value
+# of another JSON type beside a boolean string, a null or an attribute value
+# fault in another table, in either order, and for an array in place of a
+# BatchGetItem table value or a PutRequest, and the table count clause for an
+# attribute value {"S": null}, {"BOOL": "true"} or {} alone (measured
 # 2026-12-02). It answered a SerializationException for a string with a phrase
 # of a ValidationException text, such as "may not be empty", where a boolean
 # goes, and for a number at the second element of a list (measured
-# 2026-12-19). The table names are random, so the order of the two values by
-# name changes from run to run.
+# 2026-12-19). It reads an empty array in place of a write request as a
+# request with no members, and answers the table count clause. It answers a
+# SerializationException for an array that holds a value there, and for an
+# empty array in place of a key or an attribute value (measured 2026-12-19).
+# The table names are random, so the order of the two values by name changes
+# from run to run.
 @pytest.mark.parametrize(
     ("operation", "tables", "odd", "code"),
     [
@@ -531,7 +536,7 @@ VE = "ValidationException"
             "BatchWriteItem", 26, {0: [{"PutRequest": {}}], 5: 1}, SE, id="write_no_item_number"
         ),
         pytest.param("BatchGetItem", 101, {5: []}, SE, id="get_array"),
-        pytest.param("BatchWriteItem", 26, {5: [[]]}, SE, id="write_array_request"),
+        pytest.param("BatchWriteItem", 26, {5: [[]]}, VE, id="write_array_request"),
         pytest.param("BatchWriteItem", 26, {5: [{"PutRequest": []}]}, SE, id="write_array_put"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({"S": 1})}, SE, id="write_s_number"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({"S": None})}, VE, id="write_s_null"),
@@ -549,14 +554,19 @@ VE = "ValidationException"
             "BatchGetItem", 101, {5: {"Keys": [{"pk": {"S": "k0"}}, 1]}}, SE, id="get_second_key"
         ),
         pytest.param("BatchWriteItem", 26, {5: [*_puts(1), 1]}, SE, id="write_second_request"),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [*_puts(1), []]}, VE, id="write_second_array_request"
+        ),
+        pytest.param("BatchWriteItem", 26, {5: [[1]]}, SE, id="write_number_array_request"),
+        pytest.param("BatchWriteItem", 26, {5: [[{}]]}, SE, id="write_map_array_request"),
+        pytest.param("BatchGetItem", 101, {5: {"Keys": [[]]}}, SE, id="get_array_key"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"L": [[]]})}, SE, id="write_l_array"),
     ],
 )
-def test_batch_type_fault_over_the_table_count(
-    raw_client, is_extenddb, operation, tables, odd, code
-):
+def test_batch_type_fault_over_the_table_count(raw_client, operation, tables, odd, code):
     """A table value of another JSON type is refused before the table count. A
-    ConsistentRead string that DynamoDB reads as a boolean gets the table count
-    clause."""
+    ConsistentRead string that DynamoDB reads as a boolean, and an empty array
+    in place of a write request, get the table count clause."""
     normal = _puts(1) if operation == "BatchWriteItem" else {"Keys": [{"pk": {"S": "k0"}}]}
     # The tables do not exist, as measured.
     request_items = {unique_name(): odd.get(i, normal) for i in range(tables)}
@@ -564,15 +574,9 @@ def test_batch_type_fault_over_the_table_count(
         _raw_batch(raw_client, operation, request_items)
     error = exc.value.response["Error"]
     assert error["Code"] == code
-    if code != "ValidationException":
-        return
-    if operation == "BatchWriteItem":
-        _assert_write_refusal(error["Message"], request_items, [COUNT_25], is_extenddb)
-    elif is_extenddb:
-        assert error["Message"] == "1 validation error detected: " + CLAUSE.format(
-            "RequestItems", "less than or equal to 100"
-        )
-    else:
-        _assert_quoted(
-            error["Message"], request_items, ["Member must have length less than or equal to 100"]
-        )
+    if code == "ValidationException":
+        # The table count clause, with or without the quoted request map (#2535).
+        limit = 25 if operation == "BatchWriteItem" else 100
+        message = error["Message"]
+        assert message.startswith("1 validation error detected: Value "), message
+        assert message.endswith(f"Member must have length less than or equal to {limit}"), message
