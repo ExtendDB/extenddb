@@ -503,10 +503,11 @@ fn is_charged_failure(error: &DynamoDbError) -> bool {
 /// The refusals of an update that the stored item cannot take (measured
 /// 2026-11-05, 2026-11-19 and 2026-11-20 for an attribute the item does not
 /// have or a list index past the end of a list it has, and 2026-12-19 for a
-/// sum or a difference that cannot be stored, such as `SET a = n + 9E+125`).
-/// A parameter out of range gets the overflow text too, but as the
-/// statement's own error before the item is read, and is not charged
-/// (measured 2026-12-19).
+/// sum or a difference that cannot be stored, such as `SET a = n + 9E+125`,
+/// `SET a = n - 9E+125` or `SET a = n + ?` with the parameter `9E+125`).
+/// A parameter or a literal out of range is the statement's own error before
+/// the item is read, and is not charged (measured 2026-12-19). The statement
+/// `SET a = ?` with the parameter `1E+200` gets the overflow text too.
 const UPDATE_FAILURES: [&str; 4] = [
     "An operand in the update expression has an incorrect data type",
     "The document path provided in the update expression is invalid for update",

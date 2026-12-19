@@ -1046,9 +1046,12 @@ BIG = {"big": {"S": "x" * 3000}}
 
 
 def _capacity(client, table, statements, rcc, **names):
+    """Each statement is a template, or a (template, parameters) pair."""
     resp = _batch(
         client,
-        [{"Statement": _sql(s, table, **names)} for s in statements],
+        [{"Statement": _sql(s, table, **names)} if isinstance(s, str)
+         else {"Statement": _sql(s[0], table, **names), "Parameters": s[1]}
+         for s in statements],
         ReturnConsumedCapacity=rcc,
     )
     return resp.get("ConsumedCapacity")
@@ -1101,13 +1104,28 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         # Measured 2026-12-14 on an item whose list l has two elements.
         ([UPDATE_A, "UPDATE {t} SET a = l[5] WHERE pk = '{list}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
-        # Measured 2026-12-19: a sum past the number range or past 38 digits.
+        # Measured 2026-12-19: a sum or a difference past the number range or
+        # past 38 digits.
         ([UPDATE_A, "UPDATE {t} SET a = b + 9E+125 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET a = b + 9E+125 WHERE pk = '{big}' AND sk = 'b'"], "TOTAL",
          (5.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET a = b + 1E+38 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
+        ([UPDATE_A, "UPDATE {t} SET a = b - 9E+125 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
+        ([UPDATE_A, "UPDATE {t} SET a = b - 9E+125 WHERE pk = '{big}' AND sk = 'b'"], "TOTAL",
+         (5.0, None, None)),
+        ([UPDATE_A, ("UPDATE {t} SET a = b + ? WHERE pk = '{ok2}' AND sk = 'b'",
+                     [{"N": "9E+125"}])], "TOTAL", (3.0, None, None)),
+        ([UPDATE_A, ("UPDATE {t} SET a = b + ? WHERE pk = '{big}' AND sk = 'b'",
+                     [{"N": "9E+125"}])], "TOTAL", (5.0, None, None)),
+        # Measured 2026-12-19: a parameter out of range is the statement's own
+        # error, before the item is read.
+        ([UPDATE_A, ("UPDATE {t} SET a = ? WHERE pk = '{ok2}' AND sk = 'b'",
+                     [{"N": "1E+200"}])], "TOTAL", (2.0, None, None)),
+        ([UPDATE_A, ("UPDATE {t} SET a = ? WHERE pk = '{big}' AND sk = 'b'",
+                     [{"N": "1E+200"}])], "TOTAL", (2.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET pk = 'z' WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
         # Measured 2026-12-18: a statement whose condition is refused.
@@ -1142,6 +1160,12 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         "number-overflow",
         "number-overflow-on-a-3kb-item",
         "number-past-38-digits",
+        "difference-overflow",
+        "difference-overflow-on-a-3kb-item",
+        "parameter-sum-overflow",
+        "parameter-sum-overflow-on-a-3kb-item",
+        "parameter-out-of-range-is-not-charged",
+        "parameter-out-of-range-on-a-3kb-item-is-not-charged",
         "key-update-is-not-charged",
         "refused-condition-is-not-charged",
         "index-key-type-is-not-charged",
