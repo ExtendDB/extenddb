@@ -124,7 +124,8 @@ pub(crate) async fn handle_request(
     // only, so a tree built on another thread (`std::thread::scope` in the
     // check, `spawn_blocking` above it) is not seen by it.
     let depth = crate::request_parse::nesting_depth(&body);
-    let pre_auth_check = crate::request_parse::check_before_authentication(&body, depth);
+    let pre_auth_check =
+        crate::request_parse::check_before_authentication_for_operation(&body, depth, &operation);
     if let Err(e) = pre_auth_check {
         return error_response(&e, &request_id);
     }
@@ -151,10 +152,11 @@ pub(crate) async fn handle_request(
 
     // The body is parsed now, on a thread whose stack
     // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = match crate::request_parse::parse_request_value(&body, depth) {
-        Ok(v) => v,
-        Err(e) => return error_response(&e, &request_id),
-    };
+    let input: Value =
+        match crate::request_parse::parse_request_value_for_operation(&body, depth, &operation) {
+            Ok(v) => v,
+            Err(e) => return error_response(&e, &request_id),
+        };
 
     let account_id: Arc<str> = match &identity {
         extenddb_auth::AuthIdentity::User { account_id, .. }
