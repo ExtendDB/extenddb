@@ -261,3 +261,63 @@ async fn the_raw_value_key_is_refused_before_and_after_authentication() {
         assert_eq!(error, expected, "{body}");
     }
 }
+
+/// `target` with `body` on `state`: the status, the error type and the error
+/// message when the response carries one.
+async fn target_answer(
+    state: &Arc<AppState>,
+    target: &'static str,
+    body: &[u8],
+) -> (StatusCode, String, Option<String>) {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-amz-target", HeaderValue::from_static(target));
+    let response = crate::handler::handle_request(
+        State(state.clone()),
+        Uri::from_static("/"),
+        ConnectInfo("127.0.0.1:1".parse().unwrap()),
+        headers,
+        Ok(Bytes::copy_from_slice(body)),
+    )
+    .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let error = body["__type"].as_str().unwrap_or_default();
+    let error = error.rsplit('#').next().unwrap().to_owned();
+    let message = body["message"].as_str().map(str::to_owned);
+    (status, error, message)
+}
+
+#[tokio::test]
+async fn search_vectors_syntax_faults_reach_the_handler_with_the_parser_text() {
+    let state = server_with(Arc::new(AnyCaller)).await;
+    let rows: [(&[u8], &str); 7] = [
+        (b"", "EOF while parsing a value at line 1 column 0"),
+        (b"  ", "EOF while parsing a value at line 1 column 2"),
+        (b"\t", "EOF while parsing a value at line 1 column 1"),
+        (b"\n", "EOF while parsing a value at line 2 column 0"),
+        (b" \n  ", "EOF while parsing a value at line 2 column 2"),
+        (
+            br#"{"TableName":"#,
+            "EOF while parsing a value at line 1 column 13",
+        ),
+        (
+            br#"{"TableName":"x","#,
+            "EOF while parsing a value at line 1 column 17",
+        ),
+    ];
+    for (body, expected) in rows {
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "ValidationException", "{body:?}");
+        assert_eq!(message.as_deref(), Some(expected), "{body:?}");
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.PutItem", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "SerializationException", "{body:?}");
+        assert_eq!(message, None, "{body:?}");
+    }
+}
