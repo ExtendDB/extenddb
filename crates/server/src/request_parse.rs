@@ -76,8 +76,9 @@ use crate::request_syntax::number_byte;
 /// beyond it (a 5500 wrapper body still completes). The thread that handles an
 /// authenticated request therefore needs [`REQUEST_WORKER_STACK_SIZE`] of
 /// stack. A body nested past the ceiling is refused by the byte scan before any
-/// recursive work, so the stack is bounded whatever the depth.
-const MAX_REQUEST_JSON_DEPTH: usize = 5200;
+/// recursive work. The scan does not count brackets inside strings, so it does
+/// not bound the nesting of raw value texts.
+pub(crate) const MAX_REQUEST_JSON_DEPTH: usize = 5200;
 
 /// Deepest structural nesting the handler reads with [`check_request_value`]
 /// before the caller is authenticated: the 127 levels `serde_json`'s default
@@ -325,7 +326,7 @@ impl<'de> serde::de::Visitor<'de> for SkipVisitor<'_> {
 /// with a fresh deserializer, as `serde_json` does, so it has `serde_json`'s
 /// default recursion limit. The server reads such a body this way after
 /// authentication too; this module does not change that.
-const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+pub(crate) const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
 
 /// What the first key of an object is.
 enum KeyClass {
@@ -391,7 +392,7 @@ impl serde::de::Visitor<'_> for RawText {
 /// number in `body` (leading zeros, a lone `-`, digits that end in a `.`), run
 /// it again on the rewritten body. A body that `read` accepts takes one pass,
 /// as before.
-fn read_json<T>(
+pub(crate) fn read_json<T>(
     body: &[u8],
     read: impl Fn(&[u8]) -> serde_json::Result<T>,
 ) -> Result<T, DynamoDbError> {
@@ -494,7 +495,7 @@ pub(crate) fn check_request_syntax(body: &[u8]) -> Result<(), DynamoDbError> {
 /// cut short, a trailing comma, a bad literal or escape, or a raw control byte
 /// in a string on 2026-11-19 and 2026-11-20). An empty message makes
 /// `error_response` omit the field.
-fn serialization_refusal() -> DynamoDbError {
+pub(crate) fn serialization_refusal() -> DynamoDbError {
     DynamoDbError::SerializationException(String::new())
 }
 
