@@ -441,6 +441,13 @@ fn condition_function_names_and_positions() {
             "{C}The function is not allowed to be used this way in an expression; function: attribute_exists"
         )
     );
+    // Measured 2026-12-18 in an UpdateItem ConditionExpression.
+    assert_eq!(
+        condition_err("contains(attribute_exists(pk), :n)", &m),
+        format!(
+            "{C}The function is not allowed to be used this way in an expression; function: attribute_exists"
+        )
+    );
     assert_eq!(
         condition_err("attribute_exists(size(pk))", &m),
         format!(
@@ -484,13 +491,50 @@ fn condition_function_names_and_positions() {
 /// checks of a condition first.
 #[test]
 fn condition_functions_as_statement_operands() {
-    let m = maps(&[], &[(":v", s()), (":n", n())]);
+    let m = maps(
+        &[],
+        &[
+            (":v", s()),
+            (":n", n()),
+            (":t", AttributeValue::S("BOOL".to_owned())),
+        ],
+    );
     let bool_operand = |op: &str| {
         format!(
             "{C}Incorrect operand type for operator or function; operator or function: {op}, operand type: BOOL"
         )
     };
     for (expr, expected) in [
+        // Measured 2026-12-18 (#2131): a call as an argument of `contains`,
+        // or as the first argument of `attribute_type`, is the BOOL its
+        // condition gives; `begins_with` and the second argument of
+        // `attribute_type` refuse it as a BOOL. The argument of `size` keeps
+        // the refusal of a call in operand position (#1434).
+        ("contains(attribute_exists(a), :n)", "OK".to_owned()),
+        ("contains(pk, attribute_not_exists(a))", "OK".to_owned()),
+        (
+            "contains(attribute_exists(a), attribute_exists(b))",
+            "OK".to_owned(),
+        ),
+        ("attribute_type(attribute_exists(a), :t)", "OK".to_owned()),
+        (
+            "begins_with(pk, attribute_exists(a))",
+            bool_operand("begins_with"),
+        ),
+        (
+            "begins_with(attribute_exists(a), :v)",
+            bool_operand("begins_with"),
+        ),
+        (
+            "attribute_type(pk, attribute_exists(a))",
+            bool_operand("attribute_type"),
+        ),
+        (
+            "size(attribute_exists(a)) = :n",
+            format!(
+                "{C}The function is not allowed to be used this way in an expression; function: attribute_exists"
+            ),
+        ),
         ("pk = attribute_exists(a)", "OK".to_owned()),
         (
             "pk <> begins_with(a, :v) OR b IN (contains(a, :v), :v)",
@@ -536,6 +580,8 @@ fn condition_operand_counts_and_types() {
             (":xx", AttributeValue::S("XX".to_owned())),
             (":l", l()),
             (":b", AttributeValue::B(vec![1])),
+            (":o", AttributeValue::Bool(true)),
+            (":z", AttributeValue::Null),
         ],
     );
     assert_eq!(
@@ -596,6 +642,15 @@ fn condition_operand_counts_and_types() {
             "{S,SS,N,NS,B,BS,BOOL,NULL,L,M,HD,DOUBLE,FLOAT,HDS,FS,DOUBLESET,DICT,DECIMAL,INT,\
              DECIMALSET,INTSET}",
         ),
+        // Measured on 2026-12-18 (#1209): an N, BOOL or NULL `:value` or a
+        // `size` call as the operand of size, ahead of the call around it.
+        ("size(:n) = :n", "size", "N"),
+        ("size(:o) = :n", "size", "BOOL"),
+        ("size(:z) = :n", "size", "NULL"),
+        ("size(size(pk)) = :n", "size", "N"),
+        ("attribute_type(size(size(pk)), :t)", "size", "N"),
+        ("begins_with(size(:n), :t)", "size", "N"),
+        ("size(:o) < :l", "size", "BOOL"),
     ] {
         assert_eq!(
             condition_err(expr, &m),
@@ -607,6 +662,11 @@ fn condition_operand_counts_and_types() {
     }
     // Measured on 2026-12-12 (#1861): a B `:value` first operand is evaluated.
     assert_eq!(condition_err("begins_with(:b, pk)", &m), "OK");
+    // Measured on 2026-12-18 (#1209): size of an S, L or B `:value` is
+    // evaluated.
+    for expr in ["size(:t) = :n", "size(:l) = :n", "size(:b) = :n"] {
+        assert_eq!(condition_err(expr, &m), "OK", "{expr}");
+    }
 }
 
 // us-east-1, 2026-12-12 and 2026-12-14, each sent twice: a first operand that
