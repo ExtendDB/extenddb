@@ -4,9 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
-use extenddb_core::types::{
-    CreateTableInput, CreateTableOutput, DescribeTableInput, TableDescription, TableStatus,
-};
+use extenddb_core::types::{CreateTableInput, CreateTableOutput, TableDescription, TableStatus};
 use extenddb_core::validation::{
     validate_create_table_constraints, validate_create_table_definition,
     validate_folded_tag_prefix, validate_key_attribute_name_lengths, validate_table_name,
@@ -126,7 +124,12 @@ pub async fn handle_create_table(
 
     // After the definition checks, as the service orders it: the table quota
     // and the provisioned-capacity maxima.
-    crate::table_limits::enforce_create_table(ctx, &input).await?;
+    crate::table_limits::enforce_create_table(
+        ctx,
+        &input,
+        crate::table_limits::CreatedBy::CreateTable,
+    )
+    .await?;
 
     let table_name = input.table_name.clone();
     // Kept for the post-condition check below, since `input` is moved into the
@@ -199,6 +202,7 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             &[&name],
         )),
         StorageError::TableBeingDeleted(name) => table_being_deleted(&name),
+        StorageError::TableBeingCreated(name) => table_being_created(&name),
         // Only RestoreTableFromBackup raises this; its own mapping makes it
         // TableInUseException. Elsewhere (a plain CreateTable into a name
         // that is a CREATING restore target) the service's text is the one
@@ -327,22 +331,9 @@ pub(crate) fn table_being_created(name: &str) -> DynamoDbError {
 
 /// Whether `CreateTable` is still creating the table `desc` describes: it is
 /// `CREATING` and has no restore summary, which a restore target has. The
-/// one test of that state for every request that refuses such a table.
+/// stores make the same test on their row (`refuse_unless_active`).
 pub(crate) fn is_being_created(desc: &TableDescription) -> bool {
     desc.table_status == TableStatus::Creating && desc.restore_summary.is_none()
-}
-
-/// [`is_being_created`] for the table `name`. The stores refuse a table that
-/// is not `ACTIVE` without its status, so a refusal reads it here. A failed
-/// read is `false`.
-pub(crate) async fn being_created(ctx: &OperationContext, name: &str) -> bool {
-    let input = DescribeTableInput {
-        table_name: name.to_owned(),
-    };
-    ctx.storage
-        .describe_table(&ctx.account_id, input)
-        .await
-        .is_ok_and(|desc| is_being_created(&desc))
 }
 
 /// Like [`storage_err_to_dynamo`], but includes the old item in
