@@ -1,0 +1,31 @@
+[[edit]]
+old = '''
+## Current Status
+
+'''
+new = '''
+## Current Status
+
+1.3.0 carries catalog migrations 1 to 15 and adds no configuration key. A deployment on 1.2.0 stops every server and runs `extenddb migrate --yes` of the 1.3.0 binary once, which applies migration 15. Then it starts the 1.3.0 servers (see the paragraph on migration 15 below and the [General Upgrade Procedure](#general-upgrade-procedure)). Migration 15 is breaking on PostgreSQL, SQLite and Cassandra. A rollback to 1.2.0 there restores the pre-upgrade backups: both databases on PostgreSQL, the database copy on SQLite and the snapshots on Cassandra. On MongoDB the migration counts as additive, so a rollback there starts the 1.2.0 binary on the same catalog. On every backend, a rollback keeps the configuration (see the [Rollback Procedure](#rollback-procedure)). The answers that change are listed under [Behavior Changes by Release](#behavior-changes-by-release) with a `v1.3.0:` heading. A deployment on 1.1.0, 1.0.0 or 0.1.15 also takes the steps that the next paragraph gives for 1.2.0.
+
+'''
+
+[[edit]]
+old = '''An upgrade from any earlier release to 1.2.0 takes every step. From 0.1.15, 1.0.0 or 1.1.0, step 4's `migrate` lists only migrations 13 and 14 as pending and exits 3, and `migrate --yes` applies them.'''
+new = '''An upgrade from any earlier release to 1.3.0 takes every step. From 1.2.0, step 4's `migrate` lists only migration 15 as pending and exits 3, and `migrate --yes` applies it. On PostgreSQL, SQLite and Cassandra it adds the `table_class_updates` column ([the v1.3.0 entry](#v130-updatetable-refuses-a-tableclass-after-two-class-changes-of-a-table-in-30-days-catalog-migration-15-breaking-on-postgresql-sqlite-and-cassandra)), and on MongoDB it records migration 15 as not applicable. From 0.1.15, 1.0.0 or 1.1.0, step 4's `migrate` lists migrations 13, 14 and 15 as pending and exits 3. `migrate --yes` applies migration 15 as it does from 1.2.0, and migrations 13 and 14 as the next sentences say.'''
+
+[[edit]]
+old = '''Before step 1, take the steps that these v1.2.0 entries give before upgrading:'''
+new = '''From 1.1.0 or an earlier release, before step 1, take the steps that these v1.2.0 entries give before upgrading:'''
+
+[[edit]]
+old = '''For a SQLite database on a read-only mount or owned by another user, take the steps of'''
+new = '''From those releases, for a SQLite database on a read-only mount or owned by another user, take the steps of'''
+
+[[edit]]
+old = '''The `stop` of 1.2.0 does not stop a server that 1.1.0 or an earlier release started'''
+new = '''The `stop` of 1.2.0 and 1.3.0 does not stop a server that 1.1.0 or an earlier release started'''
+
+[[edit]]
+old = '''(see [The Catalog Status](#the-catalog-status)). An upgrade from 1.1.0, 1.0.0 or 0.1.15 to 1.2.0 applies migrations 13 and 14'''
+new = '''(see [The Catalog Status](#the-catalog-status)). An upgrade from 1.2.0 to 1.3.0 applies migration 15 ([the v1.3.0 entry](#v130-updatetable-refuses-a-tableclass-after-two-class-changes-of-a-table-in-30-days-catalog-migration-15-breaking-on-postgresql-sqlite-and-cassandra)). On PostgreSQL, SQLite and Cassandra migration 15 is breaking, and a 1.2.0 server refuses the migrated catalog with exit status 4. There the rollback restores the backups taken before the upgrade. On PostgreSQL it restores both databases with the steps below. On SQLite it restores the copy of the database files, as [SQLite](#sqlite) below says. On Cassandra it restores the snapshots, as the paragraph on Cassandra below says. On MongoDB, where migration 15 counts as additive, the rollback stops the 1.3.0 servers and starts the 1.2.0 binary on the same catalog. The 1.2.0 `serve`, `migrate` and `verify` accept the catalog and print a warning that names migration 15. 1.3.0 writes items, access keys, stream records, metrics rows and backups in the formats that 1.2.0 reads. A 1.2.0 server applies each `TableClass` change, a third one in 30 days included, and does not record it. It keeps the `table_class_updates` field, so after the next upgrade 1.3.0 counts the changes that 1.3.0 recorded before the rollback. The v1.3.0 entries on [transaction tokens](#v130-a-transaction-sent-again-under-its-clientrequesttoken-in-another-form-replays) and [warm throughput](#v130-updatetable-keeps-the-highest-warm-throughput-of-a-provisioned-table-after-a-capacity-change) say what the 1.2.0 server answers for values that 1.3.0 stored. On every backend, the rollback keeps the configuration, because 1.3.0 adds no configuration key. A stream consumer that holds an iterator or a sequence number from 1.3.0 takes the steps of the entries on [shard iterators](#v130-a-shard-iterator-is-the-stream-arn-1-and-a-checked-third-segment-joined-by-) and [sequence numbers](#v130-describestream-reports-a-stream-shards-start-as-100010000000000000000-below-its-records). A rollback to 1.1.0, 1.0.0 or 0.1.15 also takes the steps that the next sentences give for a rollback from 1.2.0. An upgrade from 1.1.0, 1.0.0 or 0.1.15 to 1.2.0 applies migrations 13 and 14'''
