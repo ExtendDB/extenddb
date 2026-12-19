@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{FromSource, Projection, SelectStatement};
+use extenddb_core::partiql::number::OVERFLOW_MESSAGE;
 use extenddb_core::partiql::parser::parse_for_execute_statement;
 use extenddb_core::types::{Item, TableKeyInfo, item_size_bytes};
 use extenddb_storage::ReadOptions;
@@ -500,12 +501,17 @@ fn is_charged_failure(error: &DynamoDbError) -> bool {
 }
 
 /// The refusals of an update that the stored item cannot take (measured
-/// 2026-11-05, and 2026-11-19 and 2026-11-20 for an attribute the item does
-/// not have or a list index past the end of a list it has).
-const UPDATE_FAILURES: [&str; 3] = [
+/// 2026-11-05, 2026-11-19 and 2026-11-20 for an attribute the item does not
+/// have or a list index past the end of a list it has, and 2026-12-19 for a
+/// sum or a difference that cannot be stored, such as `SET a = n + 9E+125`).
+/// A parameter out of range gets the overflow text too, but as the
+/// statement's own error before the item is read, and is not charged
+/// (measured 2026-12-19).
+const UPDATE_FAILURES: [&str; 4] = [
     "An operand in the update expression has an incorrect data type",
     "The document path provided in the update expression is invalid for update",
     "The provided expression refers to an attribute that does not exist in the item",
+    OVERFLOW_MESSAGE,
 ];
 
 /// The write units a failed write is charged: those of the item stored under
@@ -742,6 +748,11 @@ mod tests {
             DynamoDbError::ValidationException(UPDATE_FAILURES[1].to_owned()),
             DynamoDbError::ValidationException(
                 "The provided expression refers to an attribute that does not exist in the item"
+                    .to_owned(),
+            ),
+            DynamoDbError::ValidationException(
+                "Number overflow. Attempting to store a number with magnitude larger than \
+                 supported range"
                     .to_owned(),
             ),
         ] {
