@@ -118,9 +118,11 @@ fn validate_vector_write_with_bound(
         }
         // An index still allocating its resources is not checked for the type
         // of a search-schema attribute (measured 2026-12-18: writes giving the
-        // HASH attribute an N, NULL or SS value answered 200 while the index
-        // reported `Backfilling` false, and the type mismatch once it reported
-        // `Backfilling` true or was ACTIVE).
+        // HASH attribute an N, NULL or SS value answered 200 early while the
+        // index reported `Backfilling` false, and the type mismatch once it
+        // reported `Backfilling` true or was ACTIVE). The service can start
+        // refusing toward the end of allocation, before `Backfilling` reads
+        // true; this check switches exactly at `Backfilling` true.
         let definitions = if index.allocating {
             &[]
         } else {
