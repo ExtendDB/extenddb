@@ -33,15 +33,17 @@ impl DataEngine for CassandraEngine {
         let maps = maps.clone();
         let stream = stream.cloned();
         Box::pin(async move {
-            self.put_item_impl(
-                &key_info,
-                item,
-                return_old,
-                condition.as_ref(),
-                &maps,
-                stream.as_ref(),
-            )
-            .await
+            let result = self
+                .put_item_impl(
+                    &key_info,
+                    item,
+                    return_old,
+                    condition.as_ref(),
+                    &maps,
+                    stream.as_ref(),
+                )
+                .await;
+            self.table_gone(&[&key_info], result).await
         })
     }
 
@@ -62,7 +64,10 @@ impl DataEngine for CassandraEngine {
     ) -> BoxFuture<'_, Result<Option<Item>, StorageError>> {
         let key_info = key_info.clone();
         let key = key.clone();
-        Box::pin(async move { self.get_item_impl(&key_info, &key).await })
+        Box::pin(async move {
+            let result = self.get_item_impl(&key_info, &key).await;
+            self.table_gone(&[&key_info], result).await
+        })
     }
 
     fn delete_item(
@@ -80,15 +85,17 @@ impl DataEngine for CassandraEngine {
         let maps = maps.clone();
         let stream = stream.cloned();
         Box::pin(async move {
-            self.delete_item_impl(
-                &key_info,
-                &key,
-                return_old,
-                condition.as_ref(),
-                &maps,
-                stream.as_ref(),
-            )
-            .await
+            let result = self
+                .delete_item_impl(
+                    &key_info,
+                    &key,
+                    return_old,
+                    condition.as_ref(),
+                    &maps,
+                    stream.as_ref(),
+                )
+                .await;
+            self.table_gone(&[&key_info], result).await
         })
     }
 
@@ -110,17 +117,19 @@ impl DataEngine for CassandraEngine {
         let maps = maps.clone();
         let stream = stream.cloned();
         Box::pin(async move {
-            self.update_item_impl(
-                &key_info,
-                &key,
-                &actions,
-                return_old,
-                return_new,
-                condition.as_ref(),
-                &maps,
-                stream.as_ref(),
-            )
-            .await
+            let result = self
+                .update_item_impl(
+                    &key_info,
+                    &key,
+                    &actions,
+                    return_old,
+                    return_new,
+                    condition.as_ref(),
+                    &maps,
+                    stream.as_ref(),
+                )
+                .await;
+            self.table_gone(&[&key_info], result).await
         })
     }
 
@@ -142,7 +151,7 @@ impl DataEngine for CassandraEngine {
         let exclusive_start_key = exclusive_start_key.cloned();
         let index_name = index_name.map(ToOwned::to_owned);
         Box::pin(async move {
-            let (rows, last_key) = self
+            let result = self
                 .query_impl(
                     &key_info,
                     &key_condition,
@@ -152,7 +161,8 @@ impl DataEngine for CassandraEngine {
                     exclusive_start_key.as_ref(),
                     index_name.as_deref(),
                 )
-                .await?;
+                .await;
+            let (rows, last_key) = self.table_gone(&[&key_info], result).await?;
             Ok((extenddb_storage::read_rows::items_of(rows), last_key))
         })
     }
@@ -175,16 +185,18 @@ impl DataEngine for CassandraEngine {
         let exclusive_start_key = exclusive_start_key.cloned();
         let index_name = index_name.map(ToOwned::to_owned);
         Box::pin(async move {
-            self.query_impl(
-                &key_info,
-                &key_condition,
-                &maps,
-                forward,
-                limit,
-                exclusive_start_key.as_ref(),
-                index_name.as_deref(),
-            )
-            .await
+            let result = self
+                .query_impl(
+                    &key_info,
+                    &key_condition,
+                    &maps,
+                    forward,
+                    limit,
+                    exclusive_start_key.as_ref(),
+                    index_name.as_deref(),
+                )
+                .await;
+            self.table_gone(&[&key_info], result).await
         })
     }
 
@@ -203,15 +215,17 @@ impl DataEngine for CassandraEngine {
         let exclusive_start_key = exclusive_start_key.cloned();
         let index_name = index_name.map(ToOwned::to_owned);
         Box::pin(async move {
-            self.scan_impl(
-                &key_info,
-                limit,
-                exclusive_start_key.as_ref(),
-                segment,
-                total_segments,
-                index_name.as_deref(),
-            )
-            .await
+            let result = self
+                .scan_impl(
+                    &key_info,
+                    limit,
+                    exclusive_start_key.as_ref(),
+                    segment,
+                    total_segments,
+                    index_name.as_deref(),
+                )
+                .await;
+            self.table_gone(&[&key_info], result).await
         })
     }
 
@@ -230,15 +244,17 @@ impl DataEngine for CassandraEngine {
         let exclusive_start_key = exclusive_start_key.cloned();
         let index_name = index_name.map(ToOwned::to_owned);
         Box::pin(async move {
-            self.scan_rows_impl(
-                &key_info,
-                limit,
-                exclusive_start_key.as_ref(),
-                segment,
-                total_segments,
-                index_name.as_deref(),
-            )
-            .await
+            let result = self
+                .scan_rows_impl(
+                    &key_info,
+                    limit,
+                    exclusive_start_key.as_ref(),
+                    segment,
+                    total_segments,
+                    index_name.as_deref(),
+                )
+                .await;
+            self.table_gone(&[&key_info], result).await
         })
     }
 
@@ -254,14 +270,16 @@ impl DataEngine for CassandraEngine {
         let key = key.clone();
         let index_name = index_name.map(ToOwned::to_owned);
         Box::pin(async move {
-            self.scan_key_in_segment_impl(
-                &key_info,
-                &key,
-                segment,
-                total_segments,
-                index_name.as_deref(),
-            )
-            .await
+            let result = self
+                .scan_key_in_segment_impl(
+                    &key_info,
+                    &key,
+                    segment,
+                    total_segments,
+                    index_name.as_deref(),
+                )
+                .await;
+            self.table_gone(&[&key_info], result).await
         })
     }
 
@@ -278,7 +296,9 @@ impl DataEngine for CassandraEngine {
                 .iter()
                 .map(|(key_info, key)| TransactGetOp { key_info, key })
                 .collect();
-            self.transact_get_items_impl(&borrowed).await
+            let result = self.transact_get_items_impl(&borrowed).await;
+            let infos: Vec<_> = owned.iter().map(|(key_info, _)| key_info).collect();
+            self.table_gone(&infos, result).await
         })
     }
 
@@ -445,13 +465,16 @@ impl DataEngine for CassandraEngine {
                     ));
                 }
             }
-            self.transact_write_items_impl(
-                &borrowed_ops,
-                idempotency.as_ref().map(|(account, token, fingerprint)| {
-                    (account.as_str(), token.as_str(), fingerprint.as_str())
-                }),
-            )
-            .await
+            let result = self
+                .transact_write_items_impl(
+                    &borrowed_ops,
+                    idempotency.as_ref().map(|(account, token, fingerprint)| {
+                        (account.as_str(), token.as_str(), fingerprint.as_str())
+                    }),
+                )
+                .await;
+            let infos: Vec<_> = owned_ops.iter().map(|op| &op.1).collect();
+            self.table_gone(&infos, result).await
         })
     }
 
