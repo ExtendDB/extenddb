@@ -6,7 +6,6 @@ Refreshed: v0.0.118 (P115)
 
 - ⬜ **Backup `TableNotFoundException`** — extenddb returns `ResourceNotFoundException` for backup operations on nonexistent tables; real DynamoDB returns `TableNotFoundException`. Requires adding a new error variant. (P114 follow-up)
 - ⬜ **Tagging rate limiting** — extenddb should implement `LimitExceededException` for rapid tag operations to match real DynamoDB behavior. 5 tagging tests fail against real DynamoDB due to this. (P114 follow-up)
-- ⬜ **Key-vs-item size gap** — batch/transact delete/update WCU uses key size, not old item size. Minor fidelity gap.
 - ⬜ **`f64` equality in `NumericEquals`/`NumericNotEquals`** — `policy/condition.rs` compares parsed numeric condition values with `f64` equality, violating the numeric-safety rule (and clippy `float_cmp`). Verify against AWS numeric-condition semantics (AWS treats these as arbitrary-precision decimals) and switch to `BigDecimal`/integer comparison. (BR-7085 follow-up)
 - ⬜ **Policy `Version` refused at write, not compared with IAM**: the identity-policy, permissions-boundary and console writes refuse a `Version` other than the string `2012-10-17` or `2008-10-17`. Not yet compared with the service: whether IAM refuses such a document at write and with what message, and what STS does with one in an `AssumeRole` session policy, where ExtendDB checks only that the member exists. (BR-7085 follow-up)
 
@@ -33,7 +32,6 @@ Refreshed: v0.0.118 (P115)
 
 - ⬜ **Real PITR implementation** — PostgreSQL temporal/history table approach: `item_history` table capturing every mutation, `DISTINCT ON` query to reconstruct state at time T, 35-day retention via background pruning. Deferred until `RestoreTableToPointInTime` unsupported error is in place. (P113 human session design direction)
 - ⬜ **Ion parser** — `InputFormat::Ion` falls through to DynamoDB JSON reader. Full Ion support needed for import/export.
-- ⬜ **Key-vs-item size gap** — batch/transact delete/update WCU uses key size, not old item size. Minor fidelity gap.
 - ⬜ **Single-frontend-per-catalog enforcement** — no advisory lock or multi-instance coordination. Per steering, caching is prohibited until this is resolved.
 - ⬜ **C/C++ test suite** — human has not confirmed whether this is desired. Rust + Python + Java suites are complete.
 

@@ -455,8 +455,8 @@ pub type IndexUnits = std::collections::HashMap<String, f64>;
 /// indexes that allocate resources, which are charged nothing.
 ///
 /// Each member is `(table name, table metadata, old image, new image)`; a
-/// member that wrote nothing (a `ConditionCheck`, a `Delete` of a missing item)
-/// has no image and adds nothing.
+/// member that wrote nothing adds nothing: a `Delete` of a missing item has no
+/// image, and a `ConditionCheck` has the same item as both images.
 #[must_use]
 pub fn transact_index_units<'a, S: std::hash::BuildHasher>(
     members: impl Iterator<
@@ -554,12 +554,12 @@ pub fn write_capacity_units(item_size_bytes: usize) -> f64 {
 /// 1 write unit and one of 1,025 bytes 2, also when it replaces an item. A
 /// consistent `GetItem` of 4,096 bytes costs 1 read unit and one of 4,097
 /// bytes 2. The callers bill this size for `UpdateItem` (the larger of the
-/// old and the new item), `DeleteItem`, a `BatchWriteItem` put, a `Put` of
-/// `TransactWriteItems`, `Query`, `Scan`, `BatchGetItem`, `TransactGetItems`,
-/// a failed `PartiQL` write and the table read behind a `PartiQL` read of an
-/// LSI. A `BatchWriteItem` delete and the `Update`, `Delete` and
-/// `ConditionCheck` members of `TransactWriteItems` bill the size of the key
-/// (#1925). The measured values are lists of numbers and an S value of 2,000
+/// old and the new item), `DeleteItem`, a `BatchWriteItem` put (the larger of
+/// the new and the replaced item) and delete, every member of
+/// `TransactWriteItems` (the larger of the item before and the item after it),
+/// `Query`, `Scan`, `BatchGetItem`, `TransactGetItems`, a failed `PartiQL`
+/// write and the table read behind a `PartiQL` read of an LSI. The measured
+/// values are lists of numbers and an S value of 2,000
 /// bytes stored before the index was created. That S counts 12 bytes under a
 /// three-dimension index. `DynamoDB` refuses a write of another type under
 /// the attribute. The 400 KB item limit, the 1 MB page of a `Query` or `Scan`,
@@ -678,8 +678,8 @@ mod tests {
 
     /// A transaction sums its members' index units per table and index: an
     /// entry changing key costs a delete and an insert, a member that wrote
-    /// nothing (`ConditionCheck`, `Delete` of a missing item) costs nothing,
-    /// and a second table keeps its own totals.
+    /// nothing (a `Delete` of a missing item) costs nothing, and a second
+    /// table keeps its own totals.
     #[test]
     fn a_transaction_sums_index_units_per_table() {
         let t1 = indexed_table("t1");
@@ -692,7 +692,7 @@ mod tests {
             [
                 ("t1", &t1, Some(&old), Some(&new)), // key change: 2
                 ("t1", &t1, None, Some(&both)),      // enters gsi and lsi: 1 and 1
-                ("t1", &t1, None, None),             // ConditionCheck or Delete of a miss
+                ("t1", &t1, None, None),             // Delete of a miss
                 ("t1", &t1, Some(&both), None),      // leaves gsi and lsi: 1 and 1
                 ("t2", &t2, Some(&new), None),       // leaves gsi: 1
             ]
@@ -724,8 +724,8 @@ mod tests {
     /// A transaction's vector index bytes are its members' charges summed per
     /// table and index, measured in us-east-1 on 2026-12-17: a `Put` of a new
     /// item and an `Update` of the vector of another, both in the index,
-    /// report 2048, and a `ConditionCheck` adds nothing. An index that
-    /// allocates resources is charged nothing.
+    /// report 2048. A member with no image (a `Delete` of a missing item) adds
+    /// nothing. An index that allocates resources is charged nothing.
     #[test]
     fn a_transaction_sums_vector_bytes_per_index() {
         let mut t = indexed_table("t");
@@ -752,7 +752,7 @@ mod tests {
         let members = [
             ("t", &t, None, Some(&put)),
             ("t", &t, Some(&old), Some(&new)),
-            ("t", &t, None, None), // ConditionCheck
+            ("t", &t, None, None), // Delete of a missing item
         ];
         let units = transact_index_units(members.into_iter(), &std::collections::HashMap::new());
         assert_eq!(units["t"].2, IndexUnits::from([("vix".to_owned(), 2048.0)]));

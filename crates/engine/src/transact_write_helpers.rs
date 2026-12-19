@@ -16,7 +16,7 @@ use extenddb_core::expression::{
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{
-    AttributeValue, CancellationReason, ReturnConsumedCapacity, ReturnItemCollectionMetrics,
+    AttributeValue, CancellationReason, Item, ReturnConsumedCapacity, ReturnItemCollectionMetrics,
     ReturnValuesOnConditionCheckFailure, TableKeyInfo, attribute_value_size, extract_key,
     item_size_bytes,
 };
@@ -135,24 +135,30 @@ impl PreparedOp {
         )
     }
 
-    /// Estimate write bytes for capacity metering.
-    pub(crate) fn write_bytes(&self) -> usize {
-        match self {
-            Self::Put { item, key_info, .. } => capacity_helpers::billed_item_bytes(
-                item,
-                item_size_bytes(item),
-                &key_info.vector_indexes,
-            ),
-            // TODO(fidelity): DynamoDB charges WCU based on old item size for deletes
-            // and max(old, new) for updates. The handler calls this after the write,
-            // when it already holds the images the storage call returned, but this
-            // method does not receive them, so the old item is not available here.
-            // The handler could rate these members from the images once the numbers
-            // are measured for a transaction on an item over 1 KB. Until then the key
-            // size is a lower bound.
-            Self::Delete { key, .. } | Self::Update { key, .. } => item_size_bytes(key),
-            Self::ConditionCheck { .. } => 0,
-        }
+    /// The bytes a member is billed by: the larger of the item before it ran
+    /// and the item after, at their billed size. `(old, new)` are the member's
+    /// images from the storage call, or `(None, None)` when there are none,
+    /// as on a replay. A `Put` member's own item is the item after it.
+    /// Measured 2026-12-17 and 2026-12-18 on a 3,000-byte item: a `Put` over
+    /// it, an `Update`, a `Delete` and a `ConditionCheck` of it, and an
+    /// `Update` that creates it, are each billed 2 x 3 units. A `Delete` or a
+    /// `ConditionCheck` of a missing item is billed 2, whatever the size of
+    /// its key.
+    pub(crate) fn write_bytes(&self, (old, new): (Option<&Item>, Option<&Item>)) -> usize {
+        let billed = |item: Option<&Item>| {
+            item.map_or(0, |item| {
+                capacity_helpers::billed_item_bytes(
+                    item,
+                    item_size_bytes(item),
+                    &self.key_info().vector_indexes,
+                )
+            })
+        };
+        let new = match self {
+            Self::Put { item, .. } => Some(item),
+            _ => new,
+        };
+        billed(old).max(billed(new))
     }
 
     pub(crate) fn to_storage_op(&self) -> TransactWriteOp<'_> {

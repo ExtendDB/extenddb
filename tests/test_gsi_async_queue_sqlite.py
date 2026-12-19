@@ -16,7 +16,8 @@ directly via the SQLite database file. Covers:
     consumed, not retried forever;
   * **per-index propagation delay** — a GSI's own ``propagation_delay_ms`` is
     honored over the system default;
-  * **orphan cleanup** — a table delete removes that table's pending rows.
+  * **orphan cleanup** — a table delete removes that table's pending rows;
+  * **ConditionCheck**: a transaction's ConditionCheck queues no row.
 
 SQLite-specific. Self-skips unless the ``extenddb`` binary is a SQLite build
 (probed once), so it is inert under the PostgreSQL/agnostic suites.
@@ -461,3 +462,17 @@ class TestGsiAsyncQueueSqlite:
         d.ddb.get_waiter("table_not_exists").wait(TableName=table)
 
         assert d.gsi_pending_count() == 0, "pending rows not cleared on table delete"
+
+    def test_condition_check_queues_no_row(self, deploy):
+        """A transaction queues a row for its Put and none for its ConditionCheck."""
+        d = deploy(10000)  # the setting's maximum: the rows stay pending
+        table = _create_gsi_table(d.ddb)
+        d.ddb.put_item(TableName=table, Item={"pk": {"S": "a"}, "gpk": {"S": "g0"}})
+        assert d.gsi_pending_count() == 1, "the put was not queued"
+
+        d.ddb.transact_write_items(TransactItems=[
+            {"ConditionCheck": {"TableName": table, "Key": {"pk": {"S": "a"}},
+                                "ConditionExpression": "attribute_exists(pk)"}},
+            {"Put": {"TableName": table, "Item": {"pk": {"S": "b"}, "gpk": {"S": "g1"}}}},
+        ])
+        assert d.gsi_pending_count() == 2, "the ConditionCheck queued a row"

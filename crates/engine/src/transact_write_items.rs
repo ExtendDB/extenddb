@@ -273,8 +273,10 @@ pub(crate) async fn handle_compared_transact_write_items(
                     let indexes = rcc == extenddb_core::types::ReturnConsumedCapacity::Indexes;
                     let mut per_table_rcu = PerTableCapacity::default();
                     for op in &prepared {
-                        let rcu =
-                            capacity_helpers::read_capacity_units(op.write_bytes(), true) * 2.0;
+                        let rcu = capacity_helpers::read_capacity_units(
+                            op.write_bytes((None, None)),
+                            true,
+                        ) * 2.0;
                         per_table_rcu.add(op.key_info(), rcu);
                     }
                     Some(
@@ -322,38 +324,46 @@ pub(crate) async fn handle_compared_transact_write_items(
     // writes each record in a batch that runs after its item's write, so a
     // failure there leaves the item without its record.
 
-    // Per-item WCU: round each item individually, then sum (M-1).
-    let mut per_table_wcu = PerTableCapacity::default();
-    let wcu: f64 = prepared
-        .iter()
-        .map(|op| {
-            let item_wcu = capacity_helpers::write_capacity_units(op.write_bytes()) * 2.0; // transactions cost 2x
-            per_table_wcu.add(op.key_info(), item_wcu);
-            item_wcu
-        })
-        .sum();
-
-    // Each member's index writes are rated as a single-item write rates them,
-    // from the member's old and new image. The units of its global and local
-    // indexes are added to the table's units, and the bytes of its vector
-    // indexes to the table's `VectorIndexes` map (measured 2026-12-17: a Put
-    // and an Update of two items in one index report the sum of the two).
+    // Each member is billed, and its index writes are rated as a single-item
+    // write rates them, from the member's old and new image. The units of its
+    // global and local indexes are added to the table's units, and the bytes
+    // of its vector indexes to the table's `VectorIndexes` map (measured
+    // 2026-12-17: a Put and an Update of two items in one index report the
+    // sum of the two).
     //
     // The write has committed by now, so a backend that returns the wrong
     // number of images (a bug) cannot fail the request: the client would be
     // told a committed write failed. `zip` would drop the members with no
-    // image without a trace, so the mismatch is logged and the index units
-    // are left out of this response.
+    // image without a trace, so the mismatch is logged, each member is billed
+    // without its images and the index units are left out of this response.
     let images_match = images.len() == prepared.len();
     if !images_match {
         tracing::error!(
             images = images.len(),
             members = prepared.len(),
             "transact_write_items returned a different number of images than members; \
-             index write units are left out of ConsumedCapacity"
+             members are billed without their images and index write units are left out of \
+             ConsumedCapacity"
         );
     }
     debug_assert!(images_match, "one image pair per member");
+
+    // Per-item WCU: round each item individually, then sum (M-1).
+    let mut per_table_wcu = PerTableCapacity::default();
+    let wcu: f64 = prepared
+        .iter()
+        .enumerate()
+        .map(|(i, op)| {
+            let image = images
+                .get(i)
+                .filter(|_| images_match)
+                .map_or((None, None), |(old, new)| (old.as_ref(), new.as_ref()));
+            let item_wcu = capacity_helpers::write_capacity_units(op.write_bytes(image)) * 2.0; // transactions cost 2x
+            per_table_wcu.add(op.key_info(), item_wcu);
+            item_wcu
+        })
+        .sum();
+
     let mut per_table_indexes = if !images_match
         || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
     {

@@ -196,7 +196,9 @@ impl SqliteEngine {
         let mut needs_notify = false;
         for (op, (old_item, new_item)) in ops.iter().zip(op_items.iter()) {
             let indexes = &table_indexes[op_table_name(op)];
-            if old_item.is_some() || new_item.is_some() {
+            // A ConditionCheck changes no item, so no index.
+            let changed = !matches!(op, TransactWriteOp::ConditionCheck { .. });
+            if changed && (old_item.is_some() || new_item.is_some()) {
                 let n = enqueue_async_indexes(
                     &mut tx,
                     op_key_info(op),
@@ -561,7 +563,7 @@ async fn execute_transact_write_op(
                 *return_values_on_ccf,
                 existing.as_ref(),
             )?;
-            Ok((None, None))
+            Ok((existing.clone(), existing))
         }
     }
 }

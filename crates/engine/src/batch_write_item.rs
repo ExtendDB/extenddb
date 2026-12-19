@@ -244,9 +244,13 @@ async fn write_batch(
         HashMap::new();
     let mut total_wcu: f64 = 0.0;
     let mut per_table_wcu: HashMap<String, f64> = HashMap::new();
+    // Each write's old image is read whenever capacity is requested: a put
+    // is billed on the larger of its item and the item it replaces, a delete
+    // on the item it deletes, and INDEXES rates the index writes from it.
+    let need_old_for_capacity =
+        input.return_consumed_capacity != extenddb_core::types::ReturnConsumedCapacity::None;
     // Per-table per-index write units, populated only when INDEXES is
-    // requested: attributing them needs each write's old image, which is
-    // an extra read the aggregate-only shapes never pay for.
+    // requested.
     let want_index_cc =
         input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::Indexes;
     let mut per_table_gsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
@@ -318,49 +322,34 @@ async fn write_batch(
                 user_identity: None,
                 region: region.clone(),
             });
-            let need_old_for_stream = stream.is_some();
+            let need_old = stream.is_some() || need_old_for_capacity;
 
-            let (item_or_key, item_wcu, written) = match (&wr.put_request, &wr.delete_request) {
+            let (item_or_key, written) = match (&wr.put_request, &wr.delete_request) {
                 (Some(put), None) => {
-                    let item_wcu = capacity_helpers::write_capacity_units(
-                        capacity_helpers::billed_item_bytes(
-                            &put.item,
-                            item_size_bytes(&put.item),
-                            &key_info.vector_indexes,
-                        ),
-                    );
                     let written = data
                         .put_item(
                             key_info,
                             put.item.clone(),
-                            need_old_for_stream || want_index_cc,
+                            need_old,
                             None,
                             &empty_maps,
                             stream.as_ref(),
                         )
                         .await;
-                    (
-                        &put.item,
-                        item_wcu,
-                        written.map(|old| (old, Some(&put.item))),
-                    )
+                    (&put.item, written.map(|old| (old, Some(&put.item))))
                 }
                 (None, Some(del)) => {
-                    // TODO(fidelity): DynamoDB charges WCU based on old item size for deletes,
-                    // but old item size is not available here. Using key size as lower bound.
-                    let item_wcu =
-                        capacity_helpers::write_capacity_units(item_size_bytes(&del.key));
                     let written = data
                         .delete_item(
                             key_info,
                             &del.key,
-                            need_old_for_stream || want_index_cc,
+                            need_old,
                             None,
                             &empty_maps,
                             stream.as_ref(),
                         )
                         .await;
-                    (&del.key, item_wcu, written.map(|old| (old, None)))
+                    (&del.key, written.map(|old| (old, None)))
                 }
                 (None, None) | (Some(_), Some(_)) => {
                     unreachable!("the shape check in `check_request` rejects this request")
@@ -394,6 +383,22 @@ async fn write_batch(
                 Err(e) => return Err(storage_err_to_dynamo(e)),
             };
             applied += 1;
+            // The larger of the old and the new item, at their billed size
+            // (measured 2026-12-17 and 2026-12-18: a delete of a 1,536-byte
+            // item is billed 2, a put of 100 bytes over 3,000 bytes 3, and a
+            // delete of a key of 1,511 characters with no item 1).
+            let billed = |item: Option<&Item>| {
+                item.map_or(0, |item| {
+                    capacity_helpers::billed_item_bytes(
+                        item,
+                        item_size_bytes(item),
+                        &key_info.vector_indexes,
+                    )
+                })
+            };
+            let item_wcu = capacity_helpers::write_capacity_units(
+                billed(old_item.as_ref()).max(billed(new_item)),
+            );
 
             collect_icm_if_needed(
                 input.return_item_collection_metrics,
