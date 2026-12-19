@@ -114,9 +114,7 @@ fn an_empty_attributes_to_get_has_two_forms_and_an_order() {
 }
 
 fn start_key(key: Value) -> Option<String> {
-    let input: QueryInput =
-        serde_json::from_value(body(json!({"ExclusiveStartKey": key}))).unwrap();
-    message(start_key_numbers(&input))
+    message(start_key_numbers(Some(&key)))
 }
 
 #[test]
@@ -140,6 +138,108 @@ fn a_start_key_number_is_read_in_every_value() {
         start_key(json!({"pk": {"N": "1e126"}})).as_deref(),
         Some(
             "Number overflow. Attempting to store a number with magnitude larger than supported range"
+        )
+    );
+}
+
+#[test]
+fn a_start_key_reports_the_first_bad_number_by_name_ahead_of_other_faults() {
+    assert_eq!(
+        start_key(json!({"b": {"N": "zed"}, "a": {"N": "bob"}})).as_deref(),
+        Some("The parameter cannot be converted to a numeric value: bob")
+    );
+    // Measured 2026-12-18: a value with two types, or a NULL of false in
+    // another value, does not hide the number text.
+    assert_eq!(
+        start_key(json!({"x": {"N": "bob", "S": "a"}})).as_deref(),
+        Some("The parameter cannot be converted to a numeric value: bob")
+    );
+    assert_eq!(
+        start_key(json!({"x": {"N": "bob"}, "y": {"NULL": false}})).as_deref(),
+        Some("The parameter cannot be converted to a numeric value: bob")
+    );
+}
+
+const SELECT_NOPE: &str = "Value 'NOPE' at 'select' failed to satisfy constraint: Member must \
+                           satisfy enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, \
+                           ALL_PROJECTED_ATTRIBUTES]";
+const INDEX_SHORT: &str = "Value 'x' at 'indexName' failed to satisfy constraint: Member must \
+                           have length greater than or equal to 3";
+const RCC_NOPE: &str = "Value 'NOPE' at 'returnConsumedCapacity' failed to satisfy constraint: \
+                        Member must satisfy enum value set: [INDEXES, TOTAL, NONE]";
+const CONDITIONAL_NOPE: &str = "Value 'NOPE' at 'conditionalOperator' failed to satisfy \
+                                constraint: Member must satisfy enum value set: [OR, AND]";
+
+#[test]
+fn the_validator_form_lists_every_clause_in_the_services_order() {
+    let all = json!({
+        "Limit": 0.5, "AttributesToGet": [], "IndexName": "x", "Select": "NOPE",
+        "ReturnConsumedCapacity": "NOPE", "ConditionalOperator": "NOPE",
+    });
+    let text = format!(
+        "6 validation errors detected: {SELECT_NOPE}; {INDEX_SHORT}; {RCC_NOPE}; \
+         {CONDITIONAL_NOPE}; {LIMIT_ZERO}; Value '[]' at 'attributesToGet' failed to satisfy \
+         constraint: {ATG_SHORT}"
+    );
+    assert_eq!(checked(all).as_deref(), Some(text.as_str()));
+    // A bad enum alone is worded the same beside a valid float Limit.
+    let rcc = checked(json!({"Limit": 1.5, "ReturnConsumedCapacity": "NOPE"}));
+    assert_eq!(rcc.as_deref(), Some(one_error(RCC_NOPE).as_str()));
+}
+
+#[test]
+fn the_handler_form_puts_the_index_name_between_the_two_clauses() {
+    let text = format!(
+        "3 validation errors detected: Value at 'AttributesToGet' failed to satisfy constraint: \
+         {ATG_SHORT}; Value at 'IndexName' failed to satisfy constraint: Member must have \
+         length greater than or equal to 3; Value at 'Limit' failed to satisfy constraint: \
+         Member must have value greater than or equal to 1"
+    );
+    let all = json!({"Limit": 0, "AttributesToGet": [], "IndexName": "x", "Select": "NOPE"});
+    assert_eq!(checked(all).as_deref(), Some(text.as_str()));
+    // The index name alone is left to its own check.
+    assert_eq!(checked(json!({"IndexName": "x"})), None);
+}
+
+#[test]
+fn a_value_fault_beside_a_non_int32_limit_names_its_key() {
+    let nested = |levels: usize| (0..levels).fold(json!({"N": "1"}), |v, _| json!({"L": [v]}));
+    let bad = |limit: Value, values: Value| {
+        checked(json!({"Limit": limit, "ExpressionAttributeValues": values}))
+    };
+    assert_eq!(
+        bad(json!(1.5), json!({":p": {"S": "x"}, ":x": {"N": "bob"}})).as_deref(),
+        Some(
+            "ExpressionAttributeValues contains invalid value: The parameter cannot be \
+             converted to a numeric value: bob for key :x"
+        )
+    );
+    assert!(
+        bad(json!(1.5), json!({":z": nested(33)}))
+            .unwrap()
+            .ends_with("beyond supported limit for key :z")
+    );
+    assert!(
+        bad(json!(1), json!({":z": nested(33)}))
+            .unwrap()
+            .starts_with("Nesting Levels")
+    );
+}
+
+#[test]
+fn a_value_the_service_cannot_read_gets_the_validator_form_limit() {
+    let text = checked(json!({
+        "Limit": -3_000_000_000_i64, "ExpressionAttributeValues": {":u": {}},
+    }));
+    assert!(text.unwrap().contains("Value '-2147483648' at 'limit'"));
+    let atg = checked(json!({"AttributesToGet": [], "ExpressionAttributeValues": {":u": {}}}));
+    assert_eq!(
+        atg.as_deref(),
+        Some(
+            one_error(&format!(
+                "Value '[]' at 'attributesToGet' failed to satisfy constraint: {ATG_SHORT}"
+            ))
+            .as_str()
         )
     );
 }

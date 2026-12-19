@@ -18,7 +18,7 @@
 use serde_json::Value;
 
 use extenddb_core::error::{DynamoDbError, validation_errors_detected};
-use extenddb_core::types::{QueryInput, saturated_int32};
+use extenddb_core::types::saturated_int32;
 
 use super::{Fault, RETURN_CONSUMED_CAPACITY, SELECT, first_fault, sorted_entries};
 
@@ -40,60 +40,106 @@ fn atg_empty(body: &Value) -> bool {
     matches!(body.get("AttributesToGet"), Some(Value::Array(attrs)) if attrs.is_empty())
 }
 
-/// Refuse a `Limit` below 1 and an empty `AttributesToGet` in the service's
-/// form; see the module comment.
-///
-/// # Errors
-///
-/// `DynamoDbError::ValidationException` with the service's text.
-pub(super) fn limit_and_attributes_to_get(body: &Value) -> Result<(), DynamoDbError> {
-    let limit = body.get("Limit").and_then(Value::as_number);
-    let in_int32 = limit
-        .and_then(serde_json::Number::as_i64)
-        .is_some_and(|n| i32::try_from(n).is_ok());
-    let mut clauses = Vec::new();
-    if limit.is_none() || in_int32 {
-        if atg_empty(body) {
-            clauses.push(format!(
-                "Value at 'AttributesToGet' failed to satisfy constraint: {ATTRIBUTES_TO_GET_TOO_SHORT}"
-            ));
-        }
-        if limit
-            .and_then(serde_json::Number::as_i64)
-            .is_some_and(|n| n < 1)
-        {
-            clauses.push(format!(
-                "Value at 'Limit' failed to satisfy constraint: {LIMIT_TOO_SMALL}"
-            ));
-        }
-    } else if let Some(limit) = limit {
-        clauses.extend(crate::enum_clauses(
+/// Whether `Limit` is a number the request validator reads (see the module
+/// comment): a float, an exponent, or an integer outside int32.
+pub(super) fn validator_form(body: &Value) -> bool {
+    body.get("Limit")
+        .and_then(Value::as_number)
+        .is_some_and(|n| n.as_i64().is_none_or(|i| i32::try_from(i).is_err()))
+}
+
+/// The clauses of the request validator form, in the service's order
+/// (measured 2026-12-18): `select`, `indexName`, `returnConsumedCapacity`,
+/// `conditionalOperator`, `limit`, `attributesToGet`. The service answers a
+/// body it cannot read as one type, or that has a non-int32 `Limit`, in this
+/// form.
+pub(super) fn validator_clauses(body: &Value) -> Vec<String> {
+    let enums = |name: &'static str, valid: &'static [&'static str], api: &'static str| {
+        crate::enum_clauses(
             body,
-            &[
-                crate::EnumField {
-                    json_name: "Select",
-                    valid: SELECT,
-                    clause: crate::EnumClause::Named("select"),
-                },
-                crate::EnumField {
-                    json_name: "ReturnConsumedCapacity",
-                    valid: RETURN_CONSUMED_CAPACITY,
-                    clause: crate::EnumClause::Named("returnConsumedCapacity"),
-                },
-            ],
+            &[crate::EnumField {
+                json_name: name,
+                valid,
+                clause: crate::EnumClause::Named(api),
+            }],
+        )
+    };
+    let mut clauses = enums("Select", SELECT, "select");
+    if let Some(bound) = body
+        .get("IndexName")
+        .and_then(Value::as_str)
+        .and_then(crate::index_name_length::index_name_bound)
+    {
+        let name = body["IndexName"].as_str().unwrap_or_default();
+        clauses.push(format!(
+            "Value '{name}' at 'indexName' failed to satisfy constraint: Member must have length {bound}"
         ));
+    }
+    clauses.extend(enums(
+        "ReturnConsumedCapacity",
+        RETURN_CONSUMED_CAPACITY,
+        "returnConsumedCapacity",
+    ));
+    clauses.extend(enums(
+        "ConditionalOperator",
+        &["OR", "AND"],
+        "conditionalOperator",
+    ));
+    if let Some(limit) = body.get("Limit").and_then(Value::as_number) {
         let read = saturated_int32(limit);
         if read < 1 {
             clauses.push(format!(
                 "Value '{read}' at 'limit' failed to satisfy constraint: {LIMIT_TOO_SMALL}"
             ));
         }
+    }
+    if atg_empty(body) {
+        clauses.push(format!(
+            "Value '[]' at 'attributesToGet' failed to satisfy constraint: {ATTRIBUTES_TO_GET_TOO_SHORT}"
+        ));
+    }
+    clauses
+}
+
+/// Refuse a `Limit` below 1 and an empty `AttributesToGet` in the service's
+/// form; see the module comment.
+///
+/// # Errors
+///
+/// `DynamoDbError::ValidationException` with the service's text.
+pub(crate) fn limit_and_attributes_to_get(body: &Value) -> Result<(), DynamoDbError> {
+    let clauses = if validator_form(body) {
+        validator_clauses(body)
+    } else {
+        // The handler form: no enum clause, and the index name only beside
+        // another clause (it is refused alone by the table name gate).
+        let mut clauses = Vec::new();
         if atg_empty(body) {
             clauses.push(format!(
-                "Value '[]' at 'attributesToGet' failed to satisfy constraint: {ATTRIBUTES_TO_GET_TOO_SHORT}"
+                "Value at 'AttributesToGet' failed to satisfy constraint: {ATTRIBUTES_TO_GET_TOO_SHORT}"
             ));
         }
-    }
+        let below_one = body
+            .get("Limit")
+            .and_then(Value::as_i64)
+            .is_some_and(|n| n < 1);
+        if (!clauses.is_empty() || below_one)
+            && let Some(bound) = body
+                .get("IndexName")
+                .and_then(Value::as_str)
+                .and_then(crate::index_name_length::index_name_bound)
+        {
+            clauses.push(format!(
+                "Value at 'IndexName' failed to satisfy constraint: Member must have length {bound}"
+            ));
+        }
+        if below_one {
+            clauses.push(format!(
+                "Value at 'Limit' failed to satisfy constraint: {LIMIT_TOO_SMALL}"
+            ));
+        }
+        clauses
+    };
     if clauses.is_empty() {
         return Ok(());
     }
@@ -115,27 +161,23 @@ pub(crate) fn read_limit_as_int32(body: &mut Value) {
 }
 
 /// Refuse a number the service cannot read in any `N` value or `NS` member of
-/// the `ExclusiveStartKey`, key attribute or not, with the number text. The
-/// service reads the numbers before it compares the start key with the key
-/// schema, on the table and on an index. When several values are faulty it
-/// reports one of them (the order varies between sends); this takes the first
-/// by name. shortcut: a fault of another kind inside a value (an empty or
-/// null value) is left to the start key checks, fine until one is measured
-/// beside a bad number.
+/// the `ExclusiveStartKey` of a request `body`, key attribute or not, with the
+/// number text. The service reads the numbers before it compares the start key
+/// with the key schema, on the table and on an index, and ahead of the other
+/// faults of a value (several types, a `NULL` of false; measured 2026-12-18).
+/// When several values are faulty it reports one of them (the order varies
+/// between sends); this takes the first by name. shortcut: a fault of another
+/// kind inside a value (an empty value) is left to the start key checks, fine
+/// until one is measured beside a bad number.
 ///
 /// # Errors
 ///
 /// `DynamoDbError::ValidationException` with the number text.
-pub(crate) fn start_key_numbers(input: &QueryInput) -> Result<(), DynamoDbError> {
-    let Some(start_key) = input.exclusive_start_key.as_ref() else {
+pub(crate) fn start_key_numbers(start_key: Option<&Value>) -> Result<(), DynamoDbError> {
+    let Some(Value::Object(map)) = start_key else {
         return Ok(());
     };
-    let values: Vec<(String, Value)> = start_key
-        .iter()
-        .filter_map(|(name, value)| Some((name.clone(), serde_json::to_value(value).ok()?)))
-        .collect();
-    let map: serde_json::Map<String, Value> = values.into_iter().collect();
-    for (_, value) in sorted_entries(&map) {
+    for (_, value) in sorted_entries(map) {
         if let Some(fault @ (Fault::NotANumber(_) | Fault::Refused(_))) =
             first_fault(value, None, false)
         {

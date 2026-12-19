@@ -323,7 +323,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     validate_names(body)?;
 
     if let Some(values) = values {
-        validate_expression_attribute_value_numbers(values)?;
+        validate_expression_attribute_value_numbers(values, input_faults::validator_form(body))?;
     }
     crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
 }
@@ -596,17 +596,34 @@ fn number_fault(text: &str) -> Option<Fault<'_>> {
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 fn validate_expression_attribute_value_numbers(
     values: &Map<String, Value>,
+    per_key: bool,
 ) -> Result<(), DynamoDbError> {
-    refuse_first_fault(sorted_entries(values).into_iter().map(|(_, value)| value))?;
+    // Beside a `Limit` the request validator reads, the service words the
+    // fault with the key of the value (measured 2026-12-18).
+    let refuse = |text: String, key: &str| {
+        Err(DynamoDbError::ValidationException(if per_key {
+            format!("ExpressionAttributeValues contains invalid value: {text} for key {key}")
+        } else {
+            text
+        }))
+    };
+    for (key, value) in sorted_entries(values) {
+        if let Some(fault) = first_fault(value, None, false) {
+            return refuse(fault.request_time_text(), key);
+        }
+    }
     // A value 33 levels deep is refused with the item nesting text, ahead of
     // every expression check, whether an expression reads the value or not
     // (measured 2026-12-18, `L` and `M` alike).
-    sorted_entries(values)
-        .into_iter()
-        .filter_map(|(_, value)| AttributeValue::deserialize(value).ok())
-        .try_for_each(|value| {
-            extenddb_core::validation::validate_expression_value_nesting_depth(&value)
-        })
+    for (key, value) in sorted_entries(values) {
+        if let Ok(parsed) = AttributeValue::deserialize(value)
+            && let Err(DynamoDbError::ValidationException(text)) =
+                extenddb_core::validation::validate_expression_value_nesting_depth(&parsed)
+        {
+            return refuse(text, key);
+        }
+    }
+    Ok(())
 }
 
 /// Refuse the first fault [`first_fault`] finds in `values`, with its

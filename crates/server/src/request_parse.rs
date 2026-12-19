@@ -168,13 +168,51 @@ pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, Dy
     // The depth ceiling above keeps the disabled recursion limit from letting a
     // deep body overflow the stack. It bounds the body with its numbers
     // rewritten too, whose nesting is the same.
-    read_json(body, |body| {
+    let mut value = read_json(body, |body| {
         let mut de = serde_json::Deserializer::from_slice(body);
         de.disable_recursion_limit();
         let value = Value::deserialize(&mut de)?;
         de.end()?;
         Ok(value)
-    })
+    })?;
+    truncate_limit_decimal(body, &mut value);
+    Ok(value)
+}
+
+/// Replace a top-level `Limit` written as a decimal with the whole number
+/// before its point, still as a float. The service reads the decimal as the
+/// integer part it spells, however many digits follow (measured 2026-12-18:
+/// `0.99999999999999999999` is read as 0 and `1.99999999999999999999` as 1),
+/// while `Value` holds the nearest double, which is 1.0 and 2.0. A number with
+/// an exponent is left to the double. shortcut: only the top-level `Limit`,
+/// the one member this is measured on; revisit for `Segment` and
+/// `TotalSegments` of `Scan`.
+fn truncate_limit_decimal(body: &[u8], value: &mut Value) {
+    #[derive(serde::Deserialize)]
+    struct Limit<'a> {
+        #[serde(borrow, rename = "Limit")]
+        limit: Option<&'a serde_json::value::RawValue>,
+    }
+    if !matches!(value.get("Limit"), Some(Value::Number(n)) if n.is_f64()) {
+        return;
+    }
+    let Ok(Limit { limit: Some(raw) }) = serde_json::from_slice(body) else {
+        return;
+    };
+    let text = raw.get();
+    if text.contains(['e', 'E']) {
+        return;
+    }
+    let Some(whole) = text.split_once('.').map(|(whole, _)| whole) else {
+        return;
+    };
+    if let Some(number) = whole
+        .parse::<f64>()
+        .ok()
+        .and_then(serde_json::Number::from_f64)
+    {
+        value["Limit"] = Value::Number(number);
+    }
 }
 
 /// The check the handler makes of a request body before it authenticates the
@@ -501,6 +539,22 @@ fn serialization_refusal() -> DynamoDbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_decimal_keeps_only_its_whole_part() {
+        let read = |limit: &str| {
+            let body = format!(r#"{{"TableName":"t","Limit":{limit}}}"#);
+            parse_request_value(body.as_bytes(), 1).unwrap()["Limit"].as_f64()
+        };
+        assert_eq!(read("0.99999999999999999999"), Some(0.0));
+        assert_eq!(read("1.99999999999999999999"), Some(1.0));
+        assert_eq!(read("-0.99999999999999999999"), Some(-0.0));
+        assert_eq!(read("-1.99999999999999999999"), Some(-1.0));
+        assert_eq!(read("1.5"), Some(1.0));
+        assert_eq!(read("1e0"), Some(1.0));
+        let int = parse_request_value(br#"{"Limit":7}"#, 1).unwrap();
+        assert_eq!(int["Limit"].as_i64(), Some(7));
+    }
 
     /// A PutItem-shaped body whose `data` attribute is `wrappers` single-key
     /// maps around a string leaf: `{"M":{"n": ... {"S":"leaf"} ... }}`. Its

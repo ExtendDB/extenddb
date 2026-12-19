@@ -17,8 +17,8 @@ use extenddb_core::types::QueryInput;
 use serde_json::{Map, Value};
 
 use super::{
-    RETURN_CONSUMED_CAPACITY, SELECT, TYPE_DESCRIPTORS, first_fault, sorted_entries,
-    validate_name_keys, validate_names, validate_no_parameter_mix,
+    TYPE_DESCRIPTORS, first_fault, sorted_entries, validate_name_keys, validate_names,
+    validate_no_parameter_mix,
 };
 
 /// Whether the service cannot read `value` as exactly one AttributeValue type:
@@ -177,26 +177,10 @@ pub(super) fn unreadable_value_checks(
     body: &Value,
     values: &Map<String, Value>,
 ) -> Result<(), DynamoDbError> {
-    let mut violations: Vec<String> = [
-        enum_violation(body, "Select", "select", SELECT),
-        enum_violation(
-            body,
-            "ReturnConsumedCapacity",
-            "returnConsumedCapacity",
-            RETURN_CONSUMED_CAPACITY,
-        ),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
-        && limit < 1
-    {
-        violations.push(format!(
-            "Value '{limit}' at 'limit' failed to satisfy constraint: Member must have value \
-             greater than or equal to 1"
-        ));
-    }
+    // The service answers a body with a value it cannot read in the request
+    // validator form (measured 2026-12-18: `Limit` 0.5, -3000000000 and an
+    // empty `AttributesToGet` beside such a value).
+    let violations = super::input_faults::validator_clauses(body);
     if !violations.is_empty() {
         let count = violations.len();
         return Err(DynamoDbError::ValidationException(format!(
@@ -332,17 +316,4 @@ fn empty_name_fault(body: &Value) -> Result<(), DynamoDbError> {
         Err(fault) => Err(fault),
         Ok(_) => Ok(()),
     }
-}
-
-/// The enum violation clause for `field` when the body holds a string that is
-/// not one of `valid`.
-fn enum_violation(body: &Value, field: &str, api_name: &str, valid: &[&str]) -> Option<String> {
-    let value = body.get(field)?.as_str()?;
-    (!valid.contains(&value)).then(|| {
-        format!(
-            "Value '{value}' at '{api_name}' failed to satisfy constraint: Member must satisfy \
-             enum value set: [{}]",
-            valid.join(", ")
-        )
-    })
 }

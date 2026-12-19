@@ -51,27 +51,17 @@ pub(crate) fn check_request(
         .is_err()
         .then(|| request_limits::reread_fault(key_values(&body["RequestItems"])))
         .flatten();
+    // An empty AttributesToGet is reported ahead of every other fault, the
+    // deserializer's included (measured 2026-12-18, beside an invalid
+    // ReturnConsumedCapacity); `bounds` holds its clauses.
+    if request_limits::has_empty_attributes_to_get(&body) {
+        bounds.clone()?;
+    }
     let input: BatchGetItemInput = request_limits::read(body).map_err(|fault| match &total {
         Err(count) => request_limits::over_total("BatchGetItem", fault, &bounds, count, reread),
         Ok(()) => fault,
     })?;
 
-    // An empty AttributesToGet is reported ahead of the table and key counts,
-    // a NULL key and the mix check (measured 2026-12-15 and 2026-12-18). With
-    // several tables the first by name.
-    let empty = input
-        .request_items
-        .iter()
-        .filter(|(_, ka)| ka.attributes_to_get.as_ref().is_some_and(Vec::is_empty))
-        .map(|(table, _)| table)
-        .min();
-    if let Some(table) = empty {
-        return Err(
-            crate::query_key_values::input_faults::empty_attributes_to_get(&format!(
-                "RequestItems.{table}.member.AttributesToGet"
-            )),
-        );
-    }
     bounds?;
 
     // Reject mixing expression and non-expression parameters anywhere in the

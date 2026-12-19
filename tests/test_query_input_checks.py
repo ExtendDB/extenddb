@@ -16,6 +16,8 @@ import uuid
 import pytest
 
 from conftest import wait_for_active
+import json
+
 from raw_signed_request import client_post
 
 MIN_ONE = "Member must have value greater than or equal to 1"
@@ -28,6 +30,18 @@ SELECT_BAD = (
     "Value 'NOPE' at 'select' failed to satisfy constraint: Member must satisfy "
     "enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, ALL_PROJECTED_ATTRIBUTES]"
 )
+
+
+def raw_post(client, operation: str, body: bytes) -> tuple[int, dict]:
+    """POST the bytes as written, signed with `client`'s credentials."""
+    from botocore.awsrequest import AWSRequest
+
+    req = AWSRequest(method="POST", url=client.meta.endpoint_url, data=body,
+                     headers={"Content-Type": "application/x-amz-json-1.0",
+                              "X-Amz-Target": f"DynamoDB_20120810.{operation}"})
+    client._request_signer.sign(operation, req)
+    resp = client._endpoint.http_session.send(req.prepare())
+    return resp.status_code, json.loads(resp.content.decode("utf-8", "replace") or "{}")
 
 
 def one(clause: str) -> str:
@@ -57,6 +71,14 @@ def table(dynamodb_client):
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"},
         ],
+        LocalSecondaryIndexes=[{
+            "IndexName": "ByRank",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "rank", "KeyType": "RANGE"},
+            ],
+            "Projection": {"ProjectionType": "ALL"},
+        }],
         GlobalSecondaryIndexes=[{
             "IndexName": "ByTag",
             "KeySchema": [
@@ -128,21 +150,75 @@ def test_fractional_limit_reads_as_its_integer_part(dynamodb_client, table, limi
 
 def test_fractional_limit_reports_the_enums_with_it(dynamodb_client, table):
     refused(
-        query(dynamodb_client, table, Limit=0.5, Select="NOPE", AttributesToGet=[]),
-        "3 validation errors detected: "
+        query(dynamodb_client, table, Limit=0.5, Select="NOPE", ReturnConsumedCapacity="NOPE",
+              ConditionalOperator="NOPE", IndexName="x"),
+        "5 validation errors detected: "
         f"{SELECT_BAD}; "
-        f"Value '0' at 'limit' failed to satisfy constraint: {MIN_ONE}; "
-        f"Value '[]' at 'attributesToGet' failed to satisfy constraint: {ATG_SHORT}",
+        "Value 'x' at 'indexName' failed to satisfy constraint: Member must have length "
+        "greater than or equal to 3; "
+        "Value 'NOPE' at 'returnConsumedCapacity' failed to satisfy constraint: Member must "
+        "satisfy enum value set: [INDEXES, TOTAL, NONE]; "
+        "Value 'NOPE' at 'conditionalOperator' failed to satisfy constraint: Member must "
+        "satisfy enum value set: [OR, AND]; "
+        f"Value '0' at 'limit' failed to satisfy constraint: {MIN_ONE}",
     )
+
+
+def test_fractional_limit_with_an_empty_attributes_to_get_reports_both(dynamodb_client, table):
+    status, body = query(dynamodb_client, table, Limit=0.5, AttributesToGet=[])
+    assert status == 400, body
+    clauses = {
+        f"Value '0' at 'limit' failed to satisfy constraint: {MIN_ONE}",
+        f"Value '[]' at 'attributesToGet' failed to satisfy constraint: {ATG_SHORT}",
+    }
+    # The service lists these two in either order.
+    assert body["message"] in {
+        f"2 validation errors detected: {a}; {b}" for a in clauses for b in clauses if a != b
+    }, body
 
 
 def test_integer_limit_reports_no_enum(dynamodb_client, table):
     refused(
-        query(dynamodb_client, table, Limit=0, Select="NOPE", AttributesToGet=[]),
-        "2 validation errors detected: "
+        query(dynamodb_client, table, Limit=0, Select="NOPE", AttributesToGet=[], IndexName="x"),
+        "3 validation errors detected: "
         f"Value at 'AttributesToGet' failed to satisfy constraint: {ATG_SHORT}; "
+        "Value at 'IndexName' failed to satisfy constraint: Member must have length "
+        "greater than or equal to 3; "
         f"Value at 'Limit' failed to satisfy constraint: {MIN_ONE}",
     )
+
+
+def test_a_value_fault_beside_a_fractional_limit_names_its_key(dynamodb_client, table):
+    refused(
+        query(dynamodb_client, table, Limit=1.5, values={":x": {"N": "bob"}}),
+        "ExpressionAttributeValues contains invalid value: The parameter cannot be "
+        "converted to a numeric value: bob for key :x",
+    )
+    refused(
+        query(dynamodb_client, table, Limit=1.5, values={":z": nested(33)}),
+        "ExpressionAttributeValues contains invalid value: " + NESTING + " for key :z",
+    )
+
+
+@pytest.mark.parametrize("limit, read", [
+    (b"0.99999999999999999999", 0),
+    (b"-0.99999999999999999999", 0),
+])
+def test_a_long_decimal_limit_keeps_only_its_whole_part(dynamodb_client, table, limit, read):
+    body = (b'{"TableName":"' + table.encode() + b'","Limit":' + limit +
+            b',"KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":{"S":"p0"}}}')
+    status, answer = raw_post(dynamodb_client, "Query", body)
+    assert status == 400, answer
+    assert answer["message"] == one(
+        f"Value '{read}' at 'limit' failed to satisfy constraint: {MIN_ONE}")
+
+
+def test_a_long_decimal_limit_reads_one_item(dynamodb_client, table):
+    body = (b'{"TableName":"' + table.encode() + b'","Limit":1.99999999999999999999,'
+            b'"KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":{"S":"p0"}}}')
+    status, answer = raw_post(dynamodb_client, "Query", body)
+    assert status == 200, answer
+    assert answer["Count"] == 1
 
 
 @pytest.mark.parametrize("extra", [
@@ -177,6 +253,40 @@ def test_get_item_refuses_an_empty_attributes_to_get(dynamodb_client, table):
                         {"TableName": table, "Key": key, "AttributesToGet": [], **extra}),
             one(f"Value at 'AttributesToGet' failed to satisfy constraint: {ATG_SHORT}"),
         )
+
+
+def test_get_item_empty_attributes_to_get_comes_before_the_deserializer(dynamodb_client, table):
+    key = {"pk": {"S": "p0"}, "sk": {"S": "s1"}}
+    for extra in ({"ReturnConsumedCapacity": "NOPE"}, {"TableName": table + "-missing"}):
+        refused(
+            client_post(dynamodb_client, "GetItem",
+                        {"TableName": table, "Key": key, "AttributesToGet": [], **extra}),
+            one(f"Value at 'AttributesToGet' failed to satisfy constraint: {ATG_SHORT}"),
+        )
+
+
+def test_batch_get_item_joins_every_table_and_the_key_clauses(dynamodb_client, table):
+    path = "Value at 'RequestItems.{}.member.{}' failed to satisfy constraint: {}"
+    keys = [{"pk": {"S": "p0"}, "sk": {"S": "s1"}}]
+    status, body = client_post(dynamodb_client, "BatchGetItem", {"RequestItems": {
+        table: {"Keys": keys, "AttributesToGet": []},
+        table + "-b": {"Keys": keys, "AttributesToGet": []},
+    }, "ReturnConsumedCapacity": "NOPE"})
+    assert status == 400, body
+    # The service lists the tables in either order.
+    first = path.format(table, "AttributesToGet", ATG_SHORT)
+    second = path.format(table + "-b", "AttributesToGet", ATG_SHORT)
+    assert body["message"] in {
+        f"2 validation errors detected: {first}; {second}",
+        f"2 validation errors detected: {second}; {first}",
+    }, body
+    refused(
+        client_post(dynamodb_client, "BatchGetItem", {"RequestItems": {
+            table: {"Keys": [], "AttributesToGet": []}}}),
+        "2 validation errors detected: "
+        + path.format(table, "AttributesToGet", ATG_SHORT) + "; "
+        + path.format(table, "Keys", "Member must have length greater than or equal to 1"),
+    )
 
 
 def test_batch_get_item_names_the_table_in_the_path(dynamodb_client, table):
@@ -260,6 +370,24 @@ def test_malformed_number_in_an_index_key(dynamodb_client, table):
                                  "pk": {"S": "p0"}, "sk": {"S": "s1"}}),
         NOT_A_NUMBER + "nope",
     )
+
+
+def test_malformed_number_in_a_local_index_key(dynamodb_client, table):
+    refused(
+        query(dynamodb_client, table, IndexName="ByRank",
+              ExclusiveStartKey={"pk": {"S": "p0"}, "rank": {"N": "1.2.3"}, "sk": {"S": "s1"}}),
+        NOT_A_NUMBER + "1.2.3",
+    )
+
+
+def test_a_number_fault_comes_ahead_of_other_faults_in_the_start_key(dynamodb_client, table):
+    for key in (
+        {"pk": {"S": "p0"}, "sk": {"S": "s1"}, "x": {"N": "bob"}, "y": {"NULL": False}},
+        {"pk": {"S": "p0"}, "sk": {"S": "s1"}, "x": {"N": "bob", "S": "a"}},
+        {"pk": {"S": "p0"}, "sk": {"S": "s1"}, "x": {"M": {"n": {"N": "bob"}}}},
+        {"pk": {"S": "p0"}, "sk": {"S": "s1"}, "x": {"L": [{"N": "bob"}]}},
+    ):
+        refused(start_key(dynamodb_client, table, key), NOT_A_NUMBER + "bob")
 
 
 def test_start_key_number_comes_after_the_expression_checks_and_before_the_table(dynamodb_client, table):

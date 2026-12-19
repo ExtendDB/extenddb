@@ -32,6 +32,11 @@ pub fn check_read_index_name(body: &Value, scan: bool) -> Result<(), DynamoDbErr
     let Some(name) = body.get("IndexName").and_then(Value::as_str) else {
         return Ok(());
     };
+    // An empty AttributesToGet or a Limit below 1 beside the bad name is
+    // reported with it, in one answer.
+    if !scan {
+        crate::query_key_values::input_faults::limit_and_attributes_to_get(body)?;
+    }
     check_index_name_length(name).map_err(|length| {
         let mut body = readable_for_shape_check(body).into_owned();
         // The service answers a missing or null TableName with a
@@ -53,18 +58,25 @@ pub fn check_read_index_name(body: &Value, scan: bool) -> Result<(), DynamoDbErr
 ///
 /// `ValidationException` with the service's text for the bound `name` breaks.
 pub fn check_index_name_length(name: &str) -> Result<(), DynamoDbError> {
-    let length = name.chars().count();
-    let bound = if length < MIN {
-        format!("greater than or equal to {MIN}")
-    } else if length > MAX {
-        format!("less than or equal to {MAX}")
-    } else {
+    let Some(bound) = index_name_bound(name) else {
         return Ok(());
     };
     Err(DynamoDbError::ValidationException(format!(
         "1 validation error detected: Value at 'IndexName' failed to satisfy constraint: \
          Member must have length {bound}"
     )))
+}
+
+/// The bound `name` breaks, worded as in the service's constraint text.
+pub(crate) fn index_name_bound(name: &str) -> Option<String> {
+    let length = name.chars().count();
+    if length < MIN {
+        Some(format!("greater than or equal to {MIN}"))
+    } else if length > MAX {
+        Some(format!("less than or equal to {MAX}"))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -136,13 +148,27 @@ mod tests {
             // These rows pin ExtendDB's valueless clause. The service answers
             // other messages for them (#2046).
             for (member, value) in [
-                ("Limit", json!(0)),
                 ("ConsistentRead", json!("true")),
                 ("TableName", Value::Null),
             ] {
                 let mut body = base.clone();
                 body[member] = value;
                 assert!(!shape(body, scan), "{member} scan={scan}");
+            }
+            // A Query lists the name and a Limit below 1 together, as the
+            // service does (measured 2026-12-18); a Scan keeps the one clause.
+            let mut low = base.clone();
+            low["Limit"] = json!(0);
+            if scan {
+                assert!(!shape(low, scan));
+            } else {
+                let Err(DynamoDbError::ValidationException(both)) =
+                    check_read_index_name(&low, scan)
+                else {
+                    panic!("the name and the Limit are both refused");
+                };
+                assert!(both.starts_with("2 validation errors detected: Value at 'IndexName'"));
+                assert!(both.ends_with("Value at 'Limit' failed to satisfy constraint: Member must have value greater than or equal to 1"));
             }
             let no_table = json!({ "IndexName": "gg" });
             assert!(!shape(no_table.clone(), scan));

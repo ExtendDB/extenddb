@@ -419,7 +419,63 @@ pub(crate) fn raw_checks(
         })
         .collect();
     let total = check_batch_total(operation, tables.iter().filter_map(|t| t.1));
-    (check_batch_counts(operation, &tables), total)
+    let counts = check_batch_counts(operation, &tables);
+    let counts = if operation == "BatchGetItem" {
+        with_empty_attributes_to_get(map, counts)
+    } else {
+        counts
+    };
+    (counts, total)
+}
+
+/// Whether a table of a `BatchGetItem` `body` has an empty `AttributesToGet`.
+pub(crate) fn has_empty_attributes_to_get(body: &Value) -> bool {
+    body.get("RequestItems")
+        .and_then(Value::as_object)
+        .is_some_and(|map| {
+            map.values()
+                .any(|entry| empty_list(entry, "AttributesToGet"))
+        })
+}
+
+fn empty_list(entry: &Value, member: &str) -> bool {
+    matches!(entry.get(member), Some(Value::Array(items)) if items.is_empty())
+}
+
+/// `counts` with a clause for each table whose `AttributesToGet` is empty
+/// (measured 2026-12-15 and 2026-12-18: the service joins them with the
+/// `Keys` clauses of the same request, the `AttributesToGet` clause of a
+/// table ahead of its `Keys` clause, and ahead of every other fault of the
+/// body). The service lists the tables in a different order from one send to
+/// the next; this lists them by name.
+fn with_empty_attributes_to_get(
+    map: &serde_json::Map<String, Value>,
+    counts: Result<(), DynamoDbError>,
+) -> Result<(), DynamoDbError> {
+    let mut empty: Vec<&String> = map
+        .iter()
+        .filter(|(_, entry)| empty_list(entry, "AttributesToGet"))
+        .map(|(table, _)| table)
+        .collect();
+    if empty.is_empty() {
+        return counts;
+    }
+    empty.sort();
+    let mut parts: Vec<String> = empty
+        .into_iter()
+        .map(|table| {
+            format!(
+                "Value at 'RequestItems.{table}.member.AttributesToGet' failed to satisfy \
+                 constraint: Member must have length greater than or equal to 1"
+            )
+        })
+        .collect();
+    if let Err(DynamoDbError::ValidationException(text)) = &counts
+        && let Some((_, clauses)) = text.split_once(" detected: ")
+    {
+        parts.extend(clauses.split("; ").map(str::to_owned));
+    }
+    Err(validation_refusal(parts))
 }
 
 /// `body` read as `T`: an owned body is moved into it, and a borrowed one is
