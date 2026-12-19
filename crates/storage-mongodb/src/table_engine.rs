@@ -19,10 +19,11 @@ use extenddb_core::types::{
 use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
-    changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
-    index_arn, merge_attribute_definitions, reported_status, sk_info, stream_arn, table_arn,
-    table_class_updates, table_throughput_description,
+    StoredCapacity, TableThroughputRecord, answer_status, billing_mode_summary,
+    capacity_change_in_window, changes_capacity, class_change_in_window,
+    effective_attribute_definitions, enters_updating, index_arn, merge_attribute_definitions,
+    reported_status, sk_info, stream_arn, table_arn, table_class_updates,
+    table_throughput_description,
 };
 
 use crate::MongoEngine;
@@ -1838,25 +1839,16 @@ impl MongoEngine {
             }
         });
 
-        let billing_str = doc.get_str("billing_mode").unwrap_or("PROVISIONED");
-        let billing_mode = match billing_str {
-            "PAY_PER_REQUEST" => BillingMode::PayPerRequest,
-            _ => BillingMode::Provisioned,
-        };
+        let throughput = doc
+            .get("provisioned_throughput")
+            .and_then(|b| bson::from_bson(b.clone()).ok());
+        let pt_desc = table_throughput_description(throughput);
 
-        let pt_desc = table_throughput_description(
-            doc.get("provisioned_throughput")
-                .and_then(|b| bson::from_bson(b.clone()).ok()),
+        let billing_summary = billing_mode_summary(
+            doc.get_str("billing_mode").ok() == Some("PAY_PER_REQUEST"),
+            throughput.as_ref(),
+            creation_dt,
         );
-
-        let billing_summary = if billing_mode == BillingMode::PayPerRequest {
-            Some(BillingModeSummary {
-                billing_mode: BillingMode::PayPerRequest,
-                last_update_to_pay_per_request_date_time: Some(creation_dt),
-            })
-        } else {
-            None
-        };
 
         // Fetch indexes
         let indexes_coll = self.catalog_db.collection::<Document>("indexes");

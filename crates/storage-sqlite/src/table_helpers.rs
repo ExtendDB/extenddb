@@ -6,13 +6,14 @@
 //! they are fetched as `String` and parsed here.
 
 use extenddb_core::types::{
-    AttributeDefinition, BillingMode, BillingModeSummary, GsiDescription, KeySchemaElement,
-    LsiDescription, Projection, ProvisionedThroughput, ProvisionedThroughputDescription,
-    SseDescription, SseType, TableDescription, TableStatus,
+    AttributeDefinition, GsiDescription, KeySchemaElement, LsiDescription, Projection,
+    ProvisionedThroughput, ProvisionedThroughputDescription, SseDescription, SseType,
+    TableDescription, TableStatus,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    TableThroughputRecord, index_arn, parse_warm_throughput_record, reported_status, stream_arn,
+    TableThroughputRecord, billing_mode_summary, index_arn, parse_warm_throughput_record,
+    reported_status, stream_arn,
 };
 use extenddb_storage::vector_catalog::{VectorIndexCatalogRow, vector_index_descriptions};
 
@@ -297,11 +298,12 @@ impl SqliteEngine {
         // One clock read for the throughput and the status, so both compare
         // the end of an UPDATING window with the same instant.
         let now = time::OffsetDateTime::now_utc();
-        let provisioned_throughput = row
+        let throughput = row
             .provisioned_throughput
             .as_deref()
             .map(|s| parse_json::<TableThroughputRecord>(s, "provisioned_throughput"))
-            .transpose()?
+            .transpose()?;
+        let provisioned_throughput = throughput
             .map(|record| {
                 record.description((now - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64())
             })
@@ -328,14 +330,11 @@ impl SqliteEngine {
             .map(|dt| dt.unix_timestamp() as f64)
             .unwrap_or(0.0);
 
-        let billing_mode_summary = if row.billing_mode == "PAY_PER_REQUEST" {
-            Some(BillingModeSummary {
-                billing_mode: BillingMode::PayPerRequest,
-                last_update_to_pay_per_request_date_time: Some(creation_epoch),
-            })
-        } else {
-            None
-        };
+        let billing_mode_summary = billing_mode_summary(
+            row.billing_mode == "PAY_PER_REQUEST",
+            throughput.as_ref(),
+            creation_epoch,
+        );
 
         let latest_stream_arn = row
             .stream_label
