@@ -165,7 +165,7 @@ impl SqliteEngine {
             stored_transition_at,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
         let restore_target = status == "CREATING"
-            && Self::restore_summary_on(&mut *tx, &table_id, &TableStatus::Creating)
+            && Self::restore_summary_on(&mut tx, &table_id, &TableStatus::Creating)
                 .await?
                 .is_some();
         refuse_unless_active(&status, restore_target, &input.table_name)?;
