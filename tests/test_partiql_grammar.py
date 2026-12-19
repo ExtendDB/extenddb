@@ -226,6 +226,99 @@ def test_an_is_filter_reads_the_length_after_the_type(dynamodb_client, stable):
     )
 
 
+ARITY = "type argument timestamp must have arity of 0..0"
+
+
+@pytest.mark.parametrize(
+    ("test", "message"),
+    [
+        ("IS TIMESTAMP WITH TIME ZONE", "Unexpected token after expression"),
+        ("IS TIMESTAMP(3)", "is " + ARITY),
+        ("IS TIMESTAMP(3) WITH TIME ZONE", "is " + ARITY),
+        ("IS NOT TIMESTAMP(3)", "is_not " + ARITY),
+        ("IS TIMESTAMP(1 + 2)", "is " + ARITY),
+        ("IS TIMESTAMP(SELECT * FROM t)", "is " + ARITY),
+        ("IS TIMESTAMP((SELECT * FROM t))", "is " + ARITY),
+        ("IS TIMESTAMP(1, SELECT * FROM t)", "is " + ARITY),
+        ("IS TIMESTAMP(((SELECT * FROM t)))", "is " + ARITY),
+        ("IS TIMESTAMP(1 + (SELECT * FROM t))", "is " + ARITY),
+        ("IS TIMESTAMP(EXISTS(SELECT * FROM t))", "is " + ARITY),
+        ("IS TIMESTAMP((SELECT * FROM t) + 1)", "is " + ARITY),
+        ("IS TIMESTAMP((SELECT * FROM t) = 1)", "is " + ARITY),
+        ("IS NOT TIMESTAMP(((SELECT * FROM t)))", "is_not " + ARITY),
+        ("IS TIMESTAMP(select * from t)", "is " + ARITY),
+        ("IS TIMESTAMP((SELECT * FROM t)", "Expected RIGHT_PAREN"),
+        ("IS TIMESTAMP(1 + (select * from t))", "is " + ARITY),
+        ("IS TIMESTAMP(3", "Expected RIGHT_PAREN"),
+        ("IS TIMESTAMP(1 2)", "Expected RIGHT_PAREN"),
+        ("IS TIMESTAMP(3 WITH", "Expected RIGHT_PAREN"),
+        ("IS TIMESTAMP(3 foo)", "Expected RIGHT_PAREN"),
+        ("IS NOT TIMESTAMP(3", "Expected RIGHT_PAREN"),
+        ("IS TIMESTAMP()", "Unexpected term"),
+        ("IS TIMESTAMP(3,)", "Unexpected term"),
+        ("IS TIMESTAMP(3,,4)", "Unexpected term"),
+        ("IS TIMESTAMP(=)", "Unexpected operator"),
+        ("IS TIMESTAMP(AND)", "Unexpected operator"),
+    ],
+)
+def test_a_timestamp_type_takes_no_time_zone_and_no_precision(dynamodb_client, stable, test, message):
+    for statement in (
+        f"SELECT * FROM \"{stable}\" WHERE pk = 'x' AND a {test}",
+        f"UPDATE \"{stable}\" SET b = 1 WHERE pk = 'x' AND a {test}",
+        f"DELETE FROM \"{stable}\" WHERE pk = 'x' AND a {test}",
+        f"a {test}",
+    ):
+        assert _message(dynamodb_client, statement) == WF + message, statement
+
+
+@pytest.mark.parametrize(
+    "argument",
+    ["(SELECT * FROM t)", "((SELECT * FROM t))", "1 + (SELECT * FROM t)", "EXISTS(SELECT * FROM t)"],
+)
+def test_a_subquery_in_an_is_timestamp_argument_list_in_each_operation(dynamodb_client, stable, argument):
+    statement = f"SELECT * FROM \"{stable}\" WHERE pk = 'x' AND a IS TIMESTAMP({argument})"
+    expected = WF + "is " + ARITY
+    assert _message(dynamodb_client, statement) == expected
+    resp = dynamodb_client.batch_execute_statement(Statements=[{"Statement": statement}])
+    assert resp["Responses"] == [{"Error": {"Code": "ValidationError", "Message": expected}}]
+    with pytest.raises(ClientError) as e:
+        dynamodb_client.execute_transaction(TransactStatements=[{"Statement": statement}])
+    assert e.value.response["Error"]["Message"] == f"Validation failed in TransactStatements[0]: {expected}"
+
+
+def test_a_subquery_in_an_is_timestamp_argument_list_in_a_set_value(dynamodb_client, stable):
+    statement = f"UPDATE \"{stable}\" SET b = a IS TIMESTAMP(1 + (SELECT * FROM t)) WHERE pk = 'x'"
+    assert _message(dynamodb_client, statement) == WF + "is " + ARITY
+
+
+def test_an_is_timestamp_precision_in_a_set_value(dynamodb_client, stable):
+    statement = f"UPDATE \"{stable}\" SET b = a IS TIMESTAMP(3) WHERE pk = 'x'"
+    assert _message(dynamodb_client, statement) == WF + "is " + ARITY
+
+
+def test_an_is_not_timestamp_precision_after_a_comparison(dynamodb_client, stable):
+    for statement in (
+        f"SELECT * FROM \"{stable}\" WHERE pk = 'x' AND a = 1 IS NOT TIMESTAMP(3)",
+        f"UPDATE \"{stable}\" SET b = 1 WHERE pk = 'x' AND a = 1 IS NOT TIMESTAMP(3)",
+        f"DELETE FROM \"{stable}\" WHERE pk = 'x' AND a = 1 IS NOT TIMESTAMP(3)",
+    ):
+        assert _message(dynamodb_client, statement) == WF + "is_not " + ARITY, statement
+
+
+def test_an_is_not_timestamp_precision_in_a_set_value(dynamodb_client, stable):
+    statement = f"UPDATE \"{stable}\" SET b = a IS NOT TIMESTAMP(3) WHERE pk = 'x'"
+    assert _message(dynamodb_client, statement) == WF + "is_not " + ARITY
+
+
+def test_a_time_type_with_a_precision_is_read_and_refused_for_its_type(dynamodb_client, stable):
+    statement = f"SELECT * FROM \"{stable}\" WHERE pk = 'x' AND a IS TIME(3)"
+    column = statement.index(" a IS ") + 2
+    assert _message(dynamodb_client, statement) == (
+        "Unsupported data type for IS operator: TimeType. Supported data types are "
+        f"[MISSING, NULL, BOOLEAN, BLOB, STRING, NUMERIC, STRUCT, TUPLE, LIST] at 1:{column}:1"
+    )
+
+
 def test_an_is_test_on_a_parameter(dynamodb_client, stable):
     statement = f"SELECT * FROM \"{stable}\" WHERE pk = 'x' AND ? IS NULL"
     assert _message(dynamodb_client, statement, Parameters=[{"S": "v"}]) == (

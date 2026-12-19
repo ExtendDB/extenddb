@@ -325,7 +325,7 @@ impl Parser {
         }
         if self.eat_keyword("IS") {
             let negated = self.eat_keyword("NOT");
-            self.type_name()?;
+            self.type_name(if negated { "is_not" } else { "is" })?;
             return Ok(if negated {
                 BareForm::Operator
             } else {
