@@ -14,7 +14,9 @@ bytes. A write that 1.2.0 applied, or answered with
 `ConditionalCheckFailedException`, is now refused. A map of 100,000 entries
 aborted the 1.2.0 server with a stack overflow. On a MongoDB table with no
 stream and no GSI, 1.2.0 sent the condition of an `UpdateItem` or `DeleteItem`
-to MongoDB as a filter. MongoDB refused the filter of a map of 100 or more
-entries, and 1.2.0 answered HTTP 500. This release refuses such a map when it
-is over 409,600 bytes and evaluates it otherwise. No catalog migration or
-configuration change is required.
+to MongoDB as a filter. It did so only when MongoDB could evaluate each entry,
+as it can `Exists: false` and a string value. MongoDB refused the filter of a
+map of 100 such entries or more, and of some maps of 99, and 1.2.0 answered
+HTTP 500. This release refuses such a map when it is over 409,600 bytes and
+evaluates it otherwise. No catalog migration or configuration change is
+required.
