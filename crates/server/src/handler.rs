@@ -566,7 +566,7 @@ async fn serve_request(
     let older = older_form(operation, depth, &input);
     if older
         && crate::authz_resource::cross_account::find(operation, &input, &account_id).is_none()
-        && let Err(e) = expected_nesting::check_older_form(operation, &input, &state, &account_id)
+        && let Err(e) = expected_nesting::check_older_form(operation, &input, state, &account_id)
     {
         record_refused_request(&state.metrics, &e, &account_id, operation);
         return Err(Refused {
