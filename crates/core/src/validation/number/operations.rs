@@ -42,13 +42,14 @@
 //!
 //! [`validate_and_normalize_number`]: super::validate_and_normalize_number
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::{MAX_MAGNITUDE, MAX_SIGNIFICANT_DIGITS, MIN_MAGNITUDE, NumberFault, normalize_number};
 use crate::error::DynamoDbError;
 use crate::types::{
-    AttributeValue, BatchWriteItemInput, DeleteItemInput, ExpectedAttributeValue, GetItemInput,
-    Item, PutItemInput, TransactGetItem, TransactWriteItem, UpdateItemInput,
+    AttributeValue, BatchWriteItemInput, DeleteItemInput, GetItemInput, Item, PutItemInput,
+    TransactGetItem, TransactWriteItem, UpdateItemInput,
 };
 
 /// The prefix `PutItem`, `UpdateItem` and `DeleteItem` put on the message.
@@ -98,9 +99,9 @@ pub fn delete_item_key(input: &DeleteItemInput) -> Result<(), DynamoDbError> {
     item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)
 }
 
-/// Refuse `DeleteItem` `ExpressionAttributeValues` holding a value nested too
-/// deep or a number the service cannot read, whether or not an expression
-/// reads the value.
+/// Refuse `DeleteItem` `ExpressionAttributeValues` holding a value of 33
+/// wrappers or more or a number the service cannot read, whether or not an
+/// expression reads the value.
 ///
 /// # Errors
 ///
@@ -118,9 +119,9 @@ pub fn update_item_key(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
     item_numbers(EmptyText::WithColon, &input.key).map_err(single_write)
 }
 
-/// Refuse `PutItem` `ExpressionAttributeValues` holding a value nested too
-/// deep or a number the service cannot read, whether or not an expression
-/// reads the value.
+/// Refuse `PutItem` `ExpressionAttributeValues` holding a value of 33
+/// wrappers or more or a number the service cannot read, whether or not an
+/// expression reads the value.
 ///
 /// # Errors
 ///
@@ -129,9 +130,25 @@ pub fn put_item_values(input: &PutItemInput) -> Result<(), DynamoDbError> {
     values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
-/// Refuse a legacy `Expected` map of `PutItem`, `DeleteItem` or `UpdateItem`
-/// holding a number the service cannot read in a `Value` or an
-/// `AttributeValueList` member.
+/// Refuse `PutItem` or `DeleteItem` `ExpressionAttributeValues` holding a
+/// value nested as deep as an item may not, whether or not an expression
+/// reads the value. The handlers run this after a condition path into a key
+/// attribute: beside such a path, a value of 32 wrappers answers the path
+/// (measured 2026-12-14).
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the service's text.
+pub fn single_write_values_nesting<'a>(
+    values: impl IntoIterator<Item = &'a AttributeValue>,
+) -> Result<(), DynamoDbError> {
+    crate::validation::validate_attribute_values_nesting_depth(values)
+        .map_err(|err| single_write(message(err)))
+}
+
+/// Refuse a `Value` or an `AttributeValueList` member of a legacy `Expected`
+/// map of `PutItem`, `DeleteItem` or `UpdateItem` holding a number the
+/// service cannot read, nested ones included.
 ///
 /// Measured 2026-11-11 (us-east-1, each request twice) on items that do not
 /// exist: `abc` and `1E2147483648` in `Expected {a: {Value: N}}` answer a
@@ -141,30 +158,48 @@ pub fn put_item_values(input: &PutItemInput) -> Result<(), DynamoDbError> {
 /// same places answers the prefix and `The parameter cannot be converted to a
 /// numeric value: `, with nothing after the colon. `1E125` in the same
 /// `PutItem` request answers `ConditionalCheckFailedException`, so the number
-/// is read ahead of the condition. Attributes are visited in name order, and
-/// a `Value` ahead of the list.
+/// is read ahead of the condition. The engine checks the numbers of each value
+/// right before its nesting depth.
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
-pub fn expected_values(
-    expected: Option<&HashMap<String, ExpectedAttributeValue>>,
+pub fn expected_value(value: &AttributeValue) -> Result<(), DynamoDbError> {
+    attribute_numbers(EmptyText::WithColon, value).map_err(single_write)
+}
+
+/// Refuse the `AttributeValueList` of a legacy `ScanFilter`, `QueryFilter` or
+/// `KeyConditions` entry holding a number the service cannot read, with no
+/// prefix. An empty number answers with the colon, on its own and inside an
+/// `NS`, `L` or `M`. Measured on a top-level value on 2026-10-24, and on
+/// 2026-11-12 inside `NS`, `L`, `M` and an `M` in an `L`, in all three maps.
+///
+/// The rules check each number as `read` gives it, and a refusal names that
+/// text. The engine passes its fold of the Unicode decimal digits of the Basic
+/// Multilingual Plane to ASCII digits, as the service reads those digits
+/// (#565). Measured on a table that does not exist, each body twice, in all
+/// three maps: one U+FF11 answers `ResourceNotFoundException` (2026-11-24),
+/// and so does one inside an `NS`, an `L` and an `M` (2026-11-25). Also on
+/// 2026-11-25, `a` then U+FF11 answers the number message for `a1`, on its
+/// own and inside an `L`. U+00E9, `1` then U+00E9, U+00B2, U+00BD, U+2160,
+/// U+FF0D then `1`, `1` then U+FF0E then `5`, and U+1D7CF answer it for the
+/// value as sent, and so does U+00E9 inside an `NS`, an `L` and an `M`.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the service's text.
+pub fn condition_values(
+    values: &[AttributeValue],
+    read: fn(&str) -> Cow<'_, str>,
 ) -> Result<(), DynamoDbError> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    let mut names: Vec<&String> = expected.keys().collect();
-    names.sort();
-    for name in names {
-        let entry = &expected[name];
-        entry
-            .value
-            .iter()
-            .chain(entry.attribute_value_list.iter().flatten())
-            .try_for_each(|value| attribute_numbers(EmptyText::WithColon, value))
-            .map_err(single_write)?;
+    let mut numbers = Vec::new();
+    for value in values {
+        collect_numbers(value, &mut numbers);
     }
-    Ok(())
+    numbers
+        .into_iter()
+        .try_for_each(|n| number_text(EmptyText::WithColon, &read(n)))
+        .map_err(bare)
 }
 
 /// Refuse a `PutItem` item holding a number the service cannot read or a
@@ -275,17 +310,14 @@ pub fn transact_write_item(item: &TransactWriteItem) -> Result<(), DynamoDbError
 /// same message with nothing after the colon, and `1E126` and
 /// `1E2147483648` the prefix and `Number overflow`. A number inside an `M`,
 /// `L` or `NS` value answers the inner number's message in the same form. No
-/// answer names the placeholder.
+/// answer names the placeholder. A value of 33 wrappers or more comes first,
+/// as on `PutItem` and `DeleteItem` (measured 2026-12-14).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
 pub fn update_item_values(input: &UpdateItemInput) -> Result<(), DynamoDbError> {
-    value_numbers(
-        EmptyText::WithColon,
-        input.expression_attribute_values.as_ref(),
-    )
-    .map_err(single_write)
+    values_nesting_then_numbers(input.expression_attribute_values.as_ref()).map_err(single_write)
 }
 
 /// Why `ImportTable` refuses a row holding a number the service cannot read.
@@ -372,17 +404,25 @@ fn collect_numbers<'a>(value: &'a AttributeValue, numbers: &mut Vec<&'a str>) {
     }
 }
 
-/// The first fault in an `ExpressionAttributeValues` map: a value nested too
-/// deep, then a number the service cannot read. That is the order `PutItem`
-/// and `DeleteItem` answered before these checks; the service answered the
-/// nesting on one send and the number on the other (measured 2026-10-27).
+/// The first fault in an `ExpressionAttributeValues` map: a value of 33
+/// wrappers or more (see `validate_expression_value_nesting_depth`), then a
+/// number the service cannot read. Measured 2026-12-14 on `PutItem`,
+/// `DeleteItem` and `UpdateItem`, each request twice: a value of 33 wrappers
+/// answers the nesting ahead of a table that does not exist, the key checks,
+/// a condition syntax error and a path into a key attribute, and a value of
+/// 32 wrappers in a condition gets no nesting refusal. Beside a malformed
+/// number, the service answered either fault (measured 2026-10-27 and
+/// 2026-12-14).
 fn values_nesting_then_numbers(
     values: Option<&HashMap<String, AttributeValue>>,
 ) -> Result<(), String> {
     let Some(values) = values else {
         return Ok(());
     };
-    crate::validation::validate_attribute_values_nesting_depth(values.values()).map_err(message)?;
+    values
+        .values()
+        .try_for_each(crate::validation::validate_expression_value_nesting_depth)
+        .map_err(message)?;
     value_numbers(EmptyText::WithColon, Some(values))
 }
 
@@ -525,7 +565,7 @@ fn bare(message: String) -> DynamoDbError {
 }
 
 /// A message with the prefix `PutItem`, `UpdateItem` and `DeleteItem` use.
-fn single_write(message: String) -> DynamoDbError {
+pub fn single_write(message: String) -> DynamoDbError {
     DynamoDbError::ValidationException(format!("{SINGLE_WRITE_PREFIX}{message}"))
 }
 

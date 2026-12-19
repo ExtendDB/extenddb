@@ -5,12 +5,14 @@
 //!
 //! Defines the `AuthProvider` trait for pluggable auth backends. Ships with
 //! `BuiltinAuthProvider` (full `SigV4` verification over the signing-key
-//! cache of a local credential store) and the locked key store (`secmem`).
+//! cache of a local credential store), the locked key store (`secmem`) and
+//! the rule for a file that holds a secret (`secret_file`).
 
 pub mod cache_registry;
 pub mod credential_cache;
 pub mod policy;
 pub mod secmem;
+pub mod secret_file;
 pub mod sigv4;
 
 pub use cache_registry::{AuthCacheRegistry, AuthzCacheInvalidator, TableKeyInfoCacheInvalidator};
@@ -119,6 +121,7 @@ pub trait CredentialStore: Send + Sync {
 /// cache's region, which is this server's region.
 pub struct BuiltinAuthProvider {
     credentials: CachedCredentialStore,
+    ignore_clock_skew: bool,
 }
 
 impl BuiltinAuthProvider {
@@ -127,7 +130,18 @@ impl BuiltinAuthProvider {
     /// the service rejects a scope for a region other than the endpoint's.
     #[must_use]
     pub fn new(credentials: CachedCredentialStore) -> Self {
-        Self { credentials }
+        Self {
+            credentials,
+            ignore_clock_skew: false,
+        }
+    }
+
+    /// Skip the ±15 minute `X-Amz-Date` check; the signature is still verified.
+    /// A captured request can then be replayed at any time: dev-mode only.
+    #[must_use]
+    pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
+        self.ignore_clock_skew = ignore_clock_skew;
+        self
     }
 }
 
@@ -150,24 +164,7 @@ impl AuthProvider for BuiltinAuthProvider {
         // on the other operations. The body is not checked here, so these
         // operations read the parts by position whatever the body holds (see
         // docs/differences-from-dynamodb.md).
-        let by_position = headers
-            .get("x-amz-target")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
-            .is_some_and(|operation| {
-                matches!(
-                    operation,
-                    "PutItem"
-                        | "GetItem"
-                        | "DeleteItem"
-                        | "UpdateItem"
-                        | "Query"
-                        | "Scan"
-                        | "BatchGetItem"
-                        | "TransactGetItems"
-                        | "TransactWriteItems"
-                )
-            });
+        let by_position = sigv4::parse::reads_parts_by_position(headers);
         let has_date = headers.contains_key("x-amz-date") || headers.contains_key("date");
         let parsed = sigv4::parse::parse_authorization(auth_header, has_date, by_position)?;
 
@@ -182,7 +179,7 @@ impl AuthProvider for BuiltinAuthProvider {
         //
         // Validate timestamp (within 15 minutes). The X-Amz-Date value it
         // returns is what the scope date is compared against.
-        let timestamp = sigv4::verify::validate_timestamp(headers)?;
+        let timestamp = sigv4::verify::validate_timestamp(headers, self.ignore_clock_skew)?;
 
         // The credential scope must name this server's region, the dynamodb
         // service and the date of X-Amz-Date; the service reports every

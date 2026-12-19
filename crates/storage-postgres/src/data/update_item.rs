@@ -8,10 +8,13 @@ use extenddb_core::types::{Item, TableKeyInfo};
 use extenddb_core::validation;
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::util::{parse_sk, pk_to_text, sk_column, sk_info};
+use extenddb_storage::util::{sk_column, sk_info};
+
+use super::key_text::{parse_sk, pk_to_text, refuse_nul_index_keys};
 
 use super::gsi_build::fix_up_stale_write;
 use super::index::{enqueue_async_indexes, fetch_write_path_indexes, sync_indexes};
+use super::item_to_json;
 use super::query::check_condition;
 use super::tx_helpers::write_stream_record_in_tx;
 use super::{data_table_name, json_to_item};
@@ -66,12 +69,14 @@ impl PostgresEngine {
         // write is one the backfill sees. Vector indexes still have the window.
         let (indexes, vector_metas, stamp) =
             fetch_write_path_indexes(&key_info.table_id, &self.pool).await?;
-        // Literal operands assigned to a secondary-index key, checked on the
+        // Operands whose type the statement fixes (a placeholder, list_append,
+        // arithmetic) assigned to a secondary-index key, checked on the
         // statement ahead of the condition as the service checks them. The
         // engine ran this check against its cached key info, which does not list
         // a GSI until the UpdateTable that adds it returns; this read lists it
-        // from the moment its CREATING row commits, so a literal of the wrong
-        // type for an index still being built gets the same per-index wording.
+        // from the moment its CREATING row commits, so such an operand of the
+        // wrong type for an index still being built gets the same per-index
+        // wording.
         if !indexes.is_empty() {
             validation::validate_index_key_literal_operands(
                 actions,
@@ -207,16 +212,17 @@ impl PostgresEngine {
             )
             .map_err(|e| StorageError::Validation(e.to_string()))?;
 
-            // Size the update the way the service does: what the statement
-            // writes plus a fixed cost per clause, against the item limit.
+            // Size the update the way the service does: the statement and the
+            // finished item, each against the item limit.
             validation::validate_update_item_size(&item, actions, maps, self.max_item_size_bytes)
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
 
             // Secondary-index keys on the written item, as the transacted Update
-            // path and the SQLite backend already do. Literal operands were
-            // checked ahead of the condition, above; a value computed from the
-            // existing item is only known now and carries the service's
-            // computed-value wording. An index key left empty is a
+            // path and the SQLite backend already do. Operands whose type the
+            // statement fixes were checked ahead of the condition, above; a
+            // value written from an attribute reference or from if_not_exists
+            // is only known now and carries the service's computed-value
+            // wording. An index key left empty is a
             // ValidationException, not a malformed index row.
             if !indexes.is_empty() {
                 let idx_refs = super::transactions::index_key_refs(&indexes);
@@ -232,6 +238,7 @@ impl PostgresEngine {
                     validation::SecondaryIndexEmptyContext::UpdateExpression,
                 )
                 .map_err(|e| StorageError::Validation(e.to_string()))?;
+                refuse_nul_index_keys(&item, &indexes)?;
             }
 
             // REMOVE and DELETE on a key that holds no row change nothing: the
@@ -244,8 +251,7 @@ impl PostgresEngine {
 
             let new_item = if return_new { Some(item.clone()) } else { None };
 
-            let item_json =
-                serde_json::to_value(&item).map_err(|e| StorageError::Internal(e.to_string()))?;
+            let item_json = item_to_json(&item)?;
 
             if old_json.is_some() {
                 // Row existed and is locked by the read above, so update in place.

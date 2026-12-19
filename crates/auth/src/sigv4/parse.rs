@@ -98,19 +98,24 @@ pub fn parse_authorization(
     };
 
     if by_position {
-        // Measured 2026-12-02, 2026-12-03 and 2026-12-07 on the item
-        // operations: DynamoDB skips the commas before the first part unless a
-        // space follows them. It refuses a part with no key wherever it sits,
-        // and a part with no '=' only when a parameter is missing and the part
-        // is the last of the three or starts with a parameter name, except
-        // `Credential` after the credential. The third part is the rest of the
-        // value, so a part after the signature is part of the signature.
-        let skipped = rest.trim_start_matches([' ', '\t']).trim_start_matches(',');
-        let rest = if skipped.starts_with(' ') {
-            rest
-        } else {
-            skipped
-        };
+        // Measured 2026-12-02, 2026-12-03, 2026-12-07 and 2026-12-08 on the
+        // item operations: DynamoDB skips the leading parts that are empty or
+        // hold only whitespace, and the bytes A0 and 85 count as whitespace
+        // there (measured 2026-12-19). After them, a space immediately before
+        // the first part refuses the request, and a tab there does not.
+        // DynamoDB refuses a part with no key wherever it sits, and a part with
+        // no '=' only when a parameter is missing and the part is the last of
+        // the three or starts with a parameter name, except `Credential` after
+        // the credential. The third part is the rest of the value, so a part
+        // after the signature is part of the signature.
+        let mut skipped = rest;
+        while let Some(after) = skipped.trim_start().strip_prefix(',') {
+            skipped = after;
+        }
+        let lead = skipped
+            .strip_suffix(skipped.trim_start())
+            .unwrap_or_default();
+        let rest = if lead.ends_with(' ') { rest } else { skipped };
         let (first, after) = next_part(rest);
         let (second, after) = next_part(after);
         let slots = [first, second, after.trim_start_matches([' ', '\t'])];
@@ -211,6 +216,31 @@ pub fn parse_authorization(
         signed_headers: signed_headers.to_owned(),
         signature: signature.to_owned(),
     })
+}
+
+/// Whether the request is one of the nine operations whose `Authorization`
+/// header parts are read by position: `PutItem`, `GetItem`, `DeleteItem`,
+/// `UpdateItem`, `Query`, `Scan`, `BatchGetItem`, `TransactGetItems` and
+/// `TransactWriteItems`, named by an `X-Amz-Target` of `DynamoDB_20120810`.
+pub(crate) fn reads_parts_by_position(headers: &http::HeaderMap) -> bool {
+    headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("DynamoDB_20120810."))
+        .is_some_and(|operation| {
+            matches!(
+                operation,
+                "PutItem"
+                    | "GetItem"
+                    | "DeleteItem"
+                    | "UpdateItem"
+                    | "Query"
+                    | "Scan"
+                    | "BatchGetItem"
+                    | "TransactGetItems"
+                    | "TransactWriteItems"
+            )
+        })
 }
 
 fn incomplete(msg: &str) -> DynamoDbError {
@@ -462,8 +492,11 @@ mod tests {
     /// DynamoDB's answers on the item operations, measured on 2026-12-02 (scope
     /// date 20261202), 2026-12-03 (scope date 20261203) and 2026-12-07 (scope
     /// dates 20261202 and 20261207), where DynamoDB reads the parts by
-    /// position. `true` marks a request with an `X-Amz-Date` header. `None`
-    /// marks a value the parse accepts: DynamoDB went on to the key lookup.
+    /// position. The rows whose leading parts are empty or hold only
+    /// whitespace were measured on 2026-12-07 and 2026-12-08, and the two rows
+    /// with a tab and a space before the credential on 2026-12-19. `true` marks
+    /// a request with an `X-Amz-Date` header. `None` marks a value the parse
+    /// accepts: DynamoDB went on to the key lookup.
     #[test]
     fn item_operation_authorization_header() {
         let cred = "Credential=AKIAIOSFODNN7EXAMPLE/20261202/us-east-1/dynamodb/aws4_request";
@@ -591,10 +624,28 @@ mod tests {
             (format!(",{cred}, {sh}, {sig}"), true, None),
             (format!(",,{cred}, {sh}, {sig}"), true, None),
             (format!(" ,{cred}, {sh}, {sig}"), true, None),
+            (format!(", ,{cred}, {sh}, {sig}"), true, None),
+            (format!(",  ,{cred}, {sh}, {sig}"), true, None),
+            (format!(", , ,{cred}, {sh}, {sig}"), true, None),
+            (format!(" , ,{cred}, {sh}, {sig}"), true, None),
+            (format!(",\t,{cred}, {sh}, {sig}"), true, None),
+            (format!(", ,,{cred}, {sh}, {sig}"), true, None),
+            (format!(", \t{cred}, {sh}, {sig}"), true, None),
+            (format!(", , \t{cred}, {sh}, {sig}"), true, None),
             (
                 format!(", {cred7}, {sh}, {sig}"),
                 true,
                 hashed(&[c, s, h], "9XXaBEhISWze2q3Bkv297KZCSFHWbBToM5EY4kqhRuc="),
+            ),
+            (
+                format!(",\t {cred}, {sh}, {sig}"),
+                true,
+                hashed(&[c, s, h], "KxZOyVi0TwBJkTN6RM7XoZikszkPAQZsltiBE9HU+D4="),
+            ),
+            (
+                format!(", ,\t {cred}, {sh}, {sig}"),
+                true,
+                hashed(&[c, s, h], "huXzmakJTNKuANrP1+CRcflsqoa8H3ZpwxODbxsZ56I="),
             ),
             (
                 format!("Credential, {sh}, {sig}"),

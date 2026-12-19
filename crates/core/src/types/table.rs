@@ -147,8 +147,10 @@ pub enum SseType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProvisionedThroughput {
     #[serde(rename = "ReadCapacityUnits")]
+    #[serde(deserialize_with = "crate::serde_helpers::deserialize_capacity_units")]
     pub read_capacity_units: i64,
     #[serde(rename = "WriteCapacityUnits")]
+    #[serde(deserialize_with = "crate::serde_helpers::deserialize_capacity_units")]
     pub write_capacity_units: i64,
 }
 
@@ -871,6 +873,10 @@ impl TableDescription {
         }
         self.populate_warm_throughput(super::epoch_seconds_now());
         if self.table_status == TableStatus::Deleting {
+            // The service sends no `LastIncreaseDateTime` in DeleteTable's
+            // answer after a raise (measured in us-east-1 on 2026-11-19).
+            // DescribeTable while DELETING is not measured and answers alike.
+            self.provisioned_throughput.last_increase_date_time = None;
             self.key_schema.clear();
             self.attribute_definitions.clear();
             self.creation_date_time = None;
@@ -1257,6 +1263,10 @@ pub struct UpdateTableInput {
     /// beside it is refused with the service's sentence.
     #[serde(rename = "SSESpecification", default)]
     pub sse_specification: Option<serde_json::Value>,
+    /// Read so that a value that is not a list of objects is refused, as the
+    /// service refuses it. `UpdateTable` does not act on it.
+    #[serde(rename = "ReplicaUpdates", default)]
+    pub replica_updates: Option<Vec<serde_json::Map<String, serde_json::Value>>>,
 }
 
 /// `UpdateTable` response body.
@@ -1575,7 +1585,8 @@ mod tests {
             "TableArn": "arn",
             "TableId": "id",
             "ProvisionedThroughput": {
-                "ReadCapacityUnits": 0, "WriteCapacityUnits": 0, "NumberOfDecreasesToday": 0
+                "ReadCapacityUnits": 0, "WriteCapacityUnits": 0, "NumberOfDecreasesToday": 0,
+                "LastIncreaseDateTime": 1_700_000_100.0
             },
             "DeletionProtectionEnabled": false,
             "GlobalSecondaryIndexes": [],
@@ -1668,6 +1679,13 @@ mod tests {
         let back: TableDescription = serde_json::from_value(json).unwrap();
         assert_eq!(back.table_status, TableStatus::Deleting);
         assert!(back.key_schema.is_empty() && back.creation_date_time.is_none());
+        assert_eq!(back.provisioned_throughput.last_increase_date_time, None);
+        let mut active = full_description("ACTIVE", false);
+        active.prepare_for_response();
+        assert_eq!(
+            active.provisioned_throughput.last_increase_date_time,
+            Some(1_700_000_100.0)
+        );
     }
 
     /// Wire shape: the timestamp member is omitted, not null, when absent,

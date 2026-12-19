@@ -10,6 +10,12 @@ pub enum StorageError {
     TableAlreadyExists(String),
     #[error("Table is not in ACTIVE state: {0}")]
     TableNotActive(String),
+    /// A control-plane change (a second `DeleteTable`, an `UpdateTable`)
+    /// refused because the table is `DELETING`. Distinct from
+    /// [`Self::TableNotActive`] because the service words this status
+    /// differently from the others; the engine owns the sentence.
+    #[error("Table is being deleted: {0}")]
+    TableBeingDeleted(String),
     /// A table name taken by a `CREATING` restore target. Raised by
     /// `RestoreTableFromBackup` into that name (the engine answers
     /// `TableInUseException`), distinct from [`Self::TableAlreadyExists`].
@@ -20,6 +26,12 @@ pub enum StorageError {
     },
     #[error("Index not found: {0}")]
     IndexNotFound(String),
+    /// A read of a GSI that is `CREATING` and backfilling. Query and Scan
+    /// answer `ValidationException` "Cannot read from backfilling global
+    /// secondary index: <name>"; a PartiQL statement reads it as a missing
+    /// index.
+    #[error("Index is backfilling: {0}")]
+    IndexBackfilling(String),
     #[error("Index already exists: {0}")]
     IndexAlreadyExists(String),
     /// A change refused because an index on the resource is mid-transition.
@@ -40,8 +52,12 @@ pub enum StorageError {
     ConditionFailed(Option<Item>),
     #[error("Transaction canceled")]
     TransactionCanceled(Vec<CancellationReason>),
+    /// A committed token with the same fingerprint. `created_at` is when the
+    /// backend stored the token, as seconds since the Unix epoch in the same
+    /// form as `TableKeyInfo::creation_date_time`, or `None` when the stored
+    /// row carries no time the backend can read.
     #[error("Idempotent replay")]
-    IdempotentReplay,
+    IdempotentReplay { created_at: Option<f64> },
     #[error("Idempotent parameter mismatch")]
     IdempotentMismatch,
     /// A single-item write met a concurrent writer that the backend could not
@@ -80,10 +96,11 @@ pub enum StorageError {
     /// and the worker dropped claimed rows on transient errors.
     ///
     /// The MongoDB backend also returns it for a single-item write that could
-    /// not commit in its 50 attempts; the message names the operation, the
-    /// attempt count and the last error that ended an attempt. The engine logs
-    /// the message and answers HTTP 503 `ServiceUnavailable`, which the SDKs
-    /// retry.
+    /// not commit in 1,000 attempts or within its 10 s contention deadline. The
+    /// message names the operation, the bound that ended the retries (the
+    /// attempts or the seconds) and the last error that ended an attempt. The
+    /// engine logs the message and answers HTTP 503 `ServiceUnavailable`, which
+    /// the SDKs retry.
     #[error("{0}")]
     Transient(String),
     /// The backend discarded a consistent snapshot before the reader drained
@@ -101,4 +118,16 @@ pub enum StorageError {
     Unsupported(String),
     #[error("Internal error: {0}")]
     Internal(String),
+}
+
+/// The error of a request that has already written: `Transient` becomes
+/// `Internal`, because the request can have applied. BatchWriteItem reports a
+/// `Transient` request in UnprocessedItems (`is_deferrable`) as not applied,
+/// and the engine answers 503.
+#[must_use]
+pub fn written(error: StorageError) -> StorageError {
+    match error {
+        StorageError::Transient(text) => StorageError::Internal(text),
+        other => other,
+    }
 }

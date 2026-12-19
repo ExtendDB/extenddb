@@ -31,8 +31,8 @@ use extenddb_storage::backup_definition::{BACKUP_DEFINITION_VERSION, BackupTable
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{
     BackupCatalog, BackupRestoreSource, BoxedFuture, BulkLoadFile, DataEngine, Finished, JobPermit,
-    LegacyBackupReader, MetadataEngine, RestoreEngine, RestoreRequest, SnapshotEngine, TableEngine,
-    TableSnapshot,
+    LegacyBackupReader, MetadataEngine, ReadOptions, RestoreEngine, RestoreRequest, SnapshotEngine,
+    TableEngine, TableSnapshot,
 };
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -42,6 +42,8 @@ use super::*;
 use crate::backup_requests::{BACKUP_ARN_NOT_VALID, list_backups};
 
 mod migrate_legacy;
+mod override_refusals;
+mod tombstone_prefix;
 
 const ACCOUNT: &str = "123456789012";
 const REGION: &str = "us-east-1";
@@ -58,7 +60,7 @@ fn source_arn() -> String {
 // --- double -----------------------------------------------------------------
 
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     /// Cancelled by `list_dead_restore_jobs`: a token that fires in the
     /// middle of a cycle, after its store check.
     cancel_on_list_dead: Mutex<Option<extenddb_storage::CancellationToken>>,
@@ -123,7 +125,7 @@ struct Fake {
     bounds_seen: Mutex<Vec<TimeBounds>>,
     /// The account's tables, by name, as `describe_table` reports them; a
     /// name absent is `TableNotFound`.
-    tables: Mutex<HashMap<String, TableDescription>>,
+    pub(crate) tables: Mutex<HashMap<String, TableDescription>>,
     /// The names `describe_table` was asked for.
     table_reads: Mutex<Vec<String>>,
     /// What `catalog_id` answers; `catalog-1` unless a test changes it.
@@ -477,6 +479,58 @@ struct Fake {
     /// When set, the next `holder_status` fails with it (a catalog read
     /// that failed), reading nothing.
     holder_status_error: Mutex<Option<String>>,
+    /// The tables `table_key_info` answers, by name; a name absent, or one
+    /// under another account, is `TableNotFound`.
+    pub(crate) key_infos: Mutex<HashMap<String, TableKeyInfo>>,
+    /// The indexes `index_info` and `index_info_by_table_id` answer, by name;
+    /// a name absent is `IndexNotFound`.
+    pub(crate) indexes: Mutex<Vec<IndexInfo>>,
+    /// Every `get_item`, `query` and `scan` received, with its read options.
+    pub(crate) reads: Mutex<Vec<ReadCall>>,
+    /// The pages `query` and `scan` answer, in order; once they are used up,
+    /// an empty last page.
+    pub(crate) read_pages: Mutex<std::collections::VecDeque<(Vec<Item>, Option<Item>)>>,
+    /// When set, the next `update_item` fails with it instead of being
+    /// unused.
+    pub(crate) update_error: Mutex<Option<StorageError>>,
+}
+
+/// One read that reached the `Fake`: the operation, the table, the index
+/// and the [`ReadOptions`] it carried.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadCall {
+    pub(crate) op: &'static str,
+    pub(crate) table: String,
+    pub(crate) index_name: Option<String>,
+    pub(crate) opts: ReadOptions,
+}
+
+impl Fake {
+    fn record_read(
+        &self,
+        op: &'static str,
+        key_info: &TableKeyInfo,
+        index_name: Option<&str>,
+        opts: ReadOptions,
+    ) {
+        self.reads.lock().unwrap().push(ReadCall {
+            op,
+            table: key_info.table_name.clone(),
+            index_name: index_name.map(str::to_owned),
+            opts,
+        });
+    }
+
+    /// Every read received so far, in order.
+    pub(crate) fn reads(&self) -> Vec<ReadCall> {
+        self.reads.lock().unwrap().clone()
+    }
+
+    /// The next page of `read_pages`, or an empty last page.
+    fn next_read_page(&self) -> BoxedFuture<'static, extenddb_storage::QueryResult> {
+        let page = self.read_pages.lock().unwrap().pop_front();
+        Box::pin(async move { Ok(page.unwrap_or_default()) })
+    }
 }
 
 /// One in-catalog backup the `Fake`'s `items` opens.
@@ -3374,12 +3428,15 @@ impl DataEngine for Fake {
         unused()
     }
 
+    /// Records the read and finds no item.
     fn get_item(
         &self,
-        _: &TableKeyInfo,
+        key_info: &TableKeyInfo,
         _: &Item,
+        opts: ReadOptions,
     ) -> BoxedFuture<'_, Result<Option<Item>, StorageError>> {
-        unused()
+        self.record_read("GetItem", key_info, None, opts);
+        Box::pin(async { Ok(None) })
     }
 
     fn delete_item(
@@ -3394,6 +3451,7 @@ impl DataEngine for Fake {
         unused()
     }
 
+    /// Fails with `update_error` when one is set.
     fn update_item(
         &self,
         _: &TableKeyInfo,
@@ -3405,32 +3463,41 @@ impl DataEngine for Fake {
         _: &extenddb_core::expression::ExpressionMaps,
         _: Option<&extenddb_storage::StreamCapture>,
     ) -> BoxedFuture<'_, extenddb_storage::ItemPairResult> {
-        unused()
+        match self.update_error.lock().unwrap().take() {
+            Some(e) => Box::pin(async move { Err(e) }),
+            None => unused(),
+        }
     }
 
+    /// Records the read and answers the next of `read_pages`.
     fn query(
         &self,
-        _: &TableKeyInfo,
+        key_info: &TableKeyInfo,
         _: &extenddb_core::expression::KeyCondition,
         _: &extenddb_core::expression::ExpressionMaps,
         _: bool,
         _: Option<i64>,
         _: Option<&Item>,
-        _: Option<&str>,
+        index_name: Option<&str>,
+        opts: ReadOptions,
     ) -> BoxedFuture<'_, extenddb_storage::QueryResult> {
-        unused()
+        self.record_read("Query", key_info, index_name, opts);
+        self.next_read_page()
     }
 
+    /// Records the read and answers the next of `read_pages`.
     fn scan(
         &self,
-        _: &TableKeyInfo,
+        key_info: &TableKeyInfo,
         _: Option<i64>,
         _: Option<&Item>,
         _: Option<i64>,
         _: Option<i64>,
-        _: Option<&str>,
+        index_name: Option<&str>,
+        opts: ReadOptions,
     ) -> BoxedFuture<'_, extenddb_storage::QueryResult> {
-        unused()
+        self.record_read("Scan", key_info, index_name, opts);
+        self.next_read_page()
     }
 
     fn scan_key_in_segment(
@@ -3461,7 +3528,7 @@ impl DataEngine for Fake {
         &self,
         _: &[extenddb_storage::TransactWriteOp<'_>],
         _: Option<extenddb_storage::IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         unused()
     }
 
@@ -3681,28 +3748,144 @@ impl TableEngine for Fake {
         unused()
     }
 
+    /// The account's table of that name in `key_infos`, or `TableNotFound`.
     fn table_key_info(
         &self,
-        _account_id: &str,
-        _table_name: &str,
+        account_id: &str,
+        table_name: &str,
     ) -> BoxedFuture<'_, Result<TableKeyInfo, StorageError>> {
-        unused()
+        let found = self
+            .key_infos
+            .lock()
+            .unwrap()
+            .get(table_name)
+            .filter(|info| info.account_id == account_id)
+            .cloned()
+            .ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()));
+        Box::pin(async move { found })
     }
 
     fn index_info(
         &self,
         _account_id: &str,
         _table_name: &str,
-        _index_name: &str,
+        index_name: &str,
     ) -> BoxedFuture<'_, Result<IndexInfo, StorageError>> {
-        unused()
+        self.index_info_by_table_id("", index_name)
     }
 
+    /// The index of that name in `indexes`, or `IndexNotFound`.
     fn index_info_by_table_id(
         &self,
         _table_id: &str,
-        _index_name: &str,
+        index_name: &str,
     ) -> BoxedFuture<'_, Result<IndexInfo, StorageError>> {
+        let found = self
+            .indexes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|idx| idx.index_name == index_name)
+            .cloned()
+            .ok_or_else(|| StorageError::IndexNotFound(index_name.to_owned()));
+        Box::pin(async move { found })
+    }
+}
+
+/// Unreached by the handlers the doubles run; every method is unused.
+impl extenddb_storage::StreamEngine for Fake {
+    fn write_stream_record(
+        &self,
+        _account_id: &str,
+        _record: &extenddb_core::types::StreamRecord,
+        _shard_id: &str,
+        _table_name: &str,
+    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+        unused()
+    }
+
+    fn get_stream_records(
+        &self,
+        _account_id: &str,
+        _stream_arn: &str,
+        _shard_id: &str,
+        _after_sequence: Option<&str>,
+        _limit: i64,
+    ) -> BoxedFuture<'_, extenddb_storage::StreamRecordsResult> {
+        unused()
+    }
+
+    fn describe_stream(
+        &self,
+        _account_id: &str,
+        _input: &extenddb_core::types::DescribeStreamInput,
+    ) -> BoxedFuture<'_, Result<extenddb_core::types::StreamDescription, StorageError>> {
+        unused()
+    }
+
+    fn list_streams(
+        &self,
+        _account_id: &str,
+        _table_name: Option<&str>,
+        _limit: i64,
+        _exclusive_start_stream_arn: Option<&str>,
+    ) -> BoxedFuture<'_, extenddb_storage::StreamListResult> {
+        unused()
+    }
+
+    fn cleanup_expired_stream_records(
+        &self,
+        _retention_hours: i64,
+    ) -> BoxedFuture<'_, Result<u64, StorageError>> {
+        unused()
+    }
+
+    fn assign_shard(
+        &self,
+        _account_id: &str,
+        _table_name: &str,
+        _partition_key: &str,
+    ) -> BoxedFuture<'_, Result<String, StorageError>> {
+        unused()
+    }
+
+    fn next_sequence_number(
+        &self,
+        _shard_id: &str,
+    ) -> BoxedFuture<'_, Result<String, StorageError>> {
+        unused()
+    }
+
+    fn validate_shard(
+        &self,
+        _account_id: &str,
+        _stream_arn: &str,
+        _shard_id: &str,
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
+        unused()
+    }
+
+    fn latest_sequence_number(
+        &self,
+        _shard_id: &str,
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
+        unused()
+    }
+
+    fn first_sequence_number_at_or_after(
+        &self,
+        _shard_id: &str,
+        _at_ms: i64,
+    ) -> BoxedFuture<'_, Result<Option<String>, StorageError>> {
+        unused()
+    }
+}
+
+/// Unreached by the handlers the doubles run.
+impl extenddb_storage::WorkerStore for Fake {
+    fn process_control_plane_transitions(
+        &self,
+    ) -> BoxedFuture<'_, Result<Vec<(String, &'static str)>, StorageError>> {
         unused()
     }
 }
@@ -4462,6 +4645,35 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
             ),
             INVALID_ID,
         ),
+        // Whitespace before the ARN, and whitespace after it other than one
+        // line terminator (measured on 2026-11-21, the whitespace rows of
+        // tests/test_backup_restore_fidelity.py).
+        (format!(" {}", arn(ACCOUNT)), INVALID_ID),
+        (format!("\u{a0}{}", arn(ACCOUNT)), INVALID_ID),
+        (format!("{} ", arn(ACCOUNT)), NOT_VALID),
+        // Backup ids of one to three characters, counted as sent with their
+        // line terminator: one or two characters are "Invalid Backup ARN",
+        // and three that are not a backup id are "not valid". The ids " ",
+        // "\t", "\n\n", "  ", " \t" and "   " were measured on 2026-12-08,
+        // the others in December 2026.
+        (music_arn(ACCOUNT, " "), INVALID_ID),
+        (music_arn(ACCOUNT, "\t"), INVALID_ID),
+        (music_arn(ACCOUNT, "\u{c}"), INVALID_ID),
+        (music_arn(ACCOUNT, "\n\n"), INVALID_ID),
+        (music_arn(ACCOUNT, "\t\n"), INVALID_ID),
+        (music_arn(ACCOUNT, " \n"), INVALID_ID),
+        (music_arn(ACCOUNT, "\r\r"), INVALID_ID),
+        (music_arn(ACCOUNT, " \u{85}"), INVALID_ID),
+        (music_arn(ACCOUNT, "  "), INVALID_ID),
+        (music_arn(ACCOUNT, " \t"), INVALID_ID),
+        (music_arn(ACCOUNT, "1 "), INVALID_ID),
+        (music_arn(ACCOUNT, "a\t"), INVALID_ID),
+        (music_arn(ACCOUNT, "* "), INVALID_ID),
+        (music_arn(ACCOUNT, "   "), NOT_VALID),
+        (music_arn(ACCOUNT, "  \n"), NOT_VALID),
+        (music_arn(ACCOUNT, " \r\n"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{85}"), NOT_VALID),
+        (music_arn(ACCOUNT, "  \u{2028}"), NOT_VALID),
     ];
     let fake = Fake::with_source(source(Some(definition("PROVISIONED"))));
     for (candidate, expected) in &cases {
@@ -4488,15 +4700,14 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
     assert!(fake.restores().is_empty());
 }
 
-/// Measured on DynamoDB: the service trims a trailing newline and resolves an ARN
-/// naming another region of the caller's account. The engine hands the
-/// backend the ARN it issued: trimmed, in its own region.
+/// Measured on DynamoDB: the service strips one trailing line terminator and
+/// resolves an ARN naming another region of the caller's account. The engine
+/// hands the backend the ARN it issued: stripped, in its own region.
 #[tokio::test]
-async fn whitespace_is_trimmed_and_another_region_resolves() {
+async fn a_trailing_line_terminator_is_stripped_and_another_region_resolves() {
     let ours = arn(ACCOUNT);
     for candidate in [
         format!("{ours}\n"),
-        format!("  {ours}\t\r\n"),
         format!("arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc"),
         format!(
             "arn:aws:dynamodb:eu-west-1:{ACCOUNT}:table/Music/backup/01791976431438-73d8d5bc\n"
@@ -4545,7 +4756,7 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
     assert_eq!(spellings.as_written.as_deref(), Some(stored.as_str()));
     // The server's own spelling has no second spelling to try.
     assert_eq!(own(&ours).as_written, None);
-    assert_eq!(own(&format!(" {ours}\n")).as_written, None, "trimmed first");
+    assert_eq!(own(&format!("{ours}\n")).as_written, None, "stripped first");
 
     let stored_source = || {
         let mut src = source(Some(definition("PROVISIONED")));
@@ -4819,33 +5030,37 @@ fn provisioned_override_with_throughput_is_accepted() {
     }))
     .unwrap();
     validate_override_shape(&overrides).unwrap();
-    validate_override_for_source(&overrides, "PAY_PER_REQUEST").unwrap();
     assert_eq!(overrides.billing_mode, Some(BillingMode::Provisioned));
     assert_eq!(overrides.provisioned_throughput, Some(throughput(5, 5)));
 }
 
-#[test]
-fn provisioned_override_without_throughput_is_refused() {
-    let overrides =
-        parse_restore_table_overrides(&json!({ "BillingModeOverride": "PROVISIONED" })).unwrap();
-    assert!(matches!(
-        validate_override_shape(&overrides).unwrap_err(),
-        DynamoDbError::ValidationException(_)
-    ));
-}
-
-#[test]
-fn throughput_override_under_pay_per_request_is_refused() {
-    let overrides = parse_restore_table_overrides(&json!({
-        "BillingModeOverride": "PAY_PER_REQUEST",
-        "ProvisionedThroughputOverride": { "ReadCapacityUnits": 5, "WriteCapacityUnits": 5 },
-    }))
-    .unwrap();
-    let msg =
-        validation_message(validate_override_for_source(&overrides, "PROVISIONED").unwrap_err());
-    assert!(msg.contains(
-        "ProvisionedThroughputOverride can only be specified with BillingModeOverride PROVISIONED"
-    ));
+/// A restore of a backup that exists reads an override figure with the
+/// capacity reader on both paths, so `5.5` restores at 5. DynamoDB's answer
+/// to `5.5` here is not measured. An override figure
+/// past the table bound gets the CreateTable bound text. DynamoDB answers
+/// `LimitExceededException` for such a `WriteCapacityUnits` (#2175).
+#[tokio::test]
+async fn a_throughput_override_past_the_table_bound_is_refused_on_both_paths() {
+    for (write, answer) in [
+        (json!(1_000_000_000_000_i64), Ok(1_000_000_000_000)),
+        (json!(5.5), Ok(5)),
+        (
+            json!(1_000_000_000_001_i64),
+            Err("Given value 1000000000001 for WriteCapacityUnits is out of bounds"),
+        ),
+    ] {
+        let body = json!({
+            "ProvisionedThroughputOverride": { "ReadCapacityUnits": 1, "WriteCapacityUnits": write },
+        });
+        let restored = restored_input(source(Some(definition("PROVISIONED"))), body).await;
+        match answer {
+            Ok(write) => assert_eq!(
+                restored.unwrap().provisioned_throughput,
+                Some(throughput(1, write))
+            ),
+            Err(text) => assert_eq!(validation_message(restored.unwrap_err()), text),
+        }
+    }
 }
 
 #[test]
@@ -4980,16 +5195,14 @@ async fn a_malformed_index_override_is_refused_before_any_storage_read() {
 /// An index override's `IndexName` is checked at the entry's member path
 /// after the `BackupArn` account and the `TargetTableName`, and before the
 /// backup is read. The answers are DynamoDB's for a backup that does not
-/// exist (measured in us-east-1 on 18 and 20 Nov 2026), except the text for
-/// the target name, which is CreateTable's.
+/// exist (measured in us-east-1 on 18 and 20 Nov 2026).
 #[tokio::test]
 async fn an_index_override_name_is_checked_before_the_backup_is_read() {
     let short = "Member must have length greater than or equal to 3";
     let long = "Member must have length less than or equal to 255";
     let pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
-    let target_ab = validation_message(
-        extenddb_core::validation::validate_table_name("ab", &LimitsConfig::default()).unwrap_err(),
-    );
+    let target_ab =
+        "TableName must be at least 3 characters long and at most 255 characters long".to_owned();
     let (emoji, x256): (&str, &str) = ("\u{1F600}\u{1F600}", &"x".repeat(256));
     for (field, mut entry) in [
         ("GlobalSecondaryIndexOverride", gsi_entry(None)),
@@ -5032,6 +5245,128 @@ async fn an_index_override_name_is_checked_before_the_backup_is_read() {
             assert_eq!(fake.source_reads(), 0, "{field} {name}");
             assert!(fake.row_reads.lock().unwrap().is_empty(), "{field} {name}");
         }
+    }
+}
+
+/// Bad `IndexName` values in both override lists, or two in one list, get
+/// one answer: the LSI list first, each list in entry order (DynamoDB's
+/// answers in us-east-1 on 20 Nov 2026). DynamoDB gives the two clauses of
+/// one name in either order, so they are compared as a set. Once 10
+/// constraints have failed, DynamoDB checks no more names, and it lists both
+/// clauses of the name that brings the count to 10 (measured in us-east-1 on
+/// 3 Dec 2026).
+#[tokio::test]
+async fn the_index_name_faults_of_both_override_lists_are_answered_together() {
+    use std::collections::BTreeSet;
+    // (entry, name, the constraints it fails)
+    type Fault<'a> = (&'a str, &'a str, &'a [&'a str]);
+    fn each<'a>(entries: &'a [String], name: &'a str, failed: &'a [&'a str]) -> Vec<Fault<'a>> {
+        entries.iter().map(|e| (e.as_str(), name, failed)).collect()
+    }
+    let short: &[&str] = &["Member must have length greater than or equal to 3"];
+    let pat: &[&str] = &["Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"];
+    let both: &[&str] = &[short[0], pat[0]];
+    let entries = |kind: &str| -> Vec<String> {
+        (1..=10)
+            .map(|n| format!("{kind}SecondaryIndexOverride.{n}"))
+            .collect()
+    };
+    let (g, l) = (entries("global"), entries("local"));
+    let (g1, g2, l1) = (g[0].as_str(), g[1].as_str(), l[0].as_str());
+    let mut nine_then_both = vec!["g i"; 9];
+    nine_then_both.push("a!");
+    // (GSI names, LSI names, DynamoDB's faults in order)
+    let rows: [(&[&str], &[&str], &[Fault]); 9] = [
+        (&["ab"], &["g i"], &[(l1, "g i", pat), (g1, "ab", short)]),
+        (&["g i"], &["ab"], &[(l1, "ab", short), (g1, "g i", pat)]),
+        (&["ab", "g i"], &[], &[(g1, "ab", short), (g2, "g i", pat)]),
+        (&["a!"], &["a!"], &[(l1, "a!", both), (g1, "a!", both)]),
+        // Measured on 3 Dec 2026 with 100 and with 5000 in each list.
+        (&["g i"; 11], &["g i"; 11], &each(&l, "g i", pat)),
+        (
+            &["g i"; 100],
+            &["g i"; 3],
+            &[each(&l[..3], "g i", pat), each(&g[..7], "g i", pat)].concat(),
+        ),
+        (&["a!"; 6], &[], &each(&g[..5], "a!", both)),
+        (
+            &nine_then_both,
+            &[],
+            &[each(&g[..9], "g i", pat), each(&g[9..], "a!", both)].concat(),
+        ),
+        (
+            &["a!"; 2],
+            &["g i"; 9],
+            &[each(&l[..9], "g i", pat), each(&g[..1], "a!", both)].concat(),
+        ),
+    ];
+    for (gsis, lsis, faults) in rows {
+        let entries = |template: Value, names: &[&str]| -> Value {
+            let with_name = |name: &&str| {
+                let mut entry = template.clone();
+                entry["IndexName"] = json!(name);
+                entry
+            };
+            names.iter().map(with_name).collect()
+        };
+        let mut overrides = json!({});
+        if !gsis.is_empty() {
+            overrides["GlobalSecondaryIndexOverride"] = entries(gsi_entry(None), gsis);
+        }
+        if !lsis.is_empty() {
+            overrides["LocalSecondaryIndexOverride"] = entries(lsi_entry(), lsis);
+        }
+        let fake = Arc::new(Fake::default());
+        let message =
+            validation_message(restore(&fake, restore_body(overrides)).await.unwrap_err());
+        assert_eq!(fake.source_reads(), 0, "{gsis:?} {lsis:?}");
+        let (head, clauses) = message.split_once(": ").unwrap();
+        let mut clauses = clauses.split("; ");
+        let mut count = 0;
+        for (entry, name, failed) in faults {
+            let at = format!("Value '{name}' at '{entry}.member.indexName' failed to satisfy");
+            let want: BTreeSet<String> = failed
+                .iter()
+                .map(|c| format!("{at} constraint: {c}"))
+                .collect();
+            let got: BTreeSet<String> = clauses
+                .by_ref()
+                .take(failed.len())
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(got, want, "{gsis:?} {lsis:?}: {message}");
+            count += failed.len();
+        }
+        assert_eq!(clauses.next(), None, "{message}");
+        let plural = if count == 1 { "" } else { "s" };
+        assert_eq!(head, format!("{count} validation error{plural} detected"));
+    }
+}
+
+/// A restore's `TargetTableName` is checked against the deployment's table
+/// name bounds (`[limits]`), as a CreateTable name is: with bounds of 5 and
+/// 20, a name of 4 or 21 characters gets the restore's length text with
+/// those bounds, and no backup is read.
+#[tokio::test]
+async fn a_restore_target_name_is_checked_against_the_deployments_bounds() {
+    let limits = LimitsConfig {
+        min_table_name_length: 5,
+        max_table_name_length: 20,
+        ..LimitsConfig::default()
+    };
+    for target in ["abcd".to_owned(), "x".repeat(21)] {
+        let fake = Arc::new(Fake::default());
+        let body = restore_body(json!({ "TargetTableName": target }));
+        let err = restore_table_from_backup(&fake, &runtime(), ACCOUNT, REGION, &limits, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            validation_message(err),
+            "TableName must be at least 5 characters long and at most 20 characters long",
+            "{target}"
+        );
+        assert_eq!(fake.source_reads(), 0, "{target}");
+        assert!(fake.row_reads.lock().unwrap().is_empty(), "{target}");
     }
 }
 
@@ -5264,6 +5599,42 @@ fn gsi2_entry(nka: Value, pt: Option<(i64, i64)>) -> Value {
     entry
 }
 
+/// A backup of a table whose GSI names one attribute in two key elements
+/// (`[a HASH, b HASH, a RANGE]`, which an UpdateTable GSI `Create` and three
+/// shapes of 1.0.0's CreateTable accepted before #1509) restores, because
+/// `validate_recorded_table` skips the repeated-name rule. Both restore
+/// paths validate the recorded table: the legacy one in `backup.rs` and the
+/// manifest one in `backup/restore.rs`.
+/// `restored_input` runs both and requires them to agree.
+#[tokio::test]
+async fn a_backup_whose_gsi_names_an_attribute_twice_restores_on_both_paths() {
+    let mut definition = definition("PAY_PER_REQUEST");
+    definition.global_secondary_indexes[0].key_schema = vec![
+        key("a", KeyType::Hash),
+        key("b", KeyType::Hash),
+        key("a", KeyType::Range),
+    ];
+    let mut src = source(Some(definition));
+    src.attribute_definitions = vec![attr("pk"), attr("sk"), attr("a"), attr("b"), attr("lsk")];
+    let input = restored_input(src, json!({}))
+        .await
+        .expect("both paths accept the recorded table");
+    assert_eq!(gsi_names(&input), ["gsi1"]);
+    let names: Vec<&str> = input.global_secondary_indexes.as_ref().unwrap()[0]
+        .key_schema
+        .iter()
+        .map(|k| k.attribute_name.as_str())
+        .collect();
+    assert_eq!(names, ["a", "b", "a"]);
+    // CreateTable refuses the same input, so the restore is not simply
+    // running CreateTable's rules.
+    assert!(matches!(
+        extenddb_core::validation::validate_create_table(&input, &LimitsConfig::default()),
+        Err(DynamoDbError::ValidationException(m))
+            if m == extenddb_core::validation::DUPLICATE_KEY_ATTRIBUTE
+    ));
+}
+
 /// Measured on DynamoDB: an empty index override list
 /// restores no index of that kind. The attribute definitions only those
 /// indexes used go with them, or CreateTable's validation would refuse the
@@ -5410,7 +5781,7 @@ async fn index_override_lists_are_applied() {
 /// The DescribeBackup echo (a console or SDK restore flow) restores exactly
 /// the table the restore creates without it, for both billing modes; sent
 /// with the `{0, 0}` DescribeBackup reports for an on-demand backup's GSI it
-/// is refused as CreateTable refuses `{0, 0}`.
+/// is refused as any GSI throughput on an on-demand restore is.
 #[tokio::test]
 async fn index_overrides_echoing_describe_backup_restore_the_same_table() {
     for def in [definition("PAY_PER_REQUEST"), definition("PROVISIONED")] {
@@ -5436,9 +5807,10 @@ async fn index_overrides_echoing_describe_backup_restore_the_same_table() {
             .await
             .unwrap_err();
             let msg = validation_message(zero_echo);
-            assert!(
-                msg.contains("gsi1") && msg.contains("should not be specified"),
-                "{msg}"
+            assert_eq!(
+                msg,
+                "Invalid Request: Cannot override ProvisionedThroughput unless BillingMode is \
+                 PROVISIONED for index gsi1"
             );
             for g in gsis.as_array_mut().unwrap() {
                 g.as_object_mut().unwrap().remove("ProvisionedThroughput");
@@ -5461,23 +5833,15 @@ async fn index_overrides_echoing_describe_backup_restore_the_same_table() {
 }
 
 /// Measured on DynamoDB: refused by the service and by ExtendDB: an unknown or
-/// changed index definition, a throughput member contradicting the billing
-/// mode, `{0, 0}`. ExtendDB's own: a member it cannot apply.
+/// changed index definition, `{0, 0}`. ExtendDB's own: a member it cannot
+/// apply.
 #[tokio::test]
 async fn index_overrides_the_service_refuses_are_refused() {
-    let entry_with = |key: &str, value: Value| {
-        let mut e = gsi_entry(Some((3, 4)));
-        e[key] = value;
-        e
-    };
-    let cases: [(&str, Value, &str); 13] = [
-        (
-            "an index the backup does not have",
-            json!({ "LocalSecondaryIndexOverride": [], "GlobalSecondaryIndexOverride": [
-                entry_with("IndexName", json!("other")),
-            ] }),
-            "global secondary index other is not in the backup",
-        ),
+    let entry_with =
+        |key: &str, value: Value| override_refusals::with(gsi_entry(Some((3, 4))), key, value);
+    let gsi1 = "Invalid Request: Index gsi1 does not match a secondary index that existed in the \
+                source table and cannot be created during the restore operation";
+    let cases: [(&str, Value, &str); 8] = [
         (
             "listed twice",
             json!({ "GlobalSecondaryIndexOverride": [
@@ -5505,26 +5869,11 @@ async fn index_overrides_the_service_refuses_are_refused() {
             "index lsi1: KeySchema differs from the backup's",
         ),
         (
-            "projection type",
-            json!({ "GlobalSecondaryIndexOverride": [entry_with(
-                "Projection", json!({ "ProjectionType": "KEYS_ONLY" }),
-            )] }),
-            "index gsi1: Projection differs from the backup's",
-        ),
-        (
             "projected attributes",
             json!({ "GlobalSecondaryIndexOverride": [entry_with(
                 "Projection", json!({ "ProjectionType": "ALL", "NonKeyAttributes": ["x"] }),
             )] }),
-            "index gsi1: Projection differs from the backup's",
-        ),
-        (
-            "throughput on an on-demand restore",
-            json!({
-                "BillingModeOverride": "PAY_PER_REQUEST",
-                "GlobalSecondaryIndexOverride": [gsi_entry(Some((3, 4)))],
-            }),
-            "ProvisionedThroughput should not be specified for index: gsi1",
+            gsi1,
         ),
         (
             "{0, 0}",
@@ -5534,14 +5883,6 @@ async fn index_overrides_the_service_refuses_are_refused() {
             // index throughput on the restored definition, so only the
             // constraint is pinned here.
             "failed to satisfy constraint: Member must have value greater than or equal to 1",
-        ),
-        (
-            "an index on-demand throughput on a PROVISIONED restore",
-            json!({ "GlobalSecondaryIndexOverride": [entry_with(
-                "OnDemandThroughput", json!({ "MaxReadRequestUnits": 10 }),
-            )] }),
-            "index gsi1: OnDemandThroughput can only be specified when the restored table's \
-             BillingMode is PAY_PER_REQUEST",
         ),
         (
             "a warm throughput on a GSI entry",
@@ -5564,18 +5905,6 @@ async fn index_overrides_the_service_refuses_are_refused() {
                 "ProvisionedThroughput": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
             }] }),
             "index lsi1: member ProvisionedThroughput is not supported",
-        ),
-        (
-            "an LSI the backup does not have",
-            json!({ "LocalSecondaryIndexOverride": [{
-                "IndexName": "lsi2",
-                "KeySchema": [
-                    { "AttributeName": "pk", "KeyType": "HASH" },
-                    { "AttributeName": "lsk", "KeyType": "RANGE" },
-                ],
-                "Projection": { "ProjectionType": "KEYS_ONLY" },
-            }] }),
-            "local secondary index lsi2 is not in the backup",
         ),
         (
             "an LSI listed twice",
@@ -5603,10 +5932,7 @@ async fn index_overrides_the_service_refuses_are_refused() {
         .await
         .unwrap_err(),
     );
-    assert!(
-        msg.ends_with("global secondary index gsi1 is not in the backup"),
-        "{msg}"
-    );
+    assert_eq!(msg, gsi1);
     let plain = restored_input(source(None), json!({})).await.unwrap();
     let empty = restored_input(
         source(None),
@@ -5645,12 +5971,7 @@ async fn a_provisioned_restore_needs_each_gsis_throughput_overridden() {
     // billing switch (what UpdateTable to PAY_PER_REQUEST leaves behind).
     let mut stale = definition("PAY_PER_REQUEST");
     stale.global_secondary_indexes[0].provisioned_throughput = Some(throughput(3, 4));
-    let refused: [(&str, BackupTableDefinition, Value); 6] = [
-        (
-            "no GSI list, on-demand backup",
-            definition("PAY_PER_REQUEST"),
-            provisioned.clone(),
-        ),
+    let refused: [(&str, BackupTableDefinition, Value); 4] = [
         (
             "no GSI list, PROVISIONED backup (the override, not the recorded throughput, decides)",
             definition("PROVISIONED"),
@@ -5670,11 +5991,6 @@ async fn a_provisioned_restore_needs_each_gsis_throughput_overridden() {
             "a GSI entry without throughput, PROVISIONED backup with the override",
             definition("PROVISIONED"),
             with(json!({ "GlobalSecondaryIndexOverride": [gsi_entry(None)] })),
-        ),
-        (
-            "a GSI entry without throughput, PROVISIONED backup without the override",
-            definition("PROVISIONED"),
-            json!({ "GlobalSecondaryIndexOverride": [gsi_entry(None)] }),
         ),
     ];
     for (what, def, body) in refused {
@@ -5734,8 +6050,7 @@ fn on_demand(read: Option<i64>, write: Option<i64>) -> OnDemandThroughput {
 /// Measured on DynamoDB: the service applies `OnDemandThroughputOverride` on an
 /// on-demand restore, changed or with one member, including on a PROVISIONED
 /// backup restored as on-demand; a GSI entry's `OnDemandThroughput` is
-/// accepted (and, ExtendDB's choice, not recorded). On a PROVISIONED restore
-/// the member contradicts the billing mode and is refused.
+/// accepted (and, ExtendDB's choice, not recorded).
 #[tokio::test]
 async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
     let with = |recorded: Option<OnDemandThroughput>| {
@@ -5831,8 +6146,7 @@ async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
     .unwrap();
     assert_eq!(input, plain);
 
-    // Refused: an unknown member, and the member on a PROVISIONED restore
-    // (from a PROVISIONED backup or by override).
+    // Refused: an unknown member.
     let fake = Fake::with_source(with(None));
     let msg = validation_message(
         restore(
@@ -5849,33 +6163,6 @@ async fn an_on_demand_throughput_override_is_applied_on_an_on_demand_restore() {
         "{msg}"
     );
     assert!(fake.restores().is_empty());
-    for (def, body) in [
-        (
-            definition("PROVISIONED"),
-            json!({ "OnDemandThroughputOverride": { "MaxReadRequestUnits": 1 } }),
-        ),
-        (
-            definition("PAY_PER_REQUEST"),
-            json!({
-                "OnDemandThroughputOverride": {},
-                "BillingModeOverride": "PROVISIONED",
-                "ProvisionedThroughputOverride": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
-            }),
-        ),
-    ] {
-        let mut def = def;
-        def.global_secondary_indexes.clear();
-        let fake = Fake::with_source(source(Some(def)));
-        let msg = validation_message(restore(&fake, restore_body(body)).await.unwrap_err());
-        assert!(
-            msg.ends_with(
-                "OnDemandThroughputOverride can only be specified when the restored table's \
-                 BillingMode is PAY_PER_REQUEST"
-            ),
-            "{msg}"
-        );
-        assert!(fake.restores().is_empty());
-    }
 }
 
 /// Measured on DynamoDB: the service restores `STANDARD` whatever the source's
@@ -5973,39 +6260,12 @@ async fn billing_overrides_shape_the_restore_input() {
         input.global_secondary_indexes.as_ref().unwrap()[0].provisioned_throughput,
         Some(throughput(3, 4))
     );
-
-    // A throughput override on an on-demand backup without a billing override.
-    let err = restored_input(
-        source(Some(definition("PAY_PER_REQUEST"))),
-        json!({
-            "ProvisionedThroughputOverride": { "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 },
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert!(validation_message(err).contains("can only be specified"));
-}
-
-#[tokio::test]
-async fn provisioned_override_on_an_on_demand_gsi_has_the_services_text() {
-    let err = restored_input(
-        source(Some(definition("PAY_PER_REQUEST"))),
-        json!({
-            "BillingModeOverride": "PROVISIONED",
-            "ProvisionedThroughputOverride": { "ReadCapacityUnits": 5, "WriteCapacityUnits": 5 },
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        validation_message(err),
-        "Invalid Request: Must override ProvisionedThroughput if BillingMode is overridden to \
-         PROVISIONED for index gsi1"
-    );
 }
 
 #[tokio::test]
 async fn override_shape_is_refused_before_any_storage_read() {
+    let expected = "Invalid Request: Must override ProvisionedThroughput if BillingMode is \
+                    overridden to PROVISIONED";
     let fake = Arc::new(Fake::default());
     let err = restore(
         &fake,
@@ -6013,7 +6273,7 @@ async fn override_shape_is_refused_before_any_storage_read() {
     )
     .await
     .unwrap_err();
-    assert!(validation_message(err).contains("ProvisionedThroughputOverride must"));
+    assert_eq!(validation_message(err), expected);
     assert_eq!(fake.source_reads(), 0);
     // The manifest path refuses the shape the same way, before any store or
     // row read.
@@ -6023,7 +6283,7 @@ async fn override_shape_is_refused_before_any_storage_read() {
     )
     .await
     .unwrap_err();
-    assert!(validation_message(err).contains("ProvisionedThroughputOverride must"));
+    assert_eq!(validation_message(err), expected);
 }
 
 // --- refusals and validation --------------------------------------------------
@@ -6110,20 +6370,22 @@ async fn one_hundred_projected_attributes_are_accepted() {
     assert_eq!(fake.restores().len(), 1);
 }
 
-/// A PROVISIONED table whose GSI has no throughput (CreateTable accepts one)
-/// or 0/0 (what UpdateTable to PROVISIONED leaves on an on-demand table's
-/// GSIs) restores with no override, the GSI taking the target table's
+/// A PROVISIONED table whose GSI has no throughput (one created before
+/// CreateTable refused that shape) or 0/0 (what UpdateTable to PROVISIONED
+/// leaves on an on-demand table's GSIs) restores with no override, the GSI
+/// taking the target table's
 /// throughput. With `BillingModeOverride` `PROVISIONED` and no GSI list it is
 /// refused like any backup with a GSI (the override, not the recorded
 /// throughput, decides); the list route restores it.
 #[tokio::test]
 async fn a_table_create_table_accepted_restores() {
-    // The CreateTable half: the shape is accepted there.
+    // CreateTable now refuses the shape, as the service does; a catalog
+    // can still hold such a table from an earlier release.
     let mut created = source(Some(definition("PROVISIONED")))
         .restore_input("Music", &RestoreTableOverrides::default());
     created.global_secondary_indexes.as_mut().unwrap()[0].provisioned_throughput = None;
     extenddb_core::validation::validate_create_table(&created, &LimitsConfig::default())
-        .expect("CreateTable accepts a PROVISIONED GSI without throughput");
+        .expect_err("CreateTable refuses a PROVISIONED GSI without throughput");
 
     let provisioned = json!({
         "BillingModeOverride": "PROVISIONED",
@@ -6176,6 +6438,56 @@ async fn a_table_create_table_accepted_restores() {
     }
 }
 
+/// An on-demand table with key pk and a GSI on gpk, with the given recorded
+/// definitions and GSI key schema.
+fn source_with_gsi_keys(
+    attribute_definitions: Vec<AttributeDefinition>,
+    gsi_keys: Vec<KeySchemaElement>,
+) -> BackupRestoreSource {
+    let mut src = source(Some(definition("PAY_PER_REQUEST")));
+    src.key_schema = vec![key("pk", KeyType::Hash)];
+    src.attribute_definitions = attribute_definitions;
+    let def = src.definition.as_mut().unwrap();
+    def.local_secondary_indexes = Vec::new();
+    def.global_secondary_indexes[0].key_schema = gsi_keys;
+    src
+}
+
+/// Earlier releases accepted a name defined twice in `AttributeDefinitions` at
+/// `CreateTable` and stored both definitions. A backup of such a table restores
+/// on both paths and keeps the recorded definitions.
+#[tokio::test]
+async fn a_backup_that_records_a_name_defined_twice_restores() {
+    let numeric = AttributeDefinition {
+        attribute_name: "gpk".to_owned(),
+        attribute_type: ScalarAttributeType::N,
+    };
+    let defs = vec![attr("pk"), numeric, attr("gpk")];
+    let src = source_with_gsi_keys(defs.clone(), vec![key("gpk", KeyType::Hash)]);
+    let input = restored_input(src, json!({})).await.unwrap();
+    assert_eq!(input.attribute_definitions, defs);
+}
+
+/// Earlier releases accepted a GSI key schema with more keys than there are
+/// definitions when the keys repeat a name. A backup of such a table restores
+/// on both paths and keeps the recorded definitions and keys.
+#[tokio::test]
+async fn a_backup_that_records_more_index_keys_than_definitions_restores() {
+    let defs = vec![attr("pk"), attr("gpk")];
+    let gsi_keys = vec![
+        key("gpk", KeyType::Hash),
+        key("gpk", KeyType::Hash),
+        key("gpk", KeyType::Range),
+    ];
+    let src = source_with_gsi_keys(defs.clone(), gsi_keys.clone());
+    let input = restored_input(src, json!({})).await.unwrap();
+    assert_eq!(input.attribute_definitions, defs);
+    assert_eq!(
+        input.global_secondary_indexes.unwrap()[0].key_schema,
+        gsi_keys
+    );
+}
+
 #[tokio::test]
 async fn a_missing_backup_is_backup_not_found() {
     let fake = Arc::new(Fake::default());
@@ -6216,6 +6528,38 @@ async fn a_legacy_backup_restores_with_its_old_defaults() {
     assert_eq!(input.provisioned_throughput, Some(throughput(5, 5)));
     assert!(input.global_secondary_indexes.is_none());
     assert!(input.local_secondary_indexes.is_none());
+}
+
+/// The service's `RestoreTableFromBackup` answer carries each vector index with
+/// no `IndexStatus` (measured in us-east-1 on 2026-12-12, two restores of a
+/// table with one vector index).
+#[test]
+fn the_response_carries_no_vector_index_status() {
+    let mut index = vector_index();
+    index.index_status = extenddb_core::types::IndexStatus::Creating;
+    let desc = TableDescription {
+        table_name: "MusicRestored".to_owned(),
+        vector_indexes: Some(vec![index]),
+        ..Default::default()
+    };
+    let source = RestoreSource {
+        backup_arn: arn(ACCOUNT),
+        source_table_arn: source_arn(),
+        backup_creation_date_time: CREATED,
+    };
+    let out = restore_response(desc, &source, true).unwrap();
+    assert_eq!(
+        out["TableDescription"]["VectorIndexes"],
+        json!([{
+            "IndexName": "v",
+            "VectorAttribute": { "AttributeName": "emb" },
+            "Dimensions": 3,
+            "DistanceFunction": "COSINE",
+            "IndexSizeBytes": 0,
+            "ItemCount": 0,
+            "IndexArn": ""
+        }])
+    );
 }
 
 #[tokio::test]
@@ -7126,6 +7470,80 @@ async fn list_backups_limit_is_bounded() {
         let msg = validation_message(list(&fake, json!({ "Limit": bad })).await.unwrap_err());
         assert!(msg.contains("'limit'"), "{msg}");
     }
+    // A bad BackupType beside a bad Limit joins the service's two clauses,
+    // limit first (issue #1843). Both values are measured.
+    let enum_clause = "Value 'BAD' at 'backupType' failed to satisfy constraint: \
+                       Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]";
+    for (limit, clause) in [
+        (
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            101,
+            "Value '101' at 'limit' failed to satisfy constraint: Member must have value \
+             less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": "BAD", "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            msg,
+            format!("2 validation errors detected: {clause}; {enum_clause}")
+        );
+    }
+    // Every string outside the set joins the same way, and so do the other
+    // limits outside 1 to 100.
+    for (bad_type, limit, clause) in [
+        (
+            "",
+            0,
+            "Value '0' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            -1,
+            "Value '-1' at 'limit' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1",
+        ),
+        (
+            "user",
+            2_147_483_647,
+            "Value '2147483647' at 'limit' failed to satisfy constraint: Member must have \
+             value less than or equal to 100",
+        ),
+    ] {
+        let msg = validation_message(
+            list(&fake, json!({ "BackupType": bad_type, "Limit": limit }))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            msg,
+            format!(
+                "2 validation errors detected: {clause}; Value '{bad_type}' at 'backupType' \
+                 failed to satisfy constraint: Member must satisfy enum value set: \
+                 [ALL, AWS_BACKUP, USER, SYSTEM]"
+            ),
+            "BackupType {bad_type:?}, Limit {limit}"
+        );
+    }
+    // A valid BackupType adds no clause.
+    let msg = validation_message(
+        list(&fake, json!({ "BackupType": "USER", "Limit": 0 }))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        msg,
+        "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: \
+         Member must have value greater than or equal to 1"
+    );
     assert!(matches!(
         list(&fake, json!({ "Limit": "ten" })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)
@@ -7417,16 +7835,17 @@ async fn list_backups_filters_on_backup_type() {
     let page = list(&fake, json!({})).await.unwrap();
     assert_eq!(arns(&page), vec![user.backup_arn.clone()]);
 
-    let msg = validation_message(
-        list(&fake, json!({ "BackupType": "user" }))
-            .await
-            .unwrap_err(),
-    );
-    assert_eq!(
-        msg,
-        "1 validation error detected: Value 'user' at 'backupType' failed to satisfy \
-         constraint: Member must satisfy enum value set: [USER, SYSTEM, AWS_BACKUP, ALL]"
-    );
+    // A value in the wrong case is refused too, and the message echoes it.
+    for bad in ["BAD", "user"] {
+        let msg = validation_message(list(&fake, json!({ "BackupType": bad })).await.unwrap_err());
+        assert_eq!(
+            msg,
+            format!(
+                "1 validation error detected: Value '{bad}' at 'backupType' failed to satisfy \
+                 constraint: Member must satisfy enum value set: [ALL, AWS_BACKUP, USER, SYSTEM]"
+            )
+        );
+    }
     assert!(matches!(
         list(&fake, json!({ "BackupType": 1 })).await.unwrap_err(),
         DynamoDbError::SerializationException(_)
@@ -11566,8 +11985,8 @@ mod review_round_2 {
     /// The maintenance refusal comes after every other check: with the claim
     /// held, a create under a `server.region` `check_backup_arn_fits`
     /// refuses and a restore whose throughput override does not fit the
-    /// backup's billing mode (`validate_override_for_source`) each answer
-    /// their own ValidationException, not LimitExceededException.
+    /// backup's billing mode (checked as the overrides are applied) each
+    /// answer their own ValidationException, not LimitExceededException.
     #[tokio::test]
     async fn the_maintenance_refusal_comes_after_the_requests_own_checks() {
         let fake = Fake::with_source(source(Some(definition("PAY_PER_REQUEST"))));
@@ -11600,7 +12019,7 @@ mod review_round_2 {
         let err = restore_on(&fake, &runtime, &body).await.unwrap_err();
         assert!(
             matches!(&err, DynamoDbError::ValidationException(m)
-                if m.contains("ProvisionedThroughputOverride can only be specified")),
+                if m.contains("Cannot override ProvisionedThroughput if BillingMode")),
             "the override rule answers before the claim: {err:?}"
         );
         assert!(
@@ -27789,7 +28208,9 @@ async fn the_report_of_other_stores_names_status_entries_with_no_row() {
 
 /// The tombstone duty's removal names the store it listed the row with: a
 /// row a move rewrote to another store after the duty's fence is left for
-/// that store's duties.
+/// that store's duties. The prefix deletion before the removal runs in the
+/// configured store, the one the duty listed the row and its empty prefix
+/// in (the cycle's only store), once, under the row's own prefix.
 #[tokio::test]
 async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let mem = Arc::new(MemStore::default());
@@ -27809,6 +28230,7 @@ async fn the_tombstone_duty_leaves_a_row_moved_after_its_fence() {
     let cycle = cycle_on(&fake, &runtime).await;
     assert!(cycle.tombstones_removed.is_empty(), "{cycle:?}");
     assert_eq!(fake.rows.lock().unwrap()[&tombstone].store, old_store());
+    assert_eq!(*mem.deletes.lock().unwrap(), [prefix_of(&tombstone)]);
     assert_eq!(*fake.remove_attempts.lock().unwrap(), [tombstone]);
 }
 

@@ -12,7 +12,7 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    index_arn, parse_warm_throughput_record, reported_status, stream_arn,
+    TableThroughputRecord, index_arn, parse_warm_throughput_record, reported_status, stream_arn,
 };
 use extenddb_storage::vector_catalog::{VectorIndexCatalogRow, vector_index_descriptions};
 
@@ -119,7 +119,10 @@ pub(crate) const TABLE_COLUMNS: &str = "table_name, key_schema, attribute_defini
 pub(crate) const INDEX_COLUMNS: &str = "index_name, index_id, index_type, key_schema, \
      projection, index_status, provisioned_throughput, warm_throughput";
 
-fn parse_json<T: serde::de::DeserializeOwned>(s: &str, ctx: &str) -> Result<T, StorageError> {
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
+    s: &str,
+    ctx: &str,
+) -> Result<T, StorageError> {
     serde_json::from_str(s).map_err(|e| StorageError::Internal(format!("{ctx}: {e}")))
 }
 
@@ -153,19 +156,28 @@ fn parse_gsi_throughput(s: &str) -> Result<ProvisionedThroughputDescription, Sto
 }
 
 impl SqliteEngine {
-    /// Build a `TableDescription` by reading the catalog.
+    /// Build a `TableDescription` by reading the catalog, in one read
+    /// transaction. The control-plane pass activates a table and the vector
+    /// indexes created with it in one write; read in separate snapshots, the
+    /// table row could come from before that write and the vector index rows
+    /// from after it, reporting the index `ACTIVE` on a `CREATING` table.
     pub(crate) async fn build_table_description(
         &self,
         account_id: &str,
         table_name: &str,
     ) -> Result<TableDescription, StorageError> {
-        let mut conn = self
+        let mut tx = self
             .pool
-            .acquire()
+            .begin()
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        self.build_table_description_on(&mut conn, account_id, table_name)
+        let desc = self
+            .build_table_description_on(&mut tx, account_id, table_name)
+            .await?;
+        tx.commit()
             .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        Ok(desc)
     }
 
     /// Build the description through one connection, so a caller holding a
@@ -187,6 +199,8 @@ impl SqliteEngine {
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(table_name.to_owned()))?;
+        #[cfg(feature = "test-hooks")]
+        crate::describe_pause::reached(table_name).await;
 
         let index_rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {INDEX_COLUMNS} FROM indexes WHERE table_id = ?"
@@ -280,13 +294,18 @@ impl SqliteEngine {
             .map(|s| parse_json(s, "stream_specification"))
             .transpose()?;
 
-        let (rcu, wcu) = match &row.provisioned_throughput {
-            Some(s) => {
-                let pt: ProvisionedThroughput = parse_json(s, "provisioned_throughput")?;
-                (pt.read_capacity_units, pt.write_capacity_units)
-            }
-            None => (0, 0),
-        };
+        // One clock read for the throughput and the status, so both compare
+        // the end of an UPDATING window with the same instant.
+        let now = time::OffsetDateTime::now_utc();
+        let provisioned_throughput = row
+            .provisioned_throughput
+            .as_deref()
+            .map(|s| parse_json::<TableThroughputRecord>(s, "provisioned_throughput"))
+            .transpose()?
+            .map(|record| {
+                record.description((now - time::OffsetDateTime::UNIX_EPOCH).as_seconds_f64())
+            })
+            .unwrap_or_default();
 
         let stored_status = match row.table_status.as_str() {
             "ACTIVE" => TableStatus::Active,
@@ -302,7 +321,7 @@ impl SqliteEngine {
         let table_status = reported_status(
             stored_status,
             parse_transition_at(row.status_transition_at.as_deref())?,
-            time::OffsetDateTime::now_utc(),
+            now,
         );
 
         let creation_epoch = parse_timestamp(&row.creation_date_time)
@@ -348,13 +367,7 @@ impl SqliteEngine {
             item_count: row.item_count,
             table_arn: row.table_arn,
             table_id: row.table_id,
-            provisioned_throughput: ProvisionedThroughputDescription {
-                read_capacity_units: rcu,
-                write_capacity_units: wcu,
-                number_of_decreases_today: 0,
-                last_increase_date_time: None,
-                last_decrease_date_time: None,
-            },
+            provisioned_throughput,
             billing_mode_summary,
             table_throughput_mode_summary: None,
             global_secondary_indexes: (!gsis.is_empty()).then_some(gsis),
@@ -414,10 +427,7 @@ impl SqliteEngine {
             for (item_json,) in rows {
                 let item: extenddb_core::types::Item = serde_json::from_str(&item_json)
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
-                if !index_key_schema
-                    .iter()
-                    .all(|ks| item.contains_key(&ks.attribute_name))
-                {
+                if !data::item_fits_index(&item, index_key_schema, attr_defs) {
                     continue;
                 }
                 let projected = data::project_item_for_index(
@@ -562,6 +572,33 @@ mod stored_value_tests {
                 if m == "Parse status_transition_at: the 'year' component could not be parsed"),
             "{err:?}"
         );
+    }
+
+    /// A `provisioned_throughput` that does not parse refuses an UpdateTable
+    /// before it writes, as the description refuses the row.
+    #[tokio::test]
+    async fn a_provisioned_throughput_that_does_not_parse_refuses_an_update() {
+        let engine = table_with("provisioned_throughput", r#"{"x":1}"#).await;
+        let update = serde_json::from_value(json!({
+            "TableName": "t",
+            "ProvisionedThroughput": {"ReadCapacityUnits": 6, "WriteCapacityUnits": 6}
+        }))
+        .expect("update");
+        let err = engine
+            .update_table(ACCOUNT, update)
+            .await
+            .expect_err("the row is reported");
+        assert!(
+            matches!(&err, StorageError::Internal(m)
+                if m == "provisioned_throughput: missing field `ReadCapacityUnits` at line 1 column 7"),
+            "{err:?}"
+        );
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT provisioned_throughput FROM tables WHERE table_name = 't'")
+                .fetch_one(&engine.pool)
+                .await
+                .expect("the row");
+        assert_eq!(stored.as_deref(), Some(r#"{"x":1}"#));
     }
 
     /// The UPDATING window checks every backend runs
