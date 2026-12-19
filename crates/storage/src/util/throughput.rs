@@ -159,9 +159,13 @@ impl TableThroughputRecord {
 /// the instant that its last switch to `PAY_PER_REQUEST` applied, or its
 /// `CreationDateTime` when it had none. A table that was never
 /// `PAY_PER_REQUEST` has none (measured in us-east-1 on 2026-12-18 and
-/// 2026-12-19). Here the `PAY_PER_REQUEST` summary reports the creation time,
-/// also after a switch to `PAY_PER_REQUEST`, where the service reports the
-/// time that the switch applied once the table is `ACTIVE` (#2521).
+/// 2026-12-19). A record that 1.2.0 wrote after a switch from
+/// `PAY_PER_REQUEST` has no `SwitchedFromPayPerRequest`. Its
+/// `LastIncreaseReportedUntil`, which only that switch writes, marks the
+/// switch until a raise or a lowering under 1.2.0 removes it. Here the
+/// `PAY_PER_REQUEST` summary reports the creation time, also after a switch
+/// to `PAY_PER_REQUEST`, where the service reports the time that the switch
+/// applied once the table is `ACTIVE` (#2521).
 #[must_use]
 pub fn billing_mode_summary(
     pay_per_request: bool,
@@ -170,7 +174,9 @@ pub fn billing_mode_summary(
 ) -> Option<BillingModeSummary> {
     let (billing_mode, at) = if pay_per_request {
         (BillingMode::PayPerRequest, creation)
-    } else if let Some(record) = stored.filter(|record| record.switched_from_pay_per_request) {
+    } else if let Some(record) = stored
+        .filter(|record| record.switched_from_pay_per_request || record.reported_until.is_some())
+    {
         (
             BillingMode::Provisioned,
             record
@@ -367,6 +373,16 @@ mod tests {
             &units(1),
             None,
         );
+        // The records 1.2.0 wrote after the switch to 1/1 and after a raise
+        // to 2/2 that followed it.
+        let switched_by_1_2_0: TableThroughputRecord = serde_json::from_str(
+            r#"{"ReadCapacityUnits":1,"WriteCapacityUnits":1,"LastIncreaseDateTime":120.5,"LastIncreaseReportedUntil":120.55}"#,
+        )
+        .expect("a record");
+        let raised_after_a_switch_by_1_2_0: TableThroughputRecord = serde_json::from_str(
+            r#"{"ReadCapacityUnits":2,"WriteCapacityUnits":2,"LastIncreaseDateTime":130.5}"#,
+        )
+        .expect("a record");
         let summary = |billing_mode, at| {
             Some(BillingModeSummary {
                 billing_mode,
@@ -417,6 +433,18 @@ mod tests {
                 false,
                 Some(provisioned_round_trip),
                 summary(BillingMode::Provisioned, 150.0),
+            ),
+            (
+                "switched by 1.2.0",
+                false,
+                Some(switched_by_1_2_0),
+                summary(BillingMode::Provisioned, 100.0),
+            ),
+            (
+                "raised after a switch by 1.2.0",
+                false,
+                Some(raised_after_a_switch_by_1_2_0),
+                None,
             ),
         ] {
             assert_eq!(
