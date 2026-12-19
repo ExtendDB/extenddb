@@ -340,3 +340,32 @@ fn read_paths_into_keys_are_refused_with_the_key_the_service_names() {
         );
     }
 }
+
+/// The roots of the paths of a `PartiQL` statement of `t1`, and the refusal
+/// that names a key, measured on `DynamoDB` on 2026-12-15: `Key:` for a key
+/// of the table, the sort key first, and `IndexKey:` for a key of an index.
+const STATEMENT_ROWS: &[(&[&str], Option<&str>)] = &[
+    (&["pk"], Some("Key: pk")),
+    (&["sk", "pk"], Some("Key: sk")),
+    (&["pk", "sk"], Some("Key: sk")),
+    (&["lsi1sk", "sk"], Some("Key: sk")),
+    (&["lsi1sk", "pk"], Some("Key: pk")),
+    (&["lsi1sk"], Some("IndexKey: lsi1sk")),
+    (&["note", "lsi2sk"], Some("IndexKey: lsi2sk")),
+    (&["note"], None),
+    (&[], None),
+];
+
+#[test]
+fn statement_paths_into_keys_name_a_table_key_then_an_index_key() {
+    let prefix = CONDITION_KEY_REFUSAL.strip_suffix("Key: ").unwrap();
+    for (roots, key) in STATEMENT_ROWS {
+        let roots: Vec<String> = roots.iter().map(|root| (*root).to_owned()).collect();
+        let outcome = refuse_statement_path_into_key(&roots, &table("t1"));
+        assert_eq!(
+            message(outcome),
+            key.map(|key| format!("{prefix}{key}")),
+            "{roots:?}"
+        );
+    }
+}

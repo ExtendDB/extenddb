@@ -87,15 +87,6 @@ TABLE_KEY_PATH = (
     "Key attributes must be scalars; list random access '[]' and map lookup '.' are not "
     "allowed: Key: {}"
 )
-# ExtendDB refuses a key of an index compared with a path into a key of its
-# table with the filter refusal for the index key, where the service refuses
-# the path (#2138).
-TABLE_KEY_PATH_TEXT = pytest.mark.xfail(
-    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
-    reason="#2138: the filter refusal for the index key, not the refusal of the path",
-    raises=AssertionError,
-    strict=True,
-)
 # ExtendDB refuses an OR compared with true or false that reads a path into
 # a key with the refusal of the path, or serves it, where the service names
 # the key in the filter (#2169).
@@ -739,14 +730,8 @@ def test_a_transaction_read_with_a_value_of_the_wrong_type_on_the_left(dynamodb_
         ("ixtable.pgix", "pk = 'p' AND (a = b OR samegs = gs)", FILTER_KEY.format("gs")),
         ("ixtable.pgix", "pk = 'p' AND (a = b OR samepk = pk)", FILTER_KEY.format("pk")),
         # A key of the index compared with a path into a key of its table.
-        pytest.param(
-            "ixtable.gix", "gk = 'g' AND gk < pk.x", TABLE_KEY_PATH.format("pk"),
-            marks=TABLE_KEY_PATH_TEXT,
-        ),
-        pytest.param(
-            "ixtable.gix", "gk = 'g' AND gs <> sk.x", TABLE_KEY_PATH.format("sk"),
-            marks=TABLE_KEY_PATH_TEXT,
-        ),
+        ("ixtable.gix", "gk = 'g' AND gk < pk.x", TABLE_KEY_PATH.format("pk")),
+        ("ixtable.gix", "gk = 'g' AND gs <> sk.x", TABLE_KEY_PATH.format("sk")),
         # Measured 2026-12-13. An OR compared with true or false names the key
         # in the filter; the same OR alone gets the refusal of the path.
         ("ixtable", "pk = 'p' AND (sk <> a OR sk.x = 1 OR a = sk)", SCALAR_KEY.format("sk")),
