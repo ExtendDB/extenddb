@@ -201,7 +201,7 @@ def test_a_provisioned_gsi_without_throughput_is_refused(
 
 INCLUDE = {"ProjectionType": "INCLUDE"}
 INCLUDE_SENTENCE = f"{INVALID}ProjectionType is INCLUDE, but NonKeyAttributes is not specified"
-# The service lists every undefined key (``Keys: [sk, pk]``) and ExtendDB the first.
+# The service and ExtendDB list every key of the schema (``Keys: [sk, pk]``).
 UNDEFINED_PK = (f"{INVALID}Some index key attributes are not defined in AttributeDefinitions. Keys: [", "pk")
 
 
