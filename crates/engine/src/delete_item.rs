@@ -208,7 +208,9 @@ pub async fn handle_delete_item(
     // Capacity metering: WCU based on the deleted item's size, with or
     // without `ReturnConsumedCapacity`. A delete of a key that holds no item
     // costs 1 unit (measured 2026-12-18 with keys of 11 and 1,511 characters).
-    let wcu = capacity_helpers::write_capacity_units(old_item.as_ref().map_or(0, item_size_bytes));
+    let wcu = capacity_helpers::write_capacity_units(old_item.as_ref().map_or(0, |item| {
+        capacity_helpers::billed_item_bytes(item, item_size_bytes(item), &key_info.vector_indexes)
+    }));
 
     // Consumed capacity — INDEXES mode uses the deleted (old) item to determine
     // which indexes the delete propagated to. Index metadata comes from the

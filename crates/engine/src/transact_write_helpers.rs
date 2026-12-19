@@ -138,7 +138,11 @@ impl PreparedOp {
     /// Estimate write bytes for capacity metering.
     pub(crate) fn write_bytes(&self) -> usize {
         match self {
-            Self::Put { item, .. } => item_size_bytes(item),
+            Self::Put { item, key_info, .. } => capacity_helpers::billed_item_bytes(
+                item,
+                item_size_bytes(item),
+                &key_info.vector_indexes,
+            ),
             // TODO(fidelity): DynamoDB charges WCU based on old item size for deletes
             // and max(old, new) for updates. The handler calls this after the write,
             // when it already holds the images the storage call returned, but this

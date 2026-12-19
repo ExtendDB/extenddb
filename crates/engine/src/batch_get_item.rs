@@ -276,7 +276,10 @@ pub(crate) async fn batch_get_item(
             // absent key 0.5, two 1.0, one hundred 50.0, ConsistentRead 1.0
             // each).
             let size = item.as_ref().map_or(0, item_size_bytes);
-            let item_rcu = capacity_helpers::read_capacity_units(size, strongly_consistent);
+            let billed = item.as_ref().map_or(0, |item| {
+                capacity_helpers::billed_item_bytes(item, size, &key_info.vector_indexes)
+            });
+            let item_rcu = capacity_helpers::read_capacity_units(billed, strongly_consistent);
             total_rcu += item_rcu;
             *per_table_rcu.entry(table_name.clone()).or_default() += item_rcu;
             let Some(item) = item else {
