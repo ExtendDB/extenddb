@@ -121,11 +121,11 @@ pub(crate) async fn handle_compared_transact_write_items(
     //   1. per item, in order, with no table needed: the attribute name sizes
     //      of the item's expression maps and, for a Put, of its item, the
     //      numbers of the item's ExpressionAttributeValues (for a Put or
-    //      Delete, only with a ConditionExpression) and of its key or item,
-    //      the nesting of the item's ExpressionAttributeValues (with the same
-    //      exception), expression grammar, the semantic walk, unused names
-    //      and values, then for a Put the item size and the item nesting
-    //      (top-level ValidationException),
+    //      Delete, only with a ConditionExpression) and of its key or item, a
+    //      Put's item nesting, the nesting of the item's
+    //      ExpressionAttributeValues (with the same exception), expression
+    //      grammar, the semantic walk, unused names and values, then for a
+    //      Put the item size (top-level ValidationException),
     //   2. table lookup (ResourceNotFoundException),
     //   3. the 4 MB request total (top-level ValidationException),
     //   4. the key pass, per item in order: a key that does not fit the
@@ -637,6 +637,17 @@ fn parse_write_expressions(
         ));
     };
 
+    // A Put's Item nesting comes before every check of the item's expressions
+    // and before the item's size (measured 2026-11-12). An Item attribute 33
+    // maps deep answers the nesting error beside a condition fault. The
+    // faults measured are a syntax error, an undefined name or value, an
+    // unused value and a reserved word. They also include a path of 33
+    // elements and BETWEEN bounds out of order. The Item also answers the
+    // nesting error beside an item over the size limit.
+    if let Some(put) = &twi.put {
+        validate_item_nesting_depth(&put.item)?;
+    }
+
     // The nesting of every ExpressionAttributeValues value, used or not, is
     // the first thing the service checks about an item's expressions
     // (measured: it beats the same item's syntax error, undefined reference
@@ -656,13 +667,14 @@ fn parse_write_expressions(
     // The service answers a fault of an Update item's ConditionExpression (a
     // syntax error, a reserved word, an undefined name or value, an operand
     // type) ahead of any fault of its UpdateExpression, as on UpdateItem
-    // (measured 2026-12-09); then the unused names and values;
-    // then, for a Put, the item's size and the item's nesting (measured: an
-    // oversize Put with an unused value reports the value, an oversize item
-    // one reports its size ahead of the next item's defects, and one item with
-    // a long attribute name, an oversize item and a deep item reports the name
-    // first and the nesting last). An empty ConditionExpression is refused by
-    // the condition parse (see `expression_helpers::empty`).
+    // (measured 2026-12-09). An undefined name or BETWEEN bounds out of order
+    // in the condition also beat an UpdateExpression path of 33 elements and
+    // an overlap (measured 2026-11-12, each request twice). The unused names
+    // and values come next. Then, for a Put, comes the item's size. Measured:
+    // an oversize Put with an unused value reports the value. An oversize item
+    // reports its size ahead of the next item's defects. An empty
+    // ConditionExpression is refused by the condition parse (see
+    // `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
     let condition = match condition_expression {
         Some(expr) => Some(crate::expression_helpers::parse_condition_checked(
@@ -708,7 +720,6 @@ fn parse_write_expressions(
     }
     if let Some(put) = &twi.put {
         validate_item_size(&put.item, limits.max_item_size_bytes)?;
-        validate_item_nesting_depth(&put.item)?;
     }
     Ok(ParsedExpressions {
         maps,
