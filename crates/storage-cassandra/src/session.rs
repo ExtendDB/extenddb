@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The session settings both transports share: the pool size, the heartbeat
-//! timeout, the reconnection policy, the connect bound and the hint of a
-//! failed build.
+//! timeout, the reconnection policy, the connect bound, the nodes the session
+//! treats as local, and the hint of a failed build.
 
 use cdrs_tokio::cluster::ConnectionManager;
 use cdrs_tokio::cluster::connection_pool::ConnectionPoolConfigBuilder;
 use cdrs_tokio::cluster::session::{Session, SessionBuilder};
 use cdrs_tokio::load_balancing::LoadBalancingStrategy;
+use cdrs_tokio::load_balancing::node_distance_evaluator::{
+    NodeDistanceEvaluator, TopologyAwareNodeDistanceEvaluator,
+};
 use cdrs_tokio::retry::ExponentialReconnectionPolicy;
 use cdrs_tokio::transport::CdrsTransport;
 
@@ -47,8 +50,17 @@ pub(crate) fn build_failed(e: cdrs_tokio::error::Error) -> StorageError {
     StorageError::Connection(format!("Failed to build cluster config: {e}"))
 }
 
+/// The node distance evaluator of a session: the nodes of `datacenter` are
+/// local, and every other node is remote.
+fn node_distance(datacenter: &str) -> Box<dyn NodeDistanceEvaluator + Send + Sync> {
+    Box::new(TopologyAwareNodeDistanceEvaluator::new(
+        datacenter.to_owned(),
+    ))
+}
+
 /// The session `builder` gives with the engine's pool size, heartbeat
-/// timeout, reconnection policy and 10 s connect bound, on either transport.
+/// timeout, reconnection policy, 10 s connect bound and [`node_distance`], on
+/// either transport. It refuses a cluster that has no node in `datacenter`.
 pub(crate) async fn build_session<T, CM, LB, B>(
     builder: B,
     config: &CassandraStorageConfig,
@@ -65,9 +77,9 @@ where
     // socket and gives no headroom if that socket drops, so we size the pool
     // from `max_connections` (default 10) and scatter requests across it.
     // This also eases the cdrs-tokio stream-id reuse hazard (issue #403):
-    // more connections divide the id space. A single-node
-    // deployment is "local", so local_size is the one that matters; we set
-    // remote_size the same for multi-node clusters.
+    // more connections divide the id space. The nodes of `datacenter` are
+    // local, the nodes of other datacenters are remote (`node_distance`), and
+    // both get this pool size.
     let pool_size = pool_size_for(config.max_connections);
     let pool_config = ConnectionPoolConfigBuilder::new()
         .with_local_size(pool_size)
@@ -85,6 +97,7 @@ where
             RECONNECT_MAX_DELAY,
             RECONNECT_MAX_ATTEMPTS,
         )))
+        .with_node_distance_evaluator(node_distance(&config.datacenter))
         .build();
 
     // The driver's error names neither a refused password nor a failed TLS
@@ -97,13 +110,33 @@ where
         config.contact_points
     );
     let fail = |text: String| StorageError::Connection(format!("{text}. {check}"));
-    tokio::time::timeout(CONNECTION_TIMEOUT, session_future)
+    let session = tokio::time::timeout(CONNECTION_TIMEOUT, session_future)
         .await
         .map_err(|_| fail(format!("Connection timeout after {CONNECTION_TIMEOUT:?}")))?
         // The driver fails the build at once when no contact point
         // accepts a connection, a refused password included, and its
         // error names neither cause.
-        .map_err(|e| fail(format!("Failed to build session: {e}")))
+        .map_err(|e| fail(format!("Failed to build session: {e}")))?;
+
+    // The keyspaces replicate in `datacenter` only, and a coordinator in
+    // another datacenter answers LOCAL_QUORUM and LOCAL_ONE with
+    // Unavailable (#594), so the session sends statements to the nodes of
+    // `datacenter` only. A cluster with no node there cannot hold the
+    // keyspaces: Cassandra refuses a keyspace in a datacenter no node is in.
+    let cluster = session.cluster_metadata();
+    if cluster.datacenter(&config.datacenter).is_none() {
+        let mut datacenters: Vec<&str> = cluster.datacenters().keys().map(String::as_str).collect();
+        datacenters.sort_unstable();
+        return Err(StorageError::Connection(format!(
+            "The config sets datacenter = \"{}\", but this cluster's datacenters are {}. \
+             Set datacenter in [storage.cassandra] (or init's --datacenter) to the \
+             datacenter of the keyspaces. Do not change the keyspaces to match the config \
+             (docs/cassandra-setup.md, Keyspace replication).",
+            config.datacenter,
+            datacenters.join(", ")
+        )));
+    }
+    Ok(session)
 }
 
 /// Map the configured `max_connections` to the per-node pool size we request
@@ -117,6 +150,38 @@ where
 /// or a node.
 fn pool_size_for(max_connections: u32) -> usize {
     (max_connections.max(1)) as usize
+}
+
+#[cfg(test)]
+mod node_distance_tests {
+    use cdrs_tokio::cluster::NodeInfo;
+    use cdrs_tokio::cluster::topology::NodeDistance;
+
+    /// A session with `datacenter = "dc1"` treats the nodes of `dc1` as
+    /// local and every other node as remote (#594).
+    #[test]
+    fn a_session_treats_only_the_nodes_of_its_datacenter_as_local() {
+        let evaluator = super::node_distance("dc1");
+        for (datacenter, distance) in [
+            ("dc1", NodeDistance::Local),
+            ("dc2", NodeDistance::Remote),
+            ("datacenter1", NodeDistance::Remote),
+        ] {
+            let node = NodeInfo::new(
+                uuid::Uuid::nil(),
+                "127.0.0.1:9042".parse().expect("an address"),
+                None,
+                datacenter.to_owned(),
+                Vec::new(),
+                "rack1".to_owned(),
+            );
+            assert_eq!(
+                evaluator.compute_distance(&node),
+                Some(distance),
+                "{datacenter}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

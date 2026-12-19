@@ -144,9 +144,8 @@ pub(super) fn check_keyspace_prefix(
 /// names where the value came from, for the error.
 ///
 /// This checks the name's characters only, not that the cluster has the
-/// datacenter. Cassandra checks that: its `NetworkTopologyStrategy` refuses
-/// a `CREATE KEYSPACE` that names a datacenter no node is in, with
-/// `ConfigurationException: Unrecognized strategy option {<name>}`.
+/// datacenter. The session checks that: `CassandraEngine::create_session`
+/// refuses a datacenter no node is in.
 pub(super) fn check_datacenter(
     what: &str,
     value: &str,

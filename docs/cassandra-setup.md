@@ -226,10 +226,16 @@ Fields:
   [Keyspace replication](#keyspace-replication) for a multi-node cluster.
 - `datacenter`: the local datacenter name for `NetworkTopologyStrategy`. `init`
   creates its keyspaces in `--datacenter` (default `datacenter1`), or in this
-  file's value for `init --overwrite`, and writes the same value here. It must name a datacenter the cluster has: a node started
-  with another name (for example `CASSANDRA_DC=dc1`) fails keyspace creation
-  with `Unrecognized strategy option {datacenter1} ... for keyspace
-  extenddb_catalog` until you pass `--datacenter dc1`.
+  file's value for `init --overwrite`, and writes the same value here. It must name a datacenter the cluster has, and the names are case sensitive: against a node started
+  with another name (for example `CASSANDRA_DC=dc1`), `init`, `serve` and
+  every other command refuse to connect, with an error that names the
+  cluster's datacenters, until you pass `--datacenter dc1` or set it here.
+  The nodes of this datacenter coordinate every statement, and the nodes of
+  other datacenters coordinate none, so `contact_points` can list nodes of
+  other datacenters too. The server still connects to the nodes of every
+  datacenter: the schema agreement wait reads `system.local` on every live
+  node, and the driver's control connection starts on the first contact
+  point that answers.
 - `max_connections`: maximum connections per host.
 - `[storage.cassandra.tls]`: TLS to the nodes; see
   [Connection encryption](#connection-encryption). Without the section the
@@ -319,7 +325,8 @@ config's `replication_factor` and `datacenter`. Either can be wrong. If the
 keyspace is right, set `replication_factor` and `datacenter` in the config to
 match it. If the config is right, change the keyspace in the order below for
 its change. If the config's `datacenter` is not one of the cluster's, the
-config is wrong: fix it, and do not alter the keyspaces.
+config is wrong: `serve` refuses to start, with an error that names the
+cluster's datacenters. Fix the config, and do not alter the keyspaces.
 
 The order of `ALTER KEYSPACE` and `nodetool repair` depends on the change. The
 wrong order can lose writes that Cassandra acknowledged. Stop every ExtendDB
