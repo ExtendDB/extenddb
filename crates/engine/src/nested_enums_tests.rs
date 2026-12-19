@@ -864,9 +864,10 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         (create(json!({"TableClass": "standard"})), TABLE_CLASS),
         (update(json!({"TableClass": "standard"})), TABLE_CLASS),
         // Measured 2026-12-19: a key schema element with no AttributeName,
-        // a throughput over its bound, NonKeyAttributes and a string that
-        // the service reads as a boolean in Enabled, DeletionProtectionEnabled
-        // or StreamEnabled.
+        // a throughput over its bound, NonKeyAttributes, a string that the
+        // service reads as a boolean in Enabled, DeletionProtectionEnabled
+        // or StreamEnabled, and a number with a fraction in a throughput
+        // member.
         (
             update(json!({
                 "TableClass": "BOGUS",
@@ -918,6 +919,39 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             update(
                 json!({"TableClass": "BOGUS", "StreamSpecification": {"StreamEnabled": "true"}}),
             ),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1},
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 2.5},
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "OnDemandThroughput": {"MaxReadRequestUnits": 1.5},
+            })),
+            TABLE_CLASS,
+        ),
+        (
+            update(json!({
+                "TableClass": "BOGUS",
+                "GlobalSecondaryIndexUpdates": [{"Update": {
+                    "IndexName": "ggg",
+                    "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1},
+                }}],
+            })),
             TABLE_CLASS,
         ),
     ] {

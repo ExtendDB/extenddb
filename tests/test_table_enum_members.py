@@ -502,9 +502,9 @@ ROWS += [
     ("ct-table-class-lowercase", "CreateTable", {**TABLE, "TableClass": "standard"}, TABLE_CLASS),
     ("ut-table-class-lowercase", "UpdateTable", {"TableClass": "standard"}, TABLE_CLASS),
     # Measured 19 Dec 2026: a key schema element with no AttributeName, a
-    # throughput over its bound, NonKeyAttributes and a string that the
-    # service reads as a boolean in Enabled, DeletionProtectionEnabled or
-    # StreamEnabled.
+    # throughput over its bound, NonKeyAttributes, a string that the service
+    # reads as a boolean in Enabled, DeletionProtectionEnabled or
+    # StreamEnabled, and a number with a fraction in a throughput member.
     ("ut-table-class-key-no-name", "UpdateTable",
      {"TableClass": "BOGUS", "GlobalSecondaryIndexUpdates": [{"Create": NO_NAME_GSI}]},
      TABLE_CLASS),
@@ -530,6 +530,21 @@ ROWS += [
      {"TableClass": "BOGUS", "DeletionProtectionEnabled": "true"}, TABLE_CLASS),
     ("ut-table-class-stream-enabled-string", "UpdateTable",
      {"TableClass": "BOGUS", "StreamSpecification": {"StreamEnabled": "true"}}, TABLE_CLASS),
+    ("ut-table-class-read-fraction", "UpdateTable",
+     {"TableClass": "BOGUS", "BillingMode": "PROVISIONED",
+      "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1}},
+     TABLE_CLASS),
+    ("ut-table-class-read-write-fraction", "UpdateTable",
+     {"TableClass": "BOGUS", "BillingMode": "PROVISIONED",
+      "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 2.5}},
+     TABLE_CLASS),
+    ("ut-table-class-on-demand-fraction", "UpdateTable",
+     {"TableClass": "BOGUS", "OnDemandThroughput": {"MaxReadRequestUnits": 1.5}}, TABLE_CLASS),
+    ("ut-table-class-gsi-update-fraction", "UpdateTable",
+     {"TableClass": "BOGUS", "GlobalSecondaryIndexUpdates": [{"Update": {
+         "IndexName": "ggg",
+         "ProvisionedThroughput": {"ReadCapacityUnits": 1.5, "WriteCapacityUnits": 1}}}]},
+     TABLE_CLASS),
     # Nor does it hide an SSESpecification of the wrong JSON type, in either
     # member order.
     *[(f"ct-sse-{label}-table-class", "CreateTable",
