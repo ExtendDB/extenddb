@@ -421,8 +421,10 @@ async fn a_create_table_that_stops_turns_active_60_s_after_its_due_time() {
 }
 
 /// The last write of `CreateTable` makes the transition due on its own
-/// `CREATING` document only. A transaction holds the tag document, so the
-/// `CreateTable` waits at its tag write, and the table document changes
+/// `CREATING` document only. A transaction holds the tag document, which
+/// stores a value other than the one the `CreateTable` writes, so the
+/// `CreateTable` waits at its tag write. A write that leaves the document as
+/// it was does not wait for the transaction. The table document changes
 /// meanwhile: a `DeleteTable` marks it `DELETING`, or a table created into the
 /// name has another `table_id`. Each keeps its own transition time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -443,7 +445,7 @@ async fn the_last_create_table_write_leaves_a_changed_document_alone() {
         ),
     ] {
         let arn = extenddb_storage::util::table_arn(&engine.region, ACCOUNT, name);
-        tags.insert_one(doc! { "resource_arn": &arn, "tag_key": "k", "tag_value": "v" })
+        tags.insert_one(doc! { "resource_arn": &arn, "tag_key": "k", "tag_value": "before" })
             .await
             .expect("the tag document");
         let mut session = engine.client.start_session().await.expect("session");
