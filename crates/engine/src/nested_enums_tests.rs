@@ -4,7 +4,9 @@
 //! DynamoDB's answers to `CreateTable` and `UpdateTable` requests with a
 //! `ProjectionType` or `StreamViewType` outside its set (measured in
 //! us-east-1 on 2026-11-13 and 2026-11-14, and beside a member of the wrong
-//! JSON type on 2026-11-17).
+//! JSON type on 2026-11-17), and with a `TableClass` or an
+//! `SSESpecification` the service refuses (measured on 2026-11-13,
+//! 2026-11-14, 2026-11-18, 2026-12-14 and 2026-12-18).
 
 use extenddb_core::error::DynamoDbError;
 use serde_json::{Value, json};
@@ -15,6 +17,10 @@ use crate::partiql::test_context::context;
 const PROJECTION_SET: &str = "ALL, INCLUDE, KEYS_ONLY";
 const VIEW_SET: &str = "OLD_IMAGE, KEYS_ONLY, NEW_AND_OLD_IMAGES, NEW_IMAGE";
 const VIEW: &str = "streamSpecification.streamViewType";
+const SSE_SET: &str = "AES256, KMS";
+const SSE_TYPE: &str = "sSESpecification.sSEType";
+const TABLE_CLASS: &str = "Invalid table-class parameter provided. Please try again with a \
+                           valid table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS].";
 const ONE: &str = "1 validation error detected: ";
 
 /// One fault of a `ValidationException` that lists member faults.
@@ -26,6 +32,19 @@ fn clause(value: &str, path: &str, constraint: &str) -> String {
 /// `SerializationException`.
 fn refused(value: &str, path: &str, set: &str) -> Option<String> {
     let constraint = format!("Member must satisfy enum value set: [{set}]");
+    Some(format!("{ONE}{}", clause(value, path, &constraint)))
+}
+
+/// The service's sentence for an `SSESpecification` whose members do not go
+/// together.
+fn invalid(reason: &str) -> Option<String> {
+    Some(format!(
+        "One or more parameter values were invalid: {reason}"
+    ))
+}
+
+fn too_long(value: &str, path: &str, max: usize) -> Option<String> {
+    let constraint = format!("Member must have length less than or equal to {max}");
     Some(format!("{ONE}{}", clause(value, path, &constraint)))
 }
 
@@ -88,6 +107,19 @@ fn stream(enabled: bool, view: &str) -> Value {
     json!({"StreamSpecification": {"StreamEnabled": enabled, "StreamViewType": view}})
 }
 
+/// A `CreateTable` of the issue's table, keyed on `pk` alone, with
+/// `members`.
+fn plain(members: Value) -> (&'static str, Value) {
+    create(with(
+        json!({"AttributeDefinitions": defs(&["pk"])}),
+        members,
+    ))
+}
+
+fn sse(spec: Value) -> (&'static str, Value) {
+    plain(json!({"SSESpecification": spec}))
+}
+
 fn rows() -> Vec<((&'static str, Value), Option<String>)> {
     let bad_gsi = || json!({"GlobalSecondaryIndexes": [index("gsi", "g", "EVERY_ATTRIBUTE")]});
     let bad_create = || {
@@ -118,6 +150,19 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         "ALL_ATTRIBUTES",
         "globalSecondaryIndexUpdates.1.member.create",
     );
+    let sse_bogus = refused("BOGUS", SSE_TYPE, SSE_SET);
+    let kms_key = |key: &str| json!({"Enabled": true, "KMSMasterKeyId": key});
+    let key_2049 = "k".repeat(2049);
+    let key_fault = too_long(&key_2049, "sSESpecification.kMSMasterKeyId", 2048);
+    let empty_key = Some(format!(
+        "{ONE}{}",
+        clause(
+            "",
+            "sSESpecification.kMSMasterKeyId",
+            "Member must have length greater than or equal to 1"
+        )
+    ));
+    let name_256 = "t".repeat(256);
     let mut rows = vec![
         (
             create(bad_gsi()),
@@ -154,6 +199,133 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
         (
             create(stream(true, "NEW_IMAGES")),
             refused("NEW_IMAGES", VIEW, VIEW_SET),
+        ),
+        // A `TableClass` or an `SSESpecification` the service refuses.
+        (
+            sse(json!({"Enabled": true, "SSEType": "AES256"})),
+            invalid("SSEType AES256 is not supported"),
+        ),
+        (
+            sse(json!({"Enabled": false, "SSEType": "KMS"})),
+            invalid("SSEType can not be specified if Enabled is false"),
+        ),
+        (
+            sse(kms_key("alias/no-such-key")),
+            invalid("SSEType KMS is required if KMSMasterKeyId is specified"),
+        ),
+        (
+            sse(json!({"Enabled": false, "KMSMasterKeyId": "alias/no-such-key"})),
+            invalid("KMSMasterKeyId can not be specified if Enabled is false"),
+        ),
+        (
+            sse(json!({"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": key_2049})),
+            key_fault.clone(),
+        ),
+        // The service lists the key's length ahead of the SSEType.
+        (
+            sse(json!({"Enabled": true, "SSEType": "BOGUS", "KMSMasterKeyId": key_2049})),
+            both(key_fault.clone(), sse_bogus.clone()),
+        ),
+        // The service counts the key's length in characters.
+        (
+            sse(kms_key(&"k".repeat(2048))),
+            invalid("SSEType KMS is required if KMSMasterKeyId is specified"),
+        ),
+        (
+            sse(kms_key(&"\u{1F600}".repeat(1025))),
+            invalid("SSEType KMS is required if KMSMasterKeyId is specified"),
+        ),
+        // An empty key fails the minimum length, which the service lists
+        // ahead of the SSEType (measured 2026-12-14).
+        (sse(kms_key("")), empty_key.clone()),
+        (
+            sse(json!({"Enabled": false, "KMSMasterKeyId": ""})),
+            empty_key.clone(),
+        ),
+        (
+            sse(json!({"Enabled": true, "SSEType": "BOGUS", "KMSMasterKeyId": ""})),
+            both(empty_key.clone(), sse_bogus.clone()),
+        ),
+        (
+            sse(json!({"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": ""})),
+            empty_key,
+        ),
+        (
+            create(with(
+                bad_gsi(),
+                json!({"SSESpecification": {"Enabled": true, "SSEType": "BOGUS"}}),
+            )),
+            both(gsi_fault.clone(), sse_bogus.clone()),
+        ),
+        (
+            plain(with(
+                stream(true, "NEW_IMAGES"),
+                json!({"SSESpecification": {"Enabled": true, "SSEType": "BOGUS"}}),
+            )),
+            both(sse_bogus.clone(), refused("NEW_IMAGES", VIEW, VIEW_SET)),
+        ),
+        (
+            create(with(
+                bad_gsi(),
+                json!({"SSESpecification": {"Enabled": true, "SSEType": "AES256"}}),
+            )),
+            gsi_fault.clone(),
+        ),
+        (
+            plain(json!({"TableClass": "STANDARD_IA"})),
+            Some(TABLE_CLASS.to_owned()),
+        ),
+        (
+            plain(json!({"BillingMode": "ON_DEMAND", "TableClass": "PAY_PER_REQUEST"})),
+            Some(TABLE_CLASS.to_owned()),
+        ),
+        (
+            create(with(bad_gsi(), json!({"TableClass": "BOGUS"}))),
+            Some(TABLE_CLASS.to_owned()),
+        ),
+        (
+            plain(json!({"TableName": name_256, "TableClass": "BOGUS"})),
+            too_long(&name_256, "tableName", 255),
+        ),
+        (plain(json!({"TableClass": "BOGUS", "Tags": "x"})), None),
+        (
+            update(json!({"TableClass": "STANDARD_IA"})),
+            Some(TABLE_CLASS.to_owned()),
+        ),
+        (
+            update(json!({"BillingMode": "ALSO_BOGUS", "TableClass": "BOGUS"})),
+            Some(TABLE_CLASS.to_owned()),
+        ),
+        (
+            update(json!({"TableClass": "BOGUS", "AttributeDefinitions": "x"})),
+            None,
+        ),
+        // UpdateTable checks the table name first too (measured 2026-12-02).
+        (
+            update(json!({"TableName": name_256, "TableClass": "BOGUS"})),
+            too_long(&name_256, "tableName", 255),
+        ),
+        (
+            update(json!({"TableName": "ab", "TableClass": "BOGUS"})),
+            Some(format!(
+                "{ONE}{}",
+                clause(
+                    "ab",
+                    "tableName",
+                    "Member must have length greater than or equal to 3"
+                )
+            )),
+        ),
+        (
+            update(json!({"TableName": "tr04 bad!", "TableClass": "BOGUS"})),
+            Some(format!(
+                "{ONE}{}",
+                clause(
+                    "tr04 bad!",
+                    "tableName",
+                    "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+                )
+            )),
         ),
     ];
     for view in ["NEW_AND_OLD_IMAGE", "keys_only", "", "TOTAL"] {
@@ -466,6 +638,218 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
     ] {
         rows.push(((operation, body), None));
     }
+    for sse_type in ["BOGUS", "AES"] {
+        rows.push((
+            sse(json!({"Enabled": true, "SSEType": sse_type})),
+            refused(sse_type, SSE_TYPE, SSE_SET),
+        ));
+    }
+    // An Enabled written as a string reads as a boolean, in any ASCII case,
+    // and another string is refused. The service reads these strings so on
+    // UpdateTable (measured 2026-12-02). On CreateTable it refused "on" on
+    // 2026-12-14, and read "TRUE" and "true" as true and "no" as false on
+    // 2026-12-18. The other CreateTable rows assume the UpdateTable read.
+    let disabled = invalid("SSEType can not be specified if Enabled is false");
+    let aes256 = invalid("SSEType AES256 is not supported");
+    for (enabled, sse_type, expected) in [
+        ("false", "KMS", disabled.clone()),
+        ("FALSE", "KMS", disabled.clone()),
+        ("False", "KMS", disabled.clone()),
+        ("no", "KMS", disabled.clone()),
+        ("f", "KMS", disabled.clone()),
+        ("0", "KMS", disabled.clone()),
+        ("N", "KMS", disabled),
+        ("TRUE", "AES256", aes256.clone()),
+        ("true", "AES256", aes256.clone()),
+        ("t", "AES256", aes256.clone()),
+        ("1", "AES256", aes256),
+        ("", "KMS", None),
+        ("on", "KMS", None),
+        ("maybe", "KMS", None),
+    ] {
+        let spec = json!({"Enabled": enabled, "SSEType": sse_type});
+        rows.push((sse(spec), expected));
+    }
+    // Where these checks meet the table name, tag, enum, stream and capacity
+    // checks of CreateTable (measured 2026-12-14, each body twice). An
+    // Enabled string that the service does not read answers ahead of each,
+    // and a refused tag answers ahead of the table class and the member
+    // faults.
+    let tags = json!([{"Key": "k!", "Value": "v"}]);
+    let tag_fault = Some("The Tag Key provided is invalid, Key: k!".to_owned());
+    for members in [
+        json!({"TableName": "ab"}),
+        json!({"Tags": tags}),
+        json!({"BillingMode": "BOGUS"}),
+        json!({"StreamSpecification": {}}),
+        json!({"TableClass": "BOGUS"}),
+    ] {
+        let spec = json!({"SSESpecification": {"Enabled": "on", "SSEType": "KMS"}});
+        rows.push((plain(with(members, spec)), None));
+    }
+    let (operation, mut nameless) = sse(json!({"Enabled": "on", "SSEType": "KMS"}));
+    nameless
+        .as_object_mut()
+        .expect("a body")
+        .remove("TableName");
+    rows.push(((operation, nameless), None));
+    let aes256 = json!({"Enabled": true, "SSEType": "AES256"});
+    let capacity = json!({"ReadCapacityUnits": 40_001, "WriteCapacityUnits": 1});
+    rows.extend([
+        (
+            plain(json!({"TableClass": "BOGUS", "Tags": tags})),
+            tag_fault.clone(),
+        ),
+        (
+            plain(json!({
+                "SSESpecification": {"Enabled": true, "SSEType": "BOGUS"},
+                "Tags": tags,
+            })),
+            tag_fault,
+        ),
+        // A tag key prefixed `aws:` answers first (measured 2026-12-18), and
+        // the provisioned-capacity maximum after.
+        (
+            plain(json!({
+                "SSESpecification": aes256,
+                "Tags": [{"Key": "aws:foo", "Value": "v"}],
+            })),
+            Some("Tag Key cannot be prefixed with aws:, Key: aws:foo".to_owned()),
+        ),
+        (
+            plain(json!({
+                "BillingMode": "PROVISIONED",
+                "ProvisionedThroughput": capacity,
+                "SSESpecification": aes256,
+            })),
+            invalid("SSEType AES256 is not supported"),
+        ),
+    ]);
+    // Measured 2026-12-18, each body twice. AES256 with a KMSMasterKeyId gets
+    // its own sentence, also beside an Enabled string read as true, and a null
+    // key is absent.
+    let alias = "alias/aws/dynamodb";
+    let aes256_key = json!({"Enabled": true, "SSEType": "AES256", "KMSMasterKeyId": alias});
+    let key_fault = invalid("KMSMasterKeyId is only supported for KMS encryption type");
+    rows.extend([
+        (sse(aes256_key.clone()), key_fault.clone()),
+        (sse(with(aes256_key, json!({"Enabled": "true"}))), key_fault),
+        (
+            sse(with(aes256.clone(), json!({"KMSMasterKeyId": null}))),
+            invalid("SSEType AES256 is not supported"),
+        ),
+    ]);
+    // The sentences come after the throughput checks of the table and ahead
+    // of the key schema, attribute definition and index checks.
+    let mut lsi_all = with(
+        bad_lsi(),
+        json!({"AttributeDefinitions": defs(&["pk", "sk"])}),
+    );
+    lsi_all["LocalSecondaryIndexes"][0]["Projection"]["ProjectionType"] = json!("ALL");
+    let two_hash = json!([
+        {"AttributeName": "pk", "KeyType": "HASH"},
+        {"AttributeName": "sk", "KeyType": "HASH"},
+    ]);
+    for (members, spec, reason) in [
+        (
+            json!({"AttributeDefinitions": defs(&["pk", "g"])}),
+            aes256.clone(),
+            "SSEType AES256 is not supported",
+        ),
+        (
+            json!({"KeySchema": [{"AttributeName": "x", "KeyType": "HASH"}]}),
+            json!({"Enabled": true, "KMSMasterKeyId": alias}),
+            "SSEType KMS is required if KMSMasterKeyId is specified",
+        ),
+        (
+            json!({"AttributeDefinitions": defs(&["pk", "sk"]), "KeySchema": two_hash}),
+            json!({"Enabled": false, "SSEType": "KMS"}),
+            "SSEType can not be specified if Enabled is false",
+        ),
+        (lsi_all, aes256.clone(), "SSEType AES256 is not supported"),
+        (
+            json!({"GlobalSecondaryIndexes": [index("gsi", "g", "ALL")]}),
+            json!({"Enabled": false, "KMSMasterKeyId": alias}),
+            "KMSMasterKeyId can not be specified if Enabled is false",
+        ),
+        (
+            json!({"ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}}),
+            aes256.clone(),
+            "Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode \
+             is PAY_PER_REQUEST",
+        ),
+    ] {
+        let members = with(members, json!({"SSESpecification": spec}));
+        rows.push((plain(members), invalid(reason)));
+    }
+    // A TableClass outside its set, in any case, answers ahead of a KeyType
+    // or AttributeType outside its set and of a missing StreamEnabled or
+    // KeySchema, and after a missing TableName.
+    let class = |members: Value| with(members, json!({"TableClass": "BOGUS"}));
+    let attribute_x = |name: &str| json!([{"AttributeName": name, "AttributeType": "X"}]);
+    let hashy = |name: &str| json!([{"AttributeName": name, "KeyType": "HASHY"}]);
+    let (operation, mut keyless) = plain(class(json!({})));
+    let mut nameless = keyless.clone();
+    keyless.as_object_mut().expect("a body").remove("KeySchema");
+    nameless
+        .as_object_mut()
+        .expect("a body")
+        .remove("TableName");
+    let missing_name = "The parameter 'TableName' is required but was not present in the request";
+    for (request, expected) in [
+        (
+            plain(class(json!({"AttributeDefinitions": attribute_x("pk")}))),
+            TABLE_CLASS,
+        ),
+        (
+            update(class(json!({"AttributeDefinitions": attribute_x("g")}))),
+            TABLE_CLASS,
+        ),
+        (plain(class(json!({"KeySchema": hashy("pk")}))), TABLE_CLASS),
+        (
+            update(class(json!({
+                "AttributeDefinitions": defs(&["g"]),
+                "GlobalSecondaryIndexUpdates": [
+                    {"Create": with(index("gsi", "g", "ALL"), json!({"KeySchema": hashy("g")}))},
+                ],
+            }))),
+            TABLE_CLASS,
+        ),
+        (
+            plain(class(json!({"StreamSpecification": {}}))),
+            TABLE_CLASS,
+        ),
+        (
+            update(class(json!({"StreamSpecification": {}}))),
+            TABLE_CLASS,
+        ),
+        ((operation, keyless), TABLE_CLASS),
+        ((operation, nameless), missing_name),
+        (create(json!({"TableClass": "standard"})), TABLE_CLASS),
+        (update(json!({"TableClass": "standard"})), TABLE_CLASS),
+    ] {
+        rows.push((request, Some(expected.to_owned())));
+    }
+    // Nor does it hide an SSESpecification of the wrong JSON type, in either
+    // member order.
+    for spec in [
+        json!("x"),
+        json!([true]),
+        json!({"Enabled": true, "SSEType": {}}),
+    ] {
+        rows.push((plain(class(json!({"SSESpecification": spec}))), None));
+    }
+    rows.push((
+        plain(json!({"TableClass": "BOGUS", "SSESpecification": "x"})),
+        None,
+    ));
+    rows.push((update(class(json!({"SSESpecification": "x"}))), None));
+    // Beside a BillingMode fault too (measured 2026-11-18, and on UpdateTable
+    // 2026-12-02).
+    let billing = || json!({"BillingMode": "BOGUS", "TableClass": "BOGUS"});
+    rows.push((plain(with(billing(), json!({"Tags": "x"}))), None));
+    let defs_x = json!({"AttributeDefinitions": "x"});
+    rows.push((update(with(billing(), defs_x)), None));
     rows
 }
 
@@ -484,5 +868,42 @@ async fn refused_enum_members() {
             (Err(other), _) => panic!("{operation} answered {other:?} to {shown}"),
             (Ok(_), _) => panic!("{operation} accepted {shown}"),
         }
+    }
+}
+
+/// The table stores an Enabled written as a string as the boolean the checks
+/// read, so CreateTable and DescribeTable report the same encryption. Another
+/// string gets the service's text.
+#[tokio::test]
+async fn sse_enabled_string_is_stored_as_read() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = crate::test_context::catalog_context(&dir).await;
+    for (name, spec, sse_type) in [
+        (
+            "sse-true",
+            json!({"Enabled": "TRUE", "SSEType": "KMS"}),
+            Some("KMS"),
+        ),
+        ("sse-no", json!({"Enabled": "no"}), None),
+    ] {
+        let (operation, mut body) = sse(spec);
+        body["TableName"] = json!(name);
+        let created = dispatch(operation, body, &ctx, "")
+            .await
+            .expect("CreateTable");
+        let table = dispatch("DescribeTable", json!({"TableName": name}), &ctx, "")
+            .await
+            .expect("DescribeTable");
+        for described in [&created.body["TableDescription"], &table.body["Table"]] {
+            let sse = described["SSEDescription"].get("SSEType");
+            assert_eq!(sse.and_then(Value::as_str), sse_type, "{described}");
+        }
+    }
+    let (operation, body) = sse(json!({"Enabled": "on", "SSEType": "KMS"}));
+    match dispatch(operation, body, &ctx, "").await.map(|r| r.body) {
+        Err(DynamoDbError::SerializationException(m)) => {
+            assert_eq!(m, "Unexpected token received from parser");
+        }
+        other => panic!("CreateTable answered {other:?}"),
     }
 }

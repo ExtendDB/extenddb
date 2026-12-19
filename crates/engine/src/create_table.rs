@@ -32,7 +32,7 @@ fn input_error(e: serde_json::Error) -> DynamoDbError {
 /// out: the service reads it as a missing member, not as the wrong type, and
 /// a missing member, an enum value outside its set and a number out of range
 /// are reported after the checks that follow.
-fn is_type_fault(msg: &str) -> bool {
+pub(crate) fn is_type_fault(msg: &str) -> bool {
     msg.contains("invalid type: ") && !msg.contains("invalid type: null")
 }
 
@@ -41,6 +41,11 @@ pub async fn handle_create_table(
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     let enum_faults = crate::nested_enums::EnumFaults::create_table(&mut body)?;
+    // The service refuses an `Enabled` string that it does not read as a
+    // boolean while it reads the body: ahead of the table name, a missing
+    // `TableName`, the tags, the enum checks and the stream member
+    // (measured 2026-12-14).
+    read_sse_enabled(body.get_mut("SSESpecification"))?;
     // The service checks a member of the wrong JSON type before everything
     // else (measured 2026-11-23: TableName `ab` with a Tags string, and an
     // invalid tag with a KeySchema string, both get SerializationException).
@@ -65,6 +70,14 @@ pub async fn handle_create_table(
     if let Some(name) = body.get("TableName").and_then(Value::as_str) {
         validate_table_name(name, &ctx.limits)?;
         validate_tags_member(&body)?;
+        // The service answers a TableClass outside its set after the table
+        // name and the tags, and ahead of the rest of the request: the
+        // BillingMode fault, a missing StreamEnabled or KeySchema, and a
+        // KeyType or AttributeType outside its set. A missing TableName
+        // answers first (measured 2026-11-18, 2026-12-14 and 2026-12-18).
+        if let Some(fault) = crate::nested_enums::table_class_fault(&body) {
+            return Err(fault);
+        }
     }
 
     crate::validate_enum_fields(
@@ -107,6 +120,11 @@ pub async fn handle_create_table(
     validate_key_attribute_name_lengths(&input)?;
     validate_create_table_constraints(&input)?;
     validate_folded_tag_prefix(input.tags.as_deref().unwrap_or_default())?;
+    // The service answers the `SSESpecification` sentences after the
+    // throughput checks of the table and ahead of the definition checks: the
+    // key schema, the attribute definitions, the indexes, a GSI's throughput
+    // and the stream (measured 2026-11-18, 2026-12-14 and 2026-12-18).
+    check_sse_specification(input.sse_specification.as_ref())?;
     validate_create_table_definition(&input, &ctx.limits)?;
 
     // An empty SearchSchema means the same as an absent one, so it is collapsed
@@ -169,6 +187,56 @@ pub async fn handle_create_table(
         table_description: table_desc,
     };
     serialize_output(&output)
+}
+
+/// The service's refusals of an `SSESpecification` whose members do not go
+/// together, once [`read_sse_enabled`] has read its `Enabled`. They come
+/// after the member faults. An `Enabled` that is not a boolean is not
+/// checked.
+fn check_sse_specification(spec: Option<&Value>) -> Result<(), DynamoDbError> {
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    let sse_type = spec.get("SSEType").and_then(Value::as_str);
+    let key = spec.get("KMSMasterKeyId").is_some_and(|k| !k.is_null());
+    let reason = match spec.get("Enabled").and_then(Value::as_bool) {
+        Some(false) if sse_type.is_some() => "SSEType can not be specified if Enabled is false",
+        Some(false) if key => "KMSMasterKeyId can not be specified if Enabled is false",
+        Some(true) if sse_type == Some("AES256") && key => {
+            "KMSMasterKeyId is only supported for KMS encryption type"
+        }
+        Some(true) if sse_type == Some("AES256") => "SSEType AES256 is not supported",
+        Some(true) if key && sse_type != Some("KMS") => {
+            "SSEType KMS is required if KMSMasterKeyId is specified"
+        }
+        _ => return Ok(()),
+    };
+    Err(DynamoDbError::ValidationException(format!(
+        "One or more parameter values were invalid: {reason}"
+    )))
+}
+
+/// Writes an `Enabled` given as a string back as the boolean the service
+/// reads it as, so that the checks and the backends read the same value: a
+/// string of [`crate::query_key_values::boolean_text`], in any ASCII case.
+/// The service refuses any other string while it reads the body. Measured on
+/// UpdateTable on 2026-12-02, each body twice: `"FALSE"`, `"False"`,
+/// `"false"`, `"no"`, `"f"`, `"0"` and `"N"` read as false, `"TRUE"`,
+/// `"true"`, `"t"` and `"1"` as true, and `""`, `"on"` and `"maybe"` answer
+/// `Unexpected token received from parser`.
+fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
+    let Some(enabled) = spec.and_then(|spec| spec.get_mut("Enabled")) else {
+        return Ok(());
+    };
+    if let Some(text) = enabled.as_str() {
+        let read = crate::query_key_values::boolean_text(text).ok_or_else(|| {
+            DynamoDbError::SerializationException(
+                "Unexpected token received from parser".to_owned(),
+            )
+        })?;
+        *enabled = Value::Bool(read);
+    }
+    Ok(())
 }
 
 /// Map a storage-layer error to its `DynamoDB` wire error.

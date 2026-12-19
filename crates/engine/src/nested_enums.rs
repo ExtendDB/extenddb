@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The `ProjectionType` of each index and the `StreamViewType` of a
-//! `CreateTable` or `UpdateTable` body, which [`crate::validate_enum_fields`]
-//! does not reach.
+//! `CreateTable` or `UpdateTable` body, and the `SSEType` and
+//! `KMSMasterKeyId` of a `CreateTable` body, which
+//! [`crate::validate_enum_fields`] does not reach. Also the `TableClass` of
+//! both, which the service refuses with its own sentence.
 //!
 //! The typed read refuses a value outside its enum with a
 //! `SerializationException`. The service answers a `ValidationException`
 //! naming each such member, in its own order, once the body is read
-//! (measured 2026-11-13, 2026-11-14 and 2026-11-17, us-east-1). So
-//! [`EnumFaults`] takes the faults out of the body before the read.
+//! (measured 2026-11-13, 2026-11-14, 2026-11-17 and 2026-11-18, us-east-1).
+//! So [`EnumFaults`] takes the faults out of the body before the read.
 //!
 //! The typed read takes a structure written as a JSON array and an enum
 //! written as a JSON object, which the service refuses while it reads the
@@ -27,6 +29,27 @@ const PROJECTION_TYPES: &[&str] = &["ALL", "INCLUDE", "KEYS_ONLY"];
 
 /// The values of `StreamViewType`, in the service's order.
 const STREAM_VIEW_TYPES: &[&str] = &["OLD_IMAGE", "KEYS_ONLY", "NEW_AND_OLD_IMAGES", "NEW_IMAGE"];
+
+/// The values of `SSEType`, in the service's order.
+const SSE_TYPES: &[&str] = &["AES256", "KMS"];
+
+/// The values of `TableClass`, in the service's order.
+const TABLE_CLASSES: &[&str] = &["STANDARD", "STANDARD_INFREQUENT_ACCESS"];
+
+/// The most characters a `KMSMasterKeyId` may hold.
+const KMS_MASTER_KEY_ID_MAX: usize = 2048;
+
+/// The service's answer to a `TableClass` outside its set.
+pub(crate) fn table_class_fault(body: &Value) -> Option<DynamoDbError> {
+    let sent = body.get("TableClass")?.as_str()?;
+    (!TABLE_CLASSES.contains(&sent)).then(|| {
+        DynamoDbError::ValidationException(format!(
+            "Invalid table-class parameter provided. Please try again with a valid \
+             table-class value: [{}].",
+            TABLE_CLASSES.join(", ")
+        ))
+    })
+}
 
 /// How the service reads a member that [`wrong_type`] checks, with the
 /// members it checks inside it. The service skips a member that the model
@@ -152,8 +175,8 @@ const UPDATE_TABLE: &[(&str, Shape)] = &[
     ),
 ];
 
-/// Each member outside its set: the value sent, the member's path and the
-/// constraint it fails.
+/// Each member outside its set or over its length: the value sent, the
+/// member's path and the constraint it fails.
 #[derive(Default)]
 pub(crate) struct EnumFaults(Vec<(String, String, String)>);
 
@@ -161,6 +184,7 @@ impl EnumFaults {
     pub(crate) fn create_table(body: &mut Value) -> Result<Self, DynamoDbError> {
         let mut faults = Self::default();
         faults.projections(body, "GlobalSecondaryIndexes", false);
+        faults.sse_specification(body);
         faults.stream_view_type(body);
         faults.projections(body, "LocalSecondaryIndexes", false);
         faults.member_types(body, CREATE_TABLE)
@@ -173,12 +197,13 @@ impl EnumFaults {
         faults.member_types(body, UPDATE_TABLE)
     }
 
-    /// The record, or, when it replaced a value, the `SerializationException`
-    /// of a member of the wrong JSON type (see [`wrong_type`]), which the
-    /// service answers first. `members` are the members of the body that
-    /// [`TABLE`] does not hold.
+    /// The record, or, when it replaced a value or the body holds a
+    /// [`table_class_fault`], the `SerializationException` of a member of the
+    /// wrong JSON type (see [`wrong_type`]), which the service answers first
+    /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18). `members`
+    /// are the members of the body that [`TABLE`] does not hold.
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
-        if self.0.is_empty() {
+        if self.0.is_empty() && table_class_fault(body).is_none() {
             return Ok(self);
         }
         wrong_type(body, &[TABLE, members]).map_or(Ok(self), Err)
@@ -215,6 +240,28 @@ impl EnumFaults {
             let at = format!("{path}.{}.member{segment}.projection.projectionType", i + 1);
             self.one_of(element.pointer_mut(pointer), at, PROJECTION_TYPES);
         }
+    }
+
+    /// The length of the `KMSMasterKeyId`, 1 to [`KMS_MASTER_KEY_ID_MAX`]
+    /// characters as the service counts them, then the `SSEType`.
+    fn sse_specification(&mut self, body: &mut Value) {
+        if let Some(key) = body
+            .pointer("/SSESpecification/KMSMasterKeyId")
+            .and_then(Value::as_str)
+            && let Some(constraint) =
+                crate::request_limits::length_constraint(key, KMS_MASTER_KEY_ID_MAX)
+        {
+            self.0.push((
+                key.to_owned(),
+                "sSESpecification.kMSMasterKeyId".to_owned(),
+                constraint,
+            ));
+        }
+        self.one_of(
+            body.pointer_mut("/SSESpecification/SSEType"),
+            "sSESpecification.sSEType".to_owned(),
+            SSE_TYPES,
+        );
     }
 
     fn stream_view_type(&mut self, body: &mut Value) {
