@@ -497,3 +497,16 @@ fn a_value_that_does_not_deserialize_does_not_stop_the_number_check_of_another()
         Err(DynamoDbError::SerializationException(_))
     ));
 }
+
+#[test]
+fn a_boolean_text_is_read_in_any_ascii_case() {
+    for text in ["true", "TRUE", "tRuE", "t", "yes", "Y", "1"] {
+        assert_eq!(super::boolean_text(text), Some(true), "{text}");
+    }
+    for text in ["false", "False", "f", "NO", "n", "0"] {
+        assert_eq!(super::boolean_text(text), Some(false), "{text}");
+    }
+    for text in ["", " true", "null", "on", "2"] {
+        assert_eq!(super::boolean_text(text), None, "{text}");
+    }
+}
