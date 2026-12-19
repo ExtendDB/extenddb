@@ -30,9 +30,9 @@ pub use backup::{
     BackupRuntime, ConfiguredStore, HeldClaim, JobSettings, KillPoint, LOCAL_CHECK_TIMEOUT,
     OTHER_STORE, RESTORE_REGISTRATION_TIMEOUT, S3_CHECK_TIMEOUT, STORE_IDENTITY_KEY, Spool,
     StoreFence, StoreHealth, StoreHealthReport, StoreIdentityFile, StoreProblem, TARGET_NOT_EMPTY,
-    check_configured_store, check_configured_store_read_only, check_restore_override_kinds,
-    maintenance, migrate_legacy, read_identity_bounded, reconciler, store_identity,
-    store_maintenance, sync,
+    check_configured_store, check_configured_store_read_only, check_restore_backup_arn,
+    check_restore_override_kinds, maintenance, migrate_legacy, read_identity_bounded, reconciler,
+    store_identity, store_maintenance, sync,
 };
 #[cfg(all(not(feature = "backup"), not(target_arch = "wasm32")))]
 pub use backup_off::BackupRuntime;
