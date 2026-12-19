@@ -2531,20 +2531,12 @@ impl MongoEngine {
                         Err(e) => return Err(StorageError::Internal(e.to_string())),
                     };
 
-                    // Filter out rows older than the DDB spec's 10-minute
-                    // dedup window. Even with the TTL index set to 540s,
-                    // MongoDB's TTL monitor runs on a ~60s cadence so a
-                    // just-expired row can linger briefly. Treating a stale
-                    // row as "not present" makes the read strictly correct
-                    // regardless of monitor timing. See D-m4.
-                    let existing = existing.filter(|doc| {
-                        doc.get_datetime("created_at").is_ok_and(|dt| {
-                            let age_ms = mongodb::bson::DateTime::now()
-                                .timestamp_millis()
-                                .saturating_sub(dt.timestamp_millis());
-                            age_ms < 600_000
-                        })
-                    });
+                    // A document older than the 10-minute window is a token
+                    // the TTL monitor, which runs about once a minute, has
+                    // not removed yet. It reads as absent, and the write
+                    // below replaces it.
+                    let window_start = token_window_start();
+                    let existing = existing.filter(|doc| token_is_live(doc, window_start));
 
                     if let Some(existing_doc) = existing {
                         let stored_fp = existing_doc.get_str("fingerprint").unwrap_or_default();
@@ -2557,19 +2549,28 @@ impl MongoEngine {
                         });
                     }
 
-                    // Store the token. A unique index on (account_id, token)
+                    // Store the token, in place of a document older than the
+                    // window. A unique index on (account_id, token)
                     // catches the case where a concurrent request under
                     // snapshot isolation didn't see our pre-check but raced
                     // us to the insert. On E11000, resolve the winner by
                     // re-reading outside the session — same replay/mismatch
                     // logic as the pre-check path.
                     let insert_res = idem_coll
-                        .insert_one(doc! {
-                            "account_id": key.account_id,
-                            "token": key.token,
-                            "fingerprint": key.fingerprint,
-                            "created_at": mongodb::bson::DateTime::now(),
-                        })
+                        .replace_one(
+                            doc! {
+                                "account_id": key.account_id,
+                                "token": key.token,
+                                "created_at": { "$lte": window_start },
+                            },
+                            doc! {
+                                "account_id": key.account_id,
+                                "token": key.token,
+                                "fingerprint": key.fingerprint,
+                                "created_at": mongodb::bson::DateTime::now(),
+                            },
+                        )
+                        .upsert(true)
                         .session(&mut session)
                         .await;
                     if let Err(e) = insert_res {
@@ -2584,14 +2585,7 @@ impl MongoEngine {
                             // Same 10-min age filter as the pre-check —
                             // don't let a barely-expired row masquerade
                             // as a live token. D-m4.
-                            let winner = winner.filter(|d| {
-                                d.get_datetime("created_at").is_ok_and(|dt| {
-                                    let age_ms = mongodb::bson::DateTime::now()
-                                        .timestamp_millis()
-                                        .saturating_sub(dt.timestamp_millis());
-                                    age_ms < 600_000
-                                })
-                            });
+                            let winner = winner.filter(|d| token_is_live(d, token_window_start()));
                             // If the winner aged out between our insert
                             // and this follow-up read, the row will be
                             // TTL'd shortly and the request is not a
@@ -4138,6 +4132,24 @@ pub(crate) enum CommitOutcome {
 fn token_created_at(doc: &Document) -> Option<f64> {
     let created_at = doc.get_datetime("created_at").ok()?;
     Some(crate::backup_catalog::datetime_epoch_secs(*created_at))
+}
+
+/// How long a `TransactWriteItems` token stays in use, in milliseconds. The
+/// service replays a retry at 570 s and runs one at 610 s as a new request
+/// (measured in us-east-1 on 2026-12-19).
+const TOKEN_WINDOW_MS: i64 = 600_000;
+
+/// The start of the window: a token document whose `created_at` is at or
+/// before it is older than the window.
+fn token_window_start() -> mongodb::bson::DateTime {
+    let now = mongodb::bson::DateTime::now().timestamp_millis();
+    mongodb::bson::DateTime::from_millis(now.saturating_sub(TOKEN_WINDOW_MS))
+}
+
+/// Whether a token document was written after `window_start`.
+fn token_is_live(doc: &Document, window_start: mongodb::bson::DateTime) -> bool {
+    doc.get_datetime("created_at")
+        .is_ok_and(|created_at| *created_at > window_start)
 }
 
 /// Detect a duplicate-key error (E11000, code 11000).

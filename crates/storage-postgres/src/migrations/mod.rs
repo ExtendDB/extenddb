@@ -417,6 +417,10 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
                 "0015_table_class_updates.sql"
             )],
         },
+        MigrationId::IdempotencyTokenTtl => Migration::NotApplicable(
+            "PostgreSQL stores tokens in a table with no TTL: the token check reads a token older \
+             than 10 minutes as absent and replaces it, and a worker deletes such tokens",
+        ),
     }
 }
 
@@ -448,7 +452,8 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::UniqueAccessKeyIds
         | MigrationId::EscapeControlChars
         | MigrationId::PrincipalCreationSeconds
-        | MigrationId::TableClassUpdates => RunsIn::Transaction,
+        | MigrationId::TableClassUpdates
+        | MigrationId::IdempotencyTokenTtl => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
 }
