@@ -443,13 +443,12 @@ impl PostgresEngine {
         }
 
         // Apply provisioned throughput change.
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                stored_throughput,
-                stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until,
-            );
+        if let Some(record) = TableThroughputRecord::for_request(
+            &input,
+            stored_throughput,
+            stored_billing_mode.as_deref() != Some("PAY_PER_REQUEST"),
+            updating_until,
+        ) {
             let pt_json =
                 serde_json::to_value(record).map_err(|e| StorageError::Internal(e.to_string()))?;
             sqlx::query("UPDATE tables SET provisioned_throughput = $1 WHERE account_id = $2 AND table_name = $3")

@@ -1104,9 +1104,6 @@ impl MongoEngine {
                 BillingMode::PayPerRequest => "PAY_PER_REQUEST",
             };
             update_doc.insert("billing_mode", billing_str);
-            if clear_provisioned_throughput {
-                update_doc.insert("provisioned_throughput", bson::Bson::Null);
-            }
         }
 
         // The end of the UPDATING window this request opens, written to
@@ -1122,15 +1119,17 @@ impl MongoEngine {
             None
         };
 
-        if let Some(pt) = &input.provisioned_throughput {
-            let record = TableThroughputRecord::for_update(
-                table_doc
-                    .get("provisioned_throughput")
-                    .and_then(|b| bson::from_bson(b.clone()).ok()),
-                table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
-                pt,
-                updating_until.map(crate::backup_catalog::datetime_epoch_secs),
-            );
+        // A switch to PAY_PER_REQUEST keeps no units here: its record holds
+        // only the instant the switch applies.
+        if let Some(record) = TableThroughputRecord::for_request(
+            &input,
+            table_doc
+                .get("provisioned_throughput")
+                .and_then(|b| bson::from_bson(b.clone()).ok())
+                .filter(|_| !clear_provisioned_throughput),
+            table_doc.get_str("billing_mode").ok() != Some("PAY_PER_REQUEST"),
+            updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+        ) {
             let pt_bson =
                 bson::to_bson(&record).map_err(|e| StorageError::Internal(e.to_string()))?;
             update_doc.insert("provisioned_throughput", pt_bson);
