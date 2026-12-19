@@ -18,7 +18,7 @@
 use super::ast::PathElement;
 
 /// Most elements a document path may have.
-pub const MAX_DOCUMENT_PATH_ELEMENTS: usize = 32;
+const MAX_DOCUMENT_PATH_ELEMENTS: usize = 32;
 
 /// The service's sentence for `path` when it is too long, without the
 /// `Invalid <Kind>: ` label the caller adds.

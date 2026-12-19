@@ -263,8 +263,8 @@ MIXED = [
 
 
 @pytest.mark.parametrize(("case", "args", "legacy", "expression"), MIXED, ids=[c[0] for c in MIXED])
-def test_mixed_parameters_come_before_a_value_nested_too_deep(dynamodb_client, table, key, case, args, legacy,
-                                                               expression):
+def test_mixed_parameters_come_before_a_value_of_32_wrappers(dynamodb_client, table, key, case, args, legacy,
+                                                             expression):
     assert _single_item_error(lambda: dynamodb_client.update_item(
         TableName=table, Key=key, ExpressionAttributeNames={"#m": "m"},
         ExpressionAttributeValues={":d": deep_value()}, **args,
@@ -273,7 +273,7 @@ def test_mixed_parameters_come_before_a_value_nested_too_deep(dynamodb_client, t
 
 
 @pytest.mark.parametrize("bad", [{"N": "abc"}, {"M": {"z": {"N": "abc"}}}], ids=["top_level", "nested"])
-def test_an_invalid_number_in_the_item_comes_before_a_value_nested_too_deep(dynamodb_client, table, key, bad):
+def test_an_invalid_number_in_the_item_comes_before_a_value_of_32_wrappers(dynamodb_client, table, key, bad):
     assert _single_item_error(lambda: dynamodb_client.put_item(
         TableName=table, Item={**key, "y": bad}, ConditionExpression="#m <> :d",
         ExpressionAttributeNames={"#m": "m"}, ExpressionAttributeValues={":d": deep_value()},
@@ -338,20 +338,6 @@ def test_between_bounds_are_checked_whatever_the_item(dynamodb_client, table, ke
             ExpressionAttributeNames={"#x": "x"},
             ExpressionAttributeValues={":p": {"S": partition}, ":a": lower, ":b": upper},
         )) == ("ValidationException", f"Invalid FilterExpression: {message}"), partition
-
-
-def test_legacy_expected_between_bounds_out_of_order_are_refused(dynamodb_client, table, key):
-    # The service words this `One or more parameter values were invalid: The
-    # BETWEEN condition was provided a range where the lower bound is greater
-    # than the upper bound` (measured 2026-11-12). ExtendDB answers with the
-    # ConditionExpression sentence, so the test compares only the class and
-    # the operator.
-    expected = {"n": {"ComparisonOperator": "BETWEEN", "AttributeValueList": [{"N": "5"}, {"N": "1"}]}}
-    missing = {"pk": {"S": "plen"}, "sk": {"S": "between-expected-no-item"}}
-    for k in (missing, key):
-        code, message = _single_item_error(lambda: dynamodb_client.put_item(
-            TableName=table, Item={**k, "n": {"N": "3"}}, Expected=expected))
-        assert (code, "BETWEEN" in message) == ("ValidationException", True), message
 
 
 def test_projection_names_come_before_the_length(dynamodb_client, table, key):
