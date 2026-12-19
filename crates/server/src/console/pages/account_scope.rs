@@ -7,28 +7,33 @@
 //! An admin session may use the pages of every account. An IAM-user session
 //! may use the pages of its own account only. Every handler under that path
 //! gets its session from [`require_account_session`], which applies the
-//! check right after the session check of [`require_session`]. The session
-//! check reads the password hash of the session's own principal, and the
-//! handler reads nothing else from the catalog before the account check.
+//! check right after the session check of [`require_session`]. A handler
+//! that takes a form gets its session and form from [`require_account_form`],
+//! which reads the form after the session check and applies the account
+//! check after the session check that follows the form. The session check
+//! reads the password hash of the session's own principal, and the handler
+//! reads nothing else from the catalog before the account check.
 //!
 //! Inside its own account an IAM-user session may use the pages of its own
-//! user only: the user page and the access key forms, which get their session
-//! from [`require_user_session`]. Every other page and form under the path is
-//! for admins, and its handler redirects an IAM-user session to the console
-//! home page before it reads anything from the catalog other than that
-//! session check. This matches the management API, which gives an IAM user
-//! its own access keys and password and refuses it every other read and
-//! write.
+//! user only: the user page and the access key forms, which get their
+//! session from [`require_user_session`] and [`require_user_form`]. Every
+//! other page and form under the path is for admins, and its handler
+//! redirects an IAM-user session to the console home page before it reads
+//! anything from the catalog other than that session check. This matches
+//! the management API, which gives an IAM user its own access keys and
+//! password and refuses it every other read and write.
 
 use std::sync::Arc;
 
+use axum::extract::Request;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
+use serde::de::DeserializeOwned;
 
 use crate::console::ConsoleState;
 use crate::management::CallerIdentity;
 
-use super::{SessionData, require_session};
+use super::{SessionData, require_session, require_session_form};
 
 /// [`require_session`] for a page of the account `account_id`.
 ///
@@ -66,6 +71,37 @@ pub(super) async fn require_user_session(
     let session = require_account_session(headers, state, account_id).await?;
     user_scope(&session.identity, account_id, user_name)?;
     Ok(session)
+}
+
+/// [`require_account_session`] for a form of the account `account_id`: the
+/// session check, the form of the request body and the session check again
+/// (`require_session_form`), then the account check. A request without a
+/// session gets its answer without the body being parsed.
+#[allow(clippy::result_large_err)]
+pub(super) async fn require_account_form<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    state: &Arc<ConsoleState>,
+    account_id: &str,
+    request: Request,
+) -> Result<(SessionData, T), Response> {
+    let (session, form) = require_session_form(headers, state, request).await?;
+    account_scope(&session.identity, account_id)?;
+    Ok((session, form))
+}
+
+/// [`require_user_session`] for a form of the user `user_name`, in the order
+/// of [`require_account_form`].
+#[allow(clippy::result_large_err)]
+pub(super) async fn require_user_form<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    state: &Arc<ConsoleState>,
+    account_id: &str,
+    user_name: &str,
+    request: Request,
+) -> Result<(SessionData, T), Response> {
+    let (session, form) = require_account_form(headers, state, account_id, request).await?;
+    user_scope(&session.identity, account_id, user_name)?;
+    Ok((session, form))
 }
 
 /// `Ok` when `identity` may use the pages of the account `account_id`, or a

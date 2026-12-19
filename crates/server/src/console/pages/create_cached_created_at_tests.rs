@@ -8,14 +8,12 @@
 
 use std::sync::Arc;
 
-use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::header::{COOKIE, LOCATION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use extenddb_auth::policy::principal_id::user_unique_id;
 use extenddb_core::metrics::MetricsCollector;
 use extenddb_storage::CatalogStore;
-use serde_json::json;
 
 use super::{create_role, create_user};
 use crate::console::ConsoleState;
@@ -79,8 +77,8 @@ async fn console_create_user_drops_the_cached_missing_creation_time() {
     f.seed_missing_user("dave").await;
     let (state, headers, csrf) = console(&f).await;
 
-    let form = serde_json::from_value(json!({"_csrf": csrf, "user_name": "dave"})).expect("form");
-    let response = create_user(State(state), headers, Path(ACCOUNT.to_owned()), Form(form)).await;
+    let form = user_form(&csrf, "dave");
+    let response = create_user(State(state), headers, Path(ACCOUNT.to_owned()), form).await;
     assert_redirects_to(
         &response,
         &format!("/console/accounts/{ACCOUNT}/users/dave"),
@@ -105,11 +103,8 @@ async fn console_create_role_drops_the_cached_missing_creation_time() {
     f.seed_missing_role("app").await;
     let (state, headers, csrf) = console(&f).await;
 
-    let form = serde_json::from_value(
-        json!({"_csrf": csrf, "role_name": "app", "trust_policy": trust_policy_text()}),
-    )
-    .expect("form");
-    let response = create_role(State(state), headers, Path(ACCOUNT.to_owned()), Form(form)).await;
+    let form = role_form(&csrf, "app");
+    let response = create_role(State(state), headers, Path(ACCOUNT.to_owned()), form).await;
     assert_redirects_to(&response, &format!("/console/accounts/{ACCOUNT}/roles/app"));
 
     let served = f
@@ -129,17 +124,17 @@ async fn console_create_role_drops_the_cached_missing_creation_time() {
     );
 }
 
-fn user_form<T: serde::de::DeserializeOwned>(csrf: &str, name: &str) -> Form<T> {
-    Form(serde_json::from_value(json!({"_csrf": csrf, "user_name": name})).expect("form"))
+fn user_form(csrf: &str, name: &str) -> Request {
+    crate::console::form::request(&[("_csrf", csrf), ("user_name", name)])
 }
 
-fn role_form<T: serde::de::DeserializeOwned>(csrf: &str, name: &str) -> Form<T> {
-    Form(
-        serde_json::from_value(
-            json!({"_csrf": csrf, "role_name": name, "trust_policy": trust_policy_text()}),
-        )
-        .expect("form"),
-    )
+fn role_form(csrf: &str, name: &str) -> Request {
+    let trust_policy = trust_policy_text();
+    crate::console::form::request(&[
+        ("_csrf", csrf),
+        ("role_name", name),
+        ("trust_policy", &trust_policy),
+    ])
 }
 
 /// A create that fails after the store committed the row still drops the

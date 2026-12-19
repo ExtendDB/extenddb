@@ -5,8 +5,7 @@
 
 use std::sync::Arc;
 
-use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -14,7 +13,7 @@ use serde::Deserialize;
 use crate::console::ConsoleState;
 use crate::console::html;
 
-use super::account_scope::require_account_session;
+use super::account_scope::{require_account_form, require_account_session};
 use super::{CsrfOnly, identity_label, is_admin, op_error_message, require_csrf};
 
 // ── User policies ──────────────────────────────────────────────────────
@@ -33,7 +32,7 @@ pub async fn put_user_policy(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path((account_id, user_name)): Path<(String, String)>,
-    Form(form): Form<PolicyForm>,
+    request: Request,
 ) -> Response {
     let redirect = format!("/console/accounts/{account_id}/users/{user_name}");
     put_policy(
@@ -42,7 +41,7 @@ pub async fn put_user_policy(
         &account_id,
         "user",
         &user_name,
-        form,
+        request,
         &redirect,
     )
     .await
@@ -53,7 +52,7 @@ pub async fn delete_user_policy(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path((account_id, user_name, policy_name)): Path<(String, String, String)>,
-    Form(form): Form<CsrfOnly>,
+    request: Request,
 ) -> Response {
     let redirect = format!("/console/accounts/{account_id}/users/{user_name}");
     delete_policy(
@@ -64,7 +63,7 @@ pub async fn delete_user_policy(
         &user_name,
         &policy_name,
         &redirect,
-        &form.csrf,
+        request,
     )
     .await
 }
@@ -85,7 +84,7 @@ pub async fn put_group_policy(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path((account_id, group_name)): Path<(String, String)>,
-    Form(form): Form<PolicyForm>,
+    request: Request,
 ) -> Response {
     let redirect = format!("/console/accounts/{account_id}/groups/{group_name}");
     put_policy(
@@ -94,7 +93,7 @@ pub async fn put_group_policy(
         &account_id,
         "group",
         &group_name,
-        form,
+        request,
         &redirect,
     )
     .await
@@ -105,7 +104,7 @@ pub async fn delete_group_policy(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path((account_id, group_name, policy_name)): Path<(String, String, String)>,
-    Form(form): Form<CsrfOnly>,
+    request: Request,
 ) -> Response {
     let redirect = format!("/console/accounts/{account_id}/groups/{group_name}");
     delete_policy(
@@ -116,7 +115,7 @@ pub async fn delete_group_policy(
         &group_name,
         &policy_name,
         &redirect,
-        &form.csrf,
+        request,
     )
     .await
 }
@@ -137,7 +136,7 @@ pub async fn put_role_policy(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path((account_id, role_name)): Path<(String, String)>,
-    Form(form): Form<PolicyForm>,
+    request: Request,
 ) -> Response {
     let redirect = format!("/console/accounts/{account_id}/roles/{role_name}");
     put_policy(
@@ -146,7 +145,7 @@ pub async fn put_role_policy(
         &account_id,
         "role",
         &role_name,
-        form,
+        request,
         &redirect,
     )
     .await
@@ -157,7 +156,7 @@ pub async fn delete_role_policy(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
     Path((account_id, role_name, policy_name)): Path<(String, String, String)>,
-    Form(form): Form<CsrfOnly>,
+    request: Request,
 ) -> Response {
     let redirect = format!("/console/accounts/{account_id}/roles/{role_name}");
     delete_policy(
@@ -168,7 +167,7 @@ pub async fn delete_role_policy(
         &role_name,
         &policy_name,
         &redirect,
-        &form.csrf,
+        request,
     )
     .await
 }
@@ -254,13 +253,14 @@ async fn put_policy(
     account_id: &str,
     principal_type: &str,
     principal_name: &str,
-    form: PolicyForm,
+    request: Request,
     redirect_url: &str,
 ) -> Response {
-    let session = match require_account_session(headers, state, account_id).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (session, form) =
+        match require_account_form::<PolicyForm>(headers, state, account_id, request).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
     if !is_admin(&session.identity) {
         return Redirect::to("/console").into_response();
     }
@@ -383,16 +383,17 @@ async fn delete_policy(
     principal_name: &str,
     policy_name: &str,
     redirect_url: &str,
-    csrf_token: &str,
+    request: Request,
 ) -> Response {
-    let session = match require_account_session(headers, state, account_id).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (session, form) =
+        match require_account_form::<CsrfOnly>(headers, state, account_id, request).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
     if !is_admin(&session.identity) {
         return Redirect::to("/console").into_response();
     }
-    if let Err(r) = require_csrf(csrf_token, &session) {
+    if let Err(r) = require_csrf(&form.csrf, &session) {
         return r;
     }
 

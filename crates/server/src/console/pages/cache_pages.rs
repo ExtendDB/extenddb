@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
@@ -21,7 +21,7 @@ use crate::management::cache_invalidate::{
     self, InvalidateRequest, Scope, Selectors, apply as apply_invalidation,
 };
 
-use super::{identity_label, require_admin, require_csrf, require_session};
+use super::{identity_label, require_admin, require_csrf, require_session, require_session_form};
 
 /// Confirmation token the operator must type for `scope=all`. Mirrors
 /// the CLI's `--yes` requirement; intentionally distinctive so the
@@ -151,12 +151,13 @@ pub struct InvalidateForm {
 pub async fn invalidate_cache(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
-    axum::Form(form): axum::Form<InvalidateForm>,
+    request: Request,
 ) -> Response {
-    let session = match require_session(&headers, &state).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let (session, form) =
+        match require_session_form::<InvalidateForm>(&headers, &state, request).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
     if let Err(redirect) = require_admin(&session) {
         return redirect;
     }

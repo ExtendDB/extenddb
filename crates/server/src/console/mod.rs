@@ -16,6 +16,7 @@
 //! rendering.
 
 pub mod docs_embed;
+mod form;
 mod html;
 mod pages;
 pub mod session;
