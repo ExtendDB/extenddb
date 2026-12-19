@@ -421,6 +421,33 @@ pub(crate) fn key_pass_failure(
     Ok(None)
 }
 
+/// The service's text for a write that stores a value nested as deep as an
+/// item may not hold: the reason of a `TransactWriteItems` `Update` (measured
+/// 2026-10-27), the item check of a `PartiQL` write (measured 2026-11-02) and
+/// the refusal of an `UpdateItem` `SET` (measured 2026-12-19).
+pub(crate) const STORED_VALUE_NESTING_MESSAGE: &str =
+    "Nesting Levels have exceeded supported limits";
+
+/// Whether the `SET` actions of an update name an `ExpressionAttributeValues`
+/// value nested as deep as an item may not hold. Such a value passes the
+/// check of the values themselves, which allows one level more, and breaks
+/// the item limit once stored.
+pub(crate) fn set_values_past_the_item_limit(
+    actions: &[UpdateAction],
+    maps: &ExpressionMaps,
+) -> bool {
+    let mut placeholders: Vec<String> = Vec::new();
+    for action in actions {
+        if let UpdateAction::Set { value, .. } = action {
+            collect_value_placeholders(value, &mut placeholders);
+        }
+    }
+    validate_attribute_values_nesting_depth(
+        placeholders.iter().filter_map(|name| maps.values.get(name)),
+    )
+    .is_err()
+}
+
 /// The cancellation reasons for `Update` items that store a value nested as
 /// deep as an item may not hold, or `None` when no item does.
 ///
@@ -439,16 +466,7 @@ pub(crate) fn stored_value_nesting_reasons(
         let PreparedOp::Update { actions, maps, .. } = op else {
             return false;
         };
-        let mut placeholders: Vec<String> = Vec::new();
-        for action in actions {
-            if let UpdateAction::Set { value, .. } = action {
-                collect_value_placeholders(value, &mut placeholders);
-            }
-        }
-        validate_attribute_values_nesting_depth(
-            placeholders.iter().filter_map(|name| maps.values.get(name)),
-        )
-        .is_err()
+        set_values_past_the_item_limit(actions, maps)
     };
     let flags: Vec<bool> = prepared.iter().map(offends).collect();
     flags.iter().any(|&f| f).then(|| {
@@ -456,9 +474,7 @@ pub(crate) fn stored_value_nesting_reasons(
             .into_iter()
             .map(|f| {
                 if f {
-                    CancellationReason::validation_error(
-                        "Nesting Levels have exceeded supported limits".to_owned(),
-                    )
+                    CancellationReason::validation_error(STORED_VALUE_NESTING_MESSAGE.to_owned())
                 } else {
                     CancellationReason::none()
                 }

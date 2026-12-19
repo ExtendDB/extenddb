@@ -1,0 +1,5 @@
+### PutItem, UpdateItem and DeleteItem serve a condition value nested 32 levels
+
+**What changed** (#2498). `PutItem`, `UpdateItem` and `DeleteItem` serve an `ExpressionAttributeValues` value of 32 nested maps or lists when only the `ConditionExpression` reads it. Amazon DynamoDB serves it too (measured 2026-12-19). ExtendDB 1.2.0 refused it with `Nesting Levels have exceeded supported limits: Attributes in the item have nested levels beyond supported limit`. On `PutItem` and `DeleteItem` that text had `1 validation error detected: ` in front. A PartiQL `UPDATE` or `DELETE` that holds such a parameter only in its `WHERE` clause now runs too. `UpdateItem` still refuses a `SET` that stores a value of 32 levels, and now sends the text that DynamoDB sends, `Nesting Levels have exceeded supported limits`. A value of 33 levels or more gets the same refusal as in 1.2.0.
+
+**Who is affected.** Clients and tests that expect the refusal of a 32-level condition value, or the longer text for a 32-level `SET` value. No catalog migration or configuration change is required.
