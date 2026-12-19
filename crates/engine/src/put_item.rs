@@ -88,7 +88,7 @@ pub(crate) async fn handle_put_item_with(
     // (`contains invalid key`, `contains invalid value`): a too-long
     // ExpressionAttributeNames or ExpressionAttributeValues key is a
     // ValidationException, as on every other handler (measured 2026-10-25).
-    let input: PutItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: PutItemInput = crate::read_single_item_write(body)?;
 
     // An attribute name over the size limit is input validation: the service
     // reports it ahead of the table lookup, so a request naming a missing
@@ -153,13 +153,15 @@ pub(crate) async fn handle_put_item_with(
     .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
+    // `read_single_item_write` made this check for a value outside [AND, OR].
     extenddb_core::validation::validate_conditional_operator_usage(
         has_cond_op,
         input
             .expected
             .as_ref()
             .map_or(0, std::collections::HashMap::len),
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
 

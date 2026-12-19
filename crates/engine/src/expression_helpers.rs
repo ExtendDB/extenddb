@@ -66,10 +66,12 @@ pub fn build_expression_maps(
 /// every `Invalid ConditionExpression:` and `Invalid UpdateExpression:` message,
 /// the unused-name and unused-value messages, the names-or-values-without-
 /// expression messages, and the size refusal of the values (measured
-/// 2026-12-13). The read APIs, the batch APIs, and the transactions
-/// return the same messages bare. Apply this at the expression stage of those
-/// three handlers only; other validation messages there ("Cannot update
-/// attribute pk", key schema, item size) carry no prefix on the service.
+/// 2026-12-13), and the two `ConditionalOperator` count refusals (measured
+/// 2026-12-19). The read APIs, the batch APIs, and the transactions
+/// return the same messages bare. Apply this at the expression stage and the
+/// `ConditionalOperator` count check of those three handlers only; other
+/// validation messages there ("Cannot update attribute pk", key schema, item
+/// size) carry no prefix on the service.
 pub fn single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
     match err {
         DynamoDbError::ValidationException(msg)
@@ -85,13 +87,14 @@ pub fn single_item_write_prefix(err: DynamoDbError) -> DynamoDbError {
 }
 
 /// The starts of the messages [`single_item_write_prefix`] wraps.
-const SINGLE_ITEM_WRITE_WRAPPED: [&str; 6] = [
+const SINGLE_ITEM_WRITE_WRAPPED: [&str; 7] = [
     "Invalid ConditionExpression:",
     "Invalid UpdateExpression:",
     "Value provided in ExpressionAttribute",
     "ExpressionAttributeNames can only be specified",
     "ExpressionAttributeValues can only be specified",
     "ExpressionAttributeValues exceeds max size",
+    "ConditionalOperator can",
 ];
 
 /// Undo [`single_item_write_prefix`] on a message it wrapped, and leave every
