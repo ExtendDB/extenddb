@@ -1102,7 +1102,8 @@ The backend implements every trait in `extenddb-storage`:
   applies index schema.
 - `WorkerStore`: `process_control_plane_transitions` flips tables
   from `CREATING` to `ACTIVE` once their `status_transition_at`
-  passes. `create_table_impl` (and restore) write `CREATING` with a
+  passes. The table's `CREATING` GSIs flip with it, in one
+  transaction. `create_table_impl` (and restore) write `CREATING` with a
   scheduled transition when `control_plane_delay_seconds` > 0, or
   `ACTIVE` directly when it is 0. `delete_table_impl` marks the
   document `DELETING` and finishes the delete in the request, in a task
@@ -1124,9 +1125,13 @@ The backend implements every trait in `extenddb-storage`:
   24 h retention TTL index.
 - `gsi_backfill_worker`: drain `indexes` rows in `CREATING` state,
   scan the base collection with a persistent cursor, flip to ACTIVE.
-- `control_plane_worker`: flip `tables` rows from `CREATING` to
-  `ACTIVE` once their scheduled `status_transition_at` passes, and
-  finish the deletes left `DELETING` once theirs passes.
+  It skips a GSI that CreateTable wrote with its table while the
+  table is `CREATING`. The control-plane pass activates that GSI
+  with the table.
+- `control_plane_worker`: flip `tables` rows, with the GSIs created
+  with them, from `CREATING` to `ACTIVE` once their scheduled
+  `status_transition_at` passes. Finish the deletes left `DELETING`
+  once theirs passes.
 
 ## 13. Testing Strategy
 

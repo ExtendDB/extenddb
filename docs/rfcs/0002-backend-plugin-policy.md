@@ -259,7 +259,7 @@ cargo build --no-default-features --bin extenddb
 
 ### Release model
 
-ExtendDB will move to a release model that includes releases through <a href="https://crates.io/">Crates.io</a>. All published crates follow <a href="https://semver.org/">semantic versioning</a>. Crates internal to a backend are `publish = false` and carry no semver commitment. Breaking changes to `extenddb-storage` trigger coordinated releases. Binaries will also be available as GitHub releases. The project will also prioritize releasing images through Docker Hub.
+ExtendDB will move to a release model that includes releases through <a href="https://crates.io/">Crates.io</a>. All published crates follow <a href="https://semver.org/">semantic versioning</a>. Crates internal to a backend are `publish = false` and carry no semver commitment. Breaking changes to `extenddb-storage` trigger coordinated releases. Variants may be added to `StorageError` in a minor release; a backend crate that matches on it exhaustively must carry a catch-all arm. Fields may be added to `RequestScope` in a minor release; a backend crate constructs it through `RequestScope::new`, never a struct literal. Fields may be added to `extenddb_app::Extensions` and `RequestRecord` in a minor release; a thin binary builds `Extensions` through `Extensions::default` and its `with_` methods and reads `RequestRecord` by field. Binaries will also be available as GitHub releases. The project will also prioritize releasing images through Docker Hub.
 
 ### Third-party backends outside ExtendDB organization
 
