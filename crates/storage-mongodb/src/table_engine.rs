@@ -12,9 +12,9 @@ use mongodb::options::{Collation, IndexOptions};
 use extenddb_core::types::{
     AttributeDefinition, BillingMode, BillingModeSummary, CreateTableInput, DeleteTableInput,
     DescribeTableInput, GsiDescription, IndexInfo, IndexType, KeySchemaElement, ListTablesInput,
-    ListTablesOutput, LsiDescription, OnDemandThroughput, ProvisionedThroughputDescription,
-    ScalarAttributeType, SseDescription, SseType, TableDescription, TableKeyInfo, TableStatus,
-    UpdateTableInput,
+    ListTablesOutput, LsiDescription, OnDemandThroughput, ProvisionedThroughput,
+    ProvisionedThroughputDescription, ScalarAttributeType, SseDescription, SseType,
+    TableDescription, TableKeyInfo, TableStatus, UpdateTableInput,
 };
 use extenddb_storage::TableEngine;
 use extenddb_storage::error::StorageError;
@@ -263,7 +263,8 @@ impl MongoEngine {
             "provisioned_throughput": pt_bson.unwrap_or(bson::Bson::Null),
             "stream_specification": stream_bson.unwrap_or(bson::Bson::Null),
             "table_status": table_status,
-            "status_transition_at": status_transition_at,
+            // Due once the indexes exist, below.
+            "status_transition_at": crate::worker_store::create_finish_due(&status_transition_at),
             "creation_date_time": bson::DateTime::from_millis(creation_millis),
             "table_size_bytes": 0_i64,
             "item_count": 0_i64,
@@ -449,7 +450,13 @@ impl MongoEngine {
                     .transpose()
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                let index_status = if defer_active { "CREATING" } else { "ACTIVE" };
+                // A GSI that CreateTable creates has the table's status, and
+                // becomes ACTIVE with the table in
+                // `process_control_plane_transitions`: the service reports it
+                // CREATING until the table is ACTIVE (measured in us-east-1 on
+                // 2026-12-18). A restore target's GSIs are CREATING until the
+                // restore's backfill fills them.
+                let index_status = table_status;
                 let backfill_mode = if defer_active { Some("restore") } else { None };
                 let (gsi_warm_record, gsi_warm_bson) =
                     crate::warm_throughput::warm_record_bson_for_create(
@@ -489,15 +496,9 @@ impl MongoEngine {
                     key_schema: gsi.key_schema.clone(),
                     projection: gsi.projection.clone(),
                     index_status: index_status.to_string(),
-                    provisioned_throughput: gsi.provisioned_throughput.as_ref().map(|pt| {
-                        ProvisionedThroughputDescription {
-                            read_capacity_units: pt.read_capacity_units,
-                            write_capacity_units: pt.write_capacity_units,
-                            number_of_decreases_today: 0,
-                            last_increase_date_time: None,
-                            last_decrease_date_time: None,
-                        }
-                    }),
+                    provisioned_throughput: Some(throughput_description(
+                        gsi.provisioned_throughput.as_ref(),
+                    )),
                     index_size_bytes: 0,
                     item_count: 0,
                     index_arn: index_arn_val,
@@ -571,22 +572,7 @@ impl MongoEngine {
             .as_ref()
             .map(|label| stream_arn(&self.region, account_id, &input.table_name, label));
 
-        let pt_desc = match &input.provisioned_throughput {
-            Some(pt) => ProvisionedThroughputDescription {
-                read_capacity_units: pt.read_capacity_units,
-                write_capacity_units: pt.write_capacity_units,
-                number_of_decreases_today: 0,
-                last_increase_date_time: None,
-                last_decrease_date_time: None,
-            },
-            None => ProvisionedThroughputDescription {
-                read_capacity_units: 0,
-                write_capacity_units: 0,
-                number_of_decreases_today: 0,
-                last_increase_date_time: None,
-                last_decrease_date_time: None,
-            },
-        };
+        let pt_desc = throughput_description(input.provisioned_throughput.as_ref());
 
         let billing_summary = if billing_mode == BillingMode::PayPerRequest {
             Some(BillingModeSummary {
@@ -610,6 +596,25 @@ impl MongoEngine {
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
             }
+        }
+
+        // Every index document exists now, so the transition becomes due: a
+        // pass that activated the table before the last one was written
+        // would leave that GSI CREATING on an ACTIVE table
+        // (`worker_store::CREATE_FINISH_AFTER`). A table that a DeleteTable
+        // marked meanwhile keeps its mark.
+        if matches!(status_transition_at, bson::Bson::DateTime(_)) {
+            tables_coll
+                .update_one(
+                    doc! {
+                        "_id": { "account_id": account_id, "table_name": &input.table_name },
+                        "table_id": &table_id,
+                        "table_status": "CREATING",
+                    },
+                    doc! { "$set": { "status_transition_at": status_transition_at } },
+                )
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
 
         // A restore target's DDL is complete here: the data collection, its
@@ -1961,43 +1966,28 @@ impl MongoEngine {
                 "GSI" => {
                     let idx_pt = idx_doc
                         .get("provisioned_throughput")
-                        .and_then(|b| {
-                            if b.as_null().is_some() {
-                                None
-                            } else {
-                                bson::from_bson::<extenddb_core::types::ProvisionedThroughput>(
-                                    b.clone(),
-                                )
-                                .ok()
-                            }
-                        })
-                        .map(|pt| ProvisionedThroughputDescription {
-                            read_capacity_units: pt.read_capacity_units,
-                            write_capacity_units: pt.write_capacity_units,
-                            number_of_decreases_today: 0,
-                            last_increase_date_time: None,
-                            last_decrease_date_time: None,
-                        })
-                        // The service reports ProvisionedThroughput on every
-                        // index, 0/0 for an on-demand table, and so does the
-                        // PostgreSQL backend.
-                        .or(Some(ProvisionedThroughputDescription {
-                            read_capacity_units: 0,
-                            write_capacity_units: 0,
-                            number_of_decreases_today: 0,
-                            last_increase_date_time: None,
-                            last_decrease_date_time: None,
-                        }));
+                        .and_then(|b| bson::from_bson::<ProvisionedThroughput>(b.clone()).ok());
 
+                    // A GSI with no `backfill_mode` on a CREATING table was
+                    // created with it (UpdateTable adds an index only to an
+                    // ACTIVE table), and reports the table's status: a
+                    // description that read the table document before the
+                    // activation committed and reads this document after it
+                    // reports both CREATING, as the service does. A restore
+                    // target's GSI reports its own status.
+                    let index_status = if table_status == TableStatus::Creating
+                        && idx_doc.get_str("backfill_mode").is_err()
+                    {
+                        "CREATING"
+                    } else {
+                        idx_doc.get_str("index_status").unwrap_or("ACTIVE")
+                    };
                     gsis.push(GsiDescription {
                         index_name: idx_name,
                         key_schema: idx_key_schema,
                         projection: idx_projection,
-                        index_status: idx_doc
-                            .get_str("index_status")
-                            .unwrap_or("ACTIVE")
-                            .to_string(),
-                        provisioned_throughput: idx_pt,
+                        index_status: index_status.to_string(),
+                        provisioned_throughput: Some(throughput_description(idx_pt.as_ref())),
                         index_size_bytes: 0,
                         item_count: 0,
                         index_arn: idx_arn,
@@ -2273,6 +2263,23 @@ fn index_info_from_doc(index_doc: &Document) -> Result<IndexInfo, StorageError> 
         index_type,
         key_schema,
         projection,
+    })
+}
+
+/// The `ProvisionedThroughput` that the `CreateTable` answer lists on the
+/// table and on each GSI, and `DescribeTable` on each GSI: `units`, the
+/// request's or the catalog document's, and 0 and 0 when there are none. The
+/// service lists the member on every GSI, with 0 and 0 on an on-demand table
+/// (measured in us-east-1 on 18 Dec 2026).
+fn throughput_description(
+    units: Option<&ProvisionedThroughput>,
+) -> ProvisionedThroughputDescription {
+    units.map_or_else(ProvisionedThroughputDescription::default, |pt| {
+        ProvisionedThroughputDescription {
+            read_capacity_units: pt.read_capacity_units,
+            write_capacity_units: pt.write_capacity_units,
+            ..ProvisionedThroughputDescription::default()
+        }
     })
 }
 

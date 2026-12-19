@@ -1,7 +1,7 @@
 # Copyright 2026 ExtendDB contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""The status a vector index reports while it is created.
+"""The status a vector index or a GSI reports while it is created.
 
 A vector index created with its table is CREATING while the table is.
 Measured on Amazon DynamoDB in us-east-1 on 12 Dec 2026, on two tables created
@@ -34,17 +34,34 @@ On ExtendDB the first phase lasts ``control_plane_delay_seconds``. The module
 holds it open with ``vector_allocation_phase_delay_ms``, so each reading of the
 first phase is taken in it.
 
-The tests skip when the target backend does not support vector indexes.
+A GSI created with its table is CREATING while the table is, too. Measured on
+Amazon DynamoDB in us-east-1 on 18 Dec 2026, on two tables of each shape of
+``GSI_TABLES``, with DescribeTable every 1.5 s. The CreateTable answer and
+every DescribeTable while the table was CREATING (9 to 11 a table) described
+each GSI CREATING, with no ``Backfilling`` and no ``WarmThroughput``. The
+first DescribeTable with the table ACTIVE, 15.2 to 18.2 s after the
+CreateTable call, described each GSI ACTIVE with its ``WarmThroughput``. A
+Query on the GSI right after the CreateTable answer got
+``ResourceNotFoundException``. An UpdateTable with a GSI ``Create``, sent
+after the Query, got ``ResourceInUseException`` (six tables, two of each
+shape). An LSI has no ``IndexStatus``. On ExtendDB the
+module holds the table CREATING for ``HELD_DELAY_S`` seconds.
+
+The vector index tests skip when the target backend does not support vector
+indexes.
 """
 
 from __future__ import annotations
 
+import contextlib
 import time
 
 import pytest
 
+from conftest import configured_backend
 from search_vectors_wire import (
     ENDPOINT_VAR,
+    get_setting,
     message,
     post_vector_table,
     put_setting,
@@ -266,3 +283,194 @@ def test_each_phase_of_an_index_that_update_table_adds(readings, row):
     phase, answers = ROWS[row]
     elapsed, answer = readings[row]
     assert answer == answers[phase], (row, round(elapsed, 3), answer)
+
+
+def _s(name: str) -> dict:
+    return {"AttributeName": name, "AttributeType": "S"}
+
+
+def _k(name: str, kind: str = "HASH") -> dict:
+    return {"AttributeName": name, "KeyType": kind}
+
+
+# The tables of the GSI rows, each created with its indexes.
+GSI_TABLES = {
+    "one-keys-only-gsi-on-demand": {
+        "AttributeDefinitions": [_s("pk"), _s("g")],
+        "KeySchema": [_k("pk")],
+        "BillingMode": "PAY_PER_REQUEST",
+        "GlobalSecondaryIndexes": [
+            {"IndexName": "by-g", "KeySchema": [_k("g")], "Projection": {"ProjectionType": "KEYS_ONLY"}}
+        ],
+    },
+    "all-and-include-gsis-provisioned": {
+        "AttributeDefinitions": [_s("pk"), _s("g"), {"AttributeName": "h", "AttributeType": "N"}],
+        "KeySchema": [_k("pk")],
+        "BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1},
+        "GlobalSecondaryIndexes": [
+            {
+                "IndexName": "by-g",
+                "KeySchema": [_k("g")],
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1},
+            },
+            {
+                "IndexName": "by-h",
+                "KeySchema": [_k("h"), _k("pk", "RANGE")],
+                "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a"]},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 2, "WriteCapacityUnits": 1},
+            },
+        ],
+    },
+    "gsi-beside-lsi-on-demand": {
+        "AttributeDefinitions": [_s("pk"), _s("sk"), _s("g"), _s("l")],
+        "KeySchema": [_k("pk"), _k("sk", "RANGE")],
+        "BillingMode": "PAY_PER_REQUEST",
+        "GlobalSecondaryIndexes": [
+            {"IndexName": "by-g", "KeySchema": [_k("g")], "Projection": {"ProjectionType": "KEYS_ONLY"}}
+        ],
+        "LocalSecondaryIndexes": [
+            {
+                "IndexName": "by-l",
+                "KeySchema": [_k("pk"), _k("l", "RANGE")],
+                "Projection": {"ProjectionType": "KEYS_ONLY"},
+            }
+        ],
+    },
+}
+GSI_QUERY = {
+    "IndexName": "by-g",
+    "KeyConditionExpression": "g = :g",
+    "ExpressionAttributeValues": {":g": {"S": "x"}},
+}
+# The WarmThroughput of an ACTIVE GSI of an on-demand table.
+ON_DEMAND_WARM = {"ReadUnitsPerSecond": 12000, "WriteUnitsPerSecond": 4000}
+# The CREATING window of a GSI row's table on ExtendDB, in seconds.
+HELD_DELAY_S = "2"
+# The control_plane_delay_seconds an ExtendDB server uses when the setting was
+# never written. The settings API has no delete, so ``creating_held`` writes
+# this value back when it found the setting absent.
+SERVER_DEFAULT_DELAY_S = "0.25"
+GSI_MARKS = [
+    pytest.mark.xfail(
+        configured_backend() == "cassandra",
+        strict=True,
+        reason="Cassandra reports a GSI created with its table ACTIVE while the table is CREATING (#1687)",
+    ),
+]
+
+
+def described_gsi(gsi: dict, table_arn: str, status: str) -> dict:
+    """The service's description of the requested ``gsi`` at ``status``."""
+    units = gsi.get("ProvisionedThroughput")
+    described = {
+        "IndexName": gsi["IndexName"],
+        "KeySchema": gsi["KeySchema"],
+        "Projection": gsi["Projection"],
+        "IndexStatus": status,
+        "ProvisionedThroughput": {
+            "NumberOfDecreasesToday": 0,
+            **(units or {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}),
+        },
+        "IndexSizeBytes": 0,
+        "ItemCount": 0,
+        "IndexArn": f"{table_arn}/index/{gsi['IndexName']}",
+    }
+    if status == "ACTIVE":
+        warm = (
+            {"ReadUnitsPerSecond": units["ReadCapacityUnits"], "WriteUnitsPerSecond": units["WriteCapacityUnits"]}
+            if units
+            else ON_DEMAND_WARM
+        )
+        described["WarmThroughput"] = {**warm, "Status": "ACTIVE"}
+    return described
+
+
+def described_indexes(body: dict, table_arn: str, status: str) -> dict:
+    """The service's descriptions of the indexes of ``body``, the GSIs at ``status``."""
+    lsis = {
+        lsi["IndexName"]: {
+            **lsi,
+            "IndexSizeBytes": 0,
+            "ItemCount": 0,
+            "IndexArn": f"{table_arn}/index/{lsi['IndexName']}",
+        }
+        for lsi in body.get("LocalSecondaryIndexes", [])
+    }
+    gsis = {g["IndexName"]: described_gsi(g, table_arn, status) for g in body["GlobalSecondaryIndexes"]}
+    return {"GSIs": gsis, "LSIs": lsis}
+
+
+def indexes(table: dict) -> dict:
+    """The GSIs and LSIs of a table description, by name."""
+    return {
+        "GSIs": {g["IndexName"]: g for g in table.get("GlobalSecondaryIndexes", [])},
+        "LSIs": {i["IndexName"]: i for i in table.get("LocalSecondaryIndexes", [])},
+    }
+
+
+@contextlib.contextmanager
+def creating_held():
+    """On ExtendDB, a CreateTable sent in the block leaves its table CREATING
+    for ``HELD_DELAY_S`` seconds. The server reads the setting when it creates
+    the table, so the block sets it back at its end: to the value it read, or
+    to ``SERVER_DEFAULT_DELAY_S`` when the setting was never written."""
+    if not ENDPOINT_VAR:
+        yield
+        return
+    key = "control_plane_delay_seconds"
+    before = get_setting(key)
+    put_setting(key, HELD_DELAY_S)
+    try:
+        yield
+    finally:
+        put_setting(key, SERVER_DEFAULT_DELAY_S if before is None else before)
+
+
+@pytest.mark.parametrize("shape", [pytest.param(shape, marks=GSI_MARKS) for shape in GSI_TABLES])
+def test_a_gsi_created_with_its_table_has_the_status_of_the_table(name, shape):
+    body = GSI_TABLES[shape]
+    with creating_held():
+        created = signed_post("CreateTable", {"TableName": name, **body})
+    assert created.status_code == 200, created.text
+    table = created.json()["TableDescription"]
+    arn = table["TableArn"]
+    creating = described_indexes(body, arn, "CREATING")
+    assert (table["TableStatus"], indexes(table)) == ("CREATING", creating), table
+
+    query = signed_post("Query", {"TableName": name, **GSI_QUERY})
+    refused = (query.status_code, query.json().get("__type", "").split("#")[-1], message(query))
+    assert refused == (400, "ResourceNotFoundException", "Requested resource not found"), query.text
+
+    # A GSI Create while the table is CREATING. Its message is #2157.
+    added = {**body["GlobalSecondaryIndexes"][0], "IndexName": "by-u", "KeySchema": [_k("u")]}
+    update = signed_post(
+        "UpdateTable",
+        {
+            "TableName": name,
+            "AttributeDefinitions": [*body["AttributeDefinitions"], _s("u")],
+            "GlobalSecondaryIndexUpdates": [{"Create": added}],
+        },
+    )
+    in_use = (update.status_code, update.json().get("__type", "").split("#")[-1])
+    assert in_use == (400, "ResourceInUseException"), update.text
+
+    # Every DescribeTable while the table is CREATING, the first one right
+    # after the UpdateTable, so the Query and the UpdateTable were answered
+    # while the table was CREATING.
+    polls = 0
+    deadline = time.monotonic() + (60.0 if ENDPOINT_VAR else 300.0)
+    while True:
+        described = signed_post("DescribeTable", {"TableName": name})
+        assert described.status_code == 200, described.text
+        table = described.json()["Table"]
+        if table["TableStatus"] != "CREATING":
+            break
+        assert indexes(table) == creating, (polls, table)
+        polls += 1
+        assert time.monotonic() < deadline, "the table stayed CREATING"
+        time.sleep(0.05 if ENDPOINT_VAR else 1.0)
+    assert polls > 0, "the first DescribeTable after the UpdateTable read the table ACTIVE"
+    active = described_indexes(body, arn, "ACTIVE")
+    assert (table["TableStatus"], indexes(table)) == ("ACTIVE", active), table

@@ -111,11 +111,66 @@ pub fn parse_condition_classified(
     source: &str,
     max_depth: usize,
 ) -> Result<Expr, ConditionFault> {
+    parse_condition_joined(tokens, source, max_depth, Join::Balanced)
+}
+
+/// Parse as [`parse_condition_from`] does, with the terms of each `AND` and
+/// `OR` chain nested from the right: `a AND b AND c` gives the tree of
+/// `a AND (b AND c)`, and a chain in parentheses stays one term of the chain
+/// around it, so `(a AND b) AND c` gives another tree. The service compares a
+/// condition in this form when a transaction is sent again under its
+/// `ClientRequestToken` (measured 2026-12-17). A chain of `n` terms nests `n`
+/// levels deep, so a caller walks the right side of each chain in a loop and
+/// takes the tree apart as it goes. The evaluator gets the balanced tree of
+/// [`parse_condition_from`].
+///
+/// # Errors
+///
+/// The errors of [`parse_condition_from`].
+pub fn parse_condition_right_nested(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+) -> Result<Expr, DynamoDbError> {
+    parse_condition_joined(tokens, source, max_depth, Join::Right).map_err(DynamoDbError::from)
+}
+
+/// How `parse_or` and `parse_and` join the terms of one chain.
+#[derive(Clone, Copy)]
+enum Join {
+    /// A balanced tree, not a chain nested once per term: see
+    /// `Expr::join_balanced`.
+    Balanced,
+    /// Nested from the right: see [`parse_condition_right_nested`].
+    Right,
+}
+
+impl Join {
+    fn join(self, terms: Vec<Expr>, node: fn(Box<Expr>, Box<Expr>) -> Expr) -> Expr {
+        match self {
+            Self::Balanced => Expr::join_balanced(terms, node),
+            Self::Right => {
+                let mut rest = terms.into_iter().rev();
+                rest.next().map(|last| {
+                    rest.fold(last, |right, left| node(Box::new(left), Box::new(right)))
+                })
+            }
+        }
+        .expect("one term or more")
+    }
+}
+
+fn parse_condition_joined(
+    tokens: &[Token],
+    source: &str,
+    max_depth: usize,
+    join: Join,
+) -> Result<Expr, ConditionFault> {
     parser_common::check_redundant_parens(tokens)
         .map_err(|body| validation_err(&format!("Invalid ConditionExpression: {body}")))?;
     let mut pos = 0;
     let mut depth = 0;
-    let expr = parse_or(tokens, source, &mut pos, &mut depth, max_depth)?;
+    let expr = parse_or(tokens, source, &mut pos, &mut depth, max_depth, join)?;
     if pos < tokens.len() {
         // A token after a complete condition. Measured 2026-10-25 for an
         // operator (`#v = :v =`) and a path (`#v = :v #v = :v`); other tokens
@@ -138,15 +193,14 @@ fn parse_or(
     pos: &mut usize,
     depth: &mut usize,
     max_depth: usize,
+    join: Join,
 ) -> Result<Expr, ConditionFault> {
-    // A balanced tree, not a chain nested once per term: see
-    // `Expr::join_balanced`.
-    let mut terms = vec![parse_and(tokens, src, pos, depth, max_depth)?];
+    let mut terms = vec![parse_and(tokens, src, pos, depth, max_depth, join)?];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
-        terms.push(parse_and(tokens, src, pos, depth, max_depth)?);
+        terms.push(parse_and(tokens, src, pos, depth, max_depth, join)?);
     }
-    Ok(Expr::join_balanced(terms, Expr::Or).expect("one term or more"))
+    Ok(join.join(terms, Expr::Or))
 }
 
 fn parse_and(
@@ -155,15 +209,14 @@ fn parse_and(
     pos: &mut usize,
     depth: &mut usize,
     max_depth: usize,
+    join: Join,
 ) -> Result<Expr, ConditionFault> {
-    // A balanced tree, not a chain nested once per term: see
-    // `Expr::join_balanced`.
-    let mut terms = vec![parse_not(tokens, src, pos, depth, max_depth)?];
+    let mut terms = vec![parse_not(tokens, src, pos, depth, max_depth, join)?];
     while *pos < tokens.len() && tokens[*pos] == Token::And {
         *pos += 1;
-        terms.push(parse_not(tokens, src, pos, depth, max_depth)?);
+        terms.push(parse_not(tokens, src, pos, depth, max_depth, join)?);
     }
-    Ok(Expr::join_balanced(terms, Expr::And).expect("one term or more"))
+    Ok(join.join(terms, Expr::And))
 }
 
 fn parse_not(
@@ -172,6 +225,7 @@ fn parse_not(
     pos: &mut usize,
     depth: &mut usize,
     max_depth: usize,
+    join: Join,
 ) -> Result<Expr, ConditionFault> {
     if *pos < tokens.len() && tokens[*pos] == Token::Not {
         *pos += 1;
@@ -181,11 +235,11 @@ fn parse_not(
                 "Invalid ConditionExpression: expression nesting depth exceeded",
             ));
         }
-        let expr = parse_not(tokens, src, pos, depth, max_depth)?;
+        let expr = parse_not(tokens, src, pos, depth, max_depth, join)?;
         *depth -= 1;
         return Ok(Expr::Not(Box::new(expr)));
     }
-    parse_primary(tokens, src, pos, depth, max_depth)
+    parse_primary(tokens, src, pos, depth, max_depth, join)
 }
 
 fn parse_primary(
@@ -194,6 +248,7 @@ fn parse_primary(
     pos: &mut usize,
     depth: &mut usize,
     max_depth: usize,
+    join: Join,
 ) -> Result<Expr, ConditionFault> {
     if *pos >= tokens.len() {
         if tokens.is_empty() {
@@ -215,7 +270,7 @@ fn parse_primary(
                 "Invalid ConditionExpression: expression nesting depth exceeded",
             ));
         }
-        let expr = parse_or(tokens, src, pos, depth, max_depth)?;
+        let expr = parse_or(tokens, src, pos, depth, max_depth, join)?;
         *depth -= 1;
         parser_common::expect_token(tokens, pos, &Token::RParen, ")", "ConditionExpression")?;
         return Ok(expr);

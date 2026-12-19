@@ -266,10 +266,10 @@ fn an_empty_key_schema_is_refused() {
     );
 }
 
-/// The sentence lists every key of the index and every definition in request
-/// order, comma and space separated.
+/// The sentence lists every key of the index and every definition, each list
+/// in the order of core's `key_definitions.rs`, comma and space separated.
 #[test]
-fn an_undefined_key_lists_the_definitions_in_request_order() {
+fn an_undefined_key_lists_every_key_and_every_definition() {
     let r = request(
         json!([create(
             "gix",
@@ -284,8 +284,8 @@ fn an_undefined_key_lists_the_definitions_in_request_order() {
     assert_eq!(
         message(validate_gsi_updates(&r)),
         "One or more parameter values were invalid: Some index key attributes are not \
-         defined in AttributeDefinitions. Keys: [a0000001, zz], AttributeDefinitions: [b, \
-         a0000001, c]"
+         defined in AttributeDefinitions. Keys: [a0000001, zz], AttributeDefinitions: \
+         [a0000001, b, c]"
     );
 }
 

@@ -28,6 +28,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import scoped_table
+from raw_signed_request import client_post
 
 MAX_LENGTH = 8192
 TOO_LONG = f"Member must have length less than or equal to {MAX_LENGTH}"
@@ -378,6 +379,43 @@ def test_a_transaction_past_its_limit_echoes_every_field_of_a_statement(client, 
     )
 
 
+# A first parameter that only the second base64 reading reads, such as Y=Q=
+# (the bytes FF F4), echoes the buffer of its bytes (measured 2026-11-21).
+# boto3 encodes a binary value itself, so these requests are posted as
+# written.
+TWO_BYTES = _value(b="java.nio.HeapByteBuffer[pos=0 lim=2 cap=2]")
+BINARY_ECHOES = [
+    ("BatchExecuteStatement", "Statements", "BatchStatementRequest", 25, "Y=Q="),
+    ("BatchExecuteStatement", "Statements", "BatchStatementRequest", 25, "=YQ="),
+    ("ExecuteTransaction", "TransactStatements", "ParameterizedStatement", 100, "Y=Q="),
+    ("ExecuteTransaction", "TransactStatements", "ParameterizedStatement", 100, "=YQ="),
+]
+
+
+@pytest.mark.parametrize(
+    "operation, field, kind, limit, value",
+    BINARY_ECHOES,
+    ids=[f"{row[0]} {row[4]}" for row in BINARY_ECHOES],
+)
+def test_a_list_past_its_limit_echoes_the_bytes_of_a_binary(
+    client, table, operation, field, kind, limit, value
+):
+    statement = f'SELECT * FROM "{table}" WHERE pk = ?'
+    first = {"Statement": statement, "Parameters": [{"B": value}]}
+    rest = {"Statement": statement, "Parameters": [{"S": "x"}]}
+    status, payload = client_post(client, operation, {field: [first] + [rest] * limit})
+    assert status == 400, payload
+    assert payload.get("__type", "").rsplit("#", 1)[-1] == "ValidationException", payload
+    member = _batch_member if kind == "BatchStatementRequest" else _transaction_member
+    members = [member(statement, f"[{TWO_BYTES}]")] + [
+        member(statement, f"[{_value(s='x')}]")
+    ] * limit
+    path = field[0].lower() + field[1:]
+    assert payload.get("message", payload.get("Message")) == _errors(
+        _list_part(kind, members, path, f"Member must have length less than or equal to {limit}")
+    )
+
+
 # --- every field of a request in one refusal ---------------------------------
 
 
@@ -587,9 +625,16 @@ def test_an_empty_client_request_token_is_too_short(client, table):
 # The service prints a map's members in the order of the buckets a Java
 # HashMap sorts them into. The first four maps have no two keys in one
 # bucket, so the order does not depend on the order the request lists them
-# in. The ten keys of the last one put nine keys in bucket 0 of 16: the ninth
+# in. The ten keys of the fifth one put nine keys in bucket 0 of 16: the ninth
 # doubles the table to 32, and the keys of one bucket keep the order the
-# request lists them in (measured 2026-12-17).
+# request lists them in. In a table of 64 buckets, nine keys in one bucket
+# make it a tree, whose root comes first (measured 2026-12-17). The tree of
+# the seventh map orders hashes of both signs as signed numbers. In the
+# eighth map ten keys of one 32-bit hash make a tree, which orders them by
+# String.compareTo on UTF-16 units. The tree of the ninth map holds eight
+# keys of one hash and four keys of other hashes. In the last map 11 keys of
+# one bucket double a table of 16 buckets to 32 and 64, and the eleventh key
+# makes the tree (measured 2026-12-18).
 
 
 def _map(*names: str) -> dict:
@@ -601,6 +646,10 @@ def _echoed_map(*names: str) -> str:
     return f"[{_value(m='{' + members + '}')}]"
 
 
+def _names(text: str) -> tuple:
+    return tuple(text.split(","))
+
+
 @pytest.mark.parametrize(
     "sent, printed",
     [(("c", "a", "p"), ("p", "a", "c")),
@@ -608,9 +657,31 @@ def _echoed_map(*names: str) -> str:
      (("m0", "m1", "m2"), ("m1", "m2", "m0")),
      (("k0", "k1", "k2", "k3", "k4", "k5"), ("k3", "k4", "k5", "k0", "k1", "k2")),
      (("aq", "aa", "br", "bb", "cs", "cc", "dt", "dd", "eu", "pk"),
-      ("aa", "bb", "cc", "dd", "aq", "br", "cs", "dt", "eu", "pk"))],
+      ("aa", "bb", "cc", "dd", "aq", "br", "cs", "dt", "eu", "pk")),
+     (_names("yll,yzb,eqm,jhx,yfn,aqx,ooa,cec,vzc,eim,wsm,mym,fxe,yya,qip,twe,ora,xku,rsb,mef,lsi,fid,aoo,hrk,xgi"),
+      _names("ooa,eqm,yfn,cec,mym,yya,rsb,fid,aoo,twe,lsi,eim,aqx,mef,wsm,fxe,qip,xgi,vzc,ora,yzb,hrk,xku,yll,jhx")),
+     (_names("acb,frkzzbd,aac,zncblbw,aab,yboahcl,aae,rhwdzgj,aad,gopahvj,aag,mvwnoth,aaf,xlugdzt,aai,vmetyoa,aah,"
+             "owqriqc,aak,rwfgjhh,aaj,aam,aal,aao,aan,aaq,aap,aas,aar,aau"),
+      _names("gopahvj,frkzzbd,zncblbw,yboahcl,rhwdzgj,mvwnoth,rwfgjhh,xlugdzt,vmetyoa,owqriqc,acb,aac,aab,aae,aad,"
+             "aag,aaf,aai,aah,aak,aaj,aam,aal,aao,aan,aaq,aap,aas,aar,aau")),
+     (_names("tcs,n\ue000\u5fe1BB\ue000\u5fe1BB,irt,yhe,ald,tlz,cir,n\U0010fc00BB\ue000\u5fe1Aa,zgo,"
+             "n\ue000\u5fe1Aa\ue000\u5fe1Aa,mzr,n\ue000\u5fe1BB\U0010fc00BB,zdc,tjt,ymv,vsa,xqw,ikf,jyk,"
+             "n\ue000\u5fe1Aa\ue000\u5fe1BB,n\U0010fc00Aa\ue000\u5fe1Aa,alf,tol,n\ue000\u5fe1Aa\U0010fc00Aa,tjy,"
+             "n\U0010fc00Aa\U0010fc00BB,hfz,n\ue000\u5fe1Aa\U0010fc00BB,n\U0010fc00Aa\U0010fc00Aa,xmq"),
+      _names("tjy,tlz,vsa,ikf,cir,n\ue000\u5fe1Aa\ue000\u5fe1Aa,n\ue000\u5fe1BB\ue000\u5fe1BB,"
+             "n\U0010fc00BB\ue000\u5fe1Aa,n\ue000\u5fe1BB\U0010fc00BB,n\ue000\u5fe1Aa\ue000\u5fe1BB,"
+             "n\U0010fc00Aa\ue000\u5fe1Aa,n\ue000\u5fe1Aa\U0010fc00Aa,n\U0010fc00Aa\U0010fc00BB,"
+             "n\U0010fc00Aa\U0010fc00Aa,n\ue000\u5fe1Aa\U0010fc00BB,tol,ald,alf,xmq,xqw,zgo,ymv,mzr,tcs,irt,yhe,"
+             "zdc,jyk,hfz,tjt")),
+     (_names("gwn,irqr,zrxksp,biekem,ff,gnBBAaBB,jbm,zyur,hh,gnAaAaAa,yuojv,qgz,gnAaBBAa,fylzwq,dub,ybcc,gnBBAaAa,"
+             "gnBBBBAa,lird,thu,gnBBBBBB,hyf,gnAaBBBB,gnAaAaBB,tukkj"),
+      _names("gnBBAaBB,ff,hh,gnAaAaAa,gnAaAaBB,yuojv,gnAaBBAa,gnBBAaAa,gnAaBBBB,gnBBBBAa,gnBBBBBB,thu,fylzwq,ybcc,"
+             "lird,zrxksp,zyur,qgz,biekem,dub,tukkj,jbm,hyf,irqr,gwn")),
+     (_names("acf,agj,akn,aor,asv,awz,bac,beg,bik,bmo,bqs"), _names("aor,acf,agj,akn,asv,awz,bac,beg,bik,bmo,bqs"))],
     ids=["three keys", "four keys", "three keys in four buckets", "six keys in eight buckets",
-         "nine keys in one bucket of sixteen"],
+         "nine keys in one bucket of sixteen", "nine keys in a tree",
+         "ten keys in a tree with hashes of both signs", "ten keys of one hash in a tree",
+         "eight keys of one hash and four others in a tree", "eleven keys in a tree after two doublings"],
 )
 def test_a_batch_past_its_limit_echoes_a_map_in_the_service_order(client, table, sent, printed):
     plain = _select(table)

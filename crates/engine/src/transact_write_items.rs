@@ -45,25 +45,29 @@ pub async fn handle_transact_write_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: TransactWriteItemsInput =
-        serde_json::from_value(body.clone()).map_err(crate::deserialize_error)?;
+    handle_compared_transact_write_items(body, None, ctx, true).await
+}
 
-    // Compute fingerprint keyed by the client request token for collision
-    // resistance. Must happen after parsing so the token is available. The
-    // two Return fields are part of the fingerprint: the service refuses a
-    // replay that changes either of them.
-    let fingerprint = input
-        .client_request_token
-        .as_deref()
-        .map(|t| {
-            compute_fingerprint(
-                &body,
-                t,
-                input.return_consumed_capacity,
-                input.return_item_collection_metrics,
-            )
-        })
-        .unwrap_or_default();
+/// [`handle_transact_write_items`] with the `ClientRequestToken` compared by
+/// `compared` when it is given: a body whose `TransactItems` are the members
+/// in the form a token retry is compared in. An `ExecuteTransaction` write
+/// passes the members in the form the service compares its statements in
+/// (see `partiql::write::compared_member`).
+///
+/// Classic writes check the exact decimal vector bound. PartiQL checks for
+/// finite `f32` components, with or without a request token.
+///
+/// # Errors
+///
+/// The errors of [`handle_transact_write_items`].
+pub(crate) async fn handle_compared_transact_write_items(
+    body: Value,
+    compared: Option<Value>,
+    ctx: &OperationContext,
+    strict_vector_bound: bool,
+) -> Result<DispatchResult, DynamoDbError> {
+    let input: TransactWriteItemsInput =
+        crate::read_body(body.clone()).map_err(crate::deserialize_error)?;
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
@@ -117,11 +121,11 @@ pub async fn handle_transact_write_items(
     //   1. per item, in order, with no table needed: the attribute name sizes
     //      of the item's expression maps and, for a Put, of its item, the
     //      numbers of the item's ExpressionAttributeValues (for a Put or
-    //      Delete, only with a ConditionExpression) and of its key or item,
-    //      the nesting of the item's ExpressionAttributeValues (with the same
-    //      exception), expression grammar, the semantic walk, unused names
-    //      and values, then for a Put the item size and the item nesting
-    //      (top-level ValidationException),
+    //      Delete, only with a ConditionExpression) and of its key or item, a
+    //      Put's item nesting, the nesting of the item's
+    //      ExpressionAttributeValues (with the same exception), expression
+    //      grammar, the semantic walk, unused names and values, then for a
+    //      Put the item size (top-level ValidationException),
     //   2. table lookup (ResourceNotFoundException),
     //   3. the 4 MB request total (top-level ValidationException),
     //   4. the key pass, per item in order: a key that does not fit the
@@ -169,7 +173,7 @@ pub async fn handle_transact_write_items(
     // before duplicate detection and before any condition is evaluated
     // matches the service: the other items report None, not
     // ConditionalCheckFailed.
-    if let Some(reasons) = key_pass_failure(&prepared, &ctx.limits)? {
+    if let Some(reasons) = key_pass_failure(&prepared, &ctx.limits, strict_vector_bound)? {
         return Err(storage_err_to_dynamo(
             extenddb_storage::error::StorageError::TransactionCanceled(reasons),
         ));
@@ -195,7 +199,7 @@ pub async fn handle_transact_write_items(
     // Build storage operations
     // Vector-valued and search-schema validation failures surface as per-item
     // cancellation reasons rather than a top-level ValidationException.
-    if let Some(reasons) = collect_vector_cancellation_reasons(&prepared) {
+    if let Some(reasons) = collect_vector_cancellation_reasons(&prepared, strict_vector_bound) {
         let codes: Vec<String> = reasons.iter().map(|r| r.code.clone()).collect();
         return Err(DynamoDbError::TransactionCanceledException {
             message: format!(
@@ -208,6 +212,25 @@ pub async fn handle_transact_write_items(
 
     let ops: Vec<extenddb_storage::TransactWriteOp<'_>> =
         prepared.iter().map(|p| p.to_storage_op()).collect();
+
+    // The fingerprint keyed by the client request token, computed once the
+    // request passed every check, so a refused request does not compute it.
+    // Nothing before this point looks up or stores the token. The two Return
+    // fields are part of the fingerprint: the service refuses a replay that
+    // changes either of them.
+    let fingerprint = input
+        .client_request_token
+        .as_deref()
+        .map(|t| {
+            compute_fingerprint(
+                compared.as_ref().unwrap_or(&body),
+                t,
+                input.return_consumed_capacity,
+                input.return_item_collection_metrics,
+                &ctx.limits,
+            )
+        })
+        .unwrap_or_default();
 
     // Idempotency token validation (REQ-TRANSACT-003).
     // The token is passed to the storage layer and checked atomically within
@@ -401,11 +424,14 @@ fn created_after_token(table_created: f64, token_created: Option<f64>) -> bool {
 /// Validate the vector-valued and search-schema attributes of each prepared
 /// write operation. Returns per-item cancellation reasons when any operation
 /// fails, or `None` when all pass.
-fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<CancellationReason>> {
+fn collect_vector_cancellation_reasons(
+    prepared: &[PreparedOp],
+    strict_vector_bound: bool,
+) -> Option<Vec<CancellationReason>> {
     let mut reasons = Vec::with_capacity(prepared.len());
     let mut any_error = false;
     for op in prepared {
-        match vector_write_check(op) {
+        match vector_write_check(op, strict_vector_bound) {
             Ok(()) => reasons.push(CancellationReason::none()),
             Err(DynamoDbError::ValidationException(message)) => {
                 any_error = true;
@@ -422,9 +448,17 @@ fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<Ca
 
 /// The vector-valued and search-schema check of one prepared write: a `Put`'s
 /// item, or the attributes an `Update` assigns from a bare placeholder.
-pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
+pub(crate) fn vector_write_check(
+    op: &PreparedOp,
+    strict_vector_bound: bool,
+) -> Result<(), DynamoDbError> {
+    let validate = if strict_vector_bound {
+        extenddb_core::validation::validate_vector_write_strict
+    } else {
+        extenddb_core::validation::validate_vector_write
+    };
     match op {
-        PreparedOp::Put { key_info, item, .. } => extenddb_core::validation::validate_vector_write(
+        PreparedOp::Put { key_info, item, .. } => validate(
             item,
             &key_info.vector_indexes,
             &key_info.attribute_definitions,
@@ -434,7 +468,7 @@ pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
             actions,
             maps,
             ..
-        } => extenddb_core::validation::validate_vector_write(
+        } => validate(
             &assigned_vector_attributes(actions, maps),
             &key_info.vector_indexes,
             &key_info.attribute_definitions,
@@ -446,15 +480,21 @@ pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
 /// Collect direct `SET attr = :value` assignments into a partial item for
 /// vector validation.
 ///
-/// This covers the bare-placeholder form ONLY, and deliberately so: it exists
-/// to produce the correct per-item `CancellationReason` vector for the common
-/// case, which the storage layer cannot reproduce because it aborts at the
-/// first failing operation. It is NOT the authoritative vector check and must
-/// never be treated as one. Any RHS that is not a bare placeholder
-/// (`list_append`, `if_not_exists`, an attribute copy, or a form added later)
-/// is invisible here and is caught instead by
-/// `expression::apply_update_validated` on the evaluated image inside the
-/// transaction, which every backend applies.
+/// This covers the bare-placeholder form ONLY, and deliberately so:
+/// 1. For `TransactWriteItems`, it produces per-item `CancellationReason`
+///    entries before the storage layer runs (which aborts at the first failing
+///    operation).
+/// 2. For classic `UpdateItem` and `TransactWriteItems` `Update`, it is the
+///    sole place that enforces DynamoDB's exact decimal bound
+///    (`[-3.4028235E38, 3.4028235E38]`), matching the service's rule that only
+///    whole-attribute `SET attr = :v` assignments check the decimal bound while
+///    other RHS forms (`list_append`, `if_not_exists`, element paths,
+///    arithmetic, attribute copies) use the finite-`f32` rule.
+///
+/// For general vector and search-schema validity (dimensions, types, finite
+/// `f32`, and non-placeholder RHS forms), `expression::apply_update_validated`
+/// on the evaluated post-image inside storage remains authoritative across
+/// every backend.
 pub(crate) fn assigned_vector_attributes(actions: &[UpdateAction], maps: &ExpressionMaps) -> Item {
     let mut assigned = Item::new();
     for action in actions {
@@ -597,6 +637,17 @@ fn parse_write_expressions(
         ));
     };
 
+    // A Put's Item nesting comes before every check of the item's expressions
+    // and before the item's size (measured 2026-11-12). An Item attribute 33
+    // maps deep answers the nesting error beside a condition fault. The
+    // faults measured are a syntax error, an undefined name or value, an
+    // unused value and a reserved word. They also include a path of 33
+    // elements and BETWEEN bounds out of order. The Item also answers the
+    // nesting error beside an item over the size limit.
+    if let Some(put) = &twi.put {
+        validate_item_nesting_depth(&put.item)?;
+    }
+
     // The nesting of every ExpressionAttributeValues value, used or not, is
     // the first thing the service checks about an item's expressions
     // (measured: it beats the same item's syntax error, undefined reference
@@ -616,13 +667,14 @@ fn parse_write_expressions(
     // The service answers a fault of an Update item's ConditionExpression (a
     // syntax error, a reserved word, an undefined name or value, an operand
     // type) ahead of any fault of its UpdateExpression, as on UpdateItem
-    // (measured 2026-12-09); then the unused names and values;
-    // then, for a Put, the item's size and the item's nesting (measured: an
-    // oversize Put with an unused value reports the value, an oversize item
-    // one reports its size ahead of the next item's defects, and one item with
-    // a long attribute name, an oversize item and a deep item reports the name
-    // first and the nesting last). An empty ConditionExpression is refused by
-    // the condition parse (see `expression_helpers::empty`).
+    // (measured 2026-12-09). An undefined name or BETWEEN bounds out of order
+    // in the condition also beat an UpdateExpression path of 33 elements and
+    // an overlap (measured 2026-11-12, each request twice). The unused names
+    // and values come next. Then, for a Put, comes the item's size. Measured:
+    // an oversize Put with an unused value reports the value. An oversize item
+    // reports its size ahead of the next item's defects. An empty
+    // ConditionExpression is refused by the condition parse (see
+    // `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
     let condition = match condition_expression {
         Some(expr) => Some(crate::expression_helpers::parse_condition_checked(
@@ -668,7 +720,6 @@ fn parse_write_expressions(
     }
     if let Some(put) = &twi.put {
         validate_item_size(&put.item, limits.max_item_size_bytes)?;
-        validate_item_nesting_depth(&put.item)?;
     }
     Ok(ParsedExpressions {
         maps,
