@@ -362,6 +362,18 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
                 "0015_table_class_updates.cql"
             )],
         },
+        // Breaking: a 1.2.0 server answers a token from
+        // idempotency_tokens_by_account alone, so it must not serve beside a
+        // server that records tokens in this table.
+        MigrationId::TransactionTokens => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations/catalog",
+                "0016_transaction_tokens.cql"
+            )],
+        },
     }
 }
 

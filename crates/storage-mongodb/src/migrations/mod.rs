@@ -357,6 +357,10 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
             "the catalog collections have no validator, so a table document carries a \
              table_class_updates field without a schema change",
         ),
+        MigrationId::TransactionTokens => Migration::NotApplicable(
+            "a MongoDB TransactWriteItems records its token inside the transaction that \
+             writes its items, so no other send reads the token before that transaction ends",
+        ),
     }
 }
 

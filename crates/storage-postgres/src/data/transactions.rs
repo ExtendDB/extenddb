@@ -21,10 +21,10 @@ use super::index::{
 };
 use super::key_text::{NUL_IN_KEY, pk_to_text, refuse_nul_index_keys, refuse_nul_key};
 use super::tx_helpers::{
-    check_idempotency_token_in_tx, delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx,
-    insert_item_if_absent_in_tx, stream_record_shard_in_tx, upsert_item_in_tx,
-    write_stream_record_to_shard_in_tx,
+    delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx, insert_item_if_absent_in_tx,
+    stream_record_shard_in_tx, upsert_item_in_tx, write_stream_record_to_shard_in_tx,
 };
+use super::tx_token::check_idempotency_token_in_tx;
 use crate::PostgresEngine;
 use crate::pg_util::is_conflict_abort;
 
@@ -378,17 +378,8 @@ impl PostgresEngine {
         &self,
         max_age_seconds: i64,
     ) -> Result<u64, StorageError> {
-        // Cast i64→integer for PG 15 compat; safe for realistic values (<68 years).
         // P54 Bug 1: idempotency_tokens lives in the data database.
-        let result = sqlx::query(
-            "DELETE FROM idempotency_tokens WHERE created_at < NOW() - make_interval(secs => $1::integer)",
-        )
-        .bind(max_age_seconds)
-        .execute(&self.data_pool)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-        Ok(result.rows_affected())
+        super::tx_token::delete_expired_tokens(&self.data_pool, max_age_seconds).await
     }
 }
 

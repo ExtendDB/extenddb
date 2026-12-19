@@ -355,6 +355,10 @@ pub fn migration(id: MigrationId) -> Migration<SqliteStores> {
                 m0015_table_class_updates::SOURCE,
             )],
         },
+        MigrationId::TransactionTokens => Migration::NotApplicable(
+            "a SQLite TransactWriteItems records its token inside the transaction that \
+             writes its items, so no other send reads the token before that transaction ends",
+        ),
     }
 }
 

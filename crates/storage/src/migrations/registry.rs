@@ -129,6 +129,13 @@ migration_ids! {
     /// with no other member (#2013).
     TableClassUpdates = 15, "table_class_updates",
         "add a nullable table_class_updates column to the tables catalog";
+    /// Creates the Cassandra `transaction_tokens` table, keyed by account
+    /// and token, which records whether the send that holds a
+    /// `TransactWriteItems` token is in flight or committed (#1718).
+    /// Breaking, so a release without it does not serve beside one with it.
+    TransactionTokens = 16, "transaction_tokens",
+        "create the Cassandra transaction_tokens table, one partition per TransactWriteItems \
+         token, with the state of the send that holds it";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:

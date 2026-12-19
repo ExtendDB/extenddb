@@ -417,6 +417,10 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
                 "0015_table_class_updates.sql"
             )],
         },
+        MigrationId::TransactionTokens => Migration::NotApplicable(
+            "a PostgreSQL TransactWriteItems records its token inside the transaction that \
+             writes its items, so no other send reads the token before that transaction ends",
+        ),
     }
 }
 
@@ -448,7 +452,8 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::UniqueAccessKeyIds
         | MigrationId::EscapeControlChars
         | MigrationId::PrincipalCreationSeconds
-        | MigrationId::TableClassUpdates => RunsIn::Transaction,
+        | MigrationId::TableClassUpdates
+        | MigrationId::TransactionTokens => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
 }

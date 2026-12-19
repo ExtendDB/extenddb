@@ -331,6 +331,7 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
             (13, d.target.catalog.clone()),
             (14, d.target.catalog.clone()),
             (15, d.target.catalog.clone()),
+            (16, d.target.catalog.clone()),
         ]
     );
     let not_applicable: Vec<u32> = report
@@ -341,7 +342,7 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
         .collect();
     assert_eq!(
         not_applicable,
-        [3, 4, 7, 8, 9, 11, 13, 14, 15],
+        [3, 4, 7, 8, 9, 11, 13, 14, 15, 16],
         "{report:?}"
     );
     assert_eq!(
@@ -370,6 +371,7 @@ async fn a_fresh_store_gets_every_migration_and_the_expected_definitions() {
             (13, Outcome::NotApplicable),
             (14, Outcome::NotApplicable),
             (15, Outcome::NotApplicable),
+            (16, Outcome::NotApplicable),
         ]
     );
     assert!(
@@ -481,7 +483,7 @@ async fn a_second_run_applies_nothing_and_reconverge_keeps_the_rows() {
     let reconverged = d.reconverge().await.expect("reconverge");
     // Migration 1's steps in the catalog and the data database, and
     // migrations 5's, 6's, 10's and 12's in the catalog: 2 is not
-    // convergent, and 3, 4, 7, 8, 9, 11, 13, 14 and 15 do not apply on MongoDB.
+    // convergent, and 3, 4, 7, 8, 9, 11, 13, 14, 15 and 16 do not apply on MongoDB.
     let ran: Vec<(u32, String)> = reconverged
         .applied
         .iter()
@@ -637,24 +639,24 @@ async fn a_changed_checksum_a_newer_catalog_and_an_older_release_are_reported() 
         "notes": "", "applied_at": bson::DateTime::now(), "applied_by": "9.9.9" }
     };
     ledger
-        .insert_one(row(16, "breaking"))
+        .insert_one(row(17, "breaking"))
         .await
         .expect("insert");
     let status = d.status().await;
     assert_eq!(status.label(), "AheadIncompatible");
     assert_eq!(status.exit_code(), exit::AHEAD_INCOMPATIBLE);
     ledger
-        .delete_one(doc! { "_id": 16_i64 })
+        .delete_one(doc! { "_id": 17_i64 })
         .await
         .expect("delete");
     ledger
-        .insert_one(row(16, "additive"))
+        .insert_one(row(17, "additive"))
         .await
         .expect("insert");
     assert_eq!(d.status().await.label(), "AheadCompatible");
     assert!(d.migrate().await.expect("migrate").applied.is_empty());
     ledger
-        .delete_one(doc! { "_id": 16_i64 })
+        .delete_one(doc! { "_id": 17_i64 })
         .await
         .expect("delete");
 
@@ -735,6 +737,6 @@ async fn a_ledger_document_this_binary_cannot_read_stops_the_status() {
         .expect_err("an error");
     migrations.close().await;
     assert!(error.to_string().contains("\"sideways\""), "{error}");
-    assert_eq!(MigrationId::LATEST.number(), 15);
+    assert_eq!(MigrationId::LATEST.number(), 16);
     d.drop_databases().await;
 }

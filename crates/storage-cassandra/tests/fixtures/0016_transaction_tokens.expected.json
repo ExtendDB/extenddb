@@ -1,0 +1,41 @@
+{
+  "columns": {
+    "transaction_tokens.account_id": {
+      "kind": "partition_key",
+      "position": 0,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "transaction_tokens.created_at": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "timestamp"
+    },
+    "transaction_tokens.fingerprint": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "transaction_tokens.state": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "transaction_tokens.token": {
+      "kind": "partition_key",
+      "position": 1,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "transaction_tokens.txn_id": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "uuid"
+    }
+  },
+  "indexes": {}
+}

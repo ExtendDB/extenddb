@@ -17,6 +17,7 @@ mod data_engine;
 pub mod ddl;
 mod delete_effects;
 mod delete_item;
+mod idempotency_token;
 pub mod index;
 mod marked_rows;
 mod put_get_item;
@@ -28,6 +29,7 @@ mod sk_range;
 mod split_write_marker;
 mod transact_stream;
 pub mod transaction_ledger;
+mod transaction_recovery;
 mod transactions;
 pub(crate) mod ttl;
 mod update_item;
@@ -37,6 +39,7 @@ mod write_effects;
 
 use condition::check_condition;
 use extenddb_core::expression;
+pub(crate) use idempotency_token::IN_FLIGHT_TTL_SECS;
 
 /// Resolve an expression (placeholder) to an `AttributeValue`.
 pub(crate) fn resolve_expr_to_av(

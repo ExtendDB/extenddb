@@ -510,31 +510,9 @@ impl CassandraEngine {
         if old_item_data.is_none() && new_item_data.is_none() {
             return Ok(());
         }
-        let query = format!(
-            "SELECT account_id, table_name FROM {}.tables WHERE table_id = ?",
-            self.catalog_keyspace()
-        );
-        let rows = crate::cassandra_util::query_rows(
-            &self.session,
-            &query,
-            cdrs_tokio::query_values!(table_id),
-            "reconcile_ttl_transition_by_table_id",
-        )
-        .await?;
-        let Some(row) = rows.first() else {
+        let Some(key_info) = self.table_key_info_by_id(table_id).await? else {
             return Ok(());
         };
-        let account_id: String = crate::cassandra_util::get_column(
-            row,
-            "account_id",
-            "reconcile_ttl_transition_by_table_id",
-        )?;
-        let table_name: String = crate::cassandra_util::get_column(
-            row,
-            "table_name",
-            "reconcile_ttl_transition_by_table_id",
-        )?;
-        let key_info = self.fetch_table_key_info(&account_id, &table_name).await?;
         let parse = |data: Option<&str>| -> Result<Option<Item>, StorageError> {
             data.map(|data| {
                 serde_json::from_str(data).map_err(|error| {

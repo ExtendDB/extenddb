@@ -165,6 +165,13 @@ mod query;
 mod query_scan;
 mod transactions;
 mod tx_helpers;
+#[cfg(test)]
+mod tx_helpers_token_race_tests;
+#[cfg(test)]
+mod tx_helpers_token_tests;
+#[cfg(test)]
+mod tx_helpers_token_window_tests;
+mod tx_token;
 mod update_item;
 pub mod vector_index;
 
@@ -174,3 +181,4 @@ pub(crate) use ddl::{
     table_storage_relations, undefined_table,
 };
 pub(crate) use index::{insert_index_rows_multi, project_item_for_index};
+pub(crate) use tx_token::TOKEN_WINDOW_SECS;
