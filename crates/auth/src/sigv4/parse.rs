@@ -493,9 +493,11 @@ mod tests {
     /// date 20261202), 2026-12-03 (scope date 20261203) and 2026-12-07 (scope
     /// dates 20261202 and 20261207), where DynamoDB reads the parts by
     /// position. The rows whose leading parts are empty or hold only
-    /// whitespace were measured on 2026-12-07 and 2026-12-08, and the two rows
-    /// with a tab and a space before the credential on 2026-12-19. `true` marks
-    /// a request with an `X-Amz-Date` header. `None` marks a value the parse
+    /// whitespace were measured on 2026-12-07 and 2026-12-08. The two rows with
+    /// a tab and a space before the credential, the rows with the byte A0 or
+    /// 85 and the four rows after them were measured on 2026-12-19. Each header
+    /// is written one character per byte, as DynamoDB reads it. `true` marks a
+    /// request with an `X-Amz-Date` header. `None` marks a value the parse
     /// accepts: DynamoDB went on to the key lookup.
     #[test]
     fn item_operation_authorization_header() {
@@ -632,6 +634,30 @@ mod tests {
             (format!(", ,,{cred}, {sh}, {sig}"), true, None),
             (format!(", \t{cred}, {sh}, {sig}"), true, None),
             (format!(", , \t{cred}, {sh}, {sig}"), true, None),
+            (format!(",\u{a0},{cred}, {sh}, {sig}"), true, None),
+            (format!(",\u{85},{cred}, {sh}, {sig}"), true, None),
+            (format!("\u{a0},{cred}, {sh}, {sig}"), true, None),
+            (format!("\u{85},{cred}, {sh}, {sig}"), true, None),
+            (
+                ", , ,".to_owned(),
+                true,
+                hashed(&[c, s, h], "GjVqH3bKOO+qBr1EykvQrSvhCDaZVGulBxkRH+z/cPU="),
+            ),
+            (
+                ", ,,".to_owned(),
+                true,
+                hashed(&[c, s, h], "7oaQSJn5VLAQgWC8G3fFIu3adAbMoTYv7iXewBORScc="),
+            ),
+            (
+                " , , , ,".to_owned(),
+                true,
+                hashed(&[c, s, h], "1GICyoHlCXpK+xO2b62/j5XpY5im9ffbwNKhs4Ee6Mo="),
+            ),
+            (
+                format!(", ,Credential, {sh}, {sig}"),
+                true,
+                pair(eq, "atSi21bVdkT4TO5DpmOjkJ1EdoGaJW/rd5SCsbKAEGI="),
+            ),
             (
                 format!(", {cred7}, {sh}, {sig}"),
                 true,
@@ -680,7 +706,8 @@ mod tests {
         ];
         for (pairs, has_date, want) in rows {
             let header = format!("AWS4-HMAC-SHA256 {pairs}");
-            let got = parse_authorization(header.as_bytes(), has_date, true)
+            let bytes: Vec<u8> = header.chars().map(|ch| u8::try_from(ch).unwrap()).collect();
+            let got = parse_authorization(&bytes, has_date, true)
                 .err()
                 .map(|e| e.message().to_owned());
             assert_eq!(got, want, "{header} {has_date}");
