@@ -519,7 +519,7 @@
 # tables. RestoreTableFromBackup does not check it.
 # max_tables_per_account = 2500
 
-# Maximum number of global secondary indexes per table.
+# Maximum number of global secondary indexes and vector indexes per table.
 # max_gsis_per_table = 20
 
 # Maximum number of local secondary indexes per table.

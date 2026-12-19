@@ -222,6 +222,90 @@ fn projected_total_counts_the_vector_indexes() {
     assert_eq!(projected_after_index_updates(&existing, &all), 20);
 }
 
+/// A GSI `Create` past 20 GSIs and vector indexes is refused (measured
+/// 2026-12-19). A table that is not ACTIVE and a name that an index of the
+/// table holds are left to the store, which the service answers first. So
+/// are a GSI that is CREATING, where the stores answer the one online index
+/// limit, and a vector index that is CREATING, which no store answers yet
+/// (#2378). A table that an earlier release let grow past the limit takes a
+/// request with no counted `Create`.
+#[test]
+fn a_gsi_create_past_the_limit_is_refused() {
+    use extenddb_core::types::{IndexStatus, TableDescription, TableStatus};
+    let gsi = |i: usize| {
+        serde_json::from_value(serde_json::json!({
+            "IndexName": format!("gix{i}"), "KeySchema": [],
+            "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE",
+            "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn",
+        }))
+        .unwrap()
+    };
+    let vector = |i: usize| {
+        serde_json::from_value(serde_json::json!({
+            "IndexName": format!("vix{i}"), "VectorAttribute": {"AttributeName": format!("e{i}")},
+            "Dimensions": 4, "DistanceFunction": "COSINE", "IndexStatus": "ACTIVE",
+            "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn",
+        }))
+        .unwrap()
+    };
+    let table = |gsis: usize, vectors: usize| TableDescription {
+        table_status: TableStatus::Active,
+        global_secondary_indexes: Some((0..gsis).map(gsi).collect()),
+        vector_indexes: (vectors > 0).then(|| (0..vectors).map(vector).collect()),
+        ..Default::default()
+    };
+    let create = |name: &str| -> UpdateTableInput {
+        serde_json::from_value(serde_json::json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [{"Create": {"IndexName": name,
+                "KeySchema": [{"AttributeName": "u", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}}}],
+        }))
+        .unwrap()
+    };
+    let mut table_creating = table(20, 0);
+    table_creating.table_status = TableStatus::Creating;
+    let mut gsi_creating = table(20, 0);
+    gsi_creating.global_secondary_indexes.as_mut().unwrap()[19].index_status =
+        "CREATING".to_owned();
+    let mut vector_creating = table(19, 1);
+    vector_creating.vector_indexes.as_mut().unwrap()[0].index_status = IndexStatus::Creating;
+    let limit = |n: usize| {
+        Some(format!(
+            "Subscriber limit exceeded: Number of global secondary indexes exceeds per-table \
+             limit of {n}"
+        ))
+    };
+    let rows = [
+        (table(20, 0), "gixnew", 20, limit(20)),
+        (table(19, 1), "gixnew", 20, limit(20)),
+        (table(15, 5), "gixnew", 20, limit(20)),
+        (table(19, 0), "gixnew", 20, None),
+        (table(20, 0), "gix0", 20, None),
+        (table(19, 1), "vix0", 20, None),
+        (table_creating, "gixnew", 20, None),
+        (gsi_creating, "gixnew", 20, None),
+        (vector_creating, "gixnew", 20, None),
+        (table(2, 0), "gixnew", 2, limit(2)),
+        (table(21, 0), "gix0", 20, None),
+    ];
+    for (existing, name, max, want) in rows {
+        let got = refuse_past_the_gsi_limit(&create(name), &existing, max).map_err(|e| match e {
+            DynamoDbError::LimitExceededException(m) => m,
+            other => panic!("expected LimitExceededException, got {other:?}"),
+        });
+        assert_eq!(
+            got.err(),
+            want,
+            "{name} on {} GSIs",
+            existing
+                .global_secondary_indexes
+                .as_ref()
+                .map_or(0, Vec::len)
+        );
+    }
+}
+
 /// A backend that cannot serve the request reports a 400, not a 500.
 ///
 /// This arm was missing while CreateTable had it, so the same refusal

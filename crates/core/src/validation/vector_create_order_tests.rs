@@ -1,10 +1,11 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `CreateTable` with an empty `VectorIndexes` list, an unused definition or
-//! more than 100 projected attributes, beside the checks the service answers
-//! before or after them. The service refused each row of `rows` in us-east-1
-//! on 2026-12-17.
+//! `CreateTable` with an empty `VectorIndexes` list, an unused definition,
+//! more than 100 projected attributes or more than 20 global secondary and
+//! vector indexes, beside the checks the service answers before or after
+//! them. The service refused each row of `rows` in us-east-1 on 2026-12-17,
+//! the index count rows on 2026-12-19.
 
 use serde_json::{Value, json};
 
@@ -25,6 +26,28 @@ const INCLUDE: &str = "One or more parameter values were invalid: ProjectionType
 const SAME_DIMENSIONS: &str = "One or more parameter values were invalid: Conflicting attribute \
                                definition for 'emb'. All VectorIndexes on the same vector \
                                attribute must use the same dimensions.";
+const GSI_COUNT: &str = "One or more parameter values were invalid: GlobalSecondaryIndex count \
+                         exceeds the per-table limit of 20";
+const VECTOR_COUNT: &str = "One or more parameter values were invalid: VectorIndex count exceeds \
+                            the per-table limit of 5";
+
+/// `gsis` `KEYS_ONLY` GSIs on `g` and `vectors` `KEYS_ONLY` vector indexes,
+/// each on its own attribute. A count of 0 leaves its member out.
+fn indexes(gsis: usize, vectors: usize) -> Value {
+    let keys_only = json!({"ProjectionType": "KEYS_ONLY"});
+    let mut members = json!({});
+    if gsis > 0 {
+        members["GlobalSecondaryIndexes"] = (0..gsis)
+            .map(|i| gsi(&format!("gix{i:02}"), &keys_only))
+            .collect();
+    }
+    if vectors > 0 {
+        members["VectorIndexes"] = (0..vectors)
+            .map(|i| vector(&format!("vix{i}"), &format!("e{i}"), 4, 0))
+            .collect();
+    }
+    members
+}
 
 fn input(defs: &[&str], members: &Value) -> CreateTableInput {
     let defs: Vec<Value> = defs
@@ -103,7 +126,15 @@ fn the_vector_index_create_checks_answer_in_the_order_dynamodb_gives() {
     provisioned_gsis[0]["ProvisionedThroughput"] =
         json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
     let one_throughput = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
-    let rows: [(&[&str], Value, &str); 13] = [
+    let rows: [(&[&str], Value, &str); 19] = [
+        // The vector indexes count in the limit of 20 GSIs, which answers
+        // before the limit of 5 vector indexes.
+        (&["pk", "g"], indexes(21, 0), GSI_COUNT),
+        (&["pk", "g"], indexes(16, 5), GSI_COUNT),
+        (&["pk", "g"], indexes(20, 5), GSI_COUNT),
+        (&["pk", "g"], indexes(20, 1), GSI_COUNT),
+        (&["pk", "g"], indexes(15, 6), GSI_COUNT),
+        (&["pk", "g"], indexes(1, 6), VECTOR_COUNT),
         (&["pk", "spare"], json!({"VectorIndexes": []}), EMPTY),
         (
             &["pk", "g"],
@@ -294,14 +325,31 @@ fn a_vector_index_counts_each_name_once_and_no_hash_element() {
 }
 
 /// A recorded table counts as 1.2.0 counted, without its vector indexes, so
-/// the backup of a table 1.2.0 created restores.
+/// the backup of a table 1.2.0 created restores: one over the budget, and one
+/// with 20 GSIs and 5 vector indexes.
 #[test]
 fn a_restore_leaves_the_vector_indexes_out_of_the_budget() {
     let (vectors, gsis) = over_budget();
-    let table = input(
-        &["pk", "g"],
-        &json!({"VectorIndexes": vectors, "GlobalSecondaryIndexes": gsis}),
+    let over_budget = json!({"VectorIndexes": vectors, "GlobalSecondaryIndexes": gsis});
+    for members in [over_budget, indexes(20, 5)] {
+        let table = input(&["pk", "g"], &members);
+        validate_create_table(&table, &LimitsConfig::default())
+            .expect_err("refused at CreateTable");
+        validate_recorded_table(&table, &LimitsConfig::default())
+            .expect("a recorded table restores");
+    }
+}
+
+/// The GSI count text gives the configured limit.
+#[test]
+fn the_gsi_count_gives_the_configured_limit() {
+    let limits = LimitsConfig {
+        max_gsis_per_table: 2,
+        ..LimitsConfig::default()
+    };
+    let got = validate_create_table(&input(&["pk", "g"], &indexes(2, 1)), &limits);
+    assert_eq!(
+        got.map_err(|e| e.to_string()),
+        Err(GSI_COUNT.replace("limit of 20", "limit of 2"))
     );
-    validate_create_table(&table, &LimitsConfig::default()).expect_err("101 projected attributes");
-    validate_recorded_table(&table, &LimitsConfig::default()).expect("a recorded table restores");
 }
