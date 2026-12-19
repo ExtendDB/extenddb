@@ -490,7 +490,9 @@ fn stream_change_companion(input: &UpdateTableInput) -> Option<&'static str> {
 ///
 /// - A CREATING table gets `TableBeingCreated`, a CREATING restore target
 ///   `TableNotActive`, and a DELETING table `TableBeingDeleted`, the
-///   backend's answers to those stored statuses.
+///   backend's answers to those stored statuses. The service answers a
+///   CREATING restore target `ResourceNotFoundException` for about its first
+///   3 s, then `Table is being restored: <name>` (#2157).
 /// - An UPDATING table is inside the window of an earlier change, and storage
 ///   keeps it `ACTIVE`. An index `Create` with no table `ProvisionedThroughput`
 ///   or `BillingMode` beside it gets the text that the service gave it while

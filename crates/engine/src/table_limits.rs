@@ -136,7 +136,9 @@ async fn table_names(ctx: &OperationContext) -> Result<Vec<String>, DynamoDbErro
 /// The refusal of a `CreateTable` of the name `name`, which the account
 /// holds: `Table is being created` when [`being_created_at`] the time of the
 /// read, and `Table already exists` in every other case, a `CREATING` restore
-/// target included.
+/// target included. The service answered a `CreateTable` of a restore
+/// target's name `Table is being used: <name>` 0.8 s and 3.3 s after the
+/// restore, and `Table already exists` from about 20 s.
 pub(crate) async fn taken_name(ctx: &OperationContext, name: &str) -> DynamoDbError {
     let input = DescribeTableInput {
         table_name: name.to_owned(),
