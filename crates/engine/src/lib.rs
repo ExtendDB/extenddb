@@ -7,6 +7,8 @@
 //! inputs, dispatches operations by name, and translates storage errors into
 //! `DynamoDB`-format error responses.
 
+#[macro_use]
+mod fault_log;
 mod attribute_updates;
 // The store-backed backup subsystem depends on an S3/filesystem store,
 // networking and background threads that have no wasm32 target, so it is
@@ -100,6 +102,8 @@ mod read_helpers;
 #[cfg(all(test, feature = "backup", not(target_arch = "wasm32")))]
 mod read_options_tests;
 mod request_limits;
+#[cfg(test)]
+mod request_scope_log_tests;
 mod scan;
 mod search_vectors;
 mod search_vectors_extended;
@@ -315,7 +319,7 @@ pub(crate) fn sanitize_storage_error(e: extenddb_storage::error::StorageError) -
     if let extenddb_storage::error::StorageError::Service(e) = e {
         return create_table::service_err_to_dynamo(e);
     }
-    tracing::error!(internal_error = %e, "storage internal error");
+    log_storage_fault!(e, "storage internal error");
     DynamoDbError::InternalServerError("Internal server error".to_owned())
 }
 
@@ -362,6 +366,14 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
     } else {
         serialization_exception(msg)
     }
+}
+
+/// `serde_json::from_value` of a request body, in one
+/// [`extenddb_core::types::read_request`].
+pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
+    body: serde_json::Value,
+) -> Result<T, serde_json::Error> {
+    extenddb_core::types::read_request(|| serde_json::from_value(body))
 }
 
 /// The `SerializationException` for a deserializer's text. The text of a `B`
@@ -688,6 +700,16 @@ pub async fn dispatch(
 /// `throttled_tables`. Such a batch answers the throttle error alone; its
 /// events are those `DispatchMetrics::throttled_tables` carries on a 200.
 ///
+/// The server calls this inside the request scope
+/// (`extenddb_storage::request_scope`), so everything reached from here on the
+/// same task, including the storage backend and the error mappers, can read
+/// the request id and operation. The trace event at entry, under the target
+/// `extenddb_engine::dispatch`, is written inside that scope too. The engine
+/// writes it once for each request that reaches dispatch, here or in
+/// [`handle_checked_search_vectors`], and a second time for a Query or Scan
+/// of an index that the server dispatches again because its key info was
+/// older than the table. A request refused before dispatch writes none.
+///
 /// # Errors
 ///
 /// The error of the operation's handler.
@@ -698,6 +720,7 @@ pub async fn dispatch_with_throttle_events(
     server_addr: &str,
     throttled_tables: &mut std::collections::BTreeMap<String, u32>,
 ) -> Result<DispatchResult, DynamoDbError> {
+    trace_dispatch_entry(operation);
     match operation {
         "CreateTable" => handle_create_table(body, ctx)
             .await
@@ -826,6 +849,15 @@ pub async fn dispatch_with_throttle_events(
         // backup operations, and their error's message names the feature.
         _ => Err(unknown_operation_error(operation)),
     }
+}
+
+/// The trace event at dispatch entry, under the target
+/// `extenddb_engine::dispatch`, with the operation. The server reaches an
+/// operation's handler through [`dispatch_with_throttle_events`] or, for a
+/// `SearchVectors` request it checked, [`handle_checked_search_vectors`];
+/// each writes this event once.
+fn trace_dispatch_entry(operation: &str) {
+    tracing::trace!(target: "extenddb_engine::dispatch", operation, "dispatch");
 }
 
 /// The message of the `UnknownOperationException` that a native build

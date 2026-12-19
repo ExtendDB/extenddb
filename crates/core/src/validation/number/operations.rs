@@ -206,12 +206,11 @@ pub fn condition_values(
 /// value nested too deep, ahead of the mixed-parameter check, the table lookup
 /// and the key schema checks (measured 2026-10-27).
 ///
-/// Numbers come before nesting depth, the order `validate_put_item` checks
-/// them in and so the order `PutItem` answered before this early check. The
-/// service reports whichever of the two comes first in the request body,
-/// which `Item` does not keep, on the two rows measured that answered the
-/// same on both sends; two other rows answered nesting on one send and the
-/// number on the other.
+/// Numbers come before nesting depth, the order `PutItem` answered before
+/// this early check. The service reports whichever of the two comes first in
+/// the request body, which `Item` does not keep, on the two rows measured
+/// that answered the same on both sends; two other rows answered nesting on
+/// one send and the number on the other.
 ///
 /// The message carries no prefix, as `PutItem`'s item errors already ship
 /// without one.
