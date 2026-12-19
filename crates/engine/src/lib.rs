@@ -59,6 +59,7 @@ mod export_file;
 mod expression_helpers;
 mod get_item;
 mod gsi_create_keys;
+mod gsi_update_members;
 mod gsi_updates;
 mod import_export;
 // The filesystem helpers of import/export; the WebAssembly build has no

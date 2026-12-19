@@ -167,10 +167,7 @@ where
     D: Deserializer<'de>,
 {
     let number = serde_json::Number::deserialize(deserializer)?;
-    // `as` truncates a float toward zero and saturates it at the 64-bit bounds.
-    #[allow(clippy::cast_possible_truncation)]
-    let float = || number.as_f64().map_or(0, |v| v as i64);
-    Ok(number.as_i64().unwrap_or_else(float))
+    Ok(crate::validation::capacity_figure(&number))
 }
 
 /// Deserialize `ExpressionAttributeNames`: keys are `#<ident>` (at most 255
