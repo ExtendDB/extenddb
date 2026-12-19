@@ -13,9 +13,11 @@ fault of a `TableName` ARN in the caller's account as DescribeTable words it:
 region in '<arn>'` and `Invalid vendor code in '<arn>'` with no location, and it
 counts the table segment's length in UTF-16 code units. A shallower request
 gets the `at 'tableName'` frame. A member fault and a value of the wrong JSON
-type come before the ARN fault.
+type come before the ARN fault. An `Expected` `Exists` string that the service
+reads as a boolean, such as `"yes"` or `"F"`, is not of the wrong type.
 
-Measured in us-east-1 on 2026-12-18, each request twice with the same answer.
+Measured in us-east-1 on 2026-12-18 and 2026-12-19, each request twice with the
+same answer.
 Dual-target: runs against the service and against ExtendDB on every backend.
 """
 
@@ -199,3 +201,40 @@ def test_a_value_of_the_wrong_json_type_comes_before_the_arn(dynamodb_client, pl
     # ExtendDB words a type fault with serde_json's text (#1012).
     if _is_real_dynamodb():
         assert text == "NUMBER_VALUE cannot be converted to String"
+
+
+# Each row: the `Exists` value beside the ARN, and the service's text for a
+# `SerializationException`, or None where it answered the ARN fault.
+EXISTS = [
+    ("yes", None),
+    ("true", None),
+    ("false", None),
+    ("F", None),
+    ("0", None),
+    ("", "Unexpected token received from parser"),
+    ("abc", "Unexpected token received from parser"),
+    (1, "NUMBER_VALUE cannot be converted to Boolean"),
+]
+
+
+@pytest.mark.parametrize("operation", OPS)
+@pytest.mark.parametrize(("exists", "refused"), EXISTS, ids=[repr(row[0]) for row in EXISTS])
+def test_an_exists_string_read_as_a_boolean_is_not_a_wrong_type(
+    dynamodb_client, place, operation, exists, refused
+):
+    arn = _arn(place, ARNS[0][1])
+    expected = {"data": {"Value": _deep(100)}, "other": {"Value": {"S": "a"}, "Exists": exists}}
+    status, code, text = _answer(
+        dynamodb_client, operation, _body(operation, arn, deep=False, Expected=expected)
+    )
+    if refused is None:
+        assert (status, code, text) == (
+            400,
+            "ValidationException",
+            _message(arn, ("named", "resource type")),
+        )
+        return
+    assert (status, code) == (400, "SerializationException"), text
+    # ExtendDB words a type fault with serde_json's text (#1012).
+    if _is_real_dynamodb():
+        assert text == refused

@@ -25,6 +25,7 @@ use serde::de::value::MapDeserializer;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+use crate::query_key_values::reads_as_boolean;
 use crate::request_limits::Found;
 
 /// A member that the older form checks, or the members of the entries of a
@@ -345,7 +346,12 @@ fn value_fault(value: &Value) -> Option<DynamoDbError> {
 /// `AttributeUpdates` read as `E`, or `None`. Its `Value` and each item of its
 /// `AttributeValueList` go through [`value_fault`], and each other field is
 /// read alone. A null entry or field is left out, as a missing one is
-/// (measured 2026-12-17).
+/// (measured 2026-12-17). An `Exists` string that [`reads_as_boolean`] is a
+/// boolean: beside a `TableName` ARN fault, the service answered `"yes"`,
+/// `"no"`, `"TRUE"`, `"F"` and `"0"` with the ARN fault, and `""`, `"abc"`,
+/// `"on"`, `"2"` and `"true "` with `SerializationException` (measured
+/// 2026-12-19, us-east-1, `PutItem`, `UpdateItem` and `DeleteItem` at 204
+/// JSON levels, each request twice).
 fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
     if entry.is_null() {
         return None;
@@ -357,6 +363,7 @@ fn entry_fault<E: DeserializeOwned>(entry: &Value) -> Option<DynamoDbError> {
         .iter()
         .find_map(|(field, value)| match (field.as_str(), value) {
             (_, Value::Null) => None,
+            ("Exists", Value::String(text)) if reads_as_boolean(text) => None,
             ("Value", value) => value_fault(value),
             ("AttributeValueList", Value::Array(list)) => list.iter().find_map(value_fault),
             (field, value) => read_fault::<E>(MapDeserializer::new(once((field, value)))),
@@ -368,7 +375,7 @@ mod tests {
     use super::check_older_form_members;
     use extenddb_core::error::DynamoDbError;
     use extenddb_core::limits::LimitsConfig;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn a_table_arn_passes_and_a_value_of_another_kind_comes_first() {
@@ -536,6 +543,24 @@ mod tests {
             (json!({"TableName": "a!", "Item": key}), false, "pattern"),
             (json!({"TableName": "fix1876", "Item": key}), false, "ok"),
         ];
+        // An `Exists` string beside the ARN or a plain name outside the
+        // pattern. The service answered the ARN fault, or the pattern fault,
+        // for a string it reads as a boolean, and `SerializationException`
+        // for `""`, `"abc"` and `1` (measured 2026-12-19, us-east-1, each
+        // request twice).
+        let exists = |table: &str, exists: Value| json!({"TableName": table, "Item": key, "Expected": {"pk": {"Value": {"S": "a"}, "Exists": exists}}});
+        let rows = rows.into_iter().chain([
+            (exists(arn, json!("yes")), true, "arn"),
+            (exists(arn, json!("true")), true, "arn"),
+            (exists(arn, json!("false")), true, "arn"),
+            (exists(arn, json!("F")), true, "arn"),
+            (exists(arn, json!("0")), true, "arn"),
+            (exists(arn, json!(true)), true, "arn"),
+            (exists(arn, json!("")), true, "serialization"),
+            (exists(arn, json!("abc")), true, "serialization"),
+            (exists(arn, json!(1)), true, "serialization"),
+            (exists("a!", json!("yes")), false, "pattern"),
+        ]);
         for (body, called, answer) in rows {
             let seen = std::cell::Cell::new(None);
             let result =
