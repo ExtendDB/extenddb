@@ -18,6 +18,7 @@ mod scan_segment;
 mod shard_stream;
 mod table_class;
 mod throughput;
+mod vector_attribute_definitions;
 mod warm_throughput;
 
 pub use arn::{
@@ -46,6 +47,7 @@ pub use scan_segment::scan_segment;
 pub use shard_stream::shard_in_stream;
 pub use table_class::{class_change_in_window, table_class_updates};
 pub use throughput::{TableThroughputRecord, table_throughput_description};
+pub use vector_attribute_definitions::effective_attribute_definitions_with_vector_indexes;
 pub use warm_throughput::{
     parse_warm_throughput_record, warm_throughput_record_for_create,
     warm_throughput_record_for_update, warm_throughput_record_json, warm_throughput_updating_until,

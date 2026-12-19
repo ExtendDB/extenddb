@@ -134,6 +134,14 @@ pub struct VectorIndexKeyInfo {
     /// true. The write path reads the catalog for the phase of an index only
     /// when this is `false`.
     pub active: bool,
+    /// Whether the index was in its resource-allocation phase (`CREATING`
+    /// with `Backfilling` not true) when this key info was read. The service
+    /// does not check a search-schema attribute's type against its definition
+    /// in that phase (measured 2026-12-18). The phase only moves on, to the
+    /// backfill and then to `ACTIVE`, and the key-info cache does not follow
+    /// the build task, so the engine reads the catalog for the phase of an
+    /// index only when this is `true`; a cached `false` stays false.
+    pub allocating: bool,
 }
 
 impl TableKeyInfo {

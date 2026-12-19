@@ -49,6 +49,7 @@ mod table_helpers;
 mod ttl_worker;
 mod unread_parameters;
 mod update_table;
+mod update_table_attr_defs;
 mod vector;
 mod vector_search;
 mod vector_search_band;

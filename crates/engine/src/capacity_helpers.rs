@@ -683,6 +683,7 @@ mod tests {
         t.vector_indexes
             .push(extenddb_core::types::VectorIndexKeyInfo {
                 active: true,
+                allocating: false,
                 index_name: "vix".to_owned(),
                 dimensions: 3,
                 vector_attribute_name: "embedding".to_owned(),
@@ -839,6 +840,7 @@ mod tests {
                      projection_type: ProjectionType,
                      non_key: Option<&str>| VectorIndexKeyInfo {
             active: true,
+            allocating: false,
             index_name: name.to_owned(),
             dimensions: 3,
             vector_attribute_name: "embedding".to_owned(),

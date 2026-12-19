@@ -21,7 +21,7 @@ use crate::vector_index_unsupported::{call, expect_vectors, table_name, vectors_
 /// suite would start passing, and the whole positive contract would evaporate with
 /// a green run. `EXTENDDB_EXPECT_VECTORS=1` turns that skip into a failure, so a CI
 /// job can state the expectation it is there to check.
-async fn skip_unless_supported() -> bool {
+pub(crate) async fn skip_unless_supported() -> bool {
     let supported = vectors_supported().await;
     assert!(
         !(!supported && expect_vectors() == Some(true)),
