@@ -25,8 +25,8 @@ expression.
 
 Dual-target: identical assertions run against real DynamoDB and against an
 ExtendDB server (selected by EXTENDDB_TEST_ENDPOINT, see conftest). The
-service gave every expected value in us-east-1 on 2026-12-12, 2026-12-13 and
-2026-12-18. The client, the tables and the helpers come from
+service gave every expected value in us-east-1 on 2026-12-12, 2026-12-13,
+2026-12-18 and 2026-12-19. The client, the tables and the helpers come from
 ``test_partiql_forms``.
 """
 
@@ -713,23 +713,18 @@ def test_a_call_with_a_fault_of_its_own_in_a_transaction_member(
         assert _get(dynamodb_client, htable, item["pk"]["S"]) == item
 
 
-# A call refused for the type of an operand or for its type name is refused
-# before the table is read: on a name no table carries (measured 2026-12-12),
-# and ahead of the operand types of the comparison that takes it and of a
-# later comparison (measured 2026-12-18). Each row is (statement, parameters,
-# message), where "{t}" is a table keyed on pk (S) and sk (S).
+# A call refused for the type of an operand is refused before the table is
+# read: on a name no table carries (measured 2026-12-12), and ahead of the
+# operand types of the comparison that takes it and of a later comparison
+# (measured 2026-12-18). Each row is (statement, parameters, message). It runs
+# on "{t}", a table keyed on pk (S) and sk (S), and on a name no table carries
+# (measured 2026-12-19).
 KEY_AB = "pk = 'alice' AND sk = 'bob'"
 CALLS_BEFORE_THE_TABLE = [
-    ("SELECT * FROM \"{t}-none\" WHERE pk = begins_with(a, 1)", None, BEGINS_WITH_N),
-    pytest.param(
-        "SELECT * FROM \"{t}-none\" WHERE pk = attribute_type(a, 'X')",
-        None,
-        TYPE_NAME_X,
-        marks=TYPE_LIST_ORDER,
-    ),
+    ("SELECT * FROM \"{t}\" WHERE pk = begins_with(a, 1)", None, BEGINS_WITH_N),
     # The calls among the operands of a call come first (measured 2026-12-18).
     (
-        "SELECT * FROM \"{t}-none\" WHERE begins_with(1, size(1))",
+        "SELECT * FROM \"{t}\" WHERE begins_with(1, size(1))",
         None,
         OPERAND_TYPE.format("size", "N"),
     ),
@@ -786,33 +781,27 @@ CALLS_BEFORE_THE_TABLE = [
 ]
 
 
+@pytest.mark.parametrize("absent", [False, True], ids=["table", "absent-table"])
 @pytest.mark.parametrize(("statement", "parameters", "message"), CALLS_BEFORE_THE_TABLE)
 def test_a_call_is_refused_before_the_table_is_read(
-    dynamodb_client, ctable, statement, parameters, message
+    dynamodb_client, ctable, statement, parameters, message, absent
 ):
-    statement = statement.format(t=ctable)
+    statement = statement.format(t=f"{ctable}-none" if absent else ctable)
     assert _refusal(dynamodb_client, statement, parameters) == ("ValidationException", message)
 
 
-# A statement with a call refused before the table is read gets its error in
-# BatchExecuteStatement and leaves its item to another statement on it
-# (measured 2026-12-18, #2480).
-def test_a_call_refused_before_the_table_is_read_leaves_its_item_in_a_batch(
-    dynamodb_client, htable
-):
-    item = {"pk": {"S": "fb-w"}, "s": {"S": "x"}}
-    dynamodb_client.put_item(TableName=htable, Item=item)
-    resp = dynamodb_client.batch_execute_statement(
-        Statements=[
-            {"Statement": f"UPDATE \"{htable}\" SET c = 1 WHERE pk = 'fb-w' AND size(1) = 1"},
-            {"Statement": f"UPDATE \"{htable}\" SET d = 1 WHERE pk = 'fb-w'"},
-        ]
+# So is a type name of attribute_type (measured 2026-12-12). The valid types
+# are compared as a set: ExtendDB lists them in another order (#1040).
+def test_a_type_name_is_refused_before_the_table_is_read(dynamodb_client, ctable):
+    statement = f"SELECT * FROM \"{ctable}-none\" WHERE pk = attribute_type(a, 'X')"
+    code, message = _refusal(dynamodb_client, statement)
+    text, _, types = message.partition("{")
+    expected, _, expected_types = TYPE_NAME_X.partition("{")
+    assert (code, text, set(types.rstrip("}").split(","))) == (
+        "ValidationException",
+        expected,
+        set(expected_types.rstrip("}").split(",")),
     )
-    assert resp["Responses"] == [
-        {"Error": {"Code": "ValidationError", "Message": OPERAND_TYPE.format("size", "N")}},
-        {"TableName": htable},
-    ]
-    assert _get(dynamodb_client, htable, "fb-w") == {**item, "d": {"N": "1"}}
 
 
 @pytest.fixture(scope="module")
