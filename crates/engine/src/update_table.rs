@@ -292,6 +292,7 @@ pub async fn handle_update_table(
         if let Some(companion) = companion {
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
+        crate::gsi_billing_throughput::refuse_create_beside_table_change(&input)?;
         // Before an index the table holds and the online index limit, after a
         // table that is CREATING or DELETING (measured 2026-12-17).
         refuse_provisioned_create_without_throughput(&input, &existing)?;

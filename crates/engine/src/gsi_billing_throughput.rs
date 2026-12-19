@@ -83,6 +83,54 @@ pub(crate) fn has_create_without_throughput(input: &UpdateTableInput) -> bool {
             .any(|c| c.provisioned_throughput.is_none())
 }
 
+/// Refuse an index `Create` beside a table member that the service answers
+/// first, when the request carries no `BillingMode`: a table
+/// `ProvisionedThroughput` ("You cannot create or delete index while updating
+/// table IOPS"), then `SSESpecification`, `TableClass` and
+/// `DeletionProtectionEnabled` with their only-operation sentences, in that
+/// order. Measured in us-east-1 on 2026-12-19, twice per request, on a
+/// PROVISIONED table and a PAY_PER_REQUEST table with no GSI, with a `Create`
+/// with and without `ProvisionedThroughput`: the same sentence on both modes,
+/// ahead of both billing mode rules below. A table `OnDemandThroughput` beside
+/// the `Create` is not one of these members.
+///
+/// # Errors
+///
+/// `ValidationException` with the sentence of the first such member.
+pub(crate) fn refuse_create_beside_table_change(
+    input: &UpdateTableInput,
+) -> Result<(), DynamoDbError> {
+    use extenddb_core::validation::{
+        DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, SSE_MUST_BE_ONLY_OPERATION,
+        TABLE_CLASS_MUST_BE_ONLY_OPERATION,
+    };
+    let creates = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .any(|u| u.create.is_some());
+    if input.billing_mode.is_some() || !creates {
+        return Ok(());
+    }
+    let sentence = if input.provisioned_throughput.is_some() {
+        CREATE_WHILE_UPDATING_IOPS
+    } else if input.sse_specification.is_some() {
+        SSE_MUST_BE_ONLY_OPERATION
+    } else if input.table_class.is_some() {
+        TABLE_CLASS_MUST_BE_ONLY_OPERATION
+    } else if input.deletion_protection_enabled.is_some() {
+        DELETION_PROTECTION_MUST_BE_ONLY_OPERATION
+    } else {
+        return Ok(());
+    };
+    Err(DynamoDbError::ValidationException(sentence.to_owned()))
+}
+
+/// The service's refusal of an index `Create` beside a table
+/// `ProvisionedThroughput`.
+const CREATE_WHILE_UPDATING_IOPS: &str = "One or more parameter values were invalid: \
+     You cannot create or delete index while updating table IOPS";
+
 /// Refuse a `Create` without `ProvisionedThroughput` on a table whose stored
 /// billing mode `stored` is PROVISIONED, when the request carries no `BillingMode`.
 ///
@@ -230,6 +278,65 @@ mod tests {
         assert!(!has_create_without_throughput(&r));
         refuse_create_without_throughput(&r, None).unwrap();
         refuse_create_with_throughput(&r, None).unwrap();
+    }
+
+    #[test]
+    fn a_create_beside_a_table_change_answers_that_change() {
+        use extenddb_core::validation::{
+            DELETION_PROTECTION_MUST_BE_ONLY_OPERATION, SSE_MUST_BE_ONLY_OPERATION,
+            TABLE_CLASS_MUST_BE_ONLY_OPERATION,
+        };
+        let pt = json!({ "ReadCapacityUnits": 1, "WriteCapacityUnits": 1 });
+        let dp = ("DeletionProtectionEnabled", json!(false));
+        let tc = ("TableClass", json!("STANDARD"));
+        let sse = ("SSESpecification", json!({ "Enabled": false }));
+        let tpt = ("ProvisionedThroughput", pt);
+        for (members, want) in [
+            (vec![dp.clone()], DELETION_PROTECTION_MUST_BE_ONLY_OPERATION),
+            (vec![tc.clone()], TABLE_CLASS_MUST_BE_ONLY_OPERATION),
+            (vec![sse.clone()], SSE_MUST_BE_ONLY_OPERATION),
+            (vec![tpt.clone()], CREATE_WHILE_UPDATING_IOPS),
+            (
+                vec![dp.clone(), tc.clone()],
+                TABLE_CLASS_MUST_BE_ONLY_OPERATION,
+            ),
+            (vec![dp.clone(), sse.clone()], SSE_MUST_BE_ONLY_OPERATION),
+            (vec![tc.clone(), sse.clone()], SSE_MUST_BE_ONLY_OPERATION),
+            (vec![dp.clone(), tpt.clone()], CREATE_WHILE_UPDATING_IOPS),
+            (vec![tc.clone(), tpt.clone()], CREATE_WHILE_UPDATING_IOPS),
+            (vec![sse.clone(), tpt.clone()], CREATE_WHILE_UPDATING_IOPS),
+        ] {
+            for throughput in [false, true] {
+                let mut body = json!({
+                    "TableName": "t",
+                    "GlobalSecondaryIndexUpdates": [create("gsin", "h", throughput)],
+                });
+                for (k, v) in &members {
+                    body[*k] = v.clone();
+                }
+                let r: UpdateTableInput = serde_json::from_value(body).unwrap();
+                assert_eq!(
+                    message(refuse_create_beside_table_change(&r)),
+                    want,
+                    "{members:?} {throughput}"
+                );
+            }
+        }
+        // No Create, a Delete only, a table OnDemandThroughput, or BillingMode:
+        // left to the other rules.
+        let mut delete = input(json!([{ "Delete": { "IndexName": "g" } }]), None);
+        delete.deletion_protection_enabled = Some(false);
+        refuse_create_beside_table_change(&delete).unwrap();
+        let mut body = json!({
+            "TableName": "t",
+            "GlobalSecondaryIndexUpdates": [create("gsin", "h", false)],
+        });
+        body["OnDemandThroughput"] =
+            json!({ "MaxReadRequestUnits": 10, "MaxWriteRequestUnits": 10 });
+        refuse_create_beside_table_change(&serde_json::from_value(body).unwrap()).unwrap();
+        let mut billing = input(json!([create("gsin", "h", false)]), Some("PROVISIONED"));
+        billing.deletion_protection_enabled = Some(false);
+        refuse_create_beside_table_change(&billing).unwrap();
     }
 
     #[test]

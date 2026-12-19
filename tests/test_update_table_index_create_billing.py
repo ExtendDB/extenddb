@@ -18,7 +18,9 @@ on a PROVISIONED table (1 and 1) and a PAY_PER_REQUEST table, each keyed on
 
 The ``FIRST`` rows pair the rule with a fault the service answers after it, or
 with members that do not stand in for the missing throughput. The ``BEFORE``
-rows pair it with a fault the service answers first. With two ``Create``
+rows pair it with a fault the service answers first, among them a table
+member beside the ``Create`` (measured on 2026-12-19 on tables with no GSI,
+twice each). With two ``Create``
 elements without throughput, the service names one of them, and not always
 the same one for the same request, so no row pins that case. After each row
 the tables get back exactly the index ``gexist``, so that a row which fails
@@ -101,7 +103,8 @@ def tables(dynamodb_client):
         yield {"prov": prov, "ppr": ppr}
 
 
-# (id, table, GlobalSecondaryIndexUpdates, AttributeDefinitions, message)
+# (id, table, GlobalSecondaryIndexUpdates, AttributeDefinitions, message[,
+# table members beside the update])
 FIRST = [
     ("provisioned", "prov", [create("gsin")], defs("h"), both("gsin")),
     ("on-demand", "ppr", [create("gsin", pt=PT)], defs("h"), neither("gsin")),
@@ -215,6 +218,34 @@ BEFORE = [
     ),
 ]
 
+# A table member beside the Create answers its own sentence first, on both
+# modes and with or without the Create's throughput (measured on 2026-12-19 on
+# tables with no GSI, twice each). (id, table member)
+COMPANIONS = [
+    ("a table ProvisionedThroughput", {"ProvisionedThroughput": PT},
+     f"{INVALID}You cannot create or delete index while updating table IOPS"),
+    ("DeletionProtectionEnabled", {"DeletionProtectionEnabled": False},
+     f"{INVALID}DeletionProtection modification must be the only operation in the request"),
+    ("TableClass", {"TableClass": "STANDARD"},
+     f"{INVALID}TableClass modification must be the only operation in the request"),
+    ("SSESpecification", {"SSESpecification": {"Enabled": False}},
+     f"{INVALID}Server-Side Encryption modification must be the only operation in the request"),
+]
+for _label, _member, _message in COMPANIONS:
+    for _table, _pt in (("prov", None), ("prov", PT), ("ppr", None), ("ppr", PT)):
+        _mode = "provisioned" if _table == "prov" else "on-demand"
+        _with = "with" if _pt else "without"
+        BEFORE.append(
+            (
+                f"{_label}, {_mode}, {_with} throughput",
+                _table,
+                [create("gsin", pt=_pt)],
+                defs("h"),
+                _message,
+                _member,
+            )
+        )
+
 
 def table_name():
     return f"extenddb-test-{uuid.uuid4().hex[:12]}"
@@ -247,25 +278,25 @@ def reset(client, name):
     raise AssertionError(f"{name} did not get back to the index gexist")
 
 
-def update(client, table, updates, definitions):
-    request = {"TableName": table, "GlobalSecondaryIndexUpdates": updates}
+def update(client, table, updates, definitions, members=None):
+    request = {"TableName": table, "GlobalSecondaryIndexUpdates": updates, **(members or {})}
     if definitions is not None:
         request["AttributeDefinitions"] = definitions
     return client.update_table(**request)
 
 
 @pytest.mark.parametrize(
-    "table, updates, definitions, expected",
-    [row[1:] for row in FIRST + BEFORE],
+    "table, updates, definitions, expected, members",
+    [(row[1:] + ({},))[:5] for row in FIRST + BEFORE],
     ids=[row[0] for row in FIRST + BEFORE],
 )
 def test_refused_and_the_table_unchanged(
-    dynamodb_client_no_validation, tables, table, updates, definitions, expected
+    dynamodb_client_no_validation, tables, table, updates, definitions, expected, members
 ):
     client = dynamodb_client_no_validation
     name = tables[table]
     try:
-        assert refused(lambda: update(client, name, updates, definitions)) == expected
+        assert refused(lambda: update(client, name, updates, definitions, members)) == expected
         wait_for_active(client, name)
         described = client.describe_table(TableName=name)["Table"]
         assert [g["IndexName"] for g in described["GlobalSecondaryIndexes"]] == ["gexist"]
