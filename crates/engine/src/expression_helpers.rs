@@ -375,7 +375,7 @@ pub fn parse_projection_expr(
 
 /// Size-check, tokenize, reserved-word check, and parse a
 /// `KeyConditionExpression`, then reject a `#name` or `:value` the request
-/// does not define.
+/// does not define and a document path of more than 32 elements.
 ///
 /// `maps` holds the request's `ExpressionAttributeNames` and
 /// `ExpressionAttributeValues`. The parse reads them to refuse an undefined
@@ -383,22 +383,24 @@ pub fn parse_projection_expr(
 /// condition on one key attribute.
 ///
 /// Errors carry the `KeyConditionExpression` prefix, matching Amazon
-/// `DynamoDB`. The references are checked once the whole expression parses,
-/// in the order they stand in the text, names and values alike (measured
-/// 2026-10-27: `pk = :q AND #n = :v` names `:q`, `#b = :p AND #a > :q` names
-/// `#b`). The check runs before the key schema is consulted, so an undefined
-/// `#n` is reported as such rather than as a key schema mismatch (measured
-/// 2026-10-14).
+/// `DynamoDB`. Once the whole expression parses, the references and the path
+/// lengths are checked in one pass in text order, names and values alike.
+/// Measured 2026-10-27: `pk = :q AND #n = :v` names `:q`, and
+/// `#b = :p AND #a > :q` names `#b`. See
+/// `extenddb_core::expression::parse_key_condition_with_maps` for the
+/// lengths. The check runs before the key schema is consulted, so an
+/// undefined `#n` is reported as such rather than as a key schema mismatch
+/// (measured 2026-10-14).
 ///
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` for over-size, syntax, or
 /// reserved-word errors, for the faults above, and for a fault of the
-/// semantic pass in a key condition over the operator cap or with an IN list
+/// semantic pass in a key condition over the operator cap, with an IN list
 /// of more than [`MAX_IN_OPERANDS`](extenddb_core::expression::MAX_IN_OPERANDS)
-/// operands. A fault in the key condition's
-/// shape is the `Err` inside `Ok`, as [`parse_key_condition_with_maps`]
-/// returns it.
+/// operands, or with a clause that is a `size` call or starts with one. A
+/// fault in the key condition's shape is the `Err` inside `Ok`, as
+/// [`parse_key_condition_with_maps`] returns it.
 pub fn parse_key_condition_expr(
     expr: &str,
     maps: &ExpressionMaps,
@@ -430,9 +432,12 @@ pub fn parse_key_condition_expr(
         // too (not measured on a key condition). An IN list of more than 100
         // operands gets the same pass, which refuses it with its count ahead
         // of the key condition rules (measured 2026-12-15: `pk IN` with 101
-        // operands answers the count, with 100 the operator refusal). When
-        // the condition grammar refuses the text in another way, the key
-        // condition parser reports the error in its own words.
+        // operands answers the count, with 100 the operator refusal). So does
+        // a clause that is a `size` call or starts with one, which the key
+        // condition rules refuse as a nested operation (measured 2026-12-19:
+        // `pk = :a AND size(:n) = :b` with an N `:n` answers the operand type
+        // of `size`). When the condition grammar refuses the text in another
+        // way, the key condition parser reports the error in its own words.
         match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
             Ok(condition) => {
                 let count = validate_operator_count(
@@ -440,7 +445,7 @@ pub fn parse_key_condition_expr(
                     ExpressionKind::KeyCondition,
                     limits.max_expression_operators,
                 );
-                if count.is_err() || holds_long_in_list(&condition) {
+                if count.is_err() || needs_condition_checks(&condition) {
                     validate_condition_semantics(
                         &condition,
                         list_index_out_of_range(&tokens),
@@ -459,16 +464,24 @@ pub fn parse_key_condition_expr(
     .map_err(|e| prefix_expression_error(e, ExpressionKind::KeyCondition))
 }
 
-/// Whether `condition` holds an IN list of more than
-/// [`MAX_IN_OPERANDS`](extenddb_core::expression::MAX_IN_OPERANDS) operands.
-fn holds_long_in_list(condition: &Expr) -> bool {
+/// Whether a key condition under the operator cap gets the semantic pass of a
+/// condition: `condition` holds an IN list of more than
+/// [`MAX_IN_OPERANDS`](extenddb_core::expression::MAX_IN_OPERANDS) operands,
+/// or a clause that is a `size` call or has one as its first operand. A
+/// `size` call in the value position of a clause is left to the key
+/// condition parser (#1887).
+fn needs_condition_checks(condition: &Expr) -> bool {
+    let is_size = |expr: &Expr| matches!(expr, Expr::Function { name, .. } if name == "size");
     match condition {
         Expr::And(left, right) | Expr::Or(left, right) => {
-            holds_long_in_list(left) || holds_long_in_list(right)
+            needs_condition_checks(left) || needs_condition_checks(right)
         }
-        Expr::Not(inner) => holds_long_in_list(inner),
-        Expr::In { list, .. } => list.len() > extenddb_core::expression::MAX_IN_OPERANDS,
-        _ => false,
+        Expr::Not(inner) => needs_condition_checks(inner),
+        Expr::In { operand, list } => {
+            list.len() > extenddb_core::expression::MAX_IN_OPERANDS || is_size(operand)
+        }
+        Expr::Compare { left: first, .. } | Expr::Between { operand: first, .. } => is_size(first),
+        clause => is_size(clause),
     }
 }
 

@@ -35,6 +35,10 @@ COUNT = INVALID + "Invalid number of argument(s) for the {} ComparisonOperator"
 BOTH = INVALID + "Value and AttributeValueList cannot be used together for Attribute: {}"
 ONLY = INVALID + "AttributeValueList can only be used with a ComparisonOperator for Attribute: {}"
 NOT_A_NUMBER = "1 validation error detected: The parameter cannot be converted to a numeric value: {}"
+NEST = (
+    "1 validation error detected: Nesting Levels have exceeded supported limits: "
+    "Attributes in the item have nested levels beyond supported limit"
+)
 
 
 def _s(v):
@@ -201,7 +205,10 @@ OWN_TEXT = pytest.mark.xfail(
 # entry: the service answered the enum text of the operator or the number,
 # from one request to the next (2026-12-18, eight sends each). ExtendDB words
 # the operator's refusal in its own way (#1077) and answers the number, as
-# ExtendDB 1.2.0 did.
+# ExtendDB 1.2.0 did. Beside a value of 33 levels in a later entry, alone or
+# ahead of such a number, the service answered the enum text or the nesting
+# text (2026-12-18, eight sends each), and ExtendDB answers the nesting text.
+# These rows run on ExtendDB only.
 EITHER_ENTRY = pytest.mark.skipif(_is_real_dynamodb(), reason="the service names either entry")
 GT_SS = _c("GT", [SS_A])
 EQ_X = _c("EQ", [_s("x")])
@@ -224,6 +231,8 @@ TWO_ENTRIES = [
     ("a-unknown-operator-b-number", None, {"a": _c("FOO", [_s("x")]), "b": {"Value": _n("bob")}}, NOT_A_NUMBER.format("bob"), EITHER_ENTRY),
     ("a-unknown-operator-z-number", None, {"a": _c("FOO", [_s("x")]), "z": {"Value": _n("bob")}}, NOT_A_NUMBER.format("bob"), EITHER_ENTRY),
     ("a-lower-case-operator-b-number", None, {"a": _c("eq", [_s("x")]), "b": {"Value": _n("bob")}}, NOT_A_NUMBER.format("bob"), EITHER_ENTRY),
+    ("a-unknown-operator-b-deep-then-number", None, {"a": _c("FOO", [_s("x")]), "b": _c("IN", [M33, _n("bob")])}, NEST, EITHER_ENTRY),
+    ("a-unknown-operator-b-deep", None, {"a": _c("FOO", [_s("x")]), "b": {"Value": M33}}, NEST, EITHER_ENTRY),
     ("1881-row-5", "AND", {"x0": _c("LT", [{"BOOL": True}]), "x1": _c("LT", [{"BOOL": True}])}, TYPE.format("LT", "BOOL"), ()),
     ("and-invalid-first", "AND", {"a": GT_SS, "z": EQ_X}, TYPE.format("GT", "SS"), ()),
     ("and-invalid-second", "AND", {"a": EQ_X, "z": GT_SS}, TYPE.format("GT", "SS"), ()),
