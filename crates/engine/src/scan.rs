@@ -72,7 +72,7 @@ pub async fn handle_scan(
             },
         ],
     )?;
-    let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: ScanInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // Limit and the Segment range checks come first, then the Filter and
     // Projection expressions and the Segment pairing checks, all before the

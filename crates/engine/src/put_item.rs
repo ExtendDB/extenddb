@@ -88,7 +88,7 @@ pub(crate) async fn handle_put_item_with(
     // (`contains invalid key`, `contains invalid value`): a too-long
     // ExpressionAttributeNames or ExpressionAttributeValues key is a
     // ValidationException, as on every other handler (measured 2026-10-25).
-    let input: PutItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: PutItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // An attribute name over the size limit is input validation: the service
     // reports it ahead of the table lookup, so a request naming a missing

@@ -33,6 +33,7 @@ use extenddb_core::expression::{
 };
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
+    read_request,
 };
 use extenddb_core::validation::number::{NOT_A_NUMBER, NUMBER_SET_DUPLICATES, has_equal_numbers};
 use serde::de::DeserializeOwned;
@@ -180,7 +181,9 @@ fn shape_fault_ahead_of(
 /// member `T` must have), and each `ExpressionAttributeValues` entry on its
 /// own. The answer is the first shape fault in the map's iteration order (see
 /// [`first_fault`]). Inside one member or entry, the deserializer stops at the
-/// first fault.
+/// first fault. The members are read in one [`read_request`], as the handler
+/// reads the body (measured 2026-12-16: `Limit` 0 beside `:a` `{"B": "Y=Q="}`
+/// and `:b` `{"B": "AA"}` answers the length text of `AA`).
 ///
 /// These are not shape faults here:
 ///
@@ -218,6 +221,11 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
     body: &Value,
     check: DynamoDbError,
 ) -> DynamoDbError {
+    read_request(|| first_shape_fault::<T>(body)).unwrap_or(check)
+}
+
+/// The first shape fault of `body`; see [`shape_fault_first`].
+fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError> {
     let read = |name: &str, value: Value| {
         let mut one: Map<String, Value> = body
             .get("TableName")
@@ -260,7 +268,6 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
             }
             _ => read(name, value.clone()),
         })
-        .unwrap_or(check)
 }
 
 /// The strings the service reads as a boolean, in any ASCII case: the first
