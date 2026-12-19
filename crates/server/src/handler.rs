@@ -24,8 +24,8 @@ use crate::response::{
     error_response, record_error_metrics, record_refused_request, success_response,
 };
 use crate::throttle_helpers::{
-    classify_data_operation, extract_partition_value, table_description_to_throughput,
-    throttle_error, update_throttle_buckets,
+    classify_data_operation, extract_partition_value, record_partial_batch_throttle,
+    table_description_to_throughput, throttle_error, update_throttle_buckets,
 };
 
 /// Main Virtual `DynamoDB` request handler.
@@ -442,13 +442,26 @@ pub(crate) async fn handle_request(
     let bare_nesting = expected_nesting_is_bare(older, &input);
 
     // --- Dispatch segment ---
+    // The throttle events of a batch whose every entry a backend throttled:
+    // the engine answers that one with the error alone and keeps its events
+    // here.
+    let mut batch_throttle_events = std::collections::BTreeMap::new();
     let dispatch_start = std::time::Instant::now();
     // An index read with key info older than the table runs once more (see
     // `index_read_rerun`).
     let rerun_input = crate::index_read_rerun::input(&operation, &input);
     let mut dispatch_result = match checked_search {
         Some(checked) => extenddb_engine::handle_checked_search_vectors(checked, &ctx).await,
-        None => extenddb_engine::dispatch(&operation, input, &ctx, &state.server_addr).await,
+        None => {
+            extenddb_engine::dispatch_with_throttle_events(
+                &operation,
+                input,
+                &ctx,
+                &state.server_addr,
+                &mut batch_throttle_events,
+            )
+            .await
+        }
     };
     if let Some(input) = rerun_input
         && crate::index_read_rerun::wanted(&dispatch_result, &ctx, table_name.as_deref())
@@ -513,6 +526,14 @@ pub(crate) async fn handle_request(
                 table_name.as_deref(),
                 &result.body,
             );
+            // A batch a backend served partially is a throttle the server's own
+            // bucket never saw; count it so the metrics do not read as zero.
+            record_partial_batch_throttle(
+                &state.metrics,
+                &ctx.account_id,
+                &operation,
+                &result.metrics.throttled_tables,
+            );
 
             let m = &result.metrics;
             if let Some(ref tn) = metric_table {
@@ -570,13 +591,36 @@ pub(crate) async fn handle_request(
             success_response(&result.body, &request_id)
         }
         Err(e) => {
+            // A batch whose every entry was throttled counts in
+            // `ThrottledRequests` under its table when it names one table,
+            // and under the operation alone when it names more (measured
+            // 2026-12-05 on BatchGetItem in every minute that had one).
+            let throttled_table = match (e.is_throttle(), batch_throttle_events.len()) {
+                (true, 1) => batch_throttle_events.keys().next().map(String::as_str),
+                _ => metric_table.as_deref(),
+            };
             record_error_metrics(
                 &state.metrics,
                 &e,
                 &ctx.account_id,
-                metric_table.as_deref(),
+                throttled_table,
                 &operation,
             );
+            // A throttle error from a batch is the engine's answer to a batch
+            // whose every entry a backend throttled: its entries are throttle
+            // events, as on a 200. A throttle that the backend reports on a
+            // table lookup also comes out as the batch's throttle error. Every
+            // table is looked up before the first read or write, so that
+            // batch records no throttle events and its `ThrottledRequests`
+            // point names no table. The service has no such failure.
+            if e.is_throttle() {
+                record_partial_batch_throttle(
+                    &state.metrics,
+                    &ctx.account_id,
+                    &operation,
+                    &batch_throttle_events,
+                );
+            }
             extenddb_core::types::in_answer_order(&operation, || error_response(&e, &request_id))
         }
     };

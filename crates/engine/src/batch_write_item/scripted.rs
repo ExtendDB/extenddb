@@ -249,6 +249,7 @@ pub(super) async fn run_body(
         &tables,
         lookups,
         &HashMap::new(),
+        &mut std::collections::BTreeMap::new(),
     )
     .await
 }

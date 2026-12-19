@@ -1678,6 +1678,8 @@ mod overrides;
 pub mod reconciler;
 mod restore;
 mod runtime;
+#[cfg(test)]
+mod service_error_tests;
 pub mod store_identity;
 pub mod store_maintenance;
 pub mod sync;
