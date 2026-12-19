@@ -508,10 +508,7 @@ pub(crate) fn reread_fault<'a>(values: impl IntoIterator<Item = &'a Value>) -> O
 /// payload and a null member of a `BS` or an `L` are not: the length text of
 /// `YQ` comes first.
 pub(crate) fn padding_refusal<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
-    values
-        .into_iter()
-        .find_map(|value| check_types(value, decode_padded_base64).err())
-        .filter(|text| is_base64_refusal(text))
+    reread_fault(values).filter(|text| is_base64_refusal(text))
 }
 
 #[cfg(test)]
