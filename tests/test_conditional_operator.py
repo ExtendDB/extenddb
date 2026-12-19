@@ -79,21 +79,29 @@ WRITE_COUNT_ROWS = [
     ("and-one-list-without-operator", "AND", {"a": {"AttributeValueList": [{"S": "x"}]}}, WRITE_PREFIX + TWO_OR_MORE_MSG),
     ("xor-none", "XOR", None, WRITE_PREFIX + WITHOUT_FILTER_MSG),
     ("and-none", "AND", None, WRITE_PREFIX + WITHOUT_FILTER_MSG),
+    ("xor-empty", "XOR", {}, WRITE_PREFIX + WITHOUT_FILTER_MSG),
+    ("and-empty", "AND", {}, WRITE_PREFIX + WITHOUT_FILTER_MSG),
     ("xor-two", "XOR", {"a": _cond(), "b": _cond("y")}, XOR_ENUM),
 ]
 
 # Bodies botocore does not send, each to a table name that no table carries.
-# A number where a string goes is a SerializationException, also in an
-# `AttributeUpdates` written ahead of a ConditionalOperator outside the value
-# set. ExtendDB's text for it differs (#1836), so those rows check the code
-# alone. `"Expected": null` counts as no entry. Measured in us-east-1 on
-# 2026-12-19, each request twice. (id, operation, members, code, message)
+# A number where a string goes is a SerializationException. ExtendDB's text
+# for it differs (#1836), so those rows check the code alone.
+# `"Expected": null` counts as no entry. Measured in us-east-1 on 2026-12-19,
+# each request twice. (id, operation, members, code, message)
 NUMBER_OPERATOR = {"ConditionalOperator": 1, "Expected": {"a": _cond()}}
 XOR_NULL = {"ConditionalOperator": "XOR", "Expected": None}
 RAW_WRITE_ROWS = [
     ("put-number-operator", "PutItem", NUMBER_OPERATOR, "SerializationException", None),
     ("update-number-operator", "UpdateItem", NUMBER_OPERATOR, "SerializationException", None),
     ("delete-number-operator", "DeleteItem", NUMBER_OPERATOR, "SerializationException", None),
+    # DynamoDB answers a number `Action` beside XOR with the
+    # SerializationException in each member order measured: `AttributeUpdates`
+    # ahead of `ConditionalOperator` and `Expected`, after both, or between
+    # them. ExtendDB gives that answer only when `AttributeUpdates` comes
+    # ahead of `ConditionalOperator`, as in this row. With
+    # `ConditionalOperator` ahead of `AttributeUpdates`, ExtendDB answers the
+    # count refusal (#2576).
     (
         "update-number-action-ahead-of-xor",
         "UpdateItem",

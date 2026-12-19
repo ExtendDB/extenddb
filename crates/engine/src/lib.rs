@@ -355,13 +355,17 @@ pub(crate) fn deserialize_error(e: serde_json::Error) -> DynamoDbError {
 }
 
 /// Read a `PutItem`, `UpdateItem` or `DeleteItem` body into its input type.
-/// The service checks the number of `Expected` entries ahead of the value set
-/// of `ConditionalOperator`. So when the read stops at a `ConditionalOperator`
-/// string outside `[AND, OR]` and `Expected` is absent, null, or holds one
-/// entry or none, the answer is the refusal of
-/// [`extenddb_core::validation::validate_conditional_operator_usage`] with
-/// the single-item write prefix (measured in us-east-1 on 2026-12-19). Any
-/// other error of the read goes to [`deserialize_error`].
+/// In a body that holds its `TableName` and its `Item` or `Key`, the service
+/// checks the number of `Expected` entries ahead of the value set of
+/// `ConditionalOperator`. So when the read stops at a `ConditionalOperator`
+/// string outside `[AND, OR]`, the number of entries decides the answer. An
+/// `Expected` that is absent, null, or holds one entry or none gets the
+/// refusal of [`extenddb_core::validation::validate_conditional_operator_usage`]
+/// with the single-item write prefix (measured in us-east-1 on 2026-12-19).
+/// When `TableName`, `Item` or `Key` is absent or null, the service lists that
+/// member beside the value set fault in one message. This read does not give
+/// that message (#2576). Any other error of the read goes to
+/// [`deserialize_error`].
 pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
 ) -> Result<T, DynamoDbError> {
