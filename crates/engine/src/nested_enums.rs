@@ -18,7 +18,9 @@
 //! body (#1106). It takes any JSON value for some members of the model, and
 //! it does not read others. With a value replaced, a member of the wrong JSON
 //! type would then no longer stop the read, so [`EnumFaults`] refuses it as
-//! the service does.
+//! the service does. The typed read also stops at a missing member or an
+//! enum value outside its set, where the service reads on and refuses a
+//! member of the wrong JSON type after it (measured 2026-12-19).
 
 use serde_json::Value;
 
@@ -60,36 +62,74 @@ enum Shape {
     Structure(&'static [(&'static str, Shape)]),
     /// A JSON array of objects.
     List(&'static [(&'static str, Shape)]),
-    /// A JSON string.
+    /// A JSON string that holds one of a set of values.
     Enum,
+    /// A JSON string.
+    Text,
+    /// A JSON array of strings.
+    Texts,
+    /// A JSON number.
+    Number,
+    /// A JSON boolean, or a string the service reads as one (see
+    /// [`crate::query_key_values::boolean_text`]).
+    Flag,
 }
 
-use Shape::{Enum, List, Structure};
+use Shape::{Enum, Flag, List, Number, Structure, Text, Texts};
 
-/// A structure with no member that [`wrong_type`] checks.
-const STRUCTURE: Shape = Structure(&[]);
+/// A structure whose one member is an index name.
+const NAMED: Shape = Structure(&[("IndexName", Text)]);
 
-const KEY_SCHEMA: Shape = List(&[("KeyType", Enum)]);
+/// A structure whose one member is a region name.
+const REGION: Shape = Structure(&[("RegionName", Text)]);
 
-const PROJECTION: Shape = Structure(&[("ProjectionType", Enum)]);
+const PROVISIONED: Shape = Structure(&[
+    ("ReadCapacityUnits", Number),
+    ("WriteCapacityUnits", Number),
+]);
+
+const ON_DEMAND: Shape = Structure(&[
+    ("MaxReadRequestUnits", Number),
+    ("MaxWriteRequestUnits", Number),
+]);
+
+const WARM: Shape = Structure(&[
+    ("ReadUnitsPerSecond", Number),
+    ("WriteUnitsPerSecond", Number),
+]);
+
+/// The throughput overrides of a replica and of its indexes.
+const ON_DEMAND_OVERRIDE: Shape = Structure(&[("MaxReadRequestUnits", Number)]);
+
+const PROVISIONED_OVERRIDE: Shape = Structure(&[("ReadCapacityUnits", Number)]);
+
+const KEY_SCHEMA: Shape = List(&[("AttributeName", Text), ("KeyType", Enum)]);
+
+const PROJECTION: Shape = Structure(&[("NonKeyAttributes", Texts), ("ProjectionType", Enum)]);
 
 /// A `GlobalSecondaryIndexes` element, or the `Create` action of a
 /// `GlobalSecondaryIndexUpdates` element.
 const INDEX: &[(&str, Shape)] = &[
+    ("IndexName", Text),
     ("KeySchema", KEY_SCHEMA),
-    ("OnDemandThroughput", STRUCTURE),
+    ("OnDemandThroughput", ON_DEMAND),
     ("Projection", PROJECTION),
-    ("ProvisionedThroughput", STRUCTURE),
-    ("WarmThroughput", STRUCTURE),
+    ("ProvisionedThroughput", PROVISIONED),
+    ("WarmThroughput", WARM),
 ];
 
 /// A `VectorIndexes` element, or the `Create` action of a
 /// `VectorIndexUpdates` element.
 const VECTOR_INDEX: &[(&str, Shape)] = &[
+    ("Dimensions", Number),
     ("DistanceFunction", Enum),
+    ("IndexName", Text),
     ("Projection", PROJECTION),
-    ("SearchSchema", List(&[("SearchSchemaElementType", Enum)])),
-    ("VectorAttribute", STRUCTURE),
+    (
+        "SearchSchema",
+        List(&[("AttributeName", Text), ("SearchSchemaElementType", Enum)]),
+    ),
+    ("VectorAttribute", Structure(&[("AttributeName", Text)])),
 ];
 
 /// The `Create` or `Update` action of a `ReplicaUpdates` element.
@@ -97,81 +137,107 @@ const REPLICA: Shape = Structure(&[
     (
         "GlobalSecondaryIndexes",
         List(&[
-            ("OnDemandThroughputOverride", STRUCTURE),
-            ("ProvisionedThroughputOverride", STRUCTURE),
+            ("IndexName", Text),
+            ("OnDemandThroughputOverride", ON_DEMAND_OVERRIDE),
+            ("ProvisionedThroughputOverride", PROVISIONED_OVERRIDE),
         ]),
     ),
-    ("OnDemandThroughputOverride", STRUCTURE),
-    ("ProvisionedThroughputOverride", STRUCTURE),
+    ("KMSMasterKeyId", Text),
+    ("OnDemandThroughputOverride", ON_DEMAND_OVERRIDE),
+    ("ProvisionedThroughputOverride", PROVISIONED_OVERRIDE),
+    ("RegionName", Text),
     ("TableClassOverride", Enum),
 ]);
 
 /// The members that a `CreateTable` body and an `UpdateTable` body both
-/// have in the public model and that hold a structure, a list of structures
-/// or an enum. `TableThroughputMode` is not in the public model, but the
-/// service reads it as an enum in both bodies (measured 2026-12-07). The
-/// typed read takes `SSESpecification` as any JSON value.
+/// have in the public model. `TableThroughputMode` is not in the public
+/// model, but the service reads it as an enum in both bodies (measured
+/// 2026-12-07). The typed read takes `SSESpecification` as any JSON value.
 const TABLE: &[(&str, Shape)] = &[
-    ("AttributeDefinitions", List(&[("AttributeType", Enum)])),
+    (
+        "AttributeDefinitions",
+        List(&[("AttributeName", Text), ("AttributeType", Enum)]),
+    ),
     ("BillingMode", Enum),
+    ("DeletionProtectionEnabled", Flag),
     ("GlobalTableSettingsReplicationMode", Enum),
-    ("OnDemandThroughput", STRUCTURE),
-    ("ProvisionedThroughput", STRUCTURE),
-    ("SSESpecification", Structure(&[("SSEType", Enum)])),
+    ("OnDemandThroughput", ON_DEMAND),
+    ("ProvisionedThroughput", PROVISIONED),
+    (
+        "SSESpecification",
+        Structure(&[
+            ("Enabled", Flag),
+            ("KMSMasterKeyId", Text),
+            ("SSEType", Enum),
+        ]),
+    ),
     (
         "StreamSpecification",
-        Structure(&[("StreamViewType", Enum)]),
+        Structure(&[("StreamEnabled", Flag), ("StreamViewType", Enum)]),
     ),
     ("TableClass", Enum),
+    ("TableName", Text),
     ("TableThroughputMode", Enum),
-    ("WarmThroughput", STRUCTURE),
+    ("WarmThroughput", WARM),
 ];
 
 /// The other members of a `CreateTable` body.
 const CREATE_TABLE: &[(&str, Shape)] = &[
     ("GlobalSecondaryIndexes", List(INDEX)),
+    ("GlobalTableSourceArn", Text),
     ("KeySchema", KEY_SCHEMA),
     (
         "LocalSecondaryIndexes",
-        List(&[("KeySchema", KEY_SCHEMA), ("Projection", PROJECTION)]),
+        List(&[
+            ("IndexName", Text),
+            ("KeySchema", KEY_SCHEMA),
+            ("Projection", PROJECTION),
+        ]),
     ),
-    ("Tags", List(&[])),
+    ("ResourcePolicy", Text),
+    ("Tags", List(&[("Key", Text), ("Value", Text)])),
     ("VectorIndexes", List(VECTOR_INDEX)),
 ];
 
 /// The other members of an `UpdateTable` body.
 const UPDATE_TABLE: &[(&str, Shape)] = &[
+    ("DisassociationProtectionEnabled", Flag),
     (
         "GlobalSecondaryIndexUpdates",
         List(&[
             ("Create", Structure(INDEX)),
-            ("Delete", STRUCTURE),
+            ("Delete", NAMED),
             (
                 "Update",
                 Structure(&[
-                    ("OnDemandThroughput", STRUCTURE),
-                    ("ProvisionedThroughput", STRUCTURE),
-                    ("WarmThroughput", STRUCTURE),
+                    ("IndexName", Text),
+                    ("OnDemandThroughput", ON_DEMAND),
+                    ("ProvisionedThroughput", PROVISIONED),
+                    ("WarmThroughput", WARM),
                 ]),
             ),
         ]),
     ),
     (
         "GlobalTableWitnessUpdates",
-        List(&[("Create", STRUCTURE), ("Delete", STRUCTURE)]),
+        List(&[("Create", REGION), ("Delete", REGION)]),
     ),
     ("MultiRegionConsistency", Enum),
     (
         "ReplicaUpdates",
         List(&[
             ("Create", REPLICA),
-            ("Delete", STRUCTURE),
+            ("Delete", REGION),
+            (
+                "Disassociate",
+                Structure(&[("DisassociationMode", Enum), ("RegionName", Text)]),
+            ),
             ("Update", REPLICA),
         ]),
     ),
     (
         "VectorIndexUpdates",
-        List(&[("Create", Structure(VECTOR_INDEX)), ("Delete", STRUCTURE)]),
+        List(&[("Create", Structure(VECTOR_INDEX)), ("Delete", NAMED)]),
     ),
 ];
 
@@ -200,8 +266,9 @@ impl EnumFaults {
     /// The record, or, when it replaced a value or the body holds a
     /// [`table_class_fault`], the `SerializationException` of a member of the
     /// wrong JSON type (see [`wrong_type`]), which the service answers first
-    /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18). `members`
-    /// are the members of the body that [`TABLE`] does not hold.
+    /// (measured beside a `TableClass` of `BOGUS` on 2026-12-18 and
+    /// 2026-12-19). `members` are the members of the body that [`TABLE`] does
+    /// not hold.
     fn member_types(self, body: &Value, members: &[(&str, Shape)]) -> Result<Self, DynamoDbError> {
         if self.0.is_empty() && table_class_fault(body).is_none() {
             return Ok(self);
@@ -288,22 +355,27 @@ impl EnumFaults {
 
 /// The `SerializationException` for the first member, at any depth, that the
 /// service refuses while it reads the body: a member of the model written
-/// with a JSON type other than its own. That is a structure that is not a
-/// JSON object, a list of structures that is not a JSON array of objects, or
-/// an enum that is not a JSON string. `model` holds the members of the
-/// structure that `value` is (see [`Shape`]). A null member is absent. A
-/// member of another kind, such as a string, a number or a boolean, has no
-/// entry in the tables, so its JSON type is not checked here. The service
-/// gives no message for a JSON array in place of a structure, `Unexpected
-/// field type` for a string in place of a list or a structure, and `Start of
-/// structure or map found where not expected` for an object in place of an
-/// enum (measured 2026-11-17, 2026-11-18, 2026-12-02 and 2026-12-07). The
-/// text here names the member.
+/// with a JSON type other than its own (see [`Shape`]). `model` holds the
+/// members of the structure that `value` is. A null member is absent. The
+/// service gives no message for a JSON array in place of a structure,
+/// `Unexpected field type` for a string in place of a list or a structure,
+/// `Start of structure or map found where not expected` for an object in
+/// place of an enum or a boolean, `STRING_VALUE cannot be converted to Long`
+/// for a string in place of a number, and `Unexpected token received from
+/// parser` for a string in place of a boolean that it does not read as one
+/// (measured 2026-11-17, 2026-11-18, 2026-12-02, 2026-12-07, 2026-12-14 and
+/// 2026-12-19). For such a string the text here is the service's. Otherwise
+/// it names the member.
 fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError> {
     value.as_object()?.iter().find_map(|(name, member)| {
         let (_, shape) = model.iter().copied().flatten().find(|(n, _)| n == name)?;
         match (shape, member) {
-            (_, Value::Null) | (&Enum, Value::String(_)) => None,
+            (_, Value::Null)
+            | (&Enum | &Text, Value::String(_))
+            | (&Number, Value::Number(_))
+            | (&Flag, Value::Bool(_)) => None,
+            (&Flag, Value::String(text)) => crate::query_key_values::boolean_text(text).err(),
+            (&Texts, Value::Array(list)) if list.iter().all(Value::is_string) => None,
             (&Structure(inner), Value::Object(_)) => wrong_type(member, &[inner]),
             (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
                 .iter()

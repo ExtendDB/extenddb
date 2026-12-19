@@ -264,12 +264,17 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
 }
 
 /// The boolean the service reads `text` as (see [`BOOLEAN_TEXTS`]), or
-/// `None` for a string it refuses.
-pub(crate) fn boolean_text(text: &str) -> Option<bool> {
+/// its refusal of a string it does not read as one.
+pub(crate) fn boolean_text(text: &str) -> Result<bool, DynamoDbError> {
     let at = BOOLEAN_TEXTS
         .iter()
-        .position(|word| word.eq_ignore_ascii_case(text))?;
-    Some(at < 5)
+        .position(|word| word.eq_ignore_ascii_case(text))
+        .ok_or_else(|| {
+            DynamoDbError::SerializationException(
+                "Unexpected token received from parser".to_owned(),
+            )
+        })?;
+    Ok(at < 5)
 }
 
 /// The strings the service reads as a boolean, in any ASCII case: the first

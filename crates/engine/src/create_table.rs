@@ -32,7 +32,7 @@ fn input_error(e: serde_json::Error) -> DynamoDbError {
 /// out: the service reads it as a missing member, not as the wrong type, and
 /// a missing member, an enum value outside its set and a number out of range
 /// are reported after the checks that follow.
-pub(crate) fn is_type_fault(msg: &str) -> bool {
+fn is_type_fault(msg: &str) -> bool {
     msg.contains("invalid type: ") && !msg.contains("invalid type: null")
 }
 
@@ -229,12 +229,7 @@ fn read_sse_enabled(spec: Option<&mut Value>) -> Result<(), DynamoDbError> {
         return Ok(());
     };
     if let Some(text) = enabled.as_str() {
-        let read = crate::query_key_values::boolean_text(text).ok_or_else(|| {
-            DynamoDbError::SerializationException(
-                "Unexpected token received from parser".to_owned(),
-            )
-        })?;
-        *enabled = Value::Bool(read);
+        *enabled = Value::Bool(crate::query_key_values::boolean_text(text)?);
     }
     Ok(())
 }
