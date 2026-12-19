@@ -430,13 +430,18 @@ pub fn parse_key_condition_expr(
         // operands gets the same pass, which refuses it with its count ahead
         // of the key condition rules (measured 2026-12-15: `pk IN` with 101
         // operands answers the count, with 100 the operator refusal). So does
-        // a clause that is a `size` call or starts with one, which the key
-        // condition rules refuse as a nested operation, or as an invalid
-        // operator when an OR comes before it or a NOT stands before it
-        // (measured 2026-12-19: `pk = :a AND size(:n) = :b` with an N `:n`
-        // answers the operand type of `size`). When the condition grammar
-        // refuses the text in another way, the key condition parser reports
-        // the error in its own words.
+        // a clause that is a `size` call or starts with one (measured
+        // 2026-12-19: `pk = :a AND size(:n) = :b` with an N `:n` answers the
+        // operand type of `size`). When the condition checks find no fault,
+        // DynamoDB refuses such a clause as a nested operation, or as an
+        // invalid operator when the key condition holds an OR or a NOT, or an
+        // `attribute_exists` or `attribute_not_exists` call before the clause
+        // (measured 2026-12-19). The key condition parser still gives the
+        // nested operation text for a size clause before an OR or inside
+        // parentheses with one (#2583), and `expected ')'` for a parenthesised
+        // OR before it (#2584). When the condition grammar refuses the text
+        // in another way, the key condition parser reports the error in its
+        // own words.
         match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
             Ok(condition) => {
                 let count = validate_operator_count(
