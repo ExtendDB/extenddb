@@ -479,8 +479,10 @@ VE = "ValidationException"
 # goes, and for a number at the second element of a list (measured
 # 2026-12-19). It reads an empty array in place of a write request as a
 # request with no members, and answers the table count clause. It answers a
-# SerializationException for an array that holds a value there, and for an
-# empty array in place of a key or an attribute value (measured 2026-12-19).
+# SerializationException for an array that holds a value there, for an empty
+# array in place of a key or an attribute value, and for a value of another
+# type at each other member that the rows from write_table_phrase on hold
+# (measured 2026-12-19).
 # The table names are random, so the order of the two values by name changes
 # from run to run.
 @pytest.mark.parametrize(
@@ -561,6 +563,56 @@ VE = "ValidationException"
         pytest.param("BatchWriteItem", 26, {5: [[{}]]}, SE, id="write_map_array_request"),
         pytest.param("BatchGetItem", 101, {5: {"Keys": [[]]}}, SE, id="get_array_key"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({"L": [[]]})}, SE, id="write_l_array"),
+        pytest.param("BatchWriteItem", 26, {5: "may not be empty"}, SE, id="write_table_phrase"),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: [{"DeleteRequest": {"Key": {"pk": {"S": 1}}}}]},
+            SE,
+            id="write_delete_key_s_number",
+        ),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"N": 1})}, SE, id="write_n_number"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"B": 1})}, SE, id="write_b_number"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"SS": ["a", 1]})}, SE, id="write_ss_second"),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"NS": ["1", 1]})}, SE, id="write_ns_second"),
+        pytest.param(
+            "BatchWriteItem", 26, {5: _put_x({"BS": ["YQ==", 1]})}, SE, id="write_bs_second"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: _put_x({"M": {"a": {"S": 1}}})}, SE, id="write_m_s_number"
+        ),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: _put_x({"L": [{"S": "a"}, {"S": 1}]})},
+            SE,
+            id="write_l_second_s_number",
+        ),
+        pytest.param("BatchWriteItem", 26, {5: _put_x({"NULL": 1})}, SE, id="write_null_number"),
+        pytest.param(
+            "BatchGetItem", 101, {5: {"Keys": [{"pk": {"S": 1}}]}}, SE, id="get_key_s_number"
+        ),
+        pytest.param(
+            "BatchGetItem",
+            101,
+            {5: {"Keys": [{"pk": {"S": "k0"}}], "ProjectionExpression": 1}},
+            SE,
+            id="get_projection_number",
+        ),
+        pytest.param(
+            "BatchGetItem",
+            101,
+            {5: {"Keys": [{"pk": {"S": "k0"}}], "ExpressionAttributeNames": {"#a": 1}}},
+            SE,
+            id="get_names_value_number",
+        ),
+        pytest.param(
+            "BatchGetItem",
+            101,
+            {5: {"Keys": [{"pk": {"S": "k0"}}], "AttributesToGet": ["a", 1]}},
+            SE,
+            id="get_attributes_second",
+        ),
     ],
 )
 def test_batch_type_fault_over_the_table_count(raw_client, operation, tables, odd, code):

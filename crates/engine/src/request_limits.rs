@@ -1027,6 +1027,13 @@ mod tests {
         // Rows 49 and 50 hold two values of another type in two tables and in
         // one list. The service names the one written first there too
         // (measured 2026-12-19).
+        // Row 51 holds a phrase of a `ValidationException` text as a table
+        // value. Rows 52 to 67 put a value of another type at
+        // each member the walk reads that no earlier row reaches: the
+        // `DeleteRequest` key, `N`, `B`, each set, `M`, `L`, `NULL`, the
+        // `Return` members, a key of a `BatchGetItem`, `ProjectionExpression`,
+        // `ExpressionAttributeNames` and `AttributesToGet`. Rows 49 to 67 have
+        // the service's error type (measured 2026-12-19).
         let many = names(101);
         const AHEAD: usize = usize::MAX;
         // `n` tables of one item each, with the value of `odd` at its indexes.
@@ -1068,8 +1075,14 @@ mod tests {
         };
         // A write list of one put whose attribute `x` is `v`.
         let put_x = |v: Value| json!([{"PutRequest": {"Item": {"pk": {"S": "a"}, "x": v}}}]);
+        // A get of one key with its member `m` set to `v`.
+        let get = |m: &str, v: Value| {
+            let mut entry = json!({"Keys": [{"pk": {"S": "a"}}]});
+            entry[m] = v;
+            entry
+        };
         // A get of one key with the `ConsistentRead` string `v`.
-        let read = |v: &str| json!({"Keys": [{"pk": {"S": "a"}}], "ConsistentRead": v});
+        let read = |v: &str| get("ConsistentRead", json!(v));
         // Faults that a typed parse stops at, and a value of another type.
         let null_keys = || json!({"Keys": null});
         let null_s = || put_x(json!({"S": null}));
@@ -1186,6 +1199,53 @@ mod tests {
                 26,
                 vec![(5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}, "x": {"S": 1}}}}, 1]))],
                 "Start of structure or map found where not expected: invalid type: integer `1`, expected a string".to_owned(),
+            ),
+            (bw, 26, vec![(5, json!("may not be empty"))], ser()),
+            (
+                bw,
+                26,
+                vec![(5, json!([{"DeleteRequest": {"Key": {"pk": {"S": 1}}}}]))],
+                ser(),
+            ),
+            (bw, 26, vec![(5, put_x(json!({"N": 1})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"B": 1})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"SS": ["a", 1]})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"NS": ["1", 1]})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"BS": ["YQ==", 1]})))], ser()),
+            (bw, 26, vec![(5, put_x(json!({"M": {"a": {"S": 1}}})))], ser()),
+            (
+                bw,
+                26,
+                vec![(5, put_x(json!({"L": [{"S": "a"}, {"S": 1}]})))],
+                ser(),
+            ),
+            (bw, 26, vec![(5, put_x(json!({"NULL": 1})))], ser()),
+            (
+                bw,
+                26,
+                vec![(AHEAD, json!({"ReturnConsumedCapacity": 1}))],
+                ser(),
+            ),
+            (
+                bw,
+                26,
+                vec![(AHEAD, json!({"ReturnItemCollectionMetrics": 1}))],
+                ser(),
+            ),
+            (bg, 101, vec![(5, json!({"Keys": [{"pk": {"S": 1}}]}))], ser()),
+            (bg, 101, vec![(5, get("ProjectionExpression", json!(1)))], ser()),
+            (
+                bg,
+                101,
+                vec![(5, get("ExpressionAttributeNames", json!({"#a": 1})))],
+                ser(),
+            ),
+            (bg, 101, vec![(5, get("AttributesToGet", json!(["a", 1])))], ser()),
+            (
+                bg,
+                101,
+                vec![(AHEAD, json!({"ReturnConsumedCapacity": 1}))],
+                ser(),
             ),
         ];
         let failed: Vec<String> = cases
