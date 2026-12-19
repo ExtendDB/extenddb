@@ -17,8 +17,9 @@ Measured model:
     IN operands; more than 50 disjuncts; overlapping disjuncts; a path into a
     key attribute; a NextToken that does not decode; a DELETE RETURNING
     clause other than ALL OLD *; a BatchExecuteStatement read without the
-    full primary key; SELECT COUNT(*); and in ExecuteTransaction the EXISTS
-    form and an EXISTS on an index, on a table that exists.
+    full primary key, or with an ORDER BY and no WHERE; SELECT COUNT(*); and
+    in ExecuteTransaction the EXISTS form and an EXISTS on an index, on a table
+    that exists.
   - After it: a parameter the statement does not use, ORDER BY on another
     attribute, a key value of the wrong type, an INSERT without the key, a
     key value over the size limit, SET of a key attribute, a missing index, a
@@ -237,6 +238,15 @@ class TestPartiqlAuthorizationOrder(PartiqlAuthzCase):
                        "Message": "Unexpected path component at 1:8:5"}},
             {"Error": {"Code": "ValidationError",
                        "Message": "Unexpected path component at 1:8:5"}},
+        ]
+
+    def test_a_batch_order_by_with_no_where_is_refused_before_authorization(self, r):
+        # Kept as main answers it (#1696); not measured on the service with a
+        # caller that may not run the SELECT.
+        c, _ = self._identity()
+        assert batch(c, [f'SELECT * FROM "{r.b}" ORDER BY pk']) == [
+            {"Error": {"Code": "ValidationError", "Message":
+                       "Must have WHERE clause in the statement when using ORDER BY clause."}},
         ]
 
     def test_a_transaction_member_is_refused_its_form_before_authorization(self, r):

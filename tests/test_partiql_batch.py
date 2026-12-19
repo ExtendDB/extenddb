@@ -1568,3 +1568,51 @@ def test_a_parameter_of_the_wrong_json_type_in_any_statement_fails_the_request(r
     for two in inserted:
         assert _gget(raw_client, gtable, key(two)) is None
     assert _gget(raw_client, gtable, key(name)) == item(key(name))
+
+
+ORDER_BY = "Must have WHERE clause in the statement when using ORDER BY clause."
+
+
+@pytest.mark.parametrize(
+    "select",
+    [
+        "SELECT * FROM {t} ORDER BY pk",
+        "SELECT * FROM {t} ORDER BY pk DESC",
+        'SELECT * FROM {t}."gsi" ORDER BY g',
+        'SELECT * FROM {t}."gsi" ORDER BY pk',
+    ],
+)
+def test_an_order_by_with_no_where_is_refused_for_it(dynamodb_client, gtable, select):
+    """Not the primary-key text, on a table and on an index (#1696)."""
+    resp = _batch(dynamodb_client, [{"Statement": _sql(select, gtable)}])
+    assert resp["Responses"] == [_validation(ORDER_BY)]
+
+
+@pytest.mark.parametrize("write_first", [False, True])
+@pytest.mark.parametrize(
+    "order_by",
+    [
+        "SELECT * FROM {t} ORDER BY pk",
+        'SELECT * FROM {t}."gsi" ORDER BY g',
+        'SELECT * FROM {t}."gsi" ORDER BY pk',
+    ],
+)
+def test_an_order_by_with_no_where_does_not_count_as_a_read(
+    dynamodb_client, gtable, write_first, order_by
+):
+    """Measured 2026-12-15 (#1696): a write beside it runs; the batch is not refused as mixed."""
+    name = f"ob-{uuid.uuid4().hex[:8]}"
+    select = {"Statement": _sql(order_by, gtable)}
+    insert = {
+        "Statement": _sql("INSERT INTO {t} VALUE {{'pk':'{k}','sk':'b'}}", gtable, k=name)
+    }
+    statements = [insert, select] if write_first else [select, insert]
+    try:
+        resp = _batch(dynamodb_client, statements)["Responses"]
+        assert resp[1 if write_first else 0] == _validation(ORDER_BY)
+        assert resp[0 if write_first else 1] == {"TableName": gtable}
+        assert _gget(dynamodb_client, gtable, key(name)) is not None
+    finally:
+        dynamodb_client.delete_item(
+            TableName=gtable, Key={"pk": {"S": key(name)}, "sk": {"S": "b"}}
+        )
