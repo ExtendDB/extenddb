@@ -25,7 +25,7 @@ from __future__ import annotations
 import time
 
 import pytest
-from botocore.exceptions import ClientError, WaiterError
+from botocore.exceptions import ClientError
 
 from helpers import unique_name, wait_for_active, wait_for_deleted
 from warm_throughput_helpers import EXTENDDB_WINDOW_SECONDS, _assert_opened_status
@@ -273,20 +273,15 @@ INCREASES = {
 }
 # The service's clock and this host's can differ by this much.
 CLOCK_SLACK_SECONDS = 5.0
-# A switch of BillingMode took up to 391 s on DynamoDB (measured 2026-12-18),
-# and DeleteTable refuses a table that is UPDATING.
-DELETE_WAIT = {"Delay": 10, "MaxAttempts": 60}
-
-
 def _delete_once_active(ddb, name):
-    """Delete the table once DescribeTable reports it ACTIVE (the
-    table_exists waiter, bounded by DELETE_WAIT). A caller whose credentials
+    """Delete the table once DescribeTable reports it ACTIVE, since
+    DeleteTable refuses a table that is UPDATING. A caller whose credentials
     refuse the DeleteTable still finishes the run."""
     try:
-        ddb.get_waiter("table_exists").wait(TableName=name, WaiterConfig=DELETE_WAIT)
+        wait_for_active(ddb, name, timeout=600)
         ddb.delete_table(TableName=name)
         wait_for_deleted(ddb, name)
-    except (ClientError, WaiterError):
+    except (ClientError, TimeoutError):
         pass
 
 
