@@ -232,16 +232,22 @@ pub(super) fn is_key_condition(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
 }
 
 /// The role of a negated condition: a NOT over an AND or an OR stays in
-/// the filter (see [`role`]), and any other is read as what it holds.
+/// the filter (see [`role`]), a condition that tests another attribute with
+/// a key attribute or a path into one after it keeps its role
+/// (`Role::PathAndKey`), and any other is read as what it holds. Measured
+/// 2026-12-19: with a NOT, `note = lsi1sk.leaf` on an index keyed on lsi1sk
+/// names `IndexKey: lsi1sk` and `note = sk.leaf` on the table names `Key:
+/// sk`, and beside `pk = 'key-paths'` both `note = sk.leaf` and `note = sk`
+/// get the filter refusal of sk, as they do without it.
 fn negation_role<'a>(expr: &'a WhereExpr, keys: KeyNames<'_>) -> Role<'a> {
-    if matches!(
-        expr.without_nots().1,
-        WhereExpr::And(..) | WhereExpr::Or(..)
-    ) {
+    let negated = expr.without_nots().1;
+    if matches!(negated, WhereExpr::And(..) | WhereExpr::Or(..)) {
         match named_key(expr, keys) {
             Some(key) => Role::KeyAndPath(key),
             None => Role::Filter,
         }
+    } else if let path_and_key @ Role::PathAndKey(_) = role(negated, keys) {
+        path_and_key
     } else {
         other_role(expr, keys)
     }
