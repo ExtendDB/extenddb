@@ -52,6 +52,7 @@ from search_vectors_wire import (
     refused as _refused,
     table_name,
     signed_post as _signed_post,
+    wait_active,
 )
 
 P = "Invalid SearchConditionExpression: "
@@ -550,6 +551,7 @@ class TestBackendWithoutVectors:
         name = table_name()
         resp = _signed_post("CreateTable", {"TableName": name, **CREATE})
         if resp.status_code == 200:
+            wait_active(name)
             delete_table(name)
             assert expected is not False, (
                 "EXTENDDB_EXPECT_VECTORS=0 but the backend accepted a vector index"
