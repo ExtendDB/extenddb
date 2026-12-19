@@ -217,7 +217,7 @@ pub(crate) async fn handle_request(
             // PutItem or UpdateItem names and a PartiQL statement does not.
             // The write throttle takes none of them: on a table of 1 write
             // unit, the service refused none of 300 back to back DeleteItems
-            // whose condition failed on an item of 3,000 bytes (measured
+            // whose condition failed on an item of 2,996 bytes (measured
             // 2026-12-19).
             let units = e.condition_check_write_units();
             if units > 0.0 {
