@@ -54,7 +54,7 @@ pub(crate) fn canonical_backup_arn(
 ///
 /// The parser answers `Invalid Backup ARN` to an ARN that starts with
 /// whitespace, also when one line terminator follows it, and to a backup id
-/// of one or two characters counted as sent
+/// of one or two UTF-16 code units counted as sent
 /// ([`extenddb_core::backup_format::short_backup_id`]), such as `1 ` (the
 /// rows measured in `tests/test_backup_restore_fidelity.py`).
 ///
@@ -84,14 +84,14 @@ pub(crate) fn backup_arn_refusal(e: extenddb_storage::util::BackupArnError) -> D
     DynamoDbError::ValidationException(
         match e {
             BackupArnError::Invalid => INVALID_BACKUP_ARN,
-            BackupArnError::Region | BackupArnError::Id => BACKUP_ARN_NOT_VALID,
+            BackupArnError::Field | BackupArnError::Id => BACKUP_ARN_NOT_VALID,
         }
         .to_owned(),
     )
 }
 
-/// The service's text for a `BackupArn` whose region or backup id it refuses
-/// (measured on DynamoDB).
+/// The service's text for a `BackupArn` whose partition, service, region or
+/// backup id it refuses (measured on DynamoDB).
 pub(crate) const BACKUP_ARN_NOT_VALID: &str = "Invalid Request: BackupArn is not valid";
 
 /// The service's text for a `BackupArn` that

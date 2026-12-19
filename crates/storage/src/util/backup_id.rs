@@ -150,15 +150,16 @@ mod tests {
             "arn:aws:dynamodb:us-east-1",
             "arn:aws:dynamodb:us-east-1::table/Music/backup/01489602797149-73d8d5bc",
             "arn:aws:dynamodb:us-east-1:table/Music/backup/123456789012",
-            "arn:aws:s3:us-east-1:123456789012:table/Music/backup/01489602797149-73d8d5bc",
             "xrn:aws:dynamodb:us-east-1:123456789012:table/Music/backup/01489602797149-73d8d5bc",
             "arn:aws:dynamodb:us-east-1:123456789012:table/Music",
             "arn:aws:dynamodb:us-east-1:123456789012:table/Music/backup/",
             "arn:aws:dynamodb:us-east-1:123456789012:table//backup/01489602797149-73d8d5bc",
             "arn:aws:dynamodb:us-east-1:123456789012:table/Music/stream/01489602797149-73d8d5bc",
             "arn:aws:dynamodb:us-east-1:123456789012:table/Music/backup/01489602797149-73d8d5bc/x",
-            "arn:aws:dynamodb:us-east-1:123456789012:table/Music/backup/01489602797149-73d8d5bc:x",
-            // An id of fewer than 3 characters.
+            // An empty partition or service.
+            "arn::dynamodb:us-east-1:123456789012:table/Music/backup/01489602797149-73d8d5bc",
+            "arn:aws::us-east-1:123456789012:table/Music/backup/01489602797149-73d8d5bc",
+            // An id of fewer than 3 UTF-16 code units.
             "arn:aws:dynamodb:us-east-1:123456789012:table/Music/backup/1",
             "arn:aws:dynamodb:us-east-1:123456789012:table/Music/backup/*",
             // Account: not digits.
@@ -183,12 +184,20 @@ mod tests {
         );
         assert_eq!(check_backup_arn(&long), Err(BackupArnError::Invalid));
 
-        // Region: a slash, `..`, uppercase, empty.
-        for region in ["us/east-1", "..", "US-EAST-1", ""] {
+        // A partition outside [a-zA-Z0-9-], a service other than dynamodb, and
+        // a region with a slash, `..`, uppercase, or empty.
+        for (partition, service, region) in [
+            ("aws_cn", "dynamodb", "us-east-1"),
+            ("aws", "s3", "us-east-1"),
+            ("aws", "dynamodb", "us/east-1"),
+            ("aws", "dynamodb", ".."),
+            ("aws", "dynamodb", "US-EAST-1"),
+            ("aws", "dynamodb", ""),
+        ] {
             let arn = format!(
-                "arn:aws:dynamodb:{region}:123456789012:table/Music/backup/01489602797149-73d8d5bc"
+                "arn:{partition}:{service}:{region}:123456789012:table/Music/backup/01489602797149-73d8d5bc"
             );
-            assert_eq!(check_backup_arn(&arn), Err(BackupArnError::Region), "{arn}");
+            assert_eq!(check_backup_arn(&arn), Err(BackupArnError::Field), "{arn}");
         }
 
         // The right shape with an id that is not a backup id.
@@ -208,9 +217,12 @@ mod tests {
             "a4b1d6c2-0000-4000-8000-000000000000",
             "A4B1D6C2-0000-4000-8000-000000000000",
             "a4b1d6c200004000800000000000000000",
-            // A control character or whitespace in the id.
+            // A control character, whitespace or `:` in the id.
             "01489602797149-73d8d5bc\u{0}",
             " 01489602797149-73d8d5bc",
+            "01489602797149-73d8d5bc:x",
+            // Two characters and four UTF-16 code units.
+            "\u{1f600}\u{1f600}",
         ] {
             let arn = format!("arn:aws:dynamodb:us-east-1:123456789012:table/Music/backup/{id}");
             assert_eq!(check_backup_arn(&arn), Err(BackupArnError::Id), "{id}");

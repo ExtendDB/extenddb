@@ -4586,12 +4586,29 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!("{base}/backup/"), INVALID),
         (format!("{base}/backup/1"), INVALID),
         (format!("{base}/backup/*"), INVALID),
-        // The id is counted in characters: two U+00E9 (4 bytes) and one
-        // U+20AC (3 bytes) are short, three U+00E9 are not an id (measured
-        // on DynamoDB in us-east-1 on 3 Dec 2026).
+        // The id is counted in UTF-16 code units: two U+00E9 (4 bytes) and
+        // one U+20AC (3 bytes) are short, three U+00E9 are not an id
+        // (measured on DynamoDB in us-east-1 on 3 Dec 2026). U+1F600 is two
+        // code units, so it is not short beside another character (measured
+        // on 19 Dec 2026).
         (format!("{base}/backup/\u{e9}\u{e9}"), INVALID),
         (format!("{base}/backup/\u{20ac}"), INVALID),
         (format!("{base}/backup/\u{e9}\u{e9}\u{e9}"), NOT_VALID),
+        (format!("{base}/backup/\u{1f600}\u{1f600}"), NOT_VALID),
+        (format!("{base}/backup/\u{1f600}\u{e9}"), NOT_VALID),
+        (format!("{base}/backup/\u{e9}\u{1f600}"), NOT_VALID),
+        (format!("{base}/backup/\u{1f600}\n"), NOT_VALID),
+        // A service field other than `dynamodb` and a `:` after the id are
+        // not valid, and an empty service or partition field is "Invalid
+        // Backup ARN" (measured on DynamoDB in us-east-1 on 19 Dec 2026).
+        (arn(ACCOUNT).replace(":dynamodb:", ":DYNAMODB:"), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", ":DynamoDB:"), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", ":dynamodbx:"), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", ":s3:"), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", ":dynamo db:"), NOT_VALID),
+        (format!("{}:x", arn(ACCOUNT)), NOT_VALID),
+        (arn(ACCOUNT).replace(":dynamodb:", "::"), INVALID),
+        (arn(ACCOUNT).replace("arn:aws:", "arn::"), INVALID),
         (format!("{base}/backup/bad"), NOT_VALID),
         (format!("{base}/backup/01791976431438-*"), NOT_VALID),
         (format!("{base}/backup/01791976431438-73d8d5b"), NOT_VALID),
@@ -4620,9 +4637,9 @@ async fn malformed_arn_is_a_validation_exception_with_the_services_text() {
         (format!(" {}", arn(ACCOUNT)), INVALID),
         (format!("\u{a0}{}", arn(ACCOUNT)), INVALID),
         (format!("{} ", arn(ACCOUNT)), NOT_VALID),
-        // Backup ids of one to three characters, counted as sent with their
-        // line terminator: one or two characters are "Invalid Backup ARN",
-        // and three that are not a backup id are "not valid". The ids " ",
+        // Backup ids of one to three UTF-16 code units, counted as sent with
+        // their line terminator: one or two are "Invalid Backup ARN", and
+        // three that are not a backup id are "not valid". The ids " ",
         // "\t", "\n\n", "  ", " \t" and "   " were measured on 2026-12-08,
         // the others in December 2026.
         (music_arn(ACCOUNT, " "), INVALID),
@@ -4852,9 +4869,10 @@ async fn a_backup_stored_under_another_region_resolves_as_written() {
 /// `TargetTableName`. One of another account is `AccessDeniedException`
 /// first, as one with an empty account is. Measured on DynamoDB in us-east-1
 /// on 21 Nov 2026 for `aws-cn` on RestoreTableFromBackup and DescribeBackup,
-/// and on 25 Nov 2026 for the caller's account in `aws-cn` with the service's
-/// id shape in upper-case hex; the other rows here are derived from these.
-/// The `ListBackups` cursor is refused before its account is compared.
+/// on 25 Nov 2026 for the caller's account in `aws-cn` with the service's id
+/// shape in upper-case hex, and on 19 Dec 2026 for the caller's account in
+/// `aws_cn`, `aws.cn` and `aws cn`; the other rows here are derived from
+/// these. The `ListBackups` cursor is refused before its account is compared.
 #[tokio::test]
 async fn an_arn_in_another_partition_is_a_validation_exception() {
     let ours = arn(ACCOUNT);
@@ -4868,7 +4886,8 @@ async fn an_arn_in_another_partition_is_a_validation_exception() {
     let rows = ["aws-cn", "aws-us-gov", "aws-iso", "AWS", "x"]
         .map(|partition| (partition, id))
         .into_iter()
-        .chain([("aws-cn", "01791976431438-73D8D5BC")]);
+        .chain([("aws-cn", "01791976431438-73D8D5BC")])
+        .chain(["aws_cn", "aws.cn", "aws cn"].map(|partition| (partition, id)));
     for (partition, id) in rows {
         for account in [ACCOUNT, "999999999999"] {
             let candidate =

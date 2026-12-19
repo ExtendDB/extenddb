@@ -1353,8 +1353,9 @@ where
     validate_override_shape(&overrides)?;
     let index_overrides = overrides::IndexOverrides::parse(body)?;
 
-    // 2. The ARN's account and shape before the target name, its region and
-    // id after (measured on DynamoDB on 21 Nov 2026; `backup_arn_member`).
+    // 2. The ARN's account and shape before the target name, its partition,
+    // service, region and id after (measured on DynamoDB on 21 Nov and
+    // 19 Dec 2026; `backup_arn_member`).
     let backup_arn = backup_arn_member(body, account_id)?;
 
     // 3. The names' syntax, before the backup is read: the target name with

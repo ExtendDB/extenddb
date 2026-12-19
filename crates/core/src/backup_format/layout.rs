@@ -169,22 +169,25 @@ pub struct BackupArnParts<'a> {
 /// `DynamoDB` in us-east-1 on 21 Nov 2026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupArnError {
-    /// Not `arn:<partition>:dynamodb:<region>:<account>:table/<name>/backup/<id>`
-    /// with a partition of `[a-zA-Z0-9-]`, an account of `[0-9]`, a table name
-    /// of `[a-zA-Z0-9_.-]` and an id of at least 3 characters, or over
-    /// [`MAX_BACKUP_ARN_LEN`] bytes. The service's text: `Invalid Backup ARN`.
-    /// The service gives this text to an id of 0, 1 or 2 characters and the
-    /// text of [`Self::Id`] to one of 3. It counts the id as sent, a trailing
-    /// line terminator included ([`short_backup_id`]).
+    /// Not `arn:<partition>:<service>:<region>:<account>:table/<name>/backup/<id>`
+    /// with a partition and a service that are not empty, an account of
+    /// `[0-9]`, a table name of `[a-zA-Z0-9_.-]` and an id of at least 3 UTF-16
+    /// code units, or over [`MAX_BACKUP_ARN_LEN`] bytes. The service's text:
+    /// `Invalid Backup ARN`. The service gives this text to an id of 0, 1 or 2
+    /// UTF-16 code units and the text of [`Self::Id`] to one of 3. It counts
+    /// the id as sent, a trailing line terminator included
+    /// ([`short_backup_id`]).
     Invalid,
-    /// A region outside `[a-z0-9-]`. The service's text: `Invalid Request:
-    /// BackupArn is not valid`.
-    Region,
+    /// A partition outside `[a-zA-Z0-9-]`, a service other than `dynamodb` or
+    /// a region outside `[a-z0-9-]`. The service's text: `Invalid Request:
+    /// BackupArn is not valid` (measured on 19 Dec 2026 for the partition and
+    /// the service).
+    Field,
     /// The backup id is neither the current shape nor one an earlier build
-    /// issued (see [`is_backup_id`]), a control character in it included. The
-    /// service's text: `Invalid Request: BackupArn is not valid`. The engine
-    /// answers the service's id shape in upper-case hex as not found when the
-    /// partition is the one it serves.
+    /// issued (see [`is_backup_id`]), a control character or a `:` in it
+    /// included. The service's text: `Invalid Request: BackupArn is not
+    /// valid`. The engine answers the service's id shape in upper-case hex as
+    /// not found when the partition is the one it serves.
     Id,
 }
 
@@ -192,7 +195,7 @@ impl std::fmt::Display for BackupArnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Invalid => "not a backup ARN",
-            Self::Region => "a region outside [a-z0-9-]",
+            Self::Field => "a partition, service or region of another form",
             Self::Id => "not a backup id",
         })
     }
@@ -260,15 +263,17 @@ pub fn trim_backup_arn(arn: &str) -> &str {
 }
 
 /// The part of `arn` after its last `/` as sent, a trailing line terminator
-/// included, when it is one or two characters long. The service counts a
-/// backup id this way: `Invalid Backup ARN` for an id of one or two
-/// characters, such as `1 `, ` \n` or `\r\r`, and `Invalid Request:
-/// BackupArn is not valid` for an id of three that ends in a line
-/// terminator, such as `  \n` (measured in December 2026).
+/// included, when it is one or two UTF-16 code units long. The service counts
+/// a backup id this way: `Invalid Backup ARN` for an id of one or two code
+/// units, such as `1 `, ` \n` or `\r\r`, and `Invalid Request: BackupArn is
+/// not valid` for an id of three that ends in a line terminator, such as
+/// `  \n` (measured in December 2026). A character above U+FFFF is two code
+/// units, so two U+1F600, or U+1F600 and `\n`, are not valid (measured on
+/// 19 Dec 2026).
 #[must_use]
 pub fn short_backup_id(arn: &str) -> Option<&str> {
     let id = arn.rsplit_once('/').map_or("", |(_, id)| id);
-    matches!(id.chars().count(), 1 | 2).then_some(id)
+    matches!(id.encode_utf16().count(), 1 | 2).then_some(id)
 }
 
 /// True when the backup id of `arn` as sent ([`short_backup_id`]) is one or
@@ -326,13 +331,13 @@ pub fn check_backup_arn(arn: &str) -> Result<BackupArnParts<'_>, BackupArnError>
         return Err(BackupArnError::Invalid);
     }
     let f = crate::arn::fields(arn).ok_or(BackupArnError::Invalid)?;
-    if !ascii_word(f.partition, b"-")
-        || f.service != "dynamodb"
+    // `fields` keeps any further `:` inside the resource. One in the backup
+    // id is refused as `Id`, and one elsewhere in the resource as `Invalid`
+    // by the checks below.
+    if f.partition.is_empty()
+        || f.service.is_empty()
         || f.account.is_empty()
         || !f.account.bytes().all(|b| b.is_ascii_digit())
-        // `fields` keeps any further `:` inside the resource; a backup
-        // resource has none.
-        || f.resource.contains(':')
     {
         return Err(BackupArnError::Invalid);
     }
@@ -351,8 +356,8 @@ pub fn check_backup_arn(arn: &str) -> Result<BackupArnParts<'_>, BackupArnError>
     {
         return Err(BackupArnError::Invalid);
     }
-    if !is_region(f.region) {
-        return Err(BackupArnError::Region);
+    if !ascii_word(f.partition, b"-") || f.service != "dynamodb" || !is_region(f.region) {
+        return Err(BackupArnError::Field);
     }
     if !is_backup_id(backup_id) {
         return Err(BackupArnError::Id);
@@ -672,8 +677,8 @@ fn store_prefix_problem(account_id: &str, table_name: &str, backup_id: &str) -> 
     let formatted = format_backup_arn(PARTITION, REGION, account_id, table_name, backup_id);
     Some(match check_backup_arn(&formatted) {
         Err(BackupArnError::Id) => format!("{:?} is not a backup id", truncated(backup_id)),
-        // The placeholder region passes, so `Region` is not reached.
-        Err(BackupArnError::Invalid | BackupArnError::Region) => format!(
+        // The placeholder partition and region pass, so `Field` is not reached.
+        Err(BackupArnError::Invalid | BackupArnError::Field) => format!(
             "account id {:?}, table name {:?} and backup id {:?} are not the components of a \
              backup ARN",
             truncated(account_id),
@@ -903,11 +908,11 @@ mod tests {
                 arn_with("a4b1d6c2-0000-4000-8000-000000000000"),
                 BackupArnError::Id,
             ),
-            (format!("{}:x", arn_with(ID)), BackupArnError::Invalid),
+            (format!("{}:x", arn_with(ID)), BackupArnError::Id),
             (format!("{}/x", arn_with(ID)), BackupArnError::Invalid),
             (
                 arn_with(ID).replace("us-east-1", "US-EAST-1"),
-                BackupArnError::Region,
+                BackupArnError::Field,
             ),
             (
                 arn_with(ID).replace("123456789012", "12345678901x"),
@@ -915,7 +920,7 @@ mod tests {
             ),
             (
                 arn_with(ID).replace(":dynamodb:", ":s3:"),
-                BackupArnError::Invalid,
+                BackupArnError::Field,
             ),
         ] {
             assert_eq!(check_backup_arn(&arn).unwrap_err(), class, "{arn:?}");
@@ -1217,9 +1222,9 @@ mod tests {
                 earlier += 1;
             } else {
                 let reason = not_a_backup(&key);
-                // An id of fewer than 3 characters is refused as a malformed
-                // path before the id rule is reached.
-                let expected = if id.chars().count() < 3 {
+                // An id of fewer than 3 UTF-16 code units is refused as a
+                // malformed path before the id rule is reached.
+                let expected = if id.encode_utf16().count() < 3 {
                     "are not the components of a backup ARN"
                 } else {
                     "not a backup id"

@@ -2533,6 +2533,27 @@ def test_backup_and_table_names_are_validated(dynamodb_client):
         ):
             cases.append(("RestoreTableFromBackup",
                           {"BackupArn": missing, **members, "TargetTableName": name}, expected))
+        # A service field other than dynamodb, a partition with a character
+        # outside [a-zA-Z0-9-], ":x" after the id, and an id of two characters
+        # and 3 or 4 UTF-16 code units are "not valid" after the target name.
+        # An empty service or partition field is "Invalid Backup ARN" before it
+        # (measured on 19 Dec 2026).
+        prefix = missing.rsplit("/", 1)[0]
+        not_valid = [missing.replace(":dynamodb:", f":{s}:", 1)
+                     for s in ("DYNAMODB", "DynamoDB", "dynamodbx", "s3", "dynamo db")]
+        not_valid += [missing.replace("arn:aws:", f"arn:{p}:", 1)
+                      for p in ("aws_cn", "aws.cn", "aws cn")]
+        not_valid += [missing + ":x"]
+        not_valid += [f"{prefix}/{i}" for i in (emoji, e + "\u00e9", "\u00e9" + e, e + "\n")]
+        empty = [missing.replace(":dynamodb:", "::", 1), missing.replace("arn:aws:", "arn::", 1)]
+        for arn in not_valid + empty:
+            text = _ARN_NOT_VALID if arn in not_valid else _INVALID_BACKUP_ARN
+            for operation in ("DescribeBackup", "DeleteBackup"):
+                cases.append((operation, {"BackupArn": arn}, text))
+            for name in (restored, "ab"):
+                expected = length if name == "ab" and arn in not_valid else text
+                cases.append(("RestoreTableFromBackup",
+                              {"BackupArn": arn, "TargetTableName": name}, expected))
         # An absent or null BackupArn on the three operations, an upper-case
         # backup id, an S3 ARN, and the order of two malformed BackupArns
         # against a short target name (measured on 3 Dec 2026).
