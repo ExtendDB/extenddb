@@ -623,6 +623,9 @@ ROWS += [
     ("ut-table-class-replica-disassociate-region-number", "UpdateTable",
      {"TableClass": "BOGUS", "ReplicaUpdates": [{"Disassociate": {"RegionName": 5}}]},
      SERIALIZATION),
+    # A TableName that is not a string answers ahead of a BillingMode fault.
+    ("ut-table-class-name-number", "UpdateTable",
+     {"TableName": 5, "TableClass": "BOGUS", "BillingMode": "BOGUS"}, SERIALIZATION),
     # A string that the service does not read as a boolean gets its own text,
     # also beside a TableClass outside its set (measured 14 and 19 Dec 2026).
     ("ct-table-class-sse-enabled-on-kms", "CreateTable",

@@ -1047,6 +1047,12 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             "TableClass": "BOGUS",
             "ReplicaUpdates": [{"Disassociate": {"RegionName": 5}}],
         })),
+        // A TableName that is not a string answers ahead of a BillingMode
+        // fault.
+        (
+            "UpdateTable",
+            json!({"TableName": 5, "TableClass": "BOGUS", "BillingMode": "BOGUS"}),
+        ),
     ] {
         rows.push((request, None));
     }
