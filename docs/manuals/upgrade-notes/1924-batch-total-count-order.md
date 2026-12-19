@@ -28,17 +28,17 @@ in a table order of its own. They are a number that cannot be read, an empty
 set and a `BatchWriteItem` value with two type descriptors. It answers the
 count for such a fault past the limit in that order, and the fault's text
 otherwise (#2406). ExtendDB answers a number and an empty set with their own
-text wherever they sit in that order. Amazon DynamoDB reads some `B` values
-that ExtendDB refuses, such as `Y,Q=` or `_w==` (#1307, #2414). In a body with
-such a value, ExtendDB answers the count to a number anywhere and to an empty
-set after the value. 1.2.0 answered the count to both. Amazon DynamoDB answers
-either fault after the value (#2437). ExtendDB gives the count to two type
-descriptors in a `BatchWriteItem`, as 1.2.0 did.
+text wherever they sit in that order. ExtendDB reads some `B` values that the
+standard base64 decoder refuses, such as `Y,Q=` or `_w==`, as Amazon DynamoDB
+does (#1307). In a body with such a value, a number anywhere and an empty set
+after the value get their own text. 1.2.0 answered the count to both.
+ExtendDB gives the count to two type descriptors in a `BatchWriteItem`, as
+1.2.0 did.
 
 The count still comes ahead of a table that does not exist and a key that
 does not match the schema. It also comes ahead of a `BatchWriteItem` key listed
-twice. A `B` value that Amazon DynamoDB reads and ExtendDB refuses, such as
-`_w==` or `Y=Q=` (#1307, #2414), gets the count when it is the only fault.
+twice. A `B` value that Amazon DynamoDB reads and the standard base64 decoder
+refuses, such as `_w==` or `Y=Q=`, gets the count when it is the only fault.
 Amazon DynamoDB reads such a value when it ends in `=` and holds only bytes
 from `(` to DEL. The value must also decode once each byte outside the base64
 alphabet in its last group of four reads as `/`. A `B` value that leaves out

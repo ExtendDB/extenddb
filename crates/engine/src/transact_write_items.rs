@@ -67,7 +67,7 @@ pub(crate) async fn handle_compared_transact_write_items(
     strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
     let input: TransactWriteItemsInput =
-        serde_json::from_value(body.clone()).map_err(crate::deserialize_error)?;
+        crate::read_body(body.clone()).map_err(crate::deserialize_error)?;
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
