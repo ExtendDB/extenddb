@@ -111,8 +111,6 @@ pub(super) async fn run(
         Err(e) => return Err(storage_err_to_dynamo(e)),
     };
 
-    check_projection(stmt).map_err(DynamoDbError::ValidationException)?;
-
     // Resolve the key schema of the target: the index's when one is named,
     // otherwise the base table's. A named index that does not exist is the
     // PartiQL-specific bare message (the classic path appends the index name).
