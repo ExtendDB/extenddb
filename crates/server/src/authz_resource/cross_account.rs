@@ -341,9 +341,10 @@ fn answer(
 ///
 /// A batch or transaction outside its count limits gets the refusal of
 /// `check_request_item_counts` first: the count, the `SerializationException`
-/// of a batch outside its table counts that holds a value of another JSON
-/// type, or for a batch over its total the first fault of its body. The ARN
-/// shape checks run as [`answer`] describes.
+/// of a batch that `check_batch_counts` refuses (an empty `RequestItems`, too
+/// many tables, or a table with no request or key or too many) and that holds
+/// a value of another JSON type, or for a batch over its total the first fault
+/// of its body. The ARN shape checks run as [`answer`] describes.
 pub(crate) async fn refuse(
     state: &AppState,
     identity: &AuthIdentity,
