@@ -374,6 +374,11 @@ mod tests {
             ("[1] < size(1)", &[][..], Err(SIZE)),
             ("size(size(s)) < [1]", &[][..], Err(SIZE)),
             ("size(1) < ?", &list[..], Err(SIZE)),
+            // So are the calls among the operands of a BETWEEN (measured
+            // 2026-12-19).
+            ("[1] BETWEEN size(1) AND 2", &[][..], Err(SIZE)),
+            ("y BETWEEN size(1) AND [1]", &[][..], Err(SIZE)),
+            ("true BETWEEN 1 AND size(1)", &[][..], Err(SIZE)),
             (
                 "c IN [begins_with(1, c), size(1)]",
                 &[][..],

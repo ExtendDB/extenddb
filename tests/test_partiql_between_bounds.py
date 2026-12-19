@@ -12,10 +12,12 @@ reports the one written first: an operand an ordering operator refuses, a
 repeated first operand or a begins_with operand of the wrong type written
 before the bounds comes first, and the bounds come first when they are written
 before it. A number the item number rules refuse comes first wherever it is
-written. A set_add whose first argument is not the assignment target comes
-after a syntax error and the faults of the condition, and before a later SET
-value's own fault, including one that stops the parse, and the checks of a
-later set_add or set_delete.
+written. A size call among the operands of a BETWEEN comes ahead of their
+types. The projection list of a SELECT comes ahead of a refused call and of an
+operand that an ordering operator refuses. A set_add whose first argument is
+not the assignment target comes after a syntax error and the faults of the
+condition, and before a later SET value's own fault, including one that stops
+the parse, and the checks of a later set_add or set_delete.
 
 Dual-target: EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the
 tests run against the live service with the default credential chain. The
@@ -87,6 +89,16 @@ BETWEEN_BOOL = (
     "Incorrect operand type for operator or function; operator or function: BETWEEN, "
     "operand type: BOOL"
 )
+ATTRIBUTE_TYPE_N = (
+    "Incorrect operand type for operator or function; operator or function: attribute_type, "
+    "operand type: N"
+)
+DUPLICATE = "Duplicate identifiers in select clause: a"
+OVERLAP = (
+    "Two document paths overlap with each other; must remove or rewrite one of these paths; "
+    "path one: [m], path two: [m, k]"
+)
+N_1 = [{"N": "1"}]
 MIXED = [{"N": "1"}, {"S": "b"}]
 REVERSED = [{"N": "9"}, {"N": "1"}]
 UPDATE_K1 = "UPDATE \"t\" SET z = 'z' WHERE pk = 'k1' AND score BETWEEN 9 AND 1"
@@ -172,6 +184,23 @@ ROWS = [
     ("DELETE FROM \"t\" WHERE pk = 'p' AND sk = 'r1' AND b = begins_with(a, 1)", None, BEGINS_WITH),
     ("SELECT * FROM \"t\" WHERE pk = 'p' AND begins_with(a, 1) AND samesk = sk", None, BEGINS_WITH),
     ("SELECT * FROM \"t\" WHERE pk = 'p' AND size(size(a)) = sk", None, SIZE_N),
+    # A size call among the operands of a BETWEEN comes ahead of their types,
+    # and a call refused for an operand type ahead of a repeat later in its
+    # predicate. The projection list of a SELECT comes ahead of a refused call
+    # and of an operand that an ordering operator refuses (measured
+    # 2026-12-19).
+    ("SELECT * FROM \"t\" WHERE [1] BETWEEN size(1) AND 2", None, SIZE_N),
+    ("SELECT * FROM \"t\" WHERE y BETWEEN size(1) AND [1]", None, SIZE_N),
+    ("SELECT * FROM \"t\" WHERE true BETWEEN 1 AND size(1)", None, SIZE_N),
+    ("SELECT * FROM \"t\" WHERE c IN [begins_with(1, c), contains(a, a)]", None, BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE c IN [begins_with(?, c), contains(a, a)]", N_1, BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE c IN [begins_with(size(b), c), contains(a, a)]", None, BEGINS_WITH),
+    ("SELECT * FROM \"t\" WHERE c IN [attribute_type(a, size(b)), contains(a, a)]", None, ATTRIBUTE_TYPE_N),
+    ("SELECT a, a FROM \"t\" WHERE begins_with(a, 1)", None, DUPLICATE),
+    ("SELECT a, a FROM \"t\" WHERE begins_with(a, ?)", N_1, DUPLICATE),
+    ("SELECT a, a FROM \"t\" WHERE attribute_type(a, 'X')", None, DUPLICATE),
+    ("SELECT m.k, m FROM \"t\" WHERE size(1) = 1", None, OVERLAP),
+    ("SELECT a, a FROM \"t\" WHERE b < true", None, DUPLICATE),
     # Beside other parts of the statement.
     (f"UPDATE \"t\" SET a = 1e126 WHERE {K} AND y BETWEEN 9 AND 1", None, ORDER),
     (f"UPDATE \"t\" SET a = 1, a = 2 WHERE {K} AND y BETWEEN 9 AND 1", None, ORDER),
@@ -227,12 +256,14 @@ CALL_BEFORE_THE_BOUNDS = [
     (f"UPDATE \"t\" SET a=1 WHERE {K} AND begins_with(z, 1) AND y BETWEEN 1 AND 'b'", BEGINS_WITH),
     ("SELECT * FROM \"t\" WHERE begins_with(z, 1) AND score BETWEEN 9 AND 1", BEGINS_WITH),
     ("SELECT * FROM \"t\" WHERE begins_with(z, size(z)) AND y BETWEEN 9 AND 1", BEGINS_WITH),
+    # Measured 2026-12-18 (#1209), on the name no table carries 2026-12-19.
+    (f"UPDATE \"t\" SET a=1 WHERE {K} AND size(1) = 1 AND y BETWEEN 9 AND 1", SIZE_N),
 ]
 
 # Rows whose first fault is a call written before the bounds or before a
 # refused call, on a table. An extenddb server checks a call with the wrong
 # number of operands or a BOOL operand once it has read the table (#1407,
-# #1415). The last row is not measured on a name no table carries.
+# #1415).
 AFTER_A_CALL = [
     ("SELECT * FROM \"t\" WHERE c < attribute_exists(x) AND y BETWEEN 1 AND 'b'", LESS_BOOL),
     ("SELECT * FROM \"t\" WHERE size(z, z) = 1 AND y BETWEEN 9 AND 1", SIZE_COUNT),
@@ -243,8 +274,9 @@ AFTER_A_CALL = [
         "SELECT * FROM \"t\" WHERE y BETWEEN attribute_exists(z) AND 2 AND begins_with(z, 1)",
         BETWEEN_BOOL,
     ),
-    # Measured 2026-12-18 (#1209).
-    (f"UPDATE \"t\" SET a=1 WHERE {K} AND size(1) = 1 AND y BETWEEN 9 AND 1", SIZE_N),
+    # A call that BETWEEN takes, refused for an operand type, comes ahead of a
+    # repeat later in the predicate (measured 2026-12-19).
+    ("SELECT * FROM \"t\" WHERE x BETWEEN begins_with(1, c) AND contains(a, a)", BEGINS_WITH),
 ]
 
 # Through BatchExecuteStatement: (statements, the answer of each). ITEM_READ
@@ -264,8 +296,12 @@ BATCHES = [
     *[([statement], [message]) for statement, message in SYNTAX_AFTER_A_CALL],
     *[([statement], [message]) for statement, message in READ_AFTER_A_CALL],
     (["SELECT * FROM \"t\" WHERE y BETWEEN 9 AND 1", f"SELECT * FROM \"t\" WHERE {K}"], [ORDER, ITEM_READ]),
-    # A call refused for an operand type (measured 2026-12-18).
+    # A call refused for an operand type (measured 2026-12-18), the projection
+    # list before such a call, and such a call before a later repeat (measured
+    # 2026-12-19).
     (["UPDATE \"t\" SET q = 1 WHERE pk = 'p' AND sk = 'r1' AND b = begins_with(a, 1)"], [BEGINS_WITH]),
+    ([f"SELECT a, a FROM \"t\" WHERE {K} AND begins_with(z, 1)"], [DUPLICATE]),
+    ([f"SELECT * FROM \"t\" WHERE {K} AND c IN [begins_with(1, c), contains(a, a)]"], [BEGINS_WITH]),
 ]
 
 # Through ExecuteTransaction: (statements, the position of the refused one,
@@ -283,6 +319,9 @@ TRANSACTIONS = [
     *[([statement], 0, message) for statement, message in SYNTAX_AFTER_A_CALL],
     *[([statement], 0, message) for statement, message in READ_AFTER_A_CALL],
     ([f"UPDATE \"t\" SET x = set_add(z, <<'a'>>) WHERE {K} AND attribute_exists(1)"], 0, DOCUMENT_PATH),
+    # Measured 2026-12-19.
+    ([f"SELECT a, a FROM \"t\" WHERE {K} AND begins_with(1, c)"], 0, DUPLICATE),
+    ([f"UPDATE \"t\" SET a=1 WHERE {K} AND c IN [begins_with(1, c), contains(a, a)]"], 0, BEGINS_WITH),
     (
         [
             f"EXISTS(SELECT * FROM \"t\" WHERE {K} AND y BETWEEN 9 AND 1)",
