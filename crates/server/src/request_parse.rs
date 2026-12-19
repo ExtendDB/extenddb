@@ -196,9 +196,11 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
 /// [`parse_request_value`] does, and build nothing. It accepts and refuses the
 /// same bodies as `parse_request_value`, with the same refusal: a body nested
 /// past the ceiling, the retry of a body whose numbers [`rewrite_numbers`] rewrites and an object
-/// whose first key is [`RAW_VALUE_KEY`] included. The handler calls it for a
-/// body within [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It
-/// builds no tree. Besides the body, which the caller holds, it holds at most
+/// whose first key is [`RAW_VALUE_KEY`] included. The exception is the two
+/// raw value texts that [`RAW_VALUE_KEY`] describes, which it accepts and the
+/// parse refuses. The handler calls it for a body within
+/// [`UNAUTHENTICATED_PARSE_DEPTH`] before authentication. It builds no tree.
+/// Besides the body, which the caller holds, it holds at most
 /// about six copies of it, however many raw values are nested in each other:
 /// the retry for a body whose numbers [`rewrite_numbers`] rewrites copies the
 /// body, a string with escapes fills the scratch buffer up to its length, and
@@ -213,7 +215,8 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
 /// It drives the same deserializer through `deserialize_any`, as
 /// `Value::deserialize` does, so every syntax fault, string check and number
 /// range check is the parser's own. The one rule of `Value::deserialize`
-/// that is not the parser's is the raw value key, which `Skip` repeats. A test
+/// that is not the parser's is the raw value key, which `Skip` repeats as
+/// `serde_json` 1.0.150 read it. A test
 /// compares the two over mutated bodies; it is not a proof that no other body
 /// differs.
 pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
@@ -325,6 +328,13 @@ impl<'de> serde::de::Visitor<'de> for SkipVisitor<'_> {
 /// with a fresh deserializer, as `serde_json` does, so it has `serde_json`'s
 /// default recursion limit. The server reads such a body this way after
 /// authentication too; this module does not change that.
+///
+/// From 1.0.157, `serde_json` also refuses a text with whitespace at either
+/// end and a text that holds an object whose first key is this one (the
+/// fixes of RUSTSEC-2026-0649 and RUSTSEC-2026-0650). The check accepts
+/// both, so an unauthenticated caller who sends one gets the authentication
+/// error, as from DynamoDB, and the parse refuses the body after
+/// authentication.
 const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
 
 /// What the first key of an object is.

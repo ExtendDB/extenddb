@@ -83,9 +83,10 @@ extenddb-app = { path = "crates/app", version = "=1.2.0" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-# 1.0.129 added `Value::sort_all_objects`, which the transaction token hash
-# calls.
-serde_json = "1.0.129"
+# 1.0.157 is the first release with the fix of RUSTSEC-2026-0650 (a stack
+# overflow through a raw value inside a raw value). The transaction token hash
+# calls `Value::sort_all_objects`, which 1.0.129 added.
+serde_json = "1.0.157"
 toml = "0.8"
 # The text SearchVectors returns for each component of a vector.
 ryu = "1"
@@ -177,7 +178,7 @@ aws-runtime = { version = "=1.6.0", default-features = false }
 aws-smithy-http-client = { version = "=1.1.9", default-features = false, features = ["rustls-aws-lc"] }
 # Already in the graph through aws-config and aws-sdk-s3; named directly so
 # the S3 store refuses at open the endpoints the SDK's URL parser refuses.
-url = { version = "=2.5.8" }
+url = { version = "=2.5.9" }
 bytes = "1"
 
 # Auth tests
