@@ -5,8 +5,8 @@
 
 A parameter may hold 32 maps around its leaf and a stored attribute 31. A
 PartiQL INSERT or UPDATE of a 32-level parameter passes the parameter check and
-meets the item check, which answers a shorter message than PutItem and
-UpdateItem give the same value. An UPDATE meets the item check only once its
+meets the item check, which answers a shorter message than PutItem gives the
+same value. An UPDATE meets the item check only once its
 condition holds and its SET applies: on a missing item it fails its condition,
 and a SET through a path the item does not have answers the update's own
 message. A SET of a key attribute is refused ahead of all of this, and a
@@ -45,13 +45,13 @@ KEY_UPDATE = (
     "is part of the key"
 )
 
-# ExtendDB hands a PartiQL parameter to UpdateItem or DeleteItem as an
-# ExpressionAttributeValue, and those refuse every value nested 32 levels. The
-# service runs a statement that does not store such a value (measured
-# 2026-11-02).
+# ExtendDB hands a PartiQL parameter to UpdateItem as an
+# ExpressionAttributeValue, and UpdateItem refuses a value nested 32 levels
+# that a SET names before it reads the item. The service runs a statement that
+# does not store such a value (measured 2026-11-02).
 UNSTORED_DEEP_VALUE = pytest.mark.xfail(
     bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
-    reason="ExtendDB refuses a 32-level parameter the statement does not store",
+    reason="ExtendDB refuses a 32-level SET parameter the statement does not store",
     raises=ClientError,
     strict=True,
 )
@@ -248,7 +248,6 @@ class TestPartiqlUpdate:
             "a": {"N": "1"},
         }
 
-    @UNSTORED_DEEP_VALUE
     def test_a_deep_value_only_in_the_where_clause_is_accepted(
         self, dynamodb_client, table, stored
     ):
@@ -262,7 +261,6 @@ class TestPartiqlUpdate:
 class TestPartiqlDeleteAndSelect:
     """A 32-level value in the WHERE clause of a DELETE or a SELECT."""
 
-    @UNSTORED_DEEP_VALUE
     def test_a_delete_with_a_deep_value_in_its_where_clause_is_accepted(
         self, dynamodb_client, table, stored
     ):
@@ -410,8 +408,9 @@ class TestPartiqlTransaction:
 
 class TestClassicWrites:
     """PutItem and UpdateItem refuse a 32-level value as part of the request.
-    The service puts "1 validation error detected: " in front of the sentence
-    these tests compare (measured 2026-11-02)."""
+    PutItem puts "1 validation error detected: " in front of the long sentence
+    (measured 2026-11-02). UpdateItem answers the item check's sentence at 32
+    levels and the long sentence with that prefix at 33 (measured 2026-12-19)."""
 
     def put(self, client, table: str, levels: int):
         key = f"put-{levels}-{uuid.uuid4().hex[:8]}"
@@ -445,11 +444,13 @@ class TestClassicWrites:
         self.update(dynamodb_client, table, stored, levels)
         assert read_x(dynamodb_client, table, stored) == deep(levels)
 
-    @pytest.mark.parametrize("levels", [32, 33])
-    def test_update_item_refuses_32_levels_with_the_long_message(
-        self, dynamodb_client, table, stored, levels
-    ):
+    @pytest.mark.parametrize(
+        ("levels", "answer"),
+        [(32, ITEM_CHECK), (33, f"1 validation error detected: {NESTED}")],
+        ids=["32", "33"],
+    )
+    def test_update_item_refuses_32_levels(self, dynamodb_client, table, stored, levels, answer):
         message = validation_message(
             lambda: self.update(dynamodb_client, table, stored, levels)
         )
-        assert message.endswith(NESTED), message
+        assert message == answer

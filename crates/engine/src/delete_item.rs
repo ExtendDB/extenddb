@@ -83,8 +83,8 @@ pub async fn handle_delete_item(
     // A value of 33 wrappers or more and the numbers in
     // ExpressionAttributeValues follow the mixed-parameter check and precede
     // the other expression checks (measured 2026-10-27 and 2026-12-14). A
-    // value of 32 wrappers is checked after a condition path into a key
-    // attribute.
+    // value of 32 wrappers that only the condition reads is served (measured
+    // 2026-12-19).
     extenddb_core::validation::number::operations::delete_item_values(&input)?;
     // Values over the size limit come next (measured 2026-12-13).
     extenddb_core::expression::check_expression_values_size(
@@ -157,24 +157,10 @@ pub async fn handle_delete_item(
     // An `Expected` map over the item size limit follows the key checks.
     crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
     // A condition path into a key attribute comes after the key checks
-    // (measured 2026-12-12) and before a value of 32 wrappers (measured
-    // 2026-12-14).
+    // (measured 2026-12-12).
     if let Some(ref condition) = condition {
         refuse_write_path_into_key(expression_paths(condition), &maps, &key_info)?;
     }
-    // The nesting-depth limit applies to every ExpressionAttributeValue on the
-    // single-item write paths, condition-only placeholders included: measured
-    // 2026-08-24 (us-east-1), a 32-level value referenced solely by a
-    // ConditionExpression is rejected on PutItem, DeleteItem, and UpdateItem
-    // alike, while 31 levels is accepted. TransactWriteItems deliberately does
-    // NOT get this check: the same 32-level condition-only value is accepted
-    // inside a transaction on every sub-op shape (also measured).
-    extenddb_core::validation::number::operations::single_write_values_nesting(
-        input
-            .expression_attribute_values
-            .iter()
-            .flat_map(std::collections::HashMap::values),
-    )?;
 
     let return_old = input.return_values == ReturnValues::AllOld;
 

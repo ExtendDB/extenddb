@@ -604,8 +604,8 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
     // PutItem and DeleteItem condition values answer it too at 33 wrappers,
     // the order they answered before this check; the service answered the
     // nesting on one send and the number on the other there. At 32 wrappers
-    // they answer the number: the handlers check that depth after the table
-    // lookup and a condition path (measured 2026-12-14).
+    // they answer the number (measured 2026-12-14), and a value of 32
+    // wrappers that only a condition reads is served (measured 2026-12-19).
     let batch = |requests: Value| -> BatchWriteItemInput {
         serde_json::from_value(json!({"RequestItems": {"t": requests}})).unwrap()
     };
@@ -622,19 +622,9 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
         refused(put_item_values(&condition(33))),
         format!("1 validation error detected: {NESTING}")
     );
-    let values = condition(32);
     assert_eq!(
-        refused(put_item_values(&values)),
+        refused(put_item_values(&condition(32))),
         format!("1 validation error detected: {NUMERIC}: abc")
-    );
-    assert_eq!(
-        refused(single_write_values_nesting(
-            values
-                .expression_attribute_values
-                .iter()
-                .flat_map(HashMap::values)
-        )),
-        format!("1 validation error detected: {NESTING}")
     );
 
     let batch_input = batch(json!([
