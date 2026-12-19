@@ -2,7 +2,7 @@
 
 **What changed** (#1114). Each refusal below is an HTTP 400 `ValidationException` with DynamoDB's text (measured 2026-11-13 to 2026-11-18, for an empty `KMSMasterKeyId` on 2026-12-14, and for a `KMSMasterKeyId` beside `AES256` on 2026-12-18). Before this change, CreateTable created the table for each of the `SSESpecification` requests.
 
-- An `SSEType` outside `[AES256, KMS]` and a `KMSMasterKeyId` that is empty or of more than 2048 characters are member faults. They go into one `N validation errors detected` message with the other member faults.
+- An `SSEType` outside `[AES256, KMS]` and a `KMSMasterKeyId` that is empty or of more than 2048 characters are member faults. They go into one `N validation errors detected` message with the `ProjectionType` faults of the secondary indexes and the `StreamViewType` fault.
 - `{"Enabled": true, "SSEType": "AES256"}` gets `One or more parameter values were invalid: SSEType AES256 is not supported`. With a `KMSMasterKeyId`, it gets `One or more parameter values were invalid: KMSMasterKeyId is only supported for KMS encryption type`.
 - An `SSEType` with `Enabled` false gets `One or more parameter values were invalid: SSEType can not be specified if Enabled is false`. A `KMSMasterKeyId` with `Enabled` false gets the same sentence with `KMSMasterKeyId` in place of `SSEType`.
 - A `KMSMasterKeyId` with `Enabled` true and no `SSEType` gets `One or more parameter values were invalid: SSEType KMS is required if KMSMasterKeyId is specified`.

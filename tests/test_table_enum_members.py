@@ -23,7 +23,9 @@ beside the table name, tag, enum, stream and capacity checks, and on 18 Dec
   on UpdateTable, and a refused tag on CreateTable.
   It answers ahead of every member fault.
 - CreateTable refuses an SSEType outside its set and a KMSMasterKeyId that
-  is empty or of more than 2048 characters with the other member faults.
+  is empty or of more than 2048 characters in one message with the
+  ProjectionType faults of the secondary indexes and the StreamViewType
+  fault.
   After them and the throughput checks of the table, and ahead of the key
   schema, attribute definition and index checks, it refuses an
   SSESpecification whose members do not go together.
