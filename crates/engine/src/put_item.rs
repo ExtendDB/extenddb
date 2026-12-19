@@ -88,7 +88,7 @@ pub(crate) async fn handle_put_item_with(
     // (`contains invalid key`, `contains invalid value`): a too-long
     // ExpressionAttributeNames or ExpressionAttributeValues key is a
     // ValidationException, as on every other handler (measured 2026-10-25).
-    let input: PutItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: PutItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // An attribute name over the size limit is input validation: the service
     // reports it ahead of the table lookup, so a request naming a missing
@@ -112,8 +112,12 @@ pub(crate) async fn handle_put_item_with(
     // Numbers come first, as before this check; the service's order follows
     // the request body, which `Item` does not keep. An attribute name over
     // the size limit comes before both: the service answered either fault for
-    // one item holding both (measured 2026-11-11).
-    // The later `validate_put_item` repeats both and cannot fail after this.
+    // one item holding both (measured 2026-11-11). Beside a condition fault
+    // the Item's error comes first, with or without ExpressionAttributeValues
+    // (measured 2026-11-12). The faults measured are a syntax error, an
+    // undefined name or value, an unused value and a reserved word. They also
+    // include a path of 33 elements and BETWEEN bounds out of order. This is
+    // the one run of the two checks: `validate_put_item` does not repeat them.
     extenddb_core::validation::number::operations::put_item_item(&input)?;
 
     // Reject mixing legacy and expression parameters, then EAN/EAV supplied

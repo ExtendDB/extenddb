@@ -513,17 +513,61 @@ fn each_value_gets_its_number_check_then_its_depth_check() {
         message(desugar_expected(&two, ConditionalOperator::And)),
         number("xyz")
     );
-    // An unknown operator in `a` is refused after the number of a later
-    // entry. The service answered either entry (2026-12-18, eight sends).
-    for (op, later) in [("FOO", "b"), ("FOO", "z"), ("eq", "b")] {
+    // An unknown operator in `a` is refused after the number and depth
+    // checks of the values of a later entry. The service answered either
+    // entry (2026-12-18, eight sends of each request per operation). A later
+    // value of 32 maps or 32 lists passes the depth check, and the operator
+    // is refused. The service answered the enum text of the operator
+    // (2026-12-19, four sends of each request per operation), and the engine
+    // answers its own text (#1077).
+    let bob = || make_expected(None, None, Some(n("bob")));
+    let (mut maps_32, mut lists_32) = (s("leaf"), s("leaf"));
+    for _ in 0..32 {
+        maps_32 = AttributeValue::M([("n".to_owned(), maps_32)].into());
+        lists_32 = AttributeValue::L(vec![lists_32]);
+    }
+    let unknown = "One or more parameter values were invalid: unknown ComparisonOperator: FOO";
+    for (op, later, shape, entry, want) in [
+        ("FOO", "b", "N bob", bob(), number("bob")),
+        ("FOO", "z", "N bob", bob(), number("bob")),
+        ("eq", "b", "N bob", bob(), number("bob")),
+        (
+            "FOO",
+            "b",
+            "IN [M33, N bob]",
+            in_list(vec![deep(s("leaf")), n("bob")]),
+            NEST.to_owned(),
+        ),
+        (
+            "FOO",
+            "b",
+            "M33",
+            make_expected(None, None, Some(deep(s("leaf")))),
+            NEST.to_owned(),
+        ),
+        (
+            "FOO",
+            "b",
+            "M32",
+            make_expected(None, None, Some(maps_32)),
+            unknown.to_owned(),
+        ),
+        (
+            "FOO",
+            "b",
+            "L32",
+            make_expected(None, None, Some(lists_32)),
+            unknown.to_owned(),
+        ),
+    ] {
         let two = HashMap::from([
             (
                 "a".to_owned(),
                 make_expected(Some(op), Some(vec![s("x")]), None),
             ),
-            (later.to_owned(), make_expected(None, None, Some(n("bob")))),
+            (later.to_owned(), entry),
         ]);
         let got = message(desugar_expected(&two, ConditionalOperator::And));
-        assert_eq!(got, number("bob"), "{op} beside {later}");
+        assert_eq!(got, want, "{op} beside {later}: {shape}");
     }
 }

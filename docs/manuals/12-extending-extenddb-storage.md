@@ -52,7 +52,7 @@ A new backend must implement **13 storage traits** plus the `CredentialStore` tr
 **Additionally**, the `auth` crate defines:
 14. `CredentialStore`: access key and session credential lookup for SigV4 verification
 
-Backends register at compile time using the `inventory` crate and are selected by name at startup. The `RuntimeHooks` trait allows backends to spawn backend-specific workers (PostgreSQL spawns 7).
+A binary is built for one backend, which its `main` installs with `extenddb_storage::set_backend` (see Step 6). The `RuntimeHooks` trait allows backends to spawn backend-specific workers (PostgreSQL spawns 7).
 
 ## DynamoDB Data Path Traits
 
@@ -344,32 +344,71 @@ Implement `Bootstrapper` for database initialization, destruction, migration, an
 
 Implement the `CredentialStore` trait from the `auth` crate for SigV4 credential lookup.
 
-### Step 6: Register Your Backend
+### Step 6: Install Your Backend in a Thin Binary
 
-Backends register at compile time using the `inventory` crate. Implement the `ServerComponentsFactory` trait and use the `inventory::submit!` macro to register your backend:
+A binary is built for exactly one backend. Your crate exposes one function, by convention `backend()`, that returns an `extenddb_storage::Backend`: the backend's name, its factories (bootstrapper, configuration, settings, management, diagnostics and server components) and its catalog migrations. `backend()` in `crates/storage-sqlite/src/server_backend.rs` is an example. The thin binary's `main` installs the backend with `extenddb_storage::set_backend` and hands off to the shared command line with `extenddb_app::run`, as `crates/bin/src/main.rs` does:
 
 ```rust
-use extenddb_storage::{ServerComponentsFactory, ServerComponentsRegistration};
-
-pub struct MyBackendFactory;
-
-impl ServerComponentsFactory for MyBackendFactory {
-    fn name(&self) -> &'static str {
-        "mybackend"
-    }
-    
-    fn create(&self, config: &Config) -> Result<ServerComponents, BackendError> {
-        // Construct your backend's stores
-        // Return ServerComponents with all trait implementations
-    }
-}
-
-inventory::submit! {
-    ServerComponentsRegistration::new(MyBackendFactory)
+fn main() -> anyhow::Result<()> {
+    extenddb_storage::set_backend(my_backend::backend())?;
+    extenddb_app::run(extenddb_app::BuildInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        git_hash: env!("MY_GIT_HASH"),
+        build_time: env!("MY_BUILD_TIME"),
+        test_hooks_enabled: false,
+    })
 }
 ```
 
-The `bin` crate will discover your backend at startup and select it by name from the configuration.
+`env!` reads `MY_GIT_HASH` and `MY_BUILD_TIME` at compile time, so the binary's `build.rs` sets them with `cargo:rustc-env`, as `crates/bin/build.rs` sets `EXTENDDB_GIT_HASH` and `EXTENDDB_BUILD_TIME`.
+
+The backend reads its settings from the `[storage.<name>]` section of the configuration. The `backend` key of `[storage]` is optional, and when it is present it must name the installed backend.
+
+A thin binary that needs HTTP routes of its own (a status page, a control endpoint) or a hook on every request calls `extenddb_app::run_with` with an `extenddb_app::Extensions` value in place of `run`. `run` is the same call with `Extensions::default()`. Build the routers against the `axum` that `extenddb_app` re-exports, so a thin `main` needs no other dependency for them:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use extenddb_app::axum::{Router, routing::get};
+use extenddb_app::{BuildInfo, Extensions, RequestObserver, RequestRecord};
+
+/// Counts the requests that got a 5xx answer.
+#[derive(Default)]
+struct ServerErrors(AtomicU64);
+
+impl RequestObserver for ServerErrors {
+    fn on_response(&self, record: RequestRecord) {
+        if record.status >= 500 {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    extenddb_storage::set_backend(my_backend::backend())?;
+    let status = Router::new().route("/", get(|| async { "ok" }));
+    extenddb_app::run_with(
+        BuildInfo {
+            version: env!("CARGO_PKG_VERSION"),
+            git_hash: env!("MY_GIT_HASH"),
+            build_time: env!("MY_BUILD_TIME"),
+            test_hooks_enabled: false,
+        },
+        Extensions::default()
+            .with_router("/_mybackend/status", status)
+            .with_request_observer(Arc::new(ServerErrors::default())),
+    )
+}
+```
+
+Routers mount under absolute prefixes outside `/health`, `/metrics`, `/management` and `/console`, and not at, under or above another extension's prefix. Each segment of a prefix is a literal segment that clients send as written: it is not empty, `.` or `..`, it does not start with `:`, and it holds only letters, digits and `-._~!$&'()+,;=:@`. A refused prefix stops the server before it connects to the backend, with a message on stderr that names the segment. Extension responses carry the server's security headers, and the layers in front of every route apply to them: the run of each request to its end on a task of its own, with a `ServiceUnavailable` answer for a request that finds no request slot free within the request timeout, a `ServiceUnavailable` answer while the serving registration is lost, the developer-mode refusal of a browser request for a host the server does not allow, the refusal of a repeated `host` or `authorization` header, and the request body timeout. A body that stops arriving on an extension route ends at that timeout with axum's 400 `Failed to buffer the request body`, where the DynamoDB route at `/` answers 408. Nothing else of the server's applies to them: no authentication, no request rate limit, and axum's default 2 MB body limit for the limited extractors (none for a raw `Body`). A route that changes state or reads data authenticates in its own handler or layer.
+
+A `RequestObserver` receives one `RequestRecord` per request that reached authentication, except a request whose handler panics, which gets no record. The server calls `on_response` after it builds the response and before it writes it, on the request's task, with no lock held and no ordering across requests. `on_response` must not block: it runs on a worker thread of the server's tokio runtime, and a blocking call holds that worker from every route. An observer that does more than record hands the record to a task of its own, and starts that task on its first call, with `tokio::spawn` or with the `tokio::runtime::Handle::current()` it reads then. `main` runs before the server forks in daemon mode, and the daemon keeps only the thread that called `fork`, so a thread or runtime that `main` started does not exist there.
+
+The server catches a panic in `on_response`, logs it at error level with the request id, and sends the response as usual, so a client does not send a write again that the request applied. A request whose client goes away runs to its end on a task of its own, and its record has the status of the response the client did not read. For a request that a server stop drops while it still runs, the server calls `on_response` with status 0 from a destructor, and catches a panic there the same way. That call comes while the runtime shuts down, when a task that `tokio::spawn` starts does not run, so an observer that hands records to a task of its own loses a status 0 record. Under `panic = "abort"`, a panic in `on_response` ends the process.
+
+Three fields of the record hold text the client sent, which the server checks for shape only. `table_name` is the table the request acts on, from its top-level `TableName` (a table ARN gives the table name it carries). The server keeps it only when it passes the table name rules, and it is `None` for the `TableName` filter of `ListBackups` and `ListStreams` and for the batch, transaction, PartiQL and stream operations. The server parses the body only after authentication, so `table_name` is also `None` on an authentication refusal, on a body that does not parse, and on a record with status 0. The server keeps `sdk_invocation_id` and `sdk_request` only when each is at most 256 characters of printable ASCII or tab.
 
 ### Step 7: Test
 
@@ -434,6 +473,14 @@ session signs in as it, and a membership puts it in a group. So:
 checks these properties against a real database; each backend's test suite
 runs it.
 
+### Request Correlation
+
+The server sets `extenddb_storage::request_scope::RequestScope` around each client request, from authentication through dispatch. It holds the request id the client receives in `x-amzn-RequestId`, the operation name from `X-Amz-Target`, and the `amz-sdk-invocation-id` and `amz-sdk-request` headers when the client sent them. A backend method running inline on the request task reads it with `request_scope::current()` (a clone) or `request_scope::with_current(|s| ...)` (a borrow). Put `s.request_id` on a log line the backend writes for a failure it is about to return as `StorageError::Internal`, `Connection` or `Transient`, so an operator can match the line to the client's request id.
+
+The scope is a Tokio task-local. Both accessors return `None` in a task started with `tokio::spawn` or `spawn_blocking`, in background workers and in tests. A backend does not keep the scope beyond the call that read it. A backend that spawns a task on behalf of a request and wants that task's lines correlated reads `current()` before the spawn and runs the task's future through `request_scope::with_scope_opt`. The two SDK fields are header values the client chose, each at most 256 bytes of printable ASCII (space through tilde) or tab, which cannot hold a line break; treat them as untrusted text and do not use them in a query, a key or a file name.
+
+Construct a scope only through `RequestScope::new` and `with_sdk_headers`; the struct is `#[non_exhaustive]` and may gain fields in a minor release. The engine's own fault lines carry `request_id` and `operation`: `storage internal error` and `backup storage error`, the `storage connection error` and `transient storage error` lines of the shared error mapper, the line for a backup store read that fails during a restore, DeleteBackup's line for a catalog id that cannot be read, and the BatchWriteItem line for the requests a batch did not apply. A backend that returns `Internal`, `Connection` or `Transient` without logging gets one correlated line, except where the engine answers from a task without the scope: a store-backed CreateBackup, and the registration of RestoreTableFromBackup.
+
 ## PostgreSQL-isms in the Default Backend
 
 The PostgreSQL implementation makes backend-specific choices. These are implementation details inside `storage-postgres`, not leaks in the trait abstraction:
@@ -469,7 +516,7 @@ The PostgreSQL implementation makes backend-specific choices. These are implemen
 | `Bootstrapper` | `storage/src/bootstrapper.rs`         | `PostgresBootstrapper` | Init, destroy, migrate |
 | `CredentialStore` | `auth/src/lib.rs`                     | `DbCredentialStore` | SigV4 credential lookup |
 
-All PostgreSQL-specific code lives in `crates/storage-postgres/`. The `server` crate has no direct database dependencies. Backends register at compile time via the `inventory` crate and are selected by name at startup.
+All PostgreSQL-specific code lives in `crates/storage-postgres/`. The `server` crate has no direct database dependencies. A thin binary installs the backend with `extenddb_storage::set_backend` before it starts the shared command line.
 
 ---
 

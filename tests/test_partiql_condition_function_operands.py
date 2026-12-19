@@ -193,6 +193,12 @@ def test_condition_function_as_a_comparison_operand(dynamodb_client, fvtable, co
             "DELETE FROM \"{t}\" WHERE pk = 'fw-w' AND contains(attribute_exists(a), 1)",
             CHECK_FAILED,
         ),
+        # Measured 2026-12-18. With a string as its second operand, only the check
+        # of the first operand keeps this condition out of the MongoDB query.
+        (
+            "UPDATE \"{t}\" SET c = 1 WHERE pk = 'fw-w' AND contains(attribute_exists(a), 'q')",
+            CHECK_FAILED,
+        ),
     ],
 )
 def test_condition_function_as_an_operand_in_a_write(dynamodb_client, htable, statement, refusal):

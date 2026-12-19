@@ -16,6 +16,7 @@ pub mod backup_store;
 pub mod console;
 pub mod dev_credentials;
 pub(crate) mod dev_host_guard;
+pub mod extensions;
 mod handler;
 mod import_export_paths;
 mod import_export_roots;
@@ -65,9 +66,14 @@ pub(crate) fn child_process_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The `axum` this server is built with, for a thin binary's extension routers.
+pub use axum;
 pub use dev_host_guard::{
     dropped_entry_note as dev_host_dropped_entry_note, parse_dev_allowed_hosts,
     rule_line as dev_host_rule_line,
+};
+pub use extensions::{
+    ExtensionMountError, Extensions, RequestObserver, RequestRecord, validate_extension_prefixes,
 };
 pub use request_parse::REQUEST_WORKER_STACK_SIZE;
 pub use run_to_completion::REQUEST_DRAIN_TIMEOUT;
@@ -150,10 +156,35 @@ pub struct AppState {
     pub config_entries: Vec<(String, String)>,
     /// Runtime documentation store. `None` if `docs_dir` is not configured.
     pub docs_store: Option<console::docs_embed::DocsStore>,
+    /// Called once per request after the response is built, when a thin
+    /// binary installed one through [`Extensions::request_observer`]. `None`
+    /// leaves the request path as it was and builds no record.
+    pub request_observer: Option<Arc<dyn extensions::RequestObserver>>,
     /// Whether new requests are admitted, and whether the server must stop:
     /// set while the backend's serving registration is lost
     /// ([`registration`]).
     pub(crate) admission: registration::Admission,
+}
+
+/// The response security headers over the whole app: `X-Content-Type-Options`,
+/// `X-Frame-Options` and `Referrer-Policy`. HSTS is added in [`start_server`]
+/// when TLS is on. A function of its own so the extension mount tests apply
+/// the layer the server applies.
+fn apply_security_headers(app: Router) -> Router {
+    let security_layers = ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::REFERRER_POLICY,
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ));
+    app.layer(security_layers)
 }
 
 /// TLS configuration passed from the binary crate.
@@ -180,6 +211,13 @@ pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// When `tls` is `Some`, the server serves HTTPS using `axum-server` with rustls.
 /// When `tls` is `None`, the server serves plaintext HTTP.
 ///
+/// `extension_routers` are a thin binary's HTTP routers (see
+/// [`Extensions::http`]). Each is mounted after the built-in routes and before
+/// the response security layer, so an extension response carries the security
+/// headers too. A prefix that is not absolute, is `/`, has a segment that
+/// [`Extensions::http`] refuses, or collides with a built-in route or an
+/// earlier extension is an error and the server does not start.
+///
 /// It stops on SIGINT or SIGTERM, or when `state`'s admission asks for a
 /// stop after the serving registration was lost; both drain the listener
 /// the same way and remove the PID file.
@@ -198,6 +236,7 @@ pub async fn start_server(
     state: AppState,
     pid_file: Option<PathBuf>,
     tls: Option<ServerTlsConfig>,
+    extension_routers: Vec<(String, Router)>,
 ) -> Result<bool, anyhow::Error> {
     // SP-WIRE-007: DynamoDB request body limit is 16 MB.
     const DYNAMODB_BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -285,6 +324,12 @@ pub async fn start_server(
             );
     }
 
+    // Thin-bin extension routers go after the built-in nests and before the
+    // security layer, so their responses carry the security headers too. A
+    // refused prefix is a startup error.
+    let app =
+        extensions::mount_extensions(app, extension_routers).map_err(|e| anyhow::anyhow!("{e}"))?;
+
     let requests = run_to_completion::Requests::new(
         run_to_completion::MAX_REQUESTS_IN_FLIGHT,
         request_timeout,
@@ -323,21 +368,6 @@ pub(crate) fn with_request_layers(
     dev_mode: bool,
     dev_allowed_hosts: std::sync::Arc<[String]>,
 ) -> Router {
-    // Security headers applied to all responses.
-    let security_layers = ServiceBuilder::new()
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::REFERRER_POLICY,
-            HeaderValue::from_static("strict-origin-when-cross-origin"),
-        ));
-
     // Every route runs on a task of its own, so a client that closes the
     // connection does not stop a request part way through its writes.
     let app = app.layer(axum::middleware::from_fn_with_state(
@@ -356,16 +386,15 @@ pub(crate) fn with_request_layers(
     let app = dev_host_guard::install(app, dev_mode, dev_allowed_hosts);
 
     // Refuse a repeated host or authorization header on every route, then
-    // apply security headers to all routes (the refusal carries them too).
-    // A body that stops delivering data for `request_timeout` errors out, so a
-    // client that announces a Content-Length it never sends cannot hold the
-    // connection open. The handler answers that error with 408.
-    let app = app
-        .layer(axum::middleware::from_fn(
-            repeated_headers::refuse_repeated_headers,
-        ))
-        .layer(security_layers)
-        .layer(RequestBodyTimeoutLayer::new(request_timeout));
+    // apply security headers to all routes, built-in and extension (the
+    // refusal carries them too). A body that stops delivering data for
+    // `request_timeout` errors out, so a client that announces a
+    // Content-Length it never sends cannot hold the connection open. The
+    // handler answers that error with 408.
+    let app = app.layer(axum::middleware::from_fn(
+        repeated_headers::refuse_repeated_headers,
+    ));
+    let app = apply_security_headers(app).layer(RequestBodyTimeoutLayer::new(request_timeout));
 
     // Add HSTS header only when TLS is enabled.
     if tls_enabled {
