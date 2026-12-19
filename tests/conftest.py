@@ -123,16 +123,23 @@ def _poll_interval() -> float:
     return 0.2 if _is_real_dynamodb() else 0.02
 
 
-def wait_for_active(client, table_name: str, timeout: float = 120.0) -> None:
-    """Poll DescribeTable until status is ACTIVE.
+def wait_for_active(client, table_name: str, timeout: float = 120.0, *, indexes: bool = False) -> None:
+    """Poll DescribeTable until status is ACTIVE, and with `indexes` until
+    each global secondary index and vector index is ACTIVE too.
 
     Shared helper — import from conftest instead of duplicating per-module.
     """
     interval = _poll_interval()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        resp = client.describe_table(TableName=table_name)
-        if resp["Table"]["TableStatus"] == "ACTIVE":
+        table = client.describe_table(TableName=table_name)["Table"]
+        if table["TableStatus"] == "ACTIVE" and (
+            not indexes
+            or all(
+                i["IndexStatus"] == "ACTIVE"
+                for i in table.get("GlobalSecondaryIndexes", []) + table.get("VectorIndexes", [])
+            )
+        ):
             return
         time.sleep(interval)
     raise TimeoutError(f"Table {table_name} did not become ACTIVE within {timeout}s")
@@ -241,23 +248,42 @@ def create_and_cleanup_table(dynamodb_client, unique_table_name):
 
     # Cleanup: delete all tables created during the test, then wait for
     # deletion to complete so teardown doesn't race with the next test.
-    for name in created_tables:
+    def delete_and_wait(name: str) -> None:
         try:
             dynamodb_client.delete_table(TableName=name)
         except dynamodb_client.exceptions.ResourceNotFoundException:
-            continue
+            return
         except dynamodb_client.exceptions.ResourceInUseException as e:
-            # Table may be UPDATING (e.g., billing mode switch). Wait for
-            # ACTIVE then retry the delete. A table the test already deleted
-            # is refused too while DELETING; then only wait for it to go.
+            # Table may be UPDATING (e.g., billing mode switch), or have a
+            # global secondary index or vector index that is still being
+            # created, which DeleteTable refuses.
+            # Wait for all of them to be ACTIVE then retry the delete. A table
+            # the test already deleted is refused too while DELETING; then
+            # only wait for it to go.
+            # DynamoDB took about 1000 s to build a GSI that UpdateTable added
+            # to an empty on-demand table (measured in us-east-1 on
+            # 2026-12-15), so against it the wait is 1800 s, the bound of
+            # search_vectors_wire.wait_active.
             if "Table is being deleted" not in str(e):
-                wait_for_active(dynamodb_client, name)
+                timeout = 1800.0 if _is_real_dynamodb() else 120.0
+                wait_for_active(dynamodb_client, name, timeout, indexes=True)
                 try:
                     dynamodb_client.delete_table(TableName=name)
                 except dynamodb_client.exceptions.ResourceNotFoundException:
-                    continue
+                    return
         # Wait for the table to be fully removed.
         wait_for_deleted(dynamodb_client, name)
+
+    # A wait that times out does not end the loop: its TimeoutError is
+    # raised after the loop has tried every table.
+    timeouts: list[str] = []
+    for name in created_tables:
+        try:
+            delete_and_wait(name)
+        except TimeoutError as e:
+            timeouts.append(str(e))
+    if timeouts:
+        raise TimeoutError("; ".join(timeouts))
 def wait_for_deleted(client, table_name: str, timeout: float = 300.0) -> None:
     """Poll DescribeTable until the table no longer exists."""
     interval = _poll_interval()
