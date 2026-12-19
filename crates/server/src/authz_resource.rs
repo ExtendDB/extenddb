@@ -26,6 +26,7 @@
 //! | `ExportTableToPointInTime` | same | the `TableArn` |
 //! | `ImportTable` | same | the new table ARN |
 //! | `Query`/`Scan` (with `IndexName`) | same | `table/<T>/index/<I>` |
+//! | `SearchVectors` | same | `table/<T>/index/<I>` |
 //! | `ListTables` | `ListTables` | `table/*` |
 //! | item/table ops | same | the table ARN (from `TableName`, name or ARN) |
 //!
@@ -255,12 +256,12 @@ fn canonical_resource(arn: &str, region: &str, account_id: &str) -> String {
     }
 }
 
-/// A `BackupArn` with the surrounding ASCII whitespace the engine trims
-/// before it resolves the backup (`check_backup_arn`) trimmed here too, so
-/// authorization evaluates the backup the engine acts on. Without this, a Deny
-/// on a backup ARN would be bypassed by sending the ARN with a trailing
-/// newline: authorization would evaluate `.../backup/<id>\n` and the engine
-/// act on `.../backup/<id>`.
+/// A `BackupArn` with the one trailing line terminator that the engine
+/// strips before it resolves the backup (`trim_backup_arn`) stripped here
+/// too, so authorization evaluates the backup the engine acts on. Without
+/// this, a Deny on a backup ARN would be bypassed by sending the ARN with a
+/// trailing newline: authorization would evaluate `.../backup/<id>\n` and the
+/// engine act on `.../backup/<id>`.
 fn backup_arn_field(input: &Value) -> String {
     str_field(input, "BackupArn")
         .map(|arn| extenddb_core::backup_format::trim_backup_arn(&arn).to_owned())
@@ -294,8 +295,10 @@ fn tag_resource_arn(arn: &str, region: &str, account_id: &str) -> String {
 
 /// Messages DynamoDB returns, before the IAM decision, for a request field
 /// whose ARN is not a valid resource ARN of the kind the field requires
-/// (measured live, `live-r2/arn-kinds-live.json`).
-const INVALID_STREAM_ARN_MESSAGE: &str = "Invalid StreamArn";
+/// (measured live, `live-r2/arn-kinds-live.json`). The stream text is the
+/// core constant, which the `GetShardIterator` handler also answers for an
+/// absent `StreamArn`.
+const INVALID_STREAM_ARN_MESSAGE: &str = extenddb_core::error::INVALID_STREAM_ARN;
 const INVALID_BACKUP_ARN_MESSAGE: &str = "Invalid Backup ARN";
 const INVALID_EXPORT_TABLE_ARN_MESSAGE: &str =
     "One or more parameter values were invalid: tableArn is not a valid ARN";
@@ -331,7 +334,10 @@ fn arn_is_backup(arn: &str) -> bool {
 ///   (DescribeBackup, DeleteBackup) are validated strictly: a value that is not
 ///   a well-formed stream (resp. backup) ARN of the correct kind, including a
 ///   table ARN, an `xrn:` ARN, or an empty partition, is refused before
-///   authorization with `Invalid StreamArn` (resp. `Invalid Backup ARN`). A
+///   authorization with `Invalid StreamArn` (resp. `Invalid Backup ARN`). So
+///   is a backup ARN whose backup id is one or two whitespace characters
+///   ([`extenddb_core::backup_format::has_blank_backup_id`]), which the engine
+///   refuses with the same text after authorization. A
 ///   stream ARN is checked by [`check_stream_arn_scope`]: first its kind and
 ///   its non-empty partition, service and account fields (the check that
 ///   [`validate_stream_arn_kind`] also runs before the cross-account
@@ -374,7 +380,8 @@ pub(crate) fn validate_operation_arns(
         }
         "DescribeBackup" | "DeleteBackup" => {
             if let Some(arn) = present("BackupArn")
-                && !arn_is_backup(extenddb_core::backup_format::trim_backup_arn(arn))
+                && (!arn_is_backup(extenddb_core::backup_format::trim_backup_arn(arn))
+                    || extenddb_core::backup_format::has_blank_backup_id(arn))
             {
                 return Err(DynamoDbError::ValidationException(
                     INVALID_BACKUP_ARN_MESSAGE.to_owned(),
@@ -480,12 +487,12 @@ pub(crate) enum GetRecordsResource {
 /// region and the caller's account, or the token is refused as Invalid rather
 /// than canonicalized and served as the caller's own stream. GetShardIterator
 /// encodes the `StreamArn` it is sent and refuses one outside that scope, so
-/// every iterator issued from the canonical stream ARN passes. An iterator an
-/// earlier build issued from a respelled `StreamArn` (`aws-cn`, `US-EAST-1`,
-/// `DYNAMODB`), every iterator chained from it, and every iterator issued
-/// before a change of `server.region` are refused as Invalid. The service
-/// answers a token it did not issue with `Invalid ShardIterator` (measured
-/// 2026-10-22, `live-r2/iter-live.json`).
+/// every iterator issued from the canonical stream ARN passes. An iterator
+/// issued before a change of `server.region` is refused as Invalid. One that
+/// an earlier release issued is Expired when it carries no stream ARN or one
+/// that passes the same check, and Invalid otherwise, as before this release
+/// (#1936). The service answers a token it did not issue with
+/// `Invalid ShardIterator` (measured 2026-10-22, `live-r2/iter-live.json`).
 pub(crate) fn getrecords_resource(
     input: &Value,
     region: &str,
@@ -495,20 +502,28 @@ pub(crate) fn getrecords_resource(
         .get("ShardIterator")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let in_scope = |arn: &str| match parse_resource_identity(arn) {
+        Some(
+            rid @ ResourceId {
+                sub: Some(Sub::Stream(_)),
+                ..
+            },
+        ) if stream_arn_in_scope(arn, region, account_id) => {
+            Some(canonical(region, account_id, &rid))
+        }
+        _ => None,
+    };
     match extenddb_engine::classify_shard_iterator(token) {
-        extenddb_engine::ShardIteratorClass::Stream(arn) => match parse_resource_identity(&arn) {
-            Some(
-                rid @ ResourceId {
-                    sub: Some(Sub::Stream(_)),
-                    ..
-                },
-            ) if stream_arn_in_scope(&arn, region, account_id) => {
-                GetRecordsResource::Stream(canonical(region, account_id, &rid))
-            }
-            _ => GetRecordsResource::Invalid,
-        },
-        extenddb_engine::ShardIteratorClass::Expired => GetRecordsResource::Expired,
-        extenddb_engine::ShardIteratorClass::Invalid => GetRecordsResource::Invalid,
+        extenddb_engine::ShardIteratorClass::Stream(arn) => {
+            in_scope(&arn).map_or(GetRecordsResource::Invalid, GetRecordsResource::Stream)
+        }
+        extenddb_engine::ShardIteratorClass::Expired(arn)
+            if arn.as_deref().is_none_or(|arn| in_scope(arn).is_some()) =>
+        {
+            GetRecordsResource::Expired
+        }
+        extenddb_engine::ShardIteratorClass::Expired(_)
+        | extenddb_engine::ShardIteratorClass::Invalid => GetRecordsResource::Invalid,
     }
 }
 
@@ -760,12 +775,14 @@ pub(crate) fn authz_targets(
             v.extend(restore);
             v
         }
-        // Query and Scan on an index authorize the index ARN. With a table ARN
-        // in TableName the denial names that ARN with the index appended; any
-        // other ARN in TableName (an index ARN, a malformed resource) names
-        // the canonical index ARN, so the denial never names a resource the
-        // caller did not write.
-        "Query" | "Scan" => {
+        // Query and Scan on an index, and SearchVectors, authorize the index
+        // ARN. The service documents `table/<T>/index/<I>` as the resource for
+        // dynamodb:SearchVectors. A request that names no index (IndexName
+        // missing or empty) authorizes the table, as Query and Scan do. With a table ARN in TableName the denial
+        // names that ARN with the index appended; any other ARN in TableName
+        // (an index ARN, a malformed resource) names the canonical index ARN,
+        // so the denial never names a resource the caller did not write.
+        "Query" | "Scan" | "SearchVectors" => {
             let base = table_resource_arn(&table_name, region, account_id);
             match str_field(input, "IndexName") {
                 Some(idx) if !idx.is_empty() => {
@@ -862,16 +879,16 @@ mod tests {
         t[0].resource.clone()
     }
 
-    /// The engine trims surrounding ASCII whitespace from a `BackupArn`
-    /// before it resolves the backup, so authorization evaluates the trimmed
+    /// The engine strips one trailing line terminator from a `BackupArn`
+    /// before it resolves the backup, so authorization evaluates the stripped
     /// backup and a Deny on it cannot be bypassed with a trailing newline.
     #[test]
-    fn backup_arn_with_surrounding_whitespace_authorizes_the_trimmed_backup() {
+    fn backup_arn_with_a_trailing_line_terminator_authorizes_the_stripped_backup() {
         let arn = format!("arn:aws:dynamodb:{R}:{A}:table/T/backup/01791976431438-73d8d5bc");
         for spelled in [
             format!("{arn}\n"),
-            format!(" {arn}"),
-            format!("\t{arn}\r\n"),
+            format!("{arn}\r\n"),
+            format!("{arn}\u{2028}"),
         ] {
             for op in ["DescribeBackup", "DeleteBackup"] {
                 assert!(validate_operation_arns(op, &json!({ "BackupArn": spelled }), R).is_ok());
@@ -889,7 +906,8 @@ mod tests {
             );
             assert_eq!(
                 (restore[0].action.as_str(), restore[0].resource.as_str()),
-                ("RestoreTableFromBackup", arn.as_str())
+                ("RestoreTableFromBackup", arn.as_str()),
+                "{spelled:?}"
             );
         }
     }
@@ -1429,6 +1447,32 @@ mod tests {
             ),
             None
         );
+        // A backup id of one or two whitespace characters, counted as sent
+        // with its line terminator, is refused here, so a caller with no
+        // Allow gets "Invalid Backup ARN" too. An id of three spaces and a
+        // backup id go on to the IAM decision, which denies such a caller
+        // (measured on 2026-12-08). An id of two spaces and a line terminator
+        // goes on too; the service's order for it was not measured.
+        for (id, refused) in [
+            (" ", true),
+            ("  ", true),
+            ("\t", true),
+            ("\n\n", true),
+            (" \u{85}", true),
+            ("   ", false),
+            ("  \u{85}", false),
+            ("  \u{2028}", false),
+            ("01791976431438-73d8d5bc", false),
+        ] {
+            let arn = format!("arn:aws:dynamodb:us-east-1:1:table/t/backup/{id}");
+            for op in ["DescribeBackup", "DeleteBackup"] {
+                assert_eq!(
+                    err_msg(op, json!({ "BackupArn": arn })).as_deref(),
+                    refused.then_some(INVALID_BACKUP_ARN_MESSAGE),
+                    "{op} {id:?}"
+                );
+            }
+        }
 
         // An absent or empty field is left to the normal path.
         assert_eq!(err_msg("ExportTableToPointInTime", json!({})), None);
@@ -1484,14 +1528,11 @@ mod tests {
             GetRecordsResource::Stream(arn) => assert_eq!(arn, stream),
             _ => panic!("expected Stream"),
         }
-        // A token that carries no stream ARN but a parseable timestamp is the
-        // pre-upgrade shape; it is Expired.
-        let old = extenddb_engine::encode_shard_iterator(
-            "shardId-2",
-            "AFTER_SEQUENCE_NUMBER",
-            "7",
-            1000,
-            "",
+        // A token an earlier release issued, with a parseable timestamp, is
+        // the pre-upgrade shape; it is Expired.
+        let old = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "shardId-2|AFTER_SEQUENCE_NUMBER|7|1000",
         );
         assert!(matches!(
             getrecords_resource(&json!({ "ShardIterator": old }), R, A),
@@ -1543,3 +1584,7 @@ mod supplied_resource_tests;
 /// A point-in-time restore authorizes its target before its source (issue #446).
 #[cfg(test)]
 mod restore_order_tests;
+
+/// SearchVectors authorizes the vector index it searches.
+#[cfg(test)]
+mod search_vectors_tests;

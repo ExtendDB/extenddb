@@ -345,17 +345,18 @@ enum BackupCommand {
             long,
             value_name = "ARN",
             action = clap::ArgAction::Append,
-            conflicts_with_all = ["adopt_store", "prune_missing"]
+            conflicts_with_all = ["adopt_store", "prune_missing"],
+            value_parser = |s: &str| Ok::<_, String>(s.trim().to_owned())
         )]
         forget_backup: Vec<String>,
     },
     /// Copy in-catalog backups into the configured backup store, each under its own ARN, and
     /// replace each by its catalog row. Takes the maintenance claim first (every backup and
     /// restore job answers LimitExceededException until it ends) and waits for running jobs; on
-    /// SQLite it needs the server stopped. Refuses a backup a 0.1.x release took (its backup id
-    /// has the 13-digit shape a 0.1.x release issued) and one with an item the item check refuses
-    /// or a definition the legacy restore refuses, keeping its in-catalog backup; restore such a
-    /// backup and take a new one.
+    /// SQLite it needs the server stopped. Refuses a backup that 0.1.14 or an earlier release
+    /// took (its backup id has the 13-digit shape those releases issued) and one with an item
+    /// the item check refuses or a definition the legacy restore refuses, keeping its
+    /// in-catalog backup; restore such a backup and take a new one.
     /// With --all it then cleans up after deleted in-catalog backups: what a stopped run left
     /// under each one's prefix is deleted, and its record removed.
     #[command(group(clap::ArgGroup::new("backups").required(true).args(["arn", "all"])))]
@@ -659,6 +660,7 @@ async fn open_catalog(
     options.beside_server = mode == Mode::Read;
     options.startup_recovery = false;
     options.command = Some(command);
+    options.key_source = crate::util::command_key_source(app_config)?;
     let mut storage_config = app_config.storage.clone();
     storage_config.set_instance_id(&format!(
         "{}:backup-command",
@@ -678,6 +680,7 @@ async fn open_catalog(
                 release,
                 app_config,
                 Some(config_path),
+                false,
             )
             .await
             .into());
@@ -3338,7 +3341,8 @@ mod tests {
 
     /// `backup sync`'s options as clap parses them: the three store options
     /// conflict with each other, with `--adopt-store` and with
-    /// `--prune-missing`; `--forget-backup` repeats, its ARNs in order.
+    /// `--prune-missing`; `--forget-backup` repeats, its ARNs in order and
+    /// trimmed.
     #[test]
     fn the_store_options_conflict_and_forget_backup_repeats() {
         use clap::Parser;
@@ -3371,7 +3375,7 @@ mod tests {
                 "{refused:?}"
             );
         }
-        match parse(&["sync", "--forget-backup", "a", "--forget-backup", "b"]).unwrap() {
+        match parse(&["sync", "--forget-backup", "a", "--forget-backup", " b\t"]).unwrap() {
             super::BackupCommand::Sync {
                 forget_backup,
                 move_store: None,

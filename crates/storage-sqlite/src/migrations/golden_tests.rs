@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Golden tests for SQLite migrations 2 to 4, 6 and 9, each run on a released
+//! Golden tests for SQLite migrations 2 to 4, 6, 9 and 15, each run on a released
 //! catalog with the damage or the content its body handles, and migration
 //! 1's accepted and converged pre-release shapes.
 
@@ -20,7 +20,10 @@ use super::tests::{
 /// blobs in hex, and NULL as `NULL`.
 async fn dump(db: &Path, sql: &str) -> String {
     let pool = plain_pool(db).await;
-    let rows = sqlx::query(sql).fetch_all(&pool).await.expect(sql);
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(&pool)
+        .await
+        .expect(sql);
     pool.close().await;
     let mut out = format!("-- {sql}\n");
     for row in rows {
@@ -327,7 +330,7 @@ async fn every_policy_document(db: &Path) -> String {
     text
 }
 
-/// Record what a release before 1.0 leaves when it writes to a migrated
+/// Record what a release before 0.1.15 leaves when it writes to a migrated
 /// catalog, then reconverge: migration 2 is named as skipped, and the
 /// catalog is current again.
 async fn reconverge_after_an_older_release_wrote(db: &Path) {
@@ -349,7 +352,7 @@ async fn reconverge_after_an_older_release_wrote(db: &Path) {
     assert_eq!(status(db).await, CatalogStatus::Current { version: LATEST });
 }
 
-/// From 1.0 on a `dynamodb:ResourceTag` key written through the API has no
+/// From 0.1.15 on a `dynamodb:ResourceTag` key written through the API has no
 /// effect, as on the service. Migration 2 is not convergent, so a reconverge
 /// leaves a policy written after it, in each of the six places, with the
 /// text it was written with, and so with the decision it had.
@@ -779,4 +782,41 @@ async fn migration_9_adds_the_warm_throughput_columns() {
         .await,
     );
     golden("0009_warm_throughput", &text);
+}
+
+/// Migration 15 adds `table_class_updates` to `tables` of a released catalog,
+/// leaving every existing row NULL (no recorded change), and running it again
+/// changes nothing.
+#[tokio::test]
+async fn migration_15_adds_the_table_class_updates_column() {
+    let db = temp_db("m15");
+    load_dump(&db, DEV_0_1_14).await;
+    let columns =
+        "SELECT COUNT(*) FROM pragma_table_info('tables') WHERE name = 'table_class_updates'";
+    assert_eq!(
+        count(&db, columns).await,
+        0,
+        "the 0.1.14 catalog predates it"
+    );
+    run(&db).await.expect("migrate");
+    let report = reconverge(&db).await.expect("reconverge");
+    assert!(report.applied.iter().any(|s| s.id == 15), "{report:?}");
+    assert_eq!(
+        status(&db).await,
+        CatalogStatus::Current { version: LATEST }
+    );
+    let mut text = dump(
+        &db,
+        "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info('tables') \
+         WHERE name = 'table_class_updates'",
+    )
+    .await;
+    text.push_str(
+        &dump(
+            &db,
+            "SELECT table_name, table_class_updates FROM tables ORDER BY table_name",
+        )
+        .await,
+    );
+    golden("0015_table_class_updates", &text);
 }

@@ -122,6 +122,14 @@ pub trait VectorIndexBuild: Send {
 /// # Errors
 /// Propagates the first batch or heartbeat failure; rows already committed by
 /// earlier batches stay in place for the recovery rebuild to supersede.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "its callers are complete_build and rebuild_index, and none of theirs runs on \
+              wasm32: extenddb-storage-postgres is not part of that build, and \
+              extenddb-storage-sqlite calls them from its UpdateTable vector backfill, which \
+              no request starts there because creating a vector index is refused, and from \
+              its index recovery, which only the server's startup and worker run"
+)]
 pub async fn run_backfill<B: VectorIndexBuild>(
     ops: &mut B,
     batch_size: i64,
@@ -161,6 +169,13 @@ pub async fn run_backfill<B: VectorIndexBuild>(
 /// recovery repairs (its stuck-build sweep at runtime, its reconciler at
 /// startup). Flipping to ACTIVE on error would publish a partially populated
 /// index, and there is no failure state on the wire for an index to sit in.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "its callers are the UpdateTable vector-index backfills of \
+              extenddb-storage-sqlite and extenddb-storage-postgres, and neither runs on \
+              wasm32: the PostgreSQL backend is not part of that build, and there a request \
+              to create a vector index is refused, so the SQLite backend starts no backfill"
+)]
 pub async fn complete_build<B: VectorIndexBuild>(
     mut ops: B,
     index_name: &str,
@@ -248,10 +263,41 @@ pub async fn rebuild_index<B: VectorIndexBuild>(
     Ok(outcome.written)
 }
 
+/// How long a vector index that `UpdateTable` adds stays in the
+/// resource-allocation phase (`CREATING` with `Backfilling: false`) before
+/// its backfill starts: `control_plane_delay_secs`, or the stored value of the
+/// `vector_allocation_phase_delay_ms` test lever (`lever_ms`) when that is
+/// longer. An absent or unreadable lever is zero.
+#[must_use]
+pub fn allocation_phase(lever_ms: Option<&str>, control_plane_delay_secs: f64) -> Duration {
+    let lever = Duration::from_millis(lever_ms.and_then(|v| v.parse().ok()).unwrap_or(0));
+    lever.max(Duration::try_from_secs_f64(control_plane_delay_secs).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn the_allocation_phase_is_the_control_plane_delay_or_a_longer_lever() {
+        let ms = Duration::from_millis;
+        for (lever, control_plane, expected) in [
+            (None, 0.25, ms(250)),
+            (Some("0"), 0.05, ms(50)),
+            (Some("4000"), 0.25, ms(4000)),
+            (Some("100"), 2.0, ms(2000)),
+            (Some("x"), 0.25, ms(250)),
+            (None, 0.0, Duration::ZERO),
+            (Some("30"), -1.0, ms(30)),
+        ] {
+            assert_eq!(
+                allocation_phase(lever, control_plane),
+                expected,
+                "lever {lever:?}, control plane {control_plane}"
+            );
+        }
+    }
 
     /// A scripted backend: each entry is one batch's outcome, and every
     /// primitive call is recorded so the tests assert the driver's ordering

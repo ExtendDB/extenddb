@@ -3,8 +3,7 @@
 
 //! `update_item` implementation for the Cassandra backend.
 
-use cdrs_tokio::consistency::Consistency;
-use cdrs_tokio::query::BatchQueryBuilder;
+use crate::cassandra_util::PolicySession as _;
 use extenddb_core::expression::{self, Expr, ExpressionMaps, UpdateAction};
 use extenddb_core::types::{Item, KeyType, TableKeyInfo};
 use extenddb_core::validation;
@@ -13,19 +12,39 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{parse_sk, pk_to_text, sk_column};
 
 use super::ddl::data_table_name;
+use super::delete_item::{ttl_claim_backoff, ttl_claim_window_ms};
 use super::{json_to_item, query_with_pk_sk};
 use crate::CassandraEngine;
+use crate::cassandra_util::Stmt;
 use crate::stream_util::stream_record_statement;
 
 // 400 KB limit from DynamoDB specification
 const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
 
 /// Maximum OCC retry attempts before giving up.
-const OCC_MAX_RETRIES: u32 = 20;
-/// Base sleep for OCC backoff in milliseconds.
-const OCC_BASE_DELAY_MS: u64 = 2;
-/// Exponent cap for OCC backoff (max sleep = base * 2^cap = 16ms).
-const OCC_EXP_CAP: u32 = 3;
+const OCC_MAX_RETRIES: u32 = 40;
+
+/// Sleep before the retry after zero-based attempt `attempt`, and return the
+/// window in milliseconds that the sleep is below. All three retry sites of
+/// `update_item_impl` and the retry loops of PutItem and DeleteItem sleep
+/// through this function, so the windows cannot drift apart. UpdateItem keeps
+/// its own, larger attempt count.
+///
+/// The window was 2 ms doubling to 16 ms and added up to 286 ms over all
+/// retries. Then some of 50 concurrent `ADD` calls on one item used every
+/// attempt when five servers shared one Cassandra node (144 of 100,000 calls
+/// in the runs of #878). The windows of `ttl_claim_window_ms` add up to
+/// 8,956 ms over the 40 sleeps.
+///
+/// A test that armed `record_update_item_sleeps` for `account_id` gets the
+/// window recorded and no sleep.
+pub(crate) async fn occ_backoff(account_id: &str, attempt: u32) -> u64 {
+    let window_ms = ttl_claim_window_ms(attempt);
+    if !crate::test_hooks::update_item_sleep_skipped(account_id, window_ms) {
+        ttl_claim_backoff(attempt).await;
+    }
+    window_ms
+}
 
 impl CassandraEngine {
     /// Implementation of `DataEngine::update_item`.
@@ -103,9 +122,7 @@ impl CassandraEngine {
                     if attempt == OCC_MAX_RETRIES {
                         return Err(StorageError::TransactionConflict(message));
                     }
-                    let window_ms = OCC_BASE_DELAY_MS * (1u64 << attempt.min(OCC_EXP_CAP));
-                    let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-                    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                    occ_backoff(&key_info.account_id, attempt).await;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -188,19 +205,23 @@ impl CassandraEngine {
             let item_json_str = item_json.to_string();
 
             let ttl_claim = if ttl_config.is_some() {
-                match self
-                    .acquire_ttl_mutation_claim(key_info, key, pre_mutation_item.as_ref())
-                    .await
-                {
+                let claim_result =
+                    if crate::test_hooks::update_item_claim_lost(&key_info.account_id) {
+                        Err(StorageError::TransactionConflict(
+                            "Item is being modified by a concurrent operation".to_owned(),
+                        ))
+                    } else {
+                        self.acquire_ttl_mutation_claim(key_info, key, pre_mutation_item.as_ref())
+                            .await
+                    };
+                match claim_result {
                     Ok(claim) => claim,
                     // Losing the claim is the same class of event as losing the
                     // OCC race: the image moved, so re-read and rebuild rather
                     // than failing the caller's write.
                     Err(StorageError::TransactionConflict(_)) => {
                         if attempt < OCC_MAX_RETRIES {
-                            let window_ms = OCC_BASE_DELAY_MS * (1u64 << attempt.min(OCC_EXP_CAP));
-                            let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-                            tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                            occ_backoff(&key_info.account_id, attempt).await;
                         }
                         continue;
                     }
@@ -209,11 +230,16 @@ impl CassandraEngine {
             } else {
                 None
             };
-            let mutation_timestamp = ttl_claim.map(|_| chrono::Utc::now().timestamp_micros());
+            let mutation_timestamp = ttl_claim.map(|_| {
+                chrono::Utc::now().timestamp_micros()
+                    + crate::test_hooks::update_item_timestamp_lead_micros(&key_info.account_id)
+            });
 
             // --- WRITE (with OCC or TTL-claim guard) ---
-            let write_result = self
-                .occ_write(
+            let write_result = if crate::test_hooks::update_item_write_lost(&key_info.account_id) {
+                Ok(false)
+            } else {
+                self.occ_write(
                     &data_keyspace,
                     &ddb_table,
                     &pk_text,
@@ -233,17 +259,16 @@ impl CassandraEngine {
                     ttl_claim,
                     mutation_timestamp,
                 )
-                .await;
-            // On success the claimed path's batch cleared the claim columns at
-            // its pinned timestamp; the detached exact release covers a
-            // trailing local clock. A failed write may still hold the claim,
-            // so it releases synchronously.
-            if write_result.is_err() {
-                self.release_ttl_mutation_claim(key_info, key, ttl_claim)
-                    .await;
-            } else {
-                self.spawn_release_ttl_claim(key_info, key, ttl_claim);
-            }
+                .await
+            };
+            // The batches leave the claim in place (`occ_write`), so the
+            // request releases it through Paxos before it answers, whether the
+            // write landed or not. The guard is taken only once the batches
+            // answered: a request dropped with a batch in flight keeps its
+            // claim until it expires, since a release that reached Cassandra
+            // before that batch would let the next writer start from the
+            // image the batch replaces.
+            self.release_taken_ttl_claim(key_info, key, ttl_claim).await;
             let applied = write_result?;
 
             if applied {
@@ -252,9 +277,7 @@ impl CassandraEngine {
 
             // Lost the race — back off and retry.
             if attempt < OCC_MAX_RETRIES {
-                let window_ms = OCC_BASE_DELAY_MS * (1u64 << attempt.min(OCC_EXP_CAP));
-                let sleep_ms = rand::random::<u64>() % window_ms.max(1);
-                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                occ_backoff(&key_info.account_id, attempt).await;
             }
         }
 
@@ -284,7 +307,7 @@ impl CassandraEngine {
             let q = format!(
                 "SELECT item_data, version, prepared_txn_id FROM {data_keyspace}.{ddb_table} WHERE pk = ? AND {sk_col} = ?"
             );
-            let result = query_with_pk_sk(&self.session, &q, pk_text, sk).await?;
+            let result = query_with_pk_sk(&self.session, &q, Stmt::Read, pk_text, sk).await?;
             result
                 .response_body()
                 .map_err(|e| StorageError::Internal(format!("occ_read response_body: {e}")))?
@@ -310,8 +333,11 @@ impl CassandraEngine {
         };
 
         let prepared_txn_id: Option<uuid::Uuid> = row.get_by_name("prepared_txn_id").ok().flatten();
-        if prepared_txn_id.is_some() {
-            return Err(super::delete_item::concurrent_owner_error(ttl_enabled));
+        if let Some(owner) = prepared_txn_id {
+            return Err(super::delete_item::concurrent_owner_error(
+                ttl_enabled,
+                owner,
+            ));
         }
 
         // Static partition metadata can produce a physical row with no logical item.
@@ -347,18 +373,20 @@ impl CassandraEngine {
         ttl_claim: Option<uuid::Uuid>,
         mutation_timestamp: Option<i64>,
     ) -> Result<bool, StorageError> {
-        let stream_stmt = stream.and_then(|cap| {
-            stream_record_statement(
-                data_keyspace,
-                &key_info.table_id,
-                key_info,
-                pre_mutation_item,
-                Some(new_item),
-                cap,
-                &self.hlc,
-                self.stream_retention_seconds,
-            )
-        });
+        let (stream_stmt, stream_unstored) = stream
+            .and_then(|cap| {
+                stream_record_statement(
+                    data_keyspace,
+                    &key_info.table_id,
+                    key_info,
+                    pre_mutation_item,
+                    Some(new_item),
+                    cap,
+                    &self.hlc,
+                    self.stream_retention_seconds,
+                )
+            })
+            .unzip();
 
         // The version this write stores, and the write timestamp of the index
         // rows it produces (see `data::version`). On the claimed path the clock
@@ -427,7 +455,7 @@ impl CassandraEngine {
             // Preserve f997485's Paxos linearization for ordinary writes.
             let result = self
                 .session
-                .query_with_values(&lwt_cql, lwt_qv)
+                .run(Stmt::Lwt, &lwt_cql, lwt_qv)
                 .await
                 .map_err(|e| StorageError::Internal(format!("occ_write lwt: {e}")))?;
             if !crate::cassandra_util::lwt_applied(&result)? {
@@ -439,119 +467,105 @@ impl CassandraEngine {
         }
 
         // Cassandra cannot mix an LWT with non-LWT statements in one batch. For a
-        // claimed row, the exact claim is the fence and the base write joins this
-        // LOGGED BATCH at the pinned mutation timestamp: the claim cells it
-        // clears must not land above a later claim's Paxos timestamp, so the
-        // batch stays on the wall clock and the claim serializes the writers.
-        // For an unclaimed row, the LWT above commits first and this batch
-        // durably records all secondary effects and reconciliation work. Its
-        // index statements carry the version that LWT stored, so index rows
-        // resolve in base-row commit order, and its queue rows and stream
-        // record keep Cassandra's timestamp (`data::version`).
-        let mut batch = BatchQueryBuilder::new().with_consistency(Consistency::LocalQuorum);
-        if let Some(timestamp) = mutation_timestamp {
-            batch = batch.with_timestamp(timestamp);
+        // claimed row, the exact claim is the fence and the base write joins the
+        // claimed write's batches at the pinned mutation timestamp, so a
+        // request that resumes after its claim expired lands below any owner
+        // that committed in the meantime (`run_claimed_write`). The batches
+        // leave the claim columns alone: Cassandra stamps a Paxos write at
+        // millisecond precision, so a null they wrote at the microsecond
+        // application clock could sit above the next writer's claim and hide
+        // it (#1541). The caller releases the claim through Paxos once the
+        // last batch is in. For an unclaimed row, the LWT above
+        // commits first and the batches after it record all secondary effects.
+        // Their index statements carry the version that LWT stored, so index
+        // rows resolve in base-row commit order, and their queue rows and
+        // stream record keep Cassandra's timestamp (`data::version`). A large
+        // item's effects run as several batches (`data::write_batches`); a
+        // failure between two leaves the later effects unwritten, as a failure
+        // after the LWT leaves all of them.
+        if mutation_timestamp.is_some() {
+            crate::test_hooks::after_ttl_claim(&key_info.account_id).await;
         }
         let index_stamp = mutation_timestamp.is_none().then_some(next_version);
-
-        if ttl_claim.is_some() {
-            let (update_cql, update_qv) = if let (Some(sk), Some(sk_col)) = (sk, sk_col) {
-                let cql = format!(
-                    "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ?, \
-                     prepared_txn_id = null, prepared_txn_timestamp = null \
-                     WHERE pk = ? AND {sk_col} = ?"
-                );
-                let vals = vec![
-                    item_json_str.into(),
-                    next_version.into(),
-                    cdrs_tokio::types::value::Value::from(pk_text),
-                    super::index::sk_to_value(sk),
-                ];
-                (cql, cdrs_tokio::query::QueryValues::SimpleValues(vals))
-            } else {
-                let cql = format!(
-                    "UPDATE {data_keyspace}.{ddb_table} SET item_data = ?, version = ?, \
-                     prepared_txn_id = null, prepared_txn_timestamp = null WHERE pk = ?"
-                );
-                let vals = vec![
-                    item_json_str.into(),
-                    next_version.into(),
-                    cdrs_tokio::types::value::Value::from(pk_text),
-                ];
-                (cql, cdrs_tokio::query::QueryValues::SimpleValues(vals))
-            };
-            batch = batch.add_query(update_cql, update_qv);
-        }
-
-        if !indexes.is_empty() {
-            super::index::sync_indexes_at(
-                &mut batch,
+        let ttl = ttl_attribute.map(|attribute| super::write_effects::TtlWrite {
+            attribute,
+            generation: ttl_generation,
+            reconcile: ttl_claim.is_some(),
+        });
+        let (effects, async_enqueued) = self
+            .write_effect_units(
                 data_keyspace,
-                &key_info.key_schema,
-                &key_info.attribute_definitions,
+                key_info,
                 indexes,
                 pre_mutation_item,
-                Some(new_item),
+                new_item,
                 sys_delay,
                 index_stamp,
-            )?;
-        }
-
-        let async_enqueued = if indexes.is_empty() {
-            0
-        } else {
-            super::index::enqueue_async_indexes(
-                &self.session,
-                &mut batch,
-                data_keyspace,
-                key_info,
-                indexes,
-                pre_mutation_item,
-                Some(new_item),
-                sys_delay,
                 next_version,
+                ttl,
+                stream_stmt.zip(stream_unstored),
             )
-            .await?
-        };
+            .await?;
 
-        if let (Some(_), Some(attribute)) = (ttl_claim, ttl_attribute) {
-            super::ttl::add_ttl_reconciliation_mutation(
-                &mut batch,
-                data_keyspace,
-                key_info,
-                attribute,
-                new_item,
-            )?;
+        match (ttl_claim, mutation_timestamp) {
+            (Some(_), Some(timestamp)) => {
+                let base = super::write_effects::ClaimedBase {
+                    keyspace: data_keyspace,
+                    table: ddb_table,
+                    pk_text,
+                    sk: sk.zip(sk_col),
+                    item_json: item_json_str,
+                    version: next_version,
+                };
+                self.run_claimed_write(
+                    &base,
+                    effects,
+                    key_info,
+                    new_item,
+                    ttl_attribute,
+                    ttl_generation,
+                    timestamp,
+                )
+                .await?;
+            }
+            (Some(_), None) => {
+                return Err(StorageError::Internal(
+                    "occ_write: a claimed write carries no mutation timestamp".to_owned(),
+                ));
+            }
+            (None, timestamp) => {
+                self.run_units(data_keyspace, effects, timestamp, "occ_write batch")
+                    .await?;
+            }
         }
-
-        if let (Some(attribute), Some(generation)) = (ttl_attribute, ttl_generation) {
-            super::ttl::add_ttl_queue_mutations(
-                &mut batch,
-                data_keyspace,
-                key_info,
-                attribute,
-                generation,
-                pre_mutation_item,
-                Some(new_item),
-            )?;
-        }
-
-        if let Some(stmt) = stream_stmt {
-            batch = batch.add_query(stmt, cdrs_tokio::query::QueryValues::SimpleValues(vec![]));
-        }
-
-        let built = batch
-            .build()
-            .map_err(|error| StorageError::Internal(error.to_string()))?;
-        self.session
-            .batch(built)
-            .await
-            .map_err(|error| StorageError::Internal(format!("occ_write batch: {error}")))?;
 
         if async_enqueued > 0 {
             self.gsi_queue.notify_workers();
         }
 
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OCC_MAX_RETRIES;
+    use crate::data::delete_item::ttl_claim_window_ms;
+
+    #[test]
+    fn window_starts_at_4_ms_and_stops_at_256_ms() {
+        assert_eq!(ttl_claim_window_ms(0), 4);
+        assert_eq!(ttl_claim_window_ms(6), 256);
+        assert_eq!(ttl_claim_window_ms(OCC_MAX_RETRIES), 256);
+    }
+
+    /// The loop sleeps after each lost attempt but the last, each sleep below
+    /// its window. With the old 16 ms cap the windows added up to 286 ms, and
+    /// some of 50 concurrent `ADD` calls on one item used every attempt in
+    /// the five-server runs.
+    #[test]
+    fn retry_windows_add_up_to_8956_ms() {
+        let windows: u64 = (0..OCC_MAX_RETRIES).map(ttl_claim_window_ms).sum();
+        assert_eq!(windows, 8_956);
     }
 }

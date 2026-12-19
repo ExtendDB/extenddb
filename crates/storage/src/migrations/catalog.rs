@@ -16,6 +16,8 @@ use super::ledger::LedgerRow;
 use super::registry::MigrationId;
 use super::status::{CatalogStatus, MigrationError, RunReport};
 use super::table::{Kind, Migration, StoreKind};
+use crate::management_store::{ManagementStore, SettingsStore};
+use crate::server_components::KeySource;
 
 /// One migration of a backend's table, as `migrate --list` prints it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +100,10 @@ impl std::fmt::Debug for HeldLock {
 
 /// The deployment a command works on, with the values the command's flags
 /// gave (parsed by the command, or resolved by `init`'s bootstrapper). A
-/// backend reads these fields and never the command line.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// backend reads these fields and never the command line. `Debug` prints
+/// neither connection string: `location` and `data_connection` can carry a
+/// password.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Target {
     /// The deployment's storage location as the config file gives it
     /// (`[storage.<backend>]`): on SQLite the database file, on PostgreSQL
@@ -115,6 +119,15 @@ pub struct Target {
     /// The data store's connection string, which `init` records with
     /// migration 1. Only `init` sets it.
     pub data_connection: Option<String>,
+    /// The key the command read (`[auth.encryption] key_file`, or the
+    /// catalog key). On PostgreSQL the backend opens the data connection
+    /// string row of a catalog with a key ring with it (RFC-0000 section 12).
+    /// Default [`KeySource::CatalogKey`]. Its `Debug` prints no key bytes.
+    pub key_source: KeySource,
+    /// `encryption-key switch` only: the backend accepts a plaintext
+    /// `data_database_connection_string` row while the ring's
+    /// `switch_from_catalog_key` is true. Every other caller leaves it false.
+    pub plaintext_data_connection: bool,
 }
 
 impl Target {
@@ -125,6 +138,22 @@ impl Target {
             location: location.into(),
             ..Self::default()
         }
+    }
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target")
+            .field("location", &"<connection string>")
+            .field("data_store", &self.data_store)
+            .field("admin", &self.admin)
+            .field(
+                "data_connection",
+                &self.data_connection.as_ref().map(|_| "<connection string>"),
+            )
+            .field("key_source", &self.key_source)
+            .field("plaintext_data_connection", &self.plaintext_data_connection)
+            .finish()
     }
 }
 
@@ -142,6 +171,16 @@ impl std::fmt::Debug for AdminRole {
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .finish()
     }
+}
+
+/// The catalog's stores under a held migration lock
+/// ([`CatalogMigrations::locked_stores`]), for `switch`, `rotate` and
+/// `reset` (RFC-0000 section 8, common rules).
+pub trait LockedStores: Send + Sync {
+    /// The rows of `access_keys` and `iam_sessions`.
+    fn management(&self) -> &dyn ManagementStore;
+    /// The settings rows.
+    fn settings(&self) -> &dyn SettingsStore;
 }
 
 /// A backend's catalog migrations, for the deployment a [`Target`] names.
@@ -185,6 +224,28 @@ pub trait CatalogMigrations: Send + Sync {
         false
     }
 
+    /// Whether the store at `target` exists only inside the server process
+    /// that opens it, as an in-memory SQLite database does: that server
+    /// creates the catalog when it starts, and no other process can read
+    /// its status, so `serve` reads none before it starts. Opens nothing;
+    /// `false` (the default) for every store another process can open.
+    fn in_process(&self, target: &Target) -> bool {
+        let _ = target;
+        false
+    }
+
+    /// Whether a dev build's server creates its catalog in the store at
+    /// `target`, whose status is `Uninitialized`. `true` (the default) when
+    /// the backend's server factory creates the catalog in any such store.
+    /// A backend whose factory refuses an uninitialized store that holds
+    /// another program's data, as `Uninitialized`, returns `false` for one
+    /// (SQLite: a database file with tables), so `serve` refuses it before
+    /// it forks with the refusal the factory gives after. Read-only.
+    async fn server_creates_catalog(&self, target: &Target) -> Result<bool, MigrationError> {
+        let _ = target;
+        Ok(true)
+    }
+
     /// The catalog status. Takes no lock and writes nothing, so it runs
     /// beside a server.
     async fn status(&self, target: &Target) -> Result<CatalogStatus, MigrationError>;
@@ -202,6 +263,16 @@ pub trait CatalogMigrations: Send + Sync {
         self.status(target).await
     }
 
+    /// The catalog status for a command that runs beside a server and reads
+    /// and writes rows of the catalog store only (`encryption-key rewrap` and
+    /// `set-data-connection`). Takes no lock and writes nothing. The status
+    /// as [`CatalogMigrations::status`] reads it by default; PostgreSQL reads
+    /// the catalog database alone, so the data connection string row, which
+    /// a catalog with a key ring keeps encrypted, is not read.
+    async fn catalog_store_status(&self, target: &Target) -> Result<CatalogStatus, MigrationError> {
+        self.status(target).await
+    }
+
     /// The catalog store's ledger rows, in id order, for `verify` to print
     /// their notes. Read-only; empty for a store with no ledger.
     async fn catalog_ledger(&self, target: &Target) -> Result<Vec<LedgerRow>, MigrationError>;
@@ -210,6 +281,23 @@ pub trait CatalogMigrations: Send + Sync {
     /// process holds it ([`MigrationError::Locked`] after, exit 6). The lock
     /// carries what [`CatalogMigrations::run`] needs of `target`.
     async fn lock(&self, target: &Target, timeout: Duration) -> Result<HeldLock, MigrationError>;
+
+    /// [`lock`](Self::lock) for a server that starts under `catalog_upgrade
+    /// = "apply"` ([`WhenCurrent::Release`]), which serves a catalog that
+    /// another process migrated while it waited: `Ok(None)`, with no lock
+    /// held, when a status read finds the catalog `Current` or
+    /// `AheadCompatible` ([`nothing_to_apply`]). PostgreSQL reads the status
+    /// before each attempt to take the lock, SQLite between its attempts, and
+    /// Cassandra and MongoDB once they hold the lock, before they wait for
+    /// running servers. The default takes the lock as [`lock`](Self::lock)
+    /// does.
+    async fn lock_unless_migrated(
+        &self,
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<HeldLock>, MigrationError> {
+        self.lock(target, timeout).await.map(Some)
+    }
 
     /// Run the migrations under a lock this backend took.
     async fn run(
@@ -231,11 +319,31 @@ pub trait CatalogMigrations: Send + Sync {
         drop(lock);
     }
 
+    /// Open the catalog's stores under `lock`, holding no key, for the
+    /// encryption-key commands that run while every server is stopped
+    /// (RFC-0000 section 8, common rules). On Cassandra and MongoDB the
+    /// stores check the lease before each request, as the stores of a
+    /// migration do. `data_connection` is the PostgreSQL connection string
+    /// that `reset` read from standard input, which takes the place of the
+    /// row (section 8.6). The default refuses, so every backend compiles
+    /// until it overrides it.
+    async fn locked_stores(
+        &self,
+        lock: &HeldLock,
+        data_connection: Option<&str>,
+    ) -> Result<Box<dyn LockedStores>, MigrationError> {
+        let _ = (lock, data_connection);
+        Err(MigrationError::Refused(
+            "this storage backend does not open its stores under the migration lock".to_owned(),
+        ))
+    }
+
     /// Notes about the deployment that its status does not show, for the
-    /// preview and `verify` to print and `migrate --yes` to check before it
-    /// takes the lock ([`before_lock`]). On PostgreSQL: tables and sequences
-    /// the application role does not own. Read-only, like the status. None
-    /// by default.
+    /// preview and `verify` to print, and for `migrate --yes` and a server
+    /// under `catalog_upgrade = "apply"` to check before they take the lock
+    /// ([`before_lock`]). On PostgreSQL: tables and sequences the
+    /// application role does not own. Read-only, like the status. None by
+    /// default.
     async fn status_notes(&self, target: &Target) -> Result<Vec<StatusNote>, MigrationError> {
         let _ = target;
         Ok(Vec::new())
@@ -305,16 +413,19 @@ pub async fn policy_rewrite_lines(
 pub struct StatusNote {
     /// The line the preview and `verify` print.
     pub text: String,
-    /// Whether `migrate --yes` refuses before it takes the lock while the
-    /// note holds and the run would apply something.
+    /// Whether `migrate --yes`, and a server under `catalog_upgrade =
+    /// "apply"`, refuse before they take the lock while the note holds and
+    /// the run would apply something.
     pub refuses_runs: bool,
 }
 
-/// What `migrate --yes` checks before it takes the lock: the backend's
-/// status notes, returned for the operator to read, or a refusal (exit 1)
-/// when a note refuses runs and the run would apply something, which is
-/// every `--reconverge` and a `migrate` whose status is not `Current` or
-/// `AheadCompatible`. `init` creates its objects and checks nothing.
+/// What `migrate --yes`, and a server under `catalog_upgrade = "apply"`,
+/// check before they take the lock: the backend's status notes, returned
+/// for the operator to read, or a refusal (exit 1) when a note refuses runs
+/// and the run would apply something, which is every `--reconverge` and a
+/// `migrate` whose status is not `Current` or `AheadCompatible`. The
+/// refusal names `command`, the command that checks (`migrate --yes`).
+/// `init` creates its objects and checks nothing.
 ///
 /// # Errors
 ///
@@ -324,6 +435,7 @@ pub async fn before_lock(
     migrations: &dyn CatalogMigrations,
     target: &Target,
     kind: RunKind,
+    command: &str,
 ) -> Result<Vec<StatusNote>, MigrationError> {
     if kind == RunKind::Create {
         return Ok(Vec::new());
@@ -337,19 +449,13 @@ pub async fn before_lock(
     if refusing.is_empty() {
         return Ok(notes);
     }
-    if kind == RunKind::Migrate {
-        let status = migrations.status(target).await?;
-        if matches!(
-            status,
-            CatalogStatus::Current { .. } | CatalogStatus::AheadCompatible { .. }
-        ) {
-            return Ok(notes);
-        }
+    if kind == RunKind::Migrate && nothing_to_apply(&migrations.status(target).await?) {
+        return Ok(notes);
     }
     // One note per line, as the preview prints them, so the statements
     // each note ends with can be copied on their own.
     Err(MigrationError::Refused(format!(
-        "migrate --yes refuses to apply migrations while these notes hold:\n{}\nNothing was \
+        "{command} refuses to apply migrations while these notes hold:\n{}\nNothing was \
          changed and no lock was taken.",
         refusing
             .iter()
@@ -375,7 +481,57 @@ pub async fn run_locked(
     release: &str,
     kind: RunKind,
 ) -> Result<RunReport, MigrationError> {
+    locked_run(migrations, target, lock, release, kind, WhenCurrent::Run).await
+}
+
+/// What [`run_with_lock`] does with a `migrate` run when the status it
+/// reads under the lock is `Current` or `AheadCompatible`, so the run has
+/// nothing to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenCurrent {
+    /// Call the backend's run, which records nothing and makes the steps
+    /// the backend takes beside the ledger on every run (PostgreSQL's
+    /// pgvector attempt): `migrate --yes`.
+    Run,
+    /// Release the lock without calling the backend's run, and return a
+    /// report with no step: a server starting under `catalog_upgrade =
+    /// "apply"`, which serves the catalog as it is.
+    Release,
+}
+
+/// Whether `status` leaves a `migrate` run nothing to apply: `Current`, or
+/// `AheadCompatible`, which this binary serves.
+#[must_use]
+pub fn nothing_to_apply(status: &CatalogStatus) -> bool {
+    matches!(
+        status,
+        CatalogStatus::Current { .. } | CatalogStatus::AheadCompatible { .. }
+    )
+}
+
+/// [`run_locked`], returning a report with no step instead of calling the
+/// backend's run when `when_current` says so and the status under the lock
+/// leaves a `migrate` run nothing to apply.
+async fn locked_run(
+    migrations: &dyn CatalogMigrations,
+    target: &Target,
+    lock: &HeldLock,
+    release: &str,
+    kind: RunKind,
+    when_current: WhenCurrent,
+) -> Result<RunReport, MigrationError> {
     let status = migrations.status_under_lock(lock, target).await?;
+    if when_current == WhenCurrent::Release
+        && kind == RunKind::Migrate
+        && let CatalogStatus::Current { version } | CatalogStatus::AheadCompatible { version, .. } =
+            &status
+    {
+        return Ok(RunReport {
+            from: Some(*version),
+            to: Some(*version),
+            ..RunReport::default()
+        });
+    }
     run_with_status(migrations, &status, lock, release, kind).await
 }
 
@@ -397,6 +553,38 @@ pub async fn run_with_status(
         return Err(refusal);
     }
     migrations.run(lock, release, kind).await
+}
+
+/// Take the migration lock for `target`, waiting up to `timeout` for
+/// another migration and for running servers, run `kind` under it
+/// ([`run_locked`]), and release it on every exit path. `migrate --yes`
+/// and a server starting under `catalog_upgrade = "apply"` both run this;
+/// `when_current` says what a `migrate` run does when the status under the
+/// lock leaves it nothing to apply.
+///
+/// # Errors
+///
+/// [`MigrationError::Locked`] (exit 6) when the lock or a running server
+/// outlasted `timeout`, or as [`run_locked`].
+pub async fn run_with_lock(
+    migrations: &dyn CatalogMigrations,
+    target: &Target,
+    release: &str,
+    kind: RunKind,
+    timeout: Duration,
+    when_current: WhenCurrent,
+) -> Result<RunReport, MigrationError> {
+    let lock = if when_current == WhenCurrent::Release && kind == RunKind::Migrate {
+        match migrations.lock_unless_migrated(target, timeout).await? {
+            Some(lock) => lock,
+            None => return Ok(RunReport::default()),
+        }
+    } else {
+        migrations.lock(target, timeout).await?
+    };
+    let report = locked_run(migrations, target, &lock, release, kind, when_current).await;
+    migrations.release(lock).await;
+    report
 }
 
 /// Delete the ledger rows of `id` under `lock`, which `migrations` took for
@@ -469,11 +657,15 @@ mod tests {
                 user: "admin".to_owned(),
                 password: Some("s3cret".to_owned()),
             }),
-            ..Target::at("db")
+            data_connection: Some("postgres://app:d4ta@db/data".to_owned()),
+            ..Target::at("postgres://admin:c4talog@db/catalog")
         };
         let shown = format!("{target:?}");
         assert!(shown.contains("admin"), "{shown}");
-        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("data_connection: Some("), "{shown}");
+        for secret in ["s3cret", "c4talog", "d4ta", "postgres://"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
     }
 
     #[test]

@@ -136,11 +136,14 @@ This is the minimal mechanism needed to honor DynamoDB's consistency model. It w
 [Frontend B] ─┘     └→ [Cassandra Node 3]
 ```
 
-- Storage layer maps DynamoDB consistency to native consistency levels.
-  - `ConsistentRead = true` → `QUORUM` or `LOCAL_QUORUM`
-  - `ConsistentRead = false` → `ONE` or `LOCAL_ONE`
+- The Cassandra backend performs every read and write at `LOCAL_QUORUM`, and
+  every lightweight transaction at `LOCAL_SERIAL`. Table reads are therefore
+  strongly consistent, for both DynamoDB consistent and eventually consistent
+  reads, when the clocks of the Cassandra nodes and the ExtendDB hosts are in
+  sync (see "Clock synchronization" in `docs/cassandra-setup.md`).
 - No separate primary/replica distinction — the storage adapter handles it.
-- Suitable for: large-scale deployments, multi-datacenter.
+- Suitable for: large-scale deployments in one datacenter. Multi-datacenter
+  deployments are not supported.
 
 ### Model 5: Multi-Region (Future)
 
@@ -161,7 +164,7 @@ The "No Caching Rule" applies to data-path state: items, query results, throttle
 - Self-induced changes (admin API mutations) propagate **instantly** within a single instance via write-through invalidation hooks. Off-instance changes (multi-frontend, or direct DB writes) are bounded by the configured TTL.
 - The kill switch (`auth.cache.enabled = false`) restores the original "no caching" behavior without restart-triggered code changes.
 
-**Rationale (still valid for the data path):** Multiple frontends sharing a catalog would have stale caches. For data, that's intolerable. For IAM, bounded staleness is the same trade-off real AWS IAM exposes. Cross-frontend invalidation fanout for the IAM cache is designed in [Appendix B of `12-auth-authz-cache.md`](12-auth-authz-cache.md#appendix-b--multi-instance-cache-invalidation-deferred) but not yet implemented; deployments running multiple frontends should treat `auth.cache.ttl_seconds` as the worst-case lag for off-instance IAM mutations.
+**Rationale (still valid for the data path):** Multiple frontends sharing a catalog would have stale caches. For data, that's intolerable. For IAM, bounded staleness is the same trade-off real AWS IAM exposes. Cross-frontend invalidation fanout for the IAM cache is designed in [Appendix B of `12-auth-authz-cache.md`](12-auth-authz-cache.md#appendix-b-multi-instance-cache-invalidation-deferred) but not yet implemented; deployments running multiple frontends should treat `auth.cache.ttl_seconds` as the worst-case lag for off-instance IAM mutations.
 
 ### D2: Consistency Routing Lives in the Storage Adapter
 
@@ -195,13 +198,13 @@ backend = "postgres"
 
 [storage.postgres]
 # Primary connection (writes + strongly consistent reads)
-primary = "postgresql://primary:5432/extenddb"
+primary = "postgresql://extenddb@primary:5432/extenddb"
 
 # Replica connections (eventually consistent reads)
 # If empty, all reads go to primary (Model 2 behavior)
 replicas = [
-    "postgresql://replica1:5432/extenddb",
-    "postgresql://replica2:5432/extenddb",
+    "postgresql://extenddb@replica1:5432/extenddb",
+    "postgresql://extenddb@replica2:5432/extenddb",
 ]
 ```
 
@@ -262,6 +265,15 @@ The `extenddb.toml` configuration accepts `pool_size` per connection target. The
 - No benefit over Model 3 where the catalog handles write routing.
 
 ## 8. Storage Adapter Interface Changes
+
+Status (2026-10-25): the plumbing in 8.1 and 8.2 landed with a different shape.
+`DataEngine::get_item`, `query` and `scan` take `extenddb_storage::ReadOptions
+{ consistent_read }` as their last parameter, a `#[non_exhaustive]` struct
+with `new` and `Default`, in place of the bare `bool` and the
+`ConsistencyLevel` enum below (ADR-0024). The `ReadOptions` documentation in
+`crates/storage/src/lib.rs` lists the value the engine passes on each read.
+The text below is the proposal as written; 8.2.1 through 8.3
+and Stage 2 onward build on the landed shape.
 
 ### 8.1 ConsistencyLevel Parameter
 
@@ -401,6 +413,10 @@ This avoids adding yet another trait that every storage backend must implement. 
 ## 9. Staged Implementation Plan
 
 ### Stage 1: Consistency Parameter Plumbing (No Behavioral Change)
+
+Status (2026-10-25): done, as `ReadOptions` rather than a bare `bool` and
+without the `ConsistencyLevel` enum (section 8 status note, ADR-0024). All
+four in-tree backends accept the parameter; none routes on it.
 
 **Deliverable:** Add `consistent_read: bool` parameter to `get_item`, `query`, and `scan` in the `DataEngine` trait. Thread it from the engine layer call sites. The PostgreSQL backend accepts the parameter but ignores it (all reads go to the single connection). All existing tests pass unchanged.
 

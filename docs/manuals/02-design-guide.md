@@ -1,6 +1,10 @@
+---
+description: "How ExtendDB stores tables and items, evaluates expressions, authenticates requests, implements streams, calculates capacity and caches."
+---
+
 # Design Guide
 
-> See [NOTICE](../NOTICE.md) for important disclaimers.
+> See [NOTICE](https://github.com/ExtendDB/extenddb/blob/main/docs/NOTICE.md) for important disclaimers.
 
 ## Storage Schema
 
@@ -10,7 +14,7 @@ ExtendDB manages two kinds of stored state in every storage backend. The
 examples below name the PostgreSQL databases; other backends map the same two
 roles onto their own structures (see backend-specific documentation).
 
-- **Catalog** (e.g., the `extenddb_catalog` PostgreSQL database): All metadata — table definitions, indexes, accounts, IAM entities, settings, stream metadata, and schema history.
+- **Catalog** (e.g., the `extenddb_catalog` PostgreSQL database): All metadata, meaning table definitions, indexes, accounts, IAM entities, settings, stream metadata, and schema history.
 - **Data** (the `extenddb` PostgreSQL database for the default catalog `extenddb_catalog`): User item data. Each DynamoDB table maps to a PostgreSQL table. GSI and LSI data are stored in separate PostgreSQL tables.
 
 On PostgreSQL, the data database connection string is stored in the catalog's `settings` table under the key `data_database_connection_string`, and its name under `data_database_name`. This allows the catalog and data databases to live on different PostgreSQL instances.
@@ -23,7 +27,7 @@ On PostgreSQL, the data database connection string is stored in the catalog's `s
 | `tables` | DynamoDB table metadata. Composite PK: `(account_id, table_name)`. Stores key schema, attribute definitions, billing mode, stream spec, status, ARN, and TTL config. |
 | `indexes` | GSI/LSI metadata. FK on `table_id` (UUID) with CASCADE delete. |
 | `tags` | Resource tags. PK: `(resource_arn, tag_key)`. |
-| `settings` | Key-value store for catalog version, data DB URL, the AES-256-GCM key that encrypts access key secrets (`encryption_key`), and runtime settings. |
+| `settings` | Key-value store for catalog version, data DB URL, the AES-256-GCM key that encrypts access key secrets (`encryption_key`, or with `[auth.encryption] key_file` the `encryption_key_ring` row holding that key wrapped under a key-encryption key kept in a file), and runtime settings. |
 | `schema_history` | Migration tracking. Records which SQL files have been applied. |
 | `admin_users` | Admin credentials (bcrypt-hashed passwords). |
 | `iam_users` | IAM users scoped to accounts. Optional console password. |
@@ -76,7 +80,7 @@ Condition evaluation happens inside the storage transaction (after `SELECT FOR U
 
 ### FilterExpression
 
-Applied after reads (Query/Scan) to exclude non-matching items. Same syntax as ConditionExpression. Filter expressions do not reduce consumed capacity — all scanned items count toward RCU.
+Applied after reads (Query/Scan) to exclude non-matching items. Same syntax as ConditionExpression. Filter expressions do not reduce consumed capacity; all scanned items count toward RCU.
 
 ### UpdateExpression
 
@@ -101,14 +105,14 @@ Parsed by the engine and translated to SQL WHERE clauses by the storage backend.
 
 ### Built-in Auth (`auth.provider = "builtin"`)
 
-extenddb uses SigV4 signature verification with a local IAM credential store. This is the only supported authentication mode.
+ExtendDB uses SigV4 signature verification with a local IAM credential store. This is the only supported authentication mode.
 
 Full SigV4 signature verification:
 
 1. Extract `Authorization` header components (credential, signed headers, signature)
-2. Look up access key in the credential store (cached in memory, database on a miss; encryption key cached at startup)
+2. Look up access key in the credential store (the signing key cached in locked memory, database on a miss; the key that decrypts secrets is loaded at startup)
 3. Reconstruct the canonical request and string-to-sign
-4. Derive the signing key: `HMAC-SHA256(HMAC-SHA256(HMAC-SHA256(HMAC-SHA256("AWS4" + secret, date), region), service), "aws4_request")`
+4. Derive the signing key on a cache miss: `HMAC-SHA256(HMAC-SHA256(HMAC-SHA256(HMAC-SHA256("AWS4" + secret, date), region), service), "aws4_request")`, then wipe the secret and keep the signing key in the locked key store for that scope date; a cache hit reuses it
 5. Compare computed signature with the provided signature (constant-time comparison)
 6. Return `AuthIdentity::User` or `AuthIdentity::RoleSession` with account context
 
@@ -116,19 +120,19 @@ Full SigV4 signature verification:
 
 After authentication, the authorization layer evaluates IAM policies using a 5-phase algorithm:
 
-1. **Explicit Deny** — scan all policies (identity, permissions boundary, session). Any matching Deny → access denied.
-2. **Permissions Boundary** — if set, must contain a matching Allow → else denied.
-3. **Session Policy** — if set (AssumeRole), must contain a matching Allow → else denied.
-4. **Identity Allow** — scan identity policies (user, group, role). Any matching Allow → access granted.
-5. **Implicit Deny** — no matching Allow → access denied.
+1. **Explicit Deny**: scan all policies (identity, permissions boundary, session). Any matching Deny → access denied.
+2. **Permissions Boundary**: if set, must contain a matching Allow → else denied.
+3. **Session Policy**: if set (AssumeRole), must contain a matching Allow → else denied.
+4. **Identity Allow**: scan identity policies (user, group, role). Any matching Allow → access granted.
+5. **Implicit Deny**: no matching Allow → access denied.
 
 Policy conditions support all IAM condition operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringLike`, `StringNotLike`, `NumericEquals`, `NumericNotEquals`, `NumericLessThan`, `NumericLessThanEquals`, `NumericGreaterThan`, `NumericGreaterThanEquals`, `DateEquals`, `DateNotEquals`, `DateLessThan`, `DateLessThanEquals`, `DateGreaterThan`, `DateGreaterThanEquals`, `Bool`, `Null`, `ArnEquals`, `ArnNotEquals`, `ArnLike`, `ArnNotLike`, plus `ForAllValues`, `ForAnyValue`, and `IfExists` modifiers. Supported condition keys include `aws:PrincipalTag/*`, `aws:ResourceTag/*`, `dynamodb:LeadingKeys`, `dynamodb:Attributes`, `dynamodb:Select`, `dynamodb:ReturnValues`, `dynamodb:ReturnConsumedCapacity`, `dynamodb:FullTableScan`, and `dynamodb:EnclosingOperation`.
 
 ### Credential Storage
 
-Access key secrets are encrypted at rest using AES-256-GCM. The encryption key is generated during `extenddb init` and stored in the `settings` table under the key `encryption_key`. Each access key record stores the encrypted secret and a unique nonce.
+Access key secrets are encrypted at rest using AES-256-GCM. By default the encryption key is generated during `extenddb init` and stored in the `settings` table under the key `encryption_key`, with the access key ID as the additional authenticated data (AAD). With `[auth.encryption] key_file` set, a key-encryption key (KEK) in that file wraps a data encryption key (DEK), the `settings` row `encryption_key_ring` holds the wrapped DEK, and each secret's AAD binds it to its row (catalog id, table, access key ID, account, principal, session name and expiry). Each access key record stores the encrypted secret and a unique nonce. The Security Model's Credential Storage section has both modes.
 
-Credential lookups (access key ID → decrypted secret) go through each server's in-memory credential cache; a miss reads the database. See Credential and Policy Caching in the Security Model. The server reads the encryption key that decrypts secrets once, at startup. extenddb never changes the key. A change made by hand in the `settings` table takes effect at the next restart. See Credential Storage in the Security Model, and Caching Design below.
+Credential lookups (access key ID → SigV4 signing key) go through each server's in-memory credential cache; a miss reads the database, decrypts the secret, derives the signing key and wipes the secret. See Credential and Policy Caching in the Security Model. The server reads the key that decrypts secrets once, at startup, into the locked key store. `extenddb encryption-key` switches a deployment to a KEK file, changes the KEK and replaces the DEK (the admin guide's Encryption Key section); a change takes effect at the next restart. See Credential Storage in the Security Model, and Caching Design below.
 
 ## DynamoDB Streams Internals
 
@@ -150,6 +154,7 @@ Each stream has a fixed set of shards (currently 4 shards per stream). On Postgr
 - `LATEST`: Start from the most recent record
 - `AT_SEQUENCE_NUMBER`: Start at a specific sequence number
 - `AFTER_SEQUENCE_NUMBER`: Start after a specific sequence number
+- `AT_TIMESTAMP`: Start at the first record created at or after the `Timestamp` (epoch seconds, rounded to the millisecond)
 
 Iterators expire after 15 minutes of inactivity.
 
@@ -161,7 +166,7 @@ Stream records are retained for 24 hours. A background task runs hourly to delet
 
 ### SQL Injection Defense
 
-All user-supplied strings are validated at the engine layer before reaching storage. The storage layer uses parameterized queries exclusively — no dynamic SQL construction with user input. See `docs/adr/sql-injection-defense.md`.
+All user-supplied strings are validated at the engine layer before reaching storage. The storage layer uses parameterized queries exclusively, with no dynamic SQL construction from user input. See [ADR-0002: SQL injection defense](../adr/0002-sql-injection-defense.md).
 
 ### BoxFuture vs async_trait
 
@@ -173,7 +178,7 @@ Condition expressions are evaluated inside the storage transaction (after `SELEC
 
 ## Capacity Calculation
 
-extenddb calculates consumed capacity matching real DynamoDB:
+ExtendDB calculates consumed capacity matching the DynamoDB service:
 
 - **Read capacity**: Item size rounded up to 4 KB. Eventually consistent reads cost 0.5 RCU per 4 KB. Strongly consistent reads cost 1.0 RCU per 4 KB. Transactional reads cost 2.0 RCU per 4 KB.
 - **Write capacity**: Item size rounded up to 1 KB. Standard writes cost 1.0 WCU per 1 KB. Transactional writes cost 2.0 WCU per 1 KB.
@@ -183,14 +188,14 @@ Item size includes attribute names and values, matching DynamoDB's size calculat
 
 ## Caching Design
 
-extenddb caches a small set of operational settings in memory to avoid per-request database queries on hot paths; this section covers those settings and the risks of caching catalog state. Credentials, policies, boundaries, tags and table key definitions are cached separately by the auth/authz caches (see Credential and Policy Caching in the Security Model, and `docs/design/12-auth-authz-cache.md`).
+ExtendDB caches a small set of operational settings in memory to avoid per-request database queries on hot paths; this section covers those settings and the risks of caching catalog state. Credentials, policies, boundaries, tags and table key definitions are cached separately by the auth/authz caches (see Credential and Policy Caching in the Security Model, and `docs/design/12-auth-authz-cache.md`).
 
 ### What Is Cached
 
 | Setting | Mechanism | Refresh | Justification |
 |---------|-----------|---------|---------------|
 | `index_propagation_delay_ms` | `AtomicU64` | Background poller every 30s | Write-path hot path; briefly-stale value only affects GSI propagation timing |
-| `encryption_key` | `Arc<str>` loaded at startup | Never: read at startup, so a change made by hand takes a restart | Decryption key for access key secrets. extenddb generates it once and never changes it |
+| `encryption_key` / `encryption_key_ring` | One slot of the locked key store, loaded at startup | Never: read at startup, so a change takes a restart | Key that decrypts access key secrets. `extenddb init` generates it; `extenddb encryption-key` replaces it, with every server stopped when stored secrets are rewritten |
 | `log_level` / `log_destination` | Tracing filter reload | Background poller every 30s | Observability tuning; stale value only delays log level changes |
 | `throttling_enabled` | `AtomicBool` | Background poller every 30s | Capacity management toggle; briefly-stale is safe |
 
@@ -200,7 +205,7 @@ All cached values are operational tuning knobs where a briefly-stale value does 
 
 The settings cache above holds no catalog state. The auth/authz caches hold some (credentials, IAM policies, boundaries, tags, and table key definitions), and a stale copy can be wrong in the ways listed below. On the server that makes a change, they drop the affected entries before the call returns. For a change made elsewhere, the TTL (`auth.cache.ttl_seconds`) bounds how long a stale entry can be used (see `docs/design/12-auth-authz-cache.md`).
 
-- **Table metadata** (table ID, key schema, attribute definitions, indexes, stream specification): A stale cache could serve the wrong key schema after a table is deleted and recreated with the same name but different schema. The new table has a different `table_id`, different key schema, and different indexes — stale cache serves wrong schema, writes corrupt data, reads return garbage.
+- **Table metadata** (table ID, key schema, attribute definitions, indexes, stream specification): A stale cache could serve the wrong key schema after a table is deleted and recreated with the same name but different schema. The new table has a different `table_id`, different key schema, and different indexes: stale cache serves wrong schema, writes corrupt data, reads return garbage.
 - **IAM policies and credentials**: A revoked Deny policy still cached as absent creates a security gap. A deleted access key still cached as valid allows unauthorized access.
 - **Tags**: Tag-based authorization (`aws:ResourceTag/*`) requires current tag values.
 - **GSI definitions**: Stale GSI metadata could route writes to wrong index tables.
@@ -231,7 +236,7 @@ Caching of operational settings is currently unconditional. If issues arise (e.g
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

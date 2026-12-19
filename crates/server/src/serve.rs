@@ -112,6 +112,9 @@ pub struct ServeParams {
     /// Only a `dev-mode` build of the app crate ever sets this, and it enforces
     /// the loopback-only bind before handing over the listener.
     pub dev_mode: bool,
+    /// Skip the ±15 minute `X-Amz-Date` check (`EXTENDDB_DEV_IGNORE_CLOCK_SKEW`).
+    /// Ignored unless `dev_mode` is also set.
+    pub ignore_clock_skew: bool,
     /// The config file `serve` was started with, named in the command a
     /// catalog refusal prints. `None` when it started from built-in defaults.
     pub config_path: Option<String>,
@@ -133,6 +136,7 @@ impl ServeParams {
             log_target: LogTarget::Syslog,
             build,
             dev_mode: false,
+            ignore_clock_skew: false,
             config_path: None,
         }
     }
@@ -149,6 +153,13 @@ impl ServeParams {
     #[must_use]
     pub fn with_dev_mode(mut self, dev_mode: bool) -> Self {
         self.dev_mode = dev_mode;
+        self
+    }
+
+    /// Skip the ±15 minute `X-Amz-Date` check. Ignored unless dev mode is on.
+    #[must_use]
+    pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
+        self.ignore_clock_skew = ignore_clock_skew;
         self
     }
 
@@ -183,11 +194,14 @@ impl std::error::Error for CatalogRefusal {}
 /// (`extenddb backup list` and `purge`): the message, with the command that
 /// resolves the status, and the exit code `migrate` and `verify` use for it
 /// (3 for a catalog behind this binary, 6 while a migration runs).
+/// `serving` marks the refusal of `serve` itself, whose message for a catalog
+/// behind this binary also names `serve --migrate`.
 pub async fn catalog_refusal(
     error: &extenddb_storage::migrations::MigrationError,
     release: &'static str,
     app_config: &config::AppConfig,
     config_path: Option<&str>,
+    serving: bool,
 ) -> CatalogRefusal {
     use extenddb_storage::migrations::{Target, advice, installed};
     // A server started without a config file (a dev server configured
@@ -209,6 +223,7 @@ pub async fn catalog_refusal(
         &named,
         config_path,
     );
+    let advice = if serving { advice.for_server() } else { advice };
     CatalogRefusal {
         exit_code: error.exit_code(),
         message: advice::error_message(error, &advice.advice()),
@@ -246,7 +261,7 @@ const MAX_REQUEST_TIMEOUT_SECS: u64 = 86_400;
 ///
 /// Returns the startup error message when the value is outside the accepted
 /// range, so misconfiguration fails fast instead of reaching the listener.
-fn check_request_timeout_secs(secs: u64) -> Result<(), String> {
+pub fn check_request_timeout_secs(secs: u64) -> Result<(), String> {
     if secs == 0 {
         return Err(
             "Invalid [server] configuration: request_timeout_secs must be at least 1 \
@@ -271,6 +286,9 @@ fn check_request_timeout_secs(secs: u64) -> Result<(), String> {
 /// after it stopped, the PID file is removed and a fatal message is written
 /// to the configured [`LogTarget`].
 ///
+/// The runtime this runs on must give its threads at least
+/// [`crate::REQUEST_WORKER_STACK_SIZE`] of stack; see [`crate::start_server`].
+///
 /// # Errors
 ///
 /// Returns an error if logging init, backend component creation, cache
@@ -293,7 +311,7 @@ pub async fn serve(params: ServeParams) -> anyhow::Result<()> {
     let result = serve_inner(params, port).await;
     if let Err(ref e) = result {
         if let Some(ref path) = pid_path {
-            let _ = std::fs::remove_file(path);
+            remove_own_pid_file(path);
         }
         // P57 Bug 7: Log fatal errors where the operator will see them. After
         // daemonize, stderr is /dev/null so anyhow's error display is lost. Use
@@ -308,6 +326,78 @@ pub async fn serve(params: ServeParams) -> anyhow::Result<()> {
     result
 }
 
+/// Remove the PID file at `path` only when it names this process: another
+/// running server may hold the path when the two share a port number on
+/// different addresses.
+fn remove_own_pid_file(path: &std::path::Path) {
+    if std::fs::read_to_string(path).is_ok_and(|s| s.trim() == std::process::id().to_string()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The PID file a server writes and the lock it keeps on it.
+struct PidFileGuard {
+    /// The file this server owns, which `start_server` removes at shutdown.
+    path: Option<PathBuf>,
+    /// Keeps the lock on the file this process wrote; `None` when there is no
+    /// file, or when `daemonize` holds the lock.
+    lock: Option<std::fs::File>,
+    /// The path and PID of a file another running process holds instead.
+    held_by_other: Option<String>,
+}
+
+#[cfg(unix)]
+fn take_pid_file(pid_file: Option<PathBuf>) -> anyhow::Result<PidFileGuard> {
+    use crate::pid_file::Hold;
+
+    let Some(path) = pid_file else {
+        return Ok(PidFileGuard {
+            path: None,
+            lock: None,
+            held_by_other: None,
+        });
+    };
+    let hold = crate::pid_file::hold(&path)
+        .map_err(|e| anyhow::anyhow!("Failed to write PID file {}: {e}", path.display()))?;
+    Ok(match hold {
+        Hold::Taken(file) => PidFileGuard {
+            path: Some(path),
+            lock: Some(file),
+            held_by_other: None,
+        },
+        Hold::Daemonized => PidFileGuard {
+            path: Some(path),
+            lock: None,
+            held_by_other: None,
+        },
+        Hold::HeldByOther(pid) => PidFileGuard {
+            held_by_other: Some(format!("{} (pid {pid})", path.display())),
+            path: None,
+            lock: None,
+        },
+    })
+}
+
+/// Non-unix: no locks, and `stop` and `status` do not read PID files.
+#[cfg(not(unix))]
+fn take_pid_file(pid_file: Option<PathBuf>) -> anyhow::Result<PidFileGuard> {
+    if let Some(ref path) = pid_file {
+        std::fs::write(path, format!("{}\n", std::process::id()))
+            .map_err(|e| anyhow::anyhow!("Failed to write PID file {}: {e}", path.display()))?;
+    }
+    Ok(PidFileGuard {
+        path: pid_file,
+        lock: None,
+        held_by_other: None,
+    })
+}
+
+/// Whether to skip the clock skew check: only in dev mode, which prints the
+/// banner and warning that say it is off.
+fn skips_clock_skew_check(ignore_clock_skew: bool, dev_mode: bool) -> bool {
+    ignore_clock_skew && dev_mode
+}
+
 /// Inner serve function — separated so [`serve`] can clean up the PID file on
 /// any error path.
 async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
@@ -318,20 +408,22 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         log_target,
         build,
         dev_mode,
+        ignore_clock_skew,
         config_path,
     } = params;
     let catalog_version = extenddb_storage::migrations::binary_catalog_label();
 
     // Write the PID file, when the caller asked for one, so `extenddb status`,
-    // `extenddb stop`, and `start_server`'s graceful shutdown cleanup work. When
-    // the caller daemonized, the grandchild PID that `daemonize` wrote is the
-    // same value as `std::process::id()` post-fork, so this is a consistent
-    // rewrite rather than a conflicting one. A supervised deployment passes
-    // `None` and needs no writable run directory at all.
-    if let Some(ref path) = pid_file {
-        std::fs::write(path, format!("{}\n", std::process::id()))
-            .map_err(|e| anyhow::anyhow!("Failed to write PID file {}: {e}", path.display()))?;
-    }
+    // `extenddb stop`, and `start_server`'s graceful shutdown cleanup work. A
+    // supervised deployment passes `None` and needs no writable run directory
+    // at all. On unix the server holds a lock on the file until it exits, which
+    // is how `status` and `stop` tell its PID from a stale one; in daemon mode
+    // `daemonize` has already written the same PID and holds that lock.
+    let PidFileGuard {
+        path: pid_file,
+        lock: _pid_file_lock,
+        held_by_other,
+    } = take_pid_file(pid_file)?;
 
     // Init logging (REQ-LOG-003, REQ-LOG-006) — the caller chose the target via
     // [`LogTarget`]; a supervised/container deployment picks stderr so the
@@ -396,13 +488,36 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 
     tracing_subscriber::registry()
         .with(filter_layer)
+        .with(crate::log_filter::driver_parameter_filter())
         .with(fmt_layer)
         .try_init()
         .map_err(|e| anyhow::anyhow!("Failed to initialize tracing: {e}"))?;
 
+    if let Some(other) = held_by_other {
+        tracing::warn!(
+            "PID file {other} belongs to another running server; serving without a PID file, \
+             so `extenddb status` and `extenddb stop` find that server, not this one"
+        );
+    }
+
     for warning in app_config.storage.startup_warnings() {
         tracing::warn!("{}", warning.log_message());
     }
+
+    // The key the factory loads (RFC-0000 section 7). With `[auth.encryption]
+    // key_file` set it is the KEK, read through the file rule; the factory's
+    // loader unwraps the ring's DEK with it and drops it, which wipes it.
+    let key_file = app_config.auth.encryption.key_file_path();
+    let key_source =
+        crate::key_file::key_source(&app_config.auth.encryption).map_err(anyhow::Error::msg)?;
+    // Before the factory, which puts the key in the store.
+    let workers = tokio::runtime::Handle::current().metrics().num_workers();
+    let protection = crate::key_file::init_key_store(
+        key_file.is_some(),
+        app_config.auth.encryption.require_locked_memory,
+        crate::key_file::serve_slots(app_config.auth.cache.max_entries, workers),
+    )
+    .map_err(anyhow::Error::msg)?;
 
     // Create server components via factory pattern. Dev mode asks the backend
     // to bootstrap an uninitialized catalog at serve time (zero-config use).
@@ -413,6 +528,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
     component_options.max_item_size_bytes = app_config.limits.max_item_size_bytes;
     component_options.release = build.version;
     component_options.max_concurrent_jobs = app_config.backup.max_concurrent_jobs;
+    component_options.key_source = key_source;
 
     // Wire the node's own bind address as the instance ID so each ExtendDB node
     // has a distinct node ID (to support logical clocks for sequences, etc.).
@@ -434,12 +550,35 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
                 build.version,
                 &app_config,
                 config_path.as_deref(),
+                true,
             )
             .await
             .into());
         }
         Err(other) => return Err(other.into()),
     };
+    // The options and the KEK they carried are dropped: the KEK is wiped.
+    // The catalog key warning is serve's alone, so the commands that open the
+    // catalog through the same factory print nothing new.
+    match key_file.as_deref() {
+        None => tracing::warn!(
+            "The stored secrets are encrypted under the catalog key, which the catalog holds, \
+             so a copy of the catalog decrypts every stored secret. `extenddb encryption-key \
+             switch --key-file <path>` moves the key to a KEK file outside the catalog."
+        ),
+        Some(path) => {
+            if let Some(database) = app_config.storage.database_file()
+                && crate::key_file::same_file_system(std::path::Path::new(path), &database)
+            {
+                tracing::warn!(
+                    "The KEK file {path} and the database file {} are on the same file \
+                     system, so one snapshot of it holds the key ring and the KEK that opens \
+                     it. Keep the KEK file on another file system.",
+                    database.display()
+                );
+            }
+        }
+    }
 
     let storage = components.engine;
     let catalog_store = components.catalog_store;
@@ -467,6 +606,13 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
             config::redact_password(app_config.storage.connection_config()),
             crate::dev_credentials::describe(&dev_creds),
         );
+        if ignore_clock_skew {
+            tracing::warn!(
+                "{} is set: the 15-minute X-Amz-Date window is off, so a captured \
+                 signed request can be replayed at any time.",
+                crate::dev_credentials::ENV_IGNORE_CLOCK_SKEW,
+            );
+        }
         if let Some(ignored) = crate::dev_credentials::ignored_aws_env_key(&dev_creds) {
             let alternative = if crate::dev_credentials::example_pair_active(&dev_creds) {
                 "or sign with the built-in example pair"
@@ -519,20 +665,29 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 
     // Phase 2: Wrap the raw credential store. In pass-through mode the
     // wrapper bypasses the cache and forwards every lookup to the inner
-    // store; otherwise it caches per the TOML config.
+    // store; otherwise it caches per the TOML config. The cache derives
+    // signing keys for the server's region and reserves one temporary
+    // buffer per runtime worker thread (RFC-0000 section 6.1).
+    let region = app_config.server.region.as_str();
     let cached_cred_store = Arc::new(if cache_enabled {
-        extenddb_auth::CachedCredentialStore::with_arc(cred_store, make_cache_cfg("credential"))
+        extenddb_auth::CachedCredentialStore::with_arc(
+            cred_store,
+            make_cache_cfg("credential"),
+            region,
+            workers,
+        )
     } else {
         extenddb_auth::CachedCredentialStore::pass_through_arc(
             cred_store,
             make_cache_cfg("credential"),
+            region,
+            workers,
         )
     });
-    let auth: Arc<dyn extenddb_auth::AuthProvider> =
-        Arc::new(extenddb_auth::BuiltinAuthProvider::new(
-            (*cached_cred_store).clone(),
-            app_config.server.region.as_str(),
-        ));
+    let auth: Arc<dyn extenddb_auth::AuthProvider> = Arc::new(
+        extenddb_auth::BuiltinAuthProvider::new((*cached_cred_store).clone())
+            .with_ignore_clock_skew(skips_clock_skew_check(ignore_clock_skew, dev_mode)),
+    );
 
     // Phase 3: Build the authorization cache.
     let authz_cache: Arc<crate::CachedAuthzStore> = {
@@ -545,6 +700,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
             principal_tags: make_cache_cfg("principal_tags"),
             resource_tags: make_cache_cfg("resource_tags"),
             session_data: make_cache_cfg("session_data"),
+            max_policy_document_bytes: app_config.limits.max_policy_document_bytes,
         };
         Arc::new(if cache_enabled {
             crate::CachedAuthzStore::new(store, cfg)
@@ -579,10 +735,11 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         .and_then(|h| h.backend_info())
         .unwrap_or_else(|| "(unknown)".to_owned());
 
-    // REQ-LOG-001: Startup banner with effective configuration.
+    // REQ-LOG-001: Startup banner with effective configuration, and the
+    // protection of the locked key store (RFC-0000 section 6.2).
     // REQ-LOG-002: Connection strings redact passwords.
     tracing::info!(
-        "extenddb {} (catalog {}) starting — bind={}:{}, region={}, auth={}, catalog_db={}, data_db={}, log_output={}, log_level={}",
+        "extenddb {} (catalog {}) starting — bind={}:{}, region={}, auth={}, catalog_db={}, data_db={}, log_output={}, log_level={}, key_store={}",
         build.version,
         catalog_version,
         app_config.server.bind_addr,
@@ -593,6 +750,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         data_db_info,
         log_target.label(),
         app_config.logging.level,
+        protection,
     );
 
     // Convert pre-bound std listener to tokio (D-4: bind before fork).
@@ -604,6 +762,10 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
     // Dev mode serves plain HTTP regardless of the configured TLS state; the
     // app crate's `config::is_tls_enabled` applies the same rule for clients.
     let tls_enabled = app_config.server.tls.enabled && !dev_mode;
+
+    // Dev-mode host guard names, parsed and logged by `dev_host_guard`.
+    let raw_hosts = app_config.server.dev_allowed_hosts.as_deref();
+    let dev_allowed_hosts = crate::dev_host_guard::allowed_hosts(dev_mode, raw_hosts);
 
     // P53: Resolve import and export path lists. Supports both the new
     // [import]/[export] sections and the deprecated import_export_root.
@@ -686,6 +848,11 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         .flatten()
         .map_or(config_throttling, |v| v == "true");
 
+    // SearchVectors reads the `search_inequality_filters` setting from this
+    // store, so a change applies without a restart.
+    #[cfg(feature = "search-inequality-filters")]
+    extenddb_engine::install_search_filter_settings(&storage, catalog_store.clone());
+
     let throttle = Arc::new(extenddb_core::throttle::ThrottleManager::new(
         limits.per_account_max_rcu,
         limits.per_account_max_wcu,
@@ -751,6 +918,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
         tls_enabled,
         request_timeout: Duration::from_secs(app_config.server.request_timeout_secs),
         dev_mode,
+        dev_allowed_hosts,
         import_paths,
         export_paths,
         throttle: throttle.clone(),
@@ -892,6 +1060,7 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
     // The HTTP server has stopped accepting.
     drain_then_release(
         &backup_runtime_for_reconciler,
+        &server_result,
         JOB_DRAIN_TIMEOUT,
         &shutdown,
         supervisor,
@@ -923,9 +1092,11 @@ async fn serve_inner(params: ServeParams, port: u16) -> anyhow::Result<()> {
 /// the metrics flush worker writes its final bucket, and the serving
 /// registration is given up once every job and worker has ended: a job
 /// still running at the drain's bound keeps the registration, which expires
-/// by itself ([`stop_then_release`]).
+/// by itself ([`stop_then_release`]). A request still running when the
+/// listener's wait ended (`server_result` is `Ok(false)`) keeps it as well.
 async fn drain_then_release(
     jobs: &extenddb_engine::BackupRuntime,
+    server_result: &anyhow::Result<bool>,
     job_drain: Duration,
     shutdown: &CancellationToken,
     supervisor: Option<tokio::task::JoinHandle<()>>,
@@ -944,7 +1115,17 @@ async fn drain_then_release(
             SUPERVISOR_TIMEOUT.as_secs()
         );
     }
-    stop_then_release(workers, registrar, jobs_left == 0).await;
+    let requests_ended = requests_ended(server_result);
+    stop_then_release(workers, registrar, jobs_left == 0 && requests_ended).await;
+}
+
+/// Whether the requests ended, from what `start_server` returned. Only
+/// `Ok(false)`, a request still running when the wait ended, keeps the
+/// registration. An `Err` comes from before the server served (the
+/// listener's setup or the TLS PEM load; the accept loop retries its
+/// errors), so no request ran.
+fn requests_ended(server_result: &anyhow::Result<bool>) -> bool {
+    !matches!(server_result, Ok(false))
 }
 
 /// How long shutdown waits for the backup jobs' failure paths, before the
@@ -1128,8 +1309,9 @@ async fn stop_set(set: WorkerSet, drain: Duration, abort: Duration) -> bool {
 /// that waits for the servers starts once the registration is gone, so
 /// releasing it while a worker or a backup job runs would let the migration
 /// run beside work that still writes to the catalog. When a worker could
-/// not be stopped, or `jobs_ended` is false (a backup job outlived its
-/// drain), the registration is not released and expires by itself. The
+/// not be stopped, or `jobs_ended` is false (a backup job or a request
+/// outlived its drain), the registration is not released and expires by
+/// itself. The
 /// stop and the release are bounded.
 async fn stop_then_release(
     workers: &BackgroundWorkers,
@@ -1152,8 +1334,8 @@ async fn stop_then_release(
     }
     if !jobs_ended {
         tracing::warn!(
-            "A backup job may still run, so the serving registration is not released; it expires \
-             by itself"
+            "A backup job or a request may still run, so the serving registration is not \
+             released; it expires by itself"
         );
         return;
     }
@@ -1209,7 +1391,9 @@ mod tests {
     use extenddb_storage::CancellationToken;
     use extenddb_storage::hooks::{Reregistration, ServingRegistrar};
 
-    use super::{BackgroundWorkers, SpawnWorkers, WorkerControl};
+    use super::{
+        BackgroundWorkers, SpawnWorkers, WorkerControl, remove_own_pid_file, skips_clock_skew_check,
+    };
 
     type Events = Arc<Mutex<Vec<&'static str>>>;
 
@@ -1352,35 +1536,62 @@ mod tests {
         assert_eq!(*events.lock().unwrap(), ["worker stopped"]);
     }
 
+    /// What one row of the shutdown sequence test runs as its backup job.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Job {
+        /// No job.
+        None,
+        /// A job in a store call that does not return.
+        Stuck,
+        /// A job that ends at its cancellation.
+        EndsOnCancel,
+    }
+
     /// The shutdown sequence `serve` runs after its listener stops, with a
     /// job that outlives a short drain bound: the job's token is cancelled,
     /// the drain gives up at its bound, the server's token fires, the
     /// workers stop, and the registration is not released. The same
     /// sequence with the job ending at its cancellation releases it, after
-    /// the worker stopped.
+    /// the worker stopped. With no job, a request still running when the
+    /// listener's wait ended keeps the registration as well, and a start
+    /// that failed before the server served, which ran no request, releases
+    /// it.
     #[tokio::test]
     async fn the_shutdown_sequence_keeps_the_registration_while_a_job_outlives_the_drain() {
-        for (ends_on_cancel, expected) in [
-            (false, vec!["worker stopped"]),
-            (true, vec!["job ended", "worker stopped", "released"]),
+        for (job, served, expected) in [
+            (Job::Stuck, Ok(true), vec!["worker stopped"]),
+            (
+                Job::EndsOnCancel,
+                Ok(true),
+                vec!["job ended", "worker stopped", "released"],
+            ),
+            (Job::None, Ok(false), vec!["worker stopped"]),
+            (Job::None, Ok(true), vec!["worker stopped", "released"]),
+            (
+                Job::None,
+                Err("TLS PEM load failed"),
+                vec!["worker stopped", "released"],
+            ),
         ] {
+            let server_result: anyhow::Result<bool> = served.map_err(anyhow::Error::msg);
             let events: Events = Arc::new(Mutex::new(Vec::new()));
             let shutdown = CancellationToken::new();
             let runtime =
                 extenddb_engine::BackupRuntime::new(4).with_shutdown(shutdown.child_token());
             let token = runtime.shutdown();
-            runtime.spawn_job({
-                let events = events.clone();
-                async move {
-                    if ends_on_cancel {
-                        token.cancelled().await;
-                        events.lock().unwrap().push("job ended");
-                    } else {
-                        // A job in a store call that does not return.
-                        std::future::pending::<()>().await;
+            if job != Job::None {
+                runtime.spawn_job({
+                    let events = events.clone();
+                    async move {
+                        if job == Job::EndsOnCancel {
+                            token.cancelled().await;
+                            events.lock().unwrap().push("job ended");
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
                     }
-                }
-            });
+                });
+            }
             let workers = {
                 let events = events.clone();
                 workers(&shutdown, move |token| {
@@ -1395,6 +1606,7 @@ mod tests {
             let registrar = Recorder(events.clone());
             super::drain_then_release(
                 &runtime,
+                &server_result,
                 Duration::from_millis(100),
                 &shutdown,
                 None,
@@ -1403,8 +1615,12 @@ mod tests {
             )
             .await;
             assert!(shutdown.is_cancelled());
-            assert_eq!(*events.lock().unwrap(), expected, "{ends_on_cancel}");
-            assert_eq!(runtime.running_jobs(), usize::from(!ends_on_cancel));
+            assert_eq!(
+                *events.lock().unwrap(),
+                expected,
+                "{job:?}, start_server returned {served:?}"
+            );
+            assert_eq!(runtime.running_jobs(), usize::from(job == Job::Stuck));
         }
     }
 
@@ -1467,5 +1683,25 @@ mod tests {
         shutdown.cancel();
         assert!(workers.stop().await);
         assert_eq!(stopped.load(Ordering::SeqCst), 2);
+    }
+
+    /// A server that fails at startup removes its own PID file, and keeps the
+    /// file of another server that shares its port number.
+    #[test]
+    fn a_failed_start_removes_only_its_own_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("extenddb-18443.pid");
+        std::fs::write(&path, "424242\n").unwrap();
+        remove_own_pid_file(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "424242\n");
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        remove_own_pid_file(&path);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn ignore_clock_skew_needs_dev_mode() {
+        assert!(!skips_clock_skew_check(true, false));
+        assert!(skips_clock_skew_check(true, true));
     }
 }

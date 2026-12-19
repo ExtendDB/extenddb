@@ -7,7 +7,10 @@
 //! request handling: classifying operations, extracting throughput from
 //! responses, and managing bucket lifecycle.
 
+use crate::leading_keys::{NumberForm, hash_attr, pk_from_map};
+use extenddb_core::error::DynamoDbError;
 use extenddb_core::throttle::ThrottleManager;
+use extenddb_core::types::{ScalarAttributeType, TableKeyInfo};
 use serde_json::Value;
 
 /// Convert a `TableDescription` to a `TableThroughput` for throttle registration.
@@ -42,6 +45,9 @@ pub(crate) fn classify_data_operation(operation: &str) -> (bool, bool) {
         _ => (false, false),
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Update throttle buckets after a successful table lifecycle operation.
 ///
@@ -101,18 +107,240 @@ fn extract_throughput_from_response(
 /// Extract the partition key value from a request body for per-partition throttling.
 ///
 /// For item-level operations (`GetItem`, `PutItem`, `DeleteItem`, `UpdateItem`),
-/// extracts the first attribute value from `Key` or `Item` as a string.
-/// Returns `None` for batch, transact, query, scan, and control-plane operations.
-pub(crate) fn extract_partition_value(input: &Value, operation: &str) -> Option<String> {
+/// reads the attribute that `key_info` names as the partition key from `Key`
+/// or `Item`, in the form `dynamodb:LeadingKeys` uses, so `10`, `10.0` and
+/// `1E1` name one partition. Returns `None` for batch, transact, query, scan,
+/// and control-plane operations, when the table or the value is unknown, and
+/// when the key attributes do not match the key schema's names and types, so
+/// the engine's ValidationException answers that request, not a throttle.
+pub(crate) fn extract_partition_value(
+    input: &Value,
+    operation: &str,
+    key_info: Option<&TableKeyInfo>,
+) -> Option<String> {
     let map = match operation {
         "GetItem" | "DeleteItem" | "UpdateItem" => input.get("Key")?,
         "PutItem" => input.get("Item")?,
         _ => return None,
     };
-    // The first key in the map is the partition key (DynamoDB key maps are ordered).
-    let obj = map.as_object()?;
-    let (_, type_val) = obj.iter().next()?;
-    let type_obj = type_val.as_object()?;
-    let (_, val) = type_obj.iter().next()?;
-    Some(val.as_str().unwrap_or_default().to_owned())
+    let key_info = key_info?;
+    let members = map.as_object()?;
+    // A JSON copy of the core crate's `validate_key_shape_only`
+    // (`validate_item_keys` for PutItem): the throttle runs before the engine
+    // parses the body.
+    let schema_matches = key_info.key_schema.iter().all(|e| {
+        let declared = key_info
+            .attribute_definitions
+            .iter()
+            .find(|d| d.attribute_name == e.attribute_name);
+        let tag = match declared.map(|d| d.attribute_type) {
+            Some(ScalarAttributeType::S) => "S",
+            Some(ScalarAttributeType::N) => "N",
+            Some(ScalarAttributeType::B) => "B",
+            None => return false,
+        };
+        members
+            .get(&e.attribute_name)
+            .and_then(Value::as_object)
+            .is_some_and(|v| v.len() == 1 && v.contains_key(tag))
+    });
+    if !schema_matches || (operation != "PutItem" && members.len() != key_info.key_schema.len()) {
+        return None;
+    }
+    pk_from_map(
+        map,
+        hash_attr(&key_info.key_schema)?,
+        NumberForm::Normalized,
+    )
+}
+
+/// The throttle error the service sends for a refusal by `cause` on a table
+/// billed as the cause says, naming `table_arn` as the throttled resource.
+///
+/// Measured against the service (2026-10-20 and 2026-10-24, two Regions): a
+/// provisioned table's own capacity gives `ProvisionedThroughputExceededException`
+/// with `Table{Read|Write}ProvisionedThroughputExceeded` on every read and
+/// write operation; a hot partition key on an on-demand table gives
+/// `ThrottlingException` with `Table{Read|Write}KeyRangeThroughputExceeded`
+/// on a write and on a `GetItem`, `BatchGetItem` or `TransactGetItems` read
+/// (the reads measured 2026-12-05), and no reasons list on a `Query`. The
+/// server reads a key only from the `Key` or `Item` of `GetItem`, `PutItem`,
+/// `UpdateItem` and `DeleteItem`. It never checks a `Query` or `Scan` against
+/// a key's bucket, so a hot-key `Query` is not refused here. A hot key on a
+/// provisioned table was captured once on 2026-10-20 (a `BatchWriteItem`):
+/// the provisioned class, the table message and
+/// `TableWriteKeyRangeThroughputExceeded`; the read form follows the
+/// documented grammar. Documented in the API Reference (ThrottlingReason,
+/// PutItem Errors; read 2026-10-20) and not produced by the probes: an
+/// on-demand table past its default ceiling and the account aggregate carry
+/// `Table{Read|Write}AccountLimitExceeded`, on `ThrottlingException` and
+/// `RequestLimitExceeded` respectively.
+pub(crate) fn throttle_error(
+    cause: extenddb_core::throttle::ThrottleCause,
+    read: bool,
+    table_arn: &str,
+) -> DynamoDbError {
+    use extenddb_core::error::{
+        PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
+        THROTTLING_EXCEPTION_MESSAGE, ThrottlingReason,
+    };
+    use extenddb_core::throttle::ThrottleCause;
+    let op = if read { "Read" } else { "Write" };
+    let reason = |limit: &str| {
+        vec![ThrottlingReason {
+            reason: format!("Table{op}{limit}"),
+            resource: table_arn.to_owned(),
+        }]
+    };
+    match cause {
+        ThrottleCause::Table { on_demand: false } => {
+            DynamoDbError::provisioned_throughput_exceeded(
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                reason("ProvisionedThroughputExceeded"),
+            )
+        }
+        ThrottleCause::Partition { on_demand: false } => {
+            DynamoDbError::provisioned_throughput_exceeded(
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                reason("KeyRangeThroughputExceeded"),
+            )
+        }
+        ThrottleCause::Partition { on_demand: true } => DynamoDbError::throttling(
+            THROTTLING_EXCEPTION_MESSAGE,
+            reason("KeyRangeThroughputExceeded"),
+        ),
+        ThrottleCause::Table { on_demand: true } => {
+            DynamoDbError::throttling(THROTTLING_EXCEPTION_MESSAGE, reason("AccountLimitExceeded"))
+        }
+        ThrottleCause::Account => DynamoDbError::request_limit_exceeded(
+            REQUEST_LIMIT_EXCEEDED_MESSAGE,
+            reason("AccountLimitExceeded"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod throttle_error_tests {
+    use extenddb_core::error::{
+        DynamoDbError, PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, REQUEST_LIMIT_EXCEEDED_MESSAGE,
+        THROTTLING_EXCEPTION_MESSAGE,
+    };
+    use extenddb_core::throttle::ThrottleCause;
+
+    use super::throttle_error;
+
+    const ARN: &str = "arn:aws:dynamodb:us-east-1:123456789012:table/T";
+
+    fn parts(err: &DynamoDbError) -> (&'static str, String, Vec<(String, String)>) {
+        let class = match err {
+            DynamoDbError::ProvisionedThroughputExceededException { .. } => "provisioned",
+            DynamoDbError::ThrottlingException { .. } => "throttling",
+            DynamoDbError::RequestLimitExceeded { .. } => "request-limit",
+            other => panic!("not a throttle error: {other:?}"),
+        };
+        let reasons = err
+            .throttling_reasons()
+            .expect("throttle error")
+            .iter()
+            .map(|r| (r.reason.clone(), r.resource.clone()))
+            .collect();
+        (class, err.message().to_owned(), reasons)
+    }
+
+    /// Every arm of `throttle_error`, both directions: the error class, the
+    /// message, the reason and the resource.
+    #[test]
+    fn maps_every_cause_and_direction() {
+        let table = |on_demand| ThrottleCause::Table { on_demand };
+        let one = |limit: &str| vec![(limit.to_owned(), ARN.to_owned())];
+        // (cause, read, class, message, reasons)
+        type Case = (
+            ThrottleCause,
+            bool,
+            &'static str,
+            &'static str,
+            Vec<(String, String)>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                table(false),
+                true,
+                "provisioned",
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                one("TableReadProvisionedThroughputExceeded"),
+            ),
+            (
+                table(false),
+                false,
+                "provisioned",
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                one("TableWriteProvisionedThroughputExceeded"),
+            ),
+            (
+                ThrottleCause::Partition { on_demand: false },
+                true,
+                "provisioned",
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                one("TableReadKeyRangeThroughputExceeded"),
+            ),
+            (
+                ThrottleCause::Partition { on_demand: false },
+                false,
+                "provisioned",
+                PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE,
+                one("TableWriteKeyRangeThroughputExceeded"),
+            ),
+            (
+                ThrottleCause::Partition { on_demand: true },
+                true,
+                "throttling",
+                THROTTLING_EXCEPTION_MESSAGE,
+                one("TableReadKeyRangeThroughputExceeded"),
+            ),
+            (
+                ThrottleCause::Partition { on_demand: true },
+                false,
+                "throttling",
+                THROTTLING_EXCEPTION_MESSAGE,
+                one("TableWriteKeyRangeThroughputExceeded"),
+            ),
+            (
+                table(true),
+                true,
+                "throttling",
+                THROTTLING_EXCEPTION_MESSAGE,
+                one("TableReadAccountLimitExceeded"),
+            ),
+            (
+                table(true),
+                false,
+                "throttling",
+                THROTTLING_EXCEPTION_MESSAGE,
+                one("TableWriteAccountLimitExceeded"),
+            ),
+            (
+                ThrottleCause::Account,
+                true,
+                "request-limit",
+                REQUEST_LIMIT_EXCEEDED_MESSAGE,
+                one("TableReadAccountLimitExceeded"),
+            ),
+            (
+                ThrottleCause::Account,
+                false,
+                "request-limit",
+                REQUEST_LIMIT_EXCEEDED_MESSAGE,
+                one("TableWriteAccountLimitExceeded"),
+            ),
+        ];
+        for (cause, read, class, message, reasons) in cases {
+            let err = throttle_error(cause, read, ARN);
+            assert_eq!(
+                parts(&err),
+                (class, message.to_owned(), reasons),
+                "{cause:?} read={read}"
+            );
+            assert_eq!(err.status_code(), 400);
+        }
+    }
 }

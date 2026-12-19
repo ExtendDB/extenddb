@@ -95,7 +95,11 @@ fn dimensions(raw: i64) -> Result<u32, StorageError> {
 /// row or one written by a newer version, and reporting it to a client as
 /// "UNKNOWN" would be describing an index whose state we do not know. So the
 /// catch-all is rejected explicitly here, which the deserializer alone cannot do.
-fn index_status(token: &str) -> Result<IndexStatus, StorageError> {
+///
+/// # Errors
+///
+/// Returns [`StorageError::Internal`] for a token that is not a known status.
+pub fn index_status(token: &str) -> Result<IndexStatus, StorageError> {
     let status: IndexStatus = decode(
         serde_json::Value::String(token.to_owned()),
         "vector index_status",
@@ -170,12 +174,13 @@ pub fn vector_index_descriptions(
 /// function, so a search still reads the catalog for them. Widening
 /// `VectorIndexKeyInfo` would remove the last per-search catalog read.
 ///
-/// This path deliberately does not look at `index_status`, and that asymmetry with
+/// This path deliberately does not parse `index_status`, and that asymmetry with
 /// the describe path is load-bearing rather than an oversight: a catalog row whose
 /// status cannot be read must fail a describe, which reports index state, but must
 /// not fail every write to the table, which does not depend on it. Validating
 /// everything everywhere here would turn one bad row into a table-wide data-plane
-/// outage.
+/// outage. `active` only compares the stored text with `ACTIVE`, so a status that
+/// cannot be read is not active and fails no write.
 ///
 /// An unscoped index reports an empty search schema here, not `None`: the
 /// distinction matters on the describe path, where the member's absence is
@@ -203,6 +208,7 @@ pub fn vector_index_key_info(
             vector_attribute_name: attr.attribute_name,
             search_schema,
             projection,
+            active: row.index_status == "ACTIVE",
         });
     }
     Ok(out)

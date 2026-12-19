@@ -32,7 +32,10 @@
 //! options; a database on NFS or similar is outside what this check promises.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+// Only the lock-taking code below names `Path`; wasm32 compiles none of it.
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use sqlx::sqlite::SqliteConnectOptions;
@@ -51,15 +54,12 @@ pub(crate) fn database_file(location: &str) -> Result<Option<PathBuf>, String> {
     let options = SqliteConnectOptions::from_str(&url)
         .map_err(|e| format!("cannot parse SQLite location {location:?}: {e}"))?;
     // `mode=memory` is recorded in a private field; read it off the query the
-    // same way sqlx does (form-urlencoded pairs after the first `?`).
-    let mode_memory = url
-        .split_once('?')
-        .map(|(_, q)| {
-            q.split('&')
-                .filter_map(|kv| kv.split_once('='))
-                .any(|(k, v)| k == "mode" && v == "memory")
-        })
-        .unwrap_or(false);
+    // same way sqlx does (form-urlencoded pairs after the first `?`, so an
+    // encoded key such as `mod%65` is `mode`).
+    let mode_memory = url.split_once('?').is_some_and(|(_, query)| {
+        form_urlencoded::parse(query.as_bytes())
+            .any(|(key, value)| key == "mode" && value == "memory")
+    });
     let filename = options.get_filename().to_string_lossy().into_owned();
     if mode_memory
         || filename == ":memory:"
@@ -70,38 +70,30 @@ pub(crate) fn database_file(location: &str) -> Result<Option<PathBuf>, String> {
     }
     // sqlx opens every name with SQLITE_OPEN_URI, so a `file:` name is a
     // SQLite URI: `file:/abs`, `file:rel`, `file:///abs`, `file://localhost/abs`,
-    // each with an optional `?query`. Anything else must be a plain path.
+    // each with an optional `?query`, and SQLite decodes `%HH` in its path.
+    // Anything else must be a plain path.
     let path = match filename.strip_prefix("file:") {
-        Some(rest) => {
-            let rest = rest.split('?').next().unwrap_or(rest);
-            let rest = rest.split('#').next().unwrap_or(rest);
-            match rest.strip_prefix("//") {
-                Some(after_slashes) => {
-                    let (authority, path) = after_slashes
-                        .find('/')
-                        .map_or((after_slashes, ""), |i| after_slashes.split_at(i));
-                    if !(authority.is_empty() || authority == "localhost") {
-                        return Err(format!(
-                            "cannot lock SQLite location {location:?}: `file:` URI authority \
-                             {authority:?} is not a local path"
-                        ));
-                    }
-                    path.to_owned()
-                }
-                None => rest.to_owned(),
-            }
-        }
-        None => filename,
+        Some(rest) => crate::sqlite_uri::FileUri::parse(rest)
+            .map_err(|authority| {
+                format!(
+                    "cannot lock SQLite location {location:?}: `file:` URI authority \
+                     {authority:?} is not a local path"
+                )
+            })?
+            .path(),
+        None => PathBuf::from(filename),
     };
-    if path.is_empty() {
+    if path.as_os_str().is_empty() {
         return Err(format!(
             "cannot lock SQLite location {location:?}: it names no database file"
         ));
     }
-    Ok(Some(PathBuf::from(path)))
+    Ok(Some(path))
 }
 
 /// Why [`ServeLock::try_acquire`] did not take the lock.
+// Off wasm32 with `ServeLock::try_acquire`, which returns it.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) enum LockFailure {
     /// Another process holds it.
@@ -114,9 +106,13 @@ pub(crate) enum LockFailure {
 #[derive(Debug)]
 pub(crate) struct ServeLock {
     _file: File,
+    // Set and read only by the lock-taking code below.
+    #[cfg(not(target_arch = "wasm32"))]
     path: PathBuf,
 }
 
+// Called by the server, the CLI and the file-database migrations only.
+#[cfg(not(target_arch = "wasm32"))]
 impl ServeLock {
     /// Path of the lock file for a database file: `<canonical db path>.lock`.
     ///
@@ -231,7 +227,10 @@ impl ServeLock {
 /// Follow symlinks along `path` as far as they go, by hand. `canonicalize`
 /// refuses a path whose final target does not exist; this returns that
 /// target instead, so a dangling link still names the file it will become.
-fn resolve_dangling_symlinks(path: &Path) -> PathBuf {
+// Off wasm32 with its callers: `ServeLock::lock_path`, `file_mode::prepare`
+// and the migration runner's write open.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_dangling_symlinks(path: &Path) -> PathBuf {
     let mut current = path.to_path_buf();
     // Bounded like the kernel's own symlink-loop limit.
     for _ in 0..40 {
@@ -259,19 +258,27 @@ fn open_options_0600() -> std::fs::OpenOptions {
     options
 }
 
-#[cfg(not(unix))]
+// Off wasm32 with `ServeLock::try_acquire`, its only caller.
+#[cfg(not(any(unix, target_arch = "wasm32")))]
 fn open_options_0600() -> std::fs::OpenOptions {
     std::fs::OpenOptions::new()
 }
 
+/// Set `file` to mode 0600 through its descriptor.
 #[cfg(unix)]
-fn restrict_to_owner(file: &File, path: &Path) -> Result<(), String> {
+pub(crate) fn set_owner_only(file: &File) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(unix)]
+fn restrict_to_owner(file: &File, path: &Path) -> Result<(), String> {
+    set_owner_only(file)
         .map_err(|e| format!("cannot set the mode of lock file {}: {e}", path.display()))
 }
 
-#[cfg(not(unix))]
+// Off wasm32 with `ServeLock::try_acquire`, its only caller.
+#[cfg(not(any(unix, target_arch = "wasm32")))]
 fn restrict_to_owner(_file: &File, _path: &Path) -> Result<(), String> {
     Ok(())
 }
@@ -290,7 +297,8 @@ fn try_lock_exclusive(file: &File) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
+// Off wasm32 with `ServeLock::try_acquire`, its only caller.
+#[cfg(not(any(unix, target_arch = "wasm32")))]
 fn try_lock_exclusive(_file: &File) -> std::io::Result<()> {
     tracing::warn!(
         "no file lock is taken on this platform: nothing prevents a second extenddb \
@@ -351,6 +359,34 @@ mod database_file_tests {
         );
         assert_eq!(file("file:rel.sqlite"), Some(PathBuf::from("rel.sqlite")));
         assert!(database_file("file://otherhost/tmp/db.sqlite").is_err());
+    }
+
+    #[test]
+    fn a_file_uri_path_is_decoded_as_sqlite_decodes_it() {
+        // sqlx decodes `%25` to `%`; SQLite then decodes `%20` in the path.
+        assert_eq!(
+            file("sqlite:file:/tmp/a%2520b.sqlite?mode=rwc"),
+            Some(PathBuf::from("/tmp/a b.sqlite"))
+        );
+        assert_eq!(
+            file("file:/tmp/a%2520b.sqlite"),
+            Some(PathBuf::from("/tmp/a b.sqlite"))
+        );
+    }
+
+    #[test]
+    fn an_encoded_mode_key_is_read_as_sqlx_reads_it() {
+        assert_eq!(file("sqlite:///tmp/db.sqlite?mode=rwc&mod%65=memory"), None);
+    }
+
+    /// sqlx wraps a `file:` name in a second `file:` URI when the query sets
+    /// `vfs`, so SQLite opens something else; the lock stays where it was.
+    #[test]
+    fn a_file_uri_with_a_vfs_keeps_its_lock_path() {
+        assert_eq!(
+            file("sqlite:file:/tmp/db.sqlite?mode=rwc&vfs=unix"),
+            Some(PathBuf::from("/tmp/db.sqlite"))
+        );
     }
 
     #[test]

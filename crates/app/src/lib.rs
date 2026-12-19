@@ -5,7 +5,7 @@
 //!
 //! Owns the command-line interface (`serve`, `init`, `destroy`, `backup`,
 //! `verify`, `migrate`, `status`, `stop`, `settings`, `manage`,
-//! `catalog-check`, `healthcheck`) and the
+//! `catalog-check`, `encryption-key`, `healthcheck`) and the
 //! subcommand dispatch. It is backend-agnostic: a backend's thin `main`
 //! installs its backend with
 //! [`set_backend`](extenddb_storage::set_backend) and then calls [`run`]:
@@ -25,6 +25,7 @@
 mod cmd_backup;
 mod cmd_catalog_check;
 mod cmd_destroy;
+mod cmd_encryption_key;
 mod cmd_healthcheck;
 mod cmd_init;
 mod cmd_manage;
@@ -38,6 +39,7 @@ mod cmd_verify;
 mod init_helpers;
 mod manage_http;
 mod manage_types;
+mod serve_catalog;
 mod serve_helpers;
 mod util;
 
@@ -88,6 +90,10 @@ enum Command {
     Manage(cmd_manage::ManageArgs),
     /// Check catalog and data database integrity
     CatalogCheck(cmd_catalog_check::CatalogCheckArgs),
+    /// Show or change the key that encrypts stored secrets: status, switch, rewrap, rotate,
+    /// reset, set-data-connection (exit 0 done or previewed, 1 refused, 3 to 5 the catalog's
+    /// migrations are not current, 6 the catalog stayed locked)
+    EncryptionKey(cmd_encryption_key::EncryptionKeyArgs),
     /// Probe the local /health endpoint over HTTPS (exit 0 healthy, 1 not)
     Healthcheck(cmd_healthcheck::HealthcheckArgs),
     /// Print version, catalog version, git commit, and build timestamp
@@ -159,7 +165,14 @@ pub fn run(build: BuildInfo) -> anyhow::Result<()> {
         }
         Command::Settings(args) => run_interactive(cmd_settings::run(args)),
         Command::Manage(args) => run_interactive(cmd_manage::run(args)),
-        Command::CatalogCheck(args) => run_interactive(cmd_catalog_check::run(args)),
+        Command::CatalogCheck(args) => run_interactive(cmd_catalog_check::run(args, build.version)),
+        Command::EncryptionKey(args) => {
+            let code = run_interactive(cmd_encryption_key::run(args))?;
+            if code != 0 {
+                std::process::exit(i32::from(code));
+            }
+            Ok(())
+        }
         Command::Healthcheck(args) => match cmd_healthcheck::run(&args) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -212,7 +225,19 @@ fn print_version(build: BuildInfo) {
 fn run_interactive<T>(
     future: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    // The warning about unread connection string parameters is logged when
+    // the configuration loads, so it goes to stderr: `manage` connects to no
+    // database and its stdout is JSON. Other events stay on stdout.
+    let writer = std::io::stderr
+        .with_filter(extenddb_server::log_filter::is_unread_parameter_warning)
+        .or_else(std::io::stdout);
     tracing_subscriber::fmt()
+        .with_writer(writer)
+        .finish()
+        .with(extenddb_server::log_filter::driver_parameter_filter())
         .try_init()
         .unwrap_or_else(|e| eprintln!("Warning: logging init failed: {e}"));
     let runtime = tokio::runtime::Builder::new_current_thread()

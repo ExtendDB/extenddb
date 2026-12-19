@@ -48,12 +48,55 @@ fn every_resource_arn_field_is_read() {
             other(op, STREAM)
         );
     }
+    // A shard iterator names its stream in its first segment, whatever
+    // follows, when that segment is a well-formed stream ARN. On the service
+    // the table names `T`, `TT`, `Ta$b` and `Ta b`, the label `x` and an
+    // empty partition, service or account field are not, and `Tab` and a
+    // made-up label are (measured 2026-12-17). An iterator with no `|`, a
+    // first segment that is not a stream ARN, or one in the caller's account
+    // names no stream here.
+    let stream = STREAM.replace("table/t/", "table/Tab/");
+    let made_up_label = stream.replace("40.188", "40.189");
+    for (token, arn) in [
+        (format!("{stream}|1"), &stream),
+        (format!("{stream}|1|garbage"), &stream),
+        (format!("{stream}|1|AAAA|x"), &stream),
+        (format!("{made_up_label}|1|garbage"), &made_up_label),
+    ] {
+        assert_eq!(
+            find("GetRecords", &json!({ "ShardIterator": token }), A),
+            other("GetRecords", arn),
+            "{token}"
+        );
+    }
+    for token in [
+        stream.clone(),
+        format!("{FOREIGN}|1|AAAA"),
+        format!("{}|1|AAAA", stream.replace(OTHER, A)),
+        format!("{STREAM}|1|garbage"),
+        format!("{}|1|garbage", STREAM.replace("table/t/", "table/TT/")),
+        format!("{}|1|garbage", STREAM.replace("table/t/", "table/Ta$b/")),
+        format!("{}|1|garbage", STREAM.replace("table/t/", "table/Ta b/")),
+        format!("{}|1|garbage", stream.replace("arn:aws:", "arn::")),
+        format!("{}|1|garbage", stream.replace(":dynamodb:", "::")),
+        format!("{}|1|garbage", stream.replace(OTHER, "")),
+        format!(
+            "{}|1|garbage",
+            stream.replace("2026-10-20T16:17:40.188", "x")
+        ),
+    ] {
+        assert_eq!(
+            find("GetRecords", &json!({ "ShardIterator": token }), A),
+            None,
+            "{token}"
+        );
+    }
     for op in ["DescribeBackup", "DeleteBackup", "RestoreTableFromBackup"] {
-        let input = json!({ "BackupArn": format!(" {BACKUP}\n"), "TargetTableName": "r" });
+        let input = json!({ "BackupArn": format!("{BACKUP}\n"), "TargetTableName": "r" });
         assert_eq!(
             find(op, &input, A),
             other(op, BACKUP),
-            "{op}: the trimmed ARN"
+            "{op}: the stripped ARN"
         );
     }
     let input = json!({ "TableArn": FOREIGN, "S3Bucket": "b" });
@@ -103,6 +146,35 @@ fn an_index_query_names_the_index_arn() {
             other(op, &format!("{FOREIGN}/index/gsi1"))
         );
     }
+}
+
+/// SearchVectors in another account names the vector index ARN, as Query does,
+/// and a request with no index names the table.
+#[test]
+fn a_cross_account_search_vectors_names_the_index_arn() {
+    let input = json!({ "TableName": FOREIGN, "IndexName": "vidx" });
+    assert_eq!(
+        find("SearchVectors", &input, A),
+        other("SearchVectors", &format!("{FOREIGN}/index/vidx"))
+    );
+    for input in [
+        json!({ "TableName": FOREIGN }),
+        json!({ "TableName": FOREIGN, "IndexName": "" }),
+    ] {
+        assert_eq!(
+            find("SearchVectors", &input, A),
+            other("SearchVectors", FOREIGN)
+        );
+    }
+    // The denial for a known account names that resource.
+    let p = "arn:aws:iam::444455556666:user/u";
+    let index = format!("{FOREIGN}/index/vidx");
+    let DynamoDbError::AccessDeniedException(m) =
+        refusal("SearchVectors", "SearchVectors", &index, true, p)
+    else {
+        panic!("expected AccessDeniedException");
+    };
+    assert!(m.contains(&format!("on resource: {index} ")), "{m}");
 }
 
 /// The caller's own resources, bare names, ARNs that are not a table resource
@@ -287,6 +359,54 @@ fn the_answer_depends_on_the_operation_and_the_account() {
     );
 }
 
+/// The stream ARN of a `GetRecords` iterator in an account the catalog holds
+/// takes the shape check of a `StreamArn`: another partition, service or
+/// region is `Invalid ShardIterator`, where `GetShardIterator` answers
+/// `Invalid StreamArn`, and the canonical spelling gets the denial. In an
+/// account the catalog does not hold each is "Access is denied". The
+/// service's answers in an account that exists need a second account and are
+/// not measured.
+#[test]
+fn a_getrecords_stream_arn_takes_the_stream_arn_shape_check() {
+    let p = "arn:aws:iam::444455556666:user/u";
+    let stream = STREAM.replace("table/t/", "table/Tab/");
+    let input = |arn: &str| json!({ "ShardIterator": format!("{arn}|1|garbage") });
+    for arn in [
+        stream.replace("us-east-1", "us-west-2"),
+        stream.replace("arn:aws:", "arn:aws-cn:"),
+        stream.replace(":dynamodb:", ":DYNAMODB:"),
+    ] {
+        let known = answer("GetRecords", &input(&arn), "GetRecords", &arn, true, p, R);
+        assert_eq!(
+            message(&known),
+            ("ValidationException", "Invalid ShardIterator".to_owned()),
+            "{arn}"
+        );
+        let unknown = answer("GetRecords", &input(&arn), "GetRecords", &arn, false, p, R);
+        assert_eq!(
+            message(&unknown),
+            ("AccessDeniedException", "Access is denied".to_owned()),
+            "{arn}"
+        );
+    }
+    let known = answer(
+        "GetRecords",
+        &input(&stream),
+        "GetRecords",
+        &stream,
+        true,
+        p,
+        R,
+    );
+    assert_eq!(
+        message(&known),
+        (
+            "AccessDeniedException",
+            resource_policy_denial(p, "GetRecords", &stream)
+        )
+    );
+}
+
 /// An account the catalog holds gets the ARN shape checks before the refusal;
 /// one it does not hold is refused first (measured 2026-11-03 with an index
 /// ARN in `ResourceArn`). A `StreamArn` that is not a stream ARN is refused
@@ -436,6 +556,7 @@ fn principal_is_named_as_the_service_names_it() {
         account_id: A.to_owned(),
         role_name: "r".to_owned(),
         session_name: "s".to_owned(),
+        access_key_id: "ASIAIOSFODNN7EXAMPLE".to_owned(),
     };
     assert_eq!(
         principal_arn(&role),

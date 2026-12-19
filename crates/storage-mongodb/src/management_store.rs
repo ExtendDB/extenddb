@@ -10,10 +10,10 @@ use mongodb::options::{FindOptions, UpdateOptions};
 
 use extenddb_storage::management_store::{
     AccessKeyCreated, AccountDetail, AdminEntry, GroupDetail, GroupListEntry, ManagementStore,
-    MetricsRow, OpError, OpResult, RoleDetail, RoleListEntry, SessionPolicyEntry, StoredDocument,
-    UserDetail, UserListEntry,
+    MetricsRow, OpError, OpResult, RoleDetail, RoleListEntry, SecretPage, SecretWrite,
+    SessionPolicyEntry, StoredDocument, UserDetail, UserListEntry,
 };
-use extenddb_storage::secret_cipher::encrypt_secret;
+use extenddb_storage::secret_keys::{SecretRow, SecretTable, require_keys};
 
 use crate::catalog_store::MongoCatalogStore;
 
@@ -26,9 +26,27 @@ fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
     )
 }
 
-fn to_offset_dt(dt: BsonDateTime) -> time::OffsetDateTime {
+pub(crate) fn to_offset_dt(dt: BsonDateTime) -> time::OffsetDateTime {
     time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(dt.timestamp_millis()) * 1_000_000)
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+}
+
+/// The ARN `create_user` stores for a user. Every release that has the
+/// MongoDB backend (0.1.4 on) stores this form, and the lookups below read it,
+/// so a change to it needs a catalog migration of `iam_users`.
+fn user_arn(account_id: &str, user_name: &str) -> String {
+    format!("arn:aws:iam::{account_id}:user/{user_name}")
+}
+
+/// The filter that finds one `iam_users` document. `user_arn` carries the
+/// collection's unique index, so the lookup is an index scan; the other two
+/// fields keep it exact.
+pub(crate) fn user_filter(account_id: &str, user_name: &str) -> Document {
+    doc! {
+        "user_arn": user_arn(account_id, user_name),
+        "account_id": account_id,
+        "user_name": user_name,
+    }
 }
 
 fn now_bson() -> BsonDateTime {
@@ -46,6 +64,7 @@ fn now_bson() -> BsonDateTime {
 /// its sign-in name, `account_id/user_name`, and would count against the next
 /// user's first logins.
 fn principal_dependents(
+    keys: Option<&extenddb_storage::secret_keys::SecretKeys>,
     account_id: &str,
     principal_type: &str,
     principal_name: &str,
@@ -73,7 +92,10 @@ fn principal_dependents(
             ),
             (
                 "failed_logins",
-                doc! { "principal": format!("{account_id}/{principal_name}") },
+                doc! { "principal": extenddb_storage::login_principal::stored_principal(
+                    keys,
+                    &format!("{account_id}/{principal_name}"),
+                ) },
             ),
         ],
         "group" => vec![
@@ -113,7 +135,17 @@ fn escape_regex(text: &str) -> String {
 }
 
 /// The filter of a principal's own document: `{account_id, <name_field>}`.
-fn principal_filter(account_id: &str, name_field: &str, principal_name: &str) -> Document {
+/// A user's is [`user_filter`], so that the delete reads the `user_arn` index
+/// as the lookups do.
+fn principal_filter(
+    account_id: &str,
+    name_field: &str,
+    principal_type: &str,
+    principal_name: &str,
+) -> Document {
+    if principal_type == "user" {
+        return user_filter(account_id, principal_name);
+    }
     let mut filter = doc! { "account_id": account_id };
     filter.insert(name_field, principal_name);
     filter
@@ -202,13 +234,23 @@ impl MongoCatalogStore {
         let what = format!("delete_{principal_type}");
         self.delete_records(
             &what,
-            &principal_dependents(account_id, principal_type, principal_name),
+            &principal_dependents(
+                self.keys.as_deref(),
+                account_id,
+                principal_type,
+                principal_name,
+            ),
         )
         .await?;
         let result = self
             .catalog_db()
             .collection::<Document>(collection)
-            .delete_one(principal_filter(account_id, name_field, principal_name))
+            .delete_one(principal_filter(
+                account_id,
+                name_field,
+                principal_type,
+                principal_name,
+            ))
             .await
             .map_err(|e| {
                 tracing::error!("{what} failed: {e}");
@@ -236,14 +278,24 @@ impl MongoCatalogStore {
         let cleared = self
             .delete_records(
                 &what,
-                &principal_dependents(account_id, principal_type, principal_name),
+                &principal_dependents(
+                    self.keys.as_deref(),
+                    account_id,
+                    principal_type,
+                    principal_name,
+                ),
             )
             .await;
         if cleared.is_err() {
             let undo = self
                 .catalog_db()
                 .collection::<Document>(collection)
-                .delete_one(principal_filter(account_id, name_field, principal_name))
+                .delete_one(principal_filter(
+                    account_id,
+                    name_field,
+                    principal_type,
+                    principal_name,
+                ))
                 .await;
             if let Err(e) = undo {
                 tracing::error!(
@@ -584,7 +636,7 @@ impl ManagementStore for MongoCatalogStore {
         let user_name = user_name.to_owned();
         let password_hash = password_hash.map(std::borrow::ToOwned::to_owned);
         Box::pin(async move {
-            let user_arn = format!("arn:aws:iam::{account_id}:user/{user_name}");
+            let user_arn = user_arn(&account_id, &user_name);
 
             let mut user_doc = doc! {
                 "account_id": &account_id,
@@ -707,7 +759,7 @@ impl ManagementStore for MongoCatalogStore {
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("iam_users");
             let exists = coll
-                .find_one(doc! { "account_id": &account_id, "user_name": &user_name })
+                .find_one(user_filter(&account_id, &user_name))
                 .await
                 .map_err(|e| {
                     tracing::error!("get_user_detail exists: {e}");
@@ -854,7 +906,7 @@ impl ManagementStore for MongoCatalogStore {
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("iam_users");
             let doc = coll
-                .find_one(doc! { "account_id": &account_id, "user_name": &user_name })
+                .find_one(user_filter(&account_id, &user_name))
                 .await
                 .map_err(|e| {
                     tracing::error!("verify_iam_user_password: {e}");
@@ -887,7 +939,7 @@ impl ManagementStore for MongoCatalogStore {
             let coll = self.catalog_db().collection::<Document>("iam_users");
             let result = coll
                 .update_one(
-                    doc! { "account_id": &account_id, "user_name": &user_name },
+                    user_filter(&account_id, &user_name),
                     doc! { "$set": { "password_hash": &password_hash } },
                 )
                 .await
@@ -1956,7 +2008,7 @@ impl ManagementStore for MongoCatalogStore {
             // Check user exists (MongoDB has no FK constraints)
             let users_coll = self.catalog_db().collection::<Document>("iam_users");
             let user_exists = users_coll
-                .find_one(doc! { "account_id": &account_id, "user_name": &user_name })
+                .find_one(user_filter(&account_id, &user_name))
                 .await
                 .map_err(|e| {
                     tracing::error!("create_access_key user check: {e}");
@@ -1966,14 +2018,18 @@ impl ManagementStore for MongoCatalogStore {
                 return Err(OpError::NotFound("User not found".to_owned()));
             }
 
-            let enc_key = self.get_encryption_key().await?;
-
+            let keys = require_keys(self.keys.as_deref())?;
             let access_key_id = generate_access_key_id();
             let secret_key = generate_secret_key();
-            let encrypted = encrypt_secret(&secret_key, &enc_key, &access_key_id).map_err(|e| {
-                tracing::error!("create_access_key encryption: {e}");
-                OpError::Internal("Database error".to_owned())
-            })?;
+            let encrypted = keys
+                .encrypt(
+                    &SecretRow::access_key(&access_key_id, &account_id, &user_name),
+                    &secret_key,
+                )
+                .map_err(|e| {
+                    tracing::error!("create_access_key encryption: {e}");
+                    OpError::Internal("Database error".to_owned())
+                })?;
 
             let coll = self.catalog_db().collection::<Document>("access_keys");
             coll.insert_one(doc! {
@@ -2084,10 +2140,13 @@ impl ManagementStore for MongoCatalogStore {
         let access_key_id = access_key_id.to_owned();
         let secret_access_key = secret_access_key.to_owned();
         Box::pin(async move {
-            let enc_key = self.get_encryption_key().await?;
-
-            let encrypted =
-                encrypt_secret(&secret_access_key, &enc_key, &access_key_id).map_err(|e| {
+            let keys = require_keys(self.keys.as_deref())?;
+            let encrypted = keys
+                .encrypt(
+                    &SecretRow::access_key(&access_key_id, &account_id, &user_name),
+                    &secret_access_key,
+                )
+                .map_err(|e| {
                     tracing::error!("import_access_key encryption: {e}");
                     OpError::Internal("Database error".to_owned())
                 })?;
@@ -2321,6 +2380,40 @@ impl ManagementStore for MongoCatalogStore {
             }
         })
     }
+
+    // ── Encryption-key commands (RFC-0000 section 8.4) ─────────────
+
+    fn read_secret_page(
+        &self,
+        table: SecretTable,
+        page: Option<&str>,
+        page_size: usize,
+    ) -> BoxFuture<'_, OpResult<SecretPage>> {
+        let page = page.map(str::to_owned);
+        Box::pin(async move {
+            self.read_secret_page_impl(table, page.as_deref(), page_size)
+                .await
+        })
+    }
+
+    fn write_secrets(
+        &self,
+        table: SecretTable,
+        rows: &[SecretWrite],
+    ) -> BoxFuture<'_, OpResult<()>> {
+        let rows = rows.to_vec();
+        Box::pin(async move { self.write_secrets_impl(table, &rows).await })
+    }
+
+    fn delete_secrets(&self, table: SecretTable, keys: &[String]) -> BoxFuture<'_, OpResult<()>> {
+        let keys = keys.to_vec();
+        Box::pin(async move { self.delete_secrets_impl(table, &keys).await })
+    }
+
+    fn delete_setting(&self, key: &str) -> BoxFuture<'_, OpResult<()>> {
+        let key = key.to_owned();
+        Box::pin(async move { self.delete_setting_impl(&key).await })
+    }
 }
 
 // ── SettingsStore ───────────────────────────────────────────────────────
@@ -2357,6 +2450,16 @@ impl extenddb_storage::management_store::SettingsStore for MongoCatalogStore {
         })
     }
 
+    fn replace_setting(
+        &self,
+        key: &str,
+        expected: &str,
+        value: &str,
+    ) -> BoxFuture<'_, OpResult<bool>> {
+        let (key, expected, value) = (key.to_owned(), expected.to_owned(), value.to_owned());
+        Box::pin(async move { self.replace_setting_impl(&key, &expected, &value).await })
+    }
+
     fn list_settings(&self) -> BoxFuture<'_, OpResult<Vec<(String, String)>>> {
         Box::pin(async {
             let coll = self.catalog_db().collection::<Document>("settings");
@@ -2379,10 +2482,6 @@ impl extenddb_storage::management_store::SettingsStore for MongoCatalogStore {
                 })
                 .collect())
         })
-    }
-
-    fn cached_encryption_key(&self) -> Option<String> {
-        self.encryption_key.clone()
     }
 }
 
@@ -2518,7 +2617,8 @@ impl extenddb_storage::management_store::RateLimitStore for MongoCatalogStore {
         source_ip: &str,
         window_seconds: i64,
     ) -> BoxFuture<'_, OpResult<i64>> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.to_owned();
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("failed_logins");
@@ -2566,7 +2666,8 @@ impl extenddb_storage::management_store::RateLimitStore for MongoCatalogStore {
     }
 
     fn record_failed_login(&self, principal: &str, source_ip: Option<&str>) -> BoxFuture<'_, ()> {
-        let principal = principal.to_owned();
+        let principal =
+            extenddb_storage::login_principal::stored_principal(self.keys.as_deref(), principal);
         let source_ip = source_ip.map(std::borrow::ToOwned::to_owned);
         Box::pin(async move {
             let coll = self.catalog_db().collection::<Document>("failed_logins");
@@ -2721,26 +2822,6 @@ impl extenddb_storage::management_store::AdminStore for MongoCatalogStore {
             let verified = extenddb_storage::password::verify_password(password, hash).await?;
             Ok(Some(verified))
         })
-    }
-}
-
-// ── Helper: encryption key retrieval ────────────────────────────────────
-
-impl MongoCatalogStore {
-    async fn get_encryption_key(&self) -> OpResult<String> {
-        if let Some(ref cached) = self.encryption_key {
-            return Ok(cached.clone());
-        }
-        let coll = self.catalog_db().collection::<Document>("settings");
-        let doc = coll
-            .find_one(doc! { "_id": "encryption_key" })
-            .await
-            .map_err(|e| {
-                tracing::error!("get_encryption_key: {e}");
-                OpError::Internal("Database error".to_owned())
-            })?;
-        doc.and_then(|d| d.get_str("value").ok().map(std::borrow::ToOwned::to_owned))
-            .ok_or_else(|| OpError::Internal("Encryption key not configured".to_owned()))
     }
 }
 

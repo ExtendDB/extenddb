@@ -1032,9 +1032,8 @@ class TestSqlite:
     def test_a_relative_root_resolves_against_the_shell_in_daemon_mode(self, sqlite_deployment, tmp_path):
         """A relative `[backup.store.filesystem] path` is made absolute at
         config load, against the shell's directory, so the daemonized child
-        (whose working directory is `/`) opens the same root the operator
-        named: the root beside the config gets the identity file and nothing
-        appears under `/`."""
+        opens the same root the operator named: the root beside the config
+        gets the identity file and nothing appears under `/`."""
         d = sqlite_deployment
         os.mkdir(os.path.join(d.dir, "rel-backups"), 0o700)
         run_dir = os.path.join(d.dir, "run")
@@ -1783,8 +1782,16 @@ class TestPostgres:
         finally:
             conn.close()
 
-        res = command("migrate", "--forget", "6", *lh._pg_args())
-        assert res.returncode == 0, res.stdout + res.stderr
+        # A catalog behind the binary: migration 6's ledger row deleted (the
+        # version row is left as it was; the next run rewrites it).
+        conn = psycopg2.connect(lh.PG_ADMIN_CONN + "/" + pg_env["db_name"])
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM extenddb_migrations WHERE id = 6")
+                assert cur.rowcount == 1
+        finally:
+            conn.close()
         for args in (
             ("backup", "list"),
             ("backup", "purge", "--confirm"),

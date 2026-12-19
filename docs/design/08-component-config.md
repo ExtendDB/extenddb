@@ -1,8 +1,11 @@
-# extenddb — Component Design: Configuration & Operations
+---
+description: "The configuration system, configurable limits, logging, metrics, health checks and deployment settings."
+version: "1.0"
+date: "2026-04-03"
+status: "Draft"
+---
 
-**Version:** 1.0
-**Date:** 2026-04-03
-**Status:** Draft
+# Component design: Configuration and operations
 
 ## 1. Purpose
 
@@ -11,10 +14,10 @@ This document covers the configuration system, configurable limits, logging, met
 ## 2. Configuration Layering
 
 Precedence (highest to lowest):
-1. **CLI flags** — `--config`, `--port`, `--version`, `--validate-config`
-2. **Environment variables** — `EXTENDDB__SERVER__PORT=18443`
-3. **Config file** — TOML format, path specified via `--config` or default `config.toml`
-4. **Defaults** — hardcoded in Rust structs via `Default` trait
+1. **CLI flags**: `--config`, `--port`, `--version`, `--validate-config`
+2. **Environment variables**: `EXTENDDB__SERVER__PORT=18443`
+3. **Config file**: TOML format, path specified via `--config` or default `config.toml`
+4. **Defaults**: hardcoded in Rust structs via `Default` trait
 
 ### 2.1 CLI (clap)
 
@@ -49,12 +52,10 @@ Environment variables use double-underscore (`__`) as a nesting separator, prefi
 | `server.port` | `EXTENDDB__SERVER__PORT` |
 | `server.bind_addr` | `EXTENDDB__SERVER__BIND_ADDR` |
 | `storage.postgres.connection_string` | `EXTENDDB__STORAGE__POSTGRES__CONNECTION_STRING` |
-| `storage.postgres.read_replica_url` | `EXTENDDB__STORAGE__POSTGRES__READ_REPLICA_URL` |
 | `storage.sqlite.path` | `EXTENDDB__STORAGE__SQLITE__PATH` |
 | `auth.provider` | `EXTENDDB__AUTH__PROVIDER` |
-| `auth.aws_iam.region` | `EXTENDDB__AUTH__AWS_IAM__REGION` |
-| `auth.aws_iam.identity_cache_ttl_seconds` | `EXTENDDB__AUTH__AWS_IAM__IDENTITY_CACHE_TTL_SECONDS` |
-| `auth.aws_iam.policy_cache_ttl_seconds` | `EXTENDDB__AUTH__AWS_IAM__POLICY_CACHE_TTL_SECONDS` |
+| `auth.encryption.key_file` | `EXTENDDB__AUTH__ENCRYPTION__KEY_FILE` |
+| `auth.encryption.require_locked_memory` | `EXTENDDB__AUTH__ENCRYPTION__REQUIRE_LOCKED_MEMORY` |
 | `limits.max_item_size_bytes` | `EXTENDDB__LIMITS__MAX_ITEM_SIZE_BYTES` |
 
 ### 2.3 Loading
@@ -90,41 +91,32 @@ fn load_config(cli: &Cli) -> Result<AppConfig, anyhow::Error> {
 [server]
 bind_addr = "0.0.0.0"
 port = 18443
-max_connections = 10000
+region = "us-east-1"     # Region for SigV4 validation and the ARNs the server issues
 request_timeout_secs = 30
-shutdown_drain_secs = 30       # Time to wait for in-flight requests before force-closing
-max_request_size_bytes = 16777216  # 16 MB
 
 [server.tls]
 enabled = true
 cert_path = "/etc/extenddb/tls/cert.pem"
 key_path = "/etc/extenddb/tls/key.pem"
 
-[server.rate_limit]
-global_rps = 0          # 0 = disabled
-per_table_rps = 0       # 0 = disabled
-
 [storage]
-backend = "postgres"     # "postgres" | future: "sqlite", "mysql"
+backend = "postgres"     # must match this binary's backend: postgres, sqlite, mongodb or cassandra
 
 [storage.postgres]
-connection_string = "postgresql://localhost:5432/extenddb"  # Set credentials via env var in production
+connection_string = "postgresql://extenddb@localhost:5432/extenddb_catalog"  # Set credentials via env var in production
 pool_size = 20
-read_replica_url = ""    # Optional: PostgreSQL streaming replica for eventually consistent reads.
-                         # When set, ConsistentRead=false reads route here. When empty, all reads
-                         # use the primary (strongly consistent). Recommended for migration testing.
-read_replica_pool_size = 20  # Pool size for the read replica (defaults to pool_size if unset)
-connection_timeout_secs = 5
-statement_timeout_secs = 30
+# catalog_pool_size = 20   # management pool, defaults to pool_size; minimum 10
 
 [auth]
-provider = "builtin"     # "none" | "builtin" | "aws_iam" | future: "azure_ad"
-region = "us-east-1"     # Region for SigV4 validation
+provider = "builtin"     # the only provider `serve` accepts
 # The credential encryption key is not read from this file: `extenddb init` generates it
 # and stores it in the catalog `settings` table (see docs/manuals/10-security-model.md).
-credential_cache_ttl_secs = 300
-policy_cache_ttl_secs = 300
-timestamp_skew_secs = 300
+# With [auth.encryption] key_file set, the catalog holds that key wrapped under the
+# key-encryption key in the named file (see docs/manuals/05-admin-guide.md, Encryption Key).
+
+[auth.encryption]
+# key_file = "/etc/extenddb/kek"   # set after `extenddb encryption-key switch --yes`; unset keeps the catalog key
+# require_locked_memory = true     # with key_file set, refuse to start when the key store cannot be locked
 
 [limits]
 # Item & attribute limits
@@ -132,57 +124,30 @@ max_item_size_bytes = 409600           # 400 KB
 max_partition_key_size_bytes = 2048
 max_sort_key_size_bytes = 1024
 max_attribute_name_bytes = 65535
-max_index_key_name_length = 255
-max_nesting_depth = 32
 max_expression_length_bytes = 4096
-max_expression_attribute_names = 100
-max_expression_attribute_values = 100
-max_projected_attributes = 100
+max_expression_values_bytes = 2097152
+max_resolved_expression_bytes = 1048576
 
 # Table & index limits
 max_tables_per_account = 2500
 max_gsis_per_table = 20
 max_lsis_per_table = 5
-max_item_collection_size_gb = 10
 
 # Throughput limits
 per_table_max_rcu = 40000
 per_table_max_wcu = 40000
 per_account_max_rcu = 80000
 per_account_max_wcu = 80000
-per_partition_max_rcu = 3000
-per_partition_max_wcu = 1000
 
 # Operation limits
-batch_get_max_items = 100
-batch_get_max_response_bytes = 16777216   # 16 MB
-batch_write_max_items = 25
-transact_get_max_items = 100
-transact_write_max_items = 100
-query_scan_max_response_bytes = 1048576   # 1 MB
 list_tables_max_per_page = 100
 
 [logging]
 level = "info"           # trace, debug, info, warn, error
 format = "json"          # "json" | "pretty" (human-readable)
-request_logging = true   # Log every request
 # Logging output is determined by launch mode:
 #   extenddb serve → syslog (facility: daemon, ident: extenddb)
 #   Read logs with: journalctl -t extenddb
-
-[metrics]
-enabled = true
-endpoint = "/metrics"    # JSON metrics endpoint path
-
-[ttl]
-enabled = true
-scan_interval_secs = 60
-batch_size = 100         # Items to delete per scan cycle
-
-[streams]
-default_shard_count = 4
-retention_hours = 24
-cleanup_interval_secs = 3600
 ```
 
 ## 4. Configuration Types
@@ -500,11 +465,11 @@ CMD ["--config", "/etc/extenddb/config.toml"]
 
 ## 10. SDK Client Configuration
 
-extenddb serves both DynamoDB and DynamoDB Streams on a single port. An unmodified application that works against AWS must work against extenddb by changing only endpoint configuration.
+ExtendDB serves both DynamoDB and DynamoDB Streams on a single port. An unmodified application that works against AWS must work against ExtendDB by changing only endpoint configuration.
 
 ### 10.1 Recommended Setup: Environment Variables
 
-The simplest approach — set two service-specific endpoint variables and credentials:
+The simplest approach is to set two service-specific endpoint variables and credentials:
 
 ```bash
 # Endpoint overrides (both point to the same extenddb instance)
@@ -517,19 +482,19 @@ export AWS_SECRET_ACCESS_KEY=local-dev-secret
 export AWS_DEFAULT_REGION=us-east-1
 ```
 
-This works with every AWS SDK (Python/boto3, Java v2, Rust, Go v2, .NET, Node.js) — all support the `AWS_ENDPOINT_URL_<SERVICE>` convention since late 2023.
+This works with every AWS SDK (Python/boto3, Java v2, Rust, Go v2, .NET, Node.js); all support the `AWS_ENDPOINT_URL_<SERVICE>` convention since late 2023.
 
-**Alternative — single global override** (when the application only uses DynamoDB):
+**Alternative: single global override** (when the application only uses DynamoDB):
 
 ```bash
 export AWS_ENDPOINT_URL=https://127.0.0.1:18443
 ```
 
-This sends all AWS SDK calls to extenddb. Simpler, but breaks if the application also calls non-DynamoDB services.
+This sends all AWS SDK calls to ExtendDB. Simpler, but breaks if the application also calls non-DynamoDB services.
 
 ### 10.2 Alternative Setup: AWS Config File
 
-For teams that prefer file-based configuration or need to switch between extenddb and real DynamoDB:
+For teams that prefer file-based configuration or need to switch between ExtendDB and real DynamoDB:
 
 ```ini
 # ~/.aws/config
@@ -565,7 +530,7 @@ AWS SDKs resolve endpoints in this order (highest priority first):
 
 When any override is set, the SDK disables endpoint discovery (`DescribeEndpoints` is never called automatically). All requests go directly to the configured URL.
 
-extenddb accepts both `DynamoDB_20120810.*` and `DynamoDBStreams_20120810.*` target prefixes on the same port. Both use `dynamodb` as the SigV4 signing name, so authentication is identical.
+ExtendDB accepts both `DynamoDB_20120810.*` and `DynamoDBStreams_20120810.*` target prefixes on the same port. Both use `dynamodb` as the SigV4 signing name, so authentication is identical.
 
 ### 10.4 DescribeEndpoints Response
 
@@ -586,9 +551,9 @@ The `Address` is derived from the server's configured `bind_addr` and `port`. If
 
 ### 10.5 Credential Pairing
 
-The credentials in `~/.aws/credentials` (or env vars) are what the SDK uses to sign requests. extenddb validates these signatures against its own credential store. The access key and secret key must match on both sides:
+The credentials in `~/.aws/credentials` (or env vars) are what the SDK uses to sign requests. ExtendDB validates these signatures against its own credential store. The access key and secret key must match on both sides:
 
-1. Register credentials in extenddb's credential store (via admin API or database seeding)
+1. Register credentials in ExtendDB's credential store (via admin API or database seeding)
 2. Configure the same `aws_access_key_id` / `aws_secret_access_key` in the SDK client's environment
 
 For development environments, a default credential pair can be seeded automatically on first startup (configurable via `auth.seed_credentials` in `config.toml`).
@@ -598,7 +563,7 @@ For development environments, a default credential pair can be seeded automatica
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

@@ -9,12 +9,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use extenddb_storage::migrations::{
     CatalogMigrations, CatalogStatus, HasManagementStore, HeldLock, LedgerRow, Listed,
-    MigrationBackend, MigrationError, MigrationId, RunKind, RunReport, Runner, Target,
-    policy_rewrite_lines, policy_rewrite_pending,
+    LockedStores, MigrationBackend, MigrationError, MigrationId, RunKind, RunReport, Runner,
+    Target, policy_rewrite_lines, policy_rewrite_pending,
 };
 
+use super::backend::LockedCatalog;
 use super::{
-    MigrationLock, SqliteMigrations, catalog_status, in_memory_refusal, lock_for_migration,
+    MigrationLock, SqliteMigrations, catalog_status, holds_tables, in_memory_refusal,
+    lock_for_migration,
 };
 
 /// The SQLite backend's catalog migrations for the commands.
@@ -49,6 +51,19 @@ impl CatalogMigrations for SqliteCatalogMigrations {
     /// file's `path`.
     fn location_from_environment(&self) -> bool {
         std::env::var_os("EXTENDDB__STORAGE__SQLITE__PATH").is_some_and(|v| !v.is_empty())
+    }
+
+    /// An in-memory database, which exists only on the connection of the
+    /// server that opened it.
+    fn in_process(&self, target: &Target) -> bool {
+        matches!(crate::serve_lock::database_file(&target.location), Ok(None))
+    }
+
+    /// A dev server creates its catalog in a missing or empty file, and its
+    /// factory refuses a file that holds tables, another program's database,
+    /// as `Uninitialized` (`prepare_for_serve`).
+    async fn server_creates_catalog(&self, target: &Target) -> Result<bool, MigrationError> {
+        Ok(!holds_tables(&target.location).await?)
     }
 
     async fn status(&self, target: &Target) -> Result<CatalogStatus, MigrationError> {
@@ -93,17 +108,19 @@ impl CatalogMigrations for SqliteCatalogMigrations {
     /// nothing, not even the lock file. `init` creates the file before it
     /// takes the lock.
     async fn lock(&self, target: &Target, timeout: Duration) -> Result<HeldLock, MigrationError> {
-        let location = target.location.as_str();
-        let file = crate::serve_lock::database_file(location)
-            .map_err(MigrationError::Store)?
-            .ok_or_else(in_memory_refusal)?;
-        if !file.exists() {
-            return Err(MigrationError::Status(CatalogStatus::Uninitialized));
-        }
-        let lock = lock_for_migration(location, timeout)
+        lock_file(target, timeout, false)
             .await?
-            .ok_or_else(in_memory_refusal)?;
-        Ok(HeldLock::new(location, lock))
+            .ok_or_else(in_memory_refusal)
+    }
+
+    /// A server holds the file's lock for its whole life, so the status is
+    /// read between the attempts ([`lock_for_migration`]).
+    async fn lock_unless_migrated(
+        &self,
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<HeldLock>, MigrationError> {
+        lock_file(target, timeout, true).await
     }
 
     async fn run(
@@ -131,6 +148,20 @@ impl CatalogMigrations for SqliteCatalogMigrations {
         migrations.close().await;
         result
     }
+
+    /// The management store over the runner's one connection to the file,
+    /// opened as `migrate --yes` opens it, under the file's lock. SQLite has
+    /// no data connection string, so `data_connection` is not read.
+    async fn locked_stores(
+        &self,
+        lock: &HeldLock,
+        data_connection: Option<&str>,
+    ) -> Result<Box<dyn LockedStores>, MigrationError> {
+        let _ = data_connection;
+        let location = locked_location(lock)?;
+        let migrations = SqliteMigrations::open(location).await?;
+        Ok(Box::new(LockedCatalog::new(migrations)))
+    }
 }
 
 /// `word` as one word of a POSIX shell command: as it is when every
@@ -157,6 +188,26 @@ fn locked_location(lock: &HeldLock) -> Result<&str, MigrationError> {
                 lock.location()
             ))
         })
+}
+
+/// The lock on the existing database file `target` names, as
+/// [`CatalogMigrations::lock`] takes it, or `Ok(None)` as
+/// [`lock_for_migration`] returns it with `waiting`.
+async fn lock_file(
+    target: &Target,
+    timeout: Duration,
+    waiting: bool,
+) -> Result<Option<HeldLock>, MigrationError> {
+    let location = target.location.as_str();
+    let file = crate::serve_lock::database_file(location)
+        .map_err(MigrationError::Store)?
+        .ok_or_else(in_memory_refusal)?;
+    if !file.exists() {
+        return Err(MigrationError::Status(CatalogStatus::Uninitialized));
+    }
+    Ok(lock_for_migration(location, timeout, waiting)
+        .await?
+        .map(|lock| HeldLock::new(location, lock)))
 }
 
 #[cfg(test)]

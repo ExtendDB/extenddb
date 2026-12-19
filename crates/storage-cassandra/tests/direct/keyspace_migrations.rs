@@ -23,7 +23,7 @@ use cdrs_tokio::cluster::session::{SessionBuilder, TcpSessionBuilder};
 use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use extenddb_storage::error::StorageError;
 use extenddb_storage_cassandra::CassandraSession;
-use extenddb_storage_cassandra::cassandra_util::{get_column, query_rows};
+use extenddb_storage_cassandra::cassandra_util::{get_column, system_read};
 use extenddb_storage_cassandra::migrations::{migrate_account, migrate_catalog_keyspace};
 
 /// Connections per node, the `max_connections` default.
@@ -43,9 +43,9 @@ struct Schema {
     added_columns: &'static [(&'static str, &'static str)],
 }
 
-/// Migration 1's catalog body: the tables, index and columns of the 0.1.x
-/// catalog migrations V001 to V005, apart from `continuous_backups` and
-/// `metrics`, which migrations 5 and 10 drop (see [`DROPPED`]), and with
+/// Migration 1's catalog body: the tables, index and columns of the
+/// catalog migrations V001 to V005 of 0.1.14 and earlier, apart from
+/// `continuous_backups` and `metrics`, which migrations 5 and 10 drop (see [`DROPPED`]), and with
 /// `account_metrics`, which migration 10 creates in place of `metrics`. The
 /// runner's ledger and the serving registrations are in neither list.
 const CATALOG: Schema = Schema {
@@ -87,8 +87,8 @@ const CATALOG: Schema = Schema {
     ],
 };
 
-/// Migration 1's account body: the tables and indexes of the 0.1.x data
-/// migrations V001 and V002.
+/// Migration 1's account body: the tables and indexes of the data
+/// migrations V001 and V002 of 0.1.14 and earlier.
 const ACCOUNT: Schema = Schema {
     tables: &[
         "backup_items",
@@ -134,25 +134,29 @@ async fn pooled_session() -> Arc<CassandraSession> {
         .build()
         .await
         .expect("pooled session");
-    Arc::new(session)
+    Arc::new(CassandraSession::Tcp(session))
 }
 
 async fn create_keyspaces(session: &Arc<CassandraSession>, keyspaces: &[String]) {
     let datacenter = crate::helpers::test_config().datacenter;
+    let replicas = crate::helpers::test_replication_factor();
     for keyspace in keyspaces {
         session
             .query(format!(
                 "CREATE KEYSPACE {keyspace} WITH replication = \
-                 {{'class': 'NetworkTopologyStrategy', '{datacenter}': 1}}"
+                 {{'class': 'NetworkTopologyStrategy', '{datacenter}': {replicas}}}"
             ))
             .await
             .expect("create keyspace");
     }
+    extenddb_storage_cassandra::migrations::wait_for_schema_agreement(session)
+        .await
+        .expect("wait for schema agreement");
 }
 
 /// Drops `keyspaces` now. Each migrated keyspace holds 13 to 26 tables, so
-/// leaving them for the harness's queued drops would grow the node's schema
-/// by hundreds of tables per run.
+/// keeping every round's keyspaces until the test ends would grow the node's
+/// schema by hundreds of tables.
 async fn drop_keyspaces(session: &Arc<CassandraSession>, keyspaces: &[String]) {
     for keyspace in keyspaces {
         session
@@ -170,7 +174,7 @@ async fn schema_names(
     keyspace: &str,
     columns: &[&str],
 ) -> BTreeSet<String> {
-    let rows = query_rows::<StorageError>(
+    let rows = system_read::<StorageError>(
         session,
         query,
         cdrs_tokio::query_values!(keyspace),
@@ -250,7 +254,7 @@ async fn problems_in(
 }
 
 /// Before every migration run the session selects another keyspace with
-/// `USE`, as the 0.1.x runners on the same session did before #632:
+/// `USE`, as the runners of earlier releases on the same session did before #632:
 /// `extenddb init` and `extenddb migrate` migrate the catalog keyspace and
 /// then each account keyspace on one session, and CreateAccount migrates
 /// its keyspace on the engine's session, which every other caller shares.

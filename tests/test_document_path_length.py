@@ -223,16 +223,24 @@ def deep_value() -> dict:
     return nmap(32)
 
 
-def test_a_value_nested_too_deep_is_reported_first(dynamodb_client, table, key):
+def test_a_value_of_32_wrappers_is_checked_after_the_expressions(dynamodb_client, table, key):
+    """A value of 32 wrappers is checked after the table lookup, so a path of
+    33 elements and a syntax error answer first. Measured 2026-12-19 in
+    us-east-1, each request twice, on a table that does not exist: these three
+    requests answered the length and the syntax error, and the valid update
+    with the same value answered ResourceNotFoundException. On 2026-10-26 the
+    service answered the nesting error for all three."""
     assert _single_item_error(lambda: _update(dynamodb_client, table, key, f"SET {p(33)} = :d",
-                                              values={":d": deep_value()})) == ("ValidationException", NESTING)
+                                              values={":d": deep_value()})) == (
+        "ValidationException", too_long("UpdateExpression", 33))
     assert _single_item_error(lambda: dynamodb_client.put_item(
         TableName=table, Item={**key, "x": {"S": "y"}},
         ConditionExpression=f"attribute_exists({p(33)}) OR #m <> :d", ExpressionAttributeNames=N,
         ExpressionAttributeValues={":d": deep_value()},
-    )) == ("ValidationException", NESTING)
+    )) == ("ValidationException", too_long("ConditionExpression", 33))
     assert _single_item_error(lambda: _update(dynamodb_client, table, key, "SET #m = :d,", names={"#m": "m"},
-                                              values={":d": deep_value()})) == ("ValidationException", NESTING)
+                                              values={":d": deep_value()})) == (
+        "ValidationException", 'Invalid UpdateExpression: Syntax error; token: "<EOF>", near: ","')
 
 
 MIXING = "Can not use both expression and non-expression parameters in the same request: "

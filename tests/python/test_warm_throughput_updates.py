@@ -13,6 +13,7 @@ pre-existing IndexStatus divergence are gated on `is_extenddb`.
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 from botocore.exceptions import ClientError
@@ -22,6 +23,7 @@ from warm_throughput_helpers import (  # noqa: F401  (tables is a fixture)
     ATTRS,
     DECREASE,
     DELETION_PROTECTION_ONLY,
+    EXTENDDB_WINDOW_SECONDS,
     GSI,
     ON_DEMAND_DEFAULTS,
     ON_DEMAND_MIN,
@@ -282,8 +284,10 @@ class TestWarmThroughputCreateShapes:
         """Rows S8a and V5: a GSI created through GlobalSecondaryIndexUpdates with
         WarmThroughput reports the values as sent with Status UPDATING, then the
         same values ACTIVE. The service also reports the new index CREATING and the
-        table UPDATING; ExtendDB reports both ACTIVE at once (the index build is
-        immediate), so those two statuses are asserted on the service only."""
+        table UPDATING. ExtendDB reports the table ACTIVE. SQLite builds the index
+        before UpdateTable answers and reports it ACTIVE. PostgreSQL, MongoDB and
+        Cassandra build it in the background and report it CREATING until the build
+        ends. So those two statuses are asserted on the service only."""
         name = _on_demand_with_gsi(dynamodb_client, tables)
         sent = {"ReadUnitsPerSecond": 30000, "WriteUnitsPerSecond": 8000}
         t, took = _update_table(
@@ -324,12 +328,116 @@ class TestWarmThroughputCreateShapes:
         )
 
 
+def _units(read: int, write: int) -> dict:
+    return {"ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write}}
+
+
+def _active(read: int, write: int) -> dict:
+    return {"ReadUnitsPerSecond": read, "WriteUnitsPerSecond": write, "Status": "ACTIVE"}
+
+
+def _updating(read: int, write: int) -> dict:
+    return {"ReadUnitsPerSecond": read, "WriteUnitsPerSecond": write, "Status": "UPDATING"}
+
+
+def _warm(**sides: int) -> dict:
+    return {"WarmThroughput": {f"{side}UnitsPerSecond": units for side, units in sides.items()}}
+
+
+ON_DEMAND_ACTIVE = {**ON_DEMAND_DEFAULTS, "Status": "ACTIVE"}
+# The answer to a switch to PAY_PER_REQUEST differs on ExtendDB (the on-demand
+# values UPDATING), so it is not compared.
+TO_ON_DEMAND = ({"BillingMode": "PAY_PER_REQUEST"}, None, [ON_DEMAND_ACTIVE])
+WARM_5_7 = {"BillingMode": "PROVISIONED", **_units(5, 7), **_warm(Read=5, Write=7)}
+
+# Measured in us-east-1 on 2026-12-16. Each side of a provisioned table's warm
+# throughput rises with its units and stays when the units go down, and a
+# switch from PAY_PER_REQUEST keeps the on-demand values. Until the table is
+# ACTIVE the service reports the pair from before a capacity change with
+# Status ACTIVE and checks a WarmThroughput request against it; a capacity
+# change sent while a WarmThroughput change reads UPDATING is answered with
+# that pair UPDATING. Each row: the CreateTable members, the WarmThroughput the
+# table (then each index) reads once ACTIVE, and the UpdateTable steps. A step
+# is its request, or its requests sent one after the other at once; the
+# table's WarmThroughput in the last answer and in a DescribeTable sent right
+# after (None: not compared); and what the table and its indexes read once
+# they and every WarmThroughput are ACTIVE, or the refusal. Each chain ends on
+# PAY_PER_REQUEST.
+KEPT_WARM_THROUGHPUT = [
+    pytest.param(
+        {
+            "BillingMode": "PROVISIONED",
+            **_units(5, 7),
+            "GlobalSecondaryIndexes": [{**GSI, **_units(3, 4)}],
+        },
+        [_active(5, 7), _active(3, 4)],
+        [
+            (_units(25, 30), _active(5, 7), [_active(25, 30), _active(3, 4)]),
+            (_units(4, 6), _active(25, 30), [_active(25, 30), _active(3, 4)]),
+            (_units(40, 2), _active(25, 30), [_active(40, 30), _active(3, 4)]),
+            ({"BillingMode": "PAY_PER_REQUEST"}, None, [ON_DEMAND_ACTIVE, ON_DEMAND_ACTIVE]),
+        ],
+        id="raised-then-lowered",
+    ),
+    pytest.param(
+        {"BillingMode": "PROVISIONED", **_units(5, 7)},
+        [_active(5, 7)],
+        [(_units(4, 6), _active(5, 7), [_active(5, 7)]), TO_ON_DEMAND],
+        id="lowered",
+    ),
+    pytest.param(
+        {"BillingMode": "PROVISIONED", **_units(5, 7), **_warm(Read=30, Write=35)},
+        [_active(30, 35)],
+        [
+            (_units(40, 10), _active(30, 35), [_active(40, 35)]),
+            (_units(4, 6), _active(40, 35), [_active(40, 35)]),
+            (_warm(Read=35), None, _sentence("ReadUnitsPerSecond", "table", DECREASE)),
+            TO_ON_DEMAND,
+        ],
+        id="created-with-warm-throughput",
+    ),
+    pytest.param(
+        {"BillingMode": "PAY_PER_REQUEST"},
+        [ON_DEMAND_ACTIVE],
+        [
+            ({"BillingMode": "PROVISIONED", **_units(5, 5)}, ON_DEMAND_ACTIVE, [ON_DEMAND_ACTIVE]),
+            TO_ON_DEMAND,
+        ],
+        id="on-demand-to-provisioned",
+    ),
+    pytest.param(
+        WARM_5_7,
+        [_active(5, 7)],
+        [
+            ([_units(25, 30), _warm(Read=5)], _updating(5, 7), [_active(25, 30)]),
+            ([_warm(Read=25, Write=30), _units(4, 6)], _updating(25, 30), [_active(25, 30)]),
+            ([_warm(Read=25, Write=30), _units(30, 35)], _updating(25, 30), [_active(30, 35)]),
+            TO_ON_DEMAND,
+        ],
+        id="warm-throughput-beside-a-capacity-change",
+    ),
+    pytest.param(
+        WARM_5_7,
+        [_active(5, 7)],
+        [([_units(25, 30), _warm(Read=26)], _updating(5, 7), [_active(26, 30)]), TO_ON_DEMAND],
+        id="warm-throughput-above-a-raise",
+    ),
+]
+
+
+def _settled_warm(client, name: str) -> list[dict]:
+    """The table's WarmThroughput, then each index's, once all are ACTIVE."""
+    _wait_all_active(client, name)
+    t = _wait_warm_active(client, name, timeout=900)
+    return [t["WarmThroughput"]] + [g["WarmThroughput"] for g in t.get("GlobalSecondaryIndexes", [])]
+
+
 class TestWarmThroughputAcrossBillingChanges:
     """The values a provisioned table reports around capacity and billing mode
     changes (rows S3, S7a to S7c, T7a to T7d). Statuses the service reports while
     the table is UPDATING for a capacity or billing change, and the previous
-    values it answers with, are asserted on the service only: ExtendDB changes
-    capacity and billing mode with the table ACTIVE, and answers a switch to
+    values it answers with, are asserted on the service only: ExtendDB reports
+    UPDATING for control_plane_delay_seconds only, and answers a switch to
     PAY_PER_REQUEST with the on-demand values."""
 
     def test_switch_to_on_demand_raises_a_low_warm_throughput(
@@ -422,6 +530,51 @@ class TestWarmThroughputAcrossBillingChanges:
         _wait_all_active(dynamodb_client, name)
         active = _wait_warm_active(dynamodb_client, name, timeout=900)
         assert active["WarmThroughput"] == {**ON_DEMAND_DEFAULTS, "Status": "ACTIVE"}
+
+    @pytest.mark.parametrize(("create", "created", "steps"), KEPT_WARM_THROUGHPUT)
+    def test_a_capacity_change_keeps_the_highest_warm_throughput(
+        self, dynamodb_client, tables, is_extenddb, create, created, steps
+    ):
+        """KEPT_WARM_THROUGHPUT: a lower capacity does not lower the warm
+        throughput the table reports, and the answers during a change report the
+        pair from before it. On ExtendDB a window lasts EXTENDDB_WINDOW_SECONDS:
+        an answer is compared only when it came back sooner, and a later request
+        of a step that arrived after the window may be refused as a decrease. A
+        row that compared no answer is skipped after its settled values pass."""
+        name, _ = _create(dynamodb_client, tables, **create)
+        assert _settled_warm(dynamodb_client, name) == created
+
+        def late(start: float) -> bool:
+            return is_extenddb and time.monotonic() - start >= EXTENDDB_WINDOW_SECONDS
+
+        compared = 0
+        for requests, during, expected in steps:
+            if isinstance(expected, str):
+                _refused(dynamodb_client, expected, TableName=name, **requests)
+                continue
+            start, answer = time.monotonic(), None
+            for request in requests if isinstance(requests, list) else [requests]:
+                try:
+                    answer = dynamodb_client.update_table(TableName=name, **request)
+                except ClientError as exc:
+                    if not late(start):
+                        raise
+                    _validation(exc, _sentence("ReadUnitsPerSecond", "table", DECREASE))
+                    answer = None
+            answered_late = late(start)
+            described = dynamodb_client.describe_table(TableName=name)["Table"]
+            if during is not None and not answered_late:
+                assert answer["TableDescription"]["WarmThroughput"] == during, requests
+                compared += 1
+            if during is not None and not late(start):
+                assert described["WarmThroughput"] == during, requests
+                compared += 1
+            assert _settled_warm(dynamodb_client, name) == expected, requests
+        if not compared:
+            pytest.skip(
+                "no answer came back within EXTENDDB_WINDOW_SECONDS "
+                f"({EXTENDDB_WINDOW_SECONDS} s): only the settled values were compared"
+            )
 
 
 class TestWarmThroughputConcurrentUpdates:

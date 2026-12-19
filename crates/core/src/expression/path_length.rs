@@ -10,9 +10,10 @@
 //! its length, path by path in the order the paths appear, so an undefined
 //! `#name` in an earlier path or inside the long path is reported instead
 //! (measured 2026-10-26 and 2026-11-12, us-east-1). The semantic walk, the
-//! projection resolution and the key condition's reference pass run the check
-//! right after each path's names. The key condition's pass also checks each
-//! `:value` in text order, and it runs before the nested-attribute refusal.
+//! projection compile and the key condition's reference pass run the check in
+//! `check_path_refs`, right after each path's names and list indexes. The key
+//! condition's pass also checks each `:value` in text order, and it runs
+//! before the nested-attribute refusal.
 
 use super::ast::PathElement;
 
@@ -98,7 +99,9 @@ mod tests {
         );
         let parse = |expr: &str| {
             let tokens = crate::expression::tokenize(expr).unwrap();
-            crate::expression::parse_key_condition_with_maps(&tokens, &maps).map(|_| ())
+            crate::expression::parse_key_condition_with_maps(&tokens, expr, &maps)
+                .and_then(|parsed| parsed)
+                .map(|_| ())
         };
         let (long, at_limit) = (path_text("#m", 33), path_text("#m", 32));
         let length = format!("Invalid KeyConditionExpression: {LEVELS_33}");
@@ -137,7 +140,7 @@ mod tests {
             let paths =
                 crate::expression::parse_projection(&crate::expression::tokenize(text).unwrap())
                     .unwrap();
-            crate::expression::Projection::compile(&paths, &maps(), true).map(|_| ())
+            crate::expression::Projection::compile(&paths, None, &maps(), true).map(|_| ())
         };
         let long = path_text("#m", 33);
         let length = format!("Invalid ProjectionExpression: {LEVELS_33}");
@@ -162,8 +165,9 @@ mod tests {
     fn an_update_path_is_checked_after_its_names_in_text_order() {
         let check = |text: &str| {
             let tokens = crate::expression::tokenize(text).unwrap();
-            let parsed = crate::expression::parse_update_sections(&tokens, Some(text)).unwrap();
-            crate::expression::validate_update_semantics(&parsed, &maps())
+            let depth = crate::limits::LimitsConfig::default().max_expression_depth;
+            let parsed = crate::expression::parse_update_sections(&tokens, text, depth).unwrap();
+            crate::expression::validate_update_semantics(&parsed, None, &maps(), false)
         };
         let long = path_text("#m", 33);
         assert_eq!(

@@ -71,6 +71,16 @@ pub struct InitArgs {
     #[arg(long)]
     keyspace_prefix: Option<String>,
 
+    /// Cassandra replication factor for the keyspaces init creates, written
+    /// to the config file for later ones (default: 1, for a single node)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    replication_factor: Option<u32>,
+
+    /// Cassandra datacenter the keyspaces replicate in, written to the
+    /// config file (default: datacenter1)
+    #[arg(long)]
+    datacenter: Option<String>,
+
     /// extenddb application user
     #[arg(long)]
     extenddb_user: Option<String>,
@@ -150,6 +160,17 @@ fn discover_docs_dir() -> Option<String> {
 /// `init` or a `migrate` may hold.
 const INIT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The first admin's name and password from `EXTENDDB_ADMIN_USER` and
+/// `EXTENDDB_ADMIN_PASSWORD`, checked as the management API checks a new
+/// admin ([`extenddb_storage::admin_credentials::from_env`]). The error names
+/// the variable and the rule, never the value.
+fn admin_from_env(
+    user: Option<std::ffi::OsString>,
+    password: Option<std::ffi::OsString>,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    extenddb_storage::admin_credentials::from_env(user, password).map_err(anyhow::Error::msg)
+}
+
 /// Returns exit code: 0 = success, 255 = existing config preserved.
 pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
     // The installed backend is authoritative — there is exactly one compiled
@@ -191,6 +212,15 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
         );
         return Ok(255);
     }
+
+    // Refuse an admin name or password the management API would refuse. This
+    // runs after the config file check, so an existing config still answers
+    // as before, and before any TLS, database or config file work, so a
+    // refused value leaves nothing behind.
+    let (admin_user, admin_password) = admin_from_env(
+        std::env::var_os("EXTENDDB_ADMIN_USER"),
+        std::env::var_os("EXTENDDB_ADMIN_PASSWORD"),
+    )?;
 
     // Collect CLI args for backend-specific parsing. Environment-sourced
     // secrets are appended only to this in-process copy, not OS-visible argv.
@@ -242,13 +272,16 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
         .await
         .map_err(crate::cmd_migrate::op_err)?;
 
-    // Create catalog database — abort if it already exists.
+    // Create the catalog database. PostgreSQL and SQLite abort if it already
+    // exists. Cassandra and MongoDB take an existing one, and
+    // `init_on_runner` refuses it when it is already initialized.
     bootstrapper
         .create_catalog_db()
         .await
         .map_err(crate::cmd_migrate::op_err)?;
 
-    // Create data database — abort if it already exists.
+    // Create the data database. PostgreSQL aborts if it already exists. The
+    // other backends create nothing here.
     bootstrapper
         .create_data_db()
         .await
@@ -256,9 +289,15 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
 
     let migrations = extenddb_storage::migrations::installed()
         .ok_or_else(|| anyhow::anyhow!("no storage backend is installed"))?;
-    let admin_result = init_on_runner(bootstrapper.as_ref(), migrations, release, &mut |line| {
-        println!("{line}");
-    })
+    let admin_result = init_on_runner(
+        bootstrapper.as_ref(),
+        migrations,
+        release,
+        (admin_user.as_deref(), admin_password.as_deref()),
+        &mut |line| {
+            println!("{line}");
+        },
+    )
     .await?;
 
     if admin_result.already_existed {
@@ -273,8 +312,8 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
             "\n  ┌─────────────────────────────────────────────────┐\
              \n  │  Admin credentials (shown once, save them now)  │\
              \n  │                                                 │\
-             \n  │  Username: {:<37} │\
-             \n  │  Password: {:<37} │\
+             \n  │  Username: {:<36} │\
+             \n  │  Password: {:<36} │\
              \n  └─────────────────────────────────────────────────┘\n",
             admin_result.username, password,
         );
@@ -323,13 +362,16 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
 /// while this one waited). Holding the lock through the rows keeps a server
 /// from starting on a catalog that has no encryption key yet. The target
 /// carries what the bootstrapper resolved from the command line, so the
-/// backend reads no flag itself. `say` prints this function's own lines:
+/// backend reads no flag itself. `admin` is the name and password `run`
+/// checked from `EXTENDDB_ADMIN_USER` and `EXTENDDB_ADMIN_PASSWORD`; no
+/// value means the backend generates it. `say` prints this function's own lines:
 /// the one before the migrations, their notes, and the one that says a
 /// stopped `init` is being finished, before its rows.
-async fn init_on_runner(
+pub(crate) async fn init_on_runner(
     bootstrapper: &dyn extenddb_storage::bootstrapper::Bootstrapper,
     migrations: &dyn extenddb_storage::migrations::CatalogMigrations,
     release: &str,
+    admin: (Option<&str>, Option<&str>),
     say: &mut dyn FnMut(&str),
 ) -> anyhow::Result<extenddb_storage::bootstrapper::AdminBootstrapResult> {
     use extenddb_storage::bootstrapper::{finishes_a_stopped_init, write_bootstrap_rows};
@@ -363,9 +405,7 @@ async fn init_on_runner(
             crate::util::print_applied(&report, "    ", "Applied", "migration");
         }
         bootstrapper.hold(&lock);
-        let env_user = std::env::var("EXTENDDB_ADMIN_USER").ok();
-        let env_pass = std::env::var("EXTENDDB_ADMIN_PASSWORD").ok();
-        let admin = write_bootstrap_rows(bootstrapper, env_user.as_deref(), env_pass.as_deref())
+        let admin = write_bootstrap_rows(bootstrapper, admin.0, admin.1)
             .await
             .map_err(crate::cmd_migrate::op_err)?;
         bootstrapper
@@ -405,6 +445,41 @@ mod tests {
         let args =
             parse(&["--backend", "sqlite", "--sqlite-path", "/data/x.sqlite"]).expect("parse");
         assert_eq!(args.sqlite_path.as_deref(), Some("/data/x.sqlite"));
+    }
+
+    /// `--replication-factor` and `--datacenter` are declared to clap, so
+    /// `init` accepts them, in both the spaced and the `=` form. Without the
+    /// declarations clap returns "unexpected argument", as it did for
+    /// `--sqlite-path` (#267).
+    #[test]
+    fn init_accepts_replication_factor_and_datacenter() {
+        let args = parse(&[
+            "--backend",
+            "cassandra",
+            "--replication-factor",
+            "3",
+            "--datacenter",
+            "dc1",
+        ])
+        .expect("parse");
+        assert_eq!(args.replication_factor, Some(3));
+        assert_eq!(args.datacenter.as_deref(), Some("dc1"));
+
+        let args = parse(&["--replication-factor=2", "--datacenter=dc-east.1"]).expect("parse");
+        assert_eq!(args.replication_factor, Some(2));
+        assert_eq!(args.datacenter.as_deref(), Some("dc-east.1"));
+    }
+
+    /// clap refuses an RF that is not a positive integer, before the
+    /// bootstrapper reads the arguments.
+    #[test]
+    fn init_refuses_a_replication_factor_that_is_not_a_positive_integer() {
+        for rf in ["0", "-1", "three"] {
+            assert!(
+                parse(&["--replication-factor", rf]).is_err(),
+                "--replication-factor {rf} accepted"
+            );
+        }
     }
 
     /// The control: an actually-unknown flag must still be rejected, proving

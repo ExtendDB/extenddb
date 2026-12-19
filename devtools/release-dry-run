@@ -217,9 +217,13 @@ clean_tree() {
 }
 run "gate: working tree clean" gate-clean-tree.log -- clean_tree
 
-# The tag gates of release-image.yml's gate job, steps 1 to 4. The remote is
-# read directly (ls-remote and FETCH_HEAD), so a local tag or branch of the
-# same name cannot stand in for it.
+# Mirrors the tag gates of release-image.yml's gate job:
+# devtools/release-commit's `resolve` for a tag (the shape, the tag on
+# origin, its commit on main), then step 1 of the gate (the tag and the
+# workspace version agree), and also requires the tag's commit to be the
+# checked-out commit. The remote is read directly (ls-remote and
+# FETCH_HEAD), so a local tag or branch of the same name cannot stand in for
+# it.
 tag_gates() {
     [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
         || { echo "tag '$TAG' is not a strict vMAJOR.MINOR.PATCH"; return 1; }
@@ -351,7 +355,14 @@ if [[ $CRATES == 1 ]]; then
         printf '%s\n' "$RUST_TOOLCHAIN" > "$WORK/crate-sha256/TOOLCHAIN"
         local packages=()
         while IFS= read -r line; do packages+=("$line"); done < "$WORK/crate-sha256/packages.txt"
-        (cd target/package && sha256sum -- "${packages[@]}") | tee "$WORK/crate-sha256/SHA256SUMS"
+        # cargo package writes under the target directory, which
+        # CARGO_TARGET_DIR or a config file can move; read it from cargo, as
+        # devtools/check-crate-packages does.
+        local target_dir
+        target_dir=$(cargo metadata --no-deps --format-version 1 \
+            | "$PYTHON" -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+        [[ -n "$target_dir" ]] || { echo "cargo metadata names no target directory"; return 1; }
+        (cd "$target_dir/package" && sha256sum -- "${packages[@]}") | tee "$WORK/crate-sha256/SHA256SUMS"
     }
     run "crates: SHA-256 record" crates-sha256.log -- crate_sha256
 fi

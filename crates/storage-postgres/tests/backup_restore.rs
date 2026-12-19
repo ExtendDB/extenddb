@@ -33,7 +33,8 @@ use extenddb_core::validation::validate_create_table;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::migrations::Runner;
 use extenddb_storage::{
-    DataEngine, JobPermit, LegacyBackupReader, RestoreRequest, RestoreTableOverrides, TableEngine,
+    DataEngine, JobPermit, LegacyBackupReader, ReadOptions, RestoreRequest, RestoreTableOverrides,
+    TableEngine,
 };
 use extenddb_storage_postgres::migrations::{PostgresMigrations, PostgresTarget};
 use extenddb_storage_postgres::{PostgresConfig, PostgresEngine};
@@ -46,6 +47,8 @@ const ACCOUNT: &str = "123456789012";
 const OTHER_ACCOUNT: &str = "210987654321";
 const REGION: &str = "us-east-1";
 use extenddb_storage_postgres::RESTORE_LOCK_SEED;
+
+mod migrations_support;
 
 /// A catalog database and a separate data database, the layout `extenddb
 /// init` creates. They must be separate here: the catalog schema carries a
@@ -86,9 +89,11 @@ impl Scratch {
 
 async fn drop_databases(admin: &PgPool, names: &[String]) {
     for name in names {
-        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
-            .execute(admin)
-            .await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+        )))
+        .execute(admin)
+        .await;
     }
 }
 
@@ -168,7 +173,7 @@ async fn scratch_with_pool(pool_size: u32) -> Scratch {
         names: vec![catalog_name.clone(), data_name.clone()],
     };
     for name in [&catalog_name, &data_name] {
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(&admin)
             .await
             .expect("create a scratch database");
@@ -525,11 +530,10 @@ async fn legacy_composite_backup_restores_with_sort_keys() {
         )
         .await
         .expect("describe the restored table");
-    assert_eq!(desc.item_count, 12);
-    assert!(
-        desc.table_size_bytes > 0,
-        "a restored table reports its size as soon as it is ACTIVE"
-    );
+    // 0 and 0 at ACTIVE, as the service reports a restored table; the
+    // items are counted below from the data table.
+    assert_eq!((desc.item_count, desc.table_size_bytes), (0, 0));
+    assert_eq!(data_rows(&s, &desc.table_id).await, 12);
     let key_info = TableKeyInfo {
         table_name: "legacy_dst".to_owned(),
         account_id: ACCOUNT.to_owned(),
@@ -551,7 +555,7 @@ async fn legacy_composite_backup_restores_with_sort_keys() {
             .collect();
         let got = s
             .engine
-            .get_item(&key_info, &key)
+            .get_item(&key_info, &key, ReadOptions::default())
             .await
             .expect("point read");
         assert_eq!(got.as_ref(), Some(&item));
@@ -774,10 +778,12 @@ async fn index_ids(s: &Scratch, table_id: &str) -> Vec<(String, String)> {
 }
 
 async fn data_rows(s: &Scratch, physical_id: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT count(*) FROM \"_ddb_{physical_id}\""))
-        .fetch_one(&s.db)
-        .await
-        .expect("count rows")
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"_ddb_{physical_id}\""
+    )))
+    .fetch_one(&s.db)
+    .await
+    .expect("count rows")
 }
 
 async fn data_table_exists(s: &Scratch, physical_id: &str) -> bool {
@@ -823,9 +829,9 @@ async fn snapshot_source(s: &Scratch, name: &str) -> (String, String) {
 }
 
 async fn insert_snapshot_item(db: &PgPool, table: &str, key: &str) {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {table} (pk, item_data) VALUES ($1, $2)"
-    ))
+    )))
     .bind(key)
     .bind(serde_json::json!({"pk": {"S": key}}))
     .execute(db)
@@ -834,7 +840,7 @@ async fn insert_snapshot_item(db: &PgPool, table: &str, key: &str) {
 }
 
 async fn snapshot_row_count(db: &PgPool, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
         .fetch_one(db)
         .await
         .expect("count snapshot rows")
@@ -950,10 +956,10 @@ async fn abandoned_restore_is_removed_only_when_its_heartbeat_is_stale() {
             .execute(&catalog)
             .await
             .expect("simulate a crash");
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE table_restores SET status = 'RUNNING', completed_at = NULL, \
                  heartbeat_at = NOW() - INTERVAL '{age}' WHERE table_id = $1"
-            ))
+            )))
             .bind(&id)
             .execute(&catalog)
             .await
@@ -1801,18 +1807,21 @@ async fn backup_snapshot_with_lock_only_includes_later_insert() {
         s.db.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .expect("begin old-shape snapshot");
-    sqlx::query(&format!("LOCK TABLE {table} IN ACCESS SHARE MODE"))
-        .execute(&mut *snapshot)
-        .await
-        .expect("lock the source relation");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN ACCESS SHARE MODE"
+    )))
+    .execute(&mut *snapshot)
+    .await
+    .expect("lock the source relation");
 
     // This commits after the point where CreateBackup released its catalog
     // barrier. Because no SELECT fixed the snapshot, the item read sees it.
     insert_snapshot_item(&s.db, &table, "after").await;
-    let visible: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-        .fetch_one(&mut *snapshot)
-        .await
-        .expect("read through the old snapshot shape");
+    let visible: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .fetch_one(&mut *snapshot)
+            .await
+            .expect("read through the old snapshot shape");
     assert_eq!(visible, 2, "LOCK TABLE unexpectedly fixed the snapshot");
     snapshot.commit().await.expect("commit snapshot");
     s.cleanup().await;
@@ -1834,22 +1843,27 @@ async fn backup_snapshot_with_relation_read_excludes_later_insert() {
         s.db.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .expect("begin backup-shaped snapshot");
-    sqlx::query(&format!("LOCK TABLE {table} IN ACCESS SHARE MODE"))
-        .execute(&mut *snapshot)
-        .await
-        .expect("lock the source relation");
-    let first: Option<i32> = sqlx::query_scalar(&format!("SELECT 1 FROM {table} LIMIT 1"))
-        .fetch_optional(&mut *snapshot)
-        .await
-        .expect("fix the snapshot by reading the relation");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN ACCESS SHARE MODE"
+    )))
+    .execute(&mut *snapshot)
+    .await
+    .expect("lock the source relation");
+    let first: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM {table} LIMIT 1"
+    )))
+    .fetch_optional(&mut *snapshot)
+    .await
+    .expect("fix the snapshot by reading the relation");
     assert_eq!(first, Some(1));
 
     // This is the first write after the catalog barrier is released.
     insert_snapshot_item(&s.db, &table, "after").await;
-    let visible: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-        .fetch_one(&mut *snapshot)
-        .await
-        .expect("read through the fixed snapshot");
+    let visible: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .fetch_one(&mut *snapshot)
+            .await
+            .expect("read through the fixed snapshot");
     assert_eq!(visible, 1, "the fixed snapshot included a later item");
     snapshot.commit().await.expect("commit snapshot");
 
@@ -1883,14 +1897,18 @@ async fn control_plane_drop_timeout_leaves_table_deleting_for_retry() {
         s.db.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .expect("begin backup-shaped snapshot");
-    sqlx::query(&format!("LOCK TABLE {table} IN ACCESS SHARE MODE"))
-        .execute(&mut *backup)
-        .await
-        .expect("hold the backup table lock");
-    let _: Option<i32> = sqlx::query_scalar(&format!("SELECT 1 FROM {table} LIMIT 1"))
-        .fetch_optional(&mut *backup)
-        .await
-        .expect("fix the backup snapshot");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN ACCESS SHARE MODE"
+    )))
+    .execute(&mut *backup)
+    .await
+    .expect("hold the backup table lock");
+    let _: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM {table} LIMIT 1"
+    )))
+    .fetch_optional(&mut *backup)
+    .await
+    .expect("fix the backup snapshot");
 
     let first = tokio::time::timeout(
         std::time::Duration::from_secs(15),
@@ -1992,7 +2010,7 @@ async fn backup_leaves_out_a_gsi_still_being_built() {
         .find(|(n, _)| n == "gix")
         .expect("gix")
         .1;
-    sqlx::query(&format!("DROP TABLE \"_ddb_{gi}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE \"_ddb_{gi}\"")))
         .execute(&s.db)
         .await
         .expect("make the GSI look half-built");
@@ -2194,6 +2212,96 @@ async fn restore_summary_and_backup_in_use() {
     s.cleanup().await;
 }
 
+/// DynamoDB sends these date members with at most three decimal places
+/// (measured 2026-11-14, 2026-11-16 and 2026-11-20). The catalog keeps the
+/// creation time to the microsecond, so the table is given a stored time
+/// with a microsecond remainder before the reads that follow CreateTable.
+#[tokio::test]
+async fn date_members_carry_at_most_milliseconds() {
+    if base_conn().is_none() {
+        eprintln!("SKIP date_members_carry_at_most_milliseconds: no PostgreSQL");
+        return;
+    }
+    let s = scratch().await;
+    let created = s
+        .engine
+        .create_table(ACCOUNT, composite_table("dm_od"))
+        .await
+        .expect("create the on-demand table");
+    // The shortest decimal form, the one the JSON response carries.
+    let text = created
+        .creation_date_time
+        .expect("CreateTable sends CreationDateTime")
+        .to_string();
+    let decimals = text
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len());
+    assert!(decimals <= 3, "CreateTable CreationDateTime is {text}");
+    sqlx::query(
+        "UPDATE tables SET creation_date_time = \
+         TIMESTAMPTZ 'epoch' + INTERVAL '1794835907.194914 seconds' WHERE account_id = $1",
+    )
+    .bind(ACCOUNT)
+    .execute(&s.catalog)
+    .await
+    .expect("store a creation time with microseconds");
+    let described = s
+        .engine
+        .describe_table(
+            ACCOUNT,
+            DescribeTableInput {
+                table_name: "dm_od".to_owned(),
+            },
+        )
+        .await
+        .expect("describe");
+    let backup = s
+        .engine
+        .create(ACCOUNT, "dm_od", "b", JobPermit::detached())
+        .await
+        .expect("back up");
+    let source_created = s
+        .engine
+        .describe(ACCOUNT, &backup.backup_arn)
+        .await
+        .expect("describe the backup")
+        .source_table_details
+        .table_creation_date_time;
+    let deleted = s
+        .engine
+        .delete_table(
+            ACCOUNT,
+            extenddb_core::types::DeleteTableInput {
+                table_name: "dm_od".to_owned(),
+            },
+        )
+        .await
+        .expect("delete");
+    let pay_per_request = described
+        .billing_mode_summary
+        .as_ref()
+        .and_then(|summary| summary.last_update_to_pay_per_request_date_time)
+        .expect("an on-demand table's LastUpdateToPayPerRequestDateTime");
+    // Truncated, not rounded: a stored .194914 reads as .194.
+    assert_eq!(
+        described
+            .creation_date_time
+            .expect("DescribeTable sends CreationDateTime")
+            .to_string(),
+        "1794835907.194"
+    );
+    assert_eq!(pay_per_request.to_string(), "1794835907.194");
+    assert_eq!(
+        deleted
+            .creation_date_time
+            .expect("the PostgreSQL DeleteTable result has CreationDateTime")
+            .to_string(),
+        "1794835907.194"
+    );
+    assert_eq!(source_created.to_string(), "1794835907.194");
+    s.cleanup().await;
+}
+
 /// Backup rows for an [`indexed_source`] table, every one inside both the GSI
 /// (`g`) and the LSI (`l`).
 fn bulk_rows(n: usize) -> Vec<serde_json::Value> {
@@ -2236,9 +2344,9 @@ async fn gi_li(s: &Scratch, table_id: &str) -> (String, String) {
 
 /// Distinct inserting transactions of a data table's rows.
 async fn xmins(s: &Scratch, physical_id: &str) -> Vec<String> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT xmin::text FROM \"_ddb_{physical_id}\" ORDER BY 1"
-    ))
+    )))
     .fetch_all(&s.db)
     .await
     .expect("xmins")
@@ -2304,7 +2412,7 @@ async fn restore_returns_creating_and_the_detached_copy_finishes() {
         )
         .await
         .expect("describe");
-    assert_eq!(restored.item_count, 1_230);
+    assert_eq!((restored.item_count, restored.table_size_bytes), (0, 0));
 
     // 1,230 items at 500 per batch is three batches, each committed on its
     // own; every index row was written in its batch's transaction.
@@ -2646,9 +2754,9 @@ async fn restored_index_rows_match_the_write_path() {
     let rows = |id: String| {
         let db = s.db.clone();
         async move {
-            sqlx::query_scalar::<_, String>(&format!(
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
                 "SELECT to_jsonb(t)::text FROM \"_ddb_{id}\" t ORDER BY 1"
-            ))
+            )))
             .fetch_all(&db)
             .await
             .expect("rows")
@@ -2730,6 +2838,11 @@ async fn a_definition_read_that_loses_its_connection_is_transient() {
     s.cleanup().await;
 }
 
+// --- U+0000 and U+0001 in restored keys, indexes and items ----------------------
+
+#[path = "backup_restore/control_chars.rs"]
+mod control_chars;
+
 // --- the catalog index -----------------------------------------------------------
 
 /// A catalog row for a backup of `table` in `account` minted now, with the
@@ -2749,8 +2862,11 @@ mod catalog_index {
         BackupRow, BackupStatus, DeleteStart, Heartbeat, JobStatus, RestoreTargetKey, StaleClock,
         StatusFields, StoreIdentity, StoreKind, TimeBounds, UNOWNED_GENERATION, WriteOutcome,
     };
+    use std::sync::atomic::Ordering;
+
     use futures::TryStreamExt;
 
+    use super::migrations_support::proxy::Proxy;
     use super::*;
 
     pub(super) fn store() -> StoreIdentity {
@@ -3892,9 +4008,11 @@ mod catalog_index {
 
         // Back to the shape before migration 6: the job record's columns and
         // index gone, the registrations as the old release wrote them, the
-        // interrupted target CREATING, and the migration forgotten.
+        // interrupted target CREATING, and migration 6's ledger row deleted,
+        // so the next run applies migration 6 alone.
         sqlx::raw_sql(
             "DROP INDEX IF EXISTS idx_table_restores_status; \
+             DELETE FROM extenddb_migrations WHERE id = 6; \
              ALTER TABLE table_restores DROP COLUMN status, DROP COLUMN kind, \
                  DROP COLUMN store_kind, DROP COLUMN store_root, DROP COLUMN store_id, \
                  DROP COLUMN owner_generation, DROP COLUMN heartbeat_at, DROP COLUMN spool_host, \
@@ -3917,7 +4035,6 @@ mod catalog_index {
             .await
             .expect("open the runner");
         let migrations = Runner::new(&runner, "test");
-        migrations.forget(6).await.expect("forget migration 6");
         let report = migrations.migrate().await.expect("migrate again");
         runner.close().await;
         assert_eq!(report.applied.iter().map(|a| a.id).collect::<Vec<_>>(), [6]);
@@ -4683,7 +4800,7 @@ mod catalog_index {
         );
         let mut defaults = Vec::new();
         for name in ["lock_timeout", "statement_timeout"] {
-            let value: String = sqlx::query_scalar(&format!("SHOW {name}"))
+            let value: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SHOW {name}")))
                 .fetch_one(&s.catalog)
                 .await
                 .expect("SHOW on another session");
@@ -5391,6 +5508,152 @@ mod catalog_index {
         s.cleanup().await;
     }
 
+    /// An engine on the scratch catalog whose connections pass through a
+    /// proxy holding each chunk to the server for 100 ms. A close's
+    /// Terminate then reaches the server 100 ms after the close returns, so
+    /// a check right after a take sees only what the take unlocked.
+    async fn slow_engine(s: &Scratch) -> (PostgresEngine, Proxy) {
+        let upstream: sqlx::postgres::PgConnectOptions =
+            s.catalog_url.parse().expect("a postgres URL");
+        let proxy = Proxy::start((upstream.get_host().to_owned(), upstream.get_port())).await;
+        proxy.to_server_delay_ms.store(100, Ordering::SeqCst);
+        let engine = PostgresEngine::new(
+            &PostgresConfig {
+                connection_string: through_port(&s.catalog_url, proxy.port),
+                pool_size: 2,
+                max_item_size_bytes: 400_000,
+            },
+            REGION,
+        )
+        .await
+        .expect("an engine through the proxy");
+        (engine, proxy)
+    }
+
+    /// Whether the maintenance lock reads as held on the direct engine. A
+    /// 1 ms window means a young row alone does not answer held.
+    async fn lock_reads_held(s: &Scratch) -> bool {
+        s.engine
+            .check_maintenance_claim(std::time::Duration::from_millis(1))
+            .await
+            .expect("check")
+    }
+
+    /// A take refused for a young row unlocks its claim session before it
+    /// closes it. The close returns before the server's backend exits, so a
+    /// lock left to the close would read as a live claim to every
+    /// CreateBackup's and RestoreTableFromBackup's check until then.
+    #[tokio::test]
+    async fn a_refused_maintenance_take_leaves_no_lock_behind() {
+        if base_conn().is_none() {
+            eprintln!("SKIP a_refused_maintenance_take_leaves_no_lock_behind: no PostgreSQL");
+            return;
+        }
+        let s = scratch().await;
+        // A young row with no session: a holder whose session ended a
+        // moment ago.
+        sqlx::query(
+            "INSERT INTO backup_maintenance (singleton, holder, owner_generation) \
+             VALUES (TRUE, 'purge on host-a', 1)",
+        )
+        .execute(&s.catalog)
+        .await
+        .expect("young row");
+        let (slow, _proxy) = slow_engine(&s).await;
+        let stale = std::time::Duration::from_secs(300);
+        match slow.maintenance_claim("purge on host-b", stale).await {
+            Err(StorageError::AlreadyExists(m)) => {
+                assert!(m.contains("younger than the stale window"), "{m}");
+            }
+            Err(other) => panic!("refused otherwise: {other:?}"),
+            Ok(_) => panic!("a young row's claim is not taken over"),
+        }
+        assert!(
+            !lock_reads_held(&s).await,
+            "the refused take's lock is still held after it returned"
+        );
+        drop(slow);
+        s.cleanup().await;
+    }
+
+    /// A take stopped by a failing INSERT unlocks before it closes, as a
+    /// refused one does. A BEFORE INSERT trigger that raises makes the
+    /// INSERT fail after the young-row read found no row.
+    #[tokio::test]
+    async fn a_maintenance_take_whose_insert_fails_leaves_no_lock_behind() {
+        if base_conn().is_none() {
+            eprintln!(
+                "SKIP a_maintenance_take_whose_insert_fails_leaves_no_lock_behind: no PostgreSQL"
+            );
+            return;
+        }
+        let s = scratch().await;
+        for ddl in [
+            "CREATE FUNCTION refuse_maintenance_insert() RETURNS trigger \
+             LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'insert refused'; END $$",
+            "CREATE TRIGGER refuse_maintenance_insert BEFORE INSERT ON backup_maintenance \
+             FOR EACH ROW EXECUTE FUNCTION refuse_maintenance_insert()",
+        ] {
+            sqlx::query(ddl).execute(&s.catalog).await.expect("trigger");
+        }
+        let (slow, _proxy) = slow_engine(&s).await;
+        let stale = std::time::Duration::from_secs(300);
+        assert!(
+            slow.maintenance_claim("purge on host-b", stale)
+                .await
+                .is_err(),
+            "the take's INSERT was refused by the trigger"
+        );
+        assert!(
+            !lock_reads_held(&s).await,
+            "the failed take's lock is still held after it returned"
+        );
+        drop(slow);
+        s.cleanup().await;
+    }
+
+    /// A take stopped by a failing young-row read unlocks before it closes.
+    /// With `heartbeat_at` renamed, the read fails on its own; the column
+    /// is renamed back before the check, which reads it too.
+    #[tokio::test]
+    async fn a_maintenance_take_whose_young_row_read_fails_leaves_no_lock_behind() {
+        if base_conn().is_none() {
+            eprintln!(
+                "SKIP a_maintenance_take_whose_young_row_read_fails_leaves_no_lock_behind: no PostgreSQL"
+            );
+            return;
+        }
+        let s = scratch().await;
+        sqlx::query("ALTER TABLE backup_maintenance RENAME COLUMN heartbeat_at TO heartbeat_at_x")
+            .execute(&s.catalog)
+            .await
+            .expect("rename");
+        let (slow, _proxy) = slow_engine(&s).await;
+        let stale = std::time::Duration::from_secs(300);
+        let taken = slow.maintenance_claim("purge on host-b", stale).await;
+        sqlx::query("ALTER TABLE backup_maintenance RENAME COLUMN heartbeat_at_x TO heartbeat_at")
+            .execute(&s.catalog)
+            .await
+            .expect("rename back");
+        assert!(taken.is_err(), "the young-row read failed");
+        assert!(
+            !lock_reads_held(&s).await,
+            "the failed take's lock is still held after it returned"
+        );
+        drop(slow);
+        s.cleanup().await;
+    }
+
+    /// `url` with its host and port replaced by 127.0.0.1 and `port`.
+    fn through_port(url: &str, port: u16) -> String {
+        let (scheme, rest) = url.split_once("://").expect("a URL");
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let user = authority
+            .rsplit_once('@')
+            .map_or_else(String::new, |(user, _)| format!("{user}@"));
+        format!("{scheme}://{user}127.0.0.1:{port}/{path}")
+    }
+
     /// `check_maintenance_claim` holds the claim's key shared for one
     /// statement, and a take that lands inside it finds the exclusive lock
     /// refused with no holder, so the take tries again on its claim
@@ -5668,11 +5931,15 @@ mod catalog_index {
         put_indexed_items(&s, "gq_src", &desc, 1).await;
         assert_eq!(pending().await, 1, "the write queued its index update");
 
-        // The factory reads the encryption key `init` writes.
+        // The factory reads the encryption key `init` writes, and refuses
+        // one that is not 32 bytes in base64.
+        let key = extenddb_storage::bootstrapper::helpers::generate_encryption_key()
+            .expect("generate key");
         sqlx::query(
-            "INSERT INTO settings (key, value) VALUES ('encryption_key', 'test-key') \
+            "INSERT INTO settings (key, value) VALUES ('encryption_key', $1) \
              ON CONFLICT (key) DO NOTHING",
         )
+        .bind(&key)
         .execute(&s.catalog)
         .await
         .expect("encryption key");
@@ -6467,10 +6734,10 @@ mod reconciler_fencing {
         .execute(&s.catalog)
         .await
         .expect("crash");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE table_restores SET status = 'RUNNING', completed_at = NULL, \
              heartbeat_at = now() - interval '{age}' WHERE table_id = $1"
-        ))
+        )))
         .bind(table_id)
         .execute(&s.catalog)
         .await
@@ -7117,6 +7384,70 @@ mod legacy_migration {
                 .await
                 .expect("replace"),
             Replaced::AlreadyReplaced
+        );
+        s.cleanup().await;
+    }
+
+    /// The migrated row records the source table's creation time cut to the
+    /// millisecond, as DescribeTable sends it, while the catalog keeps
+    /// `.194914`. A row that recorded microseconds (a store-backed backup
+    /// taken before the fix of #1036) is described with `.194` too.
+    #[tokio::test]
+    async fn a_migrated_backup_records_the_table_time_to_the_millisecond() {
+        if base_conn().is_none() {
+            eprintln!(
+                "SKIP a_migrated_backup_records_the_table_time_to_the_millisecond: no PostgreSQL"
+            );
+            return;
+        }
+        let s = scratch().await;
+        let arn = legacy(&s, "lm_time", 3).await;
+        sqlx::query(
+            "UPDATE tables SET creation_date_time = \
+             TIMESTAMPTZ 'epoch' + INTERVAL '1794835907.194914 seconds' \
+             WHERE account_id = $1 AND table_name = 'lm_time'",
+        )
+        .bind(ACCOUNT)
+        .execute(&s.catalog)
+        .await
+        .expect("store a creation time with microseconds");
+        let row = migrated_row(&s, &arn).await;
+        let recorded = row.source_table().expect("source table");
+        assert_eq!(
+            recorded.table_creation_date_time.to_string(),
+            "1794835907.194"
+        );
+        assert_eq!(
+            s.engine
+                .replace_with_index_row(&row)
+                .await
+                .expect("replace"),
+            Replaced::Replaced
+        );
+        sqlx::query(
+            "UPDATE backup_index SET source_table_details_json = jsonb_set(\
+             source_table_details_json, '{table_creation_date_time}', '1794835907.194914') \
+             WHERE backup_arn = $1",
+        )
+        .bind(&arn)
+        .execute(&s.catalog)
+        .await
+        .expect("record the time with microseconds");
+        let read = s
+            .engine
+            .read_backup_row(&BackupArn::parse(&arn).unwrap())
+            .await
+            .expect("read")
+            .expect("the index row");
+        let stored = read.source_table().expect("source table");
+        assert!((stored.table_creation_date_time - 1_794_835_907.194_914).abs() < 1e-6);
+        let described = read.description().expect("describe");
+        assert_eq!(
+            described
+                .source_table_details
+                .table_creation_date_time
+                .to_string(),
+            "1794835907.194"
         );
         s.cleanup().await;
     }

@@ -61,9 +61,9 @@ pub async fn create_user(
     }
 
     // Validation stays in the server layer.
-    if !super::is_valid_iam_name(&body.user_name) {
+    if !super::is_valid_path_name(&body.user_name) {
         return op_err_to_response(OpError::Validation(
-            "user_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at".to_owned(),
+            "user_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or ..".to_owned(),
         ));
     }
 
@@ -91,11 +91,22 @@ pub async fn create_user(
         None => None,
     };
 
-    match state
+    let result = state
         .catalog_store
         .create_user(&account_id, &body.user_name, password_hash.as_deref())
-        .await
-    {
+        .await;
+    // Drop the cached creation time on every outcome, after the store call
+    // returns. A cached "no such user" left by a request signed before a
+    // delete would otherwise hide the new user's creation time in
+    // `aws:userid`. The store can answer an error after the row is committed
+    // (#1841 measured it on MongoDB), so an `Err` must drop it too.
+    // The drop must come after the create: a read that lands between a
+    // drop above the create and the commit would cache the miss again.
+    state
+        .auth_cache
+        .invalidate_user_created_at(&account_id, &body.user_name)
+        .await;
+    match result {
         Ok(()) => (StatusCode::CREATED, "IAM user created").into_response(),
         Err(e) => op_err_to_response(OpError::from_storage(e)),
     }

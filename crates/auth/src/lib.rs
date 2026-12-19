@@ -4,21 +4,25 @@
 //! Authentication and authorization for extenddb.
 //!
 //! Defines the `AuthProvider` trait for pluggable auth backends. Ships with
-//! `BuiltinAuthProvider` (full `SigV4` verification with local credential store).
+//! `BuiltinAuthProvider` (full `SigV4` verification over the signing-key
+//! cache of a local credential store), the locked key store (`secmem`) and
+//! the rule for a file that holds a secret (`secret_file`).
 
 pub mod cache_registry;
 pub mod credential_cache;
 pub mod policy;
+pub mod secmem;
+pub mod secret_file;
 pub mod sigv4;
 
 pub use cache_registry::{AuthCacheRegistry, AuthzCacheInvalidator, TableKeyInfoCacheInvalidator};
-pub use credential_cache::CachedCredentialStore;
+pub use credential_cache::{CachedCredential, CachedCredentialStore, ResolvedCredential};
 
-use axum::http::HeaderMap;
 use extenddb_core::error::DynamoDbError;
+use http::HeaderMap;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Auth provider trait — pluggable authentication.
+/// Auth provider trait: pluggable authentication.
 ///
 /// `BuiltinAuthProvider` performs `SigV4` verification.
 /// Fix #11: Accept `&HeaderMap` directly to avoid per-request `HashMap` allocation.
@@ -44,6 +48,11 @@ pub enum AuthIdentity {
         account_id: String,
         role_name: String,
         session_name: String,
+        /// The access key ID the request was signed with. A role can hold
+        /// several sessions with one session name, and this key is what
+        /// identifies the session: authorization reads the session's policy,
+        /// tags and issue time by it.
+        access_key_id: String,
     },
 }
 
@@ -102,33 +111,42 @@ pub trait CredentialStore: Send + Sync {
     ) -> Result<Option<StoredCredential>, DynamoDbError>;
 }
 
-/// `SigV4` auth provider with local credential store.
+/// `SigV4` auth provider over the signing-key cache.
 ///
 /// Parses the `Authorization` header, validates the request timestamp, checks
-/// the credential scope, looks up the access key, decrypts the secret and
-/// verifies the `SigV4` signature, in that order (the service's order).
-/// Handles both long-lived (AKIA*) and temporary (ASIA* + X-Amz-Security-Token)
-/// credentials. The credential scope must name this server's region.
-pub struct BuiltinAuthProvider<C: CredentialStore> {
-    credential_store: C,
-    region: String,
+/// the credential scope, looks the access key up in the cache and verifies the
+/// `SigV4` signature under the cached signing key, in that order (the
+/// service's order). Handles both long-lived (AKIA*) and temporary (ASIA* +
+/// X-Amz-Security-Token) credentials. The credential scope must name the
+/// cache's region, which is this server's region.
+pub struct BuiltinAuthProvider {
+    credentials: CachedCredentialStore,
+    ignore_clock_skew: bool,
 }
 
-impl<C: CredentialStore> BuiltinAuthProvider<C> {
-    /// Create a new `BuiltinAuthProvider` over `credential_store` for a server
-    /// deployed as `region`. A request whose credential scope names another
-    /// region is rejected, as the service rejects a scope for a region other
-    /// than the endpoint's.
-    pub fn new(credential_store: C, region: impl Into<String>) -> Self {
+impl BuiltinAuthProvider {
+    /// Create a new `BuiltinAuthProvider` over `credentials`. A request whose
+    /// credential scope names a region other than the cache's is rejected, as
+    /// the service rejects a scope for a region other than the endpoint's.
+    #[must_use]
+    pub fn new(credentials: CachedCredentialStore) -> Self {
         Self {
-            credential_store,
-            region: region.into(),
+            credentials,
+            ignore_clock_skew: false,
         }
+    }
+
+    /// Skip the ±15 minute `X-Amz-Date` check; the signature is still verified.
+    /// A captured request can then be replayed at any time: dev-mode only.
+    #[must_use]
+    pub fn with_ignore_clock_skew(mut self, ignore_clock_skew: bool) -> Self {
+        self.ignore_clock_skew = ignore_clock_skew;
+        self
     }
 }
 
 #[async_trait::async_trait]
-impl<C: CredentialStore + 'static> AuthProvider for BuiltinAuthProvider<C> {
+impl AuthProvider for BuiltinAuthProvider {
     async fn authenticate(
         &self,
         headers: &HeaderMap,
@@ -138,12 +156,16 @@ impl<C: CredentialStore + 'static> AuthProvider for BuiltinAuthProvider<C> {
         let auth_header = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                DynamoDbError::MissingAuthenticationToken("Missing Authentication Token".to_owned())
-            })?;
+            .ok_or_else(DynamoDbError::missing_authentication_token)?;
 
-        // Parse Authorization header
-        let parsed = sigv4::parse::parse_authorization(auth_header)?;
+        // Parse Authorization header. Measured 2026-12-02 and 2026-12-03:
+        // DynamoDB reads the parts by position on these operations when the
+        // body is a valid request for the operation, and by key otherwise and
+        // on the other operations. The body is not checked here, so these
+        // operations read the parts by position whatever the body holds (see
+        // docs/differences-from-dynamodb.md).
+        let by_position = sigv4::parse::reads_parts_by_position(headers);
+        let parsed = sigv4::parse::parse_authorization(auth_header, by_position)?;
 
         // The service checks the request timestamp, then the credential
         // scope, then looks the key up (measured 2026-10-23: an unknown key
@@ -154,27 +176,28 @@ impl<C: CredentialStore + 'static> AuthProvider for BuiltinAuthProvider<C> {
         // Neither check reads the stored credential, so running them first
         // leaves the S-5 timing argument below unchanged.
         //
-        // Validate timestamp (±15 minute window). The X-Amz-Date value it
+        // Validate timestamp (within 15 minutes). The X-Amz-Date value it
         // returns is what the scope date is compared against.
-        let timestamp = sigv4::verify::validate_timestamp(headers)?;
+        let timestamp = sigv4::verify::validate_timestamp(headers, self.ignore_clock_skew)?;
 
         // The credential scope must name this server's region, the dynamodb
         // service and the date of X-Amz-Date; the service reports every
         // complaint in one message when more than one is wrong.
-        sigv4::verify::check_scope(&parsed, &self.region, &timestamp)?;
+        sigv4::verify::check_scope(&parsed, self.credentials.region(), &timestamp)?;
 
-        let credential = self
-            .credential_store
-            .lookup_credential(&parsed.access_key_id)
+        let resolved = self
+            .credentials
+            .lookup(&parsed.access_key_id, &parsed.date)
             .await?
             .ok_or_else(|| {
                 DynamoDbError::UnrecognizedClientException(
                     "The security token included in the request is invalid.".to_owned(),
                 )
             })?;
+        let credential = resolved.credential();
 
         // S-5: Track inactive status but do NOT return early. Continue through
-        // signature verification to ensure constant-time failure paths — no
+        // signature verification to ensure constant-time failure paths: no
         // timing difference between inactive, invalid, and absent keys.
         let is_inactive = !credential.is_active;
 
@@ -183,11 +206,11 @@ impl<C: CredentialStore + 'static> AuthProvider for BuiltinAuthProvider<C> {
         // the service validates any presented token and a long-term key has
         // none, so the request fails as an invalid token.
         // CB-12: Session expiration is enforced at the credential store layer (fail-closed).
-        // Expired sessions are never returned — the storage layer returns
+        // Expired sessions are never returned: the storage layer returns
         // ExpiredTokenException on the cache-miss path, and CachedCredentialStore
         // re-validates `expires_at` on every cache hit before returning so cached
         // entries cannot survive past their issued lifetime.
-        // S-5: Compare the session token in constant time and defer the
+        // S-5: Compare the token's hash in constant time and defer the
         // rejection until after signature verification, so neither the token's
         // byte contents nor its presence changes the failure-path timing.
         // A header value that is not visible ASCII cannot be compared with
@@ -198,17 +221,15 @@ impl<C: CredentialStore + 'static> AuthProvider for BuiltinAuthProvider<C> {
             .get("x-amz-security-token")
             .and_then(|v| v.to_str().ok());
         let session_token_ok = if credential.is_session {
-            let token = presented_token.unwrap_or("");
-            let expected = credential.session_token.as_deref().unwrap_or("");
-            sigv4::verify::constant_time_eq(token.as_bytes(), expected.as_bytes())
+            credential.session_token_matches(presented_token.unwrap_or(""))
         } else {
             !token_header_present
         };
 
-        // Verify SigV4 signature — always, even for inactive keys (S-5).
+        // Verify the SigV4 signature, always, even for inactive keys (S-5).
         sigv4::verify::verify_signature(
             &parsed,
-            &credential.secret_key,
+            resolved.signing_key(),
             "POST", // DynamoDB is always POST
             "/",    // DynamoDB is always /
             "",     // DynamoDB has no query string
@@ -232,13 +253,13 @@ impl<C: CredentialStore + 'static> AuthProvider for BuiltinAuthProvider<C> {
             ));
         }
 
-        // Build identity from credential (clone fields because ZeroizeOnDrop
-        // prevents moving out of the struct).
+        // Build identity from the cached fields.
         if credential.is_session {
             Ok(AuthIdentity::RoleSession {
                 account_id: credential.account_id.clone(),
                 role_name: credential.principal_name.clone(),
                 session_name: credential.session_name.clone().unwrap_or_default(),
+                access_key_id: parsed.access_key_id.clone(),
             })
         } else {
             Ok(AuthIdentity::User {
@@ -249,5 +270,9 @@ impl<C: CredentialStore + 'static> AuthProvider for BuiltinAuthProvider<C> {
     }
 }
 
+#[cfg(test)]
+mod scope_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
