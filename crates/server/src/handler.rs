@@ -78,6 +78,13 @@ pub(crate) async fn handle_request(
         }
     };
 
+    // A thin binary's observer receives one record per request that reached
+    // authentication. The body hash is taken from the raw bytes before they
+    // are parsed, and only when an observer is installed; with none, nothing
+    // below allocates for a record.
+    let observing = state.request_observer.is_some();
+    let record_body_hash = observing.then(|| crate::extensions::body_hash(body.as_ref()));
+
     // Extract operation from X-Amz-Target
     let operation = match extract_operation(&headers) {
         Ok(op) => op,
@@ -144,18 +151,36 @@ pub(crate) async fn handle_request(
     // the request makes and to the engine's error mappers, so a fault log line
     // can name the x-amzn-RequestId the client received. The early returns
     // above touch no storage and the response building below runs outside it.
-    let Served {
-        account_id,
-        table_name,
-        metric_table,
-        partition_value,
-        batch_throttle_events,
-        dispatch_result,
-        auth_us,
-        authz_us,
-        throttle_us,
-        dispatch_us,
-    } = match extenddb_storage::request_scope::with_scope(
+    // One record per observed request, built here once with everything known
+    // before authentication. The guard holds it: if this future is dropped
+    // while the request is in flight, the guard's Drop reports the record
+    // with status 0. A server stop drops a request still running when the
+    // runtime ends. A client that goes away leaves the request running,
+    // because each request runs to its end on a task of its own
+    // (`run_to_completion`). On the normal path the guard hands the record
+    // back, the exit completes it (account, table, status, error type,
+    // latency) and reports it once. The table comes from the parsed body, and
+    // the body is parsed only after authentication.
+    let mut abandon_guard = state
+        .request_observer
+        .as_ref()
+        .map(|observer| AbandonGuard {
+            observer: Arc::clone(observer),
+            record: Some(crate::extensions::RequestRecord {
+                request_id: request_id.clone(),
+                operation: operation.clone(),
+                table_name: None,
+                account_id: None,
+                status: 0,
+                error_type: None,
+                latency_us: 0,
+                body_hash: record_body_hash.unwrap_or_default(),
+                sdk_invocation_id: header_string(&headers, "amz-sdk-invocation-id"),
+                sdk_request: header_string(&headers, "amz-sdk-request"),
+            }),
+            started: handler_start,
+        });
+    let served = extenddb_storage::request_scope::with_scope(
         request_scope_for(&request_id, &operation, &headers),
         serve_request(
             &state,
@@ -168,15 +193,48 @@ pub(crate) async fn handle_request(
             depth,
         ),
     )
-    .await
-    {
+    .await;
+    let mut record = abandon_guard.as_mut().and_then(AbandonGuard::disarm);
+    let Served {
+        account_id,
+        table_name,
+        metric_table,
+        partition_value,
+        batch_throttle_events,
+        dispatch_result,
+        auth_us,
+        authz_us,
+        throttle_us,
+        dispatch_us,
+    } = match served {
         Ok(served) => served,
-        Err(e) => return error_response(&e, &request_id),
+        Err(refused) => {
+            // A refusal before dispatch (authentication, the parse of the
+            // body, the point-in-time recovery refusal, the older-form member
+            // checks, authorization or the throttle) is observed too: the
+            // operation is known, the table is known once the body is parsed,
+            // the error names the cause, and a
+            // throttle report that could not see throttled requests would be
+            // wrong about retries.
+            let response = error_response(&refused.error, &request_id);
+            if let (Some(observer), Some(mut record)) =
+                (state.request_observer.as_ref(), record.take())
+            {
+                record.account_id = refused.account_id;
+                record.table_name = refused.table_name;
+                record.status = response.status().as_u16();
+                record.error_type = Some(refused.error.error_type().to_owned());
+                record.latency_us = elapsed_us(handler_start);
+                observe(observer.as_ref(), record);
+            }
+            return response;
+        }
     };
 
     // --- Response segment ---
     let response_start = std::time::Instant::now();
     let mut succeeded = false;
+    let mut record_error_type = None;
     let response = match dispatch_result {
         Ok(mut result) => {
             update_throttle_buckets(
@@ -275,6 +333,9 @@ pub(crate) async fn handle_request(
                     &batch_throttle_events,
                 );
             }
+            if observing {
+                record_error_type = Some(e.error_type().to_owned());
+            }
             extenddb_core::types::in_answer_order(&operation, || error_response(&e, &request_id))
         }
     };
@@ -319,7 +380,83 @@ pub(crate) async fn handle_request(
         "request complete"
     );
 
+    // The observed exit for every request that reached dispatch.
+    if let (Some(observer), Some(mut record)) = (state.request_observer.as_ref(), record.take()) {
+        record.account_id = Some(account_id.to_string());
+        record.table_name = metric_table;
+        record.status = response.status().as_u16();
+        record.error_type = record_error_type;
+        record.latency_us = elapsed_us(handler_start);
+        observe(observer.as_ref(), record);
+    }
+
     response
+}
+
+/// Microseconds since `start`, saturating.
+fn elapsed_us(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Hand one record to the observer. A panic in `on_response` is caught and
+/// logged with the request id, and the caller goes on. An exit then sends its
+/// response as usual: the request may have applied a write, and a connection
+/// closed without a response makes an SDK send that write again.
+fn observe(
+    observer: &dyn crate::extensions::RequestObserver,
+    record: crate::extensions::RequestRecord,
+) {
+    let request_id = record.request_id.clone();
+    let call = std::panic::AssertUnwindSafe(|| observer.on_response(record));
+    if std::panic::catch_unwind(call).is_err() {
+        tracing::error!(
+            request_id = %request_id,
+            "the request observer panicked; the panic is caught"
+        );
+    }
+}
+
+/// Holds the one record of an observed request while `serve_request` runs.
+/// If the handler future is dropped before its normal exit (a server stop
+/// dropped the request while it was still running), `Drop` reports the
+/// record with status 0, so every request that reached authentication gets a
+/// record. On the normal path `disarm` hands the record back for the exit to
+/// complete and report. A handler that panics drops the guard during
+/// unwinding; the guard does not call the observer then, so a request whose
+/// handler panics gets no record. `observe` catches a panic in the observer
+/// here as on the other exits.
+struct AbandonGuard {
+    observer: Arc<dyn crate::extensions::RequestObserver>,
+    record: Option<crate::extensions::RequestRecord>,
+    started: std::time::Instant,
+}
+
+impl AbandonGuard {
+    fn disarm(&mut self) -> Option<crate::extensions::RequestRecord> {
+        self.record.take()
+    }
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(mut record) = self.record.take() {
+            record.latency_us = elapsed_us(self.started);
+            observe(self.observer.as_ref(), record);
+        }
+    }
+}
+
+/// A refusal before dispatch, with the account that authentication produced
+/// and the table that the parsed body names (`metric_table_name`), each
+/// `None` when the refusal came before the step that produces it. There is no
+/// `From` for the bare error, so every refusal site states both.
+struct Refused {
+    error: DynamoDbError,
+    account_id: Option<String>,
+    table_name: Option<String>,
 }
 
 /// What the request produced between authentication and the end of dispatch:
@@ -341,10 +478,11 @@ struct Served {
 
 /// Authenticate, authorize, throttle and dispatch one request. Every storage
 /// read the request makes happens here, so `handle_request` runs this whole
-/// future inside the request scope. A refusal before dispatch returns `Err`,
-/// apart from a failed `SearchVectors` check. That check's error, like a
-/// dispatch error, is inside `Served::dispatch_result`, because the response
-/// segment accounts for it differently.
+/// future inside the request scope. A refusal before dispatch returns `Err`
+/// with the account and table the refusal had resolved, apart from a failed
+/// `SearchVectors` check. That check's error, like a dispatch error, is inside
+/// `Served::dispatch_result`, because the response segment accounts for it
+/// differently.
 #[allow(clippy::too_many_lines)] // sequential request pipeline
 #[allow(clippy::too_many_arguments)]
 async fn serve_request(
@@ -356,21 +494,38 @@ async fn serve_request(
     operation: &str,
     known_operation: extenddb_engine::KnownOperation<'_>,
     depth: usize,
-) -> Result<Served, DynamoDbError> {
+) -> Result<Served, Refused> {
     // --- Auth segment ---
     let auth_start = std::time::Instant::now();
-    let identity = state.auth.authenticate(headers, body).await?;
+    let identity = state
+        .auth
+        .authenticate(headers, body)
+        .await
+        .map_err(|error| Refused {
+            error,
+            account_id: None,
+            table_name: None,
+        })?;
     #[allow(clippy::cast_precision_loss)]
     let auth_us = auth_start.elapsed().as_micros() as f64;
-
-    // The body is parsed now, on a thread whose stack
-    // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
-    let input: Value = crate::request_parse::parse_request_value(body, depth)?;
 
     let account_id: Arc<str> = match &identity {
         extenddb_auth::AuthIdentity::User { account_id, .. }
         | extenddb_auth::AuthIdentity::RoleSession { account_id, .. } => {
             Arc::from(account_id.as_str())
+        }
+    };
+
+    // The body is parsed now, on a thread whose stack
+    // `REQUEST_WORKER_STACK_SIZE` sizes for the ceiling.
+    let input: Value = match crate::request_parse::parse_request_value(body, depth) {
+        Ok(input) => input,
+        Err(error) => {
+            return Err(Refused {
+                error,
+                account_id: Some(account_id.to_string()),
+                table_name: None,
+            });
         }
     };
 
@@ -389,7 +544,13 @@ async fn serve_request(
                 "Point-in-time recovery refused"
             );
             record_refused_request(&state.metrics, &e, &account_id, operation);
-            return Err(e);
+            return Err(Refused {
+                error: e,
+                account_id: Some(account_id.to_string()),
+                // `admit` refuses only `RestoreTableToPointInTime`, for which
+                // `metric_table_name` names no table.
+                table_name: None,
+            });
         }
     };
 
@@ -408,7 +569,11 @@ async fn serve_request(
         && let Err(e) = extenddb_engine::check_older_form_members(operation, &input, &state.limits)
     {
         record_refused_request(&state.metrics, &e, &account_id, operation);
-        return Err(e);
+        return Err(Refused {
+            error: e,
+            account_id: Some(account_id.to_string()),
+            table_name: metric_table_name(operation, &input, &state.limits),
+        });
     }
 
     // A SearchVectors request is checked before it is authorized, as far as
@@ -479,9 +644,13 @@ async fn serve_request(
     {
         if state.catalog_store.is_none() {
             tracing::error!("Authorization required but catalog_store is not configured");
-            return Err(DynamoDbError::AccessDeniedException(
-                "User: is not authorized to perform this operation".to_owned(),
-            ));
+            return Err(Refused {
+                error: DynamoDbError::AccessDeniedException(
+                    "User: is not authorized to perform this operation".to_owned(),
+                ),
+                account_id: Some(account_id.to_string()),
+                table_name: metric_table_name(operation, &input, &state.limits),
+            });
         }
         match authorize_request(
             state,
@@ -502,7 +671,11 @@ async fn serve_request(
                 // refuses does. A storage fault of the key info lookup records
                 // SystemErrors in place of UserErrors.
                 record_refused_request(&state.metrics, &e, &account_id, operation);
-                return Err(e);
+                return Err(Refused {
+                    error: e,
+                    account_id: Some(account_id.to_string()),
+                    table_name: metric_table_name(operation, &input, &state.limits),
+                });
             }
         }
         // The engine authorizes each PartiQL statement through it.
@@ -622,7 +795,11 @@ async fn serve_request(
             // billing mode.
             let table_arn =
                 extenddb_storage::util::table_arn(&state.region, &ctx.account_id, &name);
-            return Err(throttle_error(cause, throttled_read, &table_arn));
+            return Err(Refused {
+                error: throttle_error(cause, throttled_read, &table_arn),
+                account_id: Some(ctx.account_id.to_string()),
+                table_name: metric_table,
+            });
         }
     }
     #[allow(clippy::cast_precision_loss)]
@@ -754,7 +931,11 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
 mod expected_nesting;
 
 #[cfg(test)]
+mod observer_tests;
+#[cfg(test)]
 mod request_scope_tests;
+#[cfg(test)]
+mod start_server_tests;
 #[cfg(test)]
 mod throttle_wire_tests;
 

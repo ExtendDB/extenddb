@@ -75,6 +75,7 @@ fn server(
         table_key_info_cache,
         config_entries: Vec::new(),
         docs_store: None,
+        request_observer: None,
         admission: crate::registration::Admission::default(),
     })
 }
