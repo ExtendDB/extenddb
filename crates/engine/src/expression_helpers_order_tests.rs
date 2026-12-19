@@ -254,6 +254,7 @@ fn key_condition_size_clause_gets_the_condition_checks_first() {
     };
     let rows = [
         ("R01", "pk = :p AND size(:n) = :v", size_of("N")),
+        ("R09", "size(:n) = :v AND pk = :p", size_of("N")),
         (
             "R06",
             "pk = :p AND size(:s) = :v",

@@ -431,10 +431,12 @@ pub fn parse_key_condition_expr(
         // of the key condition rules (measured 2026-12-15: `pk IN` with 101
         // operands answers the count, with 100 the operator refusal). So does
         // a clause that is a `size` call or starts with one, which the key
-        // condition rules refuse as a nested operation (measured 2026-12-19:
-        // `pk = :a AND size(:n) = :b` with an N `:n` answers the operand type
-        // of `size`). When the condition grammar refuses the text in another
-        // way, the key condition parser reports the error in its own words.
+        // condition rules refuse as a nested operation, or as an invalid
+        // operator when an OR comes before it or a NOT stands before it
+        // (measured 2026-12-19: `pk = :a AND size(:n) = :b` with an N `:n`
+        // answers the operand type of `size`). When the condition grammar
+        // refuses the text in another way, the key condition parser reports
+        // the error in its own words.
         match parse_condition_classified(&tokens, expr, limits.max_expression_depth) {
             Ok(condition) => {
                 let count = validate_operator_count(
