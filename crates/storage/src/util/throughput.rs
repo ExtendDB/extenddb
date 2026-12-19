@@ -128,7 +128,11 @@ impl TableThroughputRecord {
             write_capacity_units: requested.write_capacity_units,
             last_increase_date_time,
             reported_until,
-            switched_from_pay_per_request: !was_provisioned || before.switched_from_pay_per_request,
+            // A record that 1.2.0 wrote marks the switch only with
+            // `reported_until`, which a raise clears.
+            switched_from_pay_per_request: !was_provisioned
+                || before.switched_from_pay_per_request
+                || before.reported_until.is_some(),
             last_update_to_pay_per_request_date_time: stored
                 .and_then(|record| record.last_update_to_pay_per_request_date_time),
         }
@@ -162,7 +166,9 @@ impl TableThroughputRecord {
 /// 2026-12-19). A record that 1.2.0 wrote after a switch from
 /// `PAY_PER_REQUEST` has no `SwitchedFromPayPerRequest`. Its
 /// `LastIncreaseReportedUntil`, which only that switch writes, marks the
-/// switch until a raise or a lowering under 1.2.0 removes it. Here the
+/// switch until a raise or a lowering under 1.2.0 removes it. The next
+/// `UpdateTable` here that sets the units stores the mark as
+/// `SwitchedFromPayPerRequest`. Here the
 /// `PAY_PER_REQUEST` summary reports the creation time, also after a switch
 /// to `PAY_PER_REQUEST`, where the service reports the time that the switch
 /// applied once the table is `ACTIVE` (#2521).
@@ -383,6 +389,8 @@ mod tests {
             r#"{"ReadCapacityUnits":2,"WriteCapacityUnits":2,"LastIncreaseDateTime":130.5}"#,
         )
         .expect("a record");
+        let raised_after_upgrading_a_switch_by_1_2_0 =
+            TableThroughputRecord::for_update(Some(switched_by_1_2_0), true, &units(2), None);
         let summary = |billing_mode, at| {
             Some(BillingModeSummary {
                 billing_mode,
@@ -445,6 +453,12 @@ mod tests {
                 false,
                 Some(raised_after_a_switch_by_1_2_0),
                 None,
+            ),
+            (
+                "raised after upgrading a switch by 1.2.0",
+                false,
+                Some(raised_after_upgrading_a_switch_by_1_2_0),
+                summary(BillingMode::Provisioned, 100.0),
             ),
         ] {
             assert_eq!(
