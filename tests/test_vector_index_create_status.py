@@ -75,7 +75,7 @@ import time
 
 import pytest
 
-from conftest import _is_real_dynamodb, configured_backend
+from conftest import _is_real_dynamodb
 from search_vectors_wire import (
     ENDPOINT_VAR,
     get_setting,
@@ -380,13 +380,6 @@ HELD_DELAY_S = "5"
 # never written. The settings API has no delete, so ``creating_held`` writes
 # this value back when it found the setting absent.
 SERVER_DEFAULT_DELAY_S = "0.25"
-GSI_MARKS = [
-    pytest.mark.xfail(
-        configured_backend() == "mongodb",
-        strict=True,
-        reason="MongoDB reports a GSI created with its table ACTIVE while the table is CREATING (#2471)",
-    ),
-]
 
 
 def described_gsi(gsi: dict, table_arn: str, status: str) -> dict:
@@ -493,7 +486,7 @@ def held_creating(made: list, attempt) -> tuple:
     raise AssertionError(f"the first DescribeTable after the requests read the table {table['TableStatus']} twice")
 
 
-@pytest.mark.parametrize("shape", [pytest.param(shape, marks=GSI_MARKS) for shape in GSI_TABLES])
+@pytest.mark.parametrize("shape", GSI_TABLES)
 def test_a_gsi_created_with_its_table_has_the_status_of_the_table(names, shape):
     body = GSI_TABLES[shape]
     # A Query on the GSI and a GSI Create while the table is CREATING.

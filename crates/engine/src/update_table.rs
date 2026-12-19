@@ -565,7 +565,7 @@ fn refuse_ahead_of_the_maxima(
 /// yet returns `Unsupported` or `IndexesInUse` from `update_table`, and the
 /// vector capability gate refuses vector requests before the backend is called
 /// at all, so a wire test cannot provoke either one today.
-fn update_table_err_to_dynamo(
+pub(crate) fn update_table_err_to_dynamo(
     e: extenddb_storage::error::StorageError,
     table_name: &str,
 ) -> DynamoDbError {
@@ -605,8 +605,9 @@ fn update_table_err_to_dynamo(
         // request. The backend supplies the whole message because only it knows
         // the state.
         StorageError::IndexesInUse(msg) => DynamoDbError::ResourceInUseException(msg),
+        StorageError::Service(e) => crate::create_table::service_err_to_dynamo(e),
         other => {
-            tracing::error!(internal_error = %other, "storage internal error");
+            log_storage_fault!(other, "storage internal error");
             DynamoDbError::InternalServerError("Internal server error".to_owned())
         }
     }

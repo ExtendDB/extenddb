@@ -895,7 +895,10 @@ async fn delete_catalog_backup<S: BackupCatalog + ?Sized>(
             return Err(refusal);
         }
         if let StoreProblem::Catalog(e) = &problem {
-            tracing::error!("DeleteBackup {arn_text}: the catalog id could not be read: {e}");
+            log_storage_fault!(
+                e,
+                "DeleteBackup {arn_text}: the catalog id could not be read"
+            );
             return Err(DynamoDbError::InternalServerError(
                 "Internal server error".to_owned(),
             ));
@@ -1211,7 +1214,7 @@ pub(crate) async fn handle_restore_table_from_backup(
 /// drops only the wait, so the restore is not cancelled part-way. Without
 /// this, a disconnect while the backup was being read (step 4 below) dropped
 /// the request before the backend registered the restore, and no restore ran.
-async fn restore_table_from_backup_detached<S, F, Fut>(
+pub(crate) async fn restore_table_from_backup_detached<S, F, Fut>(
     storage: Arc<S>,
     runtime: Arc<BackupRuntime>,
     account_id: Arc<str>,
@@ -1233,13 +1236,21 @@ where
     F: FnOnce(Arc<str>, String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
-    tokio::spawn(async move {
-        let (target_table_name, response) =
-            restore_table_from_backup(&storage, &runtime, &account_id, &region, &limits, &body)
-                .await?;
-        after(account_id, target_table_name).await;
-        Ok(response)
-    })
+    // The restore runs in a task of its own so a client disconnect does not
+    // cancel it part-way. A spawned task does not inherit the request scope,
+    // so it is carried across by hand: the task's fault lines then name the
+    // request id the client received.
+    let scope = extenddb_storage::request_scope::current();
+    tokio::spawn(extenddb_storage::request_scope::with_scope_opt(
+        scope,
+        async move {
+            let (target_table_name, response) =
+                restore_table_from_backup(&storage, &runtime, &account_id, &region, &limits, &body)
+                    .await?;
+            after(account_id, target_table_name).await;
+            Ok(response)
+        },
+    ))
     .await
     .map_err(|e| {
         tracing::error!("RestoreTableFromBackup task failed: {e}");
@@ -1395,10 +1406,9 @@ where
 
     // 8. A stored definition the service would refuse at CreateTable is
     // refused here too (the service re-validates on restore): a backup row
-    // is data, and data can be wrong. CreateTable's rules apply except the
-    // one that refuses a key schema naming an attribute twice (for the table
-    // and for a GSI): 1.0.0's CreateTable accepted three such GSI rows and an
-    // UpdateTable index `Create` accepted them, so such a table restores.
+    // is data, and data can be wrong. CreateTable's rules apply, less the
+    // rules `validate_recorded_table` names, which earlier releases did not
+    // apply, so a table CreateTable or UpdateTable accepted restores.
     extenddb_core::validation::validate_recorded_table(&input, limits)?;
     let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
 
@@ -1679,6 +1689,8 @@ mod overrides;
 pub mod reconciler;
 mod restore;
 mod runtime;
+#[cfg(test)]
+mod service_error_tests;
 pub mod store_identity;
 pub mod store_maintenance;
 pub mod sync;
