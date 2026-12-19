@@ -1000,8 +1000,9 @@ mod tests {
         // value of another type in a later one, then the two in the other order.
         // Row 38, a table with no requests beside a map where a list goes,
         // has the service's error type (measured 2026-12-18). So do rows 39
-        // and 40, which hold a string with a phrase of a `ValidationException`
-        // text where a boolean goes (measured 2026-12-19).
+        // to 42 (measured 2026-12-19): rows 39 and 40 hold a string with a
+        // phrase of a `ValidationException` text where a boolean goes, and
+        // rows 41 and 42 a number at the second element of a list.
         let many = names(101);
         // `n` tables of one item each, with the value of `odd` at its indexes.
         let body = |op: &str, n: usize, odd: &[(usize, Value)]| {
@@ -1109,6 +1110,18 @@ mod tests {
                 bw,
                 26,
                 vec![(5, put_x(json!({"BOOL": "parameter values were invalid"})))],
+                ser(),
+            ),
+            (
+                bg,
+                101,
+                vec![(5, json!({"Keys": [{"pk": {"S": "a"}}, 1]}))],
+                ser(),
+            ),
+            (
+                bw,
+                26,
+                vec![(5, json!([{"PutRequest": {"Item": {"pk": {"S": "a"}}}}, 1]))],
                 ser(),
             ),
         ];
