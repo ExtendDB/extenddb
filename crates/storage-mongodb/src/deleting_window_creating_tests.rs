@@ -360,3 +360,206 @@ async fn a_pass_during_the_create_activates_the_table_with_every_gsi() {
 
     f.finish().await;
 }
+
+/// A `CreateTable` that stops before its last write leaves its table
+/// `CREATING` with a transition time `CREATE_FINISH_AFTER` (60 s) after the
+/// due time, and a pass from then on activates the table and the GSI it
+/// wrote. Here the tag write, the step before the last write, fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_table_that_stops_turns_active_60_s_after_its_due_time() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let engine = &f.engine;
+    engine
+        .catalog_db
+        .create_collection("tags")
+        .validator(doc! { "tag_value": { "$ne": "refused" } })
+        .await
+        .expect("a tags collection that refuses the tag");
+    set_delay(engine, "1").await;
+    let mut input = with_gsi("t_stopped");
+    input.tags = Some(vec![Tag {
+        key: "k".to_owned(),
+        value: "refused".to_owned(),
+    }]);
+    let started = mongodb::bson::DateTime::now().timestamp_millis();
+    engine
+        .create_table(ACCOUNT, input)
+        .await
+        .expect_err("the tag write fails");
+    let ended = mongodb::bson::DateTime::now().timestamp_millis();
+
+    let stored = engine
+        .catalog_db
+        .collection::<Document>("tables")
+        .find_one(table_filter("t_stopped"))
+        .await
+        .expect("read the table document")
+        .expect("the table document");
+    let at = stored
+        .get_datetime("status_transition_at")
+        .expect("the transition time")
+        .timestamp_millis();
+    let after = crate::worker_store::CREATE_FINISH_AFTER + Duration::from_secs(1);
+    let after = i64::try_from(after.as_millis()).expect("milliseconds");
+    assert!(
+        (started + after..=ended + after).contains(&at),
+        "the transition time {at} is the due time plus 60 s, for a CreateTable from {started} \
+         to {ended} at a delay of 1 s"
+    );
+
+    make_due(engine, "t_stopped").await;
+    let done = engine
+        .process_control_plane_transitions()
+        .await
+        .expect("a control-plane pass");
+    assert_eq!(done, [("t_stopped".to_owned(), "CREATING → active")]);
+    assert_eq!(described(engine, "t_stopped").await, active());
+
+    f.finish().await;
+}
+
+/// The last write of `CreateTable` makes the transition due on its own
+/// `CREATING` document only. A transaction holds the tag document, so the
+/// `CreateTable` waits at its tag write, and the table document changes
+/// meanwhile: a `DeleteTable` marks it `DELETING`, or a table created into the
+/// name has another `table_id`. Each keeps its own transition time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_create_table_write_leaves_a_changed_document_alone() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let engine = &f.engine;
+    let tables = engine.catalog_db.collection::<Document>("tables");
+    let tags = engine.catalog_db.collection::<Document>("tags");
+    set_delay(engine, "1").await;
+    let kept = transition_in(3600);
+    for (name, change) in [
+        ("t_marked", doc! { "table_status": "DELETING" }),
+        (
+            "t_renewed",
+            doc! { "table_id": "a table created into the name" },
+        ),
+    ] {
+        let arn = extenddb_storage::util::table_arn(&engine.region, ACCOUNT, name);
+        tags.insert_one(doc! { "resource_arn": &arn, "tag_key": "k", "tag_value": "v" })
+            .await
+            .expect("the tag document");
+        let mut session = engine.client.start_session().await.expect("session");
+        session
+            .start_transaction()
+            .await
+            .expect("start a transaction");
+        tags.update_one(
+            doc! { "resource_arn": &arn },
+            doc! { "$set": { "held": true } },
+        )
+        .session(&mut session)
+        .await
+        .expect("write the tag document in the transaction");
+        let mut input = with_gsi(name);
+        input.tags = Some(vec![Tag {
+            key: "k".to_owned(),
+            value: "v".to_owned(),
+        }]);
+        let create = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.create_table(ACCOUNT, input).await }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tables
+            .find_one(table_filter(name))
+            .await
+            .expect("read the table document")
+            .is_none()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{name}: no table document in 10 s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut set = change;
+        set.insert("status_transition_at", kept.clone());
+        tables
+            .update_one(table_filter(name), doc! { "$set": set })
+            .await
+            .expect("change the table document");
+        session
+            .abort_transaction()
+            .await
+            .expect("end the transaction");
+        tokio::time::timeout(Duration::from_secs(10), create)
+            .await
+            .expect("the CreateTable ends in 10 s")
+            .expect("the CreateTable task")
+            .expect("create the table");
+        let stored = tables
+            .find_one(table_filter(name))
+            .await
+            .expect("read the table document")
+            .expect("the table document");
+        assert_eq!(
+            stored.get("status_transition_at"),
+            Some(&kept),
+            "{name}: the transition time"
+        );
+    }
+
+    f.finish().await;
+}
+
+/// The pass activates a table only while its document carries the `table_id`
+/// that the pass read. A table created into the name after the read stays
+/// `CREATING`, and so does its GSI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pass_activates_only_the_table_it_read() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let engine = &f.engine;
+    create_creating(engine, "t_read").await;
+    let id = table_filter("t_read").get("_id").cloned().expect("the _id");
+    let activated = engine
+        .activate_table(id, "the table that the pass read")
+        .await
+        .expect("the activation");
+    assert!(
+        !activated,
+        "the activation matched another table's document"
+    );
+    assert_eq!(described(engine, "t_read").await, creating());
+
+    f.finish().await;
+}
+
+/// A GSI of a restore target reports its stored status while the target is
+/// `CREATING`. The restore's backfill sets the GSI `ACTIVE`, and the restore
+/// activates the table after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gsi_of_a_restore_target_reports_its_stored_status() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let engine = &f.engine;
+    let target = engine
+        .create_table_impl(ACCOUNT, with_gsi("t_target"), true)
+        .await
+        .expect("create the restore target");
+    engine
+        .catalog_db
+        .collection::<Document>("indexes")
+        .update_one(
+            doc! { "_id.table_id": &target.table_id },
+            doc! { "$set": { "index_status": "ACTIVE" } },
+        )
+        .await
+        .expect("set the GSI ACTIVE");
+    assert_eq!(
+        described(engine, "t_target").await,
+        (TableStatus::Creating, "ACTIVE".to_owned())
+    );
+
+    f.finish().await;
+}

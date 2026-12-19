@@ -9,6 +9,7 @@
 //! `control_plane_delay_seconds` > 0 (matching the Postgres backend and real
 //! DynamoDB, which report `CREATING` before a table becomes usable); this
 //! worker flips such rows to `ACTIVE` once their transition time has passed.
+//! The table's `CREATING` GSIs flip with it, in one transaction.
 //! When `control_plane_delay_seconds` is 0 the create/restore paths write
 //! `ACTIVE` directly and this worker has nothing to do.
 //!
@@ -17,9 +18,11 @@
 //! stops in between (a step that fails, a process that dies) leaves the
 //! document `DELETING`, and a second `DeleteTable` is refused as the service
 //! refuses it, so this worker finishes such a delete once
-//! [`DELETE_FINISH_AFTER`] has passed since the mark. GSI create is handled
-//! separately by [`ttl_worker::gsi_backfill_worker`] on the `indexes` catalog
-//! collection.
+//! [`DELETE_FINISH_AFTER`] has passed since the mark.
+//! [`ttl_worker::gsi_backfill_worker`] builds a GSI that `UpdateTable` adds
+//! and the GSIs of a restore target, on the `indexes` catalog collection. It
+//! skips a GSI that `CreateTable` wrote with its table while the table is
+//! `CREATING`, and this worker activates that GSI with the table.
 //!
 //! [`ttl_worker::gsi_backfill_worker`]: crate::ttl_worker::gsi_backfill_worker
 
@@ -71,9 +74,9 @@ pub(crate) fn delete_finish_due() -> mongodb::bson::DateTime {
 /// and the tags, and only then sets `status_transition_at` to the due time. A
 /// pass in between would activate the table before the index documents
 /// written after the pass. Until then the document carries the due time plus
-/// this value, so a `CreateTable` that stops in between (the client gave up
-/// and the request future was dropped, a step failed, the process ended)
-/// leaves a table that still turns `ACTIVE`, with the indexes it wrote.
+/// this value, so a `CreateTable` that stops in between (a step failed, the
+/// server process ended) leaves a table that still turns `ACTIVE`, with the
+/// indexes it wrote.
 /// Nothing in this crate bounds those steps by time. The value is that of
 /// [`DELETE_FINISH_AFTER`], after which the control plane takes a
 /// `DeleteTable` to have stopped.
@@ -200,7 +203,11 @@ impl MongoEngine {
     /// transaction's write fails the transaction at once, and the call then
     /// returns [`StorageError::Transient`] with nothing written, as it does
     /// when the commit aborts.
-    async fn activate_table(&self, id: Bson, table_id: &str) -> Result<bool, StorageError> {
+    pub(crate) async fn activate_table(
+        &self,
+        id: Bson,
+        table_id: &str,
+    ) -> Result<bool, StorageError> {
         let tx = crate::write_conflict::transaction_error;
         let mut session = self.client.start_session().await.map_err(tx)?;
         session

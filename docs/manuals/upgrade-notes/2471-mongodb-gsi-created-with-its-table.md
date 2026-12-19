@@ -2,7 +2,7 @@
 
 **What changed** (fixes #2471). On MongoDB, a GSI that CreateTable creates with its table now has the status of the table. DynamoDB reports it so (measured 2026-12-18). The CreateTable answer reports each such GSI `CREATING` while the table is `CREATING`, and so does DescribeTable until the table and its GSIs turn `ACTIVE` together. Earlier versions reported the GSI `ACTIVE` while the table was `CREATING`. With a `control_plane_delay_seconds` of 0 the table is `ACTIVE` at once, and the answers report `ACTIVE` as before. The default is 0.25 seconds, so a deployment that does not set it sees the change. The GSIs of a restore target keep the status that earlier versions gave them.
 
-The table turns `ACTIVE` after the delay ends and after CreateTable writes all of its GSIs. A CreateTable can stop before that, for example when its client closes the connection. Its table then turns `ACTIVE` 60 seconds after the end of the delay. Earlier versions made such a table `ACTIVE` at the end of the delay.
+The table turns `ACTIVE` after the delay ends and after CreateTable writes all of its GSIs. A CreateTable can stop before that, for example when one of its steps fails or the server process ends. Its table then turns `ACTIVE` 60 seconds after the end of the delay. Earlier versions made such a table `ACTIVE` at the end of the delay.
 
 **Who is affected.** A client or tool that reads `IndexStatus` from these answers and expects `ACTIVE` while the table is `CREATING`. A client that waits for each GSI to report `ACTIVE` now waits until the table is `ACTIVE`, and its next request is then served. No catalog migration or configuration change is required.
 
