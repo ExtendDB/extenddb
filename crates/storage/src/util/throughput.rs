@@ -180,17 +180,16 @@ pub fn billing_mode_summary(
 ) -> Option<BillingModeSummary> {
     let (billing_mode, at) = if pay_per_request {
         (BillingMode::PayPerRequest, creation)
-    } else if let Some(record) = stored
-        .filter(|record| record.switched_from_pay_per_request || record.reported_until.is_some())
-    {
+    } else {
+        let record = stored.filter(|record| {
+            record.switched_from_pay_per_request || record.reported_until.is_some()
+        })?;
         (
             BillingMode::Provisioned,
             record
                 .last_update_to_pay_per_request_date_time
                 .unwrap_or(creation),
         )
-    } else {
-        return None;
     };
     Some(BillingModeSummary {
         billing_mode,
