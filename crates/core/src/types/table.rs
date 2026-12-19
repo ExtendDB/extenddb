@@ -625,10 +625,10 @@ pub const VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST: &str = "One or more parameter v
 /// [`VECTOR_INDEX_REQUIRES_PAY_PER_REQUEST`], which is what a plain switch
 /// reports.
 ///
-/// The exact trigger is only partly mapped. Both shapes above are measured; which
-/// string fires for a switch combined with a vector index create is not, so a
-/// backend should emit this one for the measured shape and the plain rule
-/// elsewhere rather than guessing at the boundary.
+/// The service gives this text before it reads the table for any switch to
+/// `PROVISIONED` that carries a vector index `Create` or `Delete` (measured
+/// 2026-12-15 on a table that does not exist), and `handle_update_table`
+/// answers it there.
 pub const VECTOR_TABLE_REQUIRES_PAY_PER_REQUEST_MODE: &str = "One or more parameter values were invalid: Tables with vector indexes must be in \
      PAY_PER_REQUEST mode";
 
