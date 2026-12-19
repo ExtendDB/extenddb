@@ -8517,7 +8517,8 @@ async fn test_claim_restore_registers_a_manifest_target_with_its_record() {
 /// A `CREATING` restore target describes each GSI with the status of its
 /// catalog row, as it did before a table that `CreateTable` is creating began
 /// to describe its GSIs `CREATING` (#1687). The service's answer here is not
-/// measured (it needs a backup, #1813), so this keeps the earlier answer.
+/// measured (it needs a backup, #1813), so this keeps the earlier answer. An
+/// `UpdateTable` of the target keeps `TableNotActive` (#2157).
 #[tokio::test]
 async fn test_a_creating_restore_target_describes_its_gsi_rows() {
     if crate::helpers::skip_without_cassandra() {
@@ -8562,6 +8563,17 @@ async fn test_a_creating_restore_target_describes_its_gsi_rows() {
     assert_eq!(
         (desc.table_status, gsis),
         (TableStatus::Creating, vec!["ACTIVE"])
+    );
+
+    let update = serde_json::from_value(serde_json::json!({
+        "TableName": "RIndexed",
+        "DeletionProtectionEnabled": false,
+    }))
+    .expect("an UpdateTable request");
+    let refused = engine.update_table(&account_id, update).await;
+    assert!(
+        matches!(&refused, Err(StorageError::TableNotActive(name)) if name == "RIndexed"),
+        "{refused:?}"
     );
 }
 

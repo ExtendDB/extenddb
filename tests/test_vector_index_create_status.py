@@ -56,6 +56,11 @@ that switches the table to PROVISIONED, one with a GSI ``Create``, one with
 ``DeletionProtectionEnabled`` false, and a CreateTable of the same name. Four
 CreateTables of one new name sent at the same moment got one 200, and that
 answer for each of the other three (measured on 19 Dec 2026, on two tables).
+A CreateTable of the name gets that answer only in the first seconds: on
+eight tables it got ``Table already exists: <name>`` from between about 1.3
+and 3 s after the first CreateTable answered, the table still CREATING, and an
+UpdateTable got ``Table is being created`` for the whole window (measured on
+19 Dec 2026).
 
 The vector index tests skip when the target backend does not support vector
 indexes.
@@ -443,18 +448,24 @@ def being_created(name: str) -> tuple:
     )
 
 
+def already_exists(name: str) -> tuple:
+    """The service's refusal of a CreateTable of the name ``name``, which a
+    table holds."""
+    return (400, "ResourceInUseException", f"Table already exists: {name}")
+
+
 @contextlib.contextmanager
-def creating_held():
+def creating_held(delay: str = HELD_DELAY_S):
     """On ExtendDB, a CreateTable sent in the block leaves its table CREATING
-    for ``HELD_DELAY_S`` seconds. The server reads the setting when it creates
-    the table, so the block sets it back at its end: to the value it read, or
-    to ``SERVER_DEFAULT_DELAY_S`` when the setting was never written."""
+    for ``delay`` seconds. The server reads the setting when it creates the
+    table, so the block sets it back at its end: to the value it read, or to
+    ``SERVER_DEFAULT_DELAY_S`` when the setting was never written."""
     if not ENDPOINT_VAR:
         yield
         return
     key = "control_plane_delay_seconds"
     before = get_setting(key)
-    put_setting(key, HELD_DELAY_S)
+    put_setting(key, delay)
     try:
         yield
     finally:
@@ -468,7 +479,9 @@ def held_creating(made: list, attempt) -> tuple:
     which read the table CREATING, so the requests were answered while the
     table was CREATING. Cassandra starts the window before CreateTable creates
     the tables, so a slow CreateTable can use it up: when that DescribeTable
-    reads the table ACTIVE, the attempt runs once more on a fresh name."""
+    reads the table in another status (ACTIVE, or UPDATING after an UpdateTable
+    that the table took once ACTIVE), the attempt runs once more on a fresh
+    name."""
     for _ in range(2):
         made.append(table_name())
         answers = attempt(made[-1])
@@ -477,8 +490,7 @@ def held_creating(made: list, attempt) -> tuple:
         table = described.json()["Table"]
         if table["TableStatus"] == "CREATING":
             return made[-1], answers, table
-        assert table["TableStatus"] == "ACTIVE", table
-    raise AssertionError("the first DescribeTable after the requests read the table ACTIVE twice")
+    raise AssertionError(f"the first DescribeTable after the requests read the table {table['TableStatus']} twice")
 
 
 @pytest.mark.parametrize("shape", [pytest.param(shape, marks=GSI_MARKS) for shape in GSI_TABLES])
@@ -518,29 +530,51 @@ def test_a_gsi_created_with_its_table_has_the_status_of_the_table(names, shape):
     assert (table["TableStatus"], indexes(table)) == ("ACTIVE", active), table
 
 
-# The table of the rows below, and the request each row sends while the table
-# is CREATING. The GSI Create is a step of the test above.
+# The table of the rows below. Each row: the seconds after the CreateTable
+# answer at which it sends its request while the table is CREATING, the
+# request, and the answer it gets. The GSI Create is a step of the test above.
 CREATING_TABLE = GSI_TABLES["one-keys-only-gsi-on-demand"]
 WHILE_CREATING = {
     "update-table-billing-mode": (
+        0,
         "UpdateTable",
         {"BillingMode": "PROVISIONED", "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}},
+        being_created,
     ),
-    "update-table-deletion-protection": ("UpdateTable", {"DeletionProtectionEnabled": False}),
-    "create-table-same-name": ("CreateTable", CREATING_TABLE),
+    "update-table-deletion-protection": (0, "UpdateTable", {"DeletionProtectionEnabled": False}, being_created),
+    "create-table-same-name": (0, "CreateTable", CREATING_TABLE, being_created),
+    "create-table-same-name-3.5-s-later": (3.5, "CreateTable", CREATING_TABLE, already_exists),
 }
+# The CREATING window of these rows on ExtendDB, in seconds. The last row and
+# the DescribeTable after it come 3.5 s after the CreateTable answer, and
+# Cassandra sets the window's end before CreateTable creates the tables, which
+# took up to 3.3 s on a loaded host. The block of ``creating_held`` is still
+# open when Cassandra's worker reads the delay after the CreateTable, so the
+# worker reads this one.
+WHILE_CREATING_DELAY_S = "10"
 
 
 @pytest.fixture(scope="module")
 def while_creating(dynamodb_client):
     """Create a table and send the request of each row of WHILE_CREATING while
-    the table is CREATING. Returns the table name and the answer of each row."""
+    the table is CREATING. Returns the table name and the answer of each row.
+    The rows at 0 s go out when the CreateTable answers, or 1 s after it was
+    sent when it has not answered by then: Cassandra's CreateTable can take
+    2 s, and the bound of ``Table is being created`` counts from the table's
+    CreationDateTime."""
 
     def attempt(name: str) -> dict:
-        with creating_held():
-            created = signed_post("CreateTable", {"TableName": name, **CREATING_TABLE})
-        assert created.status_code == 200, created.text
-        return {row: refusal(op, name, body) for row, (op, body) in WHILE_CREATING.items()}
+        with creating_held(WHILE_CREATING_DELAY_S), concurrent.futures.ThreadPoolExecutor(1) as pool:
+            sent = pool.submit(signed_post, "CreateTable", {"TableName": name, **CREATING_TABLE})
+            concurrent.futures.wait([sent], timeout=1.0)
+            answers = {row: refusal(op, name, body) for row, (at, op, body, _) in WHILE_CREATING.items() if not at}
+            assert sent.result().status_code == 200, sent.result().text
+            answered = time.monotonic()
+            for row, (at, op, body, _) in WHILE_CREATING.items():
+                if at:
+                    time.sleep(max(0.0, answered + at - time.monotonic()))
+                    answers[row] = refusal(op, name, body)
+        return answers
 
     made: list = []
     try:
@@ -554,7 +588,7 @@ def while_creating(dynamodb_client):
 @pytest.mark.parametrize("row", WHILE_CREATING)
 def test_a_table_that_create_table_is_creating_refuses_changes(while_creating, row):
     name, answers = while_creating
-    assert answers[row] == being_created(name), row
+    assert answers[row] == WHILE_CREATING[row][3](name), row
 
 
 # DynamoDB answered the other three with this refusal in 2 samples (19 Dec
