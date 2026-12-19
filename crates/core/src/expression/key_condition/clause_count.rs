@@ -26,7 +26,7 @@ use crate::types::{KeySchemaElement, KeyType, is_multipart_key_schema};
 /// parser refused, which has three clauses or more.
 #[must_use]
 pub fn key_condition_clause_count(tokens: &[Token]) -> usize {
-    parse_clauses(tokens, "").map_or(0, |clauses| clauses.len())
+    parse_clauses(tokens, "", None).map_or(0, |clauses| clauses.len())
 }
 
 impl KeyCondition {
