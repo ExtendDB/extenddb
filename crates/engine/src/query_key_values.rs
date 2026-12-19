@@ -53,7 +53,7 @@ pub const LIMIT_BELOW_ONE: &str = "1 validation error detected: Value at 'Limit'
 /// The service's text for a null value. Core's copy is a private constant of
 /// its `partiql` module, which a build without the `partiql` feature leaves
 /// out.
-const NULL_VALUE: &str = "The supplied Item contains a null AttributeValue";
+pub(crate) const NULL_VALUE: &str = "The supplied Item contains a null AttributeValue";
 
 /// The type descriptors of an AttributeValue, in the order the service checks
 /// the payloads of a value with several type descriptors (see
@@ -560,6 +560,11 @@ fn set_fault<'a>(descriptor: &str, members: &[Value]) -> Option<Fault<'a>> {
         Err(DynamoDbError::ValidationException(msg)) => Some(Fault::Set(msg)),
         _ => None,
     }
+}
+
+/// Whether [`set_fault`] refuses a set of type `descriptor` with `members`.
+pub(crate) fn is_set_fault(descriptor: &str, members: &[Value]) -> bool {
+    set_fault(descriptor, members).is_some()
 }
 
 /// `text` against the number rules, with Unicode decimal digits folded for the
