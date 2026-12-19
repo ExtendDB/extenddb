@@ -14,10 +14,11 @@ use crate::types::KeySchemaElement;
 pub const DUPLICATE_KEY_ATTRIBUTE: &str =
     "The KeySchema contains multiple key attributes with the same name";
 
-/// The sentence the service answers when a key schema that names one
-/// attribute twice has more elements than the request has attribute
-/// definitions. Measured by a reviewer on 2026-12-08 for a table key schema,
-/// a GSI key schema and an `UpdateTable` index `Create`.
+/// The sentence the service answers when a key schema has more elements than
+/// the request has attribute definitions (rule 1 of `key_definitions.rs`),
+/// also when the schema names one attribute twice. Measured by a reviewer on
+/// 2026-12-08 for such a table key schema, GSI key schema and `UpdateTable`
+/// index `Create`.
 pub const TOO_FEW_DEFINITIONS: &str =
     "Invalid KeySchema: Some index key attribute have no definition";
 
@@ -58,27 +59,6 @@ pub fn validate_distinct_key_attributes(
         ));
     }
     Ok(())
-}
-
-/// [`validate_distinct_key_attributes`] for a table, a GSI or an `UpdateTable`
-/// index `Create`: a schema that repeats a name and has more elements than
-/// the request has attribute definitions is answered with
-/// [`TOO_FEW_DEFINITIONS`] first.
-///
-/// # Errors
-///
-/// `ValidationException` with [`TOO_FEW_DEFINITIONS`] or
-/// [`DUPLICATE_KEY_ATTRIBUTE`].
-pub fn validate_distinct_key_attributes_defined(
-    key_schema: &[KeySchemaElement],
-    definition_count: usize,
-) -> Result<(), DynamoDbError> {
-    if repeats_a_key_attribute(key_schema) && key_schema.len() > definition_count {
-        return Err(DynamoDbError::ValidationException(
-            TOO_FEW_DEFINITIONS.to_owned(),
-        ));
-    }
-    validate_distinct_key_attributes(key_schema)
 }
 
 #[cfg(test)]
@@ -214,11 +194,12 @@ mod tests {
             }
         }
 
-        /// The `Keys:` answer for a table key with no definition.
-        fn undefined(key: &str, definitions: &str) -> String {
+        /// The `Keys:` answer for a table key with no definition: the table's
+        /// keys and the definitions, each in the order of `key_definitions.rs`.
+        fn undefined(keys: &str, definitions: &str) -> String {
             format!(
                 "One or more parameter values were invalid: Some index key attributes are \
-                 not defined in AttributeDefinitions. Keys: [{key}], \
+                 not defined in AttributeDefinitions. Keys: [{keys}], \
                  AttributeDefinitions: [{definitions}]"
             )
         }
@@ -275,6 +256,17 @@ mod tests {
                     vec!["pk", "x"],
                     sentence(),
                 ),
+                // Beside `pk` defined twice the table's rule still answers
+                // first, where a GSI's answers after the duplicate rule
+                // (measured 2026-12-13).
+                row(
+                    "table_pk_twice_definitions_pk_twice",
+                    hash_hash("pk"),
+                    vec![],
+                    vec![],
+                    vec!["pk", "pk"],
+                    sentence(),
+                ),
                 // GSI key schemas.
                 row(
                     "gsi_g_twice",
@@ -284,16 +276,16 @@ mod tests {
                     vec!["pk", "g"],
                     sentence(),
                 ),
-                // Definitions that name `pk` twice count as two definitions.
-                // The service answers `Attribute Name is duplicated: pk`
-                // here (a reviewer measured it); #595 adds that sentence.
+                // Definitions that name `pk` twice: the service answers
+                // `Attribute Name is duplicated: pk` here (a reviewer
+                // measured it), the duplicate rule of `key_definitions.rs`.
                 row(
                     "definitions_pk_twice_gsi_g_twice",
                     pk(),
                     gsi_g(),
                     vec![],
                     vec!["pk", "pk"],
-                    sentence(),
+                    Expect::Exact("Attribute Name is duplicated: pk".to_owned()),
                 ),
                 row(
                     "gsi_hash_twice_then_range",
@@ -331,6 +323,28 @@ mod tests {
                     gsi_g(),
                     vec![],
                     vec!["x", "y"],
+                    sentence(),
+                ),
+                // A GSI key `g` named twice and not defined answers the rule
+                // before the listing of `key_definitions.rs` (measured
+                // 2026-12-13).
+                row(
+                    "gsi_g_twice_undefined",
+                    pk(),
+                    gsi_g(),
+                    vec![],
+                    vec!["pk", "x", "y"],
+                    sentence(),
+                ),
+                row(
+                    "gsi_g_twice_then_range_undefined",
+                    pk(),
+                    vec![(
+                        "gsi1509",
+                        json!([key("g", "HASH"), key("g", "HASH"), key("g", "RANGE")]),
+                    )],
+                    vec![],
+                    vec!["pk", "x", "y", "z"],
                     sentence(),
                 ),
                 // A GSI that repeats a name answers before its shape checks.
@@ -415,7 +429,7 @@ mod tests {
                     gsi_g(),
                     vec![],
                     vec!["g", "x"],
-                    Expect::Exact(undefined("pk", "g, x")),
+                    Expect::Exact(undefined("pk", "x, g")),
                 ),
                 row(
                     "table_key_undefined_g_x_y",
@@ -423,7 +437,7 @@ mod tests {
                     gsi_g(),
                     vec![],
                     vec!["g", "x", "y"],
-                    Expect::Exact(undefined("pk", "g, x, y")),
+                    Expect::Exact(undefined("pk", "x, y, g")),
                 ),
                 row(
                     "table_sort_key_undefined",
@@ -431,7 +445,7 @@ mod tests {
                     gsi_g(),
                     vec![],
                     vec!["pk", "g"],
-                    Expect::Exact(undefined("sk", "pk, g")),
+                    Expect::Exact(undefined("sk, pk", "pk, g")),
                 ),
                 row(
                     "other_gsi_key_undefined",
@@ -469,7 +483,7 @@ mod tests {
                     vec![],
                     vec![("lsi1", hash_hash("pk"))],
                     vec!["pk", "x"],
-                    Expect::Exact(undefined("sk", "pk, x")),
+                    Expect::Exact(undefined("sk, pk", "x, pk")),
                 ),
                 // The order runs index by index.
                 row(
@@ -623,6 +637,14 @@ mod tests {
                 allow_multipart_table_keys: true,
                 ..LimitsConfig::default()
             };
+            assert!(matches!(
+                validate_create_table(&input, &limits),
+                Err(DynamoDbError::ValidationException(m)) if m == DUPLICATE_KEY_ATTRIBUTE
+            ));
+            // The rule answers ahead of the multi-part shape checks, which
+            // refuse a HASH after a RANGE.
+            let keys = json!([key("a", "HASH"), key("b", "RANGE"), key("a", "HASH")]);
+            let input = table(keys, &[], &[], &["a", "b", "x"]);
             assert!(matches!(
                 validate_create_table(&input, &limits),
                 Err(DynamoDbError::ValidationException(m)) if m == DUPLICATE_KEY_ATTRIBUTE

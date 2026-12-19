@@ -358,11 +358,6 @@ GSI_MARKS = [
         strict=True,
         reason="Cassandra reports a GSI created with its table ACTIVE while the table is CREATING (#1687)",
     ),
-    pytest.mark.xfail(
-        configured_backend() == "mongodb",
-        strict=True,
-        reason="MongoDB reports a GSI created with its table ACTIVE while the table is CREATING (#2471)",
-    ),
 ]
 
 

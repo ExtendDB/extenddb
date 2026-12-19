@@ -20,7 +20,7 @@ Before this change, each of these retries answered `IdempotentParameterMismatchE
 
 Some ExecuteTransaction retries replayed before this change and now answer `IdempotentParameterMismatchException`, as on DynamoDB. Examples are a retry with the `WHERE` of a statement grouped another way, as in `a = 'x' AND (b = 'y' AND n = 5)` for `a = 'x' AND b = 'y' AND n = 5`, and a retry with `NOT zz IS NOT MISSING` written as `zz IS MISSING` (#2410). Another example is a retry with `(a = 'x') = TRUE` written as `a = 'x'`.
 
-**Who is affected.** A client or a test that expects `IdempotentParameterMismatchException` or a replay for one of these retries. During an upgrade or a downgrade, a token that the other version stored can answer `IdempotentParameterMismatchException` to an identical retry while the backend keeps the token. This applies to a request with any of these:
+**Who is affected.** A client or a test that expects `IdempotentParameterMismatchException` or a replay for one of these retries. During an upgrade, a token that the other version stored can answer `IdempotentParameterMismatchException` to an identical retry while the backend keeps the token. On MongoDB the same holds during a downgrade. This applies to a request with any of these:
 
 - a `ConditionExpression` or an `UpdateExpression`
 - an `ExpressionAttributeNames` or `ExpressionAttributeValues` map
