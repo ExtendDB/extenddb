@@ -649,9 +649,9 @@ impl CassandraEngine {
         });
 
         // A GSI has the status of the table it is created with, as
-        // `build_table_description_from_row` reports it. A restore target's
-        // GSIs are ACTIVE (#1813).
-        let gsi_status = if restore.is_none() && response_status == TableStatus::Creating {
+        // `build_table_description_from_row` reports it. The answer to a
+        // restore carries no `IndexStatus`.
+        let gsi_status = if response_status == TableStatus::Creating {
             "CREATING"
         } else {
             "ACTIVE"
