@@ -23,6 +23,33 @@ impl WorkerStore for PostgresEngine {
     }
 }
 
+/// How long a lock holder on a `DELETING` table's relations must last for the
+/// control plane to skip the drop. A client request served in the window
+/// holds them for its own transaction. A snapshot, the backup, an index
+/// build or `VACUUM` holds them for as long as it runs. A request whose
+/// transaction lasts longer than this, such as a `TransactWriteItems` of 100
+/// items or a long `Scan`, also makes a pass skip the drop, so a stream of
+/// such requests can delay the drop by seconds.
+const HOLDER_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The statement of `activate_due_tables`: it activates every due `CREATING`
+/// table and, in its `gsi_activated` and `vector_activated` CTEs, the GSIs and
+/// the vector indexes created with it, and returns the names of the tables.
+const ACTIVATE_DUE_TABLES_SQL: &str = r"WITH activated AS (
+                UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL
+                 WHERE table_status = 'CREATING' AND status_transition_at <= NOW()
+                 RETURNING table_id, table_name
+              ), gsi_activated AS (
+                UPDATE indexes SET index_status = 'ACTIVE'
+                 WHERE index_status = 'CREATING'
+                   AND table_id IN (SELECT table_id FROM activated)
+              ), vector_activated AS (
+                UPDATE vector_indexes SET index_status = 'ACTIVE'
+                 WHERE index_status = 'CREATING' AND backfilling IS NULL
+                   AND table_id IN (SELECT table_id FROM activated)
+              )
+              SELECT table_name FROM activated";
+
 /// What one pass of [`PostgresEngine::control_plane_pass`] did.
 pub(crate) struct ControlPlanePass {
     /// `(table_name, transition)` pairs, for the caller's log.
@@ -183,22 +210,25 @@ impl PostgresEngine {
     }
 
     /// Moves every `CREATING` table whose `status_transition_at` has passed
-    /// to `ACTIVE` and returns their names.
+    /// to `ACTIVE` and returns their names. The GSIs and the vector indexes
+    /// created with such a table (`backfilling` NULL) become `ACTIVE` in the
+    /// same statement, so the table and its indexes change in one write.
+    /// `UpdateTable` adds no index to a `CREATING` table, so every `CREATING`
+    /// GSI of such a table was created with it. `DescribeTable` reads
+    /// `tables`, `indexes` and `vector_indexes` from one snapshot
+    /// (`build_table_description`), so it reports both before this statement
+    /// or both after it.
     async fn activate_due_tables(&self) -> Result<Vec<String>, StorageError> {
-        let activated: Vec<(String,)> = sqlx::query_as(
-            r"UPDATE tables SET table_status = 'ACTIVE', status_transition_at = NULL
-               WHERE table_status = 'CREATING' AND status_transition_at <= NOW()
-               RETURNING table_name",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let activated: Vec<(String,)> = sqlx::query_as(ACTIVATE_DUE_TABLES_SQL)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
         Ok(activated.into_iter().map(|(name,)| name).collect())
     }
 
     /// Drops a `DELETING` table's data tables unless another session holds a
-    /// lock on one of them. `None` means the probe found one held and nothing
-    /// was tried; `Some` carries the drop's result.
+    /// lock on one of them past [`HOLDER_RECHECK`]. `None` means the probes
+    /// found one held and nothing was tried; `Some` carries the drop's result.
     async fn drop_unless_held(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -206,23 +236,35 @@ impl PostgresEngine {
         index_ids: &[String],
         vector_index_ids: &[String],
     ) -> Result<Option<Result<(), sqlx::Error>>, StorageError> {
-        // A table snapshot, the in-catalog backup, a client read or write,
-        // an index build or `VACUUM` holds a lock on the table's relations
-        // for as long as it runs, and a `DROP` would wait for it. So the
-        // drop is tried only when no other session holds any lock on them
-        // (on the connection this pass holds when catalog and data share
-        // a pool, as in `DeleteTable`), and a held table is skipped at
-        // once. A pass therefore costs a probe per held table rather than
-        // a lock wait per held table, and a table whose holder has ended
-        // is dropped at the next pass, about `active_poll` after the
-        // release however many other tables are held.
+        // A table snapshot, the in-catalog backup, an index build or
+        // `VACUUM` holds a lock on the table's relations for as long as it
+        // runs, and a `DROP` would wait for it. So the drop is not tried
+        // while another session holds any lock on them (on the connection
+        // this pass holds when catalog and data share a pool, as in
+        // `DeleteTable`), and a held table is skipped without a lock wait. A
+        // pass therefore costs two probes per held table rather than a lock
+        // wait per held table, and a table whose holder has ended is dropped
+        // at the next pass, about `active_poll` after the release however
+        // many other tables are held.
+        //
+        // The client requests served while the row is `DELETING` lock the
+        // relations too, each for its own transaction, and a steady stream of
+        // them holds a lock at every instant. So a holder skips the drop only
+        // when the second probe, `HOLDER_RECHECK` after the first, finds the
+        // same transaction. A request whose transaction spans both probes
+        // skips it as well, so requests longer than `HOLDER_RECHECK` can
+        // delay the drop by seconds, to a later pass. Otherwise the drop is
+        // tried: it waits for the requests in flight, and the requests after
+        // it queue behind its lock and then find the table gone.
         let relations = crate::data::table_storage_relations(table_id, index_ids, vector_index_ids);
-        let held = if self.shared_data_pool {
-            crate::data::storage_in_use(&mut **tx, relations, LockHolders::Any).await
-        } else {
-            crate::data::storage_in_use(&self.data_pool, relations, LockHolders::Any).await
+        let first = self.storage_holders(tx, &relations).await?;
+        if !first.is_empty() {
+            tokio::time::sleep(HOLDER_RECHECK).await;
+            let second = self.storage_holders(tx, &relations).await?;
+            if second.iter().any(|holder| first.contains(holder)) {
+                return Ok(None);
+            }
         }
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
         // A table the probe found free is dropped under the same budget
         // as DeleteTable's drops: a holder that took its lock after the
         // probe, or a claim in flight on the table's queue rows, costs
@@ -233,9 +275,6 @@ impl PostgresEngine {
         // every `active_poll` until the holder is gone rather than waiting
         // for a wake that only a snapshot stream or the backup sends; any
         // other failure is not (`ControlPlanePass`).
-        if held {
-            return Ok(None);
-        }
         Ok(Some(
             Self::drop_table_storage(
                 &self.data_pool,
@@ -246,5 +285,49 @@ impl PostgresEngine {
             )
             .await,
         ))
+    }
+
+    /// The transactions holding any lock on `relations`
+    /// ([`crate::data::storage_holders`]), read on this pass's connection
+    /// when catalog and data share a pool, as `DeleteTable` reads them.
+    async fn storage_holders(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        relations: &[String],
+    ) -> Result<Vec<String>, StorageError> {
+        let relations = relations.to_vec();
+        if self.shared_data_pool {
+            crate::data::storage_holders(&mut **tx, relations, LockHolders::Any).await
+        } else {
+            crate::data::storage_holders(&self.data_pool, relations, LockHolders::Any).await
+        }
+        .map_err(|e| StorageError::Internal(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ACTIVATE_DUE_TABLES_SQL;
+
+    /// The GSIs of the tables the statement activates turn `ACTIVE` in a CTE
+    /// of that statement, so a `DescribeTable` reads them in the status of the
+    /// table.
+    #[test]
+    fn the_activation_statement_activates_the_gsis_of_the_activated_tables() {
+        let sql = ACTIVATE_DUE_TABLES_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            sql.starts_with("WITH activated AS ( UPDATE tables SET table_status = 'ACTIVE'"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "gsi_activated AS ( UPDATE indexes SET index_status = 'ACTIVE' \
+                 WHERE index_status = 'CREATING' AND table_id IN (SELECT table_id FROM activated) )"
+            ),
+            "{sql}"
+        );
     }
 }

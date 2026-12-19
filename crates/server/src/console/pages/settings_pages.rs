@@ -20,7 +20,7 @@ use crate::console::html;
 // the static config display cannot drift apart.
 use extenddb_config::{MASK, should_redact};
 
-use super::{identity_label, require_admin, require_session};
+use super::{require_admin, require_session};
 
 /// Runtime settings the page always lists, with the server's default for a
 /// key the server reads. A key the storage engine reads has no entry here:
@@ -64,13 +64,13 @@ pub async fn settings_page(State(state): State<Arc<ConsoleState>>, headers: Head
         return redirect;
     }
 
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let crumbs = html::breadcrumb(&[("Console", Some("/console")), ("Settings", None)]);
 
     // --- Static configuration from .toml ---
     let mut toml_table = String::from(
         "<h2>Static Configuration (toml)</h2>\
-         <p style=\"font-size:0.85rem;color:#666\">Loaded at startup. Requires restart to change.</p>\
+         <p class=\"con-note\">Loaded at startup. Requires restart to change.</p>\
          <table><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>",
     );
     if state.config_entries.is_empty() {
@@ -105,7 +105,7 @@ pub async fn settings_page(State(state): State<Arc<ConsoleState>>, headers: Head
 
     let mut runtime_table = String::from(
         "<h2>Runtime Settings</h2>\
-         <p style=\"font-size:0.85rem;color:#666\">\
+         <p class=\"con-note\">\
          Change with <code>extenddb settings set &lt;key&gt; &lt;value&gt;</code>. \
          Takes effect without restart.</p>\
          <table><thead><tr><th>Key</th><th>Value</th><th>Source</th></tr></thead><tbody>",
@@ -130,7 +130,7 @@ pub async fn settings_page(State(state): State<Arc<ConsoleState>>, headers: Head
             html::escape(&value)
         };
         let source_class = if source == "default" {
-            " style=\"color:#999\""
+            " class=\"con-muted\""
         } else {
             ""
         };

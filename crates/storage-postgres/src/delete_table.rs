@@ -18,7 +18,6 @@
 
 use std::time::{Duration, Instant};
 
-use extenddb_core::error::{ErrorMessageKey, error_message};
 use extenddb_core::types::{DeleteTableInput, TableDescription, TableStatus};
 use extenddb_storage::error::StorageError;
 
@@ -48,7 +47,8 @@ impl PostgresEngine {
         let row: Option<TableRow> = sqlx::query_as(
             r"SELECT table_name, key_schema, attribute_definitions, billing_mode,
                       provisioned_throughput, stream_specification, table_status,
-                      EXTRACT(EPOCH FROM creation_date_time)::FLOAT8 as creation_epoch,
+                      EXTRACT(EPOCH FROM date_trunc('milliseconds', creation_date_time))::FLOAT8
+                          as creation_epoch,
                       table_size_bytes, item_count, table_arn, table_id,
                       deletion_protection_enabled, stream_label,
                       table_class, sse_specification, on_demand_throughput,
@@ -64,19 +64,16 @@ impl PostgresEngine {
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
         let row = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-
         if row.table_status == "DELETING" {
             // Already being removed (a deferred drop the control plane
             // retries, or a delay of a second or more): nothing to change.
-            // The rollback releases the row lock. The service's refusal and
-            // message (measured 2026-11-30).
+            // The service answers a DeleteTable of a table that is already
+            // being deleted as a table still in use (measured 2026-10-25,
+            // 2026-10-30 and 2026-11-30). The rollback releases the row lock.
             tx.rollback()
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
-            return Err(StorageError::IndexesInUse(error_message(
-                ErrorMessageKey::TableBeingDeleted,
-                &[&row.table_name],
-            )));
+            return Err(StorageError::TableBeingDeleted(input.table_name.clone()));
         }
 
         // Fetch indexes for the response description.
@@ -89,6 +86,38 @@ impl PostgresEngine {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
+
+        // A GSI whose backfill is still running: the service refuses to delete
+        // the table until the index is ACTIVE (measured 2026-10-30, twice on a
+        // table whose index stayed CREATING for 15 minutes, both answers
+        // ResourceInUseException with this text). The row lock above orders
+        // this check against UpdateTable's insert of a CREATING row, which
+        // locks the same table row.
+        //
+        // It comes before the deletion-protection check: on a protected table
+        // with an index being created, the service answers this text, not the
+        // protection ValidationException (measured 2026-10-30, twice before
+        // and twice after `Backfilling` turned true).
+        //
+        // A vector index that an UpdateTable is still building gets the same
+        // answer (measured 2026-12-12). Its row carries a non-null
+        // `backfilling` from the UpdateTable insert until the build's ACTIVE
+        // flip, the build's last write; the CreateTable and restore paths
+        // never set it. UpdateTable inserts the row under the same table row
+        // lock, and a flip that has not committed still reads as in flight
+        // here, so a table is never dropped under a running build. A build
+        // whose process died, or that never started, keeps the row in flight
+        // until recovery rebuilds it: the stuck-build sweep of a peer (about
+        // six minutes) or the startup reconcile.
+        //
+        // A `CREATING` GSI of a `CREATING` table was created with the table
+        // and has no build: it becomes ACTIVE with the table.
+        if (row.table_status == "ACTIVE"
+            && index_rows.iter().any(|idx| idx.index_status == "CREATING"))
+            || vector_index_build_in_flight(&mut tx, &row.table_id).await?
+        {
+            return Err(extenddb_storage::util::delete_table_index_build_in_flight());
+        }
 
         // REQ: DeletionProtectionEnabled check — real DynamoDB returns ValidationException
         if row.deletion_protection_enabled {
@@ -187,12 +216,13 @@ impl PostgresEngine {
         let data_table_in_use = if delay_secs < 1.0 {
             let relations =
                 crate::data::table_storage_relations(&row.table_id, &index_ids, &vector_index_ids);
-            if self.shared_data_pool {
-                crate::data::storage_in_use(&mut *tx, relations, LockHolders::Readers).await
+            let readers = if self.shared_data_pool {
+                crate::data::storage_holders(&mut *tx, relations, LockHolders::Readers).await
             } else {
-                crate::data::storage_in_use(&self.data_pool, relations, LockHolders::Readers).await
+                crate::data::storage_holders(&self.data_pool, relations, LockHolders::Readers).await
             }
-            .map_err(|e| StorageError::Internal(e.to_string()))?
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+            !readers.is_empty()
         } else {
             false
         };
@@ -380,6 +410,22 @@ impl PostgresEngine {
             ..desc
         })
     }
+}
+
+/// Whether an UpdateTable-created vector index build is in flight on the
+/// table: a `vector_indexes` row with a non-null `backfilling`.
+async fn vector_index_build_in_flight(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: &str,
+) -> Result<bool, StorageError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM vector_indexes \
+         WHERE table_id = $1 AND backfilling IS NOT NULL)",
+    )
+    .bind(table_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| StorageError::Internal(e.to_string()))
 }
 
 /// The budget of the synchronous `DROP TABLE`s of one `DeleteTable`, and of

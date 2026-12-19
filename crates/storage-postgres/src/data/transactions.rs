@@ -12,7 +12,9 @@ use extenddb_core::types::{
 };
 use extenddb_core::validation;
 use extenddb_storage::error::StorageError;
-use extenddb_storage::{IdempotencyKey, StreamCapture, TransactGetOp, TransactWriteOp};
+use extenddb_storage::{
+    IdempotencyKey, StreamCapture, TransactGetOp, TransactWriteImages, TransactWriteOp,
+};
 
 use super::index::{
     IndexMeta, db_error, enqueue_async_indexes, fetch_write_path_indexes, sync_indexes,
@@ -94,7 +96,7 @@ impl PostgresEngine {
         &self,
         ops: &[TransactWriteOp<'_>],
         idempotency: Option<IdempotencyKey<'_>>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<TransactWriteImages, StorageError> {
         // Pre-fetch indexes for each unique table involved in the transaction.
         //
         // Vector indexes are read here too, once per table rather than once per op,
@@ -368,7 +370,7 @@ impl PostgresEngine {
             q.notify_workers();
         }
 
-        Ok(())
+        Ok(op_items)
     }
 
     /// Implementation of `DataEngine::cleanup_expired_idempotency_tokens`.
@@ -495,9 +497,10 @@ pub(super) fn index_key_refs(indexes: &[IndexMeta]) -> Vec<validation::IndexKeyR
 /// The key checks a transaction member can fail before any row is read or
 /// locked: the table key's shape and types, and the secondary-index keys the
 /// member supplies in the request itself (a Put item's attributes, an Update
-/// statement's literal operands). Faults carry the internal reasons that
-/// `CancellationReason::resolve_key_faults` ranks. Values computed from the
-/// existing item are checked later, once the row is read.
+/// statement's operands whose type the statement fixes). Faults carry the
+/// internal reasons that `CancellationReason::resolve_key_faults` ranks.
+/// Values written from an attribute reference or from `if_not_exists` are
+/// checked later, once the row is read.
 fn transact_op_key_checks(
     op: &TransactWriteOp<'_>,
     indexes: &[IndexMeta],

@@ -92,6 +92,7 @@
 //! data database, where nothing in the catalog points at them and no sweep
 //! removes them yet; the log line names them for an operator to drop.
 
+use crate::data::stored::StoredDoc;
 use std::time::{Duration, Instant};
 
 use futures::TryStreamExt;
@@ -948,8 +949,8 @@ impl MongoEngine {
 
             let item_count = self
                 .data_db
-                .collection::<Document>(&new_coll_name)
-                .count_documents(doc! {})
+                .collection::<StoredDoc>(&new_coll_name)
+                .estimated_document_count()
                 .await
                 .map_err(internal)?;
 
@@ -961,7 +962,7 @@ impl MongoEngine {
             // and on RUNNING. From here the worker owns the target: it
             // promotes each index and flips the table ACTIVE, conditioned on
             // the flag and on CREATING, and the reconciler leaves a DONE
-            // record alone.
+            // record alone. The counts stay 0, as the service reports them.
             let handed_over = self
                 .hand_over_to_backfill(
                     &RestoreTargetKey {
@@ -970,8 +971,8 @@ impl MongoEngine {
                         table_id: table_id.to_owned(),
                     },
                     owner_generation,
-                    item_count,
-                    None,
+                    0,
+                    Some(0),
                 )
                 .await?;
             Ok::<_, StorageError>((item_count, handed_over))
@@ -1549,7 +1550,7 @@ impl LegacyBackupReader for MongoEngine {
             let dst_coll_name = backup_collection_name(&backup_id);
             self.out_copy(&src_coll_name, &dst_coll_name).await?;
 
-            let dst_coll = self.data_db.collection::<Document>(&dst_coll_name);
+            let dst_coll = self.data_db.collection::<StoredDoc>(&dst_coll_name);
             let actual_count =
                 i64::try_from(dst_coll.count_documents(doc! {}).await.map_err(internal)?)
                     .unwrap_or(i64::MAX);
@@ -2022,7 +2023,7 @@ impl LegacyBackupReader for MongoEngine {
             };
             let cursor = self
                 .data_db
-                .collection::<Document>(&backup_collection_name(collection_id))
+                .collection::<StoredDoc>(&backup_collection_name(collection_id))
                 .find(doc! {})
                 .batch_size(u32::try_from(paging::DEFAULT_FETCH_BATCH).unwrap_or(u32::MAX))
                 .await

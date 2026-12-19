@@ -11,7 +11,7 @@ Run three operations in sequence to prove the end-to-end round trip: create a ta
 
 ## 3. Step 1: create-table
 
-From `docs/getting-started.md`:
+From `docs/first-requests.md`:
 
 ```bash
 aws dynamodb create-table \
@@ -43,7 +43,7 @@ aws dynamodb wait table-exists --table-name MyTable
 
 ## 4. Step 2: put-item
 
-From `docs/getting-started.md`:
+From `docs/first-requests.md`:
 
 ```bash
 aws dynamodb put-item \
@@ -61,7 +61,7 @@ If `--return-values ALL_OLD` is passed, the response contains the previous item 
 
 ## 5. Step 3: get-item
 
-From `docs/getting-started.md`:
+From `docs/first-requests.md`:
 
 ```bash
 aws dynamodb get-item \
@@ -92,7 +92,7 @@ The expected sequence:
 - `put-item` returns empty JSON `{}`.
 - `get-item` returns `{"Item": {...}}` matching what was written.
 
-If any operation fails, consult ``references/troubleshooting/01-symptom-index.md``. Common failure modes include `InvalidSignatureException` (clock skew or secret key mismatch), `UnrecognizedClientException` (access key ID not found), `AccessDeniedException` (policy missing `dynamodb:*`), and `Could not connect to the endpoint URL` (server not running or wrong endpoint URL).
+If any operation fails, consult ``references/troubleshooting/01-symptom-index.md``. Common failure modes include `InvalidSignatureException` (secret key mismatch, or a client region other than the server's), `UnrecognizedClientException` (access key ID not found, a session token sent with a long-term key, or a request date more than 15 minutes from the server's clock), `AccessDeniedException` (policy missing `dynamodb:*`), and `Could not connect to the endpoint URL` (server not running or wrong endpoint URL).
 
 ## 7. Teardown (optional)
 

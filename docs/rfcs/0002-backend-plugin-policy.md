@@ -1,3 +1,7 @@
+---
+description: "How storage backends are developed, reviewed and maintained, in tree and out of tree."
+---
+
 # RFC-0002: Backend Plugin Development and Maintenance Policy
 
 - Status: Draft
@@ -251,11 +255,11 @@ This will be validated via:
 cargo build --no-default-features --bin extenddb
 ```
 
-(Note: as of June 2026, `extenddb catalog-check` still has a direct PostgreSQL dependency.)
+(Note: `extenddb catalog-check` runs its checks through `DiagnosticsStore` and opens no database connection of its own.)
 
 ### Release model
 
-ExtendDB will move to a release model that includes releases through <a href="https://crates.io/">Crates.io</a>. All published crates follow <a href="https://semver.org/">semantic versioning</a>. Crates internal to a backend are `publish = false` and carry no semver commitment. Breaking changes to `extenddb-storage` trigger coordinated releases. Binaries will also be available as GitHub releases. The project will also prioritize releasing images through Docker Hub.
+ExtendDB will move to a release model that includes releases through <a href="https://crates.io/">Crates.io</a>. All published crates follow <a href="https://semver.org/">semantic versioning</a>. Crates internal to a backend are `publish = false` and carry no semver commitment. Breaking changes to `extenddb-storage` trigger coordinated releases. Variants may be added to `StorageError` in a minor release; a backend crate that matches on it exhaustively must carry a catch-all arm. Fields may be added to `RequestScope` in a minor release; a backend crate constructs it through `RequestScope::new`, never a struct literal. Fields may be added to `extenddb_app::Extensions` and `RequestRecord` in a minor release; a thin binary builds `Extensions` and `ConsoleTab` through `Extensions::default` and its `with_` methods, reads `RequestRecord` and `ConsoleIdentity` by field, and builds a `ConsoleIdentity` for a test through `ConsoleIdentity::new`. Binaries will also be available as GitHub releases. The project will also prioritize releasing images through Docker Hub.
 
 ### Third-party backends outside ExtendDB organization
 
@@ -314,7 +318,7 @@ Fork entire ExtendDB repo for each backend. Each fork contains frontend + one ba
 
 ## Unresolved questions
 
-1. **Security review process.** Backend implementations handle database credentials, execute queries, and manage connections—all surfaces with security implications (SQL injection, connection security, credential leakage). Should we formalize security review as part of the PR process? If so, what does that look like? Do we need security-focused reviewers, automated scanning tools, or documented security patterns? This wasn't part of the original discussion but seems important for production deployments.
+1. **Security review process.** Backend implementations handle database credentials, execute queries, and manage connections, all surfaces with security implications (SQL injection, connection security, credential leakage). Should we formalize security review as part of the PR process? If so, what does that look like? Do we need security-focused reviewers, automated scanning tools, or documented security patterns? This wasn't part of the original discussion but seems important for production deployments.
 
 2. **Conformance test ownership.** Should conformance tests live in the main `extenddb` repo, or in a separate `extenddb-conformance` repo used by all backends? Leaning toward main repo for simplicity, but open to feedback.
 
@@ -343,7 +347,7 @@ Fork entire ExtendDB repo for each backend. Each fork contains frontend + one ba
 ## License
 
 Copyright 2026 ExtendDB contributors. Licensed under the Apache License, Version 2.0.
-See [LICENSE](../../LICENSE) for the full text.
+See [LICENSE](https://github.com/ExtendDB/extenddb/blob/main/LICENSE) for the full text.
 
 This software is provided "as is" without warranty of any kind. ExtendDB is an open
 source project maintained by AWS. It is not Amazon DynamoDB or an AWS service.

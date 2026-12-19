@@ -45,13 +45,19 @@ pub(crate) fn check(
         limits,
     )?;
     if let Some(projection) = projection {
-        let paths = crate::expression_helpers::parse_projection_expr(projection, limits)?;
+        let (paths, list_index) =
+            crate::expression_helpers::parse_projection_expr(projection, limits)?;
         let names = names
             .into_iter()
             .flatten()
             .map(|(k, v)| (k.trim_start_matches('#').to_owned(), v.clone()))
             .collect();
-        Projection::compile(&paths, &ExpressionMaps::new(names, HashMap::new()), true)?;
+        Projection::compile(
+            &paths,
+            list_index.as_deref(),
+            &ExpressionMaps::new(names, HashMap::new()),
+            true,
+        )?;
     }
     if condition.is_none() {
         check_unused_names(names, &BTreeSet::new(), projection.unwrap_or_default())?;

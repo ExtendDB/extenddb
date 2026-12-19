@@ -10,8 +10,11 @@ REQ-TEST-001, REQ-TEST-002, REQ-TEST-003, REQ-TEST-004
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import time
 import uuid
+from decimal import Decimal
 
 import pytest
 from botocore.exceptions import ClientError
@@ -22,6 +25,7 @@ from conftest import (
     wait_for_active,
     wait_for_deleted,
 )
+from raw_signed_request import client_post
 class TestCreateTable:
     """CreateTable operation tests."""
 
@@ -108,6 +112,93 @@ class TestDescribeTable:
             dynamodb_client.describe_table(TableName="nonexistent-table-xyz-999")
         err = exc_info.value.response["Error"]
         assert err["Code"] == "ResourceNotFoundException"
+
+
+# Date members as (operation, path in its response). DynamoDB sends each as
+# epoch seconds with at most three decimal places, measured in us-east-1: the
+# first five rows on 2026-11-14 and 2026-11-16 (each response body read as
+# text), DescribeBackup on 2026-11-20 and 2026-12-14, and
+# RestoreTableFromBackup on 2026-12-14.
+DATE_MEMBERS = [
+    ("CreateTable", ("TableDescription", "CreationDateTime")),
+    ("DescribeTable", ("Table", "CreationDateTime")),
+    ("DescribeTable", ("Table", "BillingModeSummary", "LastUpdateToPayPerRequestDateTime")),
+    ("CreateBackup", ("BackupDetails", "BackupCreationDateTime")),
+    ("UpdateTable", ("TableDescription", "CreationDateTime")),
+    ("DescribeBackup", ("BackupDescription", "SourceTableDetails", "TableCreationDateTime")),
+    ("RestoreTableFromBackup", ("TableDescription", "CreationDateTime")),
+]
+
+
+@pytest.fixture(scope="module")
+def date_member_answers(dynamodb_client):
+    """The answers DATE_MEMBERS reads, every number kept as sent: an on-demand
+    table, its backup and a table restored from it, and a provisioned table
+    raised from 5/7 to 9/11."""
+    from test_backup_restore_fidelity import (
+        _delete_backup_when_available,
+        _drop,
+        wait_for_backup_available,
+    )
+    from test_vector_index_query_scan import _signed_post
+
+    def call(operation: str, **body) -> dict:
+        deadline = time.monotonic() + 300
+        resp = _signed_post(operation, body)
+        # The service refuses a backup until backups are enabled for the table.
+        while "ContinuousBackupsUnavailable" in resp.text and time.monotonic() < deadline:
+            time.sleep(5)
+            resp = _signed_post(operation, body)
+        assert resp.status_code == 200, f"{operation} failed: {resp.text}"
+        return json.loads(resp.text, parse_float=Decimal)
+
+    key = {
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    }
+    on_demand, provisioned, restored = (f"extenddb-test-{uuid.uuid4().hex[:12]}" for _ in range(3))
+    answers: dict = {}
+    try:
+        answers["CreateTable"] = call(
+            "CreateTable", TableName=on_demand, BillingMode="PAY_PER_REQUEST", **key
+        )
+        wait_for_active(dynamodb_client, on_demand)
+        answers["DescribeTable"] = call("DescribeTable", TableName=on_demand)
+        answers["CreateBackup"] = call("CreateBackup", TableName=on_demand, BackupName="dates")
+        arn = answers["CreateBackup"]["BackupDetails"]["BackupArn"]
+        wait_for_backup_available(dynamodb_client, arn)
+        answers["DescribeBackup"] = call("DescribeBackup", BackupArn=arn)
+        answers["RestoreTableFromBackup"] = call(
+            "RestoreTableFromBackup", TargetTableName=restored, BackupArn=arn
+        )
+        pt = {"ReadCapacityUnits": 5, "WriteCapacityUnits": 7}
+        call("CreateTable", TableName=provisioned, ProvisionedThroughput=pt, **key)
+        wait_for_active(dynamodb_client, provisioned)
+        pt = {"ReadCapacityUnits": 9, "WriteCapacityUnits": 11}
+        answers["UpdateTable"] = call("UpdateTable", TableName=provisioned, ProvisionedThroughput=pt)
+        yield answers
+    finally:
+        # The restore holds the backup until its copy ends: the target goes first.
+        with contextlib.suppress(ClientError, TimeoutError):
+            _drop(dynamodb_client, restored)
+        if "CreateBackup" in answers:
+            arn = answers["CreateBackup"]["BackupDetails"]["BackupArn"]
+            _delete_backup_when_available(dynamodb_client, arn)
+        for name in (on_demand, provisioned):
+            with contextlib.suppress(ClientError, TimeoutError):
+                wait_for_active(dynamodb_client, name)
+                dynamodb_client.delete_table(TableName=name)
+
+
+@pytest.mark.parametrize(("operation", "path"), DATE_MEMBERS)
+def test_date_member_has_at_most_three_decimal_places(date_member_answers, operation, path):
+    value = date_member_answers[operation]
+    for name in path:
+        value = value[name]
+    places = -Decimal(value).normalize().as_tuple().exponent
+    assert places <= 3, f"{operation} {'.'.join(path)} is {value}"
+
+
 class TestListTables:
     """ListTables operation tests."""
 
@@ -187,9 +278,10 @@ class TestDeleteTable:
         self, create_and_cleanup_table, dynamodb_client, unique_table_name
     ):
         """DeleteTable of a table that is already DELETING is refused with
-        ResourceInUseException, as the service refuses it (measured 2026-11-30;
-        the API reference says no error is returned), and leaves the table as
-        it was.
+        ResourceInUseException, as the service refuses it (measured 2026-10-25
+        and 2026-10-30, empty tables and tables of 300 items, 0 to 3 s into
+        the window, and 2026-11-30; the API reference says no error is
+        returned), and leaves the table as it was.
 
         On ExtendDB the DELETING state is written into the catalog directly: on
         PostgreSQL a reader or writer holding the table leaves it there, and on
@@ -514,6 +606,69 @@ class TestCreateTableValidation:
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
 
 
+# CreateTable with an empty index list.
+def _keys(*pairs):
+    return [{"AttributeName": name, "KeyType": kind} for name, kind in pairs]
+
+
+_GSI, _LSI = "GlobalSecondaryIndexes", "LocalSecondaryIndexes"
+_ALL = {"ProjectionType": "ALL"}
+_BY_LABEL = [{"IndexName": "by-label", "KeySchema": _keys(("label", "HASH")), "Projection": _ALL}]
+_BY_STAMP = [{"IndexName": "by-stamp", "KeySchema": _keys(("pk", "HASH"), ("stamp", "RANGE")),
+              "Projection": _ALL}]
+_FOUR = ["pk", "sk", "label", "stamp"]
+_TWO = ["pk", "sk"]
+# Each row has the string definitions, the members added to an on-demand
+# table keyed on pk and sk, and the member DynamoDB names. Measured in
+# us-east-1 on 14 Nov 2026. The core tests hold the order against other
+# faults.
+EMPTY_INDEX_LIST_ROWS = [
+    (_FOUR, {_GSI: []}, _GSI),
+    (_FOUR, {_LSI: []}, _LSI),
+    (_FOUR, {_GSI: [], _LSI: []}, _LSI),
+    (_FOUR, {_GSI: [], _LSI: _BY_STAMP}, _GSI),
+    (_FOUR, {_GSI: _BY_LABEL, _LSI: []}, _LSI),
+    (_TWO, {_GSI: []}, _GSI),
+]
+
+
+class TestCreateTableEmptyIndexList:
+    """CreateTable refuses an empty index list and creates no table."""
+
+    @pytest.mark.parametrize("defs,members,named", EMPTY_INDEX_LIST_ROWS)
+    def test_create_table_refuses_an_empty_index_list(
+        self, dynamodb_client_no_validation, defs, members, named
+    ):
+        client = dynamodb_client_no_validation
+        name = f"extenddb-test-{uuid.uuid4().hex[:8]}"
+
+        def refusal(members):
+            accepted = False
+            try:
+                with pytest.raises(ClientError) as exc_info:
+                    client.create_table(**{
+                        "TableName": name,
+                        "BillingMode": "PAY_PER_REQUEST",
+                        "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+                        "AttributeDefinitions": [{"AttributeName": d, "AttributeType": "S"} for d in defs],
+                        **members,
+                    })
+                    accepted = True
+            finally:
+                # A table the server created must not outlive a failed run.
+                if accepted:
+                    wait_for_active(client, name)
+                    client.delete_table(TableName=name)
+            with pytest.raises(ClientError) as described:
+                client.describe_table(TableName=name)
+            assert described.value.response["Error"]["Code"] == "ResourceNotFoundException"
+            err = exc_info.value.response["Error"]
+            return err["Code"], err["Message"]
+
+        message = f"One or more parameter values were invalid: List of {named} is empty"
+        assert refusal(members) == ("ValidationException", message)
+
+
 # ---------------------------------------------------------------------------
 # ListTables sort order
 # ---------------------------------------------------------------------------
@@ -652,8 +807,145 @@ class TestUpdateTable:
 
 
 
+def _index(name: str, *keys, projection: dict | None = None, **extra) -> dict:
+    return {"IndexName": name, "KeySchema": _keys(*keys),
+            "Projection": projection or {"ProjectionType": "KEYS_ONLY"}, **extra}
+
+
+def _defined(*pairs) -> list:
+    return [{"AttributeName": name, "AttributeType": kind} for name, kind in pairs]
+
+
+_ONE_AND_ONE = {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+_GSI1 = _index("gsi1", ("pk", "HASH"), ("gsiSk", "RANGE"))
+# Each row: the members of a table keyed on pk and sk (on demand unless the
+# row sets PROVISIONED), the GSI deleted, the GSIs of the UpdateTable answer
+# with their IndexStatus, and its AttributeDefinitions. The service lists the
+# definitions by name, and the GSIs in its own order, which is name order for
+# the index names of these rows. The rows create both in name order, so the
+# lists hold on every store. Measured in us-east-1 on 18 Dec 2026, each shape
+# twice.
+GSI_DELETE_ROWS = {
+    "the-only-gsi": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [_GSI1]},
+        "gsi1",
+        [("gsi1", "DELETING")],
+        _defined(("pk", "S"), ("sk", "S")),
+    ),
+    "a-gsi-beside-an-lsi": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("lsiSk", "N"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "LocalSecondaryIndexes": [_index("lsi1", ("pk", "HASH"), ("lsiSk", "RANGE"))],
+         "GlobalSecondaryIndexes": [_GSI1]},
+        "gsi1",
+        [("gsi1", "DELETING")],
+        _defined(("lsiSk", "N"), ("pk", "S"), ("sk", "S")),
+    ),
+    "one-of-two-gsis": (
+        {"AttributeDefinitions": _defined(("onlyB", "S"), ("pk", "S"), ("shared", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [
+             _index("gsiA", ("pk", "HASH"), ("shared", "RANGE")),
+             _index("gsiB", ("onlyB", "HASH"), ("shared", "RANGE"),
+                  projection={"ProjectionType": "INCLUDE", "NonKeyAttributes": ["extra"]}),
+         ]},
+        "gsiB",
+        [("gsiA", "ACTIVE"), ("gsiB", "DELETING")],
+        _defined(("pk", "S"), ("shared", "S"), ("sk", "S")),
+    ),
+    "the-middle-of-three-gsis": (
+        {"AttributeDefinitions": _defined(
+            ("aSk", "S"), ("bSk", "S"), ("cSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [
+             _index("gsiA", ("pk", "HASH"), ("aSk", "RANGE")),
+             _index("gsiB", ("pk", "HASH"), ("bSk", "RANGE"), projection={"ProjectionType": "ALL"}),
+             _index("gsiC", ("pk", "HASH"), ("cSk", "RANGE")),
+         ]},
+        "gsiB",
+        [("gsiA", "ACTIVE"), ("gsiB", "DELETING"), ("gsiC", "ACTIVE")],
+        _defined(("aSk", "S"), ("cSk", "S"), ("pk", "S"), ("sk", "S")),
+    ),
+    "the-only-gsi-of-a-provisioned-table": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "BillingMode": "PROVISIONED", "ProvisionedThroughput": _ONE_AND_ONE,
+         "GlobalSecondaryIndexes": [dict(_GSI1, ProvisionedThroughput=_ONE_AND_ONE)]},
+        "gsi1",
+        [("gsi1", "DELETING")],
+        _defined(("pk", "S"), ("sk", "S")),
+    ),
+}
+# The members that the entry of a deleted GSI keeps from the index, beside
+# IndexStatus DELETING and a ProvisionedThroughput of the index's two units
+# with NumberOfDecreasesToday 0: no KeySchema, Projection or WarmThroughput.
+# Measured with the rows above.
+GSI_DELETING_MEMBERS = ("IndexArn", "IndexName", "IndexSizeBytes", "ItemCount")
+
+_ZERO_UNITS = {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}
+# Each row: the members of a table keyed on pk and sk (on demand unless the
+# row sets PROVISIONED), and the ProvisionedThroughput of each of its GSIs, by
+# name, in the CreateTable answer and in DescribeTable. Measured in us-east-1
+# on 18 Dec 2026, each shape twice: 0 and 0 on each GSI of an on-demand table,
+# also beside an OnDemandThroughput, and the request's units on a
+# provisioned one.
+GSI_THROUGHPUT_ROWS = {
+    "one-keys-only-gsi": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [_GSI1]},
+        {"gsi1": _ZERO_UNITS},
+    ),
+    "all-and-include-gsis": (
+        {"AttributeDefinitions": _defined(("g", "S"), ("h", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [
+             _index("gsiAll", ("g", "HASH"), projection={"ProjectionType": "ALL"}),
+             _index("gsiInclude", ("h", "HASH"), ("sk", "RANGE"),
+                    projection={"ProjectionType": "INCLUDE", "NonKeyAttributes": ["extra"]}),
+         ]},
+        {"gsiAll": _ZERO_UNITS, "gsiInclude": _ZERO_UNITS},
+    ),
+    "a-gsi-with-on-demand-throughput": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "GlobalSecondaryIndexes": [dict(
+             _GSI1, OnDemandThroughput={"MaxReadRequestUnits": 5, "MaxWriteRequestUnits": 6})]},
+        {"gsi1": _ZERO_UNITS},
+    ),
+    "a-gsi-of-a-provisioned-table": (
+        {"AttributeDefinitions": _defined(("gsiSk", "S"), ("pk", "S"), ("sk", "S")),
+         "KeySchema": _keys(("pk", "HASH"), ("sk", "RANGE")),
+         "BillingMode": "PROVISIONED", "ProvisionedThroughput": _ONE_AND_ONE,
+         "GlobalSecondaryIndexes": [dict(
+             _GSI1, ProvisionedThroughput={"ReadCapacityUnits": 2, "WriteCapacityUnits": 1})]},
+        {"gsi1": {**_ZERO_UNITS, "ReadCapacityUnits": 2, "WriteCapacityUnits": 1}},
+    ),
+}
+
+
+class TestCreateTableGsiThroughput:
+    """The ProvisionedThroughput of each GSI of a new table."""
+
+    @pytest.mark.parametrize("row", sorted(GSI_THROUGHPUT_ROWS))
+    def test_each_gsi_lists_its_throughput(
+        self, row, create_and_cleanup_table, dynamodb_client, unique_table_name
+    ):
+        """The CreateTable answer and DescribeTable list ProvisionedThroughput
+        on each GSI, by name: the service may list the GSIs of DescribeTable in
+        another order than the request."""
+        members, expected = GSI_THROUGHPUT_ROWS[row]
+        created = create_and_cleanup_table(unique_table_name, **members)["TableDescription"]
+        described = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+        for answer, desc in (("CreateTable", created), ("DescribeTable", described)):
+            listed = {g["IndexName"]: g.get("ProvisionedThroughput") for g in desc["GlobalSecondaryIndexes"]}
+            assert listed == expected, answer
+
+
 class TestUpdateTableGsiDeletion:
-    """UpdateTable GSI deletion error handling."""
+    """UpdateTable GSI deletion: the answer, and the refusal of a missing index."""
 
     def test_delete_nonexistent_gsi_returns_resource_not_found(
         self, dynamodb_client, create_and_cleanup_table
@@ -672,27 +964,41 @@ class TestUpdateTableGsiDeletion:
         assert err["Code"] == "ResourceNotFoundException"
         assert "Requested resource not found" in err["Message"]
 
-
-class TestContainsDuplicateOperand:
-    """contains() with duplicate operand error message."""
-
-    def test_contains_duplicate_path_error_message(
-        self, dynamodb_client, create_and_cleanup_table
+    @pytest.mark.parametrize("row", sorted(GSI_DELETE_ROWS))
+    def test_the_answer_lists_the_deleted_gsi_deleting(
+        self, row, create_and_cleanup_table, dynamodb_client, unique_table_name
     ):
-        """contains(#a, #a) with same path reports correct error with resolved name."""
-        resp = create_and_cleanup_table()
-        name = resp["TableDescription"]["TableName"]
-        dynamodb_client.put_item(
-            TableName=name, Item={"pk": {"S": "k1"}, "val": {"S": "hello"}}
-        )
-        with pytest.raises(ClientError) as exc:
-            dynamodb_client.put_item(
-                TableName=name,
-                Item={"pk": {"S": "k2"}},
-                ConditionExpression="contains(#a, #a)",
-                ExpressionAttributeNames={"#a": "val"},
-            )
-        err = exc.value.response["Error"]
-        assert err["Code"] == "ValidationException"
-        assert "first operand must be distinct" in err["Message"]
-        assert "[val]" in err["Message"]
+        """The UpdateTable answer lists the deleted GSI at DELETING in its
+        place, with the members of GSI_DELETING_MEMBERS and the index's two
+        units in ProvisionedThroughput, and the definitions without those
+        only it used. The service also answers TableStatus
+        UPDATING (#1081) and lists the index DELETING in DescribeTable for a
+        few seconds, which no store reproduces; the table is checked once the
+        index is gone."""
+        members, index, statuses, definitions = GSI_DELETE_ROWS[row]
+        create_and_cleanup_table(unique_table_name, **members)
+        status, before = client_post(dynamodb_client, "DescribeTable", {"TableName": unique_table_name})
+        assert status == 200, before
+        status, answer = client_post(dynamodb_client, "UpdateTable", {
+            "TableName": unique_table_name,
+            "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": index}}],
+        })
+        assert status == 200, answer
+        desc, listed = answer["TableDescription"], before["Table"]["GlobalSecondaryIndexes"]
+        gsis = desc["GlobalSecondaryIndexes"]
+        assert [(g["IndexName"], g["IndexStatus"]) for g in gsis] == statuses
+        old = next(g for g in listed if g["IndexName"] == index)
+        units = {u: old["ProvisionedThroughput"][u] for u in ("ReadCapacityUnits", "WriteCapacityUnits")}
+        assert gsis[[n for n, _ in statuses].index(index)] == {
+            **{m: old[m] for m in GSI_DELETING_MEMBERS}, "IndexStatus": "DELETING",
+            "ProvisionedThroughput": {**units, "NumberOfDecreasesToday": 0}}
+        assert [g for g in gsis if g["IndexName"] != index] == [
+            g for g in listed if g["IndexName"] != index]
+        assert desc["AttributeDefinitions"] == definitions
+        assert desc.get("LocalSecondaryIndexes") == before["Table"].get("LocalSecondaryIndexes")
+        wait_for_active(dynamodb_client, unique_table_name)
+        after = dynamodb_client.describe_table(TableName=unique_table_name)["Table"]
+        kept = [n for n, _ in statuses if n != index]
+        assert [g["IndexName"] for g in after.get("GlobalSecondaryIndexes", [])] == kept
+        assert ("GlobalSecondaryIndexes" in after) == bool(kept)
+        assert after["AttributeDefinitions"] == definitions

@@ -11,16 +11,19 @@ mod backup_id;
 mod catalog_version;
 mod control_chars;
 mod key;
+#[cfg(test)]
+mod key_merge_tests;
 mod prefix;
 mod scan_segment;
 mod shard_stream;
+mod table_class;
 mod throughput;
 mod warm_throughput;
 
 pub use arn::{
     ARN_PARTITION, SHARD_DOES_NOT_EXIST, STREAM_DOES_NOT_EXIST, format_stream_label, index_arn,
     new_stream_label, parse_stream_arn, shard_does_not_exist, stream_arn, stream_does_not_exist,
-    stream_not_found, table_arn,
+    stream_label_creation_date_time, stream_not_found, table_arn,
 };
 pub use backup_id::{
     BackupArnError, BackupArnParts, MAX_BACKUP_ARN_LEN, backup_arn, backup_creation_date_time,
@@ -41,6 +44,7 @@ pub use key::{
 pub use prefix::string_prefix_upper_bound;
 pub use scan_segment::scan_segment;
 pub use shard_stream::shard_in_stream;
+pub use table_class::{class_change_in_window, table_class_updates};
 pub use throughput::{TableThroughputRecord, table_throughput_description};
 pub use warm_throughput::{
     parse_warm_throughput_record, warm_throughput_record_for_create,
@@ -134,6 +138,19 @@ pub fn capacity_change_in_window(table_name: &str) -> StorageError {
         "Attempt to change a resource which is still in use: Table IOPS are currently \
          being updated. Table: {table_name}"
     ))
+}
+
+/// The refusal of a DeleteTable on a table with an index build in flight: a
+/// global secondary index that is `CREATING`, or a vector index that an
+/// UpdateTable is still building. The service answers both with this text
+/// (measured in us-east-1 on 2026-12-12, twice for each kind of index).
+#[must_use]
+pub fn delete_table_index_build_in_flight() -> StorageError {
+    StorageError::IndexesInUse(
+        "Attempt to change a resource which is still in use: Cannot delete table while \
+         indexes are being created, updated, or deleted."
+            .to_owned(),
+    )
 }
 
 /// The UpdateTable response's status: `UPDATING` only when the request opened

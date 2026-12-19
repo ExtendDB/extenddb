@@ -50,8 +50,8 @@ pub use runtime::{
 pub use store_identity::{STORE_IDENTITY_KEY, StoreIdentityFile, StoreProblem};
 
 use crate::backup_requests::{
-    canonical_backup_arn, check_backup_arn, create_backup_table_name, required_str,
-    storage_err_to_dynamo,
+    canonical_backup_arn, check_backup_arn, create_backup_table_name, pitr, required_str,
+    storage_err_to_dynamo, table_name_bounds,
 };
 use crate::{OperationContext, serialize_output};
 
@@ -67,12 +67,13 @@ use crate::{OperationContext, serialize_output};
 /// therefore tell "my backup does not exist" (`BackupNotFoundException`, from
 /// the backend) from "that ARN belongs to another account".
 ///
-/// The service trims a trailing newline and resolves an ARN naming another
-/// region of the caller's account (measured on DynamoDB). The backends look
-/// up the exact string they stored, which carries the `server.region` in
-/// force when the backup was created, so the engine tries the ARN rebuilt in
-/// this deployment's region first and, when that is not found and the caller
-/// wrote a different ARN, the ARN as written (trimmed); see
+/// The service ignores one trailing line terminator and resolves an ARN
+/// naming another region of the caller's account (measured on DynamoDB). The
+/// backends look up the exact string they stored, which carries the
+/// `server.region` in force when the backup was created, so the engine tries
+/// the ARN rebuilt in this deployment's region first and, when that is not
+/// found and the caller wrote a different ARN, the ARN as written (the
+/// terminator stripped); see
 /// [`resolve_backup`]. A backup created under an earlier `server.region`
 /// therefore stays reachable by the ARN `ListBackups` reports for it.
 ///
@@ -105,9 +106,10 @@ fn backup_arn_field(
 /// The spellings of one `BackupArn` the engine looks a backup up under:
 /// the ARN this deployment issues for the backup the caller named
 /// ([`canonical_backup_arn`]) and, when it differs, the ARN as the caller
-/// wrote it, trimmed. The strings are what the legacy reader is addressed
-/// by, built as main built them; each is also parsed once, here, into the
-/// [`BackupArn`] the catalog index is addressed by. `BackupArn` applies two
+/// wrote it, one trailing line terminator stripped. The strings are what the
+/// legacy reader is addressed by, built as main built them; each is also
+/// parsed once, here, into the [`BackupArn`] the catalog index is addressed
+/// by. `BackupArn` applies two
 /// store-prefix rules `check_backup_arn` does not (a table name over 255
 /// bytes, or made only of dots), which a legacy backup can break: main's
 /// CreateTable and CreateBackup accept `...`, and an operator can raise
@@ -177,6 +179,17 @@ fn backup_not_found(arn: &str) -> DynamoDbError {
         "{}: {arn}",
         extenddb_storage::backup_catalog::BACKUP_NOT_FOUND
     ))
+}
+
+/// A `BackupNotFoundException` of `DescribeBackup`, `DeleteBackup` or
+/// `RestoreTableFromBackup` names the `BackupArn` as the request wrote it,
+/// its trailing line terminator included, where the lookup used the stripped
+/// spelling (measured on DynamoDB on 2026-11-21).
+fn named_as_requested(e: DynamoDbError, requested: Option<&str>) -> DynamoDbError {
+    match (e, requested) {
+        (DynamoDbError::BackupNotFoundException(_), Some(arn)) => backup_not_found(arn),
+        (e, _) => e,
+    }
 }
 
 /// The error for a CREATING row, or one whose backup a CREATING restore
@@ -521,7 +534,9 @@ pub(crate) async fn handle_describe_backup(
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     let backup_arn = backup_arn_field(&body, &ctx.account_id, &ctx.region)?;
-    let desc = describe_backup(&*ctx.storage, &ctx.account_id, &ctx.region, &backup_arn).await?;
+    let desc = describe_backup(&*ctx.storage, &ctx.account_id, &ctx.region, &backup_arn)
+        .await
+        .map_err(|e| named_as_requested(e, body["BackupArn"].as_str()))?;
     serialize_output(&json!({ "BackupDescription": desc }))
 }
 
@@ -714,7 +729,8 @@ pub(crate) async fn handle_delete_backup(
         &ctx.region,
         &backup_arn,
     )
-    .await?;
+    .await
+    .map_err(|e| named_as_requested(e, body["BackupArn"].as_str()))?;
     serialize_output(&json!({ "BackupDescription": desc }))
 }
 
@@ -879,7 +895,10 @@ async fn delete_catalog_backup<S: BackupCatalog + ?Sized>(
             return Err(refusal);
         }
         if let StoreProblem::Catalog(e) = &problem {
-            tracing::error!("DeleteBackup {arn_text}: the catalog id could not be read: {e}");
+            log_storage_fault!(
+                e,
+                "DeleteBackup {arn_text}: the catalog id could not be read"
+            );
             return Err(DynamoDbError::InternalServerError(
                 "Internal server error".to_owned(),
             ));
@@ -1112,12 +1131,55 @@ fn parse_restore_table_overrides(body: &Value) -> Result<RestoreTableOverrides, 
     })
 }
 
+/// The `SerializationException` for a top-level override member whose JSON
+/// kind is not the model's. An index override's kind is a list whose entries
+/// are objects; a null entry is left to the later checks. An index override
+/// of another kind gets the text that names it, whatever its entries hold,
+/// and another member gets the text of the overrides' parse. The parse reads
+/// two members of another kind with no error (#1106): a
+/// `ProvisionedThroughputOverride` list of two integers, and a
+/// `BillingModeOverride` object whose one key is `PROVISIONED` or
+/// `PAY_PER_REQUEST` and whose value is null. Reads no storage.
+pub fn check_restore_override_kinds(body: &Value) -> Result<(), DynamoDbError> {
+    let wrong_kinds: serde_json::Map<String, Value> = body
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(member, value)| match member.as_str() {
+            "BillingModeOverride" => !value.is_string(),
+            "GlobalSecondaryIndexOverride"
+            | "LocalSecondaryIndexOverride"
+            | "VectorIndexOverride" => !value
+                .as_array()
+                .is_some_and(|l| l.iter().all(|e| e.is_object() || e.is_null())),
+            "ProvisionedThroughputOverride"
+            | "OnDemandThroughputOverride"
+            | "SSESpecificationOverride" => !value.is_object(),
+            _ => false,
+        })
+        .map(|(member, value)| (member.clone(), value.clone()))
+        .collect();
+    let wrong_kinds = Value::Object(wrong_kinds);
+    for member in [
+        "GlobalSecondaryIndexOverride",
+        "LocalSecondaryIndexOverride",
+        "VectorIndexOverride",
+    ] {
+        if wrong_kinds.get(member).is_some_and(|v| !v.is_null()) {
+            return Err(crate::serialization_exception(member.to_owned()));
+        }
+    }
+    parse_restore_table_overrides(&wrong_kinds)?;
+    overrides::IndexOverrides::parse(&wrong_kinds).map(drop)
+}
+
 /// Handle `RestoreTableFromBackup`.
 pub(crate) async fn handle_restore_table_from_backup(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     let auth_cache = ctx.auth_cache.clone();
+    let requested = body["BackupArn"].as_str().map(str::to_owned);
     restore_table_from_backup_detached(
         Arc::clone(&ctx.storage),
         Arc::clone(&ctx.backup),
@@ -1144,6 +1206,7 @@ pub(crate) async fn handle_restore_table_from_backup(
         },
     )
     .await
+    .map_err(|e| named_as_requested(e, requested.as_deref()))
 }
 
 /// Run one restore, and then `after` with the target name, in a task of its
@@ -1151,7 +1214,7 @@ pub(crate) async fn handle_restore_table_from_backup(
 /// drops only the wait, so the restore is not cancelled part-way. Without
 /// this, a disconnect while the backup was being read (step 4 below) dropped
 /// the request before the backend registered the restore, and no restore ran.
-async fn restore_table_from_backup_detached<S, F, Fut>(
+pub(crate) async fn restore_table_from_backup_detached<S, F, Fut>(
     storage: Arc<S>,
     runtime: Arc<BackupRuntime>,
     account_id: Arc<str>,
@@ -1173,13 +1236,21 @@ where
     F: FnOnce(Arc<str>, String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
-    tokio::spawn(async move {
-        let (target_table_name, response) =
-            restore_table_from_backup(&storage, &runtime, &account_id, &region, &limits, &body)
-                .await?;
-        after(account_id, target_table_name).await;
-        Ok(response)
-    })
+    // The restore runs in a task of its own so a client disconnect does not
+    // cancel it part-way. A spawned task does not inherit the request scope,
+    // so it is carried across by hand: the task's fault lines then name the
+    // request id the client received.
+    let scope = extenddb_storage::request_scope::current();
+    tokio::spawn(extenddb_storage::request_scope::with_scope_opt(
+        scope,
+        async move {
+            let (target_table_name, response) =
+                restore_table_from_backup(&storage, &runtime, &account_id, &region, &limits, &body)
+                    .await?;
+            after(account_id, target_table_name).await;
+            Ok(response)
+        },
+    ))
     .await
     .map_err(|e| {
         tracing::error!("RestoreTableFromBackup task failed: {e}");
@@ -1262,11 +1333,16 @@ where
     // first (measured on DynamoDB with two invalid inputs).
     let backup_arn = backup_arn_field(body, account_id, region)?;
 
-    // 3. The names' syntax, before the backup is read: the target name, then
-    // each index override's name. DynamoDB answers a bad override name only
-    // after the ARN's account and the target name (measured on 20 Nov 2026).
-    let target_table_name = required_str(body, "TargetTableName", "targetTableName")?;
-    extenddb_core::validation::validate_table_name(target_table_name, limits)?;
+    // 3. The names' syntax, before the backup is read: the target name with
+    // the restore's checks, not CreateTable's, then each index override's
+    // name. DynamoDB answers a bad override name only after the ARN's
+    // account and the target name (measured on 20 Nov 2026).
+    let target_table_name = pitr::table_name_member(body, "TargetTableName")?;
+    pitr::check_restore_table_name(
+        target_table_name,
+        "targetTableName",
+        table_name_bounds(limits),
+    )?;
     index_overrides.check_index_names()?;
 
     // 4. The catalog index first: a row of the healthy configured store is
@@ -1330,9 +1406,10 @@ where
 
     // 8. A stored definition the service would refuse at CreateTable is
     // refused here too (the service re-validates on restore): a backup row
-    // is data, and data can be wrong. Only CreateTable's rules apply, so a
-    // table CreateTable or UpdateTable accepted restores.
-    extenddb_core::validation::validate_create_table(&input, limits)?;
+    // is data, and data can be wrong. CreateTable's rules apply, less the
+    // rules `validate_recorded_table` names, which earlier releases did not
+    // apply, so a table CreateTable or UpdateTable accepted restores.
+    extenddb_core::validation::validate_recorded_table(&input, limits)?;
     let on_demand = input.billing_mode == Some(BillingMode::PayPerRequest);
 
     // 9. The maintenance claim, then the permit last: every refusal above
@@ -1520,7 +1597,8 @@ async fn check_restore_target_name<S: TableEngine + ?Sized>(
 /// The service returns the target CREATING with `RestoreSummary`
 /// { `SourceBackupArn`, `SourceTableArn`, `RestoreDateTime` = the backup's
 /// creation time, `RestoreInProgress: true` }, omits `IndexStatus` on each
-/// GSI, and omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`,
+/// GSI and each vector index (the vector index measured on 2026-12-12), and
+/// omits `LastUpdateToPayPerRequestDateTime`, `DeletionProtectionEnabled`,
 /// and the table's `ProvisionedThroughput.NumberOfDecreasesToday` (all measured on
 /// DynamoDB; `SourceBackupArn` and `RestoreInProgress` also by the
 /// ground-truth runs of 2026-08-24).
@@ -1575,14 +1653,11 @@ fn restore_response(
             pt.remove("NumberOfDecreasesToday");
         }
     }
-    if let Some(indexes) = out
-        .pointer_mut("/TableDescription/GlobalSecondaryIndexes")
-        .and_then(Value::as_array_mut)
-    {
-        for index in indexes.iter_mut().filter_map(Value::as_object_mut) {
-            index.remove("IndexStatus");
-        }
-    }
+    crate::describe_table::remove_index_status(
+        &mut out,
+        "/TableDescription/GlobalSecondaryIndexes",
+    );
+    crate::describe_table::remove_index_status(&mut out, "/TableDescription/VectorIndexes");
     Ok(out)
 }
 
@@ -1614,8 +1689,10 @@ mod overrides;
 pub mod reconciler;
 mod restore;
 mod runtime;
+#[cfg(test)]
+mod service_error_tests;
 pub mod store_identity;
 pub mod store_maintenance;
 pub mod sync;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

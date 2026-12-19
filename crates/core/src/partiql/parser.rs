@@ -7,9 +7,10 @@
 //! `ValidationException` strings verbatim, as measured; a parse failure
 //! carries the full message the engine will surface.
 
-use super::ast::Statement;
+use super::ast::{Operand, Statement};
 use super::lexer::{Token, TokenKind, WordClass, lex, word_class};
 use super::{PARSE_ERROR_PREFIX, parse_error};
+use crate::types::AttributeValue;
 
 mod condition;
 mod forms;
@@ -21,7 +22,9 @@ mod statements;
 mod terms;
 mod walk;
 
-pub use limits::{MAX_STATEMENT_LENGTH, statement_length_refusal};
+pub use limits::{
+    MAX_OPERATORS, MAX_STATEMENT_LENGTH, statement_length_refusal, too_many_operators,
+};
 use limits::{Nest, Nesting};
 use operands::Brackets;
 use walk::Findings;
@@ -125,28 +128,45 @@ pub fn parse(input: &str) -> PResult<Statement> {
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, None, false, inline))
 }
 
-/// [`parse`] for a request that gives `parameters` values for the statement's
-/// `?` placeholders. A statement past the operator limit with more
+/// [`parse`] for a request that gives `parameters` as the values of the
+/// statement's `?` placeholders. A statement past the operator limit with more
 /// placeholders than that is refused for the parameter count rather than the
-/// operator count (measured 2026-11-02).
+/// operator count (measured 2026-11-02). It parses each member of an
+/// `ExecuteTransaction` request, so a call in the WHERE condition with a fault
+/// of its own is the statement's refusal (see `Parser::call_fault`).
 ///
 /// # Errors
 ///
 /// As [`parse`].
-pub fn parse_for_request(input: &str, parameters: usize) -> PResult<Statement> {
+pub fn parse_for_request(input: &str, parameters: &[AttributeValue]) -> PResult<Statement> {
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), false, inline))
 }
 
 /// [`parse_for_request`] for an ExecuteStatement request and for each
 /// statement of a BatchExecuteStatement request. Both refuse an
 /// `EXISTS(SELECT ...)` statement with no syntax error ahead of its other
-/// refusals. [`walk`] gives the order and its measurements.
+/// refusals, and both leave a call with a fault of its own to the checks of
+/// the condition. [`walk`] gives the order and its measurements.
 ///
 /// # Errors
 ///
 /// As [`parse`].
-pub fn parse_for_execute_statement(input: &str, parameters: usize) -> PResult<Statement> {
+pub fn parse_for_execute_statement(
+    input: &str,
+    parameters: &[AttributeValue],
+) -> PResult<Statement> {
     limits::parse_on_a_fitting_stack(|inline| parse_attempt(input, Some(parameters), true, inline))
+}
+
+/// The number sets the statement `input` writes, in the order written, each
+/// with its members' texts in the order written and whether the set is inside
+/// the WHERE condition. A statement that does not parse has none.
+pub(crate) fn written_number_sets(input: &str) -> Vec<(bool, Vec<String>)> {
+    let sets = std::sync::Mutex::new(Vec::new());
+    let _ = limits::parse_on_a_fitting_stack(|inline| {
+        parse_attempt_into(input, None, false, inline, &sets)
+    });
+    sets.into_inner().unwrap_or_default()
 }
 
 /// [`parse`] with the full caps on the calling thread, for the tests that
@@ -162,20 +182,52 @@ pub(crate) fn parse_with_full_caps(input: &str) -> PResult<Statement> {
 /// ran out (see [`limits`]).
 fn parse_attempt(
     input: &str,
-    parameters: Option<usize>,
+    parameters: Option<&[AttributeValue]>,
     refuse_exists: bool,
     inline: bool,
+) -> Option<PResult<Statement>> {
+    parse_attempt_into(
+        input,
+        parameters,
+        refuse_exists,
+        inline,
+        &Default::default(),
+    )
+}
+
+/// [`parse_attempt`] that also leaves the number sets the statement wrote in
+/// `sets` (see [`written_number_sets`]).
+fn parse_attempt_into(
+    input: &str,
+    parameters: Option<&[AttributeValue]>,
+    refuse_exists: bool,
+    inline: bool,
+    sets: &std::sync::Mutex<Vec<(bool, Vec<String>)>>,
 ) -> Option<PResult<Statement>> {
     // A lexing failure carries nothing after the prefix (see the lexer).
     let Ok(tokens) = lex(input) else {
         return Some(Err(ParseError::well_formed("")));
     };
     let mut p = Parser {
+        lists: predicates::lists(&tokens),
+        signed_number_ends: operands::signed_number_ends(&tokens),
         tokens,
         pos: 0,
         next_param: 0,
-        parameters,
+        parameters: parameters.map(<[AttributeValue]>::len),
+        parameter_values: parameters
+            .map(<[AttributeValue]>::to_vec)
+            .unwrap_or_default(),
+        parameter_not_numbers: parameters
+            .map(|values| {
+                (0..values.len())
+                    .map(|i| Operand::Parameter(i).not_a_number(values).is_some())
+                    .collect()
+            })
+            .unwrap_or_default(),
         refuse_exists: false,
+        // `parse_for_request` alone parses for a request and lets EXISTS by.
+        refuse_call_faults: parameters.is_some() && !refuse_exists,
         found: Findings::default(),
         select_list_call: None,
         table: None,
@@ -186,9 +238,13 @@ fn parse_attempt(
         bare_left: false,
         nesting: Nesting::new(inline),
         operators: 0,
+        value_operators: 0,
+        value_start: 0,
+        open_operators: 0,
         operator_refusals: 0,
         brackets: Brackets::Refused,
         bracket_groups: None,
+        number_sets: Vec::new(),
     };
     p.refuse_exists = refuse_exists && p.at_exists_statement();
 
@@ -202,6 +258,9 @@ fn parse_attempt(
     if p.nesting.out_of_budget {
         return None;
     }
+    *sets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut p.number_sets);
     // The service reads the whole statement before it checks what the
     // statement names, so a syntax error anywhere wins over an alias, an
     // empty table name or a refused FROM path, and those win over the checks
@@ -216,14 +275,29 @@ fn parse_attempt(
 #[allow(clippy::struct_excessive_bools)]
 struct Parser {
     tokens: Vec<Token>,
+    /// For each token, whether it opens a group that holds a comma of its own
+    /// (see [`predicates::lists`]).
+    lists: Vec<bool>,
+    /// For each token, where a signed number that starts there ends (see
+    /// [`operands::signed_number_ends`]).
+    signed_number_ends: Vec<Option<usize>>,
     pos: usize,
     next_param: usize,
     /// How many parameters the request gives, when the statement is parsed
     /// for a request.
     parameters: Option<usize>,
+    /// The values of the parameters the request gives, by position.
+    parameter_values: Vec<AttributeValue>,
+    /// For each parameter the request gives, whether `+` and `-` refuse it
+    /// for its type (see [`Operand::not_a_number`]).
+    parameter_not_numbers: Vec<bool>,
     /// Whether the statement is an `EXISTS(SELECT ...)` that the request
     /// refuses (ExecuteStatement and BatchExecuteStatement).
     refuse_exists: bool,
+    /// Whether a call with a fault of its own in the WHERE condition is the
+    /// statement's refusal (see `Parser::call_fault`): for a member of an
+    /// `ExecuteTransaction` request, which [`parse_for_request`] parses.
+    refuse_call_faults: bool,
     /// The refusals found in a statement that is still being read (an alias,
     /// a refused `FROM` path). They are reported only once the statement
     /// parses; see [`walk`].
@@ -251,6 +325,16 @@ struct Parser {
     nesting: Nesting,
     /// The operators of the WHERE condition read so far.
     operators: usize,
+    /// The operators of the SET values read so far (see
+    /// [`Parser::count_value_operator`]).
+    value_operators: usize,
+    /// The operators of the SET values before the one being read (see
+    /// [`Parser::note_arithmetic`]).
+    value_start: usize,
+    /// The calls whose arguments are being read, and the `+` and `-` whose
+    /// right operand is being read (see [`Parser::defer_sign`] and
+    /// [`Parser::note_arithmetic`]).
+    open_operators: usize,
     /// The operators of the WHERE condition refused so far (see
     /// [`Parser::refuse_condition_operator`]).
     operator_refusals: usize,
@@ -262,6 +346,9 @@ struct Parser {
     /// what encloses the condition being read (see
     /// [`Parser::negated_predicate`]).
     bracket_groups: Option<usize>,
+    /// The number sets read so far: whether each is in the WHERE condition and
+    /// its members' texts in the order written.
+    number_sets: Vec<(bool, Vec<String>)>,
 }
 
 impl Parser {
@@ -318,18 +405,24 @@ impl Parser {
         self.eat_final_semicolon();
         match &self.peek().kind {
             TokenKind::Eof => Ok(stmt),
-            // A trailing unsupported clause keyword (e.g. LIMIT, which is a
-            // request parameter rather than grammar) is refused by name, in
-            // its place among the refusals of a statement that parses (see
-            // [`walk`]). The position is the token after it (measured
-            // 2026-11-02: `LIMIT 2` names the `2`, length 1). LIMIT at the
-            // end of the statement is not measured and names itself.
-            TokenKind::Ident(s) if s.eq_ignore_ascii_case("LIMIT") => {
-                let t = self
-                    .tokens
-                    .get(self.pos + 1)
-                    .filter(|t| !matches!(t.kind, TokenKind::Eof))
-                    .unwrap_or_else(|| self.peek());
+            // A LIMIT after a SELECT (a request parameter rather than
+            // grammar) is refused by name, in its place among the refusals of
+            // a statement that parses (see [`walk`]). The position is the
+            // token after it (measured 2026-11-02: `LIMIT 2` names the `2`,
+            // length 1). With nothing after it, the LIMIT wants a term, and
+            // after any other statement it is a token left over (measured
+            // 2026-11-23: `SELECT ... LIMIT` is "Unexpected term", and
+            // `UPDATE ... LIMIT 1`, `DELETE ... LIMIT 1`, `INSERT ... LIMIT 1`
+            // and `EXISTS(...) LIMIT 1` are "Unexpected token after
+            // expression").
+            TokenKind::Ident(s)
+                if s.eq_ignore_ascii_case("LIMIT") && matches!(stmt, Statement::Select(_)) =>
+            {
+                self.bump();
+                if matches!(self.peek().kind, TokenKind::Eof) {
+                    return Err(self.term_error());
+                }
+                let t = self.peek();
                 let refusal = format!("Unsupported clause: LIMIT at {}:{}:1", t.line, t.column);
                 self.refuse_clause(refusal);
                 Ok(stmt)
@@ -438,19 +531,52 @@ impl Parser {
         Ok(())
     }
 
+    /// `AT @x` and `BY @x` are "Expected identifier for AT-alias" and "...
+    /// BY-alias" (a SELECT, an UPDATE and a DELETE answer alike).
+    /// The lexer reads `@x` as the name `x` with the span of both, so a name
+    /// whose span is longer than its text had an `@` before it. Once `@` is a
+    /// token of its own (#1386) `name_follows` refuses it and this finds
+    /// nothing.
+    fn refuse_at_sign_alias(&self) -> PResult<()> {
+        let mut at = self.pos;
+        for word in ["AT", "BY"] {
+            let is_word = matches!(self.tokens.get(at).map(|t| &t.kind), Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case(word));
+            if !is_word {
+                continue;
+            }
+            let Some(name) = self.tokens.get(at + 1) else {
+                break;
+            };
+            if matches!(&name.kind, TokenKind::Ident(w) if w.chars().count() != name.length) {
+                return Err(ParseError::well_formed(&format!(
+                    "Expected identifier for {word}-alias"
+                )));
+            }
+            at += 2;
+        }
+        Ok(())
+    }
+
     /// The aliases a FROM source may carry: `AS` or a bare name, then `AT`
     /// and `BY` names, each refused like the first (measured 2026-11-02 with
-    /// `AT x` and `BY x` after the table). An alias on the table comes ahead
-    /// of the table name rule (measured 2026-11-02 with and without `AS`).
+    /// `AT x` and `BY x` after the table). `AT` and `BY` need a name after
+    /// them, a quoted one included; anything else, the end of the statement
+    /// included, is a syntax error that names the keyword in upper case
+    /// (measured 2026-11-23: `AT 1`, `at 1`, `AT @x` and `AT` at the end are
+    /// "Expected identifier for AT-alias", `BY 1` and `BY` at the end "...
+    /// BY-alias", and `AT "x"` is an alias).
+    /// An alias on the table comes ahead of the table name rule (measured
+    /// 2026-11-02 with and without `AS`).
     fn source_aliases(&mut self) -> PResult<()> {
         self.optional_alias()?;
+        self.refuse_at_sign_alias()?;
         for word in ["AT", "BY"] {
-            if self.is_keyword(word)
-                && matches!(
-                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                    Some(TokenKind::Ident(s)) if word_class(s) == WordClass::Name
-                )
-            {
+            if self.is_keyword(word) {
+                if !self.name_follows() {
+                    return Err(ParseError::well_formed(&format!(
+                        "Expected identifier for {word}-alias"
+                    )));
+                }
                 self.bump();
                 self.bump();
                 self.defer(ALIASING);

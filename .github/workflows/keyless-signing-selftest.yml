@@ -16,8 +16,8 @@
 #
 # The selftest-called job runs the same signing action in a workflow that
 # this one calls (keyless-signing-selftest-called.yml), the way
-# release-publish.yml (#1469) will call the release workflows, and checks the
-# identity a called workflow's certificate carries.
+# release-publish.yml calls the release workflows, and checks the identity a
+# called workflow's certificate carries.
 
 name: keyless signing selftest
 
@@ -27,6 +27,7 @@ on:
     paths:
       - '.github/actions/sign-image/**'
       - '.github/actions/promote-registry/**'
+      - '.github/actions/install-cosign/**'
       - '.github/workflows/keyless-signing-selftest.yml'
       - '.github/workflows/keyless-signing-selftest-called.yml'
 

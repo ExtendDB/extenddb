@@ -52,7 +52,13 @@ impl PostgresCatalogStore {
         // A user deleted before deletes removed these could have left its
         // inline policies and boundary under this name.
         delete_principal_attachments(&mut tx, account_id, "user", user_name).await?;
-        delete_login_history(&mut tx, account_id, user_name).await?;
+        delete_login_history(
+            &mut tx,
+            extenddb_storage::CatalogStore::secret_keys(self),
+            account_id,
+            user_name,
+        )
+        .await?;
 
         // Seed default self-service policy.
         let self_service_policy = serde_json::json!({
@@ -114,7 +120,13 @@ impl PostgresCatalogStore {
             }
         }
         delete_principal_attachments(&mut tx, account_id, "user", user_name).await?;
-        delete_login_history(&mut tx, account_id, user_name).await?;
+        delete_login_history(
+            &mut tx,
+            extenddb_storage::CatalogStore::secret_keys(self),
+            account_id,
+            user_name,
+        )
+        .await?;
         tx.commit().await.map_err(|e| {
             tracing::error!("delete_user commit: {e}");
             OpError::Internal("Database error".to_owned())

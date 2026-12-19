@@ -17,10 +17,7 @@ use crate::console::html;
 use crate::management::CallerIdentity;
 
 use super::account_scope::require_account_session;
-use super::{
-    CsrfOnly, SessionData, identity_label, is_admin, op_error_message, require_csrf,
-    require_session,
-};
+use super::{CsrfOnly, SessionData, is_admin, op_error_message, require_csrf, require_session};
 
 /// GET /console/: the dashboard with quick links. An admin session also sees
 /// the deployment's account and admin counts.
@@ -54,19 +51,19 @@ fn render_dashboard(
     counts: Option<(i64, i64)>,
     version_info: &str,
 ) -> Response {
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
 
     let cards = match &session.identity {
         CallerIdentity::Admin(_) => {
             let (account_count, admin_count) = counts.unwrap_or((0, 0));
             format!(
                 r#"<div class="card">
-<h2 style="margin:0">{account_count}</h2>
+<h2 class="con-m-0">{account_count}</h2>
 <p>Accounts</p>
 <a href="/console/accounts">View all &rarr;</a>
 </div>
 <div class="card">
-<h2 style="margin:0">{admin_count}</h2>
+<h2 class="con-m-0">{admin_count}</h2>
 <p>Admin Users</p>
 </div>"#
             )
@@ -79,7 +76,7 @@ fn render_dashboard(
             let eun = html::escape(user_name);
             format!(
                 r#"<div class="card">
-<h2 style="margin:0">{eun}</h2>
+<h2 class="con-m-0">{eun}</h2>
 <p>Your user in account {eid}</p>
 <a href="/console/accounts/{eid}/users/{eun}">Access keys &rarr;</a>
 </div>"#
@@ -89,7 +86,7 @@ fn render_dashboard(
 
     let content = format!(
         r#"<h1>Dashboard</h1>
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1rem">
+<div class="con-stat-grid">
 {cards}
 </div>"#
     );
@@ -116,7 +113,7 @@ pub async fn list_accounts(State(state): State<Arc<ConsoleState>>, headers: Head
         return Redirect::to("/console").into_response();
     }
 
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let crumbs = html::breadcrumb(&[("Dashboard", Some("/console")), ("Accounts", None)]);
 
     let rows: Vec<(String, String)> = state
@@ -139,7 +136,7 @@ pub async fn list_accounts(State(state): State<Arc<ConsoleState>>, headers: Head
     table.push_str("</tbody></table>");
 
     let new_btn = if is_admin(&session.identity) {
-        r#"<a href="/console/accounts/new" class="btn btn-primary" style="margin-bottom:1rem;display:inline-block">New Account</a>"#
+        r#"<a href="/console/accounts/new" class="btn btn-primary con-btn-top">New Account</a>"#
     } else {
         ""
     };
@@ -167,7 +164,7 @@ pub async fn new_account_form(
         return Redirect::to("/console").into_response();
     }
 
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let crumbs = html::breadcrumb(&[
         ("Dashboard", Some("/console")),
         ("Accounts", Some("/console/accounts")),
@@ -182,7 +179,7 @@ pub async fn new_account_form(
 <input id="account_id" name="account_id" type="text" placeholder="123456789012 (auto-generated if empty)">
 <label for="account_name">Account Name</label>
 <input id="account_name" name="account_name" type="text" required placeholder="dev-team">
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts" class="btn">Cancel</a>
 </div>
@@ -235,7 +232,7 @@ pub async fn create_account(
 
     // Validate account ID format (must be 12-digit numeric string).
     if account_id.len() != 12 || !account_id.chars().all(|c| c.is_ascii_digit()) {
-        let nav = html::nav_bar(&identity_label(&session.identity));
+        let nav = session.nav_bar();
         let content = format!(
             "{}<h1>Create Account</h1>{}",
             html::breadcrumb(&[
@@ -262,7 +259,7 @@ pub async fn create_account(
     match result {
         Ok(()) => Redirect::to(&format!("/console/accounts/{account_id}")).into_response(),
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let msg = op_error_message(e);
             let content = format!(
                 "{}<h1>Create Account</h1>{}",
@@ -300,7 +297,7 @@ pub async fn account_detail(
         return Redirect::to("/console").into_response();
     }
 
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let eid = html::escape(&account_id);
     let crumbs = html::breadcrumb(&[
         ("Dashboard", Some("/console")),
@@ -338,7 +335,7 @@ pub async fn account_detail(
     };
 
     let mut content = format!(
-        r#"{crumbs}<h1>{} <small style="color:#666">({eid})</small></h1>
+        r#"{crumbs}<h1>{} <small class="con-dim">({eid})</small></h1>
 {admin_actions}
 <h2>Users ({count})</h2>"#,
         html::escape(&detail.account_name),
@@ -348,7 +345,7 @@ pub async fn account_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/new-user" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New User</a>"#
+            r#"<a href="/console/accounts/{eid}/new-user" class="btn btn-primary btn-sm con-btn-add">New User</a>"#
         );
     }
 
@@ -367,7 +364,7 @@ pub async fn account_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/new-group" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New Group</a>"#
+            r#"<a href="/console/accounts/{eid}/new-group" class="btn btn-primary btn-sm con-btn-add">New Group</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Group Name</th></tr></thead><tbody>");
@@ -385,7 +382,7 @@ pub async fn account_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/new-role" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">New Role</a>"#
+            r#"<a href="/console/accounts/{eid}/new-role" class="btn btn-primary btn-sm con-btn-add">New Role</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Role Name</th></tr></thead><tbody>");
@@ -434,7 +431,7 @@ pub async fn delete_account(
             Redirect::to("/console/accounts").into_response()
         }
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let msg = op_error_message(e);
             let content = format!("<h1>Delete Account</h1>{}", html::alert_error(&msg));
             Html(html::layout_csrf(
