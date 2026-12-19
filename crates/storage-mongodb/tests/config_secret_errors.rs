@@ -88,17 +88,20 @@ async fn destroy_endpoint_has_no_password() {
     assert!(endpoint.contains("127.0.0.1:1"), "{endpoint}");
 }
 
-/// A URI with no credentials, whose query holds `@` and `:`, is printed as
-/// configured, and one with credentials loses only the password.
+/// A URI with no credentials, whose query holds `:` and an `@` written as
+/// `%40`, is printed as configured, and one with credentials loses only the
+/// password. A raw `@` only after the first `?` reads as the end of a
+/// password that holds a `?`, and such a string is refused without being
+/// shown.
 #[tokio::test]
 async fn destroy_endpoint_keeps_a_query_that_holds_an_at_sign() {
     use extenddb_storage::bootstrapper::Bootstrapper;
 
     for (url, shown) in [
         (
-            "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=300&connectTimeoutMS=300&appName=x:y@z"
+            "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=300&connectTimeoutMS=300&appName=x:y%40z"
                 .to_owned(),
-            "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=300&connectTimeoutMS=300&appName=x:y@z"
+            "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=300&connectTimeoutMS=300&appName=x:y%40z"
                 .to_owned(),
         ),
         (
@@ -120,6 +123,21 @@ async fn destroy_endpoint_keeps_a_query_that_holds_an_at_sign() {
         assert_clean(&endpoint);
         assert_eq!(endpoint, shown);
     }
+    let file = ConfigFile::new(
+        "endpoint-query-raw-at",
+        &format!(
+            "{SECTION}connection_string = \"mongodb://u:27017/db?appName={SECRET}@127.0.0.1:1/\"\n"
+        ),
+    );
+    let Err(error) = MongoBootstrapper::from_config(file.path(), &[]).await else {
+        panic!("a raw `@` only after the first `?` was accepted");
+    };
+    let error = error.to_string();
+    assert_clean(&error);
+    assert!(
+        error.contains("holds an `@` only after its first `?`"),
+        "{error}"
+    );
 }
 
 /// The migration target holds the connection string and does not print it.
