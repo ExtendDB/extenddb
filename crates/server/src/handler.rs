@@ -793,8 +793,6 @@ fn record_consumed(
 mod expected_nesting;
 
 #[cfg(test)]
-mod failed_condition_tests;
-#[cfg(test)]
 mod request_scope_tests;
 #[cfg(test)]
 mod throttle_wire_tests;
@@ -802,3 +800,6 @@ mod throttle_wire_tests;
 #[cfg(test)]
 #[path = "handler_member_order_tests.rs"]
 mod member_order_tests;
+
+#[cfg(test)]
+mod failed_condition_tests;
