@@ -212,7 +212,13 @@ pub(crate) async fn handle_request(
         Err(e) => {
             // A write whose condition failed consumed the write units of the
             // item the condition was checked on, with or without
-            // `ReturnConsumedCapacity`, though the answer carries none.
+            // `ReturnConsumedCapacity`, though the answer carries none. They
+            // count in the metrics of `metric_table`, which a DeleteItem,
+            // PutItem or UpdateItem names and a PartiQL statement does not.
+            // The write throttle takes none of them: on a table of 1 write
+            // unit, the service refused none of 300 back to back DeleteItems
+            // whose condition failed on an item of 3,000 bytes (measured
+            // 2026-12-19).
             let units = e.condition_check_write_units();
             if units > 0.0 {
                 record_consumed(
@@ -220,8 +226,8 @@ pub(crate) async fn handle_request(
                     &account_id,
                     &operation,
                     metric_table.as_deref(),
-                    table_name.as_deref(),
-                    partition_value.as_deref(),
+                    None,
+                    None,
                     &extenddb_engine::DispatchMetrics {
                         write_capacity_units: units,
                         ..Default::default()
@@ -786,6 +792,8 @@ fn record_consumed(
 
 mod expected_nesting;
 
+#[cfg(test)]
+mod failed_condition_tests;
 #[cfg(test)]
 mod request_scope_tests;
 #[cfg(test)]

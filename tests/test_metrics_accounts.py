@@ -14,8 +14,9 @@ The test creates two accounts, each with a user that may call every
 DynamoDB action, and a table of the same name with TTL in each. Each
 account sends one PutItem (one write capacity unit for the first account,
 three for the second, so a sum of the two is visible), a GetItem, a Query,
-a DeleteItem whose condition fails, a GetItem on a table that does not
-exist, and PutItems to a table provisioned with one write capacity unit
+a DeleteItem whose condition fails on the PutItem's item (it counts the
+units of that item), a GetItem on a table that does not exist, and
+PutItems to a table provisioned with one write capacity unit
 until one is throttled; the second account also sends a Scan. Each table holds one expired
 item for the TTL sweep. The fixture waits until the flush has persisted
 every row the tests read, with the PutItem sums at their final values,
@@ -59,7 +60,10 @@ SETTLE_SECONDS = 5
 SETTLE_DEADLINE_SECONDS = 180
 
 # The write capacity each account's one PutItem consumes: a small item is
-# one unit, an item of about 2.5 KB three.
+# one unit, an item of about 2.5 KB three. A DeleteItem whose condition
+# fails on that item counts the same units (measured on Amazon DynamoDB in
+# us-east-1 on 19 Dec 2026: 3 units on an item of 3,000 bytes, 2 on one of
+# 1,025 bytes).
 WRITE_UNITS = (1.0, 3.0)
 PADDING = (0, 2500)
 
@@ -137,8 +141,8 @@ def _send_requests(client, table: str, padding: int, scan: bool) -> None:
     with pytest.raises(ClientError) as failed:
         client.delete_item(
             TableName=table,
-            Key={"pk": {"S": "absent"}},
-            ConditionExpression="attribute_exists(pk)",
+            Key={"pk": {"S": "1"}},
+            ConditionExpression="attribute_not_exists(pk)",
         )
     assert failed.value.response["Error"]["Code"] == "ConditionalCheckFailedException"
     with pytest.raises(ClientError) as missing:
@@ -186,6 +190,7 @@ def flushed():
                 per_account(data, "ConsumedReadCapacityUnits", "GetItem", table),
                 per_account(data, "ReturnedItemCount", "Query", table),
                 per_account(data, "ConditionalCheckFailedRequests", "DeleteItem", table),
+                per_account(data, "ConsumedWriteCapacityUnits", "DeleteItem", table),
                 per_account(data, "UserErrors", "GetItem", None),
                 per_account(data, "TimeToLiveDeletedItemCount", None, table),
                 per_account(data, "WriteThrottleEvents", "PutItem", f"{table}-slow"),
@@ -239,6 +244,12 @@ def flushed():
 def test_two_accounts_with_the_same_table_name_get_separate_rows(flushed):
     _, table, ids, data = flushed
     writes = per_account(data, "ConsumedWriteCapacityUnits", "PutItem", table)
+    assert _ours(writes, ids) == dict(zip(ids, WRITE_UNITS)), writes
+
+
+def test_a_failed_condition_counts_the_units_of_the_stored_item(flushed):
+    _, table, ids, data = flushed
+    writes = per_account(data, "ConsumedWriteCapacityUnits", "DeleteItem", table)
     assert _ours(writes, ids) == dict(zip(ids, WRITE_UNITS)), writes
 
 

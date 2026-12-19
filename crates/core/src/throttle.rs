@@ -83,7 +83,7 @@ impl TokenBucket {
         self.tokens > 0.0
     }
 
-    /// Consume tokens after an operation that succeeded or failed its condition.
+    /// Consume tokens after a successful operation.
     fn consume(&mut self, amount: f64, now: Instant) {
         self.refill(now);
         self.tokens -= amount;
@@ -399,7 +399,7 @@ impl ThrottleManager {
         ThrottleResult::Allowed
     }
 
-    /// Consume capacity after an operation that succeeded or failed its condition.
+    /// Consume capacity after a successful operation.
     ///
     /// Deducts tokens from per-table and per-account buckets.
     pub fn consume(&self, account_id: &str, table_name: &str, read_units: f64, write_units: f64) {

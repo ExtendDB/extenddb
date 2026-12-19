@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The server's own throttle refusal, driven through `handle_request` against
 //! an in-memory engine: the error class, the reasons field and its casing, the
-//! reason text and the table ARN the body carries for each bucket that refuses,
-//! and the units a write whose condition fails takes from the throttle and
-//! records in the metrics.
+//! reason text and the table ARN the body carries for each bucket that refuses.
 //! Also the metrics `handle_request` records for a batch a backend throttled,
 //! against the engine tests' storage double.
 
@@ -172,7 +170,7 @@ pub(super) async fn call(state: &Arc<AppState>, operation: &str, body: Value) ->
 /// Create `table` with the given billing fields and wait for ACTIVE. No
 /// worker runs in this test, so the CREATING to ACTIVE transition is driven
 /// here.
-async fn create_table(state: &Arc<AppState>, table: &str, billing: Value) {
+pub(super) async fn create_table(state: &Arc<AppState>, table: &str, billing: Value) {
     let mut create = json!({
         "TableName": table,
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
@@ -410,132 +408,6 @@ async fn names_outside_the_table_name_rules_are_not_throttled() {
         assert_eq!(&drained, before, "{operation} {request}");
         assert_eq!(drained.0, 400, "{operation} {request}");
     }
-}
-
-/// The `ConsumedWriteCapacityUnits` that `operation` recorded on `table`.
-fn write_units(state: &AppState, table: &str, operation: &str) -> f64 {
-    use extenddb_core::metrics::{Dimension, MetricName, MetricsQuery, TimeWindow};
-    let operation = Dimension::Operation(operation.to_owned());
-    state
-        .metrics
-        .query(&MetricsQuery {
-            table_name: Some(table.to_owned()),
-            metric: Some(MetricName::ConsumedWriteCapacityUnits),
-            window: Some(TimeWindow::AllTime),
-            ..Default::default()
-        })
-        .iter()
-        .filter(|snapshot| snapshot.dimensions.contains(&operation))
-        .map(|snapshot| snapshot.sum)
-        .sum()
-}
-
-/// A write whose condition fails counts the write units of the stored item
-/// the condition was checked on, or 1 for a key with no item, whatever item
-/// the write would store, in `ConsumedWriteCapacityUnits` and in the write
-/// throttle. It counts the same under `ReturnConsumedCapacity` `TOTAL`, whose
-/// answer carries no `ConsumedCapacity`. Measured on `DynamoDB` in us-east-1
-/// on 2026-12-19. A fresh bucket of the table's one write unit holds 1 unit,
-/// so the next write after a failed write of 2 or 3 units is refused, and the
-/// second write after one of 1 unit.
-#[tokio::test]
-async fn a_failed_condition_takes_the_units_of_the_stored_item() {
-    let (state, account_id) = build_state().await;
-    let table = "failed-conditions";
-    create_table(
-        &state,
-        table,
-        json!({"ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}}),
-    )
-    .await;
-    let stored = "s".repeat(1511);
-    let missing = "m".repeat(1511);
-    // 1,513 bytes, smaller than the 3,000 bytes that `put` and `set` store.
-    let small = "t".repeat(1511);
-    // 3,000 bytes with the attribute names.
-    let large = |key: &str| json!({"pk": {"S": key}, "d": {"S": "x".repeat(1486)}});
-    // One BatchWriteItem stores both items. It has no top-level `TableName`, so
-    // the throttle does not check it or take units for it. After a PutItem of
-    // the large item, a second PutItem would be refused.
-    let puts = [large(&stored), json!({"pk": {"S": small}})]
-        .map(|item| json!({"PutRequest": {"Item": item}}));
-    let batch = json!({"RequestItems": {table: puts}});
-    let (status, body) = call(&state, "BatchWriteItem", batch).await;
-    assert_eq!(status, 200, "{body}");
-    let on_stored = "attribute_not_exists(pk)";
-    let on_missing = "attribute_exists(pk)";
-    let put = |key: &str, condition: &str| {
-        json!({"TableName": table, "Item": large(key),
-               "ConditionExpression": condition})
-    };
-    let set = |key: &str, condition: &str| {
-        json!({"TableName": table, "Key": {"pk": {"S": key}}, "UpdateExpression": "SET d = :v",
-               "ExpressionAttributeValues": {":v": {"S": "x".repeat(1486)}},
-               "ConditionExpression": condition})
-    };
-    // (operation, request, units, answers before the throttle refuses)
-    let rows = [
-        ("PutItem", put(&small, on_stored), 2.0, 1),
-        ("UpdateItem", set(&small, on_stored), 2.0, 1),
-        (
-            "DeleteItem",
-            json!({"TableName": table, "Key": {"pk": {"S": stored}},
-                   "ConditionExpression": on_stored}),
-            3.0,
-            1,
-        ),
-        (
-            "DeleteItem",
-            json!({"TableName": table, "Key": {"pk": {"S": stored}},
-                   "ConditionExpression": on_stored, "ReturnConsumedCapacity": "TOTAL"}),
-            3.0,
-            1,
-        ),
-        (
-            "DeleteItem",
-            json!({"TableName": table, "Key": {"pk": {"S": missing}},
-                   "ConditionExpression": on_missing}),
-            1.0,
-            2,
-        ),
-        (
-            "PutItem",
-            json!({"TableName": table, "Item": {"pk": {"S": stored}, "n": {"S": "1"}},
-                   "ConditionExpression": on_stored}),
-            3.0,
-            1,
-        ),
-        ("PutItem", put(&missing, on_missing), 1.0, 2),
-        (
-            "UpdateItem",
-            json!({"TableName": table, "Key": {"pk": {"S": stored}},
-                   "UpdateExpression": "REMOVE d", "ConditionExpression": on_stored}),
-            3.0,
-            1,
-        ),
-        ("UpdateItem", set(&missing, on_missing), 1.0, 2),
-    ];
-    let failed = "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException";
-    let refused = "com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException";
-    let answer = json!({"__type": failed, "message": "The conditional request failed"});
-    let (mut got, mut want) = (Vec::new(), Vec::new());
-    for (operation, request, units, served) in &rows {
-        // The next request registers the table again with a fresh bucket.
-        state.throttle.remove_table(&account_id, table);
-        let before = write_units(&state, table, operation);
-        let (status, body) = call(&state, operation, request.clone()).await;
-        let first = (status, body, write_units(&state, table, operation) - before);
-        let mut next = Vec::new();
-        for _ in 0..2 {
-            let (_, body) = call(&state, operation, request.clone()).await;
-            next.push(body["__type"].as_str().unwrap_or_default().to_owned());
-        }
-        got.push((*operation, first, next));
-        let next = (1..3).map(|i| if i < *served { failed } else { refused });
-        let next = next.map(str::to_owned).collect::<Vec<_>>();
-        want.push((*operation, (400_u16, answer.clone(), *units), next));
-    }
-    assert_eq!(got, want);
 }
 
 /// With capacity available the same requests succeed, so the refusals above
