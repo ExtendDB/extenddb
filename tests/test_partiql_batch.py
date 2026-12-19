@@ -1101,6 +1101,13 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         # Measured 2026-12-14 on an item whose list l has two elements.
         ([UPDATE_A, "UPDATE {t} SET a = l[5] WHERE pk = '{list}' AND sk = 'b'"], "TOTAL",
          (3.0, None, None)),
+        # Measured 2026-12-19: a sum past the number range or past 38 digits.
+        ([UPDATE_A, "UPDATE {t} SET a = b + 9E+125 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
+        ([UPDATE_A, "UPDATE {t} SET a = b + 9E+125 WHERE pk = '{big}' AND sk = 'b'"], "TOTAL",
+         (5.0, None, None)),
+        ([UPDATE_A, "UPDATE {t} SET a = b + 1E+38 WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
+         (3.0, None, None)),
         ([UPDATE_A, "UPDATE {t} SET pk = 'z' WHERE pk = '{ok2}' AND sk = 'b'"], "TOTAL",
          (2.0, None, None)),
         # Measured 2026-12-18: a statement whose condition is refused.
@@ -1132,6 +1139,9 @@ def test_an_index_key_change_reports_the_index_units(dynamodb_client, gtable):
         "document-path",
         "absent-attribute",
         "list-index-past-the-end",
+        "number-overflow",
+        "number-overflow-on-a-3kb-item",
+        "number-past-38-digits",
         "key-update-is-not-charged",
         "refused-condition-is-not-charged",
         "index-key-type-is-not-charged",
