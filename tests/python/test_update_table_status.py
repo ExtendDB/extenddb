@@ -25,7 +25,7 @@ from __future__ import annotations
 import time
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, WaiterError
 
 from helpers import unique_name, wait_for_active, wait_for_deleted
 from warm_throughput_helpers import EXTENDDB_WINDOW_SECONDS, _assert_opened_status
@@ -273,6 +273,21 @@ INCREASES = {
 }
 # The service's clock and this host's can differ by this much.
 CLOCK_SLACK_SECONDS = 5.0
+# A switch of BillingMode took up to 391 s on DynamoDB (measured 2026-12-18),
+# and DeleteTable refuses a table that is UPDATING.
+DELETE_WAIT = {"Delay": 10, "MaxAttempts": 60}
+
+
+def _delete_once_active(ddb, name):
+    """Delete the table once DescribeTable reports it ACTIVE (the
+    table_exists waiter, bounded by DELETE_WAIT). A caller whose credentials
+    refuse the DeleteTable still finishes the run."""
+    try:
+        ddb.get_waiter("table_exists").wait(TableName=name, WaiterConfig=DELETE_WAIT)
+        ddb.delete_table(TableName=name)
+        wait_for_deleted(ddb, name)
+    except (ClientError, WaiterError):
+        pass
 
 
 @pytest.fixture(scope="module")
@@ -284,8 +299,8 @@ def increases(dynamodb_client):
     try:
         for row, (before, changes) in INCREASES.items():
             name = unique_name("t1035")
-            names.append(name)
             ddb.create_table(TableName=name, **KEY, **before)
+            names.append(name)
             wait_for_active(ddb, name)
             steps = []
             for members, _expected in changes:
@@ -298,14 +313,11 @@ def increases(dynamodb_client):
             deleted = ddb.delete_table(TableName=name)["TableDescription"]
             answers[row] = {"steps": steps, "deleted": deleted}
             wait_for_deleted(ddb, name)
+            names.remove(name)
         yield answers
     finally:
         for name in names:
-            try:
-                ddb.delete_table(TableName=name)
-                wait_for_deleted(ddb, name)
-            except ClientError:
-                pass
+            _delete_once_active(ddb, name)
 
 
 @pytest.mark.parametrize("row", list(INCREASES))
@@ -367,10 +379,12 @@ def summaries(dynamodb_client):
     """Run every row of SUMMARIES once and record the table before the first
     UpdateTable, then the time each UpdateTable was sent and its answers."""
     ddb = dynamodb_client
-    names = {row: unique_name("t1082") for row in SUMMARIES}
+    names = {}
     try:
         for row, (before, _changes) in SUMMARIES.items():
-            ddb.create_table(TableName=names[row], **KEY, **before)
+            name = unique_name("t1082")
+            ddb.create_table(TableName=name, **KEY, **before)
+            names[row] = name
         answers = {}
         for row, (_before, changes) in SUMMARIES.items():
             name = names[row]
@@ -389,11 +403,7 @@ def summaries(dynamodb_client):
         yield answers
     finally:
         for name in names.values():
-            try:
-                ddb.delete_table(TableName=name)
-                wait_for_deleted(ddb, name)
-            except ClientError:
-                pass
+            _delete_once_active(ddb, name)
 
 
 @pytest.mark.parametrize("row", list(SUMMARIES))
