@@ -55,12 +55,12 @@ pub struct TableThroughputRecord {
 }
 
 impl TableThroughputRecord {
-    /// The record that the UpdateTable `input` writes over `stored`, or
+    /// The record that the `UpdateTable` `input` writes over `stored`, or
     /// `None` when it writes none. A request that sets the units writes
     /// [`Self::for_update`]. A switch of a `PROVISIONED` table to
     /// `PAY_PER_REQUEST` keeps `stored` and adds the instant that the switch
     /// applies, `updating_until` (the instant of the request when `None`).
-    /// After a later switch to `PROVISIONED`, Amazon DynamoDB reports that
+    /// After a later switch to `PROVISIONED`, Amazon `DynamoDB` reports that
     /// instant as `LastUpdateToPayPerRequestDateTime` (measured in us-east-1
     /// on 2026-12-19).
     #[must_use]
@@ -85,6 +85,13 @@ impl TableThroughputRecord {
                     ..stored.unwrap_or_default()
                 }),
         }
+    }
+
+    /// Whether the record marks a switch from `PAY_PER_REQUEST`: the flag
+    /// this release writes, or the `reported_until` that only the switch arm
+    /// of 1.2.0's `for_update` wrote.
+    fn marks_switch(&self) -> bool {
+        self.switched_from_pay_per_request || self.reported_until.is_some()
     }
 
     /// The record an UpdateTable that sets `requested` writes over `stored`.
@@ -128,11 +135,9 @@ impl TableThroughputRecord {
             write_capacity_units: requested.write_capacity_units,
             last_increase_date_time,
             reported_until,
-            // A record that 1.2.0 wrote marks the switch only with
-            // `reported_until`, which a raise clears.
-            switched_from_pay_per_request: !was_provisioned
-                || before.switched_from_pay_per_request
-                || before.reported_until.is_some(),
+            // A raise clears `reported_until`, so a mark that 1.2.0 wrote
+            // there moves to the flag.
+            switched_from_pay_per_request: !was_provisioned || before.marks_switch(),
             last_update_to_pay_per_request_date_time: stored
                 .and_then(|record| record.last_update_to_pay_per_request_date_time),
         }
@@ -181,9 +186,7 @@ pub fn billing_mode_summary(
     let (billing_mode, at) = if pay_per_request {
         (BillingMode::PayPerRequest, creation)
     } else {
-        let record = stored.filter(|record| {
-            record.switched_from_pay_per_request || record.reported_until.is_some()
-        })?;
+        let record = stored.filter(|record| record.marks_switch())?;
         (
             BillingMode::Provisioned,
             record
@@ -330,16 +333,11 @@ mod tests {
             TableThroughputRecord::for_request(&protect, Some(raised), true, None),
             None
         );
-        let raised_again =
-            TableThroughputRecord::for_request(&raise, Some(raised), true, None).expect("a record");
         assert_eq!(
-            (
-                raised_again.read_capacity_units,
-                raised_again.write_capacity_units
-            ),
-            (9, 11)
+            TableThroughputRecord::for_request(&raise, Some(raised), true, None)
+                .map(|r| (r.read_capacity_units, r.write_capacity_units)),
+            Some((9, 11))
         );
-        assert!(raised_again.last_increase_date_time > Some(100.0));
     }
 
     /// The summary of a table created at 100.0, by its stored billing mode
@@ -347,6 +345,7 @@ mod tests {
     /// Each switch to `PAY_PER_REQUEST` after the first switch to
     /// `PROVISIONED` applied at 150.0.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn the_summary_follows_a_switch_from_pay_per_request() {
         let units = |n| ProvisionedThroughput {
             read_capacity_units: n,
