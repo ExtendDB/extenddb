@@ -241,15 +241,12 @@ def flushed():
                 assert resp.status_code in (200, 204), resp.text
 
 
-def test_two_accounts_with_the_same_table_name_get_separate_rows(flushed):
+@pytest.mark.parametrize("operation", ["PutItem", "DeleteItem"])
+def test_two_accounts_with_the_same_table_name_get_separate_rows(flushed, operation):
+    # The DeleteItem fails its condition on the stored item and counts the
+    # units of that item.
     _, table, ids, data = flushed
-    writes = per_account(data, "ConsumedWriteCapacityUnits", "PutItem", table)
-    assert _ours(writes, ids) == dict(zip(ids, WRITE_UNITS)), writes
-
-
-def test_a_failed_condition_counts_the_units_of_the_stored_item(flushed):
-    _, table, ids, data = flushed
-    writes = per_account(data, "ConsumedWriteCapacityUnits", "DeleteItem", table)
+    writes = per_account(data, "ConsumedWriteCapacityUnits", operation, table)
     assert _ours(writes, ids) == dict(zip(ids, WRITE_UNITS)), writes
 
 

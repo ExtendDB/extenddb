@@ -4,28 +4,11 @@
 //! `handle_request` against an in-memory engine: the metrics of the table the
 //! request names record them, and the write throttle takes none of them.
 
+use extenddb_core::metrics::MetricName::ConsumedWriteCapacityUnits;
 use serde_json::json;
 
 use super::throttle_wire_tests::{build_state, call, create_table};
-use crate::AppState;
-
-/// The `ConsumedWriteCapacityUnits` that `operation` recorded on `table`.
-fn write_units(state: &AppState, table: &str, operation: &str) -> f64 {
-    use extenddb_core::metrics::{Dimension, MetricName, MetricsQuery, TimeWindow};
-    let operation = Dimension::Operation(operation.to_owned());
-    state
-        .metrics
-        .query(&MetricsQuery {
-            table_name: Some(table.to_owned()),
-            metric: Some(MetricName::ConsumedWriteCapacityUnits),
-            window: Some(TimeWindow::AllTime),
-            ..Default::default()
-        })
-        .iter()
-        .filter(|snapshot| snapshot.dimensions.contains(&operation))
-        .map(|snapshot| snapshot.sum)
-        .sum()
-}
+use crate::throttle_helpers::points;
 
 /// A write whose condition fails counts the write units of the stored item
 /// the condition was checked on, or 1 for a key with no item, whatever item
@@ -120,9 +103,18 @@ async fn a_failed_condition_takes_the_units_of_the_stored_item() {
     for (operation, request, units) in &rows {
         // The next request registers the table again with a fresh bucket.
         state.throttle.remove_table(&account_id, table);
-        let before = write_units(&state, table, operation);
+        let recorded = || {
+            points(
+                &state.metrics,
+                &account_id,
+                ConsumedWriteCapacityUnits,
+                Some(table),
+            )
+            .0
+        };
+        let before = recorded();
         let (status, body) = call(&state, operation, request.clone()).await;
-        let first = (status, body, write_units(&state, table, operation) - before);
+        let first = (status, body, recorded() - before);
         let mut next = Vec::new();
         for _ in 0..2 {
             let (_, body) = call(&state, operation, request.clone()).await;
@@ -148,7 +140,7 @@ async fn a_failed_condition_takes_the_units_of_the_stored_item() {
 /// 3 units each from it.
 #[tokio::test]
 async fn a_failed_statement_charges_nothing_to_a_stray_table_name() {
-    let (state, _) = build_state().await;
+    let (state, account_id) = build_state().await;
     let (table, stray) = ("statement-target", "stray-name");
     create_table(&state, table, json!({"BillingMode": "PAY_PER_REQUEST"})).await;
     create_table(
@@ -173,7 +165,13 @@ async fn a_failed_statement_charges_nothing_to_a_stray_table_name() {
         let answer = call(&state, "ExecuteStatement", statement.clone()).await;
         assert_eq!(answer, (400, failed.clone()));
     }
-    assert_eq!(write_units(&state, stray, "ExecuteStatement"), 0.0);
+    let stray_units = points(
+        &state.metrics,
+        &account_id,
+        ConsumedWriteCapacityUnits,
+        Some(stray),
+    );
+    assert_eq!(stray_units.0, 0.0);
     let put = json!({"TableName": stray, "Item": {"pk": {"S": "k"}}});
     let (status, body) = call(&state, "PutItem", put).await;
     assert_eq!(status, 200, "{body}");

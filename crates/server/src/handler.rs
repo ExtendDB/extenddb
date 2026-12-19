@@ -213,11 +213,12 @@ pub(crate) async fn handle_request(
             // A write whose condition failed consumed the write units of the
             // item the condition was checked on, with or without
             // `ReturnConsumedCapacity`, though the answer carries none. They
-            // count in the metrics of `metric_table`, which a DeleteItem,
-            // PutItem or UpdateItem names and a PartiQL statement does not.
-            // The write throttle takes none of them: on a table of 1 write
-            // unit, the service refused none of 300 back to back DeleteItems
-            // whose condition failed on an item of 2,996 bytes (measured
+            // count in the metrics of `metric_table`, the `TableName` of a
+            // DeleteItem, PutItem or UpdateItem, which is empty for
+            // ExecuteStatement. The write throttle takes none of them: on a
+            // table of 1 write unit, the service refused none of 300 back to
+            // back DeleteItems whose condition failed on an item of 2,996
+            // bytes, nor 100 such PutItems and 100 such UpdateItems (measured
             // 2026-12-19).
             let units = e.condition_check_write_units();
             if units > 0.0 {

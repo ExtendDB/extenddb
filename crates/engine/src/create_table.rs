@@ -344,22 +344,20 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
     e: extenddb_storage::error::StorageError,
     ccf: extenddb_core::types::ReturnValuesOnConditionCheckFailure,
 ) -> DynamoDbError {
-    use extenddb_core::types::ReturnValuesOnConditionCheckFailure;
+    use extenddb_core::types::{Item, ReturnValuesOnConditionCheckFailure};
     use extenddb_storage::error::StorageError;
+    let all_old = ccf == ReturnValuesOnConditionCheckFailure::AllOld;
+    let units_of = |item: Option<&Item>| {
+        crate::capacity_helpers::write_capacity_units(
+            item.map_or(0, extenddb_core::types::item_size_bytes),
+        )
+    };
     match e {
         StorageError::ConditionFailed(item) => {
-            let units = crate::capacity_helpers::write_capacity_units(
-                item.as_ref()
-                    .map_or(0, extenddb_core::types::item_size_bytes),
-            );
-            let return_item = if ccf == ReturnValuesOnConditionCheckFailure::AllOld {
-                item.map(Box::new)
-            } else {
-                None
-            };
+            let units = units_of(item.as_ref());
             DynamoDbError::ConditionalCheckFailedException(
                 "The conditional request failed".to_owned(),
-                return_item,
+                item.filter(|_| all_old).map(Box::new),
                 units,
             )
         }
@@ -368,16 +366,8 @@ pub(crate) fn storage_err_to_dynamo_with_ccf(
         // place of any units the backend set. Its item crosses only when the
         // caller asked for ALL_OLD, which only this mapper can see.
         StorageError::Service(DynamoDbError::ConditionalCheckFailedException(msg, item, _)) => {
-            let units = crate::capacity_helpers::write_capacity_units(
-                item.as_deref()
-                    .map_or(0, extenddb_core::types::item_size_bytes),
-            );
-            let return_item = if ccf == ReturnValuesOnConditionCheckFailure::AllOld {
-                item
-            } else {
-                None
-            };
-            DynamoDbError::ConditionalCheckFailedException(msg, return_item, units)
+            let units = units_of(item.as_deref());
+            DynamoDbError::ConditionalCheckFailedException(msg, item.filter(|_| all_old), units)
         }
         other => storage_err_to_dynamo(other),
     }
