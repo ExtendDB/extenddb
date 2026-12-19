@@ -531,9 +531,10 @@ enum Member {
     Map(&'static Member),
     /// An object with these members. Any other member is not read.
     Struct(&'static [(&'static str, Member)]),
-    /// A write request: a `Struct`, or an empty array, which the service reads
-    /// as a request with no members. An empty array is a fault at each other
-    /// place where an object goes (measured 2026-12-19).
+    /// A write request: a `Struct`, or an empty array or an array of one or two
+    /// nulls, which the service reads as a request with no members. An array of
+    /// three nulls or more is a fault here, and `[]` or `[null]` is a fault at
+    /// each other place where an object goes (measured 2026-12-19).
     Request(&'static [(&'static str, Member)]),
 }
 
@@ -591,7 +592,11 @@ fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
             None
         }
         (Member::Flag, Value::String(text)) if reads_as_boolean(text) => None,
-        (Member::Request(_), Value::Array(values)) if values.is_empty() => None,
+        (Member::Request(_), Value::Array(values))
+            if values.len() <= 2 && values.iter().all(Value::is_null) =>
+        {
+            None
+        }
         (Member::List(inner), Value::Array(values)) => {
             values.iter().find_map(|v| other_type(v, inner))
         }
@@ -615,11 +620,12 @@ fn other_type(value: &Value, member: &Member) -> Option<serde_json::Error> {
 /// that ahead of the counts, whatever faults the other tables hold (measured
 /// 2026-11-20, 2026-11-21 and 2026-12-02). It reads a null as an absent
 /// member, a string where a boolean goes as a boolean when
-/// [`reads_as_boolean`] says so, an empty array in place of a write request
-/// as a request with no members, and no member that the request does not
-/// name. Each of these keeps the count clause: measured 2026-11-20,
-/// 2026-11-21 and 2026-12-02, 2026-11-25 for `"TRUE"`, `"True"`, `"1"`,
-/// `"yes"`, `"FALSE"` and `"0"`, and 2026-12-19 for the empty array.
+/// [`reads_as_boolean`] says so, an empty array or an array of one or two
+/// nulls in place of a write request as a request with no members, and no
+/// member that the request does not name. Each of these keeps the count
+/// clause: measured 2026-11-20, 2026-11-21 and 2026-12-02, 2026-11-25 for
+/// `"TRUE"`, `"True"`, `"1"`, `"yes"`, `"FALSE"` and `"0"`, and 2026-12-19
+/// for the arrays.
 ///
 /// The text is serde's type error for the value of another type that the
 /// body holds first: the server parses a body with its members in the order
@@ -1001,6 +1007,8 @@ mod tests {
         // `Return` members, a key of a `BatchGetItem`, `ProjectionExpression`,
         // `ExpressionAttributeNames` and `AttributesToGet`. Rows 49 to 67 have
         // the service's error type (measured 2026-12-19).
+        // Rows 68 to 76 put an array with a null in it in place of a write
+        // request or a key (measured 2026-12-19).
         let many = names(101);
         const AHEAD: usize = usize::MAX;
         // `n` tables of one item each, with the value of `odd` at its indexes.
@@ -1214,6 +1222,20 @@ mod tests {
                 vec![(AHEAD, json!({"ReturnConsumedCapacity": 1}))],
                 ser(),
             ),
+            (bw, 26, vec![(5, json!([[null]]))], quoted()),
+            (bw, 26, vec![(5, json!([[null, null]]))], quoted()),
+            (
+                bw,
+                26,
+                vec![(5, json!([[null], {"PutRequest": {"Item": {"pk": {"S": "a"}}}}]))],
+                quoted().replace("t005=[WriteRequest]", "t005=[WriteRequest, WriteRequest]"),
+            ),
+            (bw, 26, vec![(5, json!([[null, null, null]]))], ser()),
+            (bw, 26, vec![(5, json!([[null, {}]]))], ser()),
+            (bw, 26, vec![(5, json!([[{}, null]]))], ser()),
+            (bw, 26, vec![(5, json!([[null, []]]))], ser()),
+            (bw, 26, vec![(5, json!([[[null]]]))], ser()),
+            (bg, 101, vec![(5, json!({"Keys": [[null]]}))], ser()),
         ];
         let failed: Vec<String> = cases
             .into_iter()

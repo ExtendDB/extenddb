@@ -477,12 +477,13 @@ VE = "ValidationException"
 # 2026-12-02). It answered a SerializationException for a string with a phrase
 # of a ValidationException text, such as "may not be empty", where a boolean
 # goes, and for a number at the second element of a list (measured
-# 2026-12-19). It reads an empty array in place of a write request as a
-# request with no members, and answers the table count clause. It answers a
-# SerializationException for an array that holds a value there, for an empty
-# array in place of a key or an attribute value, and for a value of another
-# type at each other member that the rows from write_table_phrase on hold
-# (measured 2026-12-19).
+# 2026-12-19). It reads an empty array or an array of one or two nulls in
+# place of a write request as a request with no members, and answers the table
+# count clause. It answers a SerializationException for an array of three
+# nulls or an array that holds a value other than null there, for an empty
+# array or an array of nulls in place of a key, for an empty array in place of
+# an attribute value, and for a value of another type at each other member
+# that the rows from write_table_phrase on hold (measured 2026-12-19).
 # The table names are random, so the order of the two values by name changes
 # from run to run.
 @pytest.mark.parametrize(
@@ -561,7 +562,34 @@ VE = "ValidationException"
         ),
         pytest.param("BatchWriteItem", 26, {5: [[1]]}, SE, id="write_number_array_request"),
         pytest.param("BatchWriteItem", 26, {5: [[{}]]}, SE, id="write_map_array_request"),
+        pytest.param("BatchWriteItem", 26, {5: [[None]]}, VE, id="write_null_array_request"),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, None]]}, VE, id="write_two_null_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None], *_puts(1)]}, VE, id="write_null_array_request_put"
+        ),
+        pytest.param(
+            "BatchWriteItem",
+            26,
+            {5: [[None, None, None]]},
+            SE,
+            id="write_three_null_array_request",
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, {}]]}, SE, id="write_null_map_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[{}, None]]}, SE, id="write_map_null_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[None, []]]}, SE, id="write_null_empty_array_request"
+        ),
+        pytest.param(
+            "BatchWriteItem", 26, {5: [[[None]]]}, SE, id="write_nested_null_array_request"
+        ),
         pytest.param("BatchGetItem", 101, {5: {"Keys": [[]]}}, SE, id="get_array_key"),
+        pytest.param("BatchGetItem", 101, {5: {"Keys": [[None]]}}, SE, id="get_null_array_key"),
         pytest.param("BatchWriteItem", 26, {5: _put_x({"L": [[]]})}, SE, id="write_l_array"),
         pytest.param("BatchWriteItem", 26, {5: "may not be empty"}, SE, id="write_table_phrase"),
         pytest.param(
@@ -617,8 +645,9 @@ VE = "ValidationException"
 )
 def test_batch_type_fault_over_the_table_count(raw_client, operation, tables, odd, code):
     """A table value of another JSON type is refused before the table count. A
-    ConsistentRead string that DynamoDB reads as a boolean, and an empty array
-    in place of a write request, get the table count clause."""
+    ConsistentRead string that DynamoDB reads as a boolean, and an empty array or
+    an array of one or two nulls in place of a write request, get the table count
+    clause."""
     normal = _puts(1) if operation == "BatchWriteItem" else {"Keys": [{"pk": {"S": "k0"}}]}
     # The tables do not exist, as measured.
     request_items = {unique_name(): odd.get(i, normal) for i in range(tables)}
