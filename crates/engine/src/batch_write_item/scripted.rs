@@ -13,8 +13,8 @@ use extenddb_core::types::{
     AttributeDefinition, AttributeValue, Item, KeySchemaElement, KeyType, ScalarAttributeType,
 };
 use extenddb_storage::{
-    BoxedFuture, IdempotencyKey, ItemPairResult, QueryResult, StreamCapture, TransactGetOp,
-    TransactWriteOp,
+    BoxedFuture, IdempotencyKey, ItemPairResult, QueryResult, ReadOptions, StreamCapture,
+    TransactGetOp, TransactWriteOp,
 };
 use serde_json::{Value, json};
 
@@ -87,6 +87,7 @@ impl DataEngine for Scripted {
         &self,
         _key_info: &TableKeyInfo,
         _key: &Item,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, Result<Option<Item>, StorageError>> {
         unused()
     }
@@ -114,6 +115,7 @@ impl DataEngine for Scripted {
         _limit: Option<i64>,
         _exclusive_start_key: Option<&Item>,
         _index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, QueryResult> {
         unused()
     }
@@ -126,6 +128,7 @@ impl DataEngine for Scripted {
         _segment: Option<i64>,
         _total_segments: Option<i64>,
         _index_name: Option<&str>,
+        _opts: ReadOptions,
     ) -> BoxedFuture<'_, QueryResult> {
         unused()
     }
@@ -152,7 +155,7 @@ impl DataEngine for Scripted {
         &self,
         _ops: &[TransactWriteOp<'_>],
         _idempotency: Option<IdempotencyKey<'_>>,
-    ) -> BoxedFuture<'_, Result<(), StorageError>> {
+    ) -> BoxedFuture<'_, Result<extenddb_storage::TransactWriteImages, StorageError>> {
         unused()
     }
 
@@ -187,6 +190,7 @@ pub(super) fn table(name: &str) -> TableKeyInfo {
         local_secondary_indexes: vec![],
         stream_specification: None,
         vector_indexes: vec![],
+        creation_date_time: 0.0,
     }
 }
 
@@ -244,6 +248,8 @@ pub(super) async fn run_body(
         &input,
         &tables,
         lookups,
+        &HashMap::new(),
+        &mut std::collections::BTreeMap::new(),
     )
     .await
 }
@@ -254,6 +260,18 @@ pub(super) fn rejected(result: Result<DispatchResult, DynamoDbError>) -> DynamoD
         Err(e) => e,
         Ok(r) => panic!("the batch must be rejected, got {}", r.body),
     }
+}
+
+/// A batch of two puts whose first write fails with a connection error, so
+/// nothing is applied and the batch is rejected: the client's error and the
+/// `table/pk` of the writes the double received.
+pub(crate) async fn batch_that_applies_nothing_after_a_connection_error()
+-> (DynamoDbError, Vec<String>) {
+    let down = StorageError::Connection("refused".to_owned());
+    let data = Scripted::new(vec![Err(down)]);
+    let items = json!({"t": [put("a"), put("b")]});
+    let err = rejected(run(&data, items, &["t"], found(&["t"])).await);
+    (err, data.writes())
 }
 
 /// The body of a batch that must have been answered with a 200.

@@ -560,66 +560,28 @@ fn several_malformed_values_are_reported_in_placeholder_order() {
     );
 }
 
-fn expected(map: Value) -> HashMap<String, ExpectedAttributeValue> {
-    serde_json::from_value(map).unwrap()
-}
-
 #[test]
-fn expected_values_carry_the_prefix() {
+fn an_expected_value_carries_the_prefix() {
     // Measured 2026-11-11 on items that do not exist: a Value on PutItem,
     // DeleteItem and UpdateItem, and an EQ AttributeValueList on PutItem,
-    // each with `abc`, `1E2147483648` and an empty N. The last two rows pin
-    // a choice of these checks: a later list member and a number nested in
-    // a map are read too.
-    for (entry, want) in [
-        (json!({"Value": {"N": "abc"}}), format!("{NUMERIC}: abc")),
-        (json!({"Value": {"N": "1E2147483648"}}), OVERFLOW.to_owned()),
-        (json!({"Value": {"N": ""}}), format!("{NUMERIC}: ")),
-        (
-            json!({"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "abc"}]}),
-            format!("{NUMERIC}: abc"),
-        ),
-        (
-            json!({"ComparisonOperator": "EQ", "AttributeValueList": [{"N": "1E2147483648"}]}),
-            OVERFLOW.to_owned(),
-        ),
-        (
-            json!({"ComparisonOperator": "EQ", "AttributeValueList": [{"N": ""}]}),
-            format!("{NUMERIC}: "),
-        ),
-        (
-            json!({"ComparisonOperator": "BETWEEN", "AttributeValueList": [{"N": "1"}, {"N": "1E126"}]}),
-            OVERFLOW.to_owned(),
-        ),
-        (
-            json!({"Value": {"M": {"x": {"N": "abc"}}}}),
-            format!("{NUMERIC}: abc"),
-        ),
+    // each with `abc`, `1E2147483648` and an empty N. The last row pins a
+    // choice of this check: a number nested in a map is read too.
+    for (value, want) in [
+        (json!({"N": "abc"}), format!("{NUMERIC}: abc")),
+        (json!({"N": "1E2147483648"}), OVERFLOW.to_owned()),
+        (json!({"N": ""}), format!("{NUMERIC}: ")),
+        (json!({"N": "1E126"}), OVERFLOW.to_owned()),
+        (json!({"M": {"x": {"N": "abc"}}}), format!("{NUMERIC}: abc")),
     ] {
-        let map = expected(json!({"a": entry.clone()}));
+        let parsed: AttributeValue = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(
-            refused(expected_values(Some(&map))),
+            refused(expected_value(&parsed)),
             format!("1 validation error detected: {want}"),
-            "{entry}"
+            "{value}"
         );
     }
     // `1E125` answered ConditionalCheckFailedException: it passes this check.
-    expected_values(Some(&expected(json!({"a": {"Value": {"N": "1E125"}}})))).unwrap();
-    expected_values(Some(&expected(json!({"a": {"Exists": false}})))).unwrap();
-    expected_values(None).unwrap();
-}
-
-#[test]
-fn expected_values_are_read_in_attribute_name_order() {
-    // Pins a choice of these checks, as for the placeholders above.
-    let map = expected(json!({
-        "b": {"Value": {"N": "abc"}},
-        "a": {"Value": {"N": "xyz"}},
-    }));
-    assert_eq!(
-        refused(expected_values(Some(&map))),
-        format!("1 validation error detected: {NUMERIC}: xyz")
-    );
+    expected_value(&AttributeValue::N("1E125".to_owned())).unwrap();
 }
 
 /// A value nested `levels` maps deep.
@@ -639,21 +601,39 @@ fn a_value_nested_too_deep_is_reported_before_a_malformed_number() {
     // A BatchWriteItem put item holding both a 33-level value and a number
     // the service cannot read answers the nesting message, whichever comes
     // first in the item (measured 2026-10-27, the same on both sends). The
-    // PutItem and DeleteItem condition values answer it too, the order they
-    // answered before this check; the service answered the nesting on one
-    // send and the number on the other there.
+    // PutItem and DeleteItem condition values answer it too at 33 wrappers,
+    // the order they answered before this check; the service answered the
+    // nesting on one send and the number on the other there. At 32 wrappers
+    // they answer the number: the handlers check that depth after the table
+    // lookup and a condition path (measured 2026-12-14).
     let batch = |requests: Value| -> BatchWriteItemInput {
         serde_json::from_value(json!({"RequestItems": {"t": requests}})).unwrap()
     };
 
-    let values = put(json!({
-        "TableName": "t",
-        "Item": {"pk": {"S": "a"}},
-        "ConditionExpression": "n = :d OR n = :v",
-        "ExpressionAttributeValues": {":d": deep(33), ":v": {"N": "abc"}},
-    }));
+    let condition = |wrappers| {
+        put(json!({
+            "TableName": "t",
+            "Item": {"pk": {"S": "a"}},
+            "ConditionExpression": "n = :d OR n = :v",
+            "ExpressionAttributeValues": {":d": deep(wrappers), ":v": {"N": "abc"}},
+        }))
+    };
+    assert_eq!(
+        refused(put_item_values(&condition(33))),
+        format!("1 validation error detected: {NESTING}")
+    );
+    let values = condition(32);
     assert_eq!(
         refused(put_item_values(&values)),
+        format!("1 validation error detected: {NUMERIC}: abc")
+    );
+    assert_eq!(
+        refused(single_write_values_nesting(
+            values
+                .expression_attribute_values
+                .iter()
+                .flat_map(HashMap::values)
+        )),
         format!("1 validation error detected: {NESTING}")
     );
 

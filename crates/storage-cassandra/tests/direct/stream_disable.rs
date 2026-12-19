@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, CreateTableInput, DescribeStreamInput, DescribeTableInput,
     KeySchemaElement, KeyType, ScalarAttributeType, StreamDescription, StreamSpecification,
@@ -84,9 +85,20 @@ pub(crate) async fn put(
     pk: &str,
     view: StreamViewType,
 ) {
-    let key_info = engine.table_key_info(account, name).await.unwrap();
     let mut item = BTreeMap::new();
     item.insert("id".to_owned(), AttributeValue::S(pk.to_owned()));
+    put_item(engine, account, name, item, view).await;
+}
+
+/// Puts `item` on the table `name` with a `view` capture.
+async fn put_item(
+    engine: &CassandraEngine,
+    account: &str,
+    name: &str,
+    item: BTreeMap<String, AttributeValue>,
+    view: StreamViewType,
+) {
+    let key_info = engine.table_key_info(account, name).await.unwrap();
     let capture = StreamCapture {
         view_type: view,
         user_identity: None,
@@ -98,7 +110,7 @@ pub(crate) async fn put(
             item,
             false,
             None,
-            &Default::default(),
+            &ExpressionMaps::default(),
             Some(&capture),
         )
         .await
@@ -128,7 +140,7 @@ async fn disable_closes_every_shard_and_re_enable_creates_a_new_stream() {
         return;
     }
     let engine = setup_engine().await;
-    let account = crate::helpers::unique_test_account();
+    let (account, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account)
         .await
         .unwrap();
@@ -315,16 +327,25 @@ async fn disable_closes_every_shard_and_re_enable_creates_a_new_stream() {
     }
 }
 
-/// Of two stream changes fired at the same instant, one is applied and the
-/// other refused (the conditional catalog write); the table ends with one
-/// enabled stream of four open shards and every other shard closed.
+/// Two stream changes fired at the same instant on a table whose stream is
+/// enabled apply as some order of the two would. Of two disables, one applies
+/// and the other is refused: the conditional catalog write refuses the one
+/// that finds the stream fields changed, or `stream_change` refuses the one
+/// that reads the stream as disabled. Of an enable and a disable, the enable
+/// is refused by `stream_change` when it reads the stream as enabled, and
+/// the disable applies; when the disable commits before the enable reads the
+/// table, both apply in that order (#1192). Both applying is a known
+/// divergence from DynamoDB, which applies one change and answers the other
+/// with an error; #1091 tracks it. A stream change sets no UPDATING state
+/// that refuses a second stream change. Each round ends with at most one
+/// enabled stream, of exactly four open shards, and every other shard closed.
 #[tokio::test]
-async fn overlapping_stream_changes_apply_exactly_one() {
+async fn overlapping_stream_changes_apply_in_one_order() {
     if crate::helpers::skip_without_cassandra() {
         return;
     }
     let engine = setup_engine().await;
-    let account = crate::helpers::unique_test_account();
+    let (account, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account)
         .await
         .unwrap();
@@ -358,12 +379,27 @@ async fn overlapping_stream_changes_apply_exactly_one() {
     };
     let disable = serde_json::json!({"StreamEnabled": false});
     let enable = serde_json::json!({"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"});
+    let stream_enabled = |t: &TableDescription| {
+        t.stream_specification
+            .as_ref()
+            .is_some_and(|s| s.stream_enabled)
+    };
     for round in 0..6 {
-        let (a, b) = match round % 3 {
-            0 => (disable.clone(), disable.clone()),
-            1 => (enable.clone(), disable.clone()),
-            _ => (disable.clone(), enable.clone()),
+        // The two changes, and which of them is an enable, if one is.
+        let (a, b, enable_at) = match round % 3 {
+            0 => (disable.clone(), disable.clone(), None),
+            1 => (enable.clone(), disable.clone(), Some(0)),
+            _ => (disable.clone(), enable.clone(), Some(1)),
         };
+        let before = describe_table(&engine, &account, name).await;
+        assert!(
+            stream_enabled(&before),
+            "round {round} starts with the stream enabled: {before:?}"
+        );
+        let (streams_before, _) = engine
+            .list_streams(&account, Some(name), 100, None)
+            .await
+            .unwrap();
         let (ra, rb) = tokio::join!(
             engine.update_table(&account, input(a)),
             engine.update_table(&account, input(b)),
@@ -381,14 +417,63 @@ async fn overlapping_stream_changes_apply_exactly_one() {
                 );
             }
         }
-        assert_eq!(
-            ok, 1,
-            "round {round}: exactly one change applies: {ra:?} {rb:?}"
-        );
+        let table = describe_table(&engine, &account, name).await;
+        match (enable_at, ok) {
+            (None, 1) => assert!(!stream_enabled(&table), "round {round}: {table:?}"),
+            // The stream was enabled, so an enable that applies without the
+            // disable before it applied over an enabled stream.
+            (Some(enable_at), 1) => {
+                assert!(
+                    [&ra, &rb][enable_at].is_err(),
+                    "round {round}: the enable applied over an enabled stream: {ra:?} {rb:?}"
+                );
+                assert!(!stream_enabled(&table), "round {round}: {table:?}");
+            }
+            // The disable, then the enable: the old stream is closed and the
+            // enable started one new stream. DynamoDB never answers this way
+            // (known divergence, tracked by #1091); this arm stays until a
+            // fix for #1091 merges.
+            (Some(_), 2) => {
+                assert!(
+                    stream_enabled(&table),
+                    "round {round}: both applied, so the enable ran last: {table:?}"
+                );
+                assert_ne!(
+                    table.latest_stream_label, before.latest_stream_label,
+                    "round {round}: both applied, so the enable started a new stream"
+                );
+                let (streams_after, _) = engine
+                    .list_streams(&account, Some(name), 100, None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    streams_after.len(),
+                    streams_before.len() + 1,
+                    "round {round}: both applied, so exactly one new stream"
+                );
+                let old_arn = before.latest_stream_arn.as_deref().unwrap();
+                let old = describe_stream(&engine, &account, old_arn).await;
+                // `stream_status` reports DISABLED for any label that is not
+                // the table's current one, so the shards are checked too.
+                assert!(
+                    matches!(
+                        old.stream_status,
+                        StreamStatus::Disabling | StreamStatus::Disabled
+                    ),
+                    "round {round}: the old stream is disabled: {old:?}"
+                );
+                assert!(
+                    old.shards
+                        .iter()
+                        .all(|x| x.sequence_number_range.ending_sequence_number.is_some()),
+                    "round {round}: every shard of the old stream is closed: {old:?}"
+                );
+            }
+            _ => panic!("round {round}: {ok} changes applied: {ra:?} {rb:?}"),
+        }
 
         // Audit: one enabled stream with four open shards at most, every
         // other shard closed.
-        let table = describe_table(&engine, &account, name).await;
         let (listed, _) = engine
             .list_streams(&account, Some(name), 100, None)
             .await
@@ -412,11 +497,7 @@ async fn overlapping_stream_changes_apply_exactly_one() {
                 assert_eq!(open, 0, "a disabled stream has every shard closed");
             }
         }
-        let spec_enabled = table
-            .stream_specification
-            .as_ref()
-            .is_some_and(|s| s.stream_enabled);
-        assert_eq!(enabled, usize::from(spec_enabled));
+        assert_eq!(enabled, usize::from(stream_enabled(&table)));
         // Back to enabled for the next round.
         let _ = engine.update_table(&account, input(enable.clone())).await;
         activate(&engine).await;
@@ -437,7 +518,7 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
         return;
     }
     let engine = setup_engine().await;
-    let account = crate::helpers::unique_test_account();
+    let (account, _dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(&engine, &account)
         .await
         .unwrap();
@@ -477,6 +558,8 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
             "550e8400-e29b-41d4-a716-446655440000",
             None,
             Some((None, None)),
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -510,8 +593,114 @@ async fn a_stream_enable_write_does_not_apply_to_a_missing_row() {
     activate(&engine).await;
     let table_id = describe_table(&engine, &account, name).await.table_id;
     let applied = engine
-        .write_tables_row(&account, name, &set, &table_id, None, Some((None, None)))
+        .write_tables_row(
+            &account,
+            name,
+            &set,
+            &table_id,
+            None,
+            Some((None, None)),
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert!(applied, "the write did not apply to the table that exists");
+}
+
+/// Puts `{"id": "p", "n": n}` with a `KEYS_ONLY` capture: every write puts a
+/// new value on one key, so its record lands on that key's shard index and
+/// records a change.
+async fn put_n(engine: &CassandraEngine, account: &str, name: &str, n: usize) {
+    let mut item = BTreeMap::new();
+    item.insert("id".to_owned(), AttributeValue::S("p".to_owned()));
+    item.insert("n".to_owned(), AttributeValue::N(n.to_string()));
+    put_item(engine, account, name, item, StreamViewType::KeysOnly).await;
+}
+
+/// A stream enabled again after a disable shares each shard partition with
+/// the earlier stream's rows, and those rows count against a read's LIMIT. A
+/// read of 16 from the start of the new shard returns 16 records when the
+/// shard holds them. With 10 earlier rows it returned 6, and
+/// `handle_get_records`, which ends a page at a short read, then answered
+/// pages of 6 and 94 where main answered one page of 100.
+#[tokio::test]
+async fn a_read_past_an_earlier_streams_rows_returns_the_records_it_asked_for() {
+    if crate::helpers::skip_without_cassandra() {
+        return;
+    }
+    let engine = setup_engine().await;
+    let account = crate::helpers::unique_test_account();
+    crate::helpers::ensure_test_account(&engine, &account)
+        .await
+        .unwrap();
+    let name = "StreamReenableRead";
+    engine
+        .create_table(
+            &account,
+            CreateTableInput {
+                table_name: name.to_owned(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "id".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "id".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                stream_specification: Some(StreamSpecification {
+                    stream_enabled: true,
+                    stream_view_type: Some(StreamViewType::KeysOnly),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    activate(&engine).await;
+    for n in 0..10 {
+        put_n(&engine, &account, name, n).await;
+    }
+    set_stream(
+        &engine,
+        &account,
+        name,
+        serde_json::json!({"StreamEnabled": false}),
+    )
+    .await
+    .unwrap();
+    let new_arn = set_stream(
+        &engine,
+        &account,
+        name,
+        serde_json::json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}),
+    )
+    .await
+    .unwrap()
+    .latest_stream_arn
+    .unwrap();
+    for n in 10..110 {
+        put_n(&engine, &account, name, n).await;
+    }
+    let mut held = Vec::new();
+    for shard in describe_stream(&engine, &account, &new_arn).await.shards {
+        let n = read_all(&engine, &account, &new_arn, &shard.shard_id)
+            .await
+            .len();
+        if n > 0 {
+            held.push((shard.shard_id, n));
+        }
+    }
+    assert_eq!(held.len(), 1, "{held:?}");
+    let (shard, n) = &held[0];
+    assert_eq!(*n, 100);
+    let (records, last) = engine
+        .get_stream_records(&account, &new_arn, shard, None, 16)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 16);
+    assert_eq!(
+        last.as_deref(),
+        Some(records[15].dynamodb.sequence_number.as_str())
+    );
 }

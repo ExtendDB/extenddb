@@ -67,8 +67,8 @@ pub const GSI_BACKFILL_TEST_GATE: &str = "gsi_backfill_test_gate";
 /// MongoDB builds do not compile the hook.
 pub const UNKNOWN_COMMIT_TEST_GATE: &str = "unknown_commit_test_gate";
 
-/// Minimum milliseconds an UpdateTable-created vector index stays in `CREATING`
-/// before its `ACTIVE` flip.
+/// Minimum milliseconds an UpdateTable-created vector index reports `CREATING`
+/// with `Backfilling: true` before its `ACTIVE` flip.
 ///
 /// The service's online-index machinery never completes an added index
 /// instantly (~17 minutes observed for a 25-item table, eu-west-2, 2026-08-11),
@@ -82,7 +82,12 @@ pub const UNKNOWN_COMMIT_TEST_GATE: &str = "unknown_commit_test_gate";
 pub const VECTOR_INDEX_MIN_CREATING_MS: &str = "vector_index_min_creating_ms";
 
 /// Milliseconds to hold a new vector index in the resource-allocation phase before
-/// its backfill starts.
+/// its backfill starts, when that is longer than `control_plane_delay_seconds`.
+///
+/// The phase lasts `control_plane_delay_seconds`, the delay of the other simulated
+/// control-plane transitions. On the service it lasted 25 to 35 s on four tables
+/// (us-east-1, 2026-12-16): the index reported `Backfilling` false, and a search
+/// of it was answered as for an index the table does not have.
 ///
 /// Zero, and meant to stay zero outside tests, exactly like
 /// [`VECTOR_BACKFILL_BATCH_DELAY_MS`] above and for the same kind of reason. The
@@ -91,14 +96,24 @@ pub const VECTOR_INDEX_MIN_CREATING_MS: &str = "vector_index_min_creating_ms";
 /// backfill is running. Both halves are measured behaviour, so both deserve a wire
 /// test.
 ///
-/// Without this there is no deterministic way to observe the first half from a
-/// client: the allocation phase exists only between the catalog row's insert and
-/// the flip to `Backfilling: true`, the second of them inside the detached build task; the window is therefore a task
-/// spawn wide, so a test could only race it. A race that asserts a whole measured string is worse than
-/// no test, because it fails for reasons unrelated to the rule.
-///
-/// Unset, nothing waits and no branch is taken.
+/// A test of the first half holds the phase open with this value. Otherwise it
+/// races a window of `control_plane_delay_seconds` (0.05 s in the test runs), and
+/// a race that asserts a whole measured string is worse than no test, because it
+/// fails for reasons unrelated to the rule.
 pub const VECTOR_ALLOCATION_PHASE_DELAY_MS: &str = "vector_allocation_phase_delay_ms";
+
+/// The accounts whose SearchVectors requests accept the extended
+/// `SearchConditionExpression` grammar: `all` (the default when the row is
+/// absent or empty), `off`, or a comma-separated list of 12-digit account
+/// IDs. Read by a SearchVectors request whose answer depends on it, so a
+/// change applies without a restart.
+#[cfg(feature = "search-inequality-filters")]
+pub const SEARCH_INEQUALITY_FILTERS: &str = "search_inequality_filters";
+
+/// The value a server uses for [`SEARCH_INEQUALITY_FILTERS`] when the
+/// catalog has no row for it.
+#[cfg(feature = "search-inequality-filters")]
+pub const SEARCH_INEQUALITY_FILTERS_DEFAULT: &str = "all";
 
 /// Resolve a caller-supplied settings key to its canonical name.
 ///

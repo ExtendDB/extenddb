@@ -27,10 +27,13 @@ mod cql;
 mod guarded;
 mod locks;
 // Frozen once released: neither rustfmt nor a later clippy lint may require
-// an edit that changes its checksum.
+// an edit that changes their checksums.
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
 mod m0006_backup_catalog_index;
+#[rustfmt::skip]
+#[allow(clippy::all, deprecated)]
+mod m0014_principal_creation_seconds;
 pub mod postcheck;
 mod registrar;
 mod registrations;
@@ -47,6 +50,7 @@ use extenddb_storage::migrations::{
 };
 
 pub use agreement::AGREEMENT_TIMEOUT;
+pub(crate) use agreement::wait_for_agreement;
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) use backend::stopped;
 pub use backend::{CassandraMigrations, CassandraStores};
@@ -54,8 +58,8 @@ pub use commands::CassandraCatalogMigrations;
 pub(crate) use commands::lease_of;
 pub use connect::Deployment;
 pub(crate) use connect::{
-    LOCKED_DDL_TIMEOUT, REQUEST_TIMEOUT, alter_steps, cluster_datacenters, replication_differs,
-    tables_of,
+    LOCKED_DDL_TIMEOUT, REQUEST_TIMEOUT, UNLOCKED_DDL_TIMEOUT, alter_steps, cluster_datacenters,
+    is_account_keyspace, is_deployment_keyspace, replication_differs, tables_of,
 };
 // Public for the integration tests only.
 #[cfg(any(test, feature = "test-util"))]
@@ -207,6 +211,24 @@ pub(crate) const RELEASED: &[Released] = &[
         convergent: true,
         rebless: None,
     },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "9543662e439593cede6ee1d70a7e03135eaba09fa23d9aa58ad3233fcf0796c0",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "00ca078e1219fa28488341ab024ae6e553be9b67b171d7e9d88acf93373c5b1d",
+        fingerprint: Some("0014_principal_creation_seconds/cassandra/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
 ];
 
 /// This backend's entry for every id. Public so `migrate --list` can print
@@ -313,6 +335,33 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
             "access_key_id is the primary key of access_keys, and an import writes with IF NOT \
              EXISTS, so an ID can be stored once",
         ),
+        MigrationId::EscapeControlChars => Migration::NotApplicable(
+            "Cassandra stores U+0000 in strings as written, so its stored form of strings does \
+             not change",
+        ),
+        // Breaking: an earlier release reads a creation time in whole
+        // seconds, so a user or role that this release creates would have
+        // another aws:userid on a server of that release. Not convergent: a
+        // second run would set to whole seconds the creation time of a user
+        // or role created since the first, and change its aws:userid.
+        MigrationId::PrincipalCreationSeconds => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: false,
+            bodies: vec![StoreBody::code(
+                StoreKind::Catalog,
+                &m0014_principal_creation_seconds::PrincipalCreationSeconds,
+                m0014_principal_creation_seconds::SOURCE,
+            )],
+        },
+        MigrationId::TableClassUpdates => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations/catalog",
+                "0015_table_class_updates.cql"
+            )],
+        },
     }
 }
 

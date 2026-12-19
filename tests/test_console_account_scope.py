@@ -252,9 +252,9 @@ PAGES: dict[str, Callable[[Account], str]] = {
     "user": lambda a: f"/accounts/{a.id}/users/{a.owner}",
     "group": lambda a: f"/accounts/{a.id}/groups/{a.group}",
     "role": lambda a: f"/accounts/{a.id}/roles/{a.role}",
-    "new-user-form": lambda a: f"/accounts/{a.id}/users/new",
-    "new-group-form": lambda a: f"/accounts/{a.id}/groups/new",
-    "new-role-form": lambda a: f"/accounts/{a.id}/roles/new",
+    "new-user-form": lambda a: f"/accounts/{a.id}/new-user",
+    "new-group-form": lambda a: f"/accounts/{a.id}/new-group",
+    "new-role-form": lambda a: f"/accounts/{a.id}/new-role",
     "user-policy-form": lambda a: f"/accounts/{a.id}/users/{a.owner}/policies/new",
     "group-policy-form": lambda a: f"/accounts/{a.id}/groups/{a.group}/policies/new",
     "role-policy-form": lambda a: f"/accounts/{a.id}/roles/{a.role}/policies/new",
@@ -266,21 +266,21 @@ PAGES: dict[str, Callable[[Account], str]] = {
 FORMS: dict[str, Callable[[Account], tuple[str, dict[str, str]]]] = {
     "delete-account": lambda a: (f"/accounts/{a.id}/delete", {}),
     "create-user": lambda a: (
-        f"/accounts/{a.id}/users/new", {"user_name": f"new-{a.owner}", "password": ""}),
+        f"/accounts/{a.id}/new-user", {"user_name": f"new-{a.owner}", "password": ""}),
     "delete-user": lambda a: (f"/accounts/{a.id}/users/{a.peer}/delete", {}),
     "create-access-key": lambda a: (
         f"/accounts/{a.id}/users/{a.owner}/access-keys/new", {}),
     "delete-access-key": lambda a: (
         f"/accounts/{a.id}/users/{a.owner}/access-keys/{a.owner_key}/delete", {}),
     "create-group": lambda a: (
-        f"/accounts/{a.id}/groups/new", {"group_name": f"new-{a.group}"}),
+        f"/accounts/{a.id}/new-group", {"group_name": f"new-{a.group}"}),
     "delete-group": lambda a: (f"/accounts/{a.id}/groups/{a.group}/delete", {}),
     "add-group-member": lambda a: (
         f"/accounts/{a.id}/groups/{a.group}/members/add", {"user_name": a.peer}),
     "remove-group-member": lambda a: (
         f"/accounts/{a.id}/groups/{a.group}/members/{a.owner}/remove", {}),
     "create-role": lambda a: (
-        f"/accounts/{a.id}/roles/new",
+        f"/accounts/{a.id}/new-role",
         {"role_name": f"new-{a.role}", "trust_policy": json.dumps(_trust_policy(a.id))}),
     "delete-role": lambda a: (f"/accounts/{a.id}/roles/{a.role}/delete", {}),
     "put-user-policy": lambda a: (

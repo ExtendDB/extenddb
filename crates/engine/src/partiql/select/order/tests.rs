@@ -28,6 +28,8 @@ fn refusal(sql: &str, keys: KeyNames<'_>) -> Option<String> {
 const INDEX: KeyNames<'static> = KeyNames {
     partition: "g",
     sort: Some("gs"),
+    table: None,
+    global: false,
 };
 
 const ATTRIBUTE: &str = "in ORDER BY clause must be part of the primary key";

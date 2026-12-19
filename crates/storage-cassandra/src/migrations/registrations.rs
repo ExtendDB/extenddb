@@ -36,7 +36,7 @@ use tokio::time::Instant;
 
 use super::connect::{nullable, rows, send, table_exists};
 use super::locks::MigrationLock;
-use crate::cassandra_util::CassandraSession;
+use crate::cassandra_util::{CassandraSession, on_session};
 
 /// The times of a serving registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,13 +197,13 @@ pub(crate) async fn wait_for_no_servers(
 
 /// The nodes the driver reports down, or "none".
 fn down_nodes(session: &CassandraSession) -> String {
-    let metadata = session.cluster_metadata();
-    let mut down: Vec<String> = metadata
+    let mut down: Vec<String> = on_session!(session, session => session
+        .cluster_metadata()
         .nodes()
         .values()
         .filter(|n| n.state() == cdrs_tokio::cluster::topology::NodeState::Down)
         .map(|n| n.broadcast_rpc_address().to_string())
-        .collect();
+        .collect());
     down.sort();
     if down.is_empty() {
         "none".to_owned()

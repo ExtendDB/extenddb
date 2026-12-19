@@ -7,7 +7,8 @@ use serde_json::json;
 
 use super::*;
 use crate::partiql::PartiqlExecutor;
-use crate::partiql::test_context::{block_on, catalog_context};
+use crate::partiql::test_context::{Fixed, block_on};
+use crate::test_context::catalog_context;
 use crate::{handle_create_table, handle_put_item};
 
 /// Two walks of a SELECT that names whole items of one partition with `Limit`,
@@ -34,7 +35,11 @@ const WALKS: [(&str, &str, i64, &str); 2] = [
 #[test]
 fn only_a_key_that_has_an_item_takes_a_unit_of_the_limit() {
     block_on(async {
-        let ctx = catalog_context().await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = OperationContext {
+            item_authorizer: Some(Fixed::allowing()),
+            ..catalog_context(&dir).await
+        };
         let attribute = |name: &str| json!({ "AttributeName": name, "AttributeType": "S" });
         let table = json!({
             "TableName": "pages",
