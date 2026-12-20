@@ -26,6 +26,18 @@ the same one for the same request, so no row pins that case. After each row
 the tables get back exactly the index ``gexist``, so that a row which fails
 by changing the indexes leaves the next row the same tables.
 
+A request that carries ``BillingMode`` is checked against that mode before
+the table is read: with ``PROVISIONED`` a ``Create`` without throughput gets
+``... ProvisionedThroughput is not specified for index: <name>``, and with
+``PAY_PER_REQUEST`` a ``Create`` with it gets ``... ProvisionedThroughput
+should not be specified for index: <name> when BillingMode is
+PAY_PER_REQUEST``, ahead of a table member. Otherwise the table member answers
+(with ``PROVISIONED``, the table throughput the mode requires). The
+``WITH_BILLING_MODE`` rows were measured on 2026-12-20 on a PROVISIONED table
+(1 and 1) and a PAY_PER_REQUEST table with no GSI and on a table that does not
+exist, twice each, with the same answers on all three; the
+``BILLING_MODE_ORDER`` rows on the table that does not exist.
+
 The tests below them pin the order against faults the service answers first:
 a stream change beside the ``Create``, and a PROVISIONED table that is
 CREATING or DELETING, each on a table of its own, and an index the shared
@@ -246,6 +258,87 @@ for _label, _member, _message in COMPANIONS:
             )
         )
 
+TO_PROVISIONED = {"BillingMode": "PROVISIONED", "ProvisionedThroughput": PT}
+TO_ON_DEMAND = {"BillingMode": "PAY_PER_REQUEST"}
+
+
+def not_specified(index):
+    return f"{INVALID}ProvisionedThroughput is not specified for index: {index}"
+
+
+def not_on_demand(index):
+    return (
+        f"{INVALID}ProvisionedThroughput should not be specified for index: {index} "
+        "when BillingMode is PAY_PER_REQUEST"
+    )
+
+
+# (id, GlobalSecondaryIndexUpdates, table members, message)
+WITH_BILLING_MODE = [
+    ("PROVISIONED, without throughput", [create("gsin")], TO_PROVISIONED, not_specified("gsin")),
+    ("PROVISIONED, with throughput", [create("gsin", pt=PT)], TO_PROVISIONED, COMPANIONS[0][2]),
+    ("PAY_PER_REQUEST, with throughput", [create("gsin", pt=PT)], TO_ON_DEMAND, not_on_demand("gsin")),
+]
+for _label, _member, _message in COMPANIONS[1:]:
+    for _mode, _members, _pt, _expected in (
+        ("PROVISIONED", TO_PROVISIONED, None, not_specified("gsin")),
+        ("PROVISIONED", TO_PROVISIONED, PT, COMPANIONS[0][2]),
+        ("PAY_PER_REQUEST", TO_ON_DEMAND, PT, not_on_demand("gsin")),
+        ("PAY_PER_REQUEST", TO_ON_DEMAND, None, _message),
+    ):
+        _with = "with" if _pt else "without"
+        WITH_BILLING_MODE.append(
+            (f"{_mode}, {_label}, {_with} throughput", [create("gsin", pt=_pt)],
+             {**_members, **_member}, _expected)
+        )
+for _id, _updates, _members, _message in WITH_BILLING_MODE:
+    for _table in ("prov", "ppr"):
+        _mode = "provisioned" if _table == "prov" else "on-demand"
+        BEFORE.append((f"BillingMode {_id}, {_mode}", _table, _updates, defs("h"), _message, _members))
+
+# (id, GlobalSecondaryIndexUpdates, AttributeDefinitions, table members, message)
+BILLING_MODE_ORDER = [
+    ("PROVISIONED, the first Create without throughput",
+     [create("gsia", pt=PT), create("gsib", key="i")], defs("h", "i"), TO_PROVISIONED,
+     not_specified("gsib")),
+    ("PAY_PER_REQUEST, the first Create with throughput",
+     [create("gsia"), create("gsib", key="i", pt=PT)], defs("h", "i"), TO_ON_DEMAND,
+     not_on_demand("gsib")),
+    ("PROVISIONED, ahead of an undefined key", [create("gsin", key="zz")], defs("h"),
+     TO_PROVISIONED, not_specified("gsin")),
+    ("PAY_PER_REQUEST, ahead of an undefined key", [create("gsin", key="zz", pt=PT)], defs("h"),
+     TO_ON_DEMAND, not_on_demand("gsin")),
+    ("PROVISIONED, after no AttributeDefinitions", [create("gsin")], None, TO_PROVISIONED,
+     f"{INVALID}AttributeDefinitions is not specified for index: gsin"),
+    ("PAY_PER_REQUEST, after no AttributeDefinitions", [create("gsin", pt=PT)], None,
+     TO_ON_DEMAND, f"{INVALID}AttributeDefinitions is not specified for index: gsin"),
+    ("PROVISIONED, after two actions in an element",
+     [{"Create": create("gsin")["Create"], "Delete": {"IndexName": "other"}}], defs("h"),
+     TO_PROVISIONED,
+     f"{INVALID}Only one global secondary index action is allowed per "
+     "GlobalSecondaryIndexUpdate object"),
+    ("PAY_PER_REQUEST, ahead of an index Update with WarmThroughput and throughput",
+     [create("gsin", pt=PT),
+      {"Update": {"IndexName": "gsi2", "WarmThroughput": {"ReadUnitsPerSecond": 13000},
+                  "ProvisionedThroughput": PT}}],
+     defs("h"), TO_ON_DEMAND, not_on_demand("gsin")),
+]
+for _mode, _members, _pt, _expected in (
+    ("PROVISIONED", TO_PROVISIONED, None, not_specified("gsin")),
+    ("PAY_PER_REQUEST", TO_ON_DEMAND, PT, not_on_demand("gsin")),
+):
+    for _label, _extra in (
+        ("a stream disable", {"StreamSpecification": {"StreamEnabled": False}}),
+        ("a stream enable without a view type", {"StreamSpecification": {"StreamEnabled": True}}),
+        ("a stream enable with a view type",
+         {"StreamSpecification": {"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"}}),
+        ("a table WarmThroughput", {"WarmThroughput": {"ReadUnitsPerSecond": 13000}}),
+    ):
+        BILLING_MODE_ORDER.append(
+            (f"{_mode}, ahead of {_label}", [create("gsin", pt=_pt)], defs("h"),
+             {**_members, **_extra}, _expected)
+        )
+
 
 def table_name():
     return f"extenddb-test-{uuid.uuid4().hex[:12]}"
@@ -414,3 +507,31 @@ def test_a_table_member_answers_ahead_of_a_missing_table(
         )
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    "updates, members, expected",
+    [row[1:] for row in WITH_BILLING_MODE],
+    ids=[row[0] for row in WITH_BILLING_MODE],
+)
+def test_the_request_s_billing_mode_answers_ahead_of_a_missing_table(
+    dynamodb_client_no_validation, unique_table_name, updates, members, expected
+):
+    # Measured on 2026-12-20 on a table that does not exist, twice each.
+    client = dynamodb_client_no_validation
+    got = refused(lambda: update(client, unique_table_name, updates, defs("h"), members))
+    assert got == expected
+
+
+@pytest.mark.parametrize(
+    "updates, definitions, members, expected",
+    [row[1:] for row in BILLING_MODE_ORDER],
+    ids=[row[0] for row in BILLING_MODE_ORDER],
+)
+def test_the_request_s_billing_mode_against_the_other_rules(
+    dynamodb_client_no_validation, unique_table_name, updates, definitions, members, expected
+):
+    # Measured on 2026-12-20 on a table that does not exist, twice each.
+    client = dynamodb_client_no_validation
+    got = refused(lambda: update(client, unique_table_name, updates, definitions, members))
+    assert got == expected

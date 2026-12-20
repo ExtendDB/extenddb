@@ -53,11 +53,10 @@
 //! branch, after the table status and held index refusals of
 //! `refuse_ahead_of_the_maxima` and before the provisioned maxima.
 //!
-//! A request that carries `BillingMode` is not checked here: the service
-//! answers other sentences for it (measured on 2026-12-17, not reproduced by
-//! ExtendDB), and the unit test
-//! `a_request_with_billing_mode_is_left_to_the_other_rules` pins that both
-//! rules leave it.
+//! A request that carries `BillingMode` is checked against that mode, before
+//! the table is read, by `refuse_create_against_request_billing_mode`, and
+//! the unit test `a_request_with_billing_mode_is_left_to_the_other_rules`
+//! pins that the two rules above leave it.
 //!
 //! The stores check the same two rules again, with the same functions from
 //! `extenddb_core::validation::gsi_create_billing`, against the billing mode
@@ -83,8 +82,65 @@ pub(crate) fn has_create_without_throughput(input: &UpdateTableInput) -> bool {
             .any(|c| c.provisioned_throughput.is_none())
 }
 
+/// Refuse an index `Create` against the request's `BillingMode`: with
+/// `PROVISIONED`, the first `Create` without `ProvisionedThroughput` ("is not
+/// specified for index"), and with `PAY_PER_REQUEST`, the first `Create` with
+/// it ("should not be specified for index ... when BillingMode is
+/// PAY_PER_REQUEST"). Measured in us-east-1 on 2026-12-20, twice per request,
+/// on a PROVISIONED table at 1/1, a PAY_PER_REQUEST table and a table that does
+/// not exist, with the same answers on all three: these answer before the
+/// table is read, before a table `ProvisionedThroughput`, `SSESpecification`,
+/// `TableClass` or `DeletionProtectionEnabled` beside the `Create`, before a
+/// `StreamSpecification` (a disable, an enable with or without a view type), a
+/// table or index `WarmThroughput`, a bare index `Update` and an undefined key
+/// attribute, and after a missing `AttributeDefinitions`, the rule of one
+/// action per element, the rule of one update per index and the index name
+/// constraints. With two `Create` elements the first that breaks the rule is
+/// named.
+///
+/// # Errors
+///
+/// `ValidationException` naming the index.
+pub(crate) fn refuse_create_against_request_billing_mode(
+    input: &UpdateTableInput,
+) -> Result<(), DynamoDbError> {
+    use extenddb_core::types::BillingMode;
+    let mut creates = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.create.as_ref());
+    let message = match input.billing_mode {
+        Some(BillingMode::Provisioned) => {
+            creates
+                .find(|c| c.provisioned_throughput.is_none())
+                .map(|c| {
+                    format!(
+                        "One or more parameter values were invalid: ProvisionedThroughput is not \
+                     specified for index: {}",
+                        c.index_name
+                    )
+                })
+        }
+        Some(BillingMode::PayPerRequest) => creates
+            .find(|c| c.provisioned_throughput.is_some())
+            .map(|c| {
+                format!(
+                    "One or more parameter values were invalid: ProvisionedThroughput should not \
+                     be specified for index: {} when BillingMode is PAY_PER_REQUEST",
+                    c.index_name
+                )
+            }),
+        None => None,
+    };
+    match message {
+        Some(message) => Err(DynamoDbError::ValidationException(message)),
+        None => Ok(()),
+    }
+}
+
 /// Refuse an index `Create` beside a table member that the service answers
-/// first, when the request carries no `BillingMode`: a table
+/// first: a table
 /// `ProvisionedThroughput` ("You cannot create or delete index while updating
 /// table IOPS"), then `SSESpecification`, `TableClass` and
 /// `DeletionProtectionEnabled` with their only-operation sentences, in that
@@ -95,7 +151,12 @@ pub(crate) fn has_create_without_throughput(input: &UpdateTableInput) -> bool {
 /// table, so it is checked before the table is read, ahead of both billing
 /// mode rules below. A table `OnDemandThroughput` beside the `Create` is not
 /// one of these members. A request with a `StreamSpecification` is left to
-/// the stream rules.
+/// the stream rules. With `BillingMode` in the request, a `Create` that
+/// `refuse_create_against_request_billing_mode` leaves gets the same
+/// sentences, on both stored modes and on a missing table (measured
+/// 2026-12-20): with `PROVISIONED` the table `ProvisionedThroughput` it
+/// requires answers the IOPS sentence, and with `PAY_PER_REQUEST` the member
+/// sentences answer in the order above.
 ///
 /// # Errors
 ///
@@ -113,7 +174,7 @@ pub(crate) fn refuse_create_beside_table_change(
         .flatten()
         .any(|u| u.create.is_some());
     // A stream change beside them is answered by the stream rules.
-    if input.billing_mode.is_some() || input.stream_specification.is_some() || !creates {
+    if input.stream_specification.is_some() || !creates {
         return Ok(());
     }
     let sentence = if input.provisioned_throughput.is_some() {
@@ -326,8 +387,8 @@ mod tests {
                 );
             }
         }
-        // No Create, a Delete only, a table OnDemandThroughput, BillingMode or
-        // a stream change: left to the other rules.
+        // No Create, a Delete only, a table OnDemandThroughput or a stream
+        // change: left to the other rules.
         let stream = json!({
             "TableName": "t",
             "DeletionProtectionEnabled": false,
@@ -345,9 +406,71 @@ mod tests {
         body["OnDemandThroughput"] =
             json!({ "MaxReadRequestUnits": 10, "MaxWriteRequestUnits": 10 });
         refuse_create_beside_table_change(&serde_json::from_value(body).unwrap()).unwrap();
-        let mut billing = input(json!([create("gsin", "h", false)]), Some("PROVISIONED"));
-        billing.deletion_protection_enabled = Some(false);
-        refuse_create_beside_table_change(&billing).unwrap();
+        // With BillingMode: PROVISIONED carries the table throughput it
+        // requires, so the IOPS sentence; PAY_PER_REQUEST the member's.
+        let mut provisioned = input(json!([create("gsin", "h", true)]), Some("PROVISIONED"));
+        provisioned.deletion_protection_enabled = Some(false);
+        provisioned.provisioned_throughput = Some(extenddb_core::types::ProvisionedThroughput {
+            read_capacity_units: 1,
+            write_capacity_units: 1,
+        });
+        assert_eq!(
+            message(refuse_create_beside_table_change(&provisioned)),
+            CREATE_WHILE_UPDATING_IOPS
+        );
+        for (member, want) in [
+            (
+                "DeletionProtectionEnabled",
+                DELETION_PROTECTION_MUST_BE_ONLY_OPERATION,
+            ),
+            ("TableClass", TABLE_CLASS_MUST_BE_ONLY_OPERATION),
+            ("SSESpecification", SSE_MUST_BE_ONLY_OPERATION),
+        ] {
+            let mut body = json!({
+                "TableName": "t",
+                "BillingMode": "PAY_PER_REQUEST",
+                "GlobalSecondaryIndexUpdates": [create("gsin", "h", false)],
+            });
+            body[member] = match member {
+                "DeletionProtectionEnabled" => json!(false),
+                "TableClass" => json!("STANDARD"),
+                _ => json!({ "Enabled": false }),
+            };
+            let r: UpdateTableInput = serde_json::from_value(body).unwrap();
+            assert_eq!(
+                message(refuse_create_beside_table_change(&r)),
+                want,
+                "{member}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_against_the_request_s_billing_mode_names_the_first_such_index() {
+        let both = json!([create("gsia", "h", true), create("gsib", "i", false)]);
+        let swapped = json!([create("gsia", "h", false), create("gsib", "i", true)]);
+        assert_eq!(
+            message(refuse_create_against_request_billing_mode(&input(
+                both.clone(),
+                Some("PROVISIONED")
+            ))),
+            "One or more parameter values were invalid: ProvisionedThroughput is not specified \
+             for index: gsib"
+        );
+        assert_eq!(
+            message(refuse_create_against_request_billing_mode(&input(
+                swapped,
+                Some("PAY_PER_REQUEST")
+            ))),
+            "One or more parameter values were invalid: ProvisionedThroughput should not be \
+             specified for index: gsib when BillingMode is PAY_PER_REQUEST"
+        );
+        // A Create that fits the mode, and a request without BillingMode, pass.
+        let fits = json!([create("gsin", "h", true)]);
+        refuse_create_against_request_billing_mode(&input(fits, Some("PROVISIONED"))).unwrap();
+        let fits = json!([create("gsin", "h", false)]);
+        refuse_create_against_request_billing_mode(&input(fits, Some("PAY_PER_REQUEST"))).unwrap();
+        refuse_create_against_request_billing_mode(&input(both, None)).unwrap();
     }
 
     #[test]

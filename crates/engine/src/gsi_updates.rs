@@ -240,6 +240,7 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
     }
     let mut defined =
         crate::gsi_create_keys::DefinedNames::new(input.attribute_definitions.as_deref());
+    let mut billing_checked = false;
     for update in updates {
         let actions = usize::from(update.create.is_some())
             + usize::from(update.update.is_some())
@@ -269,6 +270,13 @@ pub(crate) fn validate_gsi_updates(input: &UpdateTableInput) -> Result<(), Dynam
             }
         }
         if let Some(create) = &update.create {
+            // The request's BillingMode against every Create answers before
+            // the first key schema rule, after a missing AttributeDefinitions
+            // (measured 2026-12-20).
+            if !billing_checked && input.attribute_definitions.is_some() {
+                crate::gsi_billing_throughput::refuse_create_against_request_billing_mode(input)?;
+            }
+            billing_checked = true;
             crate::gsi_create_keys::validate_create_key_schema(create, &mut defined)?;
         }
     }
