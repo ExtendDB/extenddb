@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Issue #1638: a `[storage.tls]` table, the backend's TLS section written one
-//! level too high, is refused by `extenddb_config::load` and by `extenddb
-//! stop`, rather than dropped. The test removes variables of the process, so
+//! level too high, is refused by `extenddb_config::load`, by `extenddb stop`
+//! and by `extenddb init --backend`, rather than dropped. The test removes variables of the process, so
 //! it is the only test in this binary.
 
 #![cfg(all(unix, feature = "postgres"))]
@@ -41,8 +41,7 @@ fn a_storage_table_that_names_no_backend_is_refused_by_load_and_stop() {
     let err = extenddb_config::load(path).expect_err("[storage.tls] is refused");
     let err = format!("{err:#}");
     assert!(
-        err.contains("unknown key `tls` in [storage]")
-            && err.contains("did you mean [storage.postgres.tls]?"),
+        err.contains("unknown key `tls` in [storage]") && !err.contains("did you mean"),
         "{err}"
     );
 
@@ -61,4 +60,42 @@ fn a_storage_table_that_names_no_backend_is_refused_by_load_and_stop() {
         "{stderr}"
     );
     assert!(!stderr.contains("18443"), "{stderr}");
+
+    // `init --backend`, which does not load the whole file, refuses it too,
+    // before any database or file work; so does `init` with no file and the
+    // table set through the environment.
+    let missing = tmp.join("absent.toml");
+    let missing = missing.to_str().expect("a UTF-8 path");
+    for (config, var) in [
+        (path, None),
+        (
+            missing,
+            Some(("EXTENDDB__STORAGE__TLS__CA_PATH", "/etc/ca.pem")),
+        ),
+    ] {
+        let mut init = Command::new(env!("CARGO_BIN_EXE_extenddb"));
+        init.args([
+            "init",
+            "--backend",
+            "postgres",
+            "--overwrite",
+            "--config",
+            config,
+        ])
+        .env("HOME", &tmp);
+        if let Some((name, value)) = var {
+            init.env(name, value);
+        }
+        let out = init.output().expect("run extenddb init");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{config}: {stderr}");
+        assert!(
+            stderr.contains("unknown key `tls` in [storage]"),
+            "{config}: {stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("=== extenddb init"),
+            "{config}: {stderr}"
+        );
+    }
 }

@@ -295,6 +295,39 @@ fn server_foreground_refuses_a_value_that_is_not_a_boolean() {
     }
 }
 
+/// A stand-in for the Cassandra section's deserializer: a required key and
+/// one table, `tls`, both refusing unknown keys as the real ones do.
+fn cassandra_section(table: &toml::Table) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Tls {
+        ca_path: Option<String>,
+        server_name: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Section {
+        contact_points: Vec<String>,
+        tls: Option<Tls>,
+    }
+    extenddb_storage::config::parse_table::<Section>(table, "cassandra").map(drop)
+}
+
+/// A stand-in for a backend section with no table, as PostgreSQL's, SQLite's
+/// and MongoDB's: a required key and an optional scalar.
+fn flat_section(table: &toml::Table) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Section {
+        connection_string: String,
+        path: Option<String>,
+    }
+    extenddb_storage::config::parse_table::<Section>(table, "postgres").map(drop)
+}
+
 /// The `[storage]` table of a TOML file body.
 fn storage_table(file: &str) -> toml::Table {
     let root: toml::Table = file.parse().expect("the file is TOML");
@@ -312,7 +345,7 @@ fn a_table_under_storage_that_names_no_backend_is_refused() {
          [storage.tls]\nca_path = \"/etc/ca.pem\"\nserver_name = \"node1\"\n",
     );
     assert_eq!(
-        check_storage_keys(&storage, "cassandra"),
+        check_storage_keys(&storage, "cassandra", cassandra_section),
         Err(
             "unknown key `tls` in [storage]; it accepts `backend` and the \
              [storage.postgres|sqlite|mongodb|cassandra] sections; \
@@ -331,7 +364,7 @@ fn a_scalar_under_storage_other_than_backend_is_refused() {
          [storage.sqlite]\npath = \":memory:\"\n",
     );
     assert_eq!(
-        check_storage_keys(&storage, "sqlite"),
+        check_storage_keys(&storage, "sqlite", flat_section),
         Err(
             "unknown key `docs_dir` in [storage]; it accepts `backend` and the \
              [storage.postgres|sqlite|mongodb|cassandra] sections"
@@ -352,9 +385,12 @@ fn storage_accepts_backend_and_every_backend_section() {
          [storage.cassandra]\ncontact_points = [\"127.0.0.1:9042\"]\n\
          [storage.cassandra.tls]\nca_path = \"/etc/ca.pem\"\n",
     );
-    assert_eq!(check_storage_keys(&storage, "postgres"), Ok(()));
+    assert_eq!(
+        check_storage_keys(&storage, "postgres", flat_section),
+        Ok(())
+    );
     let storage = storage_table("[storage.sqlite]\npath = \":memory:\"\n");
-    assert_eq!(check_storage_keys(&storage, "sqlite"), Ok(()));
+    assert_eq!(check_storage_keys(&storage, "sqlite", flat_section), Ok(()));
 }
 
 /// An environment variable that names a table outside the backend sections
@@ -366,7 +402,8 @@ fn a_storage_table_from_the_environment_that_names_no_backend_is_refused() {
         &[("EXTENDDB__STORAGE__TLS__CA_PATH", "/etc/ca.pem")],
     );
     let storage: toml::Table = cfg.get("storage").expect("storage table");
-    let err = check_storage_keys(&storage, "cassandra").expect_err("`tls` is refused");
+    let err =
+        check_storage_keys(&storage, "cassandra", cassandra_section).expect_err("`tls` is refused");
     assert!(
         err.contains("unknown key `tls`") && err.contains("[storage.cassandra.tls]"),
         "{err}"
@@ -376,7 +413,10 @@ fn a_storage_table_from_the_environment_that_names_no_backend_is_refused() {
         &[("EXTENDDB__STORAGE__CASSANDRA__TLS__CA_PATH", "/etc/ca.pem")],
     );
     let storage: toml::Table = cfg.get("storage").expect("storage table");
-    assert_eq!(check_storage_keys(&storage, "cassandra"), Ok(()));
+    assert_eq!(
+        check_storage_keys(&storage, "cassandra", cassandra_section),
+        Ok(())
+    );
 }
 
 /// The installed backend's own section is accepted when its name is not one
@@ -387,14 +427,13 @@ fn storage_accepts_the_installed_backend_section_by_its_own_name() {
         "[storage]\nbackend = \"foodb\"\n[storage.foodb]\nendpoint = \"x\"\n\
          [storage.postgres]\nconnection_string = \"postgresql://localhost/c\"\n",
     );
-    assert_eq!(check_storage_keys(&storage, "foodb"), Ok(()));
+    assert_eq!(check_storage_keys(&storage, "foodb", flat_section), Ok(()));
     // The name is accepted only as the installed backend's.
     assert_eq!(
-        check_storage_keys(&storage, "postgres"),
+        check_storage_keys(&storage, "postgres", flat_section),
         Err(
             "unknown key `foodb` in [storage]; it accepts `backend` and the \
-             [storage.postgres|sqlite|mongodb|cassandra] sections; \
-             did you mean [storage.postgres.foodb]?"
+             [storage.postgres|sqlite|mongodb|cassandra] sections"
                 .to_owned()
         )
     );
@@ -413,11 +452,47 @@ fn a_misspelled_backend_section_is_pointed_at_the_installed_one() {
     ] {
         let storage = storage_table(&format!("[storage.{key}]\nx = 1\n"));
         assert_eq!(
-            check_storage_keys(&storage, backend),
+            check_storage_keys(&storage, backend, flat_section),
             Err(format!(
                 "unknown key `{key}` in [storage]; it accepts `backend` and the \
                  [storage.postgres|sqlite|mongodb|cassandra] sections; \
                  did you mean [storage.{backend}]?"
+            )),
+            "{key}"
+        );
+    }
+}
+
+/// The nested hint names only a section the installed backend has: a backend
+/// without a `tls` table gives `[storage.tls]` no hint, nor a table that names
+/// a scalar key of the backend or a key it does not have at all.
+#[test]
+fn the_nested_hint_names_only_a_section_the_backend_has() {
+    for key in ["tls", "pg", "casandra", "path"] {
+        let storage = storage_table(&format!(
+            "[storage]\nbackend = \"postgres\"\n[storage.{key}]\nca_path = \"/etc/ca.pem\"\n"
+        ));
+        assert_eq!(
+            check_storage_keys(&storage, "postgres", flat_section),
+            Err(format!(
+                "unknown key `{key}` in [storage]; it accepts `backend` and the \
+                 [storage.postgres|sqlite|mongodb|cassandra] sections"
+            )),
+            "{key}"
+        );
+    }
+    // Cassandra has `tls` but not `pg` or `casandra`.
+    for (key, hint) in [
+        ("tls", "; did you mean [storage.cassandra.tls]?"),
+        ("pg", ""),
+        ("casandra", ""),
+    ] {
+        let storage = storage_table(&format!("[storage.{key}]\nca_path = \"/etc/ca.pem\"\n"));
+        assert_eq!(
+            check_storage_keys(&storage, "cassandra", cassandra_section),
+            Err(format!(
+                "unknown key `{key}` in [storage]; it accepts `backend` and the \
+                 [storage.postgres|sqlite|mongodb|cassandra] sections{hint}"
             )),
             "{key}"
         );

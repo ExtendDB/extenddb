@@ -300,7 +300,8 @@ impl<'de> serde::Deserialize<'de> for StorageConfig {
         }
 
         if let Some(table) = value.as_table() {
-            check_storage_keys(table, backend).map_err(D::Error::custom)?;
+            check_storage_keys(table, backend, installed_backend_section)
+                .map_err(D::Error::custom)?;
         }
 
         // Get the backend-specific table (e.g., [storage.postgres])
@@ -330,15 +331,20 @@ const STORAGE_BACKEND_SECTIONS: [&str; 4] = ["postgres", "sqlite", "mongodb", "c
 /// Refuse a key of `[storage]` that is neither `backend` nor the section of a
 /// backend (issue #1638). A table written one level too high, such as
 /// `[storage.tls]` for `[storage.cassandra.tls]`, would otherwise be dropped
-/// without a word.
-fn check_storage_keys(table: &toml::Table, backend: &str) -> Result<(), String> {
+/// without a word. `section` is the backend's section deserializer, asked
+/// whether the nested hint names a section that exists.
+fn check_storage_keys(
+    table: &toml::Table,
+    backend: &str,
+    section: fn(&toml::Table) -> Result<(), String>,
+) -> Result<(), String> {
     for (key, value) in table {
         if key == "backend" || key == backend || STORAGE_BACKEND_SECTIONS.contains(&key.as_str()) {
             continue;
         }
         let hint = if looks_like_backend_name(key, backend) {
             format!("; did you mean [storage.{backend}]?")
-        } else if value.is_table() {
+        } else if value.is_table() && has_section(key, section) {
             format!("; did you mean [storage.{backend}.{key}]?")
         } else {
             String::new()
@@ -349,6 +355,26 @@ fn check_storage_keys(table: &toml::Table, backend: &str) -> Result<(), String> 
         ));
     }
     Ok(())
+}
+
+/// The installed backend's deserializer of its `[storage.<backend>]` section.
+fn installed_backend_section(table: &toml::Table) -> Result<(), String> {
+    extenddb_storage::config::deserialize_storage_config(table).map(drop)
+}
+
+/// Whether the backend section that `section` reads has a table named `key`,
+/// such as `tls` in `[storage.cassandra]`, so that the nested hint names only
+/// a section that exists. `section` is asked with `{ key = {} }`: it refuses a
+/// key it does not have with "unknown field" and a key that is not a table
+/// with "invalid type", while for a table it succeeds or reports a missing
+/// field.
+fn has_section(key: &str, section: fn(&toml::Table) -> Result<(), String>) -> bool {
+    let mut probe = toml::Table::new();
+    probe.insert(key.to_owned(), toml::Value::Table(toml::Table::new()));
+    match section(&probe) {
+        Ok(()) => true,
+        Err(e) => e.contains("missing field"),
+    }
 }
 
 /// Whether `key` reads as a misspelled backend section name, such as
@@ -543,6 +569,35 @@ pub fn load(config_path: &str) -> anyhow::Result<AppConfig> {
         .build()
         .map_err(file_error)?;
     validated(config.try_deserialize()?)
+}
+
+/// Check only the keys of `[storage]`, from the file at `config_path` (when it
+/// exists) and the `EXTENDDB__STORAGE__*` variables, as [`load`] reads them.
+/// For a command that does not load the whole configuration, such as `init
+/// --backend`, which writes a new file: a table such as `[storage.tls]` is
+/// refused there too rather than dropped (issue #1638).
+///
+/// # Errors
+///
+/// The file does not parse, no backend is installed, or `[storage]` holds a
+/// key other than `backend` and the backend sections.
+pub fn check_storage_section(config_path: &str) -> anyhow::Result<()> {
+    let config = config::Config::builder()
+        .add_source(config::File::with_name(config_path).required(false))
+        .add_source(ProcessEnvironment)
+        .build()
+        .map_err(file_error)?;
+    let storage: Option<toml::Table> = match config.get("storage") {
+        Ok(table) => Some(table),
+        Err(config::ConfigError::NotFound(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let Some(storage) = storage else {
+        return Ok(());
+    };
+    let backend = extenddb_storage::backend_name()
+        .ok_or_else(|| anyhow::anyhow!("no storage backend installed"))?;
+    check_storage_keys(&storage, backend, installed_backend_section).map_err(anyhow::Error::msg)
 }
 
 /// A config file that does not parse, described without the text of the line:

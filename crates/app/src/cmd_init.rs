@@ -189,6 +189,11 @@ pub async fn run(args: InitArgs, release: &str) -> anyhow::Result<u8> {
              `cargo build --release --no-default-features --features {requested}`"
         );
     }
+    // `--backend` and a missing file skip the full load below, so the keys of
+    // `[storage]` are checked on their own: a `[storage.tls]` in the file or
+    // `EXTENDDB__STORAGE__TLS__*` is refused rather than dropped (#1638).
+    config::check_storage_section(&args.config)
+        .map_err(|e| anyhow::anyhow!("Failed to load config '{}': {e:#}", args.config))?;
     if args.backend.is_none() && Path::new(&args.config).exists() {
         let app_config = config::load(&args.config)?;
         if app_config.storage.backend != backend {
