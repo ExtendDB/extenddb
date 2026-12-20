@@ -120,7 +120,10 @@ pub(crate) async fn handle_request(
     // scratch buffer each grow by doubling, and the texts of raw values wait
     // in a list), the second only a
     // stack of the open containers (see request_parse), and the body is parsed once the caller is
-    // authenticated (#1416). No check before authentication reads a member of
+    // authenticated (#1416). `SearchVectors` skips this check because the
+    // service authenticates it before reading the body (measured 2026-12-19:
+    // unsigned, a cut SearchVectors body is MissingAuthenticationTokenException).
+    // No check before authentication reads a member of
     // the body: the operation comes from the X-Amz-Target header, and the
     // table name, ARN and limit checks run in `authorize_request`.
     // Do not parse the body into a tree above this line: the handler test in

@@ -20,7 +20,10 @@
 //! an over deep body only after it (measured 2026-11-19, us-east-1: unsigned, a
 //! 20000 wrapper PutItem is a `MissingAuthenticationTokenException`, and the
 //! same body without its last byte a `SerializationException`). The handler
-//! follows that order. Before authentication it builds no tree. It reads a
+//! follows that order, except for `SearchVectors`: the service authenticates
+//! before it reads that operation's body (measured 2026-12-19, us-east-1:
+//! unsigned `{"TableName":` is a `MissingAuthenticationTokenException`). Before
+//! authentication it builds no tree. It reads a
 //! body within [`UNAUTHENTICATED_PARSE_DEPTH`] with [`check_request_value`],
 //! unless the body is empty, and a deeper body with [`check_request_syntax`],
 //! which does not recurse. It builds the tree with [`parse_request_value`]
@@ -166,9 +169,9 @@ pub(crate) fn parse_request_value(body: &[u8], depth: usize) -> Result<Value, Dy
 }
 
 /// Parse a request body for `operation`, as [`parse_request_value`] does. A
-/// body whose `X-Amz-Target` names `SearchVectors` answers a JSON syntax fault
-/// with the parser's own text as a `ValidationException`; every other operation
-/// keeps the message-less `SerializationException`.
+/// body whose `X-Amz-Target` names `SearchVectors` answers an EOF fault with
+/// the parser's own text as a `ValidationException`; every other fault and
+/// every other operation keeps the message-less `SerializationException`.
 pub(crate) fn parse_request_value_for_operation(
     body: &[u8],
     depth: usize,
@@ -198,18 +201,21 @@ pub(crate) fn check_before_authentication(body: &[u8], depth: usize) -> Result<(
     check_before_authentication_for_operation(body, depth, "PutItem")
 }
 
-/// The check of [`check_before_authentication`] for `operation`. A syntax
-/// fault in a shallow `SearchVectors` body answers as the parse does, with the
-/// parser's text in a `ValidationException`.
+/// The check of [`check_before_authentication`] for `operation`. The service
+/// authenticates `SearchVectors` before it reads the body, so that operation
+/// skips the pre-authentication check.
 pub(crate) fn check_before_authentication_for_operation(
     body: &[u8],
     depth: usize,
     operation: &str,
 ) -> Result<(), DynamoDbError> {
+    if operation == "SearchVectors" {
+        return Ok(());
+    }
     if body.is_empty() {
         Ok(())
     } else if depth <= UNAUTHENTICATED_PARSE_DEPTH {
-        check_request_value_for_operation(body, depth, operation)
+        check_request_value(body, depth)
     } else {
         check_request_syntax(body)
     }
@@ -240,19 +246,10 @@ pub(crate) fn check_before_authentication_for_operation(
 /// compares the two over mutated bodies; it is not a proof that no other body
 /// differs.
 pub(crate) fn check_request_value(body: &[u8], depth: usize) -> Result<(), DynamoDbError> {
-    check_request_value_for_operation(body, depth, "PutItem")
-}
-
-/// The check of [`check_request_value`] for `operation`.
-pub(crate) fn check_request_value_for_operation(
-    body: &[u8],
-    depth: usize,
-    operation: &str,
-) -> Result<(), DynamoDbError> {
     if depth > MAX_REQUEST_JSON_DEPTH {
         return Err(serialization_refusal());
     }
-    read_json(body, operation == "SearchVectors", |body| {
+    read_json(body, false, |body| {
         let texts = RefCell::new(Vec::new());
         let mut de = serde_json::Deserializer::from_slice(body);
         de.disable_recursion_limit();
@@ -428,15 +425,22 @@ fn read_json<T>(
     search_vectors: bool,
     read: impl Fn(&[u8]) -> serde_json::Result<T>,
 ) -> Result<T, DynamoDbError> {
-    read(body)
-        .or_else(|e| rewrite_numbers(body).map_or(Err(e), |body| read(&body)))
-        .map_err(|e| {
-            if search_vectors {
-                DynamoDbError::ValidationException(e.to_string())
-            } else {
-                serialization_refusal()
-            }
-        })
+    let first_error = match read(body) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let is_eof = matches!(first_error.classify(), serde_json::error::Category::Eof);
+    let first_message = (search_vectors && is_eof).then(|| first_error.to_string());
+    if let Some(rewritten) = rewrite_numbers(body)
+        && let Ok(value) = read(&rewritten)
+    {
+        return Ok(value);
+    }
+    if let Some(message) = first_message {
+        Err(DynamoDbError::ValidationException(message))
+    } else {
+        Err(serialization_refusal())
+    }
 }
 
 /// What the bytes of a number read so far spell, for [`rewrite_numbers`].
@@ -893,8 +897,8 @@ mod tests {
         }
     }
     #[test]
-    fn search_vectors_syntax_faults_are_validation_errors_with_the_parser_text() {
-        let rows: [(&[u8], &str); 8] = [
+    fn search_vectors_eof_faults_are_validation_errors_with_the_parser_text() {
+        let rows: [(&[u8], &str); 7] = [
             (b"", "EOF while parsing a value at line 1 column 0"),
             (b"  ", "EOF while parsing a value at line 1 column 2"),
             (b"\t", "EOF while parsing a value at line 1 column 1"),
@@ -908,7 +912,6 @@ mod tests {
                 br#"{"TableName":"x","#,
                 "EOF while parsing a value at line 1 column 17",
             ),
-            (b"}", "expected value at line 1 column 1"),
         ];
         for (body, expected) in rows {
             let depth = nesting_depth(body);
@@ -922,20 +925,26 @@ mod tests {
             let put = parse_request_value(body, depth).unwrap_err();
             assert!(matches!(put, DynamoDbError::SerializationException(_)));
             assert!(put.message().is_empty());
-            if body.is_empty() {
-                assert!(
-                    check_before_authentication_for_operation(body, depth, "SearchVectors").is_ok()
-                );
-                continue;
+            assert!(
+                check_before_authentication_for_operation(body, depth, "SearchVectors").is_ok()
+            );
+            if !body.is_empty() {
+                let pre = check_before_authentication_for_operation(body, depth, "PutItem")
+                    .unwrap_err();
+                assert!(matches!(pre, DynamoDbError::SerializationException(_)));
+                assert!(pre.message().is_empty());
             }
-            let checked =
-                check_request_value_for_operation(body, depth, "SearchVectors").unwrap_err();
-            assert!(matches!(checked, DynamoDbError::ValidationException(_)));
-            assert_eq!(checked.message(), expected);
-            let pre = check_before_authentication_for_operation(body, depth, "SearchVectors")
-                .unwrap_err();
-            assert!(matches!(pre, DynamoDbError::ValidationException(_)));
-            assert_eq!(pre.message(), expected);
+        }
+        let other_faults: [&[u8]; 2] = [b"}".as_slice(), br#"{"TopK":01,"#.as_slice()];
+        for body in other_faults {
+            let depth = nesting_depth(body);
+            let parsed =
+                parse_request_value_for_operation(body, depth, "SearchVectors").unwrap_err();
+            assert!(matches!(parsed, DynamoDbError::SerializationException(_)));
+            assert!(parsed.message().is_empty());
+            assert!(
+                check_before_authentication_for_operation(body, depth, "SearchVectors").is_ok()
+            );
         }
     }
 }

@@ -291,7 +291,7 @@ async fn target_answer(
 }
 
 #[tokio::test]
-async fn search_vectors_syntax_faults_reach_the_handler_with_the_parser_text() {
+async fn search_vectors_eof_faults_reach_the_handler_with_the_parser_text() {
     let state = server_with(Arc::new(AnyCaller)).await;
     let rows: [(&[u8], &str); 7] = [
         (b"", "EOF while parsing a value at line 1 column 0"),
@@ -320,4 +320,27 @@ async fn search_vectors_syntax_faults_reach_the_handler_with_the_parser_text() {
         assert_eq!(error, "SerializationException", "{body:?}");
         assert_eq!(message, None, "{body:?}");
     }
+    for body in [b"}".as_slice(), br#"{"TopK":01,"#.as_slice()] {
+        let (status, error, message) =
+            target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "SerializationException", "{body:?}");
+        assert_eq!(message, None, "{body:?}");
+    }
+}
+
+#[tokio::test]
+async fn search_vectors_authenticates_before_reading_the_body() {
+    let state = server_with(Arc::new(NoCaller)).await;
+    for body in [br#"{"TableName":"#.as_slice(), b"}".as_slice()] {
+        let (status, error, _) =
+            target_answer(&state, "DynamoDB_20120810.SearchVectors", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(error, "MissingAuthenticationTokenException", "{body:?}");
+    }
+    let (status, error, message) =
+        target_answer(&state, "DynamoDB_20120810.PutItem", br#"{"TableName":"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error, "SerializationException");
+    assert_eq!(message, None);
 }
