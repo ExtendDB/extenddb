@@ -8,6 +8,6 @@
 - an undefined name or value, or an unused name or value
 - `BETWEEN` bounds out of order
 
-1.2.0 answered each of these with its own fault. The size check of the attribute names and the checks of the `ExpressionAttributeValues` still answer before the nesting check. DynamoDB answers the nesting error there (#2593).
+1.2.0 answered each of these with its own fault. The size check of the attribute names, the check for an empty `ExpressionAttributeNames` map and the checks of the `ExpressionAttributeValues` still answer before the nesting check. DynamoDB answers the nesting error there (#2593).
 
 **Who is affected.** A client or a test that sends an expression with a path of more than 32 elements. Also a client or a test that sends a TransactWriteItems `Put` with an `Item` nested past the depth limit and one of those other faults. No catalog migration or configuration change is required.
