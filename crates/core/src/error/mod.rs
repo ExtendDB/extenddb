@@ -400,6 +400,7 @@ impl DynamoDbError {
     ///   `InvalidQueryStringException`,
     ///   `MissingAuthenticationToken`, `IncompleteSignature`,
     ///   `UnrecognizedClientException` (measured 2026-11-21),
+    ///   `ExpiredTokenException` (measured 2026-12-10 and 2026-12-19),
     ///   `InvalidSignatureException`)
     /// - `ThrottlingException` → `com.amazon.coral.availability#` (measured
     ///   2026-10-20, 11 of 11, and 2026-10-24, 7,170 of 7,170 on-demand
@@ -422,6 +423,7 @@ impl DynamoDbError {
             | Self::MissingAuthenticationToken(_)
             | Self::IncompleteSignature(_)
             | Self::UnrecognizedClientException(_)
+            | Self::ExpiredTokenException(_)
             | Self::InvalidSignatureException(_) => "com.amazon.coral.service#",
             Self::ThrottlingException { .. } => "com.amazon.coral.availability#",
             Self::ExpiredIteratorException(_) | Self::TrimmedDataAccessException(_) => {
@@ -803,13 +805,20 @@ mod tests {
     }
 
     /// The `__type` the service sends for `UnrecognizedClientException`
-    /// (us-east-1, 21 Nov 2026, each request sent twice).
+    /// (us-east-1, 21 Nov 2026) and `ExpiredTokenException` (us-east-1,
+    /// 10 and 19 Dec 2026), each request sent twice.
     #[test]
     fn error_types_carry_the_namespace_the_service_sends() {
-        let rows = [(
-            DynamoDbError::UnrecognizedClientException(String::new()),
-            "com.amazon.coral.service#UnrecognizedClientException",
-        )];
+        let rows = [
+            (
+                DynamoDbError::UnrecognizedClientException(String::new()),
+                "com.amazon.coral.service#UnrecognizedClientException",
+            ),
+            (
+                DynamoDbError::ExpiredTokenException(String::new()),
+                "com.amazon.coral.service#ExpiredTokenException",
+            ),
+        ];
         for (err, expected) in rows {
             assert_eq!(err.full_error_type(), expected);
         }
