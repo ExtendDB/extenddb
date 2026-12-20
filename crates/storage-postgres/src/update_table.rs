@@ -10,7 +10,7 @@ use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
     StoredCapacity, TableThroughputRecord, answer_status, building_refuses,
     capacity_change_in_window, changes_capacity, effective_attribute_definitions, enters_updating,
-    table_class_updates, warm_throughput_record_for_create,
+    refuse_unless_active, table_class_updates, warm_throughput_record_for_create,
 };
 
 use crate::PostgresEngine;
@@ -98,21 +98,10 @@ async fn ensure_index_name_free(
     Ok(())
 }
 
-/// The refusal `UpdateTable` gives a table whose catalog status is not
-/// `ACTIVE`. Both status reads in `update_table_impl` (the unlocked pre-read
-/// and the `FOR UPDATE` read) call this, so a status that gets its own sentence
-/// gets it from both reads by construction.
-fn refuse_unless_active(status: &str, table_name: &str) -> Result<(), StorageError> {
-    if status == "ACTIVE" {
-        return Ok(());
-    }
-    // A DELETING table has its own sentence on the service (measured
-    // 2026-10-24); every other non-ACTIVE status keeps the existing one.
-    if status == "DELETING" {
-        return Err(StorageError::TableBeingDeleted(table_name.to_owned()));
-    }
-    Err(StorageError::TableNotActive(table_name.to_owned()))
-}
+/// Whether the `tables` row a statement reads is a restore target, in that
+/// statement's own snapshot.
+const RESTORE_TARGET: &str =
+    "EXISTS (SELECT 1 FROM table_restores r WHERE r.table_id = tables.table_id)";
 
 impl PostgresEngine {
     /// Core implementation of `update_table` (REQ-CTRL-003).
@@ -161,16 +150,17 @@ impl PostgresEngine {
         // lock. A CREATING row that becomes ACTIVE is refused here, where the
         // locked read would apply the request. A DELETING row that is removed
         // is refused here, where the locked read would report TableNotFound.
-        let early_status: Option<String> = sqlx::query_scalar(
-            "SELECT table_status FROM tables WHERE account_id = $1 AND table_name = $2",
-        )
+        let early_status: Option<(String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT table_status, {RESTORE_TARGET} FROM tables \
+             WHERE account_id = $1 AND table_name = $2"
+        )))
         .bind(account_id)
         .bind(&input.table_name)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
-        if let Some(status) = early_status.as_deref() {
-            refuse_unless_active(status, &input.table_name)?;
+        if let Some((status, restore_target)) = &early_status {
+            refuse_unless_active(status, *restore_target, &input.table_name)?;
         }
 
         // Lock the row and fetch table_id, key_schema, attribute_definitions,
@@ -195,12 +185,13 @@ impl PostgresEngine {
             Option<bool>,
             f64,
             Option<String>,
-        )> = sqlx::query_as(
+            bool,
+        )> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT table_status, table_id, key_schema, attribute_definitions, billing_mode, \
              provisioned_throughput, table_class, status_transition_at > NOW() AS in_window, \
-             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates \
-             FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE",
-        )
+             EXTRACT(EPOCH FROM NOW())::FLOAT8, table_class_updates, {RESTORE_TARGET} \
+             FROM tables WHERE account_id = $1 AND table_name = $2 FOR UPDATE"
+        )))
         .bind(account_id)
         .bind(&input.table_name)
         .fetch_optional(&mut *tx)
@@ -218,8 +209,9 @@ impl PostgresEngine {
             in_window,
             now,
             stored_class_updates,
+            restore_target,
         ) = row.ok_or_else(|| StorageError::TableNotFound(input.table_name.clone()))?;
-        refuse_unless_active(&status, &input.table_name)?;
+        refuse_unless_active(&status, restore_target, &input.table_name)?;
 
         // A table holding vector indexes cannot leave PAY_PER_REQUEST. Same
         // message as CreateTable's rejection, and the same rule seen from the

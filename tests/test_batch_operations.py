@@ -774,7 +774,7 @@ def _row(name, operation, first, second, answer, absent=False, raw=False, **extr
 # out as written. A B value without its padding gets the count when the body
 # holds no other fault, and the padding text ahead of a value of another JSON
 # type or two type descriptors, but not ahead of an enum value or an empty
-# set. A B value that the service reads and ExtendDB does not (#1307, #2414),
+# set. A B value that the service reads and the standard decoder refuses,
 # such as _w==, gets the count, and one that it does not read gets its base64
 # text or no message. After such a value the service reads the values again
 # in request order, across the tables and inside an M or an L, and answers

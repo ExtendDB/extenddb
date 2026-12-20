@@ -153,6 +153,31 @@ pub fn delete_table_index_build_in_flight() -> StorageError {
     )
 }
 
+/// The refusal `UpdateTable` gives a table whose catalog status is `status`.
+/// A `DELETING` table (measured 2026-10-24) and a table that `CreateTable` is
+/// still creating (`CREATING` and not a `restore_target`, measured
+/// 2026-12-18) get their own sentences; every other status but `ACTIVE` gets
+/// `TableNotActive`. Each store passes what the read that refuses the table
+/// returned, so the answer cannot come from a later status.
+///
+/// # Errors
+///
+/// The refusal, for every status but `ACTIVE`.
+pub fn refuse_unless_active(
+    status: &str,
+    restore_target: bool,
+    table_name: &str,
+) -> Result<(), StorageError> {
+    match status {
+        "ACTIVE" => Ok(()),
+        "DELETING" => Err(StorageError::TableBeingDeleted(table_name.to_owned())),
+        "CREATING" if !restore_target => {
+            Err(StorageError::TableBeingCreated(table_name.to_owned()))
+        }
+        _ => Err(StorageError::TableNotActive(table_name.to_owned())),
+    }
+}
+
 /// The UpdateTable response's status: `UPDATING` only when the request opened
 /// the window. A request that opens none answers `ACTIVE` inside another
 /// request's window, as the service answers a `DeletionProtectionEnabled`

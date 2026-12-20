@@ -111,6 +111,10 @@ pub enum ErrorMessageKey {
     /// `UpdateTable` during the window, and 2026-11-30 for a second
     /// `DeleteTable`.
     TableBeingDeleted,
+    /// An `UpdateTable` or a second `CreateTable` of the name, refused because
+    /// `CreateTable` is still creating the table. Measured on the service
+    /// 2026-12-18, twice each.
+    TableBeingCreated,
     /// `DescribeTimeToLive` refused because the table is in the state
     /// `args[0]`, `DELETING` or `CREATING`. Measured on the service for
     /// `DELETING` on 2026-10-25 on three tables, every call inside the window,
@@ -158,6 +162,12 @@ pub fn error_message(key: ErrorMessageKey, args: &[&str]) -> String {
         ErrorMessageKey::TableBeingDeleted => {
             format!(
                 "Attempt to change a resource which is still in use: Table is being deleted: {}",
+                args[0]
+            )
+        }
+        ErrorMessageKey::TableBeingCreated => {
+            format!(
+                "Attempt to change a resource which is still in use: Table is being created: {}",
                 args[0]
             )
         }

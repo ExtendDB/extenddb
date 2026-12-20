@@ -19,6 +19,7 @@ mod kind;
 mod operator_count;
 mod parser;
 mod parser_common;
+mod path_length;
 mod projection;
 mod reserved_words;
 mod resolver;

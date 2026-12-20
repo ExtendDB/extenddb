@@ -336,6 +336,12 @@ fn overlap_child_then_parent() {
         "Invalid ProjectionExpression: Two document paths overlap with each other; \
          must remove or rewrite one of these paths; path one: [a, b], path two: [a]"
     );
+    // The first path that overlaps an earlier one (measured 2026-11-12).
+    assert_eq!(
+        overlap_msg("a, b, b.y, a.x"),
+        "Invalid ProjectionExpression: Two document paths overlap with each other; \
+         must remove or rewrite one of these paths; path one: [b], path two: [b, y]"
+    );
 }
 
 #[test]

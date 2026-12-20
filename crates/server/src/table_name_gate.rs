@@ -20,7 +20,8 @@
 //! - A bare name outside `[a-zA-Z0-9_.-]+`: `Value '<name>' at '<location>'
 //!   failed to satisfy constraint: Member must satisfy regular expression
 //!   pattern: ...`. When the name is also shorter than 3 or longer than 255
-//!   characters the message lists both clauses, the length first, joined by
+//!   characters, or UTF-16 code units in the operations of `UTF16_LENGTH`,
+//!   the message lists both clauses, the length first, joined by
 //!   `; ` under `2 validation errors detected:` (measured at `tableName`;
 //!   at `tableCreationParameters.tableName` the service gave the two clauses
 //!   in either order, measured 2026-12-08; derived for the other locations).
@@ -80,9 +81,12 @@
 //!   `BackupArn` of another account (the cross-account refusal) are answered
 //!   before it (measured on 2026-11-20, 2026-11-21 and 2026-11-25, on
 //!   2026-12-03 for an account that exists, and on 2026-12-10 for
-//!   `VectorIndexOverride` and the entries of the index lists). The kind
-//!   check accepts a `ProvisionedThroughputOverride` list of two integers
-//!   and a `BillingModeOverride` object whose one key is `PROVISIONED` or
+//!   `VectorIndexOverride` and the entries of the index lists), and so are
+//!   the account and the shape of the `BackupArn`
+//!   (`extenddb_engine::check_restore_backup_arn`: an absent or malformed one
+//!   is `Invalid Backup ARN`, measured 2026-11-21). The kind check accepts a
+//!   `ProvisionedThroughputOverride` list of two integers and a
+//!   `BillingModeOverride` object whose one key is `PROVISIONED` or
 //!   `PAY_PER_REQUEST` and whose value is null, which the service refuses
 //!   before the name (#1106).
 //! - A RestoreTableFromBackup `TargetTableName` or `BackupArn`, a
@@ -118,7 +122,7 @@
 
 use extenddb_core::error::{DynamoDbError, validation_error, validation_errors};
 use extenddb_core::validation::table_name_length::{
-    MAP_KEYS_NAME, length_clause, transact_name_location,
+    MAP_KEYS_NAME, count_clause, length_clause, transact_name_location,
 };
 use serde_json::Value;
 
@@ -132,6 +136,14 @@ const LIST_STREAMS_NAME: &str =
 /// beside a pattern fault, and that request is refused whatever the
 /// deployment's bounds.
 const NAME_BOUNDS: (usize, usize) = (3, 255);
+
+/// The operations that count a table name in UTF-16 code units when they
+/// choose its length clause, so a character above U+FFFF counts twice
+/// (measured 2026-11-14 and 2026-11-18). The gate counts characters for every
+/// other operation. The service counts characters on GetItem and PutItem with
+/// their `Key` or `Item`, Query, Scan and TransactWriteItems (measured
+/// 2026-11-18), and on ListTables (measured 2026-11-25).
+const UTF16_LENGTH: [&str; 4] = ["CreateTable", "DeleteTable", "DescribeTable", "UpdateTable"];
 
 /// Refuse a table name outside the service's character pattern, in any field
 /// the operation carries one, before the name is used in any lookup. A
@@ -194,6 +206,9 @@ pub(crate) fn check_table_name_chars(
                 if cross_account::find(operation, input, account_id).is_some() {
                     return Ok(());
                 }
+                // The account and the shape of the `BackupArn` come before the
+                // name, an absent one included (measured on 21 Nov 2026).
+                extenddb_engine::check_restore_backup_arn(input, account_id)?;
                 let name = target.and_then(Value::as_str).unwrap_or_default();
                 extenddb_engine::check_restore_table_name(name, "targetTableName", (3, 255))
             })
@@ -358,7 +373,8 @@ fn check_name(
     if in_pattern(name) && !(name.is_empty() && operation == "DescribeTable") {
         return Ok(());
     }
-    Err(bare_name_error(name, location))
+    let utf16 = UTF16_LENGTH.contains(&operation);
+    Err(bare_names_error(&[(name, location.to_owned())], utf16))
 }
 
 /// A member the service reads as a name (see the module docs): a value
@@ -380,16 +396,21 @@ fn check_name_member(value: Option<&Value>, location: &str) -> Result<(), Dynamo
 /// The service lists every failed constraint of a member in one message, the
 /// length clause before the pattern clause.
 fn bare_name_error(name: &str, location: &str) -> DynamoDbError {
-    bare_names_error(&[(name, location.to_owned())])
+    bare_names_error(&[(name, location.to_owned())], false)
 }
 
 /// [`bare_name_error`] for several members, in the order given. A name inside
 /// the pattern contributes its length clause alone.
-fn bare_names_error(names: &[(&str, String)]) -> DynamoDbError {
+fn bare_names_error(names: &[(&str, String)], utf16: bool) -> DynamoDbError {
     let pattern = pattern_clause();
     let mut faults: Vec<(&str, &str, &str)> = Vec::new();
     for (name, location) in names {
-        if let Some(clause) = length_clause(name, NAME_BOUNDS) {
+        let length = if utf16 {
+            count_clause(name.encode_utf16().count(), NAME_BOUNDS)
+        } else {
+            length_clause(name, NAME_BOUNDS)
+        };
+        if let Some(clause) = length {
             faults.push((name, location, clause));
         }
         if name.is_empty() || !in_pattern(name) {
@@ -500,7 +521,11 @@ fn check_transact_items(
                     continue;
                 }
                 if let Err(e) = arn_gate::check_transact_member_arn(name, &location) {
-                    return Err(if outside { bare_names_error(&names) } else { e });
+                    return Err(if outside {
+                        bare_names_error(&names, false)
+                    } else {
+                        e
+                    });
                 }
             } else if !in_pattern(name) {
                 if !list_lengths {
@@ -514,7 +539,7 @@ fn check_transact_items(
         }
     }
     if outside {
-        return Err(bare_names_error(&names));
+        return Err(bare_names_error(&names, false));
     }
     Ok(())
 }
@@ -549,6 +574,9 @@ mod tests {
     const NUL: &str = "t367\u{0}name";
     const ARN: &str = "arn:aws:dynamodb:us-east-1:123456789012:table/t367\u{0}name";
     const PAT: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+    /// The caller's `BackupArn`: a restore's target name is checked after it.
+    const BACKUP: &str =
+        "arn:aws:dynamodb:us-east-1:123456789012:table/t367name/backup/01700000000000-abcdef12";
 
     fn chars(op: &str, input: &Value) -> Result<(), DynamoDbError> {
         check_table_name_chars(op, input, "123456789012", "us-east-1")
@@ -632,7 +660,7 @@ mod tests {
         let cases = [
             (
                 "RestoreTableFromBackup",
-                json!({ "TargetTableName": NUL }),
+                json!({ "TargetTableName": NUL, "BackupArn": BACKUP }),
                 "targetTableName",
             ),
             (
@@ -680,7 +708,11 @@ mod tests {
         );
         // A restore's target name gets the restore's length text first.
         assert_eq!(
-            message("RestoreTableFromBackup", json!({ "TargetTableName": "a*" })).unwrap(),
+            message(
+                "RestoreTableFromBackup",
+                json!({ "TargetTableName": "a*", "BackupArn": BACKUP })
+            )
+            .unwrap(),
             "TableName must be at least 3 characters long and at most 255 characters long"
         );
     }
@@ -765,15 +797,16 @@ mod tests {
                 "exclusiveStartTableName",
             ),
         ];
+        // The other operations do not read `BackupArn`.
         for (op, member, location) in cases {
             for passed in [good, index.as_str(), "arn:aws:s3:::bucket"] {
                 assert!(
-                    message(op, json!({ member: passed })).is_none(),
+                    message(op, json!({ member: passed, "BackupArn": BACKUP })).is_none(),
                     "{op} {passed}"
                 );
             }
             assert_eq!(
-                message(op, json!({ member: ARN })).as_deref(),
+                message(op, json!({ member: ARN, "BackupArn": BACKUP })).as_deref(),
                 Some(one(ARN, location, PAT).as_str()),
                 "{op}"
             );
@@ -987,15 +1020,17 @@ mod tests {
     /// `VectorIndexOverride` and the entries of the index lists:
     /// with a target name the gate refuses, an override member of another JSON
     /// kind is answered first, and a `BackupArn` of another account is passed
-    /// on to the cross-account refusal. Any other override fault keeps the
-    /// name's answer. Each body has the caller's `BackupArn` unless the row
-    /// gives one. Only the type of a `SerializationException` is checked
-    /// (#1012).
+    /// on to the cross-account refusal. Then the account and the shape of the
+    /// `BackupArn` are answered (a null one stands for an absent one); its id
+    /// is answered after the name. Any other override fault keeps the name's
+    /// answer. Each body has the caller's `BackupArn` unless the row gives
+    /// one. Only the type of a `SerializationException` is checked (#1012).
     #[test]
     fn a_refused_restore_target_name_is_answered_after_the_types_and_the_account() {
         let own =
             "arn:aws:dynamodb:us-east-1:123456789012:table/t367name/backup/01700000000000-abcdef12";
         let other = own.replace("123456789012", "111122223333");
+        let invalid = "Invalid Backup ARN";
         let gsi = "GlobalSecondaryIndexOverride";
         let pt = "ProvisionedThroughputOverride";
         let sse = "SSESpecificationOverride";
@@ -1033,6 +1068,24 @@ mod tests {
                 "a*",
                 ser,
             ),
+            (json!({ "BackupArn": null }), "a*", invalid),
+            (json!({ "BackupArn": "x" }), "a*", invalid),
+            (
+                json!({ "BackupArn": own.split("/backup/").next() }),
+                "a*",
+                invalid,
+            ),
+            (
+                json!({ "BackupArn": "arn:aws:s3:::b" }),
+                "a*",
+                "Access is denied",
+            ),
+            (
+                json!({ "BackupArn": own.replace("01700000000000-abcdef12", "bad") }),
+                "a*",
+                len,
+            ),
+            (json!({ "BackupArn": "x" }), "ab", "passed"),
             (json!({ gsi: {} }), "a*", ser),
             (json!({ gsi: {} }), "a b", ser),
             (json!({ "LocalSecondaryIndexOverride": {} }), "a*", ser),
@@ -1084,7 +1137,9 @@ mod tests {
             let answer = match chars("RestoreTableFromBackup", &input) {
                 Ok(()) => "passed".to_owned(),
                 Err(DynamoDbError::SerializationException(_)) => ser.to_owned(),
-                Err(DynamoDbError::ValidationException(m)) => m,
+                Err(
+                    DynamoDbError::ValidationException(m) | DynamoDbError::AccessDeniedException(m),
+                ) => m,
                 Err(other) => panic!("unexpected error {other:?}"),
             };
             assert_eq!(answer, expected, "{input}");
@@ -1566,6 +1621,44 @@ mod tests {
             "DescribeTimeToLive",
         ] {
             assert_eq!(message(op, json!({ "TableName": "" })), None, "{op}");
+        }
+    }
+
+    /// Issue #1019 (measured 2026-11-14 and 2026-11-18), with Query and Scan as
+    /// operations that keep the character count. U+1F600 followed by `a` (3
+    /// code units) and 127 U+1F600 followed by `a` (255 code units) sit on the
+    /// two bounds.
+    #[test]
+    fn four_operations_count_a_name_in_utf16_code_units() {
+        let long = Some("Member must have length less than or equal to 255");
+        let utf16 = ["CreateTable", "DescribeTable", "DeleteTable", "UpdateTable"];
+        let (emoji, e_acute) = ("\u{1F600}", "\u{e9}");
+        // (operations, name, the clause listed before the pattern clause)
+        let rows = [
+            (&utf16[..], emoji.repeat(2), None),
+            (&utf16[..], format!("{emoji}a"), None),
+            (&utf16[..], format!("{}a", emoji.repeat(127)), None),
+            (&utf16[..], emoji.repeat(128), long),
+            (&utf16[..], e_acute.repeat(200), None),
+            (&["Query", "Scan"][..], emoji.repeat(128), None),
+        ];
+        for (ops, name, length) in rows {
+            let expected = match length {
+                Some(clause) => format!(
+                    "2 validation errors detected: Value '{name}' at 'tableName' failed to \
+                     satisfy constraint: {clause}; Value '{name}' at 'tableName' failed to \
+                     satisfy constraint: {PAT}"
+                ),
+                None => one(&name, "tableName", PAT),
+            };
+            for op in ops {
+                assert_eq!(
+                    message(op, json!({ "TableName": name })).as_deref(),
+                    Some(expected.as_str()),
+                    "{op} {} characters",
+                    name.chars().count()
+                );
+            }
         }
     }
 }

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::limits::LimitsConfig;
-use extenddb_core::types::{AttributeValue, ReturnConsumedCapacity};
+use extenddb_core::types::{AttributeValue, ReturnConsumedCapacity, read_request};
 use extenddb_storage::StorageEngine;
 
 use super::condition;
@@ -59,7 +59,7 @@ pub(super) struct SearchVectorsInput {
 /// elements and a `TopK` below 1, and before a `TopK` above 100, the
 /// `SearchVector` element types and the expression checks.
 fn read(body: &Value) -> Result<SearchVectorsInput, serde_json::Error> {
-    SearchVectorsInput::deserialize(body)
+    read_request(|| SearchVectorsInput::deserialize(body))
 }
 
 /// A `SearchVectors` request whose checks that need no table passed.

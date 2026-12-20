@@ -62,8 +62,7 @@
 //! The service also reports some faults first that ExtendDB does not check at
 //! all, so ExtendDB answers this sentence for them: a table
 //! `OnDemandThroughput` on a PROVISIONED table, a `ResourcePolicy` that is
-//! not JSON, an unknown `TableClass`, an `SSESpecification` disabled with a
-//! `KMSMasterKeyId`, and more than 20 `NonKeyAttributes` on one index.
+//! not JSON, and more than 20 `NonKeyAttributes` on one index.
 
 use super::vector_members::validate_vector_index_member_constraints;
 use super::{

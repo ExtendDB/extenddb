@@ -76,7 +76,7 @@ pub(crate) async fn handle_update_item_with(
             clause: crate::EnumClause::Named("returnConsumedCapacity"),
         }],
     )?;
-    let input: UpdateItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: UpdateItemInput = crate::read_single_item_write(body)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
@@ -191,10 +191,12 @@ pub(crate) async fn handle_update_item_with(
     .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
+    // `read_single_item_write` made this check for a value outside [AND, OR].
     extenddb_core::validation::validate_conditional_operator_usage(
         has_cond_op,
         input.expected.as_ref().map_or(0, HashMap::len),
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
 
     // Amazon DynamoDB checks the whole ConditionExpression (syntax, then
     // references, functions, and operand types) before it looks at the
@@ -623,7 +625,8 @@ fn desugar_attribute_updates(
             other => {
                 return Err(DynamoDbError::ValidationException(format!(
                     "1 validation error detected: Value '{other}' at 'attributeUpdates.{attr_name}.member.action' \
-                     failed to satisfy constraint: Member must satisfy enum value set: [ADD, PUT, DELETE]"
+                     failed to satisfy constraint: {}",
+                    crate::enum_constraint(crate::older_form::UPDATE_ACTIONS)
                 )));
             }
         }

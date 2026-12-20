@@ -77,7 +77,8 @@ struct Refs<'a> {
 
 impl Refs<'_> {
     /// Check each element of `path` in written order: a reserved word, then
-    /// the `#name` and list index rules.
+    /// the `#name` and list index rules. Then `check_path_refs` on the whole
+    /// path, whose elements have passed, checks its length.
     fn path(&self, path: &[PathElement]) -> Result<(), DynamoDbError> {
         for element in path {
             if self.enforce_reserved
@@ -96,7 +97,7 @@ impl Refs<'_> {
                 ExpressionKind::Update,
             )?;
         }
-        Ok(())
+        check_path_refs(path, self.list_index, self.maps, ExpressionKind::Update)
     }
 }
 
