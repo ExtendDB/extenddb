@@ -1443,11 +1443,11 @@ On PostgreSQL, SQLite, Cassandra and MongoDB, `serve` reads the catalog's migrat
 
 **UnrecognizedClientException:**
 
-The access key ID is not found. Verify the key exists with `list-access-keys`.
+The message names the cause. `The security token included in the request is invalid` means the access key ID is not found or is inactive, or the session token does not match the key. A session key sent without its token, a wrong token and a token sent with a long-term key all get this message. Verify the key exists with `list-access-keys`. `Signature expired: the signature is too old or the request date is too far in the future.` means the client's clock is more than 15 minutes from the server's.
 
 **InvalidSignatureException:**
 
-The message names the cause. `Credential should be scoped to a valid region` means the client's region is not the server's `[server] region`. `Credential should be scoped to correct service: 'dynamodb'` means the client signed for another service. `Date in Credential scope does not match YYYYMMDD from ISO-8601 version of date from HTTP` means the scope date is not the date of `X-Amz-Date`. `The request signature we calculated does not match the signature you provided` means the secret key does not match the access key. Check the region, service and date first. Re-create the access key only when the secret key does not match.
+The message names the cause. `Credential should be scoped to a valid region` means the client's region is not the server's `[server] region`. `Credential should be scoped to correct service: 'dynamodb'` means the client signed for another service. `Date in Credential scope does not match YYYYMMDD from ISO-8601 version of date from HTTP` means the scope date is not the date of `X-Amz-Date`. `The request signature we calculated does not match the signature you provided` means the secret key does not match the access key, or the request changed after the client signed it. A proxy that rewrites the `Host` header causes this. `"Host" must be a "SignedHeader" in the AWS Authorization.` means the client did not sign the `Host` header. `Found both 'X-Amz-Algorithm' as a query-string param and 'Authorization' as HTTP header.`, or no message, means the request carries an `X-Amz-Algorithm` query parameter beside the `Authorization` header. Remove the parameter. Check the region, service and date first. Re-create the access key only when the secret key does not match.
 
 **AccessDeniedException:**
 
