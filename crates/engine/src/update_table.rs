@@ -264,10 +264,18 @@ pub async fn handle_update_table(
         .flatten()
         .filter_map(|u| u.delete.as_ref().map(|d| d.index_name.clone()))
         .collect();
+    // A created GSI counts toward the table's limit of GSIs with the indexes
+    // it already has (`refuse_past_the_gsi_limit`), so it needs the table.
+    // This covers each created GSI that projects attributes too.
+    let creates_gsi = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .any(|u| u.create.is_some());
     let mut gsis_before = Vec::new();
     if companion.is_some()
         || index_limit.is_err()
-        || projects_attributes
+        || creates_gsi
         || touches_warm
         || bare_update
         || switches_to_on_demand
@@ -300,6 +308,34 @@ pub async fn handle_update_table(
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
         index_limit?;
+        // In this order: the WarmThroughput value rules; an index Update
+        // without WarmThroughput that gets the PAY_PER_REQUEST sentence; an
+        // index Update with WarmThroughput on an index the table does not
+        // have; the GSI count; the budget; and any other index Update without
+        // WarmThroughput. Measured on 2026-12-19 on a PAY_PER_REQUEST table
+        // with 20 GSIs: the table's rule and an index Update's rule before an
+        // Update that carries nothing, and a created GSI's rule before the
+        // count, the budget and such an Update. Beside a GSI Create past the
+        // count, the service answered either the text of an Update that
+        // carries nothing or the count text (2026-12-19 and 2026-12-20), and
+        // the count text for an Update with only OnDemandThroughput, with the
+        // Create within the budget and over it (2026-12-20). This order gives
+        // the text of the Update that carries nothing there, which main gave
+        // beside a Create within the budget (main answered the budget text
+        // beside a Create over it), and keeps main's order of that Update and
+        // an Update of an index the table does not have.
+        if touches_warm {
+            crate::warm_throughput::validate_warm_throughput_updates(&input, &existing)?;
+        }
+        let pay_per_request = crate::gsi_updates::pay_per_request_after(
+            &input,
+            existing.billing_mode_summary.as_ref(),
+        );
+        if bare_update {
+            crate::gsi_updates::refuse_bare_updates(&input, pay_per_request, true)?;
+        }
+        crate::warm_throughput::refuse_warm_updates_of_missing_indexes(&input, &existing)?;
+        refuse_past_the_gsi_limit(&input, &existing, ctx.limits.max_gsis_per_table)?;
         if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
                 extenddb_core::validation::index_budget::projected_after_index_updates(
@@ -308,14 +344,7 @@ pub async fn handle_update_table(
             )?;
         }
         if bare_update {
-            let pay_per_request = crate::gsi_updates::pay_per_request_after(
-                &input,
-                existing.billing_mode_summary.as_ref(),
-            );
-            crate::gsi_updates::refuse_bare_updates(&input, pay_per_request)?;
-        }
-        if touches_warm {
-            crate::warm_throughput::validate_warm_throughput_updates(&input, &existing)?;
+            crate::gsi_updates::refuse_bare_updates(&input, pay_per_request, false)?;
         }
         if switches_to_on_demand {
             // After every validation: the client cannot send WarmThroughput
@@ -568,6 +597,71 @@ fn refuse_ahead_of_the_maxima(
         )),
         None => Ok(()),
     }
+}
+
+/// Refuse a GSI `Create` that takes the table past `limit` indexes. The
+/// service counts the table's GSIs and vector indexes and each created GSI,
+/// whatever the GSI projects. It answers this text after the `WarmThroughput`
+/// rules and ahead of the budget of projected attributes (measured in
+/// us-east-1 on 2026-12-19), and ahead of an index `Update` with only
+/// `OnDemandThroughput` (measured 2026-12-20). Beside an index `Update` that
+/// carries nothing it answers either text, and this check comes after that
+/// `Update`'s refusal (measured 2026-12-19 and 2026-12-20). It answers a table
+/// that is CREATING and a name that an index of the table holds first
+/// (measured 2026-12-19). The stores answer a table that is not ACTIVE and
+/// such a name, so this leaves both to the stores. While a GSI or a vector
+/// index of the table is not ACTIVE, this check answers the one online index
+/// limit when the count would refuse, as the service does with a vector index
+/// CREATING (measured 2026-12-19). Below the count, the SQLite and PostgreSQL
+/// stores answer that limit for a GSI that is CREATING, and no store answers
+/// it for a vector index that is CREATING (#2378). A `Delete` is not
+/// subtracted: the service refuses a `Delete` beside a `Create` with the one
+/// online index limit (measured 2026-12-12), which this server does not apply
+/// to GSI actions alone (#1742, #2417).
+fn refuse_past_the_gsi_limit(
+    input: &UpdateTableInput,
+    existing: &extenddb_core::types::TableDescription,
+    limit: usize,
+) -> Result<(), DynamoDbError> {
+    use extenddb_core::types::{IndexStatus, ONLINE_INDEX_LIMIT, TableStatus};
+    if existing.table_status != TableStatus::Active {
+        return Ok(());
+    }
+    let gsis = existing
+        .global_secondary_indexes
+        .as_deref()
+        .unwrap_or_default();
+    let vector_indexes = existing.vector_indexes.as_deref().unwrap_or_default();
+    let held = |name: &str| {
+        let lsis = existing.local_secondary_indexes.iter().flatten();
+        gsis.iter()
+            .map(|g| &g.index_name)
+            .chain(lsis.map(|l| &l.index_name))
+            .chain(vector_indexes.iter().map(|v| &v.index_name))
+            .any(|n| n == name)
+    };
+    let created = input
+        .global_secondary_index_updates
+        .iter()
+        .flatten()
+        .filter_map(|u| u.create.as_ref())
+        .filter(|c| !held(&c.index_name))
+        .count();
+    if created == 0 || gsis.len() + vector_indexes.len() + created <= limit {
+        return Ok(());
+    }
+    let building = gsis.iter().any(|g| g.index_status != "ACTIVE")
+        || vector_indexes
+            .iter()
+            .any(|v| v.index_status != IndexStatus::Active);
+    Err(DynamoDbError::LimitExceededException(if building {
+        ONLINE_INDEX_LIMIT.to_owned()
+    } else {
+        format!(
+            "Subscriber limit exceeded: Number of global secondary indexes exceeds per-table \
+             limit of {limit}"
+        )
+    }))
 }
 
 /// Map a backend failure from `update_table` onto the wire error.
