@@ -89,10 +89,13 @@ pub(crate) fn has_create_without_throughput(input: &UpdateTableInput) -> bool {
 /// table IOPS"), then `SSESpecification`, `TableClass` and
 /// `DeletionProtectionEnabled` with their only-operation sentences, in that
 /// order. Measured in us-east-1 on 2026-12-19, twice per request, on a
-/// PROVISIONED table and a PAY_PER_REQUEST table with no GSI, with a `Create`
-/// with and without `ProvisionedThroughput`: the same sentence on both modes,
-/// ahead of both billing mode rules below. A table `OnDemandThroughput` beside
-/// the `Create` is not one of these members.
+/// PROVISIONED table and a PAY_PER_REQUEST table with no GSI and on a table
+/// that does not exist, with a `Create` with and without
+/// `ProvisionedThroughput`: the same sentence on both modes and on the missing
+/// table, so it is checked before the table is read, ahead of both billing
+/// mode rules below. A table `OnDemandThroughput` beside the `Create` is not
+/// one of these members. A request with a `StreamSpecification` is left to
+/// the stream rules.
 ///
 /// # Errors
 ///
@@ -109,7 +112,8 @@ pub(crate) fn refuse_create_beside_table_change(
         .iter()
         .flatten()
         .any(|u| u.create.is_some());
-    if input.billing_mode.is_some() || !creates {
+    // A stream change beside them is answered by the stream rules.
+    if input.billing_mode.is_some() || input.stream_specification.is_some() || !creates {
         return Ok(());
     }
     let sentence = if input.provisioned_throughput.is_some() {
@@ -322,8 +326,15 @@ mod tests {
                 );
             }
         }
-        // No Create, a Delete only, a table OnDemandThroughput, or BillingMode:
-        // left to the other rules.
+        // No Create, a Delete only, a table OnDemandThroughput, BillingMode or
+        // a stream change: left to the other rules.
+        let stream = json!({
+            "TableName": "t",
+            "DeletionProtectionEnabled": false,
+            "StreamSpecification": { "StreamEnabled": false },
+            "GlobalSecondaryIndexUpdates": [create("gsin", "h", false)],
+        });
+        refuse_create_beside_table_change(&serde_json::from_value(stream).unwrap()).unwrap();
         let mut delete = input(json!([{ "Delete": { "IndexName": "g" } }]), None);
         delete.deletion_protection_enabled = Some(false);
         refuse_create_beside_table_change(&delete).unwrap();

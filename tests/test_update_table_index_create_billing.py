@@ -20,7 +20,7 @@ The ``FIRST`` rows pair the rule with a fault the service answers after it, or
 with members that do not stand in for the missing throughput. The ``BEFORE``
 rows pair it with a fault the service answers first, among them a table
 member beside the ``Create`` (measured on 2026-12-19 on tables with no GSI,
-twice each). With two ``Create``
+twice each), which also answers ahead of a missing table. With two ``Create``
 elements without throughput, the service names one of them, and not always
 the same one for the same request, so no row pins that case. After each row
 the tables get back exactly the index ``gexist``, so that a row which fails
@@ -395,3 +395,22 @@ def test_a_missing_table_answers_first(dynamodb_client, unique_table_name, throu
     with pytest.raises(ClientError) as ei:
         update(dynamodb_client, unique_table_name, [create("gsin", pt=throughput)], defs("h"))
     assert ei.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+@pytest.mark.parametrize("throughput", [None, PT], ids=["without", "with"])
+@pytest.mark.parametrize(
+    "member, expected", [row[1:] for row in COMPANIONS], ids=[row[0] for row in COMPANIONS]
+)
+def test_a_table_member_answers_ahead_of_a_missing_table(
+    dynamodb_client_no_validation, unique_table_name, member, expected, throughput
+):
+    # Measured on 2026-12-19 on a table that does not exist, twice each.
+    client = dynamodb_client_no_validation
+    assert (
+        refused(
+            lambda: update(
+                client, unique_table_name, [create("gsin", pt=throughput)], defs("h"), member
+            )
+        )
+        == expected
+    )

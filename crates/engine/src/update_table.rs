@@ -208,6 +208,10 @@ pub async fn handle_update_table(
             extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
         ));
     }
+    // A table member beside an index Create answers its own sentence before
+    // the table is read, as the service answers for a missing table, and so
+    // ahead of the two billing mode rules below (measured 2026-12-19).
+    crate::gsi_billing_throughput::refuse_create_beside_table_change(&input)?;
     let companion = stream_change_companion(&input);
     // The service answers the one online index limit after the stream rules,
     // the table lookup and the stream change sentence (measured 2026-12-17).
@@ -292,7 +296,6 @@ pub async fn handle_update_table(
         if let Some(companion) = companion {
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
-        crate::gsi_billing_throughput::refuse_create_beside_table_change(&input)?;
         // Before an index the table holds and the online index limit, after a
         // table that is CREATING or DELETING (measured 2026-12-17).
         refuse_provisioned_create_without_throughput(&input, &existing)?;
