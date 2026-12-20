@@ -4539,7 +4539,7 @@ async fn live_the_two_orderings_against_delete_backup_on_the_backup_index_row() 
 /// in-catalog and for a store-backed backup, run in transactions that read
 /// at `majority` and commit at `w: majority`, whatever
 /// `transaction_read_concern` says. The engine here is configured with
-/// `available`, which MongoDB refuses in a transaction (`InvalidOptions`), so
+/// `available`, which `mongod` refuses in a transaction (`InvalidOptions`), so
 /// each of the four transactions fails if it reads at the configured level.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a MongoDB replica set in EXTENDDB_TEST_MONGODB_URI"]
