@@ -437,6 +437,74 @@ fn a_table_that_is_not_active_and_a_taken_index_name_come_ahead_of_the_maxima() 
     }
 }
 
+#[test]
+fn a_creating_or_deleting_table_answers_ahead_of_the_provisioned_create_rule() {
+    use extenddb_core::types::{TableDescription, TableStatus};
+    let existing = |status| TableDescription {
+        table_status: status,
+        // No summary: a PROVISIONED table.
+        billing_mode_summary: None,
+        ..TableDescription::default()
+    };
+    let without_throughput: UpdateTableInput = serde_json::from_value(serde_json::json!({
+        "TableName": "t",
+        "AttributeDefinitions": [{ "AttributeName": "x", "AttributeType": "S" }],
+        "GlobalSecondaryIndexUpdates": [{ "Create": {
+            "IndexName": "gsin",
+            "KeySchema": [{ "AttributeName": "x", "KeyType": "HASH" }],
+            "Projection": { "ProjectionType": "KEYS_ONLY" },
+        }}],
+    }))
+    .unwrap();
+    let both = (
+        "ValidationException",
+        "One or more parameter values were invalid: Both ReadCapacityUnits and \
+         WriteCapacityUnits must be specified for index: gsin",
+    );
+    for (status, want) in [
+        (
+            TableStatus::Creating,
+            ("ResourceInUseException", "Table t is not in ACTIVE state"),
+        ),
+        (
+            TableStatus::Deleting,
+            (
+                "ResourceInUseException",
+                "Attempt to change a resource which is still in use: Table is being deleted: t",
+            ),
+        ),
+        (TableStatus::Active, both),
+        (TableStatus::Updating, both),
+    ] {
+        let got =
+            refuse_provisioned_create_without_throughput(&without_throughput, &existing(status))
+                .expect_err("refused");
+        assert_eq!((got.error_type(), got.message()), want, "{status:?}");
+    }
+    // A Create the table's mode allows passes on every status.
+    let mut with_throughput = without_throughput.clone();
+    with_throughput
+        .global_secondary_index_updates
+        .as_mut()
+        .unwrap()[0]
+        .create
+        .as_mut()
+        .unwrap()
+        .provisioned_throughput = Some(extenddb_core::types::ProvisionedThroughput {
+        read_capacity_units: 1,
+        write_capacity_units: 1,
+    });
+    for status in [
+        TableStatus::Creating,
+        TableStatus::Deleting,
+        TableStatus::Active,
+        TableStatus::Updating,
+    ] {
+        refuse_provisioned_create_without_throughput(&with_throughput, &existing(status))
+            .unwrap_or_else(|e| panic!("{status:?}: {e:?}"));
+    }
+}
+
 /// A deleted GSI is listed `DELETING` in its place, with the members the
 /// service gives it (measured in us-east-1 on 2026-12-18), also when the
 /// store's answer has no `GlobalSecondaryIndexes` member. Its

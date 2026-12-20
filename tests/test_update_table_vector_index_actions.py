@@ -496,7 +496,6 @@ OTHER_TEXT = {
     "the-billing-switch-after-a-gsi-create-without-throughput": (
         "#1822: ExtendDB answers that tables with vector indexes must be in PAY_PER_REQUEST mode"
     ),
-    "the-index-limit-after-a-table-throughput": TABLE_IOPS_OTHERWISE,
     "the-index-limit-of-a-gsi-delete-after-a-table-throughput": TABLE_IOPS_OTHERWISE,
     "two-vector-creates-after-a-table-throughput": TABLE_IOPS_OTHERWISE,
     "the-per-name-rule-before-all-with-non-key-attributes": PER_NAME_OTHERWISE,

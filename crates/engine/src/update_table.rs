@@ -208,6 +208,10 @@ pub async fn handle_update_table(
             extenddb_core::validation::TABLE_CLASS_MUST_BE_ONLY_OPERATION.to_owned(),
         ));
     }
+    // A table member beside an index Create answers its own sentence before
+    // the table is read, as the service answers for a missing table, and so
+    // ahead of the two billing mode rules below (measured 2026-12-19).
+    crate::gsi_billing_throughput::refuse_create_beside_table_change(&input)?;
     let companion = stream_change_companion(&input);
     // The service answers the one online index limit after the stream rules,
     // the table lookup and the stream change sentence (measured 2026-12-17).
@@ -237,6 +241,9 @@ pub async fn handle_update_table(
     // answers a sentence that names the mode: all need the table as it is.
     let touches_warm = crate::warm_throughput::touches_warm_throughput(&input);
     let bare_update = crate::gsi_updates::has_bare_update(&input);
+    // A created index's throughput is checked against the stored billing mode.
+    let create_without_throughput =
+        crate::gsi_billing_throughput::has_create_without_throughput(&input);
     // A switch to PAY_PER_REQUEST stores the on-demand minimum as the warm
     // throughput of a provisioned table that is below it, so it needs the table.
     let switches_to_on_demand = matches!(input.billing_mode, Some(BillingMode::PayPerRequest));
@@ -259,6 +266,7 @@ pub async fn handle_update_table(
         || projects_attributes
         || touches_warm
         || bare_update
+        || create_without_throughput
         || switches_to_on_demand
         || raises_capacity
         || !deleted_gsis.is_empty()
@@ -288,6 +296,9 @@ pub async fn handle_update_table(
         if let Some(companion) = companion {
             return Err(DynamoDbError::ValidationException(companion.to_owned()));
         }
+        // Before an index the table holds and the online index limit, after a
+        // table that is CREATING or DELETING (measured 2026-12-17).
+        refuse_provisioned_create_without_throughput(&input, &existing)?;
         index_limit?;
         if projects_attributes {
             extenddb_core::validation::validate_projected_attribute_total(
@@ -314,6 +325,11 @@ pub async fn handle_update_table(
         }
         if raises_capacity {
             refuse_ahead_of_the_maxima(&input, &existing)?;
+            // After an index the table holds (measured 2026-12-17).
+            crate::gsi_billing_throughput::refuse_create_with_throughput(
+                &input,
+                existing.billing_mode_summary.as_ref(),
+            )?;
             crate::table_limits::enforce_update_table(ctx, &input, &existing).await?;
             // After every validation, as for the switch above: the client
             // cannot send WarmThroughput beside ProvisionedThroughput.
@@ -529,12 +545,12 @@ fn refuse_ahead_of_the_maxima(
             )))
         }
         TableStatus::Updating => Some(extenddb_storage::util::capacity_change_in_window(table)),
-        TableStatus::Creating => Some(StorageError::TableNotActive(table.clone())),
-        TableStatus::Deleting => Some(StorageError::TableBeingDeleted(table.clone())),
+        TableStatus::Creating | TableStatus::Deleting => None,
     };
     if let Some(refusal) = refusal {
         return Err(update_table_err_to_dynamo(refusal, table));
     }
+    refuse_while_creating_or_deleting(existing, table)?;
     let held = |name: &str| {
         let gsis = existing.global_secondary_indexes.iter().flatten();
         let lsis = existing.local_secondary_indexes.iter().flatten();
@@ -550,6 +566,39 @@ fn refuse_ahead_of_the_maxima(
         )),
         None => Ok(()),
     }
+}
+
+/// The PROVISIONED rule for an index `Create` without `ProvisionedThroughput`,
+/// answered after the status of a table that is CREATING or DELETING. Other
+/// statuses, UPDATING included, answer the rule's sentence (measured
+/// 2026-12-17 inside a throughput change, a stream change and a GSI build).
+fn refuse_provisioned_create_without_throughput(
+    input: &UpdateTableInput,
+    existing: &extenddb_core::types::TableDescription,
+) -> Result<(), DynamoDbError> {
+    if let Err(refusal) = crate::gsi_billing_throughput::refuse_create_without_throughput(
+        input,
+        existing.billing_mode_summary.as_ref(),
+    ) {
+        refuse_while_creating_or_deleting(existing, &input.table_name)?;
+        return Err(refusal);
+    }
+    Ok(())
+}
+
+/// Refuse a table that is CREATING or DELETING, with the store's sentences.
+fn refuse_while_creating_or_deleting(
+    existing: &extenddb_core::types::TableDescription,
+    table: &str,
+) -> Result<(), DynamoDbError> {
+    use extenddb_core::types::TableStatus;
+    use extenddb_storage::error::StorageError;
+    let refusal = match existing.table_status {
+        TableStatus::Creating => StorageError::TableNotActive(table.to_owned()),
+        TableStatus::Deleting => StorageError::TableBeingDeleted(table.to_owned()),
+        TableStatus::Active | TableStatus::Updating => return Ok(()),
+    };
+    Err(update_table_err_to_dynamo(refusal, table))
 }
 
 /// Map a backend failure from `update_table` onto the wire error.

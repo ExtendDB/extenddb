@@ -907,8 +907,7 @@ async fn gsi_without_a_data_table_is_left_out_with_its_attributes(shared: bool) 
                 "GlobalSecondaryIndexUpdates": [{"Create": {
                     "IndexName": "gi2",
                     "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
-                    "Projection": {"ProjectionType": "KEYS_ONLY"},
-                    "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+                    "Projection": {"ProjectionType": "KEYS_ONLY"}
                 }}]
             }))
             .expect("update input"),

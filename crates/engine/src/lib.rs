@@ -60,6 +60,7 @@ pub use expected::{LIST_WITHOUT_OPERATOR, VALUE_AND_LIST};
 mod export_file;
 mod expression_helpers;
 mod get_item;
+mod gsi_billing_throughput;
 mod gsi_create_keys;
 mod gsi_updates;
 mod import_export;
