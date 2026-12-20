@@ -13,7 +13,7 @@ use extenddb_storage_cassandra::CassandraEngine;
 
 use crate::helpers::{TestTable, setup_engine};
 
-fn capture(view_type: StreamViewType) -> StreamCapture {
+pub(crate) fn capture(view_type: StreamViewType) -> StreamCapture {
     StreamCapture {
         view_type,
         user_identity: None,
@@ -21,30 +21,88 @@ fn capture(view_type: StreamViewType) -> StreamCapture {
     }
 }
 
-/// Create a table with streams enabled and return its key_info + stream_label.
+/// Create a table with streams enabled in a new account and return its
+/// key_info + stream_label, and the guard that drops the account's keyspace.
 pub(crate) async fn setup_stream_table(
     engine: &CassandraEngine,
     table_name: &str,
-) -> (extenddb_core::types::TableKeyInfo, String) {
-    use extenddb_core::types::{
-        AttributeDefinition, CreateTableInput, KeySchemaElement, KeyType, ScalarAttributeType,
-        StreamSpecification, TableKeyInfo,
-    };
-    use extenddb_storage::TableEngine;
-
-    let account_id = crate::helpers::unique_test_account();
+) -> (
+    extenddb_core::types::TableKeyInfo,
+    String,
+    crate::helpers::DropKeyspacesOnDrop,
+) {
+    let (account_id, dropped) = crate::helpers::unique_dropped_test_account();
     crate::helpers::ensure_test_account(engine, &account_id)
         .await
         .unwrap();
+    let (key_info, stream_label) =
+        setup_stream_table_in(engine, &account_id, table_name, false).await;
+    (key_info, stream_label, dropped)
+}
 
-    let key_schema = vec![KeySchemaElement {
+/// Create a table with streams enabled in `account_id`, keyed on `id` and, when
+/// `sort_key` is set, on `sort` (both strings), and return its key_info +
+/// stream_label.
+pub(crate) async fn setup_stream_table_in(
+    engine: &CassandraEngine,
+    account_id: &str,
+    table_name: &str,
+    sort_key: bool,
+) -> (extenddb_core::types::TableKeyInfo, String) {
+    setup_stream_table_with(engine, account_id, table_name, sort_key, false).await
+}
+
+/// [`setup_stream_table_in`], with a GSI `gsi` keyed on the string `g` that
+/// projects every attribute when `gsi` is set.
+pub(crate) async fn setup_stream_table_with(
+    engine: &CassandraEngine,
+    account_id: &str,
+    table_name: &str,
+    sort_key: bool,
+    gsi: bool,
+) -> (extenddb_core::types::TableKeyInfo, String) {
+    use extenddb_core::types::{
+        AttributeDefinition, CreateTableInput, GsiInput, KeySchemaElement, KeyType, Projection,
+        ProjectionType, ScalarAttributeType, StreamSpecification, TableKeyInfo,
+    };
+    use extenddb_storage::TableEngine;
+
+    let mut key_schema = vec![KeySchemaElement {
         attribute_name: "id".to_string(),
         key_type: KeyType::Hash,
     }];
-    let attribute_definitions = vec![AttributeDefinition {
-        attribute_name: "id".to_string(),
-        attribute_type: ScalarAttributeType::S,
-    }];
+    if sort_key {
+        key_schema.push(KeySchemaElement {
+            attribute_name: "sort".to_string(),
+            key_type: KeyType::Range,
+        });
+    }
+    let mut attribute_definitions: Vec<AttributeDefinition> = key_schema
+        .iter()
+        .map(|key| AttributeDefinition {
+            attribute_name: key.attribute_name.clone(),
+            attribute_type: ScalarAttributeType::S,
+        })
+        .collect();
+    let global_secondary_indexes = gsi.then(|| {
+        attribute_definitions.push(AttributeDefinition {
+            attribute_name: "g".to_string(),
+            attribute_type: ScalarAttributeType::S,
+        });
+        vec![GsiInput {
+            index_name: "gsi".to_string(),
+            key_schema: vec![KeySchemaElement {
+                attribute_name: "g".to_string(),
+                key_type: KeyType::Hash,
+            }],
+            projection: Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            },
+            provisioned_throughput: None,
+            warm_throughput: None,
+        }]
+    });
 
     let input = CreateTableInput {
         vector_indexes: None,
@@ -57,7 +115,7 @@ pub(crate) async fn setup_stream_table(
             stream_view_type: Some(StreamViewType::NewAndOldImages),
         }),
         local_secondary_indexes: None,
-        global_secondary_indexes: None,
+        global_secondary_indexes,
         billing_mode: None,
         provisioned_throughput: None,
         on_demand_throughput: None,
@@ -68,7 +126,7 @@ pub(crate) async fn setup_stream_table(
         warm_throughput: None,
     };
 
-    let desc = engine.create_table(&account_id, input).await.unwrap();
+    let desc = engine.create_table(account_id, input).await.unwrap();
 
     // Fetch stream_label from catalog
     let catalog_keyspace = engine.catalog_keyspace();
@@ -78,10 +136,7 @@ pub(crate) async fn setup_stream_table(
     use cdrs_tokio::types::IntoRustByName;
     let result = engine
         .session_arc()
-        .query_with_values(
-            &query,
-            cdrs_tokio::query_values!(account_id.as_str(), table_name),
-        )
+        .query_with_values(&query, cdrs_tokio::query_values!(account_id, table_name))
         .await
         .unwrap();
     let stream_label: String = result
@@ -98,7 +153,7 @@ pub(crate) async fn setup_stream_table(
     let key_info = TableKeyInfo {
         vector_indexes: Vec::new(),
         table_name: table_name.to_string(),
-        account_id,
+        account_id: account_id.to_string(),
         table_id: desc.table_id,
         key_schema: key_schema.clone(),
         base_key_schema: key_schema,
@@ -107,13 +162,14 @@ pub(crate) async fn setup_stream_table(
         global_secondary_indexes: Vec::new(),
         local_secondary_indexes: Vec::new(),
         stream_specification: desc.stream_specification,
+        creation_date_time: 0.0,
     };
 
     (key_info, stream_label)
 }
 
 /// Query stream_records for a given shard and return (event_name, record_data) rows.
-async fn fetch_stream_records(
+pub(crate) async fn fetch_stream_records(
     engine: &CassandraEngine,
     account_id: &str,
     shard_id: &str,
@@ -416,7 +472,7 @@ async fn test_validate_shard_ok() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "ValidateShardOk").await;
+    let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "ValidateShardOk").await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -433,10 +489,11 @@ async fn test_validate_shard_ok() {
     )
     .unwrap();
 
-    engine
+    let ending = engine
         .validate_shard(&key_info.account_id, &arn, &shard_id)
         .await
         .unwrap();
+    assert_eq!(ending, None, "an open shard has no ending");
 }
 
 #[tokio::test]
@@ -448,7 +505,7 @@ async fn test_validate_shard_wrong_arn_fails() {
     use extenddb_storage::error::StorageError;
 
     let engine = setup_engine().await;
-    let (key_info, _) = setup_stream_table(&engine, "ValidateShardBadArn").await;
+    let (key_info, _, _dropped) = setup_stream_table(&engine, "ValidateShardBadArn").await;
     let bad_arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -472,7 +529,7 @@ async fn test_latest_sequence_number_empty_shard() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, _) = setup_stream_table(&engine, "LatestSeqEmpty").await;
+    let (key_info, _, _dropped) = setup_stream_table(&engine, "LatestSeqEmpty").await;
     let shard_id = shard_for("any-pk", &key_info.table_id);
 
     let seq = engine.latest_sequence_number(&shard_id).await.unwrap();
@@ -487,7 +544,7 @@ async fn test_latest_sequence_number_after_write() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, _) = setup_stream_table(&engine, "LatestSeqAfterWrite").await;
+    let (key_info, _, _dropped) = setup_stream_table(&engine, "LatestSeqAfterWrite").await;
 
     let mut item = BTreeMap::new();
     item.insert("id".to_string(), AttributeValue::S("pk-seq".to_string()));
@@ -517,7 +574,7 @@ async fn test_get_stream_records_returns_written_records() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "GetStreamRecords").await;
+    let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "GetStreamRecords").await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -569,7 +626,8 @@ async fn test_get_stream_records_after_sequence_paginates() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "GetStreamRecordsPaginate").await;
+    let (key_info, stream_label, _dropped) =
+        setup_stream_table(&engine, "GetStreamRecordsPaginate").await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -639,7 +697,7 @@ async fn test_describe_stream_returns_shards() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "DescribeStream").await;
+    let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "DescribeStream").await;
     let arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,
@@ -673,7 +731,7 @@ async fn test_list_streams_includes_stream_enabled_table() {
     use extenddb_storage::StreamEngine;
 
     let engine = setup_engine().await;
-    let (key_info, stream_label) = setup_stream_table(&engine, "ListStreams").await;
+    let (key_info, stream_label, _dropped) = setup_stream_table(&engine, "ListStreams").await;
     let expected_arn = extenddb_storage::util::stream_arn(
         "us-east-1",
         &key_info.account_id,

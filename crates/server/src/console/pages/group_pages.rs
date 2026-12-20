@@ -16,9 +16,9 @@ use crate::console::ConsoleState;
 use crate::console::html;
 
 use super::account_scope::require_account_session;
-use super::{CsrfOnly, identity_label, is_admin, op_error_message, require_csrf};
+use super::{CsrfOnly, is_admin, op_error_message, require_csrf};
 
-/// GET /console/accounts/{id}/groups/new
+/// GET /console/accounts/{id}/new-group
 pub async fn new_group_form(
     State(state): State<Arc<ConsoleState>>,
     headers: HeaderMap,
@@ -32,7 +32,7 @@ pub async fn new_group_form(
         return Redirect::to("/console").into_response();
     }
 
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let eid = html::escape(&account_id);
     let crumbs = html::breadcrumb(&[
         ("Dashboard", Some("/console")),
@@ -44,10 +44,10 @@ pub async fn new_group_form(
     let content = format!(
         r#"{crumbs}<h1>Create Group</h1>
 <div class="card">
-<form method="post" action="/console/accounts/{eid}/groups/new">
+<form method="post" action="/console/accounts/{eid}/new-group">
 <label for="group_name">Group Name</label>
 <input id="group_name" name="group_name" type="text" required>
-<div style="margin-top:1rem">
+<div class="con-mt-1">
 <button class="btn btn-primary" type="submit">Create</button>
 <a href="/console/accounts/{eid}" class="btn">Cancel</a>
 </div>
@@ -64,7 +64,7 @@ pub async fn new_group_form(
     .into_response()
 }
 
-/// POST /console/accounts/{id}/groups/new
+/// POST /console/accounts/{id}/new-group
 #[derive(Deserialize)]
 pub struct CreateGroupForm {
     #[serde(rename = "_csrf", default)]
@@ -90,12 +90,12 @@ pub async fn create_group(
     }
 
     // Same name rule as the management API (`management::iam_group::create_group`).
-    if !crate::management::is_valid_iam_name(&form.group_name) {
-        let nav = html::nav_bar(&identity_label(&session.identity));
+    if !crate::management::is_valid_path_name(&form.group_name) {
+        let nav = session.nav_bar();
         let content = format!(
             "<h1>Create Group</h1>{}",
             html::alert_error(
-                "group_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at"
+                "group_name must be 1-128 characters: alphanumeric, hyphens, underscores, dots, plus, equals, at, and not . or .."
             )
         );
         return Html(html::layout_csrf(
@@ -118,7 +118,7 @@ pub async fn create_group(
         ))
         .into_response(),
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Create Group</h1>{}",
                 html::alert_error(&op_error_message(e))
@@ -150,7 +150,7 @@ pub async fn group_detail(
         return Redirect::to("/console").into_response();
     }
 
-    let nav = html::nav_bar(&identity_label(&session.identity));
+    let nav = session.nav_bar();
     let eid = html::escape(&account_id);
     let egn = html::escape(&group_name);
     let crumbs = html::breadcrumb(&[
@@ -184,7 +184,7 @@ pub async fn group_detail(
         let _ = write!(
             content,
             r#"<form class="inline" method="post" action="/console/accounts/{eid}/groups/{egn}/delete"
-                onsubmit="return confirm('Delete group {egn}?')">
+                data-confirm="Delete group {egn}?">
 <button class="btn btn-danger btn-sm" type="submit">Delete Group</button>
 </form>"#
         );
@@ -196,7 +196,7 @@ pub async fn group_detail(
     if is_admin(&session.identity) && !detail.all_users.is_empty() {
         let _ = write!(
             content,
-            r#"<form class="inline" method="post" action="/console/accounts/{eid}/groups/{egn}/members/add" style="margin-bottom:0.5rem">
+            r#"<form class="inline con-mb-05" method="post" action="/console/accounts/{eid}/groups/{egn}/members/add">
 <select name="user_name">"#
         );
         for u in &detail.all_users {
@@ -232,19 +232,14 @@ pub async fn group_detail(
     if is_admin(&session.identity) {
         let _ = write!(
             content,
-            r#"<a href="/console/accounts/{eid}/groups/{egn}/policies/new" class="btn btn-primary btn-sm" style="margin-bottom:0.5rem;display:inline-block">Add Policy</a>"#
+            r#"<a href="/console/accounts/{eid}/groups/{egn}/policies/new" class="btn btn-primary btn-sm con-btn-add">Add Policy</a>"#
         );
     }
     content.push_str(r"<table><thead><tr><th>Policy Name</th><th></th></tr></thead><tbody>");
     for pname in &detail.policies {
         let ep = html::escape(pname);
         let delete_btn = if is_admin(&session.identity) {
-            format!(
-                r#"<form class="inline" method="post" action="/console/accounts/{eid}/groups/{egn}/policies/{ep}/delete"
-                      onsubmit="return confirm('Delete policy {ep}?')">
-<button class="btn btn-danger btn-sm" type="submit">Delete</button>
-</form>"#
-            )
+            super::policy_delete_form("group", &eid, &egn, pname)
         } else {
             String::new()
         };
@@ -311,7 +306,7 @@ pub async fn delete_group(
             Redirect::to(&format!("/console/accounts/{account_id}")).into_response()
         }
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Delete Group</h1>{}",
                 html::alert_error(&op_error_message(e))
@@ -370,7 +365,7 @@ pub async fn add_group_member(
             Redirect::to(&redirect).into_response()
         }
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Add Member</h1>{}",
                 html::alert_error(&op_error_message(e))
@@ -419,7 +414,7 @@ pub async fn remove_group_member(
             Redirect::to(&redirect).into_response()
         }
         Err(e) => {
-            let nav = html::nav_bar(&identity_label(&session.identity));
+            let nav = session.nav_bar();
             let content = format!(
                 "<h1>Remove Member</h1>{}",
                 html::alert_error(&op_error_message(e))

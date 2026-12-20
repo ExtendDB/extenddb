@@ -17,11 +17,39 @@ fn where_of(sql: &str) -> WhereExpr {
 const KEYS: KeyNames<'static> = KeyNames {
     partition: "pk",
     sort: Some("sk"),
+    table: None,
+    global: false,
 };
 
 const HASH_ONLY: KeyNames<'static> = KeyNames {
     partition: "pk",
     sort: None,
+    table: None,
+    global: false,
+};
+
+/// A global index on gk and gs of the pk/sk table.
+const GLOBAL: KeyNames<'static> = KeyNames {
+    partition: "gk",
+    sort: Some("gs"),
+    table: Some(("pk", Some("sk"))),
+    global: true,
+};
+
+/// A global index on pk and gs of the pk/sk table.
+const PK_GLOBAL: KeyNames<'static> = KeyNames {
+    partition: "pk",
+    sort: Some("gs"),
+    table: Some(("pk", Some("sk"))),
+    global: true,
+};
+
+/// A local index on pk and lsk of the pk/sk table.
+const LOCAL: KeyNames<'static> = KeyNames {
+    partition: "pk",
+    sort: Some("lsk"),
+    table: Some(("pk", Some("sk"))),
+    global: false,
 };
 
 fn literal(op: &Operand) -> Option<AttributeValue> {
@@ -89,6 +117,15 @@ fn a_disjunct_reads_by_key_with_one_partition_equality() {
         "x = 1",
         "NOT (pk = 1 AND sk = 1)",
         "pk = a",
+        // The partition key compared with another attribute by an operator
+        // other than `=` is a predicate on the key.
+        "pk = 'a' AND pk < a",
+        "pk = 'a' AND pk <> a",
+        "pk = 'a' AND pk < sk",
+        "pk = 'a' AND pk >= a.b",
+        "pk = 'a' AND pk BETWEEN a AND 'z'",
+        "pk = 'a' AND pk BETWEEN 'a' AND b",
+        "pk = 'a' AND begins_with(pk, a)",
     ] {
         assert_eq!(reading(condition, KEYS), (vec![], false), "{condition}");
     }
@@ -108,6 +145,17 @@ fn the_sort_key_holds_one_key_condition_or_nothing() {
         // A key compared with a path, or a path into a key, is a filter.
         ("pk = 'a' AND sk = 1 AND sk = a", "a sk Eq 1 +1"),
         ("pk = 'a' AND sk.x = 1", "a +1"),
+        // So is a key compared with a path by an operator of a key condition
+        // or with a function, and another attribute compared with a key.
+        ("pk = 'a' AND sk > a", "a +1"),
+        ("pk = 'a' AND sk > pk", "a +1"),
+        ("pk = 'a' AND sk BETWEEN 'a' AND a", "a +1"),
+        ("pk = 'a' AND begins_with(sk, a)", "a +1"),
+        ("pk = 'a' AND sk <> size(a)", "a +1"),
+        ("pk = 'a' AND pk < size(a)", "a +1"),
+        ("pk = 'a' AND pk BETWEEN a AND size(b)", "a +1"),
+        ("pk = 'a' AND a <> sk", "a +1"),
+        ("pk = 'a' AND a > pk", "a +1"),
     ] {
         assert_eq!(
             reading(condition, KEYS),
@@ -133,6 +181,14 @@ fn the_sort_key_holds_one_key_condition_or_nothing() {
         "pk = 'a' AND sk IN [a]",
         "pk = 'a' AND sk IN ['x', a]",
         "pk = 'a' AND pk IN [a]",
+        // So is the sort key compared with another attribute by `<>`.
+        "pk = 'a' AND sk <> a",
+        "pk = 'a' AND sk <> pk",
+        "pk = 'a' AND sk <> a.b",
+        "pk = 'a' AND sk <> a[0]",
+        // So is contains with the sort key or a value first.
+        "pk = 'a' AND contains(sk, a)",
+        "pk = 'a' AND contains('x', sk)",
     ] {
         assert_eq!(reading(condition, KEYS), (vec![], false), "{condition}");
     }
@@ -338,6 +394,30 @@ fn disjuncts_are_read_in_order_until_the_first_scan() {
             vec!["a sk Eq x +0"],
             false,
         ),
+        // A key attribute after another attribute does not split an OR; a key
+        // attribute compared with an attribute or a function does.
+        ("pk = 'a' AND (b = c OR a = sk)", vec!["a +1"], true),
+        ("pk = 'a' AND (a = sk OR b = c)", vec!["a +1"], true),
+        (
+            "pk = 'a' AND (b = c OR (b = 1 AND a = sk))",
+            vec!["a +1"],
+            true,
+        ),
+        ("pk = 'a' AND (b = c OR sk = a)", vec!["a +1", "a +1"], true),
+        (
+            "pk = 'a' AND (b = c OR size(a) = sk)",
+            vec!["a +1", "a +1"],
+            true,
+        ),
+        (
+            "pk = 'a' AND (b = c OR contains(size(a), sk))",
+            vec!["a +1", "a +1"],
+            true,
+        ),
+        ("pk = 'a' AND (b = c OR sk <> a)", vec!["a +1"], false),
+        ("pk = 'a' AND (b = c OR pk < a)", vec!["a +1"], false),
+        // So does a key attribute under a NOT, and the OR stays in the filter.
+        ("pk = 'a' AND (NOT sk = 'x' OR a = sk)", vec!["a +1"], true),
         // An OR with no key attribute on either side is one condition.
         ("pk = 'a' AND (x = 1 OR y = 2)", vec!["a +1"], true),
         // A negated sort key outside an OR kept whole makes its disjunct a
@@ -406,6 +486,28 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
         ("pk = 'a' AND a = 'x' AND sk = a", path("sk")),
         ("pk = 'a' AND sk = pk", path("sk")),
         ("pk = 'a' AND pk = a", path("pk")),
+        ("pk = 'a' AND sk <> size(a)", path("sk")),
+        ("pk = 'a' AND pk BETWEEN a AND size(b)", path("pk")),
+        // A key attribute after another attribute, alone or in an OR kept
+        // whole; naming both keys, the OR names the sort key.
+        ("pk = 'a' AND a <> sk", path("sk")),
+        ("pk = 'a' AND a > pk", path("pk")),
+        ("pk = 'a' AND (b = c OR a = sk)", path("sk")),
+        ("pk = 'a' AND (b = c OR a = pk)", path("pk")),
+        ("pk = 'a' AND (a = pk OR a = sk)", path("sk")),
+        ("pk = 'a' AND (b = c OR (b = 1 AND a = sk))", path("sk")),
+        ("pk = 'a' AND contains(a, sk)", path("sk")),
+        ("pk = 'a' AND (b = c OR contains(a, sk))", path("sk")),
+        ("pk = 'a' AND contains(a, pk)", path("pk")),
+        ("pk = 'a' AND contains(a.b, sk)", path("sk")),
+        ("pk = 'a' AND contains(size(a), sk)", path("sk")),
+        ("pk = 'a' AND contains(size(a), pk)", path("pk")),
+        // Such an OR that reads a path into a key gets the refusal of the path.
+        ("pk = 'a' AND (sk.x = 1 OR a = sk)", scalar("sk")),
+        ("pk = 'a' AND (b = c OR a.b = sk)", path("sk")),
+        ("pk = 'a' AND (b = c OR begins_with(a, sk))", path("sk")),
+        ("pk = 'a' AND (b = c OR a BETWEEN sk AND 'z')", path("sk")),
+        ("pk = 'a' AND (b = c OR a IN [sk])", path("sk")),
         ("pk = 'a' AND sk.x = 1", scalar("sk")),
         ("pk = 'a' AND sk[0] = 1", scalar("sk")),
         ("pk = 'a' AND a = 1", None),
@@ -441,6 +543,155 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
     }
     assert_eq!(refusal("pk = 'a' AND a = pk", HASH_ONLY), path("pk"));
     assert_eq!(refusal("pk = 'a' AND pk.x = 1", HASH_ONLY), scalar("pk"));
+    // One key for the whole filter, whatever the term order: the sort key on
+    // a table and a local index, the partition key on a global index.
+    for (condition, keys, want) in [
+        (
+            "pk = 'a' AND b = pk AND (b = c OR a = sk)",
+            KEYS,
+            path("sk"),
+        ),
+        (
+            "pk = 'a' AND (b = c OR b = pk) AND a = sk",
+            KEYS,
+            path("sk"),
+        ),
+        ("pk = 'a' AND a BETWEEN pk AND sk", KEYS, path("sk")),
+        ("pk = 'a' AND a IN [pk, sk]", KEYS, path("sk")),
+        (
+            "pk = 'a' AND b = pk AND (b = c OR a = lsk)",
+            LOCAL,
+            path("lsk"),
+        ),
+        ("gk = 'g' AND (a = gk OR b = gs)", GLOBAL, path("gk")),
+        ("gk = 'g' AND (b = gs OR a = gk)", GLOBAL, path("gk")),
+        (
+            "gk = 'g' AND (b = c OR a = gs) AND b = gk",
+            GLOBAL,
+            path("gk"),
+        ),
+        ("gk = 'g' AND (b = c OR a IN [gk, gs])", GLOBAL, path("gk")),
+        ("gk = 'g' AND (b = c OR a = gs)", GLOBAL, path("gs")),
+        ("pk = 'a' AND (b = gs OR a = pk)", PK_GLOBAL, path("pk")),
+        ("pk = 'a' AND (b = c OR a = gs)", PK_GLOBAL, path("gs")),
+        // A key of the index compared with a path into a key of its table
+        // stays in the filter.
+        ("gk = 'g' AND gk < pk.x", GLOBAL, path("gk")),
+        ("gk = 'g' AND gs <> sk.x", GLOBAL, path("gs")),
+        // A key of its table, or a function of one, first in contains is
+        // another attribute on an index.
+        ("gk = 'g' AND contains(pk, gs)", GLOBAL, path("gs")),
+        ("gk = 'g' AND contains(size(pk), gs)", GLOBAL, path("gs")),
+        ("gk = 'g' AND contains(size(a), gs)", GLOBAL, path("gs")),
+        ("pk = 'a' AND lsk <> sk.x", LOCAL, path("lsk")),
+    ] {
+        assert_eq!(refusal(condition, keys), want, "{condition}");
+    }
+}
+
+/// `<name> IN [<prefix>1, ..., <prefix><n>, <last>...]`.
+fn in_list(name: &str, prefix: &str, n: usize, last: &[&str]) -> String {
+    let values: Vec<String> = (1..=n)
+        .map(|i| format!("'{prefix}{i}'"))
+        .chain(last.iter().map(|v| format!("'{v}'")))
+        .collect();
+    format!("{name} IN [{}]", values.join(", "))
+}
+
+#[test]
+fn a_scan_for_a_key_compared_with_an_attribute_keeps_its_partition_values() {
+    // The distinct values, in statement order.
+    let partitions = |condition: &str| {
+        let w = where_of(&select(condition));
+        let analysis = WhereAnalysis::new(&w, KEYS, &literal);
+        analysis.scan_partitions().map(|values| {
+            let mut out: Vec<String> = Vec::new();
+            for value in values {
+                if let Some(AttributeValue::S(s)) = literal(value)
+                    && !out.contains(&s)
+                {
+                    out.push(s);
+                }
+            }
+            out
+        })
+    };
+    let values = |values: &[&str]| Some(values.iter().map(|v| (*v).to_owned()).collect());
+    let groups = ["(pk = 'b' OR pk = 'b')"; 11].join(" AND ");
+    for (condition, want) in [
+        (
+            "pk = 'b' AND sk = 'x' AND sk <> a".to_owned(),
+            values(&["b"]),
+        ),
+        ("pk = 'a' AND pk < a".to_owned(), values(&["a"])),
+        (
+            "(pk = 'a' AND sk <> a) OR pk = 'b'".to_owned(),
+            values(&["a", "b"]),
+        ),
+        (
+            "pk IN ['a', 'b'] AND begins_with(pk, a)".to_owned(),
+            values(&["a", "b"]),
+        ),
+        // Past the listed disjuncts: 2048 of them, all on partition b.
+        (
+            format!("pk = 'b' AND sk = 'x' AND sk <> a AND {groups}"),
+            values(&["b"]),
+        ),
+        // A read by key, and a scan for any other reason, have none.
+        ("pk = 'a' AND sk = 'x'".to_owned(), None),
+        ("pk = 'a' AND sk <> 'z'".to_owned(), None),
+        ("pk = 'a' AND sk <> a AND sk <> 'z'".to_owned(), None),
+        ("a = 1 AND sk <> a".to_owned(), None),
+        ("(pk = 'a' AND sk <> a) OR b = 1".to_owned(), None),
+        ("pk = 'a' AND pk = 'b' AND sk <> a".to_owned(), None),
+    ] {
+        assert_eq!(partitions(&condition), want, "{condition}");
+    }
+    // 34 x 32 disjuncts: the 32 of b, placed last, are past the first 1024.
+    let condition = format!(
+        "{} AND {} AND sk <> a",
+        in_list("pk", "a", 33, &["b"]),
+        in_list("sk", "x", 32, &[])
+    );
+    let found = partitions(&condition).unwrap();
+    assert_eq!(found.len(), 34);
+    assert_eq!(found.last().map(String::as_str), Some("b"));
+}
+
+/// `pk = 'p' AND E`, where `E` is `samesk = sk` wrapped `depth` times by
+/// `level`.
+fn nested(depth: usize, level: impl Fn(&str) -> String) -> String {
+    let inner = (0..depth).fold("samesk = sk".to_owned(), |e, _| level(&e));
+    format!("pk = 'p' AND {inner}")
+}
+
+#[test]
+fn an_or_nested_in_an_or_is_read_once_per_level() {
+    // The role of an OR asks the role of the OR nested in it. Asked twice
+    // per level, the time doubled with each level. These are the deepest
+    // the operator limit admits.
+    let started = std::time::Instant::now();
+    for condition in [
+        nested(59, |e| format!("(a = b OR ({e}) = true OR samesk = sk)")),
+        nested(99, |e| format!("(({e}) = true OR samesk = sk)")),
+    ] {
+        let w = where_of(&select(&condition));
+        let analysis = WhereAnalysis::new(&w, KEYS, &literal);
+        let read = analysis.single().expect("read by key");
+        assert_eq!(
+            filter_key_refusal(&read.filter, KEYS),
+            Some(
+                "Filter Expression can only contain non-primary key attributes: Primary key \
+                 attribute: sk"
+                    .to_owned()
+            )
+        );
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -545,6 +796,29 @@ fn values_are_the_same_by_value() {
         &Operand::Parameter(1),
         &literal
     ));
+}
+
+#[test]
+fn a_call_operand_with_a_key_attribute_as_an_argument_is_found() {
+    for (condition, names_key) in [
+        ("pk = 'p' AND b = begins_with(sk, 's1')", true),
+        ("pk = 'p' AND b IN [contains(sk, '2')]", true),
+        ("NOT (b <> attribute_exists(pk))", true),
+        ("pk = 'p' OR b = attribute_type(sk, 'S')", true),
+        ("pk = attribute_exists(a)", false),
+        ("sk = begins_with(a, 'x')", false),
+        ("b = size(sk)", false),
+        ("begins_with(sk, 's1') AND contains(pk, 'p')", false),
+    ] {
+        let expr = where_of(&select(condition));
+        assert_eq!(
+            call_operand_names_key(&expr, KEYS),
+            names_key,
+            "{condition}"
+        );
+    }
+    let expr = where_of(&select("b = begins_with(sk, 's1')"));
+    assert!(!call_operand_names_key(&expr, HASH_ONLY));
 }
 
 mod overlap;

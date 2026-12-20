@@ -149,6 +149,7 @@ async fn stream_table_in(
         global_secondary_indexes: Vec::new(),
         local_secondary_indexes: Vec::new(),
         stream_specification: desc.stream_specification,
+        creation_date_time: 0.0,
     }
 }
 
@@ -208,7 +209,7 @@ async fn test_another_tables_shard_with_the_same_label_is_not_found() {
         return;
     }
     let engine = setup_engine().await;
-    let (a, _) = setup_stream_table(&engine, "OwnA").await;
+    let (a, _, _dropped) = setup_stream_table(&engine, "OwnA").await;
     let b = stream_table_in(&engine, &a.account_id, "OwnB").await;
     relabel(&engine, &a, LABEL).await;
     relabel(&engine, &b, LABEL).await;
@@ -261,8 +262,8 @@ async fn test_another_accounts_same_named_stream_is_not_found() {
     let engine = setup_engine().await;
     // `setup_stream_table` creates a fresh account per call, so these two
     // tables of one name belong to two accounts.
-    let (own, _) = setup_stream_table(&engine, "SameName").await;
-    let (other, _) = setup_stream_table(&engine, "SameName").await;
+    let (own, _, _own_dropped) = setup_stream_table(&engine, "SameName").await;
+    let (other, _, _other_dropped) = setup_stream_table(&engine, "SameName").await;
     assert_ne!(own.account_id, other.account_id);
     relabel(&engine, &own, LABEL).await;
     relabel(&engine, &other, LABEL).await;
@@ -304,7 +305,7 @@ async fn test_an_earlier_label_on_the_same_shards_is_not_found() {
         return;
     }
     let engine = setup_engine().await;
-    let (t, _) = setup_stream_table(&engine, "Relabel").await;
+    let (t, _, _dropped) = setup_stream_table(&engine, "Relabel").await;
     relabel(&engine, &t, LABEL).await;
     put(&engine, &t, "pk-r", 1).await;
     let shard = shard_of("pk-r", &t, LABEL);

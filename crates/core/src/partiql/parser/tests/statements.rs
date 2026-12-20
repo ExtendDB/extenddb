@@ -120,7 +120,7 @@ fn aliasing_is_rejected() {
 }
 
 #[test]
-fn limit_clause_is_an_unsupported_clause() {
+fn a_limit_is_an_unsupported_clause_only_after_a_select() {
     // The column is that of the token after LIMIT, with length 1.
     let sql = "SELECT * FROM \"t\" WHERE pk='a' LIMIT 2";
     let column = sql.find('2').unwrap() + 1;
@@ -128,6 +128,37 @@ fn limit_clause_is_an_unsupported_clause() {
         err(sql),
         format!("Unsupported clause: LIMIT at 1:{column}:1")
     );
+    // Measured 2026-11-23 in ExecuteStatement on a table that does not
+    // exist. With nothing after it, the LIMIT of a SELECT wants a term.
+    assert_eq!(
+        err("SELECT * FROM \"tbl\" WHERE pk = 'q' LIMIT"),
+        wf("Unexpected term")
+    );
+    // After any other statement a LIMIT is a token left over, in
+    // ExecuteStatement and BatchExecuteStatement, which parse with
+    // `parse_for_execute_statement`, and in ExecuteTransaction, which parses
+    // with `parse_for_request` (measured 2026-12-13 in all three,
+    // ExecuteTransaction with `Validation failed in TransactStatements[0]: `
+    // before the text).
+    let leftover = wf("Unexpected token after expression");
+    for sql in [
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' LIMIT 1",
+        "UPDATE \"tbl\" SET a = 1 LIMIT 1",
+        "UPDATE \"tbl\" REMOVE a WHERE pk = 'q' LIMIT 1",
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' RETURNING ALL NEW * LIMIT 1",
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' limit 1",
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' LIMIT 1;",
+        "UPDATE \"tbl\" SET a = 1 WHERE pk = 'q' LIMIT",
+        "DELETE FROM \"tbl\" WHERE pk = 'q' LIMIT 1",
+        "INSERT INTO \"tbl\" VALUE {'pk': 'q'} LIMIT 1",
+        "INSERT INTO \"tbl\" VALUE {'pk': 'q'} LIMIT",
+        "EXISTS(SELECT * FROM \"tbl\" WHERE pk = 'q') LIMIT 1",
+    ] {
+        let got = parse_for_execute_statement(sql, &[]).unwrap_err().message;
+        assert_eq!(got, leftover, "{sql}");
+        let got = parse_for_request(sql, &[]).unwrap_err().message;
+        assert_eq!(got, leftover, "parse_for_request: {sql}");
+    }
 }
 
 #[test]
@@ -169,6 +200,37 @@ fn a_projected_call_keeps_the_first_refusal_and_parses_on() {
         s.projection_error.as_deref(),
         Some("Unexpected path component at 1:11:4")
     );
+}
+
+#[test]
+fn a_projected_call_on_a_quoted_name_counts_its_quotes() {
+    // Measured on 2026-11-23, each statement twice.
+    for (list, at) in [
+        ("\"size\"(a)", "1:8:6"),
+        ("\"sz\"(a)", "1:8:4"),
+        ("\"foo\"(a)", "1:8:5"),
+        ("\"size\" (a)", "1:8:6"),
+        ("pk, \"size\"(a)", "1:12:6"),
+        ("\"a\"\"b\"(x)", "1:8:6"),
+        ("\"caf\u{e9}\"(a)", "1:8:6"),
+        ("\"\u{1f600}\"(a)", "1:8:3"),
+        ("size(a)", "1:8:4"),
+        ("foo(a)", "1:8:3"),
+        // Measured on 2026-12-13, each statement twice: the length counts
+        // code points, so `e` and a combining acute accent count as two.
+        ("\"e\u{301}\"(a)", "1:8:4"),
+        ("\"\"(a)", "1:8:2"),
+    ] {
+        let sql = format!("SELECT {list} FROM \"t\" WHERE pk = 'q'");
+        let Statement::Select(s) = parse(&sql).unwrap() else {
+            panic!("expected select: {sql}");
+        };
+        assert_eq!(
+            s.projection_error.as_deref(),
+            Some(format!("Unexpected path component at {at}").as_str()),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -352,6 +414,115 @@ fn at_and_by_after_a_table_are_aliases() {
         "SELECT * FROM \"t\" BY x WHERE pk = 'p'",
     ] {
         assert_eq!(err(sql), "Aliasing is not supported", "{sql}");
+    }
+}
+
+#[test]
+fn at_and_by_after_the_table_of_an_update_or_a_delete_are_read_as_in_a_select() {
+    // Measured 2026-12-07 on a table that does not exist and on a real one,
+    // each statement twice.
+    let at = "Statement wasn't well formed, can't be processed: Expected identifier for AT-alias";
+    let by = "Statement wasn't well formed, can't be processed: Expected identifier for BY-alias";
+    for (rest, expected) in [
+        ("AT x", ALIASING),
+        ("AT \"x\"", ALIASING),
+        ("BY x", ALIASING),
+        ("AT x BY y", ALIASING),
+        ("AS u AT x", ALIASING),
+        ("u AT x BY y", ALIASING),
+        ("AT 1", at),
+        ("AT 1 BY y", at),
+        ("AS u AT 1", at),
+        ("u AT 1", at),
+        ("AT", at),
+        ("BY 1", by),
+        ("AT x BY 1", by),
+        ("BY", by),
+    ] {
+        for sql in [
+            format!("UPDATE \"t\" {rest} SET a = 1 WHERE pk = 'p'"),
+            format!("DELETE FROM \"t\" {rest} WHERE pk = 'p'"),
+        ] {
+            assert_eq!(err(&sql), expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn an_alias_after_the_table_path_of_an_update_or_a_delete_is_refused_ahead_of_the_path() {
+    // An UPDATE and a DELETE answer as a SELECT does.
+    for path in [
+        "\"t\".\"\"",
+        "\"t\".\"gsi1\".\"z\"",
+        "\"t\".\"gsi1\"",
+        "\"t\".\"\".\"z\"",
+    ] {
+        for rest in ["AT x", "BY x", "u", "AS u", "u AT x"] {
+            for sql in [
+                format!("UPDATE {path} {rest} SET a = 1 WHERE pk = 'p'"),
+                format!("DELETE FROM {path} {rest} WHERE pk = 'p'"),
+                format!("SELECT * FROM {path} {rest} WHERE pk = 'p'"),
+            ] {
+                assert_eq!(err(&sql), ALIASING, "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn at_and_by_with_an_at_sign_name_are_refused_as_an_alias_with_no_name() {
+    // The same in a SELECT, an UPDATE and a DELETE.
+    let at = "Statement wasn't well formed, can't be processed: Expected identifier for AT-alias";
+    let by = "Statement wasn't well formed, can't be processed: Expected identifier for BY-alias";
+    for (rest, expected) in [("AT @x", at), ("BY @x", by), ("AT x BY @y", by)] {
+        for sql in [
+            format!("UPDATE \"t\" {rest} SET a = 1 WHERE pk = 'p'"),
+            format!("DELETE FROM \"t\" {rest} WHERE pk = 'p'"),
+            format!("SELECT * FROM \"t\" {rest} WHERE pk = 'p'"),
+        ] {
+            assert_eq!(err(&sql), expected, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_token_after_the_aliases_of_a_delete_is_a_leftover_token() {
+    let leftover =
+        "Statement wasn't well formed, can't be processed: Unexpected token after expression";
+    for rest in [
+        "AT x AT y",
+        "AT x foo",
+        "AT x.y",
+        "AT x AS y",
+        "BY x BY y",
+        "BY x AT y",
+        "AT x 1",
+        "AT x SET a = 1",
+    ] {
+        let sql = format!("DELETE FROM \"t\" {rest} WHERE pk = 'p'");
+        assert_eq!(err(&sql), leftover, "{sql}");
+    }
+    for rest in ["AT x WHERE pk = 'p'", "AT x;", "AT x RETURNING ALL OLD *"] {
+        let sql = format!("DELETE FROM \"t\" {rest}");
+        assert_eq!(err(&sql), ALIASING, "{sql}");
+    }
+}
+
+#[test]
+fn at_and_by_after_the_table_of_a_select_need_a_name() {
+    // The same texts as an UPDATE and a DELETE.
+    let at = "Statement wasn't well formed, can't be processed: Expected identifier for AT-alias";
+    let by = "Statement wasn't well formed, can't be processed: Expected identifier for BY-alias";
+    for (rest, expected) in [
+        ("AT 1", at),
+        ("at 1", at),
+        ("AT", at),
+        ("BY 1", by),
+        ("BY", by),
+        ("AT \"x\"", ALIASING),
+    ] {
+        let sql = format!("SELECT * FROM \"t\" {rest}");
+        assert_eq!(err(&sql), expected, "{sql}");
     }
 }
 

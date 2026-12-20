@@ -147,19 +147,13 @@ impl Parser {
     /// its refusal goes in `deferred` (see [`SelectStatement::projection_error`]).
     /// A reserved word gets the answer it gets where any term starts, and a
     /// path may have any number of steps (measured 2026-11-02: `SELECT m.a.b`
-    /// runs).
+    /// runs). A call is refused at the called name's span as written, so a
+    /// quoted name counts its quotes (measured 2026-11-23: `"size"(a)` is at
+    /// 1:8:6, `size(a)` at 1:8:4).
     fn projection_path(&mut self, deferred: &mut Option<String>) -> PResult<Path> {
         if let Some(e) = self.select_list_keyword() {
             return Err(e);
         }
-        let (line, column) = {
-            let t = self.peek();
-            (t.line, t.column)
-        };
-        let root_len = match &self.peek().kind {
-            TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => s.len(),
-            _ => 0,
-        };
         // `COUNT(*)` and the like: a function call is not a projectable path
         // component. Checked before the path is read because a keyword such as
         // COUNT is not a name. An argument list that is never closed is
@@ -177,7 +171,7 @@ impl Parser {
                 Some(TokenKind::LParen)
             )
         {
-            let message = format!("Unexpected path component at {line}:{column}:{root_len}");
+            let message = format!("Unexpected path component at {}", self.span());
             self.bump();
             if !self.skip_parenthesized() {
                 return Err(ParseError::new(message));
@@ -325,6 +319,23 @@ impl Parser {
     /// of it.
     pub(super) fn dml_target_rest(&mut self, table: &str, update: bool) -> PResult<()> {
         let rest = self.path_steps_after_table()?;
+        self.defer_dml_path(table, &rest, update);
+        Ok(())
+    }
+
+    /// [`Parser::dml_target_rest`] with the aliases read between the path and
+    /// its refusal, as in a SELECT, so an alias refusal comes ahead of the
+    /// path one (`UPDATE "t"."" AT x` and `DELETE FROM
+    /// "t"."gsi1" AT x` are "Aliasing is not supported"). For an UPDATE or a
+    /// DELETE that the table name starts.
+    fn dml_target_and_aliases(&mut self, table: &str, update: bool) -> PResult<()> {
+        let rest = self.path_steps_after_table()?;
+        self.source_aliases()?;
+        self.defer_dml_path(table, &rest, update);
+        Ok(())
+    }
+
+    fn defer_dml_path(&mut self, table: &str, rest: &[String], update: bool) {
         let mut components = vec![table];
         components.extend(rest.iter().map(String::as_str));
         if let Some(refusal) = from_path::refusal(&components) {
@@ -336,7 +347,6 @@ impl Parser {
                 self.defer(from_path::ON_INDEX);
             }
         }
-        Ok(())
     }
 
     fn insert(&mut self) -> PResult<InsertStatement> {
@@ -389,8 +399,7 @@ impl Parser {
 
     fn update(&mut self) -> PResult<UpdateStatement> {
         let table = self.table_name()?;
-        self.dml_target_rest(&table, true)?;
-        self.optional_alias()?;
+        self.dml_target_and_aliases(&table, true)?;
         let clauses = self.dml_clauses()?;
         // An UPDATE without WHERE parses; execution refuses it with the
         // full-key message, and a transaction cancels at that member with a
@@ -408,6 +417,8 @@ impl Parser {
             set_members: clauses.set_members,
             where_clause,
             returning,
+            operator_count_refused: false,
+            set_call_refusal: None,
         })
     }
 
@@ -416,8 +427,21 @@ impl Parser {
             return Err(ParseError::well_formed("Expected FROM after DELETE"));
         }
         let table = self.table_name()?;
-        self.dml_target_rest(&table, false)?;
-        self.optional_alias()?;
+        let read_from = self.pos;
+        self.dml_target_and_aliases(&table, false)?;
+        // Only WHERE, RETURNING and the end may follow an `AT` or a `BY`
+        // alias (`AT x AT y`, `AT x foo`, `AT x.y`,
+        // `AT x AS y`, `BY x BY y`, `AT x 1` and `AT x SET` are "Unexpected
+        // token after expression").
+        if self.tokens[read_from..self.pos]
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::Ident(w) if w.eq_ignore_ascii_case("AT") || w.eq_ignore_ascii_case("BY")))
+            && !(self.is_keyword("WHERE")
+                || self.is_keyword("RETURNING")
+                || matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof))
+        {
+            return Err(self.trailing_error());
+        }
         if !self.eat_keyword("WHERE") {
             return Err(ParseError::new(
                 "Where clause does not contain a mandatory equality on all key attributes",

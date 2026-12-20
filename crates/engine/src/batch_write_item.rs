@@ -3,7 +3,8 @@
 
 //! `BatchWriteItem` operation handler.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -32,31 +33,56 @@ use crate::serialize_output;
 use crate::stream_capture;
 use crate::{DispatchMetrics, DispatchResult};
 
-/// Handle a `BatchWriteItem` request.
-///
-/// Writes (put or delete) items across one or more tables. Each operation is
-/// executed individually — no cross-item conditions. `DynamoDB` limits: max 25
-/// items total, max 16 MB request size, max 400 KB per item.
+/// The checks of a `BatchWriteItem` body, which come ahead of every table
+/// lookup, in the service's order. The last one is the total request count
+/// (see `request_limits`), and the server runs them all before authorization
+/// for a body over that total. Returns the typed input.
 ///
 /// # Errors
 ///
-/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
-pub async fn handle_batch_write_item(
-    body: Value,
-    ctx: &OperationContext,
-) -> Result<DispatchResult, DynamoDbError> {
-    let input: BatchWriteItemInput =
-        serde_json::from_value(body).map_err(crate::deserialize_error)?;
+/// Returns `DynamoDbError` for the first check that fails.
+pub(crate) fn check_request(
+    body: Cow<'_, Value>,
+    limits: &LimitsConfig,
+) -> Result<BatchWriteItemInput, DynamoDbError> {
+    // The table and request counts: RequestItems not empty, at most 25
+    // tables, at most 25 requests per table, at least one request per table,
+    // and the total, which comes last, below. The server runs them before
+    // authorization.
+    let (bounds, total) = request_limits::raw_checks("BatchWriteItem", &body);
+    // The service reads a B value or a BS member of this operation only with
+    // its padding, in a PutRequest item and in a DeleteRequest key. Every
+    // other operation reads the padding left out or cut short (measured
+    // 2026-11-22), and so does the deserializer, so the items and keys are
+    // checked with the decoder that requires the padding first. The service
+    // now stores `YQ` in a batch within the total (#2312), which this check
+    // still refuses.
+    let values = || written_values(&body["RequestItems"]);
+    if total.is_ok()
+        && let Some(text) = request_limits::padding_refusal(values())
+    {
+        return Err(crate::serialization_exception(text));
+    }
+    // Over the total, see `request_limits::over_total`. The values are read
+    // again here, because the read below moves an owned body.
+    let reread = total
+        .is_err()
+        .then(|| request_limits::reread_fault(values()))
+        .flatten();
+    let input: BatchWriteItemInput = request_limits::read(body).map_err(|fault| match &total {
+        Err(count) => request_limits::over_total("BatchWriteItem", fault, &bounds, count, reread),
+        Ok(()) => fault,
+    })?;
+    bounds?;
 
-    // Validate the table and request counts: RequestItems not empty, at most
-    // 25 tables, at most 25 requests per table and in total, at least one
-    // request per table. The server runs the same checks before authorization.
-    let counts: Vec<(&str, Option<usize>)> = input
-        .request_items
-        .iter()
-        .map(|(table_name, reqs)| (table_name.as_str(), Some(reqs.len())))
-        .collect();
-    request_limits::check_batch_counts("BatchWriteItem", &counts)?;
+    // A key of a bad length comes ahead of a WriteRequest that holds no
+    // request, an attribute name over the size limit and a number the service
+    // cannot read (measured 2026-12-03).
+    extenddb_core::validation::table_name_length::validate_request_items_keys(
+        "BatchWriteItem",
+        input.request_items.keys(),
+        limits,
+    )?;
 
     // Validate: each WriteRequest has exactly one of PutRequest or DeleteRequest
     for reqs in input.request_items.values() {
@@ -79,7 +105,7 @@ pub async fn handle_batch_write_item(
         for put in reqs.iter().filter_map(|wr| wr.put_request.as_ref()) {
             validate_attribute_name_sizes(
                 &put.item,
-                &ctx.limits,
+                limits,
                 AttributeNameRequestForm::BatchRequest,
             )?;
         }
@@ -93,6 +119,39 @@ pub async fn handle_batch_write_item(
     // both, the service answered either fault (measured 2026-11-11).
     extenddb_core::validation::number::operations::batch_write_item(&input)?;
 
+    // The total, read from the body above, comes last.
+    total?;
+    Ok(input)
+}
+
+/// Handle a `BatchWriteItem` request.
+///
+/// Writes (put or delete) items across one or more tables. Each operation is
+/// executed individually, with no cross-item conditions. `DynamoDB` limits:
+/// max 25 items total, max 16 MB request size, max 400 KB per item.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError` for validation failures, missing tables, or storage errors.
+pub async fn handle_batch_write_item(
+    body: Value,
+    ctx: &OperationContext,
+) -> Result<DispatchResult, DynamoDbError> {
+    batch_write_item(body, ctx, &mut BTreeMap::new()).await
+}
+
+/// [`handle_batch_write_item`], adding the throttled requests of each table,
+/// by catalog name, to `throttled_tables`. A 200 moves them to
+/// `DispatchMetrics::throttled_tables`; a batch whose every request was
+/// throttled answers the throttle error and leaves them there.
+pub(crate) async fn batch_write_item(
+    body: Value,
+    ctx: &OperationContext,
+    throttled_tables: &mut BTreeMap<String, u32>,
+) -> Result<DispatchResult, DynamoDbError> {
+    let started = web_time::Instant::now();
+    let input = check_request(Cow::Owned(body), &ctx.limits)?;
+
     // Read every table's key info before anything is written. A lookup that
     // failed is reported where `check_batch` reaches its table, so the first
     // fault reported is the one the checks reach first.
@@ -105,16 +164,59 @@ pub async fn handle_batch_write_item(
     for (table_name, _) in &tables {
         lookups.push(ctx.table_key_info_uncached(table_name).await);
     }
+    // The vector indexes of each table that allocate resources: a write
+    // charges them nothing.
+    let mut allocating = HashMap::with_capacity(tables.len());
+    for ((table_name, _), lookup) in tables.iter().zip(&lookups) {
+        if let Ok(key_info) = lookup {
+            let indexes = crate::index_helpers::allocating_vector_indexes(
+                ctx,
+                key_info,
+                input.return_consumed_capacity,
+            )
+            .await;
+            allocating.insert(*table_name, indexes);
+        }
+    }
 
-    write_batch(
-        &*ctx.storage,
-        &ctx.limits,
-        &ctx.region,
-        &input,
-        &tables,
-        lookups,
+    // One contention deadline for the batch's writes: see `request_clock`.
+    extenddb_storage::request_clock::scope(
+        started,
+        write_batch(
+            &*ctx.storage,
+            &ctx.limits,
+            &ctx.region,
+            &input,
+            &tables,
+            lookups,
+            &allocating,
+            throttled_tables,
+        ),
     )
     .await
+}
+
+/// The attribute values of the items and keys of `RequestItems`, in the
+/// order the deserializer reads them: the `Item` of each `PutRequest` and
+/// the `Key` of each `DeleteRequest`. A member that `WriteRequest`,
+/// `PutRequest` or `DeleteRequest` does not model is skipped, as the
+/// deserializer skips it.
+fn written_values(request_items: &Value) -> impl Iterator<Item = &Value> {
+    request_items
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_object)
+        .flatten()
+        .filter_map(|(member, request)| match member.as_str() {
+            "PutRequest" => request.get("Item"),
+            "DeleteRequest" => request.get("Key"),
+            _ => None,
+        })
+        .filter_map(Value::as_object)
+        .flat_map(serde_json::Map::values)
 }
 
 /// Check the whole batch, then write it.
@@ -127,16 +229,20 @@ pub async fn handle_batch_write_item(
 /// rejects the batch with nothing applied,
 /// wherever the faulty request sits, which is what the `BatchWriteItem` API
 /// reference documents for these faults. The limits on the number of tables
-/// and requests are checked before this function runs, in
-/// `check_batch_counts`, the attribute-name sizes in `handle_batch_write_item`
-/// ahead of the table lookups, and the limit on the request size by the HTTP
-/// layer.
+/// and requests and the attribute-name sizes are checked before this function
+/// runs, in `check_request` ahead of the table lookups, and the limit on the
+/// request size by the HTTP layer.
 /// The writes run only after the checks, so a write that cannot be applied now
 /// never leaves a later request unchecked. A request fault is found after a
 /// request has been applied only on a secondary index added after the lookup,
 /// whose keys the storage layer checks at write time. A storage error that a
 /// replay does not clear (see `is_deferrable`) can still fail the batch after
 /// earlier requests were applied.
+///
+/// `allocating` names, per table, the vector indexes that allocate resources,
+/// which a write charges nothing. `throttled_tables` gets the count of the
+/// throttled requests of each table.
+#[allow(clippy::too_many_arguments)]
 async fn write_batch(
     data: &dyn DataEngine,
     limits: &LimitsConfig,
@@ -144,6 +250,8 @@ async fn write_batch(
     input: &BatchWriteItemInput,
     tables: &[(&str, &[WriteRequest])],
     lookups: Vec<Result<TableKeyInfo, StorageError>>,
+    allocating: &HashMap<&str, Vec<String>>,
+    throttled_tables: &mut BTreeMap<String, u32>,
 ) -> Result<DispatchResult, DynamoDbError> {
     let key_infos = check_batch(tables, lookups, limits)?;
 
@@ -159,6 +267,10 @@ async fn write_batch(
         input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::Indexes;
     let mut per_table_gsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
     let mut per_table_lsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    // Per-table per-vector-index `VectorWriteRequestBytes`, the sum of each
+    // write's charge (measured 2026-12-17: the three puts of the wire test
+    // row `batch-puts-sum` report 1024 + 1143 + 1024 = 3191).
+    let mut per_table_vector: HashMap<String, HashMap<String, f64>> = HashMap::new();
 
     // Requests the batch did not apply: each write that failed because the
     // backend could not apply it now. Amazon DynamoDB tolerates the failure of
@@ -172,7 +284,12 @@ async fn write_batch(
     // item answered 200 with that request in UnprocessedItems and the other
     // request applied, whichever came first. So every request is tried, and
     // the answer to one contended request does not depend on where it sat in
-    // the batch.
+    // the batch. A request the backend throttled is deferred the same way and
+    // echoed as sent (measured for PutRequest on an on-demand table,
+    // 2026-10-20: 18 of 80 batches returned 200 with 6 to 24 of 25 entries
+    // unprocessed; DeleteRequest documented, not measured). The service's
+    // lists came back in neither request nor sorted order; this server keeps
+    // request order.
     //
     // A batch of which no request applied is an error. The same measurement
     // answered 500 InternalServerError for batches whose requests were all on
@@ -181,7 +298,17 @@ async fn write_batch(
     // retry with backoff, so a client's UnprocessedItems loop cannot spin on a
     // batch that makes no progress. Each failed request spends its own retry
     // budget first, so a batch of 25 contended requests can spend 25 budgets
-    // before it answers.
+    // before it answers. On MongoDB the requests also share one contention
+    // deadline, measured from the start of the batch (the request clock scope
+    // `batch_write_item` opens), and no transaction retry starts once
+    // it has passed. When every request of the batch was throttled, the
+    // batch answers the first throttle error instead, with its
+    // ThrottlingReasons: the API reference documents
+    // ProvisionedThroughputExceededException or ThrottlingException for a
+    // batch that cannot process any item because of throttling (measured
+    // 2026-11-24, 3 of 3 all-throttled batches answered 400). A batch with
+    // nothing applied in which a request was deferred for another reason
+    // answers 503.
     //
     // The request faults the same page lists reject the whole batch before
     // anything is written. `check_batch` finds a missing table, a key that
@@ -190,7 +317,7 @@ async fn write_batch(
     // index key of the wrong type and an empty one, which the page does not
     // list: the service rejected such a batch with nothing applied (measured
     // 2026-11-10 in us-east-1 on a global secondary index).
-    // `check_batch_counts` finds too many requests and the HTTP layer finds a
+    // `check_request` finds too many requests and the HTTP layer finds a
     // request over the size limit, both before this function runs. So a
     // deferral below never hides a request fault, and a batch rejected for a
     // request fault has no applied request, except for a fault on an index
@@ -202,12 +329,18 @@ async fn write_batch(
     // The error of the last request that was not applied, for the warning
     // logged once per batch below.
     let mut last_error = String::new();
+    // The first throttle error; `throttled_tables` counts the throttled requests.
+    let mut first_throttle: Option<DynamoDbError> = None;
 
     'tables: for (table_index, ((table_name, reqs), key_info)) in
         tables.iter().zip(&key_infos).enumerate()
     {
         let table_name = *table_name;
         let view_type = stream_capture::stream_view_type(key_info);
+        let table_allocating = allocating
+            .get(table_name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
 
         for (request_index, wr) in reqs.iter().enumerate() {
             let stream = view_type.map(|vt| extenddb_storage::StreamCapture {
@@ -255,9 +388,7 @@ async fn write_batch(
                     (&del.key, item_wcu, written.map(|old| (old, None)))
                 }
                 (None, None) | (Some(_), Some(_)) => {
-                    unreachable!(
-                        "the shape check in `handle_batch_write_item` rejects this request"
-                    )
+                    unreachable!("the shape check in `check_request` rejects this request")
                 }
             };
 
@@ -278,6 +409,16 @@ async fn write_batch(
                             unprocessed.entry(name).or_default().extend(rest);
                         }
                         break 'tables;
+                    }
+                    // `is_deferrable` takes a `Service` error only when it is
+                    // a throttle.
+                    if let StorageError::Service(e) = e {
+                        if first_throttle.is_none() {
+                            first_throttle = Some(e);
+                        }
+                        *throttled_tables
+                            .entry(key_info.table_name.clone())
+                            .or_default() += 1;
                     }
                     unprocessed
                         .entry(table_name.to_owned())
@@ -313,24 +454,42 @@ async fn write_batch(
                 for (name, cu) in lsi {
                     *l.entry(name).or_default() += cu;
                 }
+                let v = per_table_vector.entry(table_name.to_owned()).or_default();
+                for (name, bytes) in capacity_helpers::vector_write_charges(
+                    old_item.as_ref(),
+                    new_item,
+                    key_info,
+                    table_allocating,
+                ) {
+                    *v.entry(name).or_default() += bytes;
+                }
             }
         }
     }
 
     if !unprocessed.is_empty() {
         let not_applied: usize = unprocessed.values().map(Vec::len).sum();
-        let outcome = if applied == 0 {
+        let all_throttled = throttled_tables.values().sum::<u32>() as usize == not_applied;
+        let outcome = if applied == 0 && all_throttled {
+            "every request was throttled and the batch answers the first throttle error"
+        } else if applied == 0 {
             "no request applied and the batch answers 503"
         } else {
             "they are returned in UnprocessedItems"
         };
-        tracing::warn!(
+        log_storage_fault!(
+            warn,
+            last_error = last_error,
             applied,
             not_applied,
-            last_error = %last_error,
             "BatchWriteItem: {not_applied} request(s) of the batch not applied; {outcome}"
         );
         if applied == 0 {
+            if let Some(e) = first_throttle
+                && all_throttled
+            {
+                return Err(e);
+            }
             return Err(DynamoDbError::ServiceUnavailable(
                 "Service is temporarily unavailable".to_owned(),
             ));
@@ -354,6 +513,7 @@ async fn write_batch(
                         per_table_lsi.remove(t).unwrap_or_default(),
                         true,
                     )
+                    .with_vector_writes(per_table_vector.remove(t).unwrap_or_default(), true)
                 })
                 .collect(),
         )
@@ -367,13 +527,16 @@ async fn write_batch(
     // Per-item WCU already accumulated above (M-1: DynamoDB rounds per item, then sums).
     let wcu = total_wcu;
 
+    // With ReturnItemCollectionMetrics SIZE the service always returns the
+    // member: the populated map when a written table has a local secondary
+    // index, and `{}` when none does (measured 2026-10-14, as for
+    // TransactWriteItems). Without SIZE the member is absent.
     let output = BatchWriteItemOutput {
         unprocessed_items: unprocessed,
         consumed_capacity,
-        item_collection_metrics: if all_icm.is_empty() {
-            None
-        } else {
-            Some(all_icm)
+        item_collection_metrics: match input.return_item_collection_metrics {
+            ReturnItemCollectionMetrics::Size => Some(all_icm),
+            ReturnItemCollectionMetrics::None => None,
         },
     };
     let body = serialize_output(&output)?;
@@ -381,6 +544,7 @@ async fn write_batch(
         body,
         metrics: DispatchMetrics {
             write_capacity_units: wcu,
+            throttled_tables: std::mem::take(throttled_tables),
             ..Default::default()
         },
     })
@@ -400,6 +564,11 @@ async fn write_batch(
 /// not cleared by replaying the request, and a client's UnprocessedItems loop
 /// would spin on it. An internal error keeps answering HTTP 500, which is
 /// what it answered before this handler deferred anything.
+///
+/// A `Service` error that carries a throttle error (`is_throttle`) is
+/// deferred as well: the backend throttled the request, which is the first
+/// cause of UnprocessedItems the documentation lists. Every other `Service`
+/// error fails the batch with that error.
 ///
 /// The handler assumes that a deferred request was not applied. The client
 /// replays it, and the replay of a request that had committed would apply it
@@ -424,7 +593,7 @@ fn is_deferrable(e: &StorageError) -> bool {
         StorageError::TransactionConflict(_)
             | StorageError::Transient(_)
             | StorageError::Connection(_)
-    )
+    ) || matches!(e, StorageError::Service(e) if e.is_throttle())
 }
 
 /// The requests from `tables[table_index][request_index]` on, in batch order:
@@ -564,6 +733,11 @@ fn extract_write_key(wr: &WriteRequest, key_schema: &[KeySchemaElement]) -> Item
 }
 
 /// Collect `ItemCollectionMetrics` for a single item if requested and the table has an LSI.
+///
+/// The service lists each item collection of a table once, however many Puts
+/// and Deletes of the batch reach it (measured 2026-12-17 in us-east-1). The
+/// request parser stores a number in its shortest form, so `61` and `61.0`
+/// are one collection here too.
 fn collect_icm_if_needed(
     ricm: ReturnItemCollectionMetrics,
     key_info: &extenddb_core::types::TableKeyInfo,
@@ -574,12 +748,20 @@ fn collect_icm_if_needed(
     if let Some(m) =
         capacity_helpers::item_metrics(ricm, &key_info.key_schema, item_or_key, key_info.has_lsi)
     {
-        all_icm.entry(table_name.to_owned()).or_default().push(m);
+        let listed = all_icm.entry(table_name.to_owned()).or_default();
+        if !listed
+            .iter()
+            .any(|seen| seen.item_collection_key == m.item_collection_key)
+        {
+            listed.push(m);
+        }
     }
 }
 
 #[cfg(test)]
-mod scripted;
+mod padding_tests;
+#[cfg(test)]
+pub(crate) mod scripted;
 #[cfg(test)]
 mod write_batch_deferral_tests;
 #[cfg(test)]

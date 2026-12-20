@@ -1,6 +1,6 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The default `max_item_size_bytes` (400 KB as `DynamoDB` sizes items), the
 /// largest item the backup format's line cap is sized for: the backup job
@@ -9,7 +9,7 @@ use serde::Deserialize;
 pub const DEFAULT_MAX_ITEM_SIZE_BYTES: usize = 409_600;
 
 /// All configurable limits with DynamoDB-compatible defaults.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
     #[serde(default = "default_max_item_size")]
@@ -53,11 +53,26 @@ pub struct LimitsConfig {
     /// raw text before `#name` / `:value` substitution (DynamoDB: 4096).
     #[serde(default = "default_max_expression_length_bytes")]
     pub max_expression_length_bytes: usize,
+    /// Maximum size in bytes of a request's `ExpressionAttributeValues`, each
+    /// placeholder counted with its value as an item counts an attribute
+    /// (`DynamoDB`: 2 MiB).
+    #[serde(default = "default_max_expression_values_bytes")]
+    pub max_expression_values_bytes: usize,
+    /// Maximum size in bytes of a condition or filter: its text plus, for each
+    /// `#name` and `:value` it holds, the name or the value it stands for
+    /// (`DynamoDB`: 1 MiB).
+    #[serde(default = "default_max_resolved_expression_bytes")]
+    pub max_resolved_expression_bytes: usize,
     /// Maximum nesting depth in condition and update expressions: parentheses,
-    /// NOT and a nested `size` call in a condition, parentheses and function
-    /// calls in an update.
+    /// NOT and a function call read as an operand in a condition, parentheses
+    /// and function calls in an update.
     #[serde(default = "default_max_expression_depth")]
     pub max_expression_depth: usize,
+    /// Maximum operators in a condition, filter or key condition expression
+    /// (DynamoDB: 300). Each comparison, `AND`, `OR`, `NOT`, `BETWEEN`, `IN`
+    /// and function call counts one.
+    #[serde(default = "default_max_expression_operators")]
+    pub max_expression_operators: usize,
     /// Maximum policy document size in bytes (before JSON parsing).
     #[serde(default = "default_max_policy_document_bytes")]
     pub max_policy_document_bytes: usize,
@@ -73,6 +88,12 @@ pub struct LimitsConfig {
     /// Reject bare reserved keywords in expressions (DynamoDB-compatible default: true).
     #[serde(default = "default_enforce_reserved_keywords")]
     pub enforce_reserved_keywords: bool,
+    /// Whether a condition takes a condition function other than `size` as
+    /// an operand of a comparison, BETWEEN or IN, as the BOOL its condition
+    /// gives. Set only for the requests a `PartiQL` statement is translated
+    /// into. It is not read from the configuration.
+    #[serde(skip)]
+    pub condition_function_operands: bool,
 }
 
 impl Default for LimitsConfig {
@@ -95,12 +116,16 @@ impl Default for LimitsConfig {
             max_attribute_name_bytes: default_max_attribute_name_bytes(),
             max_expression_tokens: default_max_expression_tokens(),
             max_expression_length_bytes: default_max_expression_length_bytes(),
+            max_expression_values_bytes: default_max_expression_values_bytes(),
+            max_resolved_expression_bytes: default_max_resolved_expression_bytes(),
             max_expression_depth: default_max_expression_depth(),
+            max_expression_operators: default_max_expression_operators(),
             max_policy_document_bytes: default_max_policy_document_bytes(),
             max_import_file_bytes: default_max_import_file_bytes(),
             max_import_item_count: default_max_import_item_count(),
             max_export_item_count: default_max_export_item_count(),
             enforce_reserved_keywords: default_enforce_reserved_keywords(),
+            condition_function_operands: false,
         }
     }
 }
@@ -153,12 +178,25 @@ fn default_max_expression_tokens() -> usize {
 fn default_max_expression_length_bytes() -> usize {
     4096
 }
+fn default_max_expression_values_bytes() -> usize {
+    2 * 1024 * 1024
+}
+fn default_max_resolved_expression_bytes() -> usize {
+    1024 * 1024
+}
 fn default_max_expression_depth() -> usize {
     150
 }
+fn default_max_expression_operators() -> usize {
+    crate::expression::MAX_EXPRESSION_OPERATORS
+}
+
+/// The default `max_policy_document_bytes`: the AWS IAM limit of 6,144 bytes
+/// for an inline policy.
+pub const DEFAULT_MAX_POLICY_DOCUMENT_BYTES: usize = 6_144;
+
 fn default_max_policy_document_bytes() -> usize {
-    // AWS IAM limit: 6,144 bytes for inline policies.
-    6_144
+    DEFAULT_MAX_POLICY_DOCUMENT_BYTES
 }
 fn default_max_import_file_bytes() -> u64 {
     // 10 GB default.
@@ -172,4 +210,50 @@ fn default_max_export_item_count() -> u64 {
 }
 fn default_enforce_reserved_keywords() -> bool {
     true
+}
+
+/// The page size a request's `Limit` asks for: `limit` as a `usize`, at least
+/// 1, and `usize::MAX` for a limit too large for `usize`.
+///
+/// On `wasm32`, where `usize` is 32 bits, a limit above `u32::MAX` does not
+/// convert. Saturating keeps it larger than any list that target can hold, so
+/// the page holds the whole list, as a 64-bit target's page does for such a
+/// limit.
+// Not part of this crate's API: extenddb-storage calls it.
+#[doc(hidden)]
+#[must_use]
+pub fn page_size(limit: i64) -> usize {
+    if limit < 1 {
+        1
+    } else {
+        usize::try_from(limit).unwrap_or(usize::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_size;
+
+    /// Runs as a native `#[test]` and, on `wasm32`, where `usize` is 32 bits,
+    /// as a `wasm_bindgen_test` under Node.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn page_size_is_at_least_one_and_never_below_the_limit_it_can_hold() {
+        for limit in [i64::MIN, -1, 0, 1] {
+            assert_eq!(page_size(limit), 1, "Limit {limit}");
+        }
+        assert_eq!(page_size(100), 100);
+        let u32_max = usize::try_from(u32::MAX).expect("usize holds u32::MAX on every target");
+        assert_eq!(page_size(i64::from(u32::MAX)), u32_max);
+        // A 64-bit `usize` holds each of these exactly; a 32-bit one holds
+        // none of them, and the page is then as large as a page can be.
+        for limit in [4_294_967_296, 4_294_967_297, i64::MAX] {
+            let size = page_size(limit);
+            assert!(size >= u32_max, "Limit {limit} gave a page of {size}");
+            assert!(
+                size == usize::MAX || i64::try_from(size) == Ok(limit),
+                "Limit {limit} gave a page of {size}"
+            );
+        }
+    }
 }

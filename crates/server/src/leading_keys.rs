@@ -70,7 +70,7 @@ use extenddb_core::types::{KeySchemaElement, KeyType, TableKeyInfo};
 use serde_json::Value;
 
 /// Find the HASH (partition) key attribute name of a key schema.
-fn hash_attr(schema: &[extenddb_core::types::KeySchemaElement]) -> Option<&str> {
+pub(crate) fn hash_attr(schema: &[extenddb_core::types::KeySchemaElement]) -> Option<&str> {
     schema
         .iter()
         .find(|e| e.key_type == KeyType::Hash)
@@ -180,7 +180,7 @@ fn java_decimal_string(raw: &str) -> Option<String> {
 
 /// Extract the partition key value from a `Key`/`Item` map given the partition
 /// attribute name.
-fn pk_from_map(map: &Value, pk_attr: &str, form: NumberForm) -> Option<String> {
+pub(crate) fn pk_from_map(map: &Value, pk_attr: &str, form: NumberForm) -> Option<String> {
     extract_typed_value(map.as_object()?.get(pk_attr)?, form)
 }
 
@@ -369,7 +369,7 @@ fn index_name(input: &Value) -> Option<String> {
 
 /// `ExpressionAttributeNames` with the leading `#` stripped from each key,
 /// matching how the engine builds its name map.
-fn names_map(input: &Value) -> HashMap<String, String> {
+pub(crate) fn names_map(input: &Value) -> HashMap<String, String> {
     let mut out = HashMap::new();
     if let Some(m) = input
         .get("ExpressionAttributeNames")

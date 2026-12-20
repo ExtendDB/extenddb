@@ -32,8 +32,9 @@ use serde_json::{Map, Value, json};
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{FromSource, Projection, SelectStatement};
-use extenddb_core::partiql::parser::parse_for_request;
+use extenddb_core::partiql::parser::parse_for_execute_statement;
 use extenddb_core::types::{Item, TableKeyInfo, item_size_bytes};
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use super::authorize::{Gate, Surface};
@@ -89,7 +90,9 @@ pub(super) async fn run(
     // twice or a null member, a NULL that is not true, an attribute value
     // with no type or two, a null member of a map or a list). The JSON types
     // were checked above, so these are the only parameter errors left, and
-    // `from_body` reads the parameters that pass them.
+    // `from_body` reads the parameters that pass them. An EXISTS statement
+    // is refused by the parse, as in ExecuteStatement, and counts as neither
+    // a read nor a write: a SELECT beside it runs (measured 2026-11-18).
     let mut checked_all = Vec::with_capacity(statements.len());
     for obj in statements {
         let parameters = super::check_parameters(obj.get("Parameters"));
@@ -101,7 +104,7 @@ pub(super) async fn run(
             Err(super::request_checks::EMPTY_BATCH_STATEMENT.to_owned())
         } else {
             parameters.and_then(|()| {
-                parse_for_request(&req.statement, req.parameters.len()).map_err(|e| e.message)
+                parse_for_execute_statement(&req.statement, &req.parameters).map_err(|e| e.message)
             })
         };
         let projected_call = match &statement {
@@ -133,7 +136,7 @@ pub(super) async fn run(
     let tables: Vec<&str> = checked_all
         .iter()
         .filter_map(|(_, checked, projected)| match (checked, projected) {
-            (Ok(Statement::Exists(_)), _) | (Err(_), None) => None,
+            (Err(_), None) => None,
             (Ok(stmt), _) => Some(common::statement_table(stmt)),
             (Err(_), Some(from)) => Some(from.table.as_str()),
         })
@@ -147,13 +150,6 @@ pub(super) async fn run(
             (checked, _) => checked,
         };
         match checked {
-            // A condition check belongs to a transaction: in a batch it is a
-            // per-statement refusal and counts as neither a read nor a write.
-            Ok(Statement::Exists(_)) => parsed.push(Parsed {
-                req,
-                stmt: None,
-                parse_err: Some(write::exists_outside_transaction().message().to_owned()),
-            }),
             Ok(stmt) => parsed.push(Parsed {
                 req,
                 stmt: Some(stmt),
@@ -309,14 +305,9 @@ async fn projected_call_error(
     };
     let schema = match &from.index {
         None => key_info.key_schema,
-        Some(index) => match ctx
-            .storage
-            .index_info_by_table_id(&key_info.table_id, index)
-            .await
-        {
-            Ok(info) => info.key_schema,
-            Err(StorageError::IndexNotFound(_)) => return Ok(message),
-            Err(e) => return Err(storage_err_to_dynamo(e)),
+        Some(index) => match common::statement_index(ctx, &key_info.table_id, index).await? {
+            Some(info) => info.key_schema,
+            None => return Ok(message),
         },
     };
     Ok(match common::ensure_single_attribute_keys(&schema) {
@@ -366,22 +357,28 @@ async fn check_read(
             .iter()
             .any(|v| &v.index_name == index_name);
         if !is_vector {
-            match ctx
-                .storage
-                .index_info_by_table_id(&key_info.table_id, index_name)
-                .await
-            {
-                Ok(info) => {
+            match common::statement_index(ctx, &key_info.table_id, index_name).await? {
+                Some(info) => {
                     if let Err(e) = common::ensure_single_attribute_keys(&info.key_schema) {
                         return untranslated(e);
                     }
                 }
-                Err(StorageError::IndexNotFound(_)) => {
-                    return untranslated(DynamoDbError::ValidationException(
-                        "The table does not have the specified index".to_owned(),
-                    ));
+                None => {
+                    let missing = StorageError::IndexNotFound(index_name.clone());
+                    return untranslated(
+                        match crate::index_helpers::unresolved_index_error(ctx, key_info, missing)
+                            .await
+                        {
+                            StorageError::IndexNotFound(_) => DynamoDbError::ValidationException(
+                                "The table does not have the specified index".to_owned(),
+                            ),
+                            StorageError::TableNotFound(_) => {
+                                DynamoDbError::ResourceNotFoundException(String::new())
+                            }
+                            e => return Err(storage_err_to_dynamo(e)),
+                        },
+                    );
                 }
-                Err(e) => return Err(storage_err_to_dynamo(e)),
             }
         }
         return primary_key_required();
@@ -502,10 +499,13 @@ fn is_charged_failure(error: &DynamoDbError) -> bool {
     }
 }
 
-/// The refusals of an update that the stored item cannot take.
-const UPDATE_FAILURES: [&str; 2] = [
+/// The refusals of an update that the stored item cannot take (measured
+/// 2026-11-05, and 2026-11-19 and 2026-11-20 for an attribute the item does
+/// not have or a list index past the end of a list it has).
+const UPDATE_FAILURES: [&str; 3] = [
     "An operand in the update expression has an incorrect data type",
     "The document path provided in the update expression is invalid for update",
+    "The provided expression refers to an attribute that does not exist in the item",
 ];
 
 /// The write units a failed write is charged: those of the item stored under
@@ -521,9 +521,11 @@ async fn failed_write_units(
         tracing::error!(internal_error = %e, "failed to read a translated PartiQL key");
         DynamoDbError::InternalServerError("Internal server error".to_owned())
     })?;
+    // The charge is sized from the item the failed write ran against, so the
+    // read reflects every acknowledged write.
     let stored = ctx
         .storage
-        .get_item(key_info, &key)
+        .get_item(key_info, &key, ReadOptions::new(true))
         .await
         .map_err(storage_err_to_dynamo)?;
     Ok(capacity_helpers::write_capacity_units(
@@ -738,6 +740,10 @@ mod tests {
             ),
             DynamoDbError::ValidationException(UPDATE_FAILURES[0].to_owned()),
             DynamoDbError::ValidationException(UPDATE_FAILURES[1].to_owned()),
+            DynamoDbError::ValidationException(
+                "The provided expression refers to an attribute that does not exist in the item"
+                    .to_owned(),
+            ),
         ] {
             assert!(is_charged_failure(&error), "{error:?}");
         }
@@ -752,37 +758,45 @@ mod tests {
         )));
     }
 
-    /// How far the write `sql` gets on the table "t" keyed on pk, translated
-    /// without the statement checks that `run` makes first.
-    fn translated(sql: &str) -> Result<Translation, DynamoDbError> {
+    /// A context that allows every access and whose catalog snapshot holds
+    /// the table "tbl" keyed on pk, and that table's key info.
+    async fn table_context() -> (OperationContext, TableKeyInfo) {
         use extenddb_core::types::{
             AttributeDefinition, KeySchemaElement, KeyType, ScalarAttributeType,
         };
 
         use crate::AuthorizedKeyInfo;
         use crate::partiql::snapshot::context_with_key_info;
-        use crate::partiql::test_context::{block_on, context};
+        use crate::partiql::test_context::{Fixed, context};
 
-        block_on(async {
-            let ctx = context(None).await;
-            let key_schema = vec![KeySchemaElement {
+        let ctx = context(Some(Fixed::allowing())).await;
+        let key_schema = vec![KeySchemaElement {
+            attribute_name: "pk".to_owned(),
+            key_type: KeyType::Hash,
+        }];
+        let key_info = TableKeyInfo {
+            table_name: "tbl".to_owned(),
+            account_id: ctx.account_id.to_string(),
+            base_key_schema: key_schema.clone(),
+            key_schema,
+            attribute_definitions: vec![AttributeDefinition {
                 attribute_name: "pk".to_owned(),
-                key_type: KeyType::Hash,
-            }];
-            let key_info = TableKeyInfo {
-                table_name: "t".to_owned(),
-                account_id: ctx.account_id.to_string(),
-                base_key_schema: key_schema.clone(),
-                key_schema,
-                attribute_definitions: vec![AttributeDefinition {
-                    attribute_name: "pk".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                }],
-                ..TableKeyInfo::default()
-            };
-            let mut snapshot = AuthorizedKeyInfo::new();
-            snapshot.insert("t".to_owned(), Some(key_info.clone()));
-            let ctx = context_with_key_info(&ctx, snapshot);
+                attribute_type: ScalarAttributeType::S,
+            }],
+            ..TableKeyInfo::default()
+        };
+        let mut snapshot = AuthorizedKeyInfo::new();
+        snapshot.insert("tbl".to_owned(), Some(key_info.clone()));
+        (context_with_key_info(&ctx, snapshot), key_info)
+    }
+
+    /// How far the write `sql` gets on the table "tbl" keyed on pk, translated
+    /// with the limits of a batch (see `translation_context`) and without the
+    /// statement checks that `run` makes first.
+    fn translated(sql: &str) -> Result<Translation, DynamoDbError> {
+        crate::partiql::test_context::block_on(async {
+            let (ctx, key_info) = table_context().await;
+            let ctx = crate::partiql::translation_context(&ctx);
             let req = SingleRequest::from_body(&json!({ "Statement": sql })).unwrap();
             let stmt = extenddb_core::partiql::parse(sql).unwrap();
             translation::translate_write(&ctx, &stmt, &req, Some(&key_info)).await
@@ -791,26 +805,99 @@ mod tests {
 
     #[test]
     fn a_refusal_of_the_translated_request_is_the_statements_own() {
-        // The statement checks refuse a call in a SET value and an empty bag
-        // before the translation. Without them, `update_refusal` refuses the
-        // call when the classic parser reads the update expression, and the
-        // bag when it reads back the values of the request. `insert_refusal`
-        // refuses the bag when it reads back the item.
+        use crate::partiql::PartiqlExecutor;
+
+        // The statement checks refuse an empty bag before the translation.
+        // Without them, the check of the request's expressions refuses the
+        // bag when it reads back the values of the request, and
+        // `insert_refusal` when it reads back the item.
         for sql in [
-            "UPDATE \"t\" SET a = size(m) WHERE pk = 'k'",
-            "UPDATE \"t\" SET v = <<>> WHERE pk = 'k'",
-            "INSERT INTO \"t\" VALUE {'pk': 'k', 'v': <<>>}",
+            "UPDATE \"tbl\" SET v = <<>> WHERE pk = 'k'",
+            "INSERT INTO \"tbl\" VALUE {'pk': 'k', 'v': <<>>}",
         ] {
+            assert!(
+                matches!(
+                    translated(sql),
+                    Ok(Translation::Untranslated(
+                        DynamoDbError::ValidationException(_)
+                    ))
+                ),
+                "{sql}"
+            );
+        }
+        // The semantic pass refuses the update expression or the condition
+        // of each of these five statements, ahead of an update of a key
+        // attribute and of a path into one, with the text of the statement,
+        // which names no expression. In a batch, the entry of each one is
+        // that `Error` and no `TableName`.
+        let operand_type = |function: &str, code: &str| {
+            format!(
+                "Incorrect operand type for operator or function; operator or function: \
+                 {function}, operand type: {code}"
+            )
+        };
+        let refused = [
+            (
+                "UPDATE \"tbl\" SET a = list_append(l, 1) WHERE pk = 'k'",
+                operand_type("list_append", "N"),
+            ),
+            (
+                "UPDATE \"tbl\" SET a = 1 WHERE pk = 'k' AND b < attribute_exists(a)",
+                operand_type("<", "BOOL"),
+            ),
+            (
+                "UPDATE \"tbl\" SET pk = 'z' WHERE pk = 'k' AND begins_with(1, s)",
+                operand_type("begins_with", "N"),
+            ),
+            (
+                "DELETE FROM \"tbl\" WHERE pk = 'k' AND NOT pk.c = 1 AND begins_with(1, s)",
+                operand_type("begins_with", "N"),
+            ),
+            (
+                "UPDATE \"tbl\" SET a = 1 WHERE pk = 'k' AND begins_with(s, attribute_exists(a))",
+                operand_type("begins_with", "BOOL"),
+            ),
+        ];
+        for (sql, refusal) in &refused {
             match translated(sql) {
-                Ok(Translation::Untranslated(DynamoDbError::ValidationException(_))) => {}
+                Ok(Translation::Untranslated(DynamoDbError::ValidationException(message))) => {
+                    assert_eq!(&message, refusal, "{sql}");
+                }
                 Ok(Translation::Untranslated(error)) => panic!("{sql}: {error:?}"),
                 Ok(_) => panic!("{sql}: the statement translated"),
                 Err(error) => panic!("{sql}: the request failed with {error:?}"),
             }
         }
-        assert!(matches!(
-            translated("UPDATE \"t\" SET a = 1 WHERE pk = 'k'"),
-            Ok(Translation::Runs { key: Some(_) })
-        ));
+        let statements: Vec<Value> = refused
+            .iter()
+            .map(|(sql, _)| json!({ "Statement": sql }))
+            .collect();
+        let entries: Vec<Value> = refused
+            .iter()
+            .map(|(_, refusal)| json!({ "Error": { "Code": "ValidationError", "Message": refusal } }))
+            .collect();
+        let answer = crate::partiql::test_context::block_on(async {
+            let (ctx, _) = table_context().await;
+            ctx.batch_execute_statement(json!({ "Statements": statements }))
+                .await
+                .map(|answer| answer.body)
+                .map_err(|error| format!("{error:?}"))
+        });
+        assert_eq!(answer, Ok(json!({ "Responses": entries })));
+        // A condition and an update expression that the semantic pass takes
+        // translate, also with a condition function as an argument of
+        // `contains` or `attribute_type` (#2131). The statement checks refuse
+        // a call such as `size(m)` in a SET value before the translation.
+        for sql in [
+            "UPDATE \"tbl\" SET a = 1 WHERE pk = 'k'",
+            "DELETE FROM \"tbl\" WHERE pk = 'k' AND begins_with(s, 'x')",
+            "UPDATE \"tbl\" SET a = 1 WHERE pk = 'k' AND contains(attribute_exists(a), 1)",
+            "DELETE FROM \"tbl\" WHERE pk = 'k' AND attribute_type(attribute_exists(a), 'BOOL')",
+        ] {
+            assert!(
+                matches!(translated(sql), Ok(Translation::Runs { key: Some(_) })),
+                "{sql}"
+            );
+        }
     }
 }

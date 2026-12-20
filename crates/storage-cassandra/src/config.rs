@@ -3,27 +3,50 @@
 
 //! Cassandra storage backend configuration.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// Cassandra storage backend configuration.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// Unknown keys are refused like every other section (issue #540), so a
+/// misspelled key fails at startup instead of silently taking the default.
+/// Environment overrides (`EXTENDDB__STORAGE__CASSANDRA__<KEY>`) reach this
+/// deserializer as strings, so the numeric fields accept their string form and
+/// `contact_points` accepts one comma-delimited string (issue #539).
+///
+/// `Debug` is written by hand below so that the password is never printed.
+#[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(deny_unknown_fields)]
 pub struct CassandraStorageConfig {
     /// Cassandra contact points (host:port)
+    #[serde(deserialize_with = "extenddb_storage::config::string_coerce::string_list")]
     pub contact_points: Vec<String>,
 
     /// Username for authentication
     pub username: Option<String>,
 
     /// Password for authentication
+    #[serde(
+        default,
+        deserialize_with = "extenddb_storage::config::redact::secret_string::opt_string"
+    )]
     pub password: Option<String>,
 
-    /// Keyspace prefix (default: "extenddb")
-    #[serde(default = "default_keyspace_prefix")]
+    /// Keyspace prefix (default: "extenddb"), in lower case. A prefix with an
+    /// upper-case letter is lower-cased when the config is read: see
+    /// [`fold_keyspace_prefix`].
+    #[serde(
+        default = "default_keyspace_prefix",
+        deserialize_with = "deserialize_keyspace_prefix"
+    )]
     pub keyspace_prefix: String,
 
     /// Replication factor for keyspaces (default: 3, for a section with no
     /// `replication_factor` line; `init` always writes the line)
-    #[serde(default = "default_replication_factor")]
+    #[serde(
+        default = "default_replication_factor",
+        deserialize_with = "extenddb_storage::config::string_coerce::u32"
+    )]
     pub replication_factor: u32,
 
     /// Datacenter name for `NetworkTopologyStrategy` (default: "datacenter1")
@@ -31,8 +54,16 @@ pub struct CassandraStorageConfig {
     pub datacenter: String,
 
     /// Maximum connections per host (default: 10)
-    #[serde(default = "default_max_connections")]
+    #[serde(
+        default = "default_max_connections",
+        deserialize_with = "extenddb_storage::config::string_coerce::u32"
+    )]
     pub max_connections: u32,
+
+    /// TLS to the nodes (`[storage.cassandra.tls]`, issue #472). Absent:
+    /// plaintext, as before the section existed.
+    #[serde(default)]
+    pub tls: Option<CassandraTlsConfig>,
 
     /// Cached connection string (JDBC-style: `host1,host2/keyspace_prefix`)
     /// This is computed after deserialization and cached for `connection_config()`
@@ -45,8 +76,142 @@ pub struct CassandraStorageConfig {
     pub instance_id: Option<String>,
 }
 
+/// `[storage.cassandra.tls]`: TLS between the server and the Cassandra nodes
+/// (issue #472). The node certificate is always checked, against `ca_path`
+/// or the platform's roots, and always for the server name; the lowest
+/// version is TLS 1.2, rustls's own floor. There is no key that turns a
+/// check off. The environment forms are
+/// `EXTENDDB__STORAGE__CASSANDRA__TLS__<KEY>`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(deny_unknown_fields)]
+pub struct CassandraTlsConfig {
+    /// Connect over TLS (default: true when the section is present). `false`
+    /// keeps the section and connects in plaintext.
+    #[serde(
+        default = "default_tls_enabled",
+        deserialize_with = "extenddb_storage::config::string_coerce::bool"
+    )]
+    pub enabled: bool,
+
+    /// PEM bundle of the certificate authorities that signed the node
+    /// certificates. Absent: the platform's root certificates.
+    pub ca_path: Option<String>,
+
+    /// The name the node certificates are checked against, a DNS name or an
+    /// IP address, for every node of the cluster. Absent: the host name of a
+    /// contact point given as one, for the nodes reached through it, and each
+    /// other node's IP address, the address the driver connects to it at.
+    pub server_name: Option<String>,
+
+    /// PEM client certificate for mutual TLS (`require_client_auth` on the
+    /// nodes), with `client_key_path`.
+    pub client_cert_path: Option<String>,
+
+    /// PEM private key of `client_cert_path`, read under the owner, mode and
+    /// ACL checks of the KEK file's rule: owned by root or the server's user,
+    /// no access for others, and group access only on a file root owns whose
+    /// group is the server's.
+    pub client_key_path: Option<String>,
+}
+
+fn default_tls_enabled() -> bool {
+    true
+}
+
+/// A section with every key at its default: TLS on, against the platform's
+/// roots, with no `server_name` and no client certificate.
+impl Default for CassandraTlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_tls_enabled(),
+            ca_path: None,
+            server_name: None,
+            client_cert_path: None,
+            client_key_path: None,
+        }
+    }
+}
+
+impl CassandraTlsConfig {
+    /// `ca_path`, `client_cert_path` and `client_key_path` made absolute
+    /// against `cwd` ([`extenddb_storage::config::absolute_path`]), as the
+    /// backup paths are. An empty path stays empty, for the read to refuse.
+    fn make_paths_absolute(&mut self, cwd: &std::path::Path) {
+        let paths = [
+            &mut self.ca_path,
+            &mut self.client_cert_path,
+            &mut self.client_key_path,
+        ];
+        for path in paths.into_iter().flatten().filter(|path| !path.is_empty()) {
+            *path = extenddb_storage::config::absolute_path(path, cwd)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+
+    /// The keys other than `enabled` that are set, with their values, in
+    /// the order the section declares them: the connection string's query
+    /// and the section `init` writes carry these.
+    pub(crate) fn set_keys(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("ca_path", &self.ca_path),
+            ("server_name", &self.server_name),
+            ("client_cert_path", &self.client_cert_path),
+            ("client_key_path", &self.client_key_path),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
+    }
+}
+
+/// The password and the cached connection string (which holds it) are hidden,
+/// as in [`ConnectionParts`].
+impl std::fmt::Debug for CassandraStorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CassandraStorageConfig")
+            .field("contact_points", &self.contact_points)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("keyspace_prefix", &self.keyspace_prefix)
+            .field("replication_factor", &self.replication_factor)
+            .field("datacenter", &self.datacenter)
+            .field("max_connections", &self.max_connections)
+            .field("tls", &self.tls)
+            .field(
+                "cached_connection_string",
+                &self.cached_connection_string.as_ref().map(|_| "<redacted>"),
+            )
+            .field("instance_id", &self.instance_id)
+            .finish()
+    }
+}
+
 fn default_keyspace_prefix() -> String {
     "extenddb".to_string()
+}
+
+/// The keyspace prefix in the form Cassandra stores it.
+///
+/// ExtendDB writes keyspace names into CQL without quotes, and Cassandra
+/// stores an unquoted name in lower case: `CREATE KEYSPACE Acme_catalog`
+/// makes `acme_catalog`. The code compares the names it builds with the
+/// names in `system_schema`, which are lower case, so a prefix with an
+/// upper-case letter would match none of them. The three places that read a
+/// prefix from outside (the config file, the connection string and `init
+/// --keyspace-prefix`) call this function, so the rest of the crate sees the
+/// lower-case form. Code that builds a [`CassandraStorageConfig`] itself must
+/// pass a lower-case prefix: `CassandraEngine::new` asserts it in debug
+/// builds.
+#[must_use]
+pub(crate) fn fold_keyspace_prefix(prefix: &str) -> String {
+    prefix.to_ascii_lowercase()
+}
+
+fn deserialize_keyspace_prefix<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    String::deserialize(deserializer).map(|prefix| fold_keyspace_prefix(&prefix))
 }
 
 fn default_replication_factor() -> u32 {
@@ -68,6 +233,8 @@ pub struct ConnectionParts {
     pub keyspace_prefix: String,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// `[storage.cassandra.tls]`, from the string's `?tls=` query.
+    pub tls: Option<CassandraTlsConfig>,
 }
 
 impl std::fmt::Debug for ConnectionParts {
@@ -77,8 +244,30 @@ impl std::fmt::Debug for ConnectionParts {
             .field("keyspace_prefix", &self.keyspace_prefix)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("tls", &self.tls)
             .finish()
     }
+}
+
+/// The section a connection string's query carries, as
+/// [`CassandraStorageConfig::connection_string_without_credentials`] writes
+/// it. A `tls` value other than `false` connects over TLS, so a damaged
+/// query does not fall back to plaintext.
+fn tls_from_query(query: &str) -> CassandraTlsConfig {
+    let mut tls = CassandraTlsConfig::default();
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = percent_decode(value);
+        match key {
+            "tls" => tls.enabled = value != "false",
+            "ca_path" => tls.ca_path = Some(value),
+            "server_name" => tls.server_name = Some(value),
+            "client_cert_path" => tls.client_cert_path = Some(value),
+            "client_key_path" => tls.client_key_path = Some(value),
+            _ => {}
+        }
+    }
+    tls
 }
 
 /// Every byte outside ASCII letters, digits and `-._~` as `%XX`, so a role or
@@ -121,15 +310,16 @@ fn percent_decode(s: &str) -> String {
 }
 
 impl CassandraStorageConfig {
-    /// Build the connection string: `[user[:password]@]host1,host2/keyspace_prefix`.
+    /// Build the connection string:
+    /// `[user[:password]@]host1,host2/keyspace_prefix[?tls=...]`.
     ///
     /// The role and password are the config's, percent-encoded, so a command
     /// that receives only the connection string (`verify`, `settings`,
-    /// `migrate`) connects with the role the server uses.
+    /// `migrate`) connects with the role the server uses, and over TLS when
+    /// the server does ([`Self::connection_string_without_credentials`]).
     /// [`Self::redact_connection_string`] hides the password wherever the
     /// string is shown.
     fn build_connection_string(&self) -> String {
-        let hosts = self.contact_points.join(",");
         let userinfo = match (&self.username, &self.password) {
             (Some(user), Some(password)) => {
                 format!("{}:{}@", percent_encode(user), percent_encode(password))
@@ -137,7 +327,50 @@ impl CassandraStorageConfig {
             (Some(user), None) => format!("{}@", percent_encode(user)),
             (None, _) => String::new(),
         };
-        format!("{userinfo}{hosts}/{}", self.keyspace_prefix)
+        format!("{userinfo}{}", self.connection_string_without_credentials())
+    }
+
+    /// `host1,host2/keyspace_prefix`, then `[storage.cassandra.tls]` as a
+    /// query when the config has the section: `?tls=<enabled>` and each key
+    /// that is set, percent-encoded (`&ca_path=%2Fetc%2Fca.pem`). Every
+    /// session built from a connection string ([`Self::connection_parts`])
+    /// then connects as the config says.
+    pub(crate) fn connection_string_without_credentials(&self) -> String {
+        let hosts = self.contact_points.join(",");
+        let mut location = format!("{hosts}/{}", self.keyspace_prefix);
+        if let Some(tls) = &self.tls {
+            location.push_str(&format!("?tls={}", tls.enabled));
+            for (key, value) in tls.set_keys() {
+                location.push_str(&format!("&{key}={}", percent_encode(value)));
+            }
+        }
+        location
+    }
+
+    /// Refuse a `?` in a contact point or in the keyspace prefix. The
+    /// connection string writes both as they are, and its first `?` starts
+    /// the query that carries `[storage.cassandra.tls]`, so a `?` in either
+    /// would move the query, and a command built from the string could
+    /// connect in plaintext. No host name, address or keyspace name holds a
+    /// `?`.
+    ///
+    /// # Errors
+    ///
+    /// The key and the value that holds the `?`.
+    pub(crate) fn refuse_query_mark(&self) -> Result<(), String> {
+        let refused = |key: &str, value: &str| {
+            Err(format!(
+                "{key}: {value:?} holds a `?`, which no host or keyspace name holds; the \
+                 connection string reads its TLS settings from the first `?`"
+            ))
+        };
+        if let Some(point) = self.contact_points.iter().find(|p| p.contains('?')) {
+            return refused("contact_points", point);
+        }
+        if self.keyspace_prefix.contains('?') {
+            return refused("keyspace_prefix", &self.keyspace_prefix);
+        }
+        Ok(())
     }
 
     /// Ensure the cached connection string is populated.
@@ -164,12 +397,16 @@ impl CassandraStorageConfig {
     }
 
     /// Every part of a connection string [`Self::build_connection_string`]
-    /// wrote, the role and password decoded.
+    /// wrote, the role, the password and the TLS keys decoded.
     #[must_use]
     pub fn connection_parts(conn_str: &str) -> ConnectionParts {
         let (userinfo, rest) = match conn_str.rsplit_once('@') {
             Some((userinfo, rest)) => (Some(userinfo), rest),
             None => (None, conn_str),
+        };
+        let (rest, tls) = match rest.split_once('?') {
+            Some((rest, query)) => (rest, Some(tls_from_query(query))),
+            None => (rest, None),
         };
         let (username, password) = match userinfo {
             Some(info) => match info.split_once(':') {
@@ -181,7 +418,7 @@ impl CassandraStorageConfig {
             None => (None, None),
         };
         let (hosts, keyspace_prefix) = match rest.split_once('/') {
-            Some((hosts, keyspace)) => (hosts, keyspace.trim().to_string()),
+            Some((hosts, keyspace)) => (hosts, fold_keyspace_prefix(keyspace.trim())),
             None => (rest, default_keyspace_prefix()),
         };
         ConnectionParts {
@@ -189,6 +426,7 @@ impl CassandraStorageConfig {
             keyspace_prefix,
             username,
             password,
+            tls,
         }
     }
 
@@ -215,6 +453,7 @@ impl CassandraStorageConfig {
             replication_factor: default_replication_factor(),
             datacenter: default_datacenter(),
             max_connections: default_max_connections(),
+            tls: None,
             cached_connection_string: None,
             instance_id: None,
         };
@@ -241,6 +480,15 @@ impl extenddb_storage::config::StorageConfig for CassandraStorageConfig {
         self.max_connections
     }
 
+    /// The TLS section's paths, and the connection string rebuilt, since its
+    /// query carries them.
+    fn make_paths_absolute(&mut self, cwd: &std::path::Path) {
+        if let Some(tls) = self.tls.as_mut() {
+            tls.make_paths_absolute(cwd);
+            self.rebuild_cached_connection_string();
+        }
+    }
+
     fn clone_box(&self) -> Box<dyn extenddb_storage::config::StorageConfig> {
         Box::new(self.clone())
     }
@@ -258,199 +506,26 @@ impl extenddb_storage::config::StorageConfig for CassandraStorageConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use extenddb_storage::config::StorageConfig;
-
-    #[test]
-    fn test_config_defaults() {
-        let config = CassandraStorageConfig::new(vec!["localhost:9042".to_string()]);
-
-        assert_eq!(config.keyspace_prefix, "extenddb");
-        assert_eq!(config.replication_factor, 3);
-        assert_eq!(config.datacenter, "datacenter1");
-        assert_eq!(config.max_connections, 10);
-        assert_eq!(config.username, None);
-        assert_eq!(config.password, None);
-    }
-
-    #[test]
-    fn test_connection_config() {
-        let config =
-            CassandraStorageConfig::new(vec!["host1:9042".to_string(), "host2:9042".to_string()]);
-
-        // Should return JDBC-style connection string with keyspace
-        assert_eq!(config.connection_config(), "host1:9042,host2:9042/extenddb");
-    }
-
-    #[test]
-    fn test_connection_config_empty() {
-        let config = CassandraStorageConfig::new(vec![]);
-        // Empty contact points should still include keyspace
-        assert_eq!(config.connection_config(), "/extenddb");
-    }
-
-    #[test]
-    fn the_connection_string_carries_the_role_and_hides_the_password_when_shown() {
-        let mut config = CassandraStorageConfig::new(vec!["h1:9042".to_string()]);
-        config.username = Some("app:role".to_string());
-        config.password = Some("p@ss/w,rd%".to_string());
-        config.rebuild_cached_connection_string();
-        let conn = config.connection_config();
-        assert_eq!(conn, "app%3Arole:p%40ss%2Fw%2Crd%25@h1:9042/extenddb");
-        let parts = CassandraStorageConfig::connection_parts(conn);
-        assert_eq!(parts.username.as_deref(), Some("app:role"));
-        assert_eq!(parts.password.as_deref(), Some("p@ss/w,rd%"));
-        assert_eq!(parts.contact_points, ["h1:9042"]);
-        assert_eq!(parts.keyspace_prefix, "extenddb");
-        assert_eq!(
-            CassandraStorageConfig::parse_connection_string(conn),
-            (vec!["h1:9042".to_string()], "extenddb".to_string())
-        );
-        let shown = CassandraStorageConfig::redact_connection_string(conn);
-        assert_eq!(shown, "app%3Arole:***@h1:9042/extenddb");
-        assert!(!format!("{parts:?}").contains("p@ss"));
-        // Without a password nothing is hidden, and without a role nothing
-        // is added.
-        config.password = None;
-        config.rebuild_cached_connection_string();
-        assert_eq!(config.connection_config(), "app%3Arole@h1:9042/extenddb");
-        config.username = None;
-        config.rebuild_cached_connection_string();
-        assert_eq!(config.connection_config(), "h1:9042/extenddb");
-        assert_eq!(
-            CassandraStorageConfig::redact_connection_string("h1:9042/extenddb"),
-            "h1:9042/extenddb"
-        );
-    }
-
-    #[test]
-    fn test_toml_deserialization() {
-        let toml_str = r#"
-            contact_points = ["host1:9042", "host2:9042"]
-            username = "cassandra"
-            password = "secret"
-            keyspace_prefix = "myapp"
-            replication_factor = 5
-            datacenter = "dc1"
-            max_connections = 20
-        "#;
-
-        let config: CassandraStorageConfig = toml::from_str(toml_str).unwrap();
-
-        assert_eq!(config.contact_points, vec!["host1:9042", "host2:9042"]);
-        assert_eq!(config.username, Some("cassandra".to_string()));
-        assert_eq!(config.password, Some("secret".to_string()));
-        assert_eq!(config.keyspace_prefix, "myapp");
-        assert_eq!(config.replication_factor, 5);
-        assert_eq!(config.datacenter, "dc1");
-        assert_eq!(config.max_connections, 20);
-    }
-
-    #[test]
-    fn test_toml_deserialization_minimal() {
-        let toml_str = r#"
-            contact_points = ["localhost:9042"]
-        "#;
-
-        let config: CassandraStorageConfig = toml::from_str(toml_str).unwrap();
-
-        // Verify defaults are applied
-        assert_eq!(config.keyspace_prefix, "extenddb");
-        assert_eq!(config.replication_factor, 3);
-        assert_eq!(config.datacenter, "datacenter1");
-        assert_eq!(config.max_connections, 10);
-        assert_eq!(config.username, None);
-        assert_eq!(config.password, None);
-    }
-
-    #[test]
-    fn test_build_connection_string() {
-        let mut config = CassandraStorageConfig::new(vec![
-            "127.0.0.1:9042".to_string(),
-            "127.0.0.2:9042".to_string(),
-        ]);
-        config.keyspace_prefix = "my_keyspace".to_string();
-        config.rebuild_cached_connection_string();
-
-        assert_eq!(
-            config.cached_connection_string.as_ref().unwrap(),
-            "127.0.0.1:9042,127.0.0.2:9042/my_keyspace"
-        );
-    }
-
-    #[test]
-    fn test_build_connection_string_default_keyspace() {
-        let config = CassandraStorageConfig::new(vec!["localhost:9042".to_string()]);
-
-        assert_eq!(
-            config.cached_connection_string.as_ref().unwrap(),
-            "localhost:9042/extenddb"
-        );
-    }
-
-    #[test]
-    fn test_parse_connection_string_with_keyspace() {
-        let (contact_points, keyspace) = CassandraStorageConfig::parse_connection_string(
-            "127.0.0.1:9042,127.0.0.2:9042/my_keyspace",
-        );
-
-        assert_eq!(contact_points.len(), 2);
-        assert_eq!(contact_points[0], "127.0.0.1:9042");
-        assert_eq!(contact_points[1], "127.0.0.2:9042");
-        assert_eq!(keyspace, "my_keyspace");
-    }
-
-    #[test]
-    fn test_parse_connection_string_without_keyspace() {
-        let (contact_points, keyspace) =
-            CassandraStorageConfig::parse_connection_string("127.0.0.1:9042,127.0.0.2:9042");
-
-        assert_eq!(contact_points.len(), 2);
-        assert_eq!(contact_points[0], "127.0.0.1:9042");
-        assert_eq!(contact_points[1], "127.0.0.2:9042");
-        assert_eq!(keyspace, "extenddb"); // Default
-    }
-
-    #[test]
-    fn test_parse_connection_string_single_host() {
-        let (contact_points, keyspace) =
-            CassandraStorageConfig::parse_connection_string("localhost:9042/test_keyspace");
-
-        assert_eq!(contact_points.len(), 1);
-        assert_eq!(contact_points[0], "localhost:9042");
-        assert_eq!(keyspace, "test_keyspace");
-    }
-
-    #[test]
-    fn test_parse_connection_string_with_whitespace() {
-        let (contact_points, keyspace) = CassandraStorageConfig::parse_connection_string(
-            "  127.0.0.1:9042  ,  127.0.0.2:9042  /  my_keyspace  ",
-        );
-
-        assert_eq!(contact_points.len(), 2);
-        assert_eq!(contact_points[0], "127.0.0.1:9042");
-        assert_eq!(contact_points[1], "127.0.0.2:9042");
-        assert_eq!(keyspace, "my_keyspace");
-    }
-
-    #[test]
-    fn test_roundtrip_connection_string() {
-        // Build a connection string
-        let mut config =
-            CassandraStorageConfig::new(vec!["host1:9042".to_string(), "host2:9042".to_string()]);
-        config.keyspace_prefix = "test_ks".to_string();
-        config.rebuild_cached_connection_string();
-
-        let conn_str = config.cached_connection_string.unwrap();
-
-        // Parse it back
-        let (contact_points, keyspace) = CassandraStorageConfig::parse_connection_string(&conn_str);
-
-        assert_eq!(contact_points.len(), 2);
-        assert_eq!(contact_points[0], "host1:9042");
-        assert_eq!(contact_points[1], "host2:9042");
-        assert_eq!(keyspace, "test_ks");
-    }
+/// Deserialize a `[storage.cassandra]` TOML table into a boxed `StorageConfig`.
+///
+/// This is the entry point the installed backend hands to `extenddb-config`,
+/// so what it accepts is what `extenddb serve` accepts.
+///
+/// # Errors
+///
+/// Returns the deserialization error as text: an unknown key, a value of the
+/// wrong type, or a missing `contact_points`.
+pub fn deserialize_config(
+    table: &toml::Table,
+) -> Result<Box<dyn extenddb_storage::config::StorageConfig>, String> {
+    let mut config: CassandraStorageConfig =
+        extenddb_storage::config::parse_table(table, "cassandra")?;
+    config
+        .refuse_query_mark()
+        .map_err(|e| format!("Failed to parse cassandra config: {e}"))?;
+    config.ensure_cached_connection_string();
+    Ok(Box::new(config))
 }
+
+#[cfg(test)]
+mod tests;

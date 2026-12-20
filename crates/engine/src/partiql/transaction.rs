@@ -10,13 +10,14 @@
 //! justified by a measurement against the live service, cited where it is
 //! implemented.
 //!
-//! The executor composes the engine's atomic multi-item handlers:
+//! The executor composes the engine's atomic multi-item handlers: the read of
 //! `handle_transact_get_items` for the read form and `handle_transact_write_items`
 //! for the write form (which already enforces atomicity, conflicting-key
 //! rejection, and `ClientRequestToken` idempotency). It translates each
 //! PartiQL statement into the corresponding transact member, cancels the write
 //! form with positional reasons when a member cannot be translated against its
-//! table, and remaps two error strings the PartiQL surface words differently.
+//! table, and remaps the cancellation reason of a duplicate-key `INSERT`, which
+//! the PartiQL surface words differently.
 //!
 //! The members are authorized after the checks of their form (see
 //! `authorize_members`). In an all-read transaction, a member on a table
@@ -34,17 +35,17 @@ use extenddb_core::expression::Projection as ItemProjection;
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{Projection, Returning, SelectStatement};
 use extenddb_core::partiql::parser::parse_for_request;
-use extenddb_core::types::{CancellationReason, Item};
+use extenddb_core::types::CancellationReason;
 
 use super::common;
 use super::expr_bridge::ExprBridge;
 use super::{SingleRequest, authorize, item_depth, write};
 use crate::expression_helpers::{build_expression_maps, parse_projection_expr};
-use crate::{
-    DispatchResult, OperationContext, handle_transact_get_items, handle_transact_write_items,
-};
+use crate::transact_get_items::transact_get;
+use crate::transact_write_items::handle_compared_transact_write_items;
+use crate::{DispatchResult, OperationContext};
 
-use members::{build_write_member, check_exists_form, check_parameter_count, member_reason};
+use members::{build_write_member, check_exists_form, member_reason};
 
 mod members;
 
@@ -144,11 +145,7 @@ pub(super) async fn run(
 /// projection list that names an identifier twice or two paths that
 /// overlap, and a `?` without a parameter (measured 2026-11-05).
 fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), DynamoDbError> {
-    let positional = |message: &str| {
-        DynamoDbError::ValidationException(format!(
-            "Validation failed in TransactStatements[{i}]: {message}"
-        ))
-    };
+    let positional = |message: &str| member_refusal(i, message);
     let statement = SingleRequest::without_parameters(obj)?.statement;
     if super::request_checks::is_blank_statement(&statement) {
         return Err(DynamoDbError::ValidationException(
@@ -157,15 +154,24 @@ fn parse_member(i: usize, obj: &Value) -> Result<(SingleRequest, Statement), Dyn
     }
     super::check_parameters(obj.get("Parameters")).map_err(DynamoDbError::ValidationException)?;
     let req = SingleRequest::from_body(obj)?;
-    let stmt = parse_for_request(&req.statement, req.parameters.len())
-        .map_err(|e| positional(&e.message))?;
+    let stmt =
+        parse_for_request(&req.statement, &req.parameters).map_err(|e| positional(&e.message))?;
     super::check_statement(&stmt, &req.parameters, &req.statement)
         .map_err(|message| positional(&message))?;
     if let Statement::Select(select) = &stmt {
         super::select::check_projection(select).map_err(|message| positional(&message))?;
     }
-    check_parameter_count(&stmt, req.parameters.len(), i)?;
+    super::check_parameter_count(&stmt, req.parameters.len())
+        .map_err(|message| positional(&message))?;
     Ok((req, stmt))
+}
+
+/// The service's refusal of the member at position `i`: `message` after the
+/// prefix that names the member's position.
+fn member_refusal(i: usize, message: &str) -> DynamoDbError {
+    DynamoDbError::ValidationException(format!(
+        "Validation failed in TransactStatements[{i}]: {message}"
+    ))
 }
 
 /// The refusals the member at position `i` gets against its table, before
@@ -311,9 +317,11 @@ async fn run_read(
 
     // The handler's output is the transaction read shape: Responses as a
     // positional list of `{Item}` / `{}`, plus a ConsumedCapacity list. The
-    // items are read whole and projected here, since `TransactGetItems` drops
-    // an item that its projection leaves empty.
-    project_items(handle_transact_get_items(tbody, ctx).await?, &projections)
+    // items are read whole and the read applies `projections`, since a
+    // `ProjectionExpression` drops an item that it leaves empty. The response
+    // size counts the projected items, as it does for `TransactGetItems`
+    // (measured 2026-12-13: `SELECT pk` of sixteen 256 KiB items is served).
+    transact_get(tbody, ctx, &projections).await
 }
 
 /// The projection a read member's projection list makes, or `None` for
@@ -334,34 +342,8 @@ fn member_projection(
     let mut bridge = ExprBridge::new(&[]);
     let rendered: Vec<String> = paths.iter().map(|path| bridge.path(path)).collect();
     let maps = build_expression_maps(Some(&bridge.names_map()), None);
-    let paths = parse_projection_expr(&rendered.join(", "), &ctx.limits)?;
-    ItemProjection::compile(&paths, &maps, true).map(Some)
-}
-
-/// Give each item of a `TransactGetItems` answer its member's projection.
-/// An item that has none of the projected paths is returned empty, and a
-/// member whose item is missing returns no item (measured 2026-11-05).
-fn project_items(
-    mut result: DispatchResult,
-    projections: &[Option<ItemProjection>],
-) -> Result<DispatchResult, DynamoDbError> {
-    let Some(Value::Array(responses)) = result.body.get_mut("Responses") else {
-        return Ok(result);
-    };
-    for (entry, projection) in responses.iter_mut().zip(projections) {
-        let (Some(projection), Some(item)) = (projection, entry.get("Item")) else {
-            continue;
-        };
-        let projected = serde_json::from_value::<Item>(item.clone())
-            .map(|item| projection.apply(&item))
-            .and_then(serde_json::to_value)
-            .map_err(|e| {
-                tracing::error!(internal_error = %e, "failed to project a transaction read");
-                DynamoDbError::InternalServerError("Internal server error".to_owned())
-            })?;
-        entry["Item"] = projected;
-    }
-    Ok(result)
+    let (paths, list_index) = parse_projection_expr(&rendered.join(", "), &ctx.limits)?;
+    ItemProjection::compile(&paths, list_index.as_deref(), &maps, true).map(Some)
 }
 
 /// Execute an all-write transaction via `TransactWriteItems`.
@@ -412,15 +394,26 @@ async fn run_write(
         return Err(cancellation(reasons));
     }
 
+    // The token is compared by the members in the form the service compares
+    // the statements in (see `write::compared_member`).
+    let token = body.get("ClientRequestToken").and_then(Value::as_str);
+    let mut compared = None;
+    if token.is_some() {
+        let mut members = Vec::with_capacity(parsed.len());
+        for ((req, stmt), member) in parsed.iter().zip(&transact_items) {
+            members.push(write::compared_member(ctx, stmt, &req.parameters, member.clone()).await?);
+        }
+        compared = Some(json!({ "TransactItems": members }));
+    }
     let mut tbody = json!({ "TransactItems": transact_items });
-    if let Some(token) = body.get("ClientRequestToken").and_then(Value::as_str) {
+    if let Some(token) = token {
         tbody["ClientRequestToken"] = json!(token);
     }
     if let Some(rcc) = rcc {
         tbody["ReturnConsumedCapacity"] = json!(rcc);
     }
 
-    match handle_transact_write_items(tbody, ctx).await {
+    match handle_compared_transact_write_items(tbody, compared, ctx, false).await {
         Ok(result) => Ok(reshape_write(result)),
         Err(e) => Err(remap_write_error(e, &is_insert)),
     }
@@ -497,13 +490,14 @@ fn reshape_write(result: DispatchResult) -> DispatchResult {
     }
 }
 
-/// Remap the two write errors the PartiQL surface words differently from the
+/// Remap the write error the PartiQL surface words differently from the
 /// classic `TransactWriteItems` handler.
 ///
 /// A duplicate-key `INSERT` fails the underlying `Put`'s `attribute_not_exists`
 /// condition, which the handler reports as `ConditionalCheckFailed`; the PartiQL
 /// surface reports `DuplicateItem` for that position. A reused idempotency token
-/// with a different body uses the PartiQL message.
+/// with a different body passes through: both surfaces answer it with
+/// `transact_write_helpers::IDEMPOTENT_MISMATCH_MESSAGE`.
 fn remap_write_error(err: DynamoDbError, is_insert: &[bool]) -> DynamoDbError {
     match err {
         DynamoDbError::TransactionCanceledException {
@@ -517,12 +511,6 @@ fn remap_write_error(err: DynamoDbError, is_insert: &[bool]) -> DynamoDbError {
                 }
             }
             cancellation(reasons)
-        }
-        DynamoDbError::IdempotentParameterMismatchException(_) => {
-            DynamoDbError::IdempotentParameterMismatchException(
-                "Specified idempotent token was used with different request parameters within the idempotency window"
-                    .to_owned(),
-            )
         }
         other => other,
     }

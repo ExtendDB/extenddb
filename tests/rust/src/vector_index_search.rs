@@ -282,8 +282,14 @@ async fn search_returns_nearest_first() {
     put_vector(&name, "orthogonal", None, &[0.0, 1.0]).await;
     put_vector(&name, "exact", None, &[1.0, 0.0]).await;
 
-    let response =
-        search_until_pks(&name, &[1.0, 0.0], 3, None, &["exact", "orthogonal", "opposite"]).await;
+    let response = search_until_pks(
+        &name,
+        &[1.0, 0.0],
+        3,
+        None,
+        &["exact", "orthogonal", "opposite"],
+    )
+    .await;
     assert_eq!(
         hit_pks(&response),
         vec!["exact", "orthogonal", "opposite"],
@@ -566,9 +572,9 @@ async fn the_vector_attribute_is_returned_only_when_named() {
 ///
 /// The service's own validation is the evidence for the width: it rejects a
 /// component outside `[-3.4028235E38, 3.4028235E38]`, which is exactly `f32::MAX`,
-/// and names the expected type "32-bit floating point number". Reading the narrowed
-/// value back could not be measured directly, because `SearchVectors` is not served
-/// by the standard DynamoDB endpoint.
+/// and names the expected type "32-bit floating point number". A search of the
+/// service measured on 2026-12-16 returned `1.2345678901234567` as `1.2345679` and
+/// `0` as `0.0`.
 ///
 /// Both halves are asserted deliberately. Without the base-table half this would
 /// also pass against an implementation that had simply corrupted the item on write.
@@ -629,12 +635,12 @@ async fn the_index_narrows_a_vector_to_f32_but_the_item_keeps_its_own_precision(
         Some("0.12345679"),
         "the index must return the narrowed f32: {json}"
     );
-    // The exactly-representable component must not acquire a decimal point.
+    // An integral component reads back with one fraction digit, as on the service.
     assert_eq!(
         json.pointer("/SearchResults/0/Item/emb/L/1/N")
             .and_then(|v| v.as_str()),
-        Some("0"),
-        "an exact component must round-trip unchanged: {json}"
+        Some("0.0"),
+        "an integral component must read back as the service returns it: {json}"
     );
 
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
@@ -1091,9 +1097,9 @@ async fn an_empty_search_schema_is_reported_as_absent() {
 /// a client that retries exactly as the message tells it to.
 ///
 /// The allocation phase is held open by a test-only settings lever. Without it that
-/// phase exists only between the catalog row's insert and the flip to backfilling,
-/// both inside one UpdateTable call, so a client could only race it, and a race
-/// asserting a whole measured string fails for reasons unrelated to the rule.
+/// phase lasts `control_plane_delay_seconds` (0.05 s in the test runs), so a client
+/// could only race it, and a race asserting a whole measured string fails for
+/// reasons unrelated to the rule.
 #[tokio::test]
 async fn deleting_a_vector_index_is_refused_while_allocating_and_accepted_while_backfilling() {
     if skip_unless_supported().await {
@@ -1369,25 +1375,15 @@ async fn a_vector_only_table_converges_through_the_delayed_queue() {
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
 }
 
-/// A query vector small enough to underflow single-precision arithmetic must still
-/// produce a NUMBER for every hit's score.
+/// A query vector whose squared norm is zero in single precision still scores every
+/// hit as a NUMBER, the one the service answers.
 ///
-/// The search engine computes its own zero test in double precision, so a vector with
-/// components around 1e-30 is correctly treated as non-zero. pgvector's cosine
-/// operator, however, accumulates both norms in single precision, so on the same input
-/// its own norm underflows to zero and the distance comes back NaN for any stored
-/// vector that is not parallel to the query. `serde_json` renders a non-finite double
-/// as `null` rather than failing, so the response is a 200 carrying
-/// `"Score": null`, which is off-contract for a typed client deserialising a double.
-///
-/// Both stored vectors are here for a reason: the parallel one gives an infinity that
-/// the operator clamps, which is already correct, so only the orthogonal one exposes
-/// the NaN. Asserting on both is what makes this a test of the whole result set rather
-/// than of the lucky row.
-///
-/// The components are client input, narrowed to f32 by validation, so any embedding
-/// with tiny activations reaches this. It is not a hostile input and the service
-/// accepts it.
+/// Every component of `[1e-30, 0, 0, 0]` is a finite f32 that validation accepts, but
+/// its single-precision square rounds to zero. At 4 dimensions the service answered
+/// `1.0` for every stored vector (measured 2026-12-17: `[0.6, 0.8, 0, 0]` and
+/// `[-0.6, -0.8, 0, 0]`, 4 of 4 searches each). pgvector's own norm underflows here
+/// too, and its cosine operator gives NaN for some stored vectors, which `serde_json`
+/// renders as `null` on a 200 response.
 #[tokio::test]
 async fn a_tiny_query_vector_still_scores_every_hit_as_a_number() {
     if skip_unless_supported().await {
@@ -1396,8 +1392,8 @@ async fn a_tiny_query_vector_still_scores_every_hit_as_a_number() {
     let name = table_name("pos_tiny_query");
     create_vector_table(&name, 4, "COSINE", false).await;
 
-    put_vector(&name, "parallel", None, &[1.0, 0.0, 0.0, 0.0]).await;
-    put_vector(&name, "orthogonal", None, &[0.0, 1.0, 0.0, 0.0]).await;
+    put_vector(&name, "near", None, &[0.6, 0.8, 0.0, 0.0]).await;
+    put_vector(&name, "far", None, &[-0.6, -0.8, 0.0, 0.0]).await;
     search_until_count(&name, &[1.0, 0.0, 0.0, 0.0], 10, None, 2).await;
 
     let response = search(&name, &[1e-30, 0.0, 0.0, 0.0], 10, None).await;
@@ -1408,7 +1404,9 @@ async fn a_tiny_query_vector_still_scores_every_hit_as_a_number() {
         .clone();
     assert_eq!(hits.len(), 2, "both rows must come back: {response}");
     for hit in &hits {
-        let score = hit.get("Score").unwrap_or_else(|| panic!("no score: {hit}"));
+        let score = hit
+            .get("Score")
+            .unwrap_or_else(|| panic!("no score: {hit}"));
         assert!(
             score.is_number(),
             "every score must be a number, not null: {hit}"
@@ -1420,47 +1418,16 @@ async fn a_tiny_query_vector_still_scores_every_hit_as_a_number() {
         );
     }
 
-    // The semantic half, and the only observable that distinguishes a computed
-    // ranking from the zero-vector answer. A tiny vector is not a zero vector: the
-    // row parallel to it is nearly identical, so its cosine distance is ~0, and the
-    // orthogonal row is exactly 1.0. A backend that treats the query as zero returns
-    // 1.0 for BOTH and still passes every assertion above, which is precisely the
-    // state one backend was in: it reported a ranking it had not computed.
-    //
-    // These two values are safe to pin forever, and the reason is worth stating for
-    // whoever is tempted to weaken them: they are the metric's DEFINITION at 0 and 90
-    // degrees, not an implementation's current behaviour. Cosine distance is exactly 0
-    // for a parallel pair and exactly 1 for an orthogonal one whatever the magnitudes
-    // involved, so no correct implementation can fail this, and widening the shared
-    // norm helper to f64, which is the obvious later tidy-up, changes neither number.
-    let pks = hit_pks(&response);
-    assert_eq!(
-        pks,
-        vec!["parallel", "orthogonal"],
-        "the parallel row must rank first: {response}"
-    );
-    let score_of = |pk: &str| -> f64 {
-        hits.iter()
+    // The measured answer for each stored vector.
+    for pk in ["near", "far"] {
+        let score = hits
+            .iter()
             .find(|h| h.pointer("/Item/pk/S").and_then(|v| v.as_str()) == Some(pk))
             .and_then(|h| h.get("Score"))
             .and_then(serde_json::Value::as_f64)
-            .unwrap_or_else(|| panic!("no score for {pk}: {response}"))
-    };
-    assert!(
-        score_of("parallel") < 1e-6,
-        "a tiny query parallel to the stored vector is a ~0 cosine distance, not the \
-         zero-vector answer: got {}",
-        score_of("parallel")
-    );
-    assert!(
-        (score_of("orthogonal") - 1.0).abs() < 1e-6,
-        "and orthogonal to it is exactly 1.0 on both backends: by the metric on \
-         SQLite, which computes in f64, and by the NaN substitute on PostgreSQL, \
-         where pgvector's own f32 norm underflows and the operator divides zero by \
-         zero. Either way not by the zero-vector guard, which cannot fire because \
-         the query norm is computed in f64: got {}",
-        score_of("orthogonal")
-    );
+            .unwrap_or_else(|| panic!("no score for {pk}: {response}"));
+        assert_eq!(score, 1.0, "the service answers 1.0 for {pk}: {response}");
+    }
 
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
 }
@@ -1686,7 +1653,8 @@ async fn describe_table_reports_the_vector_index() {
     // GSI convention in this backend (not live-maintained), so only shape is
     // asserted here; a missing member would break a generated client's model.
     assert!(
-        vidx.pointer("/ItemCount").is_some_and(serde_json::Value::is_number),
+        vidx.pointer("/ItemCount")
+            .is_some_and(serde_json::Value::is_number),
         "ItemCount must be a number: {vidx}"
     );
     assert!(
@@ -1964,7 +1932,9 @@ async fn a_hash_scoped_index_requires_a_search_condition() {
          empty result set: {text}"
     );
     assert!(
-        text.contains("SearchConditionExpression must be provided when SearchSchema has a HASH key"),
+        text.contains(
+            "SearchConditionExpression must be provided when SearchSchema has a HASH key"
+        ),
         "expected the measured service message: {text}"
     );
 
@@ -2026,9 +1996,9 @@ async fn a_hash_scoped_index_requires_a_search_condition() {
 /// SearchVectors, and must serve once it is ACTIVE.
 ///
 /// The backfill is detached and commits per batch, so a search can now arrive while
-/// the index holds only part of the data. The service refuses that, and reports it by
-/// saying the table does not have the index at all rather than naming the status:
-/// measured four times against DynamoDB on 2026-08-11 against an index in CREATING.
+/// the index holds only part of the data. The service refuses that. Once the index
+/// reports `Backfilling: true`, the refusal names the backfill: measured against
+/// DynamoDB on 2026-12-16, on four tables.
 ///
 /// Both halves matter. Asserting only the refusal would also pass if the index never
 /// became usable, and asserting only the success would also pass if it were searchable
@@ -2084,7 +2054,9 @@ async fn a_building_vector_index_is_visible_but_not_searchable() {
         "a building index must remain visible in DescribeTable: {text}"
     );
 
-    // But it must not serve.
+    // But it must not serve. Searched in the backfill, which the batch delay holds
+    // open for at least 3 s, so the search cannot race the allocation phase.
+    wait_past_allocation_phase(&name, "vidx").await;
     let (status, text) = call(
         "SearchVectors",
         &format!(
@@ -2098,8 +2070,10 @@ async fn a_building_vector_index_is_visible_but_not_searchable() {
         "a search against a building index must be refused, not answered from partial \
          data: {text}"
     );
-    assert!(
-        text.contains("The table does not have the specified index"),
+    let json: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(
+        json.pointer("/message").and_then(|v| v.as_str()),
+        Some("Cannot search backfilling vector index: vidx"),
         "expected the measured service message: {text}"
     );
 
@@ -2204,7 +2178,7 @@ pub(crate) async fn set_allocation_phase_delay(ms: u64) {
 }
 
 /// Write one vector test lever through the management API.
-async fn set_vector_setting(key: &str, ms: u64) {
+pub(crate) async fn set_vector_setting(key: &str, ms: u64) {
     let user = std::env::var("EXTENDDB_ADMIN_USER").unwrap_or_else(|_| "admin".into());
     let Ok(pass) = std::env::var("EXTENDDB_ADMIN_PASSWORD") else {
         assert!(
@@ -2237,6 +2211,19 @@ async fn set_vector_setting(key: &str, ms: u64) {
         status.is_success(),
         "setting {key} failed ({status}): {body}"
     );
+}
+
+/// Delete a test table, retrying for up to 60 s while the server refuses
+/// because an index build is in flight. Best effort: any other answer ends it.
+pub(crate) async fn delete_table_after_builds(table: &str) {
+    let body = format!(r#"{{"TableName": "{table}"}}"#);
+    for _ in 0..120 {
+        let (status, text) = call("DeleteTable", &body).await;
+        if status != 400 || !text.contains("Cannot delete table while indexes") {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 /// Poll until a named vector index reports `ACTIVE`.
@@ -2533,7 +2520,10 @@ async fn if_not_exists_cannot_smuggle_a_malformed_vector() {
         ),
     )
     .await;
-    assert_eq!(status, 200, "a valid vector through if_not_exists must work: {text}");
+    assert_eq!(
+        status, 200,
+        "a valid vector through if_not_exists must work: {text}"
+    );
     search_until_pks(&name, &[1.0, 0.0], 10, None, &["a"]).await;
 
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
@@ -3009,9 +2999,9 @@ async fn query_and_scan_on_a_vector_index_are_refused() {
 /// ("Cannot read from backfilling global secondary index: vidx") while Query
 /// keeps the ordinary type refusal, trailing period included. The window is
 /// held open with the backfill batch delay, the same mechanism
-/// `a_building_vector_index_is_visible_but_not_searchable` uses; the CREATING
-/// phase before the backfill starts is too short to pin at the wire and is
-/// covered by the classifier unit tests instead.
+/// `a_building_vector_index_is_visible_but_not_searchable` uses. The CREATING
+/// phase before the backfill starts is pinned at the wire by
+/// `tests/test_vector_index_create_status.py`.
 #[tokio::test]
 async fn scan_during_backfill_gets_the_backfilling_wording() {
     if skip_unless_supported().await {
@@ -3097,5 +3087,363 @@ async fn scan_during_backfill_gets_the_backfilling_wording() {
     // Release the window and leave the instance quiet before deleting.
     set_backfill_delay(0).await;
     wait_for_vector_index_active(&name, "vidx").await;
+    let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
+}
+
+/// The exact decimal bound `[-3.4028235E38, 3.4028235E38]` applies only on
+/// `PutItem`, `TransactWriteItems` `Put`, and whole-attribute `SET emb = ...` in
+/// `UpdateItem` and `TransactWriteItems` `Update`. `BatchWriteItem`, PartiQL
+/// writes, and `UpdateItem`/`TransactWriteItems` non-whole-attribute forms use
+/// the finite `f32` rule instead and remain searchable.
+#[tokio::test]
+async fn vector_component_decimal_bound_matches_per_operation_rules() {
+    if skip_unless_supported().await {
+        return;
+    }
+    let name = table_name("vdec_scope");
+    let (status, text) = call(
+        "CreateTable",
+        &format!(
+            r#"{{
+            "TableName": "{name}",
+            "AttributeDefinitions": [
+                {{"AttributeName": "pk", "AttributeType": "S"}},
+                {{"AttributeName": "gsk", "AttributeType": "S"}}
+            ],
+            "KeySchema": [{{"AttributeName": "pk", "KeyType": "HASH"}}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "GlobalSecondaryIndexes": [{{
+                "IndexName": "gidx",
+                "KeySchema": [{{"AttributeName": "gsk", "KeyType": "HASH"}}],
+                "Projection": {{"ProjectionType": "ALL"}}
+            }}],
+            "VectorIndexes": [{{
+                "IndexName": "vidx",
+                "Dimensions": 3,
+                "DistanceFunction": "COSINE",
+                "VectorAttribute": {{"AttributeName": "emb"}},
+                "Projection": {{"ProjectionType": "ALL"}}
+            }}]
+        }}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "CreateTable failed: {text}");
+    wait_for_active(&name).await;
+
+    let over_vec = r#"{"L": [{"N": "3.40282356E38"}, {"N": "0"}, {"N": "0"}]}"#;
+    let expected_msg = "One or more parameter values were invalid. Invalid value for parameter emb[0], \
+                        Value: 3.40282356E+38 is outside valid range [-3.4028235E38, 3.4028235E38]. \
+                        IndexName: vidx";
+
+    // 1. Strict paths refuse 3.40282356E38 (and 38-significant-digit over-bound decimals).
+    let (status, text) = call(
+        "PutItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Item": {{"pk": {{"S": "rej_put"}}, "emb": {over_vec}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    let (status, text) = call(
+        "PutItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Item": {{"pk": {{"S": "rej_put38"}},
+                "emb": {{"L": [{{"N": "3.4028235000000000000000000000000000001E38"}}, {{"N": "0"}}, {{"N": "0"}}]}}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "PutItem 38-digit over-bound must refuse: {text}"
+    );
+    assert!(
+        text.contains("is outside valid range [-3.4028235E38, 3.4028235E38]. IndexName: vidx"),
+        "{text}"
+    );
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_upd"}}}},
+                "UpdateExpression": "SET emb = :v",
+                "ExpressionAttributeValues": {{":v": {over_vec}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    // Pin UpdateItem precedence: strict vector validation on `SET emb = :v`
+    // runs ahead of GSI key type checks, 32-level nesting checks, and key-path
+    // refusals (matching DynamoDB).
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_upd_gsk"}}}},
+                "UpdateExpression": "SET emb = :v, gsk = :n",
+                "ExpressionAttributeValues": {{":v": {over_vec}, ":n": {{"N": "1"}}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    let mut deep_32 = r#"{"S": "x"}"#.to_owned();
+    for _ in 0..32 {
+        deep_32 = format!(r#"{{"M": {{"a": {deep_32}}}}}"#);
+    }
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_upd_nest"}}}},
+                "UpdateExpression": "SET emb = :v, deep = :d",
+                "ExpressionAttributeValues": {{":v": {over_vec}, ":d": {deep_32}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_upd_path"}}}},
+                "UpdateExpression": "SET emb = :v",
+                "ConditionExpression": "pk.leaf = :s",
+                "ExpressionAttributeValues": {{":v": {over_vec}, ":s": {{"S": "x"}}}}}}"#
+        ),
+    )
+    .await;
+    assert_validation_message(status, &text, expected_msg);
+
+    for (label, body) in [
+        (
+            "Put",
+            format!(
+                r#"{{"TransactItems": [
+                    {{"Put": {{"TableName": "{name}", "Item": {{"pk": {{"S": "rej_tx_put"}}, "emb": {over_vec}}}}}}}
+                ]}}"#
+            ),
+        ),
+        (
+            "Update",
+            format!(
+                r#"{{"TransactItems": [
+                    {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "rej_tx_upd"}}}},
+                        "UpdateExpression": "SET emb = :v",
+                        "ExpressionAttributeValues": {{":v": {over_vec}}}}}}}
+                ]}}"#
+            ),
+        ),
+    ] {
+        let (status, text) = call("TransactWriteItems", &body).await;
+        assert_eq!(
+            status, 400,
+            "TransactWriteItems {label} must cancel: {text}"
+        );
+        let tx_json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let reasons = tx_json["CancellationReasons"].as_array().expect("reasons");
+        assert_eq!(reasons.len(), 1, "{label}: {text}");
+        assert_eq!(
+            reasons[0]["Code"].as_str(),
+            Some("ValidationError"),
+            "{label}: {text}"
+        );
+        assert!(
+            reasons[0]["Message"]
+                .as_str()
+                .is_some_and(|m| m == expected_msg),
+            "{label}: {text}"
+        );
+    }
+
+    // Seed items for UPDATE and element-path tests using valid boundary / in-range values.
+    for pk in ["es_upd", "bes_upd", "etx_upd", "upd_elem", "tx_elem"] {
+        put_vector(&name, pk, None, &[0.5, 0.0, 0.0]).await;
+    }
+    for pk in ["upd_arith", "tx_arith"] {
+        let (status, text) = call(
+            "PutItem",
+            &format!(
+                r#"{{"TableName": "{name}", "Item": {{"pk": {{"S": "{pk}"}},
+                    "emb": {{"L": [{{"N": "3.4028234E38"}}, {{"N": "0"}}, {{"N": "0"}}]}}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "seed {pk} failed: {text}");
+    }
+
+    // 2. Lenient paths accept 3.40282356E38 and remain indexed.
+    let (status, text) = call(
+        "BatchWriteItem",
+        &format!(
+            r#"{{"RequestItems": {{"{name}": [
+                {{"PutRequest": {{"Item": {{"pk": {{"S": "bwi"}}, "emb": {over_vec}}}}}}}
+            ]}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "BatchWriteItem must accept: {text}");
+
+    let (status, text) = call(
+        "ExecuteStatement",
+        &format!(
+            r#"{{"Statement": "INSERT INTO \"{name}\" VALUE {{'pk': ?, 'emb': ?}}",
+                "Parameters": [{{"S": "es_ins"}}, {over_vec}]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "ExecuteStatement INSERT must accept: {text}");
+
+    let (status, text) = call(
+        "ExecuteStatement",
+        &format!(
+            r#"{{"Statement": "UPDATE \"{name}\" SET emb = ? WHERE pk = ?",
+                "Parameters": [{over_vec}, {{"S": "es_upd"}}]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "ExecuteStatement UPDATE must accept: {text}");
+
+    let (status, text) = call(
+        "BatchExecuteStatement",
+        &format!(
+            r#"{{"Statements": [
+                {{"Statement": "INSERT INTO \"{name}\" VALUE {{'pk': ?, 'emb': ?}}",
+                  "Parameters": [{{"S": "bes_ins"}}, {over_vec}]}},
+                {{"Statement": "UPDATE \"{name}\" SET emb = ? WHERE pk = ?",
+                  "Parameters": [{over_vec}, {{"S": "bes_upd"}}]}}
+            ]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "BatchExecuteStatement HTTP 200: {text}");
+    let bes_json: serde_json::Value = serde_json::from_str(&text).expect("json");
+    for resp in bes_json["Responses"].as_array().expect("responses") {
+        assert!(
+            resp.get("Error").is_none(),
+            "BatchExecuteStatement member failed: {text}"
+        );
+    }
+
+    let (status, text) = call(
+        "ExecuteTransaction",
+        &format!(
+            r#"{{"TransactStatements": [
+                {{"Statement": "INSERT INTO \"{name}\" VALUE {{'pk': ?, 'emb': ?}}",
+                  "Parameters": [{{"S": "etx_ins"}}, {over_vec}]}},
+                {{"Statement": "UPDATE \"{name}\" SET emb = ? WHERE pk = ?",
+                  "Parameters": [{over_vec}, {{"S": "etx_upd"}}]}}
+            ]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "ExecuteTransaction must accept: {text}");
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "upd_elem"}}}},
+                "UpdateExpression": "SET emb[0] = :v",
+                "ExpressionAttributeValues": {{":v": {{"N": "3.40282356E38"}}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "UpdateItem SET emb[0] must accept: {text}");
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "upd_arith"}}}},
+                "UpdateExpression": "SET emb[0] = emb[0] + :d",
+                "ExpressionAttributeValues": {{":d": {{"N": "1.6E31"}}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "UpdateItem arithmetic must accept: {text}");
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "upd_la"}}}},
+                "UpdateExpression": "SET emb = list_append(:a, :b)",
+                "ExpressionAttributeValues": {{
+                    ":a": {{"L": [{{"N": "3.40282356E38"}}]}},
+                    ":b": {{"L": [{{"N": "0"}}, {{"N": "0"}}]}}
+                }}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "UpdateItem list_append must accept: {text}");
+
+    let (status, text) = call(
+        "UpdateItem",
+        &format!(
+            r#"{{"TableName": "{name}", "Key": {{"pk": {{"S": "upd_ine"}}}},
+                "UpdateExpression": "SET emb = if_not_exists(emb, :v)",
+                "ExpressionAttributeValues": {{":v": {over_vec}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "UpdateItem if_not_exists must accept: {text}");
+
+    let (status, text) = call(
+        "TransactWriteItems",
+        &format!(
+            r#"{{"TransactItems": [
+                {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "tx_elem"}}}},
+                    "UpdateExpression": "SET emb[0] = :v",
+                    "ExpressionAttributeValues": {{":v": {{"N": "3.40282356E38"}}}}}}}},
+                {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "tx_arith"}}}},
+                    "UpdateExpression": "SET emb[0] = emb[0] + :d",
+                    "ExpressionAttributeValues": {{":d": {{"N": "1.6E31"}}}}}}}},
+                {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "tx_la"}}}},
+                    "UpdateExpression": "SET emb = list_append(:a, :b)",
+                    "ExpressionAttributeValues": {{
+                        ":a": {{"L": [{{"N": "3.40282356E38"}}]}},
+                        ":b": {{"L": [{{"N": "0"}}, {{"N": "0"}}]}}
+                    }}}}}},
+                {{"Update": {{"TableName": "{name}", "Key": {{"pk": {{"S": "tx_ine"}}}},
+                    "UpdateExpression": "SET emb = if_not_exists(emb, :v)",
+                    "ExpressionAttributeValues": {{":v": {over_vec}}}}}}}
+            ]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "TransactWriteItems non-whole-attr Updates must accept: {text}"
+    );
+
+    let expected_pks = [
+        "bes_ins",
+        "bes_upd",
+        "bwi",
+        "es_ins",
+        "es_upd",
+        "etx_ins",
+        "etx_upd",
+        "tx_arith",
+        "tx_elem",
+        "tx_ine",
+        "tx_la",
+        "upd_arith",
+        "upd_elem",
+        "upd_ine",
+        "upd_la",
+    ];
+    search_until(
+        &name,
+        &[1.0, 0.0, 0.0],
+        25,
+        None,
+        "all lenient writes searchable",
+        |resp| {
+            let mut pks = hit_pks(resp);
+            pks.sort();
+            pks == expected_pks
+        },
+    )
+    .await;
+
     let _ = call("DeleteTable", &format!(r#"{{"TableName": "{name}"}}"#)).await;
 }

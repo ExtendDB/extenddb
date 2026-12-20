@@ -122,6 +122,8 @@ impl PendingApplyContext {
 /// Both arms tolerate a data table that no longer exists, so a base table or index
 /// dropped while a row was in flight is applied-as-skip rather than logged and
 /// dropped as unprocessable.
+// The GSI propagation worker's apply path; wasm32 runs no worker.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn apply_pending_context(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     old_item: Option<&Item>,
@@ -434,7 +436,7 @@ pub(crate) async fn delete_index_row_multi(
         where_parts.join(" AND ")
     );
 
-    let mut query = sqlx::query(&sql).bind(base_pk_text);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(base_pk_text);
     for &(sk_name, sk_type) in base_sks {
         // Bind a value for every placeholder, mirroring insert_index_row_multi:
         // a missing sort-key attribute binds an empty string rather than
@@ -503,7 +505,7 @@ pub(crate) async fn insert_index_row_multi(
         cols.join(", ")
     );
 
-    let mut query = sqlx::query(&sql);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
     for v in values {
         query = super::bind_bound!(query, v);
     }
@@ -528,6 +530,8 @@ pub(crate) fn index_sk_column(index: usize, sk_type: ScalarAttributeType) -> Str
 /// True if a storage error is a "missing table" error (the `_ddb_*` index table
 /// or a `_vidx_*` vector table was dropped, e.g. the base table was deleted
 /// while a `gsi_pending` row was in flight). Such rows are benignly skipped.
+// Used only by the worker's apply path (`apply_pending_context`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_no_such_table(e: &StorageError) -> bool {
     matches!(e, StorageError::Internal(msg) if msg.contains("no such table"))
 }
@@ -536,6 +540,8 @@ pub(crate) fn is_no_such_table(e: &StorageError) -> bool {
 /// worker's transaction, using the row's self-describing `index_context` — no
 /// catalog read. A missing index data table (the base table was deleted while
 /// the row was in flight) is skipped benignly.
+// Used only by the worker's apply path (`apply_pending_context`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn apply_claimed_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     old_item: Option<&Item>,
