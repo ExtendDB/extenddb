@@ -89,6 +89,14 @@ SIZE_OPERANDS = (
     "Incorrect number of operands for operator or function; operator or function: size, "
     "number of operands: 2"
 )
+ATTRIBUTE_TYPE_NUMBER = (
+    "Incorrect operand type for operator or function; operator or function: attribute_type, "
+    "operand type: N"
+)
+TYPE_NAME_Q = (
+    "Invalid attribute type name found; type: Q, valid types: {N,BS,L,B,NULL,M,S,SS,NS,BOOL}"
+)
+VALID_TYPES = ", valid types: "
 CANCELLED = "Transaction cancelled, please refer cancellation reasons for specific reasons"
 TABLE_KEY_PATH = (
     "Key attributes must be scalars; list random access '[]' and map lookup '.' are not "
@@ -1170,6 +1178,14 @@ def test_a_not_over_a_compound_condition_keeps_its_disjunct_read_by_key(
         ("ixtable", "pk = 'p' AND sk = samesk AND begins_with(a, 1)", None, BEGINS_WITH_NUMBER),
         ("ixtable", "pk = 'p' AND sk = samesk AND size(a, b) = 1", None, SIZE_OPERANDS),
         ("ixtable", "pk = 'p' AND sk.q = 1 AND begins_with(a, 1)", None, BEGINS_WITH_NUMBER),
+        ("ixtable", "pk = 'p' AND sk = samesk AND attribute_type(a, 'Q')", None, TYPE_NAME_Q),
+        ("ixtable", "pk = 'p' AND sk.q = 1 AND attribute_type(a, 'Q')", None, TYPE_NAME_Q),
+        (
+            "ixtable",
+            "pk = 'p' AND sk = samesk AND attribute_type(a, 1)",
+            None,
+            ATTRIBUTE_TYPE_NUMBER,
+        ),
         # An OR with a key attribute under a NOT leaves its disjunct read by
         # key, which gets the checks of its keys first.
         ("ixtable", "pk = 1 AND (NOT sk = 'r1' OR a = 'x')", None, KEY_TYPE.format("pk")),
@@ -1198,7 +1214,10 @@ def test_the_refusals_ahead_of_the_key_refusals_of_a_filter(
 ):
     kwargs = {"Parameters": parameters} if parameters else {}
     statement = f"SELECT * FROM {_target(request, table)} WHERE {condition}"
-    assert _message(dynamodb_client, statement, **kwargs) == message
+    answer = _message(dynamodb_client, statement, **kwargs)
+    # ExtendDB lists the valid types of the type name refusal in another
+    # order (#1040), so the comparison stops at the list.
+    assert answer.partition(VALID_TYPES)[0] == message.partition(VALID_TYPES)[0]
 
 
 @pytest.fixture(scope="module")
