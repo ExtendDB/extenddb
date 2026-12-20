@@ -953,17 +953,22 @@ class TestNestingDepth:
     # DeleteItem, with the answer or the attributes stored beside the key
     # (None: no item). The item exists first when the condition asks for it.
     # An entry that only the condition reads is served at 32 levels, and a
-    # `SET` that stores it is refused there with a shorter text. Beside a
-    # placeholder that the request does not define, a 32-level entry gets the
-    # text for that placeholder (#1170). From 33 levels the depth is refused
-    # first (us-east-1, 2026-12-19, each request twice).
+    # `SET` that stores it is refused there with a shorter text, also as
+    # either operand of `list_append` beside `:e`, a list of one string.
+    # Beside a placeholder that the request does not define, a 32-level entry
+    # gets the text for that placeholder (#1170). From 33 levels the depth is
+    # refused first (us-east-1, 2026-12-19, each request twice).
     STORED_NESTED = ("ValidationException", "Nesting Levels have exceeded supported limits")
     PUT_CONDITION = {"ConditionExpression": "attribute_not_exists(pk) OR :d = :d"}
     UPDATE_CONDITION = {**PUT_CONDITION, "UpdateExpression": "SET x = :one"}
     DELETE_CONDITION = {"ConditionExpression": "attribute_exists(pk) OR :d = :d"}
     SET_D = {"UpdateExpression": "SET x = :d"}
     SET_IF_NOT_EXISTS = {"UpdateExpression": "SET x = if_not_exists(x, :d)"}
+    LIST_APPEND_D_E = {"UpdateExpression": "SET x = list_append(:d, :e)"}
+    LIST_APPEND_E_D = {"UpdateExpression": "SET x = list_append(:e, :d)"}
+    LIST_APPEND_IF_NOT_EXISTS = {"UpdateExpression": "SET x = list_append(if_not_exists(x, :e), :d)"}
     ONE = {"x": {"N": "1"}}
+    E = {"S": "e"}
     EAV_DEPTH_ROWS = [
         pytest.param("put_item", PUT_CONDITION, _deep_map(31), {}, id="put-condition-31"),
         pytest.param("put_item", PUT_CONDITION, _deep_map(32), {}, id="put-condition-32"),
@@ -1011,6 +1016,40 @@ class TestNestingDepth:
         pytest.param(
             "update_item", SET_IF_NOT_EXISTS, _deep_map(32), STORED_NESTED, id="update-if-not-exists-32"
         ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_D_E,
+            _deep_list(31),
+            {"x": {"L": [_deep_list(30), E]}},
+            id="update-list-append-d-e-31",
+        ),
+        pytest.param(
+            "update_item", LIST_APPEND_D_E, _deep_list(32), STORED_NESTED, id="update-list-append-d-e-32"
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_E_D,
+            _deep_list(31),
+            {"x": {"L": [E, _deep_list(30)]}},
+            id="update-list-append-e-d-31",
+        ),
+        pytest.param(
+            "update_item", LIST_APPEND_E_D, _deep_list(32), STORED_NESTED, id="update-list-append-e-d-32"
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_IF_NOT_EXISTS,
+            _deep_list(31),
+            {"x": {"L": [E, _deep_list(30)]}},
+            id="update-list-append-if-not-exists-31",
+        ),
+        pytest.param(
+            "update_item",
+            LIST_APPEND_IF_NOT_EXISTS,
+            _deep_list(32),
+            STORED_NESTED,
+            id="update-list-append-if-not-exists-32",
+        ),
     ]
 
     @pytest.mark.parametrize(("operation", "expressions", "value", "answer"), EAV_DEPTH_ROWS)
@@ -1024,6 +1063,8 @@ class TestNestingDepth:
         values = {":d": value}
         if ":one" in expressions.get("UpdateExpression", ""):
             values[":one"] = {"N": "1"}
+        if ":e" in expressions.get("UpdateExpression", ""):
+            values[":e"] = {"L": [self.E]}
         target = {"Item": key} if operation == "put_item" else {"Key": key}
         call = getattr(dynamodb_client, operation)
         request = {"TableName": nest_table, **target, **expressions, "ExpressionAttributeValues": values}
