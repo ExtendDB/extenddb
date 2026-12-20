@@ -340,16 +340,30 @@ fn a_restore_leaves_the_vector_indexes_out_of_the_budget() {
     }
 }
 
-/// The GSI count text gives the configured limit.
+/// The GSI count text gives the configured limit, and a table of GSIs and
+/// vector indexes at the limit is accepted (15 and 5, measured in us-east-1
+/// on 2026-12-19).
 #[test]
 fn the_gsi_count_gives_the_configured_limit() {
-    let limits = LimitsConfig {
-        max_gsis_per_table: 2,
-        ..LimitsConfig::default()
-    };
-    let got = validate_create_table(&input(&["pk", "g"], &indexes(2, 1)), &limits);
-    assert_eq!(
-        got.map_err(|e| e.to_string()),
-        Err(GSI_COUNT.replace("limit of 20", "limit of 2"))
-    );
+    for (limit, gsis, vectors, want) in [
+        (20, 15, 5, None),
+        (2, 1, 1, None),
+        (
+            2,
+            2,
+            1,
+            Some(GSI_COUNT.replace("limit of 20", "limit of 2")),
+        ),
+    ] {
+        let limits = LimitsConfig {
+            max_gsis_per_table: limit,
+            ..LimitsConfig::default()
+        };
+        let got = validate_create_table(&input(&["pk", "g"], &indexes(gsis, vectors)), &limits);
+        assert_eq!(
+            got.err().map(|e| e.to_string()),
+            want,
+            "{gsis} GSIs and {vectors} vector indexes at a limit of {limit}"
+        );
+    }
 }
