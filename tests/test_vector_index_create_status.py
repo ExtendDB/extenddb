@@ -523,9 +523,11 @@ def test_a_gsi_created_with_its_table_has_the_status_of_the_table(names, shape):
     assert (table["TableStatus"], indexes(table)) == ("ACTIVE", active), table
 
 
-# The table of the rows below. Each row: the seconds after the CreateTable
-# answer at which it sends its request while the table is CREATING, the
-# request, and the answer it gets. The GSI Create is a step of the test above.
+# The table of the rows below. Each row: when it sends its request while the
+# table is CREATING, the request, and the answer it gets. A row at 0 goes out
+# at the CreateTable answer (see ``while_creating``), and the row at 3.5 goes
+# out 3.5 s after the CreateTable answer and the three earlier rows. The GSI
+# Create is a step of the test above.
 CREATING_TABLE = GSI_TABLES["one-keys-only-gsi-on-demand"]
 WHILE_CREATING = {
     "update-table-billing-mode": (
@@ -539,9 +541,9 @@ WHILE_CREATING = {
     "create-table-same-name-3.5-s-later": (3.5, "CreateTable", CREATING_TABLE, already_exists),
 }
 # The CREATING window of these rows on ExtendDB, in seconds. The last row and
-# the DescribeTable after it come 3.5 s after the CreateTable answer, and
-# Cassandra sets the window's end before CreateTable creates the tables, which
-# took up to 3.3 s on a loaded host. The block of ``creating_held`` is still
+# the DescribeTable after it come 3.5 s after the CreateTable answer and the
+# three earlier rows, and Cassandra sets the window's end before CreateTable
+# creates the tables, which took more than 3 s on a loaded host. The block of ``creating_held`` is still
 # open when Cassandra's worker reads the delay after the CreateTable, so the
 # worker reads this one.
 WHILE_CREATING_DELAY_S = "10"
@@ -553,8 +555,8 @@ def while_creating(dynamodb_client):
     the table is CREATING. Returns the table name and the answer of each row.
     The rows at 0 s go out when the CreateTable answers, or 1 s after it was
     sent when it has not answered by then: Cassandra's CreateTable can take
-    2 s, and the bound of ``Table is being created`` counts from the table's
-    CreationDateTime."""
+    more than 3 s, and the bound of ``Table is being created`` counts from the
+    table's CreationDateTime."""
 
     def attempt(name: str) -> dict:
         with creating_held(WHILE_CREATING_DELAY_S), concurrent.futures.ThreadPoolExecutor(1) as pool:

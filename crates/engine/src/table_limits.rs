@@ -29,7 +29,10 @@ const LIST_PAGE: i32 = 100;
 /// 3 s after the first `CreateTable` answered, at a different time on each
 /// (measured on 2026-12-19). An `UpdateTable` gets `Table is being created`
 /// for the whole window. `CreationDateTime` is in whole seconds on SQLite and
-/// on the database clock on PostgreSQL.
+/// on the database clock on PostgreSQL. On Cassandra it is taken before
+/// `CreateTable` creates the tables, so a `CreateTable` that takes 2 s or
+/// more leaves no `Table is being created` answer after its own answer
+/// (#NNNN).
 const BEING_CREATED_SECONDS: f64 = 2.0;
 
 /// The request that [`enforce_create_table`] checks the table of.
@@ -137,8 +140,8 @@ async fn table_names(ctx: &OperationContext) -> Result<Vec<String>, DynamoDbErro
 /// holds: `Table is being created` when [`being_created_at`] the time of the
 /// read, and `Table already exists` in every other case, a `CREATING` restore
 /// target included. The service answered a `CreateTable` of a restore
-/// target's name `Table is being used: <name>` 0.8 s and 3.3 s after the
-/// restore, and `Table already exists` from about 20 s.
+/// target's name `Table is being used: <name>` up to 20 s after the restore,
+/// and `Table already exists` after 20 to 30 s.
 pub(crate) async fn taken_name(ctx: &OperationContext, name: &str) -> DynamoDbError {
     let input = DescribeTableInput {
         table_name: name.to_owned(),
