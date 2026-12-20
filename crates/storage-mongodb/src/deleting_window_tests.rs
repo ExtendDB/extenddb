@@ -247,8 +247,8 @@ impl Fixture {
 
     /// Write to the data collection of `table_id` in a transaction and leave
     /// the transaction open. The transaction holds the collection, so a drop
-    /// of it waits until the caller ends the transaction: a `DeleteTable`
-    /// that has marked the table stays in its window until then.
+    /// of it waits until the caller ends the transaction. Until then, a
+    /// `DeleteTable` that marked the table stays in its window.
     async fn hold_data_collection(&self, table_id: &str) -> mongodb::ClientSession {
         let mut session = self.engine.client.start_session().await.expect("session");
         session
@@ -395,14 +395,13 @@ async fn update_table_on_a_creating_table_is_table_being_created() {
 }
 
 /// Two concurrent DeleteTable calls on one ACTIVE table: the conditioned mark
-/// matches for one of them, and the other answers TableBeingDeleted, the
+/// matches for one of them. The other call answers TableBeingDeleted, the
 /// service's answer to a DeleteTable while the table is DELETING (measured
 /// 2026-12-20). A transaction holds the data collection, so the winner's drop
-/// waits and the document stays DELETING until the other call has answered.
-/// Without the hold, a call that reads the catalog after the winner removed
-/// the document answers TableNotFound. Ten rounds, a fresh table each;
-/// afterwards no catalog document and no data collection for the table
-/// remain.
+/// waits. The document stays DELETING until the other call answers. Without
+/// the hold, a call that reads the catalog after the winner removed the
+/// document answers TableNotFound. Ten rounds, a fresh table each. Afterwards
+/// no catalog document and no data collection for the table remain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_concurrent_delete_tables_have_one_winner() {
     let Some(f) = Fixture::new().await else {
@@ -444,8 +443,8 @@ async fn two_concurrent_delete_tables_have_one_winner() {
             });
         }
         // The winner's drop waits for the transaction, so the call that
-        // answers first is the other one: it read the document DELETING, or
-        // its mark matched nothing.
+        // answers first is the other one. That call read the document
+        // DELETING, or its mark matched nothing.
         let lost = tokio::time::timeout(Duration::from_secs(30), calls.join_next())
             .await
             .unwrap_or_else(|_| panic!("round {round}: no call answered while the drop waited"))
