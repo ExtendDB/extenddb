@@ -32,7 +32,7 @@ const LIST_PAGE: i32 = 100;
 /// on the database clock on PostgreSQL. On Cassandra it is taken before
 /// `CreateTable` creates the tables, so a `CreateTable` that takes 2 s or
 /// more leaves no `Table is being created` answer after its own answer
-/// (#NNNN).
+/// (#2604).
 const BEING_CREATED_SECONDS: f64 = 2.0;
 
 /// Refuse a `CreateTable`, or the table of an `ImportTable`, that the
