@@ -26,6 +26,7 @@ use extenddb_core::validation::validate_key_size_limits;
 
 use super::bound_value;
 use super::order::{check_order_by_reads, check_order_by_terms};
+use crate::partiql::base_join::BaseTableJoin;
 use crate::partiql::common;
 
 /// How a `SELECT` reaches its rows.
@@ -214,15 +215,36 @@ pub(in crate::partiql) const MAX_DECOMPOSED_READS: usize = 50;
 /// 'a' AND sk.x = 1)` and `(pk = 'a' AND sk.x = 1) OR x = 1`). The
 /// statement is authorized after these checks: 1, 5 and 6 are made before
 /// authorization and 2, 3 and 4 after it (see `authorize::gate`).
+///
+/// Ahead of all of these, a fault that the compile of a filter finds is
+/// refused in each disjunct read by key whose filter gets a key refusal:
+/// the refusal of 1, or the filter refusal of [`read_refusal`] (measured
+/// 2026-12-20: beside `pk = 'a'`, `(NOT begins_with(sk, 1) OR x = 0)` gets
+/// the operand type refusal of begins_with, also with `pk = 1` in place of
+/// `pk = 'a'`, with `ORDER BY x`, beside an overlapping disjunct and with 51
+/// partition values, and `(NOT sk = 's0' OR size(x, x) = 1)` gets the
+/// operand count refusal of size, also beside a partition value past 2048
+/// bytes). The service makes these checks before it looks up the table. A
+/// filter that no key refusal applies to is compiled when it is read.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_keys(
     analysis: Option<&WhereAnalysis<'_>>,
     order: Option<&OrderBy>,
     keys: KeyNames<'_>,
     key_info: &TableKeyInfo,
     table: bool,
+    limits: &LimitsConfig,
     params: &[AttributeValue],
     value_of: &dyn Fn(&Operand) -> Option<AttributeValue>,
 ) -> Result<(), DynamoDbError> {
+    for read in analysis.map(WhereAnalysis::reads).unwrap_or_default() {
+        if scalar_key_refusal(&read.filter, keys).is_some()
+            || filter_key_refusal(&read.filter, keys).is_some()
+        {
+            BaseTableJoin::prepare(limits, params, &read.filter)
+                .map_err(crate::partiql::bare_expression_error)?;
+        }
+    }
     let path_into_key = analysis.and_then(|analysis| {
         if table {
             analysis.path_into_key_refusal(keys)

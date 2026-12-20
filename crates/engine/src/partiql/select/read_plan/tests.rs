@@ -21,7 +21,16 @@ fn check_where<'a, 'b>(
     params: &[AttributeValue],
     value_of: &dyn Fn(&Operand) -> Option<AttributeValue>,
 ) -> Result<Checked<'a, 'b>, DynamoDbError> {
-    check_keys(Some(analysis), None, keys, key_info, true, params, value_of)?;
+    check_keys(
+        Some(analysis),
+        None,
+        keys,
+        key_info,
+        true,
+        limits,
+        params,
+        value_of,
+    )?;
     check_reads(
         analysis,
         keys,
@@ -250,6 +259,69 @@ fn a_keyed_filter_with_a_key_attribute_is_refused_after_the_overlap_check() {
     // In a scan the filter may name a key attribute.
     assert_eq!(answer(S, "sk = a", &[]), None);
     assert_eq!(answer(S, "pk = 'a' AND size(sk) = 1", &[]), None);
+}
+
+#[test]
+fn a_fault_of_a_filter_with_a_key_refusal_comes_first() {
+    use extenddb_core::types::ScalarAttributeType::S;
+    // Measured 2026-12-20: the fault the compile of the filter finds comes
+    // ahead of the key refusals of the filter and of the checks of the keys,
+    // in a statement of several disjuncts too.
+    let begins_with = |code: &str| {
+        Some(format!(
+            "Incorrect operand type for operator or function; operator or function: \
+             begins_with, operand type: {code}"
+        ))
+    };
+    let size = Some(
+        "Incorrect number of operands for operator or function; operator or function: size, \
+         number of operands: 2"
+            .to_owned(),
+    );
+    let fifty_one: Vec<String> = (0..51).map(|i| format!("'v{i}'")).collect();
+    let h = "z".repeat(2049);
+    for (condition, want) in [
+        ("pk = 'a' AND (NOT begins_with(sk, 1) OR x = 0)".to_owned(), begins_with("N")),
+        ("pk = 1 AND (NOT begins_with(sk, 1) OR x = 0)".to_owned(), begins_with("N")),
+        (
+            "pk = 'a' AND (NOT begins_with(sk, 1) OR x = 0) OR pk = 'a' AND sk = 's1'".to_owned(),
+            begins_with("N"),
+        ),
+        (
+            format!("pk IN [{}] AND (NOT begins_with(sk, 1) OR x = 0)", fifty_one.join(", ")),
+            begins_with("N"),
+        ),
+        (
+            "(pk = 'a' AND (NOT begins_with(sk, 1) OR x = 0)) OR pk = 'b'".to_owned(),
+            begins_with("N"),
+        ),
+        (
+            "pk = 'a' AND (NOT begins_with(sk, 1) OR sk.q = 1)".to_owned(),
+            begins_with("N"),
+        ),
+        ("pk = 'a' AND (NOT sk = 's0' OR size(x, y) = 1)".to_owned(), size.clone()),
+        (format!("pk = '{h}' AND (NOT sk = 's0' OR size(x, y) = 1)"), size.clone()),
+        (
+            "pk = 'b' OR (pk = 'a' AND (NOT sk = 's0' OR size(x, y) = 1))".to_owned(),
+            size.clone(),
+        ),
+        // The other key refusals of a filter.
+        ("pk = 'a' AND sk = x AND begins_with(x, 1)".to_owned(), begins_with("N")),
+        ("pk = 'a' AND sk = x AND size(x, y) = 1".to_owned(), size.clone()),
+        ("pk = 'a' AND sk.q = 1 AND begins_with(x, 1)".to_owned(), begins_with("N")),
+    ] {
+        let shown: String = condition.chars().take(60).collect();
+        assert_eq!(answer(S, &condition, &[]), want, "{shown}");
+    }
+    let map = AttributeValue::M([("k".to_owned(), AttributeValue::S("v".to_owned()))].into());
+    for (param, code) in [
+        (AttributeValue::N("1".to_owned()), "N"),
+        (AttributeValue::Bool(true), "BOOL"),
+        (map, "M"),
+    ] {
+        let condition = "pk = 'a' AND (NOT begins_with(sk, ?) OR x = 0)";
+        assert_eq!(answer(S, condition, &[param]), begins_with(code), "{code}");
+    }
 }
 
 /// A table keyed on a string pk alone.

@@ -45,7 +45,7 @@ Dual-target: EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the
 tests run against the live service with the default credential chain. The
 assertions are identical on both. Every expected value was measured on the
 service (2026-11-02; the rows of an OR that tests a key attribute only under
-a NOT from 2026-11-12 to 2026-11-19).
+a NOT from 2026-11-12 to 2026-11-19 and on 2026-12-20).
 """
 
 from __future__ import annotations
@@ -80,9 +80,14 @@ RANGE_SIZE = (
     "One or more parameter values were invalid: Aggregated size of all range keys has "
     "exceeded the size limit of 1024 bytes"
 )
-BEGINS_WITH_NUMBER = (
+BEGINS_WITH_TYPE = (
     "Incorrect operand type for operator or function; operator or function: begins_with, "
-    "operand type: N"
+    "operand type: {}"
+)
+BEGINS_WITH_NUMBER = BEGINS_WITH_TYPE.format("N")
+SIZE_OPERANDS = (
+    "Incorrect number of operands for operator or function; operator or function: size, "
+    "number of operands: 2"
 )
 CANCELLED = "Transaction cancelled, please refer cancellation reasons for specific reasons"
 TABLE_KEY_PATH = (
@@ -679,8 +684,8 @@ def _pairs(n):
         ("htable", "pk = 'a' AND (b = 'y' OR a = pk)", FILTER_KEY.format("pk")),
         # Such an OR that reads a path into a key gets the refusal of the path.
         ("gtable.gix", "g = 1 AND (gs.x = 's1' OR a = gs)", SCALAR_KEY.format("gs")),
-        # Such an OR that also holds another predicate on a key attribute, here
-        # one under a NOT, makes a scan, whose filter is checked first.
+        # Such an OR that also holds a key attribute under a NOT stays in the
+        # filter, and a fault of the filter comes first.
         ("pqtable", "pk = 'p' AND (NOT begins_with(sk, 1) OR samesk = sk)", BEGINS_WITH_NUMBER),
         # Measured 2026-12-13. One key for the whole filter, whatever the term
         # order: the sort key on a table and a local index, the partition key
@@ -1027,6 +1032,85 @@ def test_a_not_over_a_compound_condition_keeps_its_disjunct_read_by_key(
         "OR pk = 'a' AND sk = 'y'"
     )
     assert _message(dynamodb_client, statement) == OVERLAP
+
+
+# Measured 2026-12-20. A fault that the compile of the filter finds comes
+# ahead of the key refusals of the filter, and ahead of the checks of the
+# keys, in a statement of several disjuncts too.
+@pytest.mark.parametrize(
+    ("table", "condition", "parameters", "message"),
+    [
+        ("ixtable", "pk = 'p' AND (NOT begins_with(sk, 1) OR a = 'x')", None, BEGINS_WITH_NUMBER),
+        *[
+            (
+                "ixtable",
+                "pk = 'p' AND (NOT begins_with(sk, ?) OR a = 'x')",
+                [value],
+                BEGINS_WITH_TYPE.format(code),
+            )
+            for value, code in [
+                ({"N": "1"}, "N"),
+                ({"BOOL": True}, "BOOL"),
+                ({"M": {"k": {"S": "v"}}}, "M"),
+            ]
+        ],
+        ("ixtable", "pk = 1 AND (NOT begins_with(sk, 1) OR a = 'x')", None, BEGINS_WITH_NUMBER),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT begins_with(sk, 1) OR a = 'x') ORDER BY a",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        (
+            "ixtable",
+            "pk = 'p' AND (NOT begins_with(sk, 1) OR a = 'x') OR pk = 'p' AND sk = 'r1'",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        (
+            "ixtable",
+            f"pk IN {_listed('v0', 'v', 51)} AND (NOT begins_with(sk, 1) OR a = 'x')",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        (
+            "ixtable",
+            "(pk = 'p' AND (NOT begins_with(sk, 1) OR a = 'x')) OR pk = 'q'",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        ("ixtable", "pk = 'p' AND (NOT sk = 'r1' OR size(a, b) = 1)", None, SIZE_OPERANDS),
+        ("ixtable", "pk = 1 AND (NOT sk = 'r1' OR size(a, b) = 1)", None, SIZE_OPERANDS),
+        (
+            "ixtable",
+            f"pk = '{'z' * 2049}' AND (NOT sk = 'r1' OR size(a, b) = 1)",
+            None,
+            SIZE_OPERANDS,
+        ),
+        (
+            "ixtable",
+            "pk = 'q' OR (pk = 'p' AND (NOT sk = 'r1' OR size(a, b) = 1))",
+            None,
+            SIZE_OPERANDS,
+        ),
+        (
+            "ixtable.lix",
+            "pk = 'p' AND (NOT begins_with(lsk, 1) OR lsk.q = 1)",
+            None,
+            BEGINS_WITH_NUMBER,
+        ),
+        # The other key refusals of a filter.
+        ("ixtable", "pk = 'p' AND sk = samesk AND begins_with(a, 1)", None, BEGINS_WITH_NUMBER),
+        ("ixtable", "pk = 'p' AND sk = samesk AND size(a, b) = 1", None, SIZE_OPERANDS),
+        ("ixtable", "pk = 'p' AND sk.q = 1 AND begins_with(a, 1)", None, BEGINS_WITH_NUMBER),
+    ],
+)
+def test_the_refusals_ahead_of_the_key_refusals_of_a_filter(
+    dynamodb_client, request, table, condition, parameters, message
+):
+    kwargs = {"Parameters": parameters} if parameters else {}
+    statement = f"SELECT * FROM {_target(request, table)} WHERE {condition}"
+    assert _message(dynamodb_client, statement, **kwargs) == message
 
 
 @pytest.fixture(scope="module")

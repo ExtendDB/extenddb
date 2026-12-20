@@ -228,6 +228,7 @@ pub(super) async fn run(
         keys,
         &key_info,
         index_info.is_none(),
+        &ctx.limits,
         &req.parameters,
         &value_of,
     )?;
