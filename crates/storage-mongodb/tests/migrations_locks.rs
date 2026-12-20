@@ -118,7 +118,8 @@ async fn a_holder_past_its_deadline_sends_nothing_and_records_nothing() {
     let held = MigrationLock::acquire(&d.target, Duration::from_secs(5), timing)
         .await
         .expect("lock");
-    tokio::time::sleep(timing.lease - timing.margin + Duration::from_millis(200)).await;
+    let deadline = timing.lease.saturating_sub(timing.margin);
+    tokio::time::sleep(deadline + Duration::from_millis(200)).await;
     let migrations = MongoMigrations::open(&d.target, Some(&held))
         .await
         .expect("open");
