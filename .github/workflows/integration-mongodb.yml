@@ -97,6 +97,19 @@ jobs:
           EXTENDDB_TEST_BACKUP_STORE: filesystem
         run: devtools/run-mongodb-tests -- --pytest --comprehensive --terraform --parallel
 
+      # run-mongodb-tests runs the server in the foreground and writes its
+      # whole log to server.log in its output directory under /tmp, which the
+      # job log does not show. The log goes to an artifact, as in the Cassandra
+      # pytest job, so a 500 from any point in the shard keeps its storage
+      # error. A cancelled job (a timeout, or a cancel of the run) saves it too.
+      # One artifact per attempt, so a re-run keeps the first attempt's log.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: failure() || cancelled()
+        with:
+          name: server-log-mongodb-pytest-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: /tmp/run-mongodb-tests-*/server.log
+          retention-days: 7
+
       # mongodb-integration checks these lists.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()
