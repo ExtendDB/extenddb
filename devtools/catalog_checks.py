@@ -227,6 +227,9 @@ def mongosh(container: str, port: int, script: str, timeout: float = 60) -> tupl
     return done.returncode, done.stdout + done.stderr
 
 
+_PULL_IMAGE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "pull-image")
+
+
 def start_mongo(container: str, port: int, mongod_args: tuple[str, ...] = (), mounts: tuple[str, ...] = ()) -> bool:
     """Start mongo:7 as a one-node replica set named rs0 in `container`,
     listening on `port` inside the container and published on 127.0.0.1
@@ -236,6 +239,10 @@ def start_mongo(container: str, port: int, mongod_args: tuple[str, ...] = (), mo
     arguments; a set started with `--keyFile` initiates through the
     localhost exception."""
     docker("rm", "-f", container)
+    # pull-image waits 225 s in all between its five pulls.
+    code, output = run([_PULL_IMAGE, "mongo:7"], timeout=600)
+    if code != 0:
+        return report(False, "pull mongo:7", output)
     volumes = [arg for mount in mounts for arg in ("-v", mount)]
     started = docker(
         "run", "-d", "--name", container, "-p", f"127.0.0.1:{port}:{port}", *volumes,
