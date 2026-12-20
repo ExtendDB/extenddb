@@ -307,7 +307,7 @@ jobs:
         run: devtools/check-mongodb-released ./target/release/extenddb 27061 18480
       - name: Check the 0.1.14 release against migrated catalogs
         run: |
-          docker pull extenddb/extenddb-mongodb:0.1.14
+          devtools/pull-image extenddb/extenddb-mongodb:0.1.14
           devtools/check-mongodb-older-binary ./target/release/extenddb \
             extenddb/extenddb-mongodb:0.1.14 27051 18470
 
