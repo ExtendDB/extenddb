@@ -49,7 +49,7 @@ pub async fn handle_delete_item(
         ],
     )?;
     crate::validate_put_delete_return_values(&body)?;
-    let input: DeleteItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
+    let input: DeleteItemInput = crate::read_single_item_write(body)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
@@ -104,13 +104,15 @@ pub async fn handle_delete_item(
     .map_err(single_item_write_prefix)?;
 
     // ConditionalOperator requires an Expected with two or more conditions.
+    // `read_single_item_write` made this check for a value outside [AND, OR].
     extenddb_core::validation::validate_conditional_operator_usage(
         has_cond_op,
         input
             .expected
             .as_ref()
             .map_or(0, std::collections::HashMap::len),
-    )?;
+    )
+    .map_err(single_item_write_prefix)?;
 
     let (condition, maps) = resolve_condition(
         input.condition_expression.as_deref(),

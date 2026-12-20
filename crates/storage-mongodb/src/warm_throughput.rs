@@ -127,10 +127,17 @@ impl MongoEngine {
     /// retried when another request wrote first (see
     /// `merge_field`). The engine has already validated the values
     /// against the current ones.
+    ///
+    /// `status_until` is the end of the `UPDATING` window that the request
+    /// wrote to `status_transition_at`, in epoch seconds. The table's record
+    /// ends there, so a capacity change stops reporting the old pair once the
+    /// table is `ACTIVE` (#2592). With `None`, and for an index's record, the
+    /// record ends `control_plane_delay_seconds` from now.
     pub(crate) async fn store_warm_throughput_updates(
         &self,
         account_id: &str,
         input: &UpdateTableInput,
+        status_until: Option<f64>,
     ) -> Result<(), StorageError> {
         let gsi_updates: Vec<_> = input
             .global_secondary_index_updates
@@ -166,7 +173,7 @@ impl MongoEngine {
                     merged_warm_throughput(
                         current,
                         (spec, input.provisioned_throughput.as_ref()),
-                        (updating_until, now),
+                        (status_until.unwrap_or(updating_until), now),
                     )
                 },
                 || StorageError::TableNotFound(input.table_name.clone()),

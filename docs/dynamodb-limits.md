@@ -55,7 +55,7 @@ Source: [AWS DynamoDB Service Quotas](https://docs.aws.amazon.com/amazondynamodb
 
 | Limit | DynamoDB Value | Status | Notes |
 |-------|---------------|--------|-------|
-| GSIs per table | 20 | Enforced | `validate_gsi_count`, `LimitsConfig::max_gsis_per_table`, configurable |
+| GSIs per table | 20, vector indexes included | Partial | `LimitsConfig::max_gsis_per_table`, configurable. CreateTable counts the GSIs and vector indexes (`validate_gsi_count`), and so does an UpdateTable GSI `Create` (`refuse_past_the_gsi_limit`). An UpdateTable vector index `Create` is not counted |
 | LSIs per table | 5 | Enforced | `validate_lsi_count`, `LimitsConfig::max_lsis_per_table`, configurable |
 | Projected attributes across all indexes | 100 | Enforced | `validate_projected_attribute_total`: every `NonKeyAttributes` entry of every GSI and LSI counts, on CreateTable (and so RestoreTableFromBackup) and UpdateTable's GSI Create |
 | Index name length | 3 to 255 characters | Enforced | `validate_index_name` |

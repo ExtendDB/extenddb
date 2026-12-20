@@ -377,6 +377,45 @@ pub(crate) fn read_body<T: serde::de::DeserializeOwned>(
     extenddb_core::types::read_request(|| serde_json::from_value(body))
 }
 
+/// Read a `PutItem`, `UpdateItem` or `DeleteItem` body into its input type.
+/// In a body that holds its `TableName` and its `Item` or `Key`, the service
+/// checks the number of `Expected` entries ahead of the value set of
+/// `ConditionalOperator`. So when the read stops at a `ConditionalOperator`
+/// string outside `[AND, OR]`, the number of entries decides the answer. An
+/// `Expected` that is absent, null, or holds one entry or none gets the
+/// refusal of [`extenddb_core::validation::validate_conditional_operator_usage`]
+/// with the single-item write prefix (measured in us-east-1 on 2026-12-19).
+/// When `TableName`, `Item` or `Key` is absent or null, the service lists that
+/// member beside the value set fault in one message. This read does not give
+/// that message (#2576). Any other error of the read goes to
+/// [`deserialize_error`].
+pub(crate) fn read_single_item_write<T: serde::de::DeserializeOwned>(
+    body: serde_json::Value,
+) -> Result<T, DynamoDbError> {
+    use serde::Deserialize as _;
+    let operator_fault = body
+        .get("ConditionalOperator")
+        .filter(|operator| operator.is_string())
+        .and_then(|operator| extenddb_core::types::ConditionalOperator::deserialize(operator).err())
+        .map(|e| e.to_string());
+    let entries = match body.get("Expected") {
+        None | Some(serde_json::Value::Null) => Some(0),
+        Some(serde_json::Value::Object(entries)) => Some(entries.len()),
+        Some(_) => None,
+    };
+    read_body(body).map_err(|e| {
+        let refusal = entries
+            .filter(|_| operator_fault == Some(e.to_string()))
+            .and_then(|n| {
+                extenddb_core::validation::validate_conditional_operator_usage(true, n).err()
+            });
+        refusal.map_or_else(
+            || deserialize_error(e),
+            expression_helpers::single_item_write_prefix,
+        )
+    })
+}
+
 /// The `SerializationException` for a deserializer's text. The text of a `B`
 /// value that does not decode is the service's own and goes out as it is, an
 /// empty one as no message (see `extenddb_core::types::decode_base64`). Any
