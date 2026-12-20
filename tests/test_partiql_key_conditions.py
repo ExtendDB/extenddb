@@ -123,10 +123,11 @@ OR_COMPARED_WITH_BOOL = pytest.mark.xfail(
 # ExtendDB serves an OR that holds an OR or an AND compared with true, with
 # sk under a NOT or after another attribute in that inner condition. The
 # service names sk in the filter. ExtendDB takes the comparison with true as
-# one condition of the outer OR, and reads it as a predicate on the key.
+# one condition of the outer OR, and reads it as a predicate on the key
+# (#2169).
 TRUE_COMPARISON_IN_AN_OR = pytest.mark.xfail(
     bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
-    reason="an OR or AND compared with true in an OR: the items, not the filter refusal",
+    reason="#2169: an OR or AND compared with true in an OR: the items, not the filter refusal",
     raises=pytest.fail.Exception,
     strict=True,
 )
