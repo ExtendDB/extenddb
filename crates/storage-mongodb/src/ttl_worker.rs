@@ -33,8 +33,9 @@ mod restore_jobs;
 /// without busy-spinning.
 const CONTROL_PLANE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Retry pending TTL indexes and delete expired items every
-/// [`SCAN_INTERVAL`], until `shutdown` fires.
+/// Retry pending TTL indexes and delete expired items when the worker starts
+/// and then every [`SCAN_INTERVAL`], until `shutdown` fires. A new worker that
+/// the server starts after a lost registration sweeps at once (#2612).
 pub(crate) async fn ttl_cleanup_worker(
     storage: Arc<MongoEngine>,
     metrics: Arc<MetricsCollector>,
@@ -42,9 +43,12 @@ pub(crate) async fn ttl_cleanup_worker(
 ) {
     let region_arc: Arc<str> = Arc::from(storage.region.as_str());
 
-    while sleep_or_shutdown(&shutdown, SCAN_INTERVAL).await {
+    loop {
         retry_pending_indexes(&storage).await;
         sweep_expired_items(&storage, &metrics, &region_arc).await;
+        if !sleep_or_shutdown(&shutdown, SCAN_INTERVAL).await {
+            return;
+        }
     }
 }
 
