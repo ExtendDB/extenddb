@@ -375,7 +375,9 @@ fn wrong_type(value: &Value, model: &[&[(&str, Shape)]]) -> Option<DynamoDbError
             | (&Number, Value::Number(_))
             | (&Flag, Value::Bool(_)) => None,
             (&Flag, Value::String(text)) => crate::query_key_values::boolean_text(text).err(),
-            (&Texts, Value::Array(list)) if list.iter().all(Value::is_string) => None,
+            (&Texts, Value::Array(list)) if list.iter().all(|v| v.is_string() || v.is_null()) => {
+                None
+            }
             (&Structure(inner), Value::Object(_)) => wrong_type(member, &[inner]),
             (&List(inner), Value::Array(list)) if list.iter().all(Value::is_object) => list
                 .iter()

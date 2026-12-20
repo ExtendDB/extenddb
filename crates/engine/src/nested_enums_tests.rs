@@ -901,6 +901,17 @@ fn rows() -> Vec<((&'static str, Value), Option<String>)> {
             TABLE_CLASS,
         ),
         (
+            update(json!({
+                "TableClass": "BOGUS",
+                "AttributeDefinitions": defs(&["g"]),
+                "GlobalSecondaryIndexUpdates": [{"Create": with(
+                    index("ggg", "g", "INCLUDE"),
+                    json!({"Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a", null]}}),
+                )}],
+            })),
+            TABLE_CLASS,
+        ),
+        (
             update(json!({"TableClass": "BOGUS", "SSESpecification": {"Enabled": "true"}})),
             TABLE_CLASS,
         ),

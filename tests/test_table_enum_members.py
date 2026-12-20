@@ -521,6 +521,17 @@ ROWS += [
           **_index("ggg", "g", "INCLUDE"),
           "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a"]}}}]},
      TABLE_CLASS),
+    ("ut-table-class-non-key-attributes-null", "UpdateTable",
+     {"TableClass": "BOGUS", "AttributeDefinitions": _defs("g"),
+      "GlobalSecondaryIndexUpdates": [{"Create": {
+          **_index("ggg", "g", "INCLUDE"),
+          "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a", None]}}}]},
+     TABLE_CLASS),
+    ("ct-table-class-non-key-attributes-null", "CreateTable",
+     {**TABLE, "TableClass": "BOGUS", "GlobalSecondaryIndexes": [{
+         **_index("ggg", "g", "INCLUDE"),
+         "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["a", None]}}]},
+     TABLE_CLASS),
     ("ut-table-class-sse-enabled-string", "UpdateTable",
      {"TableClass": "BOGUS", "SSESpecification": {"Enabled": "true"}}, TABLE_CLASS),
     ("ct-table-class-sse-enabled-string", "CreateTable",
