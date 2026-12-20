@@ -484,7 +484,7 @@ The `[server].account_id` config key is used only when `provider = "none"`. When
 ## 14. Error Fidelity
 
 Auth-related DynamoDB errors:
-- `UnrecognizedClientException`: invalid access key or security token
+- `UnrecognizedClientException`: invalid access key or security token, or an `X-Amz-Date` more than 15 minutes from the server clock. DynamoDB answers the date with `InvalidSignatureException` (#805)
 - `IncompleteSignatureException`: malformed Authorization header
 - `InvalidSignatureException`: signature or credential scope does not match the request
 - `MissingAuthenticationTokenException`: no Authorization header

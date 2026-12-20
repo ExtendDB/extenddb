@@ -1447,7 +1447,7 @@ The access key ID is not found. Verify the key exists with `list-access-keys`.
 
 **InvalidSignatureException:**
 
-The secret key does not match. Re-create the access key.
+The message names the cause. `Credential should be scoped to a valid region` means the client's region is not the server's `[server] region`. `Credential should be scoped to correct service: 'dynamodb'` means the client signed for another service. `Date in Credential scope does not match YYYYMMDD from ISO-8601 version of date from HTTP` means the scope date is not the date of `X-Amz-Date`. `The request signature we calculated does not match the signature you provided` means the secret key does not match the access key. Check the region, service and date first. Re-create the access key only when the secret key does not match.
 
 **AccessDeniedException:**
 

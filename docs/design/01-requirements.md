@@ -103,7 +103,7 @@ Error responses must be byte-for-byte compatible with DynamoDB:
 ```
 
 **Requirements:**
-- REQ-ERR-001: Error JSON must contain `__type` field with `com.amazonaws.dynamodb.v20120810#` prefix
+- REQ-ERR-001: Error JSON must contain a `__type` field with the prefix DynamoDB uses for that error. `ValidationException` takes `com.amazon.coral.validate#`. `SerializationException`, `UnknownOperationException`, `InvalidQueryStringException`, `MissingAuthenticationTokenException`, `IncompleteSignatureException`, `InvalidSignatureException` and `InternalFailure` take `com.amazon.coral.service#`. `ThrottlingException` takes `com.amazon.coral.availability#`. `ExpiredIteratorException` and `TrimmedDataAccessException` take `com.amazonaws.dynamodb.streams.v20120810#`. The other errors take `com.amazonaws.dynamodb.v20120810#` (`full_error_type` in `crates/core/src/error/mod.rs`)
 - REQ-ERR-002: Error JSON must contain a message field with descriptive text, under the key DynamoDB uses for that error. Raw bodies measured in us-east-1 between 2026-10-29 and 2026-11-19 carry `Message` on `TransactionCanceledException`, `IdempotentParameterMismatchException`, `TransactionInProgressException`, `AccessDeniedException` and `SerializationException`, and one measured there on 2026-12-12 carries `Message` on the `UnknownOperationException` for `SearchVectors`, an operation that endpoint does not serve. They carry `message` on `ValidationException`, `ConditionalCheckFailedException`, `ResourceNotFoundException`, `ResourceInUseException`, `TableNotFoundException`, `BackupNotFoundException`, `PointInTimeRecoveryUnavailableException`, `TransactionConflictException`, `LimitExceededException`, `ProvisionedThroughputExceededException`, `InternalServerError`, `UnrecognizedClientException`, `InvalidSignatureException`, `MissingAuthenticationTokenException` and `IncompleteSignatureException`. A `SerializationException` for a body that does not parse as JSON, or that nests past the parser's ceiling, has no message field, as on the service
 - REQ-ERR-003: HTTP status codes must match DynamoDB exactly (see error catalog below)
 - REQ-ERR-004: SDK retry behavior must work identically (throttling errors return 400, not 429)
@@ -114,9 +114,12 @@ Error responses must be byte-for-byte compatible with DynamoDB:
 |------------|-------------|---------------|
 | `AccessDeniedException` | 400 | IAM policy denies the action |
 | `ConditionalCheckFailedException` | 400 | Condition expression evaluates to false |
+| `ExpiredTokenException` | 400 | Session credentials have expired |
 | `IdempotentParameterMismatchException` | 400 | TransactWriteItems with same client token but different params |
 | `IncompleteSignatureException` | 400 | SigV4 Authorization header is malformed |
+| `InternalFailure` | 500 | Internal failure, sent with no message |
 | `InternalServerError` | 500 | Unhandled server error |
+| `InvalidQueryStringException` | 400 | Query string with `X-Amz-Algorithm` has a `%` not followed by two hex digits |
 | `InvalidSignatureException` | 400 | SigV4 signature or credential scope does not match the request |
 | `ItemCollectionSizeLimitExceededException` | 400 | Item collection exceeds 10 GB (tables with LSIs) |
 | `MalformedHttpRequestException` | 400 | Request body cannot be decompressed or parsed |
@@ -134,7 +137,7 @@ Error responses must be byte-for-byte compatible with DynamoDB:
 | `TransactionConflictException` | 400 | Concurrent transaction conflict on same item |
 | `TransactionInProgressException` | 400 | Transaction with same client token already in progress |
 | `UnknownOperationException` | 400 | Unrecognized operation in X-Amz-Target |
-| `UnrecognizedClientException` | 400 | Invalid access key or security token |
+| `UnrecognizedClientException` | 400 | Invalid access key or security token, or an `X-Amz-Date` more than 15 minutes from the server clock. DynamoDB answers the date with `InvalidSignatureException` (#805) |
 | `ValidationException` | 400 | Input validation failure (bad table name, missing required field, etc.) |
 
 ## 3. Functional Requirements: Operations
