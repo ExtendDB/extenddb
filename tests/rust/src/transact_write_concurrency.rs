@@ -35,10 +35,10 @@
 //! (us-east-1, 2026-12-19) for the race of each test below: the conditional
 //! Puts and Updates split the same way (6 rounds each). Of the 8 Puts whose
 //! condition passes, one to five a round succeed (16 rounds), and of the 4
-//! unconditional Updates, one or two (6 rounds). Every other racer cancels
-//! with the same `TransactionConflict` reason. The stored item is the item of
-//! a Put that succeeded, or holds the attributes of exactly the Updates that
-//! succeeded.
+//! unconditional Updates, one to three (one or two in 6 rounds, three in 1 of
+//! 40 rounds of a later run). Every other racer cancels with the same
+//! `TransactionConflict` reason. The stored item is the item of a Put that
+//! succeeded, or holds the attributes of exactly the Updates that succeeded.
 //!
 //! ExtendDB makes an overlapping racer wait for the transaction in flight, so
 //! its losers usually take the post-commit CCF shape, and racers whose
@@ -47,10 +47,13 @@
 //! 20 times, 50 ms apart, and a racer tries to plant its PREPARE marker at
 //! most five times. A racer that reaches a bound cancels with the service's
 //! `TransactionConflict` reason, so the assertions below accept that
-//! cancellation from any racer. The measurements above are the service's
-//! answers to these races. The tests skip on real DynamoDB because each
-//! one creates tables. A transactional Delete of a nonexistent item is a
-//! measured no-op success on the real service.
+//! cancellation from any racer. Each create race still requires at least one
+//! `ConditionalCheckFailed` loser over its rounds, because only such a loser
+//! carries the winner's item. The tests skip on real DynamoDB. They turn
+//! client retries off, so an HTTP 500 fails them, and the service's error
+//! handling guide says to expect `InternalServerError` (HTTP 500) while
+//! working with items and to retry the request. A transactional Delete of a
+//! nonexistent item is a measured no-op success on the real service.
 
 use std::sync::Arc;
 
@@ -181,9 +184,9 @@ async fn make_lsi_table(c: &Client, name: &str) {
 }
 
 /// A loser's typed cancellation, asserted: single-op TransactionCanceled with
-/// a `ConditionalCheckFailed` reason carrying the ALL_OLD item. Returns that
-/// item so callers can prove the condition was re-evaluated against the
-/// committed winner rather than assumed failed.
+/// a `ConditionalCheckFailed` reason carrying the service's message and the
+/// ALL_OLD item. Returns that item so callers can prove the condition was
+/// re-evaluated against the committed winner rather than assumed failed.
 fn assert_ccf_cancellation(
     err: SdkError<TransactWriteItemsError>,
 ) -> HashMap<String, AttributeValue> {
@@ -199,6 +202,11 @@ fn assert_ccf_cancellation(
         Some("ConditionalCheckFailed"),
         "loser's reason must be ConditionalCheckFailed: {msg}"
     );
+    assert_eq!(
+        reasons[0].message(),
+        Some("The conditional request failed"),
+        "loser's reason must carry the service's message: {msg}"
+    );
     reasons[0]
         .item()
         .cloned()
@@ -207,14 +215,15 @@ fn assert_ccf_cancellation(
 
 /// Whether a racer's error is the cancellation the service answers a racer
 /// that overlaps another transaction in flight on the item: single-op
-/// TransactionCanceled with one `TransactionConflict` reason and no item
-/// (module docs).
+/// TransactionCanceled with one `TransactionConflict` reason, the message
+/// "Transaction is ongoing for the item" and no item (module docs).
 fn is_conflict_cancellation(err: &SdkError<TransactWriteItemsError>) -> bool {
     match err.as_service_error() {
         Some(TransactWriteItemsError::TransactionCanceledException(tce)) => {
             let reasons = tce.cancellation_reasons();
             reasons.len() == 1
                 && reasons[0].code() == Some("TransactionConflict")
+                && reasons[0].message() == Some("Transaction is ongoing for the item")
                 && reasons[0].item().is_none()
         }
         _ => false,
