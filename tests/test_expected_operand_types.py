@@ -160,16 +160,6 @@ MISSING = [
     ("delete-eq-value-bob", "delete", {"a": _c("EQ", value=_n("bob"))}, NOT_A_NUMBER.format("bob")),
 ]
 
-# ExtendDB sends the ConditionalOperator text without the prefix (#1881). The
-# mark expects an AssertionError, so it covers the prefix alone: an answer
-# that does not end with the text of the other fault fails through
-# `pytest.fail` in the test.
-CONDOP_TEXT = pytest.mark.xfail(
-    not _is_real_dynamodb(),
-    reason="ExtendDB answers the ConditionalOperator text without `1 validation error detected: ` (#1881)",
-    raises=AssertionError,
-    strict=True,
-)
 CONDOP = "1 validation error detected: ConditionalOperator can only be used when Filter or Expected has two or more elements"
 EAV = "1 validation error detected: ExpressionAttributeValues can only be specified when using expressions"
 EAN = "1 validation error detected: ExpressionAttributeNames can only be specified when using expressions"
@@ -180,9 +170,9 @@ BIG = _s("x" * (2 * 1024 * 1024 + 1))
 # a table name that no table carries: the other fault comes first.
 # (id, write, members, message, marks)
 NUMBER_BESIDE = [
-    ("put-conditional-operator", "put", {"ConditionalOperator": "AND"}, CONDOP, CONDOP_TEXT),
-    ("update-conditional-operator", "update", {"ConditionalOperator": "AND"}, CONDOP, CONDOP_TEXT),
-    ("delete-conditional-operator", "delete", {"ConditionalOperator": "AND"}, CONDOP, CONDOP_TEXT),
+    ("put-conditional-operator", "put", {"ConditionalOperator": "AND"}, CONDOP, ()),
+    ("update-conditional-operator", "update", {"ConditionalOperator": "AND"}, CONDOP, ()),
+    ("delete-conditional-operator", "delete", {"ConditionalOperator": "AND"}, CONDOP, ()),
     ("put-values-without-expression", "put", {"ExpressionAttributeValues": {":v": _s("x")}}, EAV, ()),
     ("update-names-without-expression", "update", {"ExpressionAttributeNames": {"#n": "x"}}, EAN, ()),
     ("delete-values-without-expression", "delete", {"ExpressionAttributeValues": {":v": _s("x")}}, EAV, ()),
