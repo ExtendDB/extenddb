@@ -29,7 +29,19 @@ pub async fn handle_update_table(
     ctx: &OperationContext,
 ) -> Result<Value, DynamoDbError> {
     // Per-member enum validation precedes everything else, including the table
-    // lookup, matching the measured service ordering.
+    // lookup, matching the measured service ordering. A member of the wrong
+    // JSON type answers first, then the table name, as on CreateTable
+    // (measured 2026-12-02). Then a TableClass outside its set, ahead of the
+    // rest of the request: the BillingMode fault, a missing StreamEnabled,
+    // and a KeyType or AttributeType outside its set, which the typed read
+    // refuses (measured 2026-11-18, 2026-11-25 and 2026-12-18).
+    let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
+    if let Some(fault) = crate::nested_enums::table_class_fault(&body)
+        && let Some(name) = body.get("TableName").and_then(Value::as_str)
+    {
+        extenddb_core::validation::validate_table_name(name, &ctx.limits)?;
+        return Err(fault);
+    }
     crate::validate_enum_fields(
         &body,
         &[
@@ -47,7 +59,6 @@ pub async fn handle_update_table(
     )?;
 
     crate::require_stream_enabled_member(&body)?;
-    let enum_faults = crate::nested_enums::EnumFaults::update_table(&mut body)?;
     let mut input: UpdateTableInput =
         serde_json::from_value(body).map_err(crate::deserialize_error)?;
     enum_faults.check()?;

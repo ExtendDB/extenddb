@@ -271,6 +271,20 @@ fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError>
         })
 }
 
+/// The boolean the service reads `text` as (see [`BOOLEAN_TEXTS`]), or
+/// its refusal of a string it does not read as one.
+pub(crate) fn boolean_text(text: &str) -> Result<bool, DynamoDbError> {
+    let at = BOOLEAN_TEXTS
+        .iter()
+        .position(|word| word.eq_ignore_ascii_case(text))
+        .ok_or_else(|| {
+            DynamoDbError::SerializationException(
+                "Unexpected token received from parser".to_owned(),
+            )
+        })?;
+    Ok(at < 5)
+}
+
 /// The strings the service reads as a boolean, in any ASCII case: the first
 /// five as true, the others as false. It refuses every other string with
 /// `SerializationException`. Measured 2026-11-10 for each of them in
@@ -280,12 +294,10 @@ fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError>
 /// refused `"on"`.
 const BOOLEAN_TEXTS: [&str; 10] = ["true", "t", "yes", "y", "1", "false", "f", "no", "n", "0"];
 
-/// Whether the service reads the string `text` as a boolean, one of
-/// [`BOOLEAN_TEXTS`] in any ASCII case.
+/// Whether the service reads the string `text` as a boolean (see
+/// [`boolean_text`]).
 pub(crate) fn reads_as_boolean(text: &str) -> bool {
-    BOOLEAN_TEXTS
-        .iter()
-        .any(|word| word.eq_ignore_ascii_case(text))
+    boolean_text(text).is_ok()
 }
 
 /// The deserializer's `SerializationException` for `body` as a `T`, unless it
