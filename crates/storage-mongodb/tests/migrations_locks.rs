@@ -20,8 +20,10 @@ use extenddb_storage_mongodb::migrations::{
 use migrations_support::proxy::PausingProxy;
 use migrations_support::{Deployment, fixture, server};
 
-/// A lease of 10 s renewed every 1 s, acted on for 9 s after a renewal, and
-/// registrations of 6 s that a server gives up on 4 s after its last renewal.
+/// A lease of 10 s renewed every 1 s, acted on for 9 s after a renewal and
+/// renewed for 60 s without progress, and registrations of 6 s that a server
+/// gives up on 4 s after its last renewal.
+///
 /// A renewal goes out 1 s after the previous answer, so two answers in a row
 /// (the claim and the first renewal, or two renewals) have 8 s before the
 /// holder stops. On a host with a load average of 13 to 26, MongoDB took up
@@ -29,12 +31,13 @@ use migrations_support::{Deployment, fixture, server};
 /// for write concern majority. A claim that created the `settings`
 /// collection took up to 4.3 s, in a run with three busy loops on the test
 /// process's CPU. A lease of 4 s acted on for 2.4 s gave the two answers
-/// 1.4 s and failed there (#2615).
+/// 1.4 s and failed there (#2615). The holder of the three-lease test makes
+/// no progress for 30 s, so the idle limit is longer than that.
 const SHORT: Timing = Timing {
     lease: Duration::from_secs(10),
     renew_every: Duration::from_secs(1),
     margin: Duration::from_secs(1),
-    idle_limit: Duration::from_secs(30),
+    idle_limit: Duration::from_secs(60),
     registration: Duration::from_secs(6),
     registration_deadline: Duration::from_secs(4),
     registration_renew_every: Duration::from_secs(1),
@@ -148,17 +151,21 @@ async fn a_holder_whose_lock_another_process_took_stops_at_its_next_renewal() {
         .await
         .expect("take the lock");
     // The next renewal finds the change and stops the holder. Its answer can
-    // take seconds on a loaded host, so wait for the holder to stop. With no
-    // answer the deadline stops it, with another reason. This wait does not
-    // check that the next renewal stops the holder. A stop at a later renewal
-    // passes too. A wait short enough to fail the test on a later renewal
-    // also fails it when one answer takes 1.3 s.
-    let error = loop {
-        match holder.check() {
-            Ok(()) => tokio::time::sleep(Duration::from_millis(100)).await,
-            Err(error) => break error,
+    // take seconds on a loaded host, so wait up to one lease for the holder
+    // to stop. With no answer the deadline stops it, with another reason.
+    // This wait does not check that the next renewal stops the holder. A stop
+    // at a later renewal in the lease passes too. A wait short enough to fail
+    // the test on a later renewal also fails it when one answer takes 1.3 s.
+    let error = tokio::time::timeout(SHORT.lease, async {
+        loop {
+            match holder.check() {
+                Ok(()) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(error) => break error,
+            }
         }
-    };
+    })
+    .await
+    .expect("stopped within a lease");
     assert!(
         error.to_string().contains("no longer names this process"),
         "{error}"
