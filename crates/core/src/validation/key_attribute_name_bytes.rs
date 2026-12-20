@@ -221,9 +221,9 @@ pub(super) struct RequestAtTurn {
     pub(super) turn: IndexTurn,
     /// The position of that index among the indexes of its kind.
     pub(super) index: usize,
-    /// The key attribute names of a local secondary index as sent, which
+    /// The key schema of a local secondary index as sent, which
     /// [`lsi_keys_at_turn`] may replace in `input`.
-    keys: Vec<String>,
+    keys: Vec<KeySchemaElement>,
 }
 
 /// Where the first name over the bound is when the table's own names are
@@ -370,11 +370,7 @@ pub(super) fn request_at_index_turn(input: &CreateTableInput) -> Option<RequestA
         IndexTurn::Local => {
             let lsis = input.local_secondary_indexes.as_deref().unwrap_or_default();
             let index = &lsis[k];
-            keys = index
-                .key_schema
-                .iter()
-                .map(|key| key.attribute_name.clone())
-                .collect();
+            keys.clone_from(&index.key_schema);
             let key_schema = lsi_keys_at_turn(&input.key_schema, &index.key_schema);
             let mut cut = lsis[..k].to_vec();
             cut.push(LsiInput {
@@ -483,10 +479,7 @@ pub(super) fn refuse_at_turn(
     at: &RequestAtTurn,
     input: &CreateTableInput,
 ) -> Result<(), DynamoDbError> {
-    validate_keys_defined(
-        at.keys.iter().map(String::as_str),
-        &input.attribute_definitions,
-    )?;
+    validate_keys_defined(&at.keys, &input.attribute_definitions)?;
     refusal()
 }
 

@@ -69,7 +69,7 @@ pub(crate) struct Fake {
     summaries: Mutex<Vec<BackupSummary>>,
     restore_error: Mutex<Option<StorageError>>,
     /// Returned (once) by `restore_source` instead of the stored source.
-    source_error: Mutex<Option<StorageError>>,
+    pub(crate) source_error: Mutex<Option<StorageError>>,
     restores: Mutex<Vec<RestoreRequest>>,
     /// The permits the legacy restore and create were handed, held as the
     /// backend would hold them for the job's life.
@@ -1067,7 +1067,7 @@ fn unused<T: Send + 'static>() -> BoxedFuture<'static, Result<T, StorageError>> 
 }
 
 /// The runtime the tests run with: four slots, no configured store.
-fn runtime() -> BackupRuntime {
+pub(crate) fn runtime() -> BackupRuntime {
     BackupRuntime::new(4)
 }
 
@@ -1878,6 +1878,35 @@ fn runtime_on(mem: &Arc<MemStore>, identity: StoreIdentity) -> BackupRuntime {
         None,
         Ok(identity),
     ))
+}
+
+/// A `RestoreTableFromBackup` whose backup row is AVAILABLE on the configured
+/// store, and whose store refuses every read under the backup's prefix: the
+/// request's read of the manifest's sidecar fails. The catalog, the runtime
+/// and the request body.
+pub(crate) fn restore_from_an_unreadable_store() -> (Arc<Fake>, BackupRuntime, Value) {
+    let mem = Arc::new(MemStore::default());
+    let fake = Arc::new(Fake::default());
+    let runtime = runtime_on(&mem, store());
+    let arn = arn(ACCOUNT);
+    seed_rows(&fake, &[row(&arn, BackupStatus::Available)]);
+    *mem.fail_gets_under.lock().unwrap() = Some(prefix_of(&arn));
+    (fake, runtime, restore_body(json!({})))
+}
+
+/// A `DeleteBackup` of a backup whose row is AVAILABLE on the configured
+/// store, run against a catalog whose id cannot be read, so the deletion
+/// fence fails before the DELETING write: the client's error.
+pub(crate) async fn delete_backup_with_an_unreadable_catalog() -> DynamoDbError {
+    let mem = Arc::new(MemStore::default());
+    let fake = Arc::new(Fake::default());
+    let runtime = runtime_on(&mem, store());
+    let arn = arn(ACCOUNT);
+    seed_rows(&fake, &[row(&arn, BackupStatus::Available)]);
+    *fake.catalog_id_error.lock().unwrap() = true;
+    delete_backup(&*fake, &runtime, ACCOUNT, REGION, &own(&arn))
+        .await
+        .unwrap_err()
 }
 
 /// A runtime whose configured store (`store()`'s kind and root) failed its
@@ -6436,6 +6465,56 @@ async fn a_table_create_table_accepted_restores() {
             "{recorded:?}"
         );
     }
+}
+
+/// An on-demand table with key pk and a GSI on gpk, with the given recorded
+/// definitions and GSI key schema.
+fn source_with_gsi_keys(
+    attribute_definitions: Vec<AttributeDefinition>,
+    gsi_keys: Vec<KeySchemaElement>,
+) -> BackupRestoreSource {
+    let mut src = source(Some(definition("PAY_PER_REQUEST")));
+    src.key_schema = vec![key("pk", KeyType::Hash)];
+    src.attribute_definitions = attribute_definitions;
+    let def = src.definition.as_mut().unwrap();
+    def.local_secondary_indexes = Vec::new();
+    def.global_secondary_indexes[0].key_schema = gsi_keys;
+    src
+}
+
+/// Earlier releases accepted a name defined twice in `AttributeDefinitions` at
+/// `CreateTable` and stored both definitions. A backup of such a table restores
+/// on both paths and keeps the recorded definitions.
+#[tokio::test]
+async fn a_backup_that_records_a_name_defined_twice_restores() {
+    let numeric = AttributeDefinition {
+        attribute_name: "gpk".to_owned(),
+        attribute_type: ScalarAttributeType::N,
+    };
+    let defs = vec![attr("pk"), numeric, attr("gpk")];
+    let src = source_with_gsi_keys(defs.clone(), vec![key("gpk", KeyType::Hash)]);
+    let input = restored_input(src, json!({})).await.unwrap();
+    assert_eq!(input.attribute_definitions, defs);
+}
+
+/// Earlier releases accepted a GSI key schema with more keys than there are
+/// definitions when the keys repeat a name. A backup of such a table restores
+/// on both paths and keeps the recorded definitions and keys.
+#[tokio::test]
+async fn a_backup_that_records_more_index_keys_than_definitions_restores() {
+    let defs = vec![attr("pk"), attr("gpk")];
+    let gsi_keys = vec![
+        key("gpk", KeyType::Hash),
+        key("gpk", KeyType::Hash),
+        key("gpk", KeyType::Range),
+    ];
+    let src = source_with_gsi_keys(defs.clone(), gsi_keys.clone());
+    let input = restored_input(src, json!({})).await.unwrap();
+    assert_eq!(input.attribute_definitions, defs);
+    assert_eq!(
+        input.global_secondary_indexes.unwrap()[0].key_schema,
+        gsi_keys
+    );
 }
 
 #[tokio::test]
@@ -13589,48 +13668,11 @@ async fn a_second_create_over_the_job_bound_is_limit_exceeded() {
 #[derive(Clone, Default)]
 struct LogLines(Arc<Mutex<Vec<(tracing::Level, String)>>>);
 
-/// The process's global `tracing` subscriber while these tests run:
-/// interested in every callsite and enabled for none. `tracing` caches each
-/// callsite's interest the first time any thread reaches it; while exactly
-/// one scoped subscriber is registered in the process, that cache is
-/// computed from the default of the thread that got there first. A test
-/// without a subscriber running beside a `LogLines` test on another thread
-/// would so cache the job's log callsites as "never", and the `LogLines`
-/// test would then see no line from them (tokio-rs/tracing#2743). With this
-/// global default the cache reads "sometimes" instead, and each event asks
-/// the thread's own default, the `LogLines` where one is set.
-struct InterestedInEveryCallsite;
-
-impl tracing::Subscriber for InterestedInEveryCallsite {
-    fn register_callsite(
-        &self,
-        _: &'static tracing::Metadata<'static>,
-    ) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::sometimes()
-    }
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        false
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, _: &tracing::Event<'_>) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 impl LogLines {
     /// A fresh `LogLines` set as this thread's `tracing` default until the
     /// guard drops, with the process's global default installed once.
     fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        static GLOBAL: std::sync::Once = std::sync::Once::new();
-        GLOBAL.call_once(|| {
-            // Another global may already be set by a test outside this
-            // module; then its interest rule applies and this one is moot.
-            let _ = tracing::subscriber::set_global_default(InterestedInEveryCallsite);
-        });
+        crate::test_tracing::interest_in_every_callsite();
         let lines = Self::default();
         let guard = tracing::subscriber::set_default(lines.clone());
         (lines, guard)
@@ -13663,9 +13705,9 @@ struct MessageVisitor<'a>(&'a mut String);
 
 /// A callsite met first by a thread without a scoped subscriber is still
 /// seen by a `LogLines` on another thread (the global default's interest
-/// rule; the doc of `InterestedInEveryCallsite`). Without that default the
-/// callsite's interest is cached as "never" whenever this is the only
-/// `LogLines` alive in the process, and nothing is captured.
+/// rule; the doc of `test_tracing::InterestedInEveryCallsite`). Without that
+/// default the callsite's interest is cached as "never" whenever this is the
+/// only `LogLines` alive in the process, and nothing is captured.
 #[test]
 fn a_callsite_first_met_on_another_thread_still_reaches_the_lines() {
     fn shared_callsite(n: u32) {

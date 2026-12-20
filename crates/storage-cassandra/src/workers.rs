@@ -3,7 +3,6 @@
 
 //! Cassandra-specific background workers.
 
-use crate::cassandra_util::PolicySession as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -632,17 +631,12 @@ async fn gsi_apply_index(
         )?;
     }
 
-    // Only execute if there's something to do.
-    let built = batch
-        .build()
-        .map_err(|e| extenddb_storage::error::StorageError::Internal(e.to_string()))?;
-    if !built.request.queries.is_empty() {
-        engine.session.run_batch(built).await.map_err(|e| {
-            extenddb_storage::error::StorageError::Internal(format!("gsi_apply: {e}"))
-        })?;
-    }
-
-    Ok(())
+    // The old row and the new one are on two partitions when the key moved,
+    // so a large item's pair runs as two batches at the entry's stamp
+    // (`data::write_batches`); the entry stays queued until both have landed.
+    engine
+        .run_statements_split(account_keyspace, batch, context.index_stamp, "gsi_apply")
+        .await
 }
 
 /// Background worker that detects and recovers stale GSI backfills.

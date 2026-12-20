@@ -564,3 +564,76 @@ fn a_token_without_a_stream_arn_gets_the_answer_the_authorization_layer_gives() 
         );
     }
 }
+
+// The shard lookup delegates a shard id within the length bound to
+// `storage_to_dynamo`, so a backend-classified error reaches the client as that
+// mapping gives it (`service_error_log_tests`).
+#[test]
+fn a_service_error_reaches_the_client_as_classified_through_the_shard_lookup() {
+    for (error, body) in crate::service_error_log_tests::rows() {
+        let got = super::shard_lookup_error(
+            65,
+            extenddb_storage::error::StorageError::Service(error.clone()),
+        );
+        assert_eq!(
+            crate::service_error_log_tests::client_body(&got),
+            body,
+            "{error:?}"
+        );
+    }
+}
+
+/// `ListStreams` lists every failed member constraint in one message, `limit`
+/// first (measured 2026-11-21 for `Limit` 0 beside a start ARN under 37
+/// characters), and refuses a start ARN over 1024 characters with the maximum
+/// sentence, `limit` first beside `Limit` 0 (measured 2026-12-12 in us-east-1,
+/// with the members sent in either order).
+#[test]
+fn list_streams_member_clauses_join_in_one_message() {
+    const LIMIT: &str = "Value at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1";
+    const MIN: &str = "Value at 'exclusiveStartStreamArn' failed to satisfy constraint: Member must have length greater than or equal to 37";
+    const MAX: &str = "Value at 'exclusiveStartStreamArn' failed to satisfy constraint: Member must have length less than or equal to 1024";
+    let clauses =
+        |limit: Option<i64>, start: Option<String>| super::member_clauses(limit, start.as_deref());
+    let x = |n: usize| Some("x".repeat(n));
+    assert!(clauses(None, None).is_empty());
+    assert!(clauses(Some(1), x(37)).is_empty());
+    assert!(clauses(Some(100), x(1024)).is_empty());
+    assert_eq!(clauses(Some(0), None), [LIMIT]);
+    assert_eq!(clauses(None, x(36)), [MIN]);
+    assert_eq!(clauses(None, Some(String::new())), [MIN]);
+    assert_eq!(clauses(Some(0), x(3)), [LIMIT, MIN]);
+    assert_eq!(clauses(Some(-5), x(3)), [LIMIT, MIN]);
+    assert_eq!(clauses(None, x(1025)), [MAX]);
+    assert_eq!(clauses(Some(2), x(5000)), [MAX]);
+    assert_eq!(clauses(Some(0), x(1025)), [LIMIT, MAX]);
+    // Characters are counted, not bytes.
+    assert!(clauses(None, Some("\u{e9}".repeat(1024))).is_empty());
+    assert_eq!(clauses(None, Some("\u{e9}".repeat(1025))), [MAX]);
+    // A character above U+FFFF counts as one character. The rows below are
+    // the values sent to DynamoDB Streams in us-east-1 on 2026-12-12 and
+    // 2026-12-13, each twice, (18 U+1F600 beside `Limit` 0 on 2026-12-16)
+    // with the service's answers: 18 and 19 U+1F600 and `x` then 18 U+1F600
+    // get the minimum sentence, and 512 and 513 U+1F600 and 1023 `x` then
+    // U+1F600 pass the length check and get `Invalid StreamArn` later.
+    let emoji = |n: usize| "\u{1F600}".repeat(n);
+    let x_emoji = |x: usize, n: usize| Some(format!("{}{}", "x".repeat(x), emoji(n)));
+    assert_eq!(clauses(None, x_emoji(1, 18)), [MIN]);
+    assert_eq!(clauses(None, x_emoji(0, 18)), [MIN]);
+    assert_eq!(clauses(None, x_emoji(0, 19)), [MIN]);
+    assert!(clauses(None, x_emoji(0, 512)).is_empty());
+    assert!(clauses(None, x_emoji(1023, 1)).is_empty());
+    assert!(clauses(None, x_emoji(0, 513)).is_empty());
+    assert_eq!(clauses(Some(0), x_emoji(0, 18)), [LIMIT, MIN]);
+    assert_eq!(clauses(Some(0), x_emoji(1, 18)), [LIMIT, MIN]);
+    assert_eq!(clauses(Some(0), x_emoji(0, 19)), [LIMIT, MIN]);
+    assert_eq!(clauses(Some(0), x_emoji(1023, 1)), [LIMIT]);
+    assert_eq!(clauses(Some(0), x_emoji(0, 513)), [LIMIT]);
+    // The bounds themselves in characters: 1024 passes, 1025 does not.
+    assert!(clauses(None, x_emoji(0, 1024)).is_empty());
+    assert_eq!(clauses(None, x_emoji(0, 1025)), [MAX]);
+    assert_eq!(
+        extenddb_core::error::validation_errors_detected(&clauses(Some(0), x(3))),
+        format!("2 validation errors detected: {LIMIT}; {MIN}")
+    );
+}
