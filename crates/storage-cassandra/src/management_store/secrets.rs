@@ -367,8 +367,11 @@ impl CassandraCatalogStore {
     /// a page of a thousand items completes inside the request bound of the
     /// migration backend's store, which the offline commands go through. A
     /// per-item read belongs inside `run`, so that it takes the same rounds
-    /// as the write it belongs to.
-    async fn each_at_all<T, F, Fut>(items: impl IntoIterator<Item = T>, run: F) -> OpResult<()>
+    /// as the write it belongs to. `run` sets the consistency level.
+    pub(super) async fn each_at_all<T, F, Fut>(
+        items: impl IntoIterator<Item = T>,
+        run: F,
+    ) -> OpResult<()>
     where
         F: Fn(T) -> Fut,
         Fut: Future<Output = OpResult<()>>,

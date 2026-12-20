@@ -22,8 +22,10 @@
 //!   principals and no policies under the old names;
 //! - records failed logins under a user's sign-in name (`account_id/name`),
 //!   and reads that the user's delete, a create of that name and the
-//!   account's delete each clear them, and that the account's delete leaves
-//!   the failures of another account whose id starts with the same digits.
+//!   account's delete each clear them, that the user's delete also clears
+//!   them from the count of their source address, and that the account's
+//!   delete leaves the failures of another account whose id starts with the
+//!   same digits.
 //!
 //! The store methods do not check that a principal exists before a put
 //! (the management API does), which is what lets the check store rows under
@@ -33,28 +35,41 @@ use serde_json::{Value, json};
 
 use crate::management_store::{ManagementStore, OpError, RateLimitStore};
 
-/// The source address the check records its failed logins from.
-const SOURCE_IP: &str = "192.0.2.10";
-
 /// The lookback, in seconds, the check counts failed logins over: the login
 /// rate limiter's window.
 const WINDOW_SECONDS: i64 = 15 * 60;
 
-async fn record_failures(attempts: &dyn RateLimitStore, principal: &str, count: usize) {
+async fn record_failures(
+    attempts: &dyn RateLimitStore,
+    principal: &str,
+    source: &str,
+    count: usize,
+) {
     for _ in 0..count {
-        attempts
-            .record_failed_login(principal, Some(SOURCE_IP))
-            .await;
+        attempts.record_failed_login(principal, Some(source)).await;
     }
 }
 
-/// The failed logins counted under `principal`. Messages name a fixed label
-/// rather than the sign-in name, which carries an account id.
-async fn failures(attempts: &dyn RateLimitStore, principal: &str, label: &str) -> i64 {
+/// The failed logins counted under `principal` from `source`. Messages name
+/// a fixed label rather than the sign-in name, which carries an account id.
+async fn failures(
+    attempts: &dyn RateLimitStore,
+    principal: &str,
+    source: &str,
+    label: &str,
+) -> i64 {
     attempts
-        .count_principal_failures(principal, SOURCE_IP, WINDOW_SECONDS)
+        .count_principal_failures(principal, source, WINDOW_SECONDS)
         .await
         .unwrap_or_else(|e| panic!("count the failed logins of {label}: {e:?}"))
+}
+
+/// The failed logins counted from `source`, under every principal.
+async fn source_failures(attempts: &dyn RateLimitStore, source: &str) -> i64 {
+    attempts
+        .count_ip_failures(source, WINDOW_SECONDS)
+        .await
+        .unwrap_or_else(|e| panic!("count the failed logins from the source: {e:?}"))
 }
 
 /// A policy that allows `action` on every resource.
@@ -201,6 +216,13 @@ async fn assert_empty(
 pub async fn run<S: ManagementStore + RateLimitStore>(store: &S, account_id: &str) {
     let attempts: &dyn RateLimitStore = store;
     let store: &dyn ManagementStore = store;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    // The source address of every failed login the check records, made up
+    // for the run, so failures that another test or an earlier run recorded
+    // in the same catalog stay out of the count of the source.
+    let source = format!("leftovers-source-{unique}");
     store
         .create_account(account_id, &format!("leftovers-{account_id}"))
         .await
@@ -276,23 +298,32 @@ pub async fn run<S: ManagementStore + RateLimitStore>(store: &S, account_id: &st
     // while no user had it.
     let sign_in = format!("{account_id}/attempted-user");
     create(store, account_id, "user", "attempted-user").await;
-    // Checked as present, not counted: Cassandra keys an attempt by its
-    // millisecond, so attempts recorded in the same millisecond are one row.
-    record_failures(attempts, &sign_in, 3).await;
-    assert!(
-        failures(attempts, &sign_in, "the user").await > 0,
+    record_failures(attempts, &sign_in, &source, 3).await;
+    assert_eq!(
+        failures(attempts, &sign_in, &source, "the user").await,
+        3,
         "recorded failures"
+    );
+    assert_eq!(
+        source_failures(attempts, &source).await,
+        3,
+        "recorded failures from the source"
     );
     delete(store, account_id, "user", "attempted-user").await;
     assert_eq!(
-        failures(attempts, &sign_in, "the user").await,
+        failures(attempts, &sign_in, &source, "the user").await,
         0,
         "failures after the user's delete"
     );
-    record_failures(attempts, &sign_in, 2).await;
+    assert_eq!(
+        source_failures(attempts, &source).await,
+        0,
+        "failures from the source after the user's delete"
+    );
+    record_failures(attempts, &sign_in, &source, 2).await;
     create(store, account_id, "user", "attempted-user").await;
     assert_eq!(
-        failures(attempts, &sign_in, "the user").await,
+        failures(attempts, &sign_in, &source, "the user").await,
         0,
         "failures after a create of the name"
     );
@@ -303,14 +334,9 @@ pub async fn run<S: ManagementStore + RateLimitStore>(store: &S, account_id: &st
     // digits keeps its failures.
     let unused = format!("{account_id}/never-a-user");
     let in_account = format!("{account_id}/in-account-user");
-    let other_account = format!(
-        "{account_id}9/someone-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    );
-    record_failures(attempts, &unused, 1).await;
-    record_failures(attempts, &other_account, 1).await;
+    let other_account = format!("{account_id}9/someone-{unique}");
+    record_failures(attempts, &unused, &source, 1).await;
+    record_failures(attempts, &other_account, &source, 1).await;
 
     // An account's delete removes its principals and what they hold. Its
     // tables go first; the check creates none.
@@ -319,7 +345,7 @@ pub async fn run<S: ManagementStore + RateLimitStore>(store: &S, account_id: &st
         create(store, account_id, principal_type, &name).await;
         put(store, account_id, principal_type, &name).await;
     }
-    record_failures(attempts, &in_account, 1).await;
+    record_failures(attempts, &in_account, &source, 1).await;
     for (principal_type, name) in [
         ("user", "left-user"),
         ("user", "live-user"),
@@ -339,13 +365,13 @@ pub async fn run<S: ManagementStore + RateLimitStore>(store: &S, account_id: &st
         (&in_account, "the account's user"),
     ] {
         assert_eq!(
-            failures(attempts, principal, label).await,
+            failures(attempts, principal, &source, label).await,
             0,
             "failures of {label} after the account's delete"
         );
     }
     assert!(
-        failures(attempts, &other_account, "another account's user").await > 0,
+        failures(attempts, &other_account, &source, "another account's user").await > 0,
         "another account's failures after this account's delete"
     );
     store

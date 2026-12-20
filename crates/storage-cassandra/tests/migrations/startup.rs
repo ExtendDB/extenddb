@@ -173,7 +173,7 @@ async fn apply_on_a_catalog_that_needs_attention_exits_5_and_writes_nothing() {
     )
     .expect("json");
     let store = CassandraCatalogStore::catalog_only(session.clone(), prefix.clone());
-    store.create_user(ACCOUNT, "dev", None).await.expect("user");
+    crate::migrations_support::add_user(&store, &prefix, ACCOUNT, "dev").await;
     store
         .put_policy(ACCOUNT, "user", "dev", "colliding", &colliding)
         .await

@@ -373,6 +373,10 @@ pub fn migration(id: MigrationId) -> Migration<MongoStores> {
                 m0016_idempotency_token_ttl::SOURCE,
             )],
         },
+        MigrationId::LoginAttemptsBySource => Migration::NotApplicable(
+            "the tables it creates belong to the Cassandra backend, and the MongoDB store \
+             writes each failed login as a document of failed_logins under an _id of its own",
+        ),
     }
 }
 

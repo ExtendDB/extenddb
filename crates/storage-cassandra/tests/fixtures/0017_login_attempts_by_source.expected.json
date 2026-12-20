@@ -1,0 +1,53 @@
+{
+  "columns": {
+    "login_attempts_by_principal.attempt_id": {
+      "kind": "clustering",
+      "position": 1,
+      "clustering_order": "asc",
+      "type": "uuid"
+    },
+    "login_attempts_by_principal.attempted_at": {
+      "kind": "clustering",
+      "position": 0,
+      "clustering_order": "desc",
+      "type": "timestamp"
+    },
+    "login_attempts_by_principal.principal": {
+      "kind": "partition_key",
+      "position": 0,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "login_attempts_by_principal.source_ip": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "login_attempts_by_source.attempt_id": {
+      "kind": "clustering",
+      "position": 1,
+      "clustering_order": "asc",
+      "type": "uuid"
+    },
+    "login_attempts_by_source.attempted_at": {
+      "kind": "clustering",
+      "position": 0,
+      "clustering_order": "desc",
+      "type": "timestamp"
+    },
+    "login_attempts_by_source.principal": {
+      "kind": "regular",
+      "position": -1,
+      "clustering_order": "none",
+      "type": "text"
+    },
+    "login_attempts_by_source.source_ip": {
+      "kind": "partition_key",
+      "position": 0,
+      "clustering_order": "none",
+      "type": "text"
+    }
+  },
+  "indexes": {}
+}

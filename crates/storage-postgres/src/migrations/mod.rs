@@ -421,6 +421,11 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
             "PostgreSQL stores tokens in a table with no TTL: the token check reads a token older \
              than 10 minutes as absent and replaces it, and a worker deletes such tokens",
         ),
+        MigrationId::LoginAttemptsBySource => Migration::NotApplicable(
+            "the tables it creates belong to the Cassandra backend, and the PostgreSQL \
+             login_attempts table declares no unique key, so each failed login is a row of its \
+             own",
+        ),
     }
 }
 
@@ -453,7 +458,8 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::EscapeControlChars
         | MigrationId::PrincipalCreationSeconds
         | MigrationId::TableClassUpdates
-        | MigrationId::IdempotencyTokenTtl => RunsIn::Transaction,
+        | MigrationId::IdempotencyTokenTtl
+        | MigrationId::LoginAttemptsBySource => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
 }

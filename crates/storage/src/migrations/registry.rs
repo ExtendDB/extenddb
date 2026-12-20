@@ -135,6 +135,18 @@ migration_ids! {
     IdempotencyTokenTtl = 16, "idempotency_token_ttl",
         "keep MongoDB TransactWriteItems tokens for 10 minutes: a TTL index of 600 s in place \
          of 540 s";
+    /// Replaces the Cassandra catalog's `login_attempts` table with
+    /// `login_attempts_by_principal` and `login_attempts_by_source`, which
+    /// hold one row for each failed login: two failures in one millisecond
+    /// are two rows (#2089), and the count of a source address reads one
+    /// partition (#696). The rows of `login_attempts` are dropped, not
+    /// copied: the limiter counts the failures of the last 15 minutes only.
+    /// A later migration must not create a table named `login_attempts` on
+    /// Cassandra: `--reconverge` runs migration 1, which creates it, and then
+    /// this drop again before the later one.
+    LoginAttemptsBySource = 17, "login_attempts_by_source",
+        "replace the Cassandra login_attempts table with one row per failed login, keyed by \
+         principal and by source address; drops the recorded failures";
 }
 
 /// Highest id that has shipped in a release. Bodies at or below it are frozen:
