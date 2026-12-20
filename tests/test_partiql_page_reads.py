@@ -31,7 +31,8 @@ by where the partition sits in its storage, so the tests assert neither.
 Dual-target: EXTENDDB_TEST_ENDPOINT selects an extenddb server; unset, the
 tests run against the live service with the default credential chain. The
 assertions are identical on both. Every expected value was measured on the
-service (2026-11-03; the keys with no item 2026-11-14 and 2026-11-18).
+service (2026-11-03; the keys with no item 2026-11-14, 2026-11-18 and
+2026-12-19).
 """
 
 from __future__ import annotations
@@ -423,6 +424,12 @@ def test_sort_key_values_of_one_partition_take_a_place_each(dynamodb_client, c3t
             1,
             [([], True, 0.5), (["row-2"], False, 0.5)],
         ),
+        (
+            "or-page-filter",
+            "(sk = 'row-0' OR sk = 'row-1' OR sk = 'row-2') AND v = 1",
+            1,
+            [([], True, 1.0), (["row-2"], False, 0.5)],
+        ),
     ],
     ids=[
         "missing-first",
@@ -435,6 +442,7 @@ def test_sort_key_values_of_one_partition_take_a_place_each(dynamodb_client, c3t
         "two-missing-first",
         "limit-2",
         "filter-drops-first",
+        "missing-then-filter-drops",
     ],
 )
 def test_only_a_key_that_has_an_item_takes_a_unit_of_limit(

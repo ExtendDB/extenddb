@@ -11,13 +11,14 @@ use crate::partiql::test_context::{Fixed, block_on};
 use crate::test_context::catalog_context;
 use crate::{handle_create_table, handle_put_item};
 
-/// Two walks of a SELECT that names whole items of one partition with `Limit`,
-/// and the pages the service gives, written as [`walk`] writes them.
+/// Three walks of a SELECT that names whole items of one partition with
+/// `Limit`, and the pages the service gives, written as [`walk`] writes them.
 /// Partition or-page-missing holds row-1 to row-4, so the key row-0 has no
 /// item and takes no unit (measured 2026-11-14). Partition or-page-filter
 /// holds row-1, and row-2 with v = 1, so the item the filter drops takes a
-/// unit (measured 2026-11-18).
-const WALKS: [(&str, &str, i64, &str); 2] = [
+/// unit (measured 2026-11-18), and the key row-0 before it takes none
+/// (measured 2026-12-19).
+const WALKS: [(&str, &str, i64, &str); 3] = [
     (
         "or-page-missing",
         "(sk = 'row-0' OR sk = 'row-2')",
@@ -29,6 +30,12 @@ const WALKS: [(&str, &str, i64, &str); 2] = [
         "(sk = 'row-1' OR sk = 'row-2') AND v = 1",
         1,
         "[] 0.5 next | [row-2] 0.5",
+    ),
+    (
+        "or-page-filter",
+        "(sk = 'row-0' OR sk = 'row-1' OR sk = 'row-2') AND v = 1",
+        1,
+        "[] 1.0 next | [row-2] 0.5",
     ),
 ];
 
