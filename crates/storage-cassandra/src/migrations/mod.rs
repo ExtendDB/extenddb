@@ -365,6 +365,19 @@ pub fn migration(id: MigrationId) -> Migration<CassandraStores> {
         MigrationId::IdempotencyTokenTtl => Migration::NotApplicable(
             "Cassandra stores a token with no expiry, so there is no TTL index to change",
         ),
+        // Breaking: a binary without it reads and writes login_attempts,
+        // which it drops. Convergent: run again, the creates find their
+        // tables, and the drop finds no table, or the empty login_attempts
+        // that migration 1 creates again under --reconverge.
+        MigrationId::LoginAttemptsBySource => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations/catalog",
+                "0017_login_attempts_by_source.cql"
+            )],
+        },
     }
 }
 

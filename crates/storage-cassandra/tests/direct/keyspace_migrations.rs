@@ -45,9 +45,11 @@ struct Schema {
 
 /// Migration 1's catalog body: the tables, index and columns of the
 /// catalog migrations V001 to V005 of 0.1.14 and earlier, apart from
-/// `continuous_backups` and `metrics`, which migrations 5 and 10 drop (see [`DROPPED`]), and with
-/// `account_metrics`, which migration 10 creates in place of `metrics`. The
-/// runner's ledger and the serving registrations are in neither list.
+/// `continuous_backups`, `metrics` and `login_attempts`, which migrations 5,
+/// 10 and 17 drop (see [`DROPPED`]), and with `account_metrics`, which
+/// migration 10 creates in place of `metrics`, and the two tables migration
+/// 17 creates in place of `login_attempts`. The runner's ledger and the
+/// serving registrations are in neither list.
 const CATALOG: Schema = Schema {
     tables: &[
         "access_keys",
@@ -68,7 +70,8 @@ const CATALOG: Schema = Schema {
         "iam_users",
         "idempotency_tokens_by_account",
         "indexes",
-        "login_attempts",
+        "login_attempts_by_principal",
+        "login_attempts_by_source",
         "schema_history",
         "settings",
         "tables",
@@ -200,9 +203,9 @@ async fn tables_in(session: &Arc<CassandraSession>, keyspace: &str) -> BTreeSet<
 }
 
 /// Tables that migration 1 creates and a later migration drops, which no
-/// keyspace holds after a run: migration 5 drops `continuous_backups`, and
-/// migration 10 `metrics`.
-const DROPPED: &[&str] = &["continuous_backups", "metrics"];
+/// keyspace holds after a run: migration 5 drops `continuous_backups`,
+/// migration 10 `metrics` and migration 17 `login_attempts`.
+const DROPPED: &[&str] = &["continuous_backups", "login_attempts", "metrics"];
 
 /// One line for each table, index or added column of `schema` that `keyspace`
 /// lacks, for each table of `other` (the other store kind's schema) it

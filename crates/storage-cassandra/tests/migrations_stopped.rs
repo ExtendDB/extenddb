@@ -85,7 +85,7 @@ async fn released_catalog(session: &Arc<CassandraSession>, prefix: &str) {
     .await;
     let store = CassandraCatalogStore::catalog_only(session.clone(), prefix.to_owned());
     let tagged: serde_json::Value = serde_json::from_str(TAGGED).expect("json");
-    store.create_user(ACCOUNT, "dev", None).await.expect("user");
+    migrations_support::add_user(&store, prefix, ACCOUNT, "dev").await;
     store.create_group(ACCOUNT, "devs").await.expect("group");
     store
         .create_role(ACCOUNT, "app", &serde_json::json!({}))
@@ -127,55 +127,17 @@ async fn released_catalog(session: &Arc<CassandraSession>, prefix: &str) {
 
 /// Add `count` IAM users to [`ACCOUNT`] of the catalog of `prefix`, 32 at a
 /// time, each with the self-service policy `create_user` gives a user and
-/// one inline policy holding a `dynamodb:ResourceTag` key. The user row is a
-/// plain insert of the columns `create_user` writes: `create_user` inserts it
-/// with a lightweight transaction, and 32 of those at once on the account's
-/// partition contend with each other, so on a loaded node some of them fail.
+/// one inline policy holding a `dynamodb:ResourceTag` key, through
+/// [`migrations_support::add_user`].
 async fn add_tagged_users(store: &CassandraCatalogStore, prefix: &str, count: usize) {
     use futures::StreamExt;
     let tagged: serde_json::Value = serde_json::from_str(TAGGED).expect("json");
-    let insert = format!(
-        "INSERT INTO {prefix}_catalog.iam_users \
-         (account_id, user_name, user_arn, password_hash, created_at) \
-         VALUES (?, ?, ?, ?, toTimestamp(now()))"
-    );
     futures::stream::iter(0..count)
         .map(|i| {
             let tagged = &tagged;
-            let insert = &insert;
             async move {
                 let name = format!("u{i:05}");
-                let arn = format!("arn:aws:iam::{ACCOUNT}:user/{name}");
-                store
-                    .session()
-                    .query_with_values(
-                        insert,
-                        cdrs_tokio::query_values!(
-                            ACCOUNT,
-                            name.as_str(),
-                            arn.as_str(),
-                            None::<&str>
-                        ),
-                    )
-                    .await
-                    .unwrap_or_else(|e| panic!("user {name}: {e}"));
-                let self_service = serde_json::json!({
-                    "Version": "2012-10-17",
-                    "Statement": [{
-                        "Effect": "Allow",
-                        "Action": [
-                            "iam:CreateAccessKey",
-                            "iam:DeleteAccessKey",
-                            "iam:ListAccessKeys",
-                            "iam:ChangePassword"
-                        ],
-                        "Resource": arn
-                    }]
-                });
-                store
-                    .put_policy(ACCOUNT, "user", &name, "SelfServicePolicy", &self_service)
-                    .await
-                    .expect("self-service policy");
+                migrations_support::add_user(store, prefix, ACCOUNT, &name).await;
                 store
                     .put_policy(ACCOUNT, "user", &name, "tagged", tagged)
                     .await
@@ -1023,10 +985,7 @@ async fn an_undecodable_policy_is_named_and_the_others_are_rewritten() {
     released_catalog(&session, &prefix).await;
     let store = CassandraCatalogStore::catalog_only(session.clone(), prefix.clone());
     let tagged: serde_json::Value = serde_json::from_str(TAGGED).expect("json");
-    store
-        .create_user(ACCOUNT, "carol", None)
-        .await
-        .expect("user");
+    migrations_support::add_user(&store, &prefix, ACCOUNT, "carol").await;
     for name in ["a_broken", "b_tagged"] {
         store
             .put_policy(ACCOUNT, "user", "carol", name, &tagged)

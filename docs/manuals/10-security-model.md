@@ -324,7 +324,7 @@ The management web console (`/console/*`) implements:
 
 ## Login Rate Limiting
 
-The console login form, the management API (HTTP Basic auth) and the `/metrics` endpoint share one set of limits on failed logins. Attempts are stored in the catalog's `login_attempts` table, so every surface sees the same history.
+The console login form, the management API (HTTP Basic auth) and the `/metrics` endpoint share one set of limits on failed logins. Attempts are stored in the catalog's `login_attempts` table, so every surface sees the same history. On Cassandra they are stored in two tables: `login_attempts_by_principal`, partitioned by its `principal` column, and `login_attempts_by_source`, partitioned by the source address.
 
 - **5 failures per user and source address in 15 minutes.** After the fifth wrong password for a user from one address, further attempts for that user from that address are answered `429 Too Many Requests` until the oldest failure is 15 minutes old. Attempts for the same user from other addresses are not affected, so a third party who knows an admin's name cannot lock the admin out.
 - **20 failures per source address in 15 minutes**, counted over all users. This caps guessing from one address at 20 passwords per 15 minutes however many names it tries.
@@ -344,7 +344,7 @@ Callers that reach ExtendDB from one address share one set of limits. Five failu
 - **The server host itself.** `extenddb manage` and a `/metrics` scraper running on the server host connect from the same address. A scraper with a stale password for an admin refuses that admin on the host after 5 failures, `extenddb manage` included.
 - **A NAT gateway**, whose egress address is shared by every client behind it.
 
-To recover an address that is refused, wait until its oldest failure is 15 minutes old, or delete the address's rows from the catalog's `login_attempts` table.
+To recover an address that is refused, wait until its oldest failure is 15 minutes old, or delete the address's rows from the catalog's `login_attempts` table. On Cassandra, delete the address's partition of `login_attempts_by_source`, and the rows of `login_attempts_by_principal` that the partition lists, each by its `principal`, `attempted_at` and `attempt_id`.
 
 A password can be guessed against one user from many addresses at 5 attempts per address per 15 minutes; only the source-address limit and the strength of the password bound that. Use long passwords for admin users and restrict which networks can reach the management and console ports.
 
