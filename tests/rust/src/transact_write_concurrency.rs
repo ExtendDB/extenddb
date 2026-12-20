@@ -47,10 +47,10 @@
 //! 20 times, 50 ms apart, and a racer tries to plant its PREPARE marker at
 //! most five times. A racer that reaches a bound cancels with the service's
 //! `TransactionConflict` reason, so the assertions below accept that
-//! cancellation from any racer. These tests skip on real DynamoDB, which
-//! cancels an overlapping racer instead of making it wait. A transactional
-//! Delete of a nonexistent item is a measured no-op success on the real
-//! service.
+//! cancellation from any racer. The measurements above are the service's
+//! answers to these races. The tests skip on real DynamoDB because each
+//! one creates tables. A transactional Delete of a nonexistent item is a
+//! measured no-op success on the real service.
 
 use std::sync::Arc;
 
@@ -207,12 +207,15 @@ fn assert_ccf_cancellation(
 
 /// Whether a racer's error is the cancellation the service answers a racer
 /// that overlaps another transaction in flight on the item: single-op
-/// TransactionCanceled with one `TransactionConflict` reason (module docs).
+/// TransactionCanceled with one `TransactionConflict` reason and no item
+/// (module docs).
 fn is_conflict_cancellation(err: &SdkError<TransactWriteItemsError>) -> bool {
     match err.as_service_error() {
         Some(TransactWriteItemsError::TransactionCanceledException(tce)) => {
             let reasons = tce.cancellation_reasons();
-            reasons.len() == 1 && reasons[0].code() == Some("TransactionConflict")
+            reasons.len() == 1
+                && reasons[0].code() == Some("TransactionConflict")
+                && reasons[0].item().is_none()
         }
         _ => false,
     }
@@ -302,7 +305,7 @@ fn assert_losers_saw_winner(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_conditional_transact_puts_one_winner() {
     if is_real_dynamodb() {
-        return; // See module docs: live service may conflict-cancel instead.
+        return; // See module docs.
     }
     let c = no_retry_client();
     let table = format!("TxPutCreateRace_{}", ts());
@@ -337,7 +340,7 @@ async fn concurrent_conditional_transact_puts_one_winner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_conditional_transact_puts_index_stays_consistent() {
     if is_real_dynamodb() {
-        return; // See module docs: live service may conflict-cancel instead.
+        return; // See module docs.
     }
     let c = no_retry_client();
     let table = format!("TxPutCreateRaceLsi_{}", ts());
@@ -390,7 +393,7 @@ async fn concurrent_conditional_transact_puts_index_stays_consistent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_transact_puts_condition_passing_against_winner_overwrites() {
     if is_real_dynamodb() {
-        return; // See module docs: live service may conflict-cancel instead.
+        return; // See module docs.
     }
     let c = no_retry_client();
     let table = format!("TxPutCreateRacePass_{}", ts());
@@ -465,7 +468,7 @@ async fn concurrent_transact_puts_condition_passing_against_winner_overwrites() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_conditional_transact_updates_one_winner() {
     if is_real_dynamodb() {
-        return; // See module docs: live service may conflict-cancel instead.
+        return; // See module docs.
     }
     let c = no_retry_client();
     let table = format!("TxUpdCondCreateRace_{}", ts());
@@ -531,7 +534,7 @@ async fn concurrent_conditional_transact_updates_one_winner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_transact_updates_on_new_item_merge_attributes() {
     if is_real_dynamodb() {
-        return; // See module docs: live service may conflict-cancel instead.
+        return; // See module docs.
     }
     const UPDATERS: usize = 4;
     let c = no_retry_client();
