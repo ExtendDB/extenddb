@@ -226,7 +226,10 @@ fn a_read_of_one_disjunct_has_its_key_sizes_checked() {
         (format!("pk = '{h_over}' AND sk = '{r_over}'"), hash.clone()),
         // A key attribute in the filter comes first (measured 2026-12-20).
         (format!("pk = '{h_over}' AND sk = a"), filter.clone()),
-        (format!("pk = 'a' AND sk = '{r_over}' AND a = sk"), filter.clone()),
+        (
+            format!("pk = 'a' AND sk = '{r_over}' AND a = sk"),
+            filter.clone(),
+        ),
         (
             format!("pk = '{h_over}' AND (NOT sk = 's0' OR x = 0)"),
             filter.clone(),
@@ -301,14 +304,23 @@ fn a_fault_of_a_filter_with_a_key_refusal_comes_first() {
     let fifty_one: Vec<String> = (0..51).map(|i| format!("'v{i}'")).collect();
     let h = "z".repeat(2049);
     for (condition, want) in [
-        ("pk = 'a' AND (NOT begins_with(sk, 1) OR x = 0)".to_owned(), begins_with("N")),
-        ("pk = 1 AND (NOT begins_with(sk, 1) OR x = 0)".to_owned(), begins_with("N")),
+        (
+            "pk = 'a' AND (NOT begins_with(sk, 1) OR x = 0)".to_owned(),
+            begins_with("N"),
+        ),
+        (
+            "pk = 1 AND (NOT begins_with(sk, 1) OR x = 0)".to_owned(),
+            begins_with("N"),
+        ),
         (
             "pk = 'a' AND (NOT begins_with(sk, 1) OR x = 0) OR pk = 'a' AND sk = 's1'".to_owned(),
             begins_with("N"),
         ),
         (
-            format!("pk IN [{}] AND (NOT begins_with(sk, 1) OR x = 0)", fifty_one.join(", ")),
+            format!(
+                "pk IN [{}] AND (NOT begins_with(sk, 1) OR x = 0)",
+                fifty_one.join(", ")
+            ),
             begins_with("N"),
         ),
         (
@@ -319,16 +331,31 @@ fn a_fault_of_a_filter_with_a_key_refusal_comes_first() {
             "pk = 'a' AND (NOT begins_with(sk, 1) OR sk.q = 1)".to_owned(),
             begins_with("N"),
         ),
-        ("pk = 'a' AND (NOT sk = 's0' OR size(x, y) = 1)".to_owned(), size.clone()),
-        (format!("pk = '{h}' AND (NOT sk = 's0' OR size(x, y) = 1)"), size.clone()),
+        (
+            "pk = 'a' AND (NOT sk = 's0' OR size(x, y) = 1)".to_owned(),
+            size.clone(),
+        ),
+        (
+            format!("pk = '{h}' AND (NOT sk = 's0' OR size(x, y) = 1)"),
+            size.clone(),
+        ),
         (
             "pk = 'b' OR (pk = 'a' AND (NOT sk = 's0' OR size(x, y) = 1))".to_owned(),
             size.clone(),
         ),
         // The other key refusals of a filter.
-        ("pk = 'a' AND sk = x AND begins_with(x, 1)".to_owned(), begins_with("N")),
-        ("pk = 'a' AND sk = x AND size(x, y) = 1".to_owned(), size.clone()),
-        ("pk = 'a' AND sk.q = 1 AND begins_with(x, 1)".to_owned(), begins_with("N")),
+        (
+            "pk = 'a' AND sk = x AND begins_with(x, 1)".to_owned(),
+            begins_with("N"),
+        ),
+        (
+            "pk = 'a' AND sk = x AND size(x, y) = 1".to_owned(),
+            size.clone(),
+        ),
+        (
+            "pk = 'a' AND sk.q = 1 AND begins_with(x, 1)".to_owned(),
+            begins_with("N"),
+        ),
     ] {
         let shown: String = condition.chars().take(60).collect();
         assert_eq!(answer(S, &condition, &[]), want, "{shown}");

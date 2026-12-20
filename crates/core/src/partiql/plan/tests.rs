@@ -598,7 +598,11 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
             KEYS,
             path("sk"),
         ),
-        ("pk = 'a' AND (NOT pk = 'v' OR NOT sk = 'w')", KEYS, path("sk")),
+        (
+            "pk = 'a' AND (NOT pk = 'v' OR NOT sk = 'w')",
+            KEYS,
+            path("sk"),
+        ),
         ("pk = 'a' AND (NOT sk = 's0' OR a = sk)", KEYS, path("sk")),
         ("pk = 'a' AND (a = sk OR NOT sk = 's0')", KEYS, path("sk")),
         (
@@ -606,7 +610,11 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
             KEYS,
             path("sk"),
         ),
-        ("pk = 'a' AND (x = 1 OR (NOT sk = 's0') = true)", KEYS, path("sk")),
+        (
+            "pk = 'a' AND (x = 1 OR (NOT sk = 's0') = true)",
+            KEYS,
+            path("sk"),
+        ),
         ("pk = 'a' AND (NOT lsk = 'l1' OR x = 0)", LOCAL, path("lsk")),
         (
             "pk = 'a' AND (NOT pk = 'v' OR x = 0) AND (NOT lsk = 'w' OR x = 0)",
@@ -614,18 +622,42 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
             path("lsk"),
         ),
         ("gk = 'g' AND (NOT gs = 's1' OR x = 0)", GLOBAL, path("gs")),
-        ("gk = 'g' AND (NOT gs = 's1' OR NOT gk = 'h')", GLOBAL, path("gk")),
-        ("gk = 'g' AND (NOT gk = 'h' OR NOT gs = 's1')", GLOBAL, path("gk")),
+        (
+            "gk = 'g' AND (NOT gs = 's1' OR NOT gk = 'h')",
+            GLOBAL,
+            path("gk"),
+        ),
+        (
+            "gk = 'g' AND (NOT gk = 'h' OR NOT gs = 's1')",
+            GLOBAL,
+            path("gk"),
+        ),
         (
             "gk = 'g' AND (NOT gs = 'w' OR x = 0) AND (NOT gk = 'v' OR x = 0)",
             GLOBAL,
             path("gk"),
         ),
-        ("pk = 'a' AND (NOT gs = 's1' OR NOT pk = 'q')", PK_GLOBAL, path("pk")),
+        (
+            "pk = 'a' AND (NOT gs = 's1' OR NOT pk = 'q')",
+            PK_GLOBAL,
+            path("pk"),
+        ),
         // With a path into the key, the refusal of the path.
-        ("pk = 'a' AND (NOT sk = 's0' OR sk.q = 1)", KEYS, scalar("sk")),
-        ("pk = 'a' AND (NOT lsk = 'l1' OR lsk.q = 1)", LOCAL, scalar("lsk")),
-        ("gk = 'g' AND (NOT gs = 's1' OR gs.q = 1)", GLOBAL, scalar("gs")),
+        (
+            "pk = 'a' AND (NOT sk = 's0' OR sk.q = 1)",
+            KEYS,
+            scalar("sk"),
+        ),
+        (
+            "pk = 'a' AND (NOT lsk = 'l1' OR lsk.q = 1)",
+            LOCAL,
+            scalar("lsk"),
+        ),
+        (
+            "gk = 'g' AND (NOT gs = 's1' OR gs.q = 1)",
+            GLOBAL,
+            scalar("gs"),
+        ),
     ] {
         assert_eq!(refusal(condition, keys), want, "{condition}");
     }
