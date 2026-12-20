@@ -54,8 +54,8 @@ jobs:
       - name: The scanner and actions/attest pins must match the release workflows
         run: |
           set -euo pipefail
-          # Every scanner pin in the three files (the release gates, the SBOM
-          # steps and this file) must be the one image this selftest runs.
+          # Every scanner pin in the three files (each release workflow's build
+          # job env and this file) must be the one image this selftest runs.
           TRIVY_PINS=$(grep -ho 'aquasecurity/trivy:[0-9.]*@sha256:[0-9a-f]\{64\}' \
                          .github/workflows/release-image.yml \
                          .github/workflows/release-dev-image.yml \
