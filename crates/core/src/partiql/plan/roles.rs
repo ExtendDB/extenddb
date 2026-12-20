@@ -205,15 +205,15 @@ fn kept_whole(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
     in_filter && on_key.is_none()
 }
 
-/// Whether `split` reads a condition as a NOT, which splits no OR: a NOT, or
-/// a comparison with a boolean that negates a condition other than a key
-/// condition.
+/// Whether `split` reads a condition as a NOT, which splits no OR: under
+/// comparisons with a boolean that keep it, a NOT, or a comparison with a
+/// boolean that negates a condition other than a key condition (measured
+/// 2026-12-20: `pk = 'a' AND (x = 1 OR (NOT sk = 's0') = true)` names sk in
+/// the filter refusal).
 fn read_as_not(expr: &WhereExpr, keys: KeyNames<'_>) -> bool {
-    match expr {
+    match expr.without_kept_comparisons() {
         WhereExpr::Not(_) => true,
-        WhereExpr::ComparedWithBoolean(inner, comparison) => {
-            comparison.negates() && !is_key_condition(inner, keys)
-        }
+        WhereExpr::ComparedWithBoolean(inner, _) => !is_key_condition(inner, keys),
         _ => false,
     }
 }

@@ -606,6 +606,7 @@ fn a_key_against_a_path_or_into_a_key_is_named_in_the_filter() {
             KEYS,
             path("sk"),
         ),
+        ("pk = 'a' AND (x = 1 OR (NOT sk = 's0') = true)", KEYS, path("sk")),
         ("pk = 'a' AND (NOT lsk = 'l1' OR x = 0)", LOCAL, path("lsk")),
         (
             "pk = 'a' AND (NOT pk = 'v' OR x = 0) AND (NOT lsk = 'w' OR x = 0)",

@@ -810,6 +810,7 @@ def _pairs(n):
             "pk = 'p' AND (a = 'y' OR NOT (sk = 'r1' AND a = 'x'))",
             FILTER_KEY.format("sk"),
         ),
+        ("ixtable", "pk = 'p' AND (a = 'y' OR (NOT sk = 'r1') = true)", FILTER_KEY.format("sk")),
         (
             "ixtable",
             "pk = 'p' AND (NOT sk = 'r1' OR a = 'x') ORDER BY sk",
