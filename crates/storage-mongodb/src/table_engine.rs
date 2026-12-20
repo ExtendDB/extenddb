@@ -1283,8 +1283,12 @@ impl MongoEngine {
 
         // WarmThroughput on the table and on updated indexes: stored as sent,
         // nothing acts on it. Validated by the engine against the current values.
-        self.store_warm_throughput_updates(account_id, &input)
-            .await?;
+        self.store_warm_throughput_updates(
+            account_id,
+            &input,
+            updating_until.map(crate::backup_catalog::datetime_epoch_secs),
+        )
+        .await?;
 
         if clear_provisioned_throughput {
             let table_doc = tables_coll
