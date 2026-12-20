@@ -61,11 +61,15 @@ fn only_a_key_that_has_an_item_takes_a_unit_of_the_limit() {
             let put = json!({ "TableName": "pages", "Item": item });
             let _ = handle_put_item(put, &ctx).await.unwrap();
         }
+        let (mut got, mut want) = (Vec::new(), Vec::new());
         for (partition, condition, limit, pages) in WALKS {
             let statement =
                 format!("SELECT * FROM \"pages\" WHERE pk = '{partition}' AND {condition}");
-            assert_eq!(walk(&ctx, &statement, limit).await, pages, "{statement}");
+            let found = walk(&ctx, &statement, limit).await;
+            got.push(format!("{statement}: {found}"));
+            want.push(format!("{statement}: {pages}"));
         }
+        assert_eq!(got, want);
     });
 }
 
