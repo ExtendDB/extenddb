@@ -227,10 +227,8 @@ class TestStoredValues:
         assert _reasons(dynamodb_client, [_set_value(table, 32)]) == [("ValidationError", STORED_NESTING)]
 
     @pytest.mark.parametrize("value, stored", LIST_APPEND_ROWS)
-    def test_a_list_append_stores_31_deep_and_cancels_at_32(
-        self, dynamodb_client, table, request, value, stored
-    ):
-        key = {"pk": {"S": f"list-append-{request.node.callspec.id}"}, "sk": {"S": "s"}}
+    def test_a_list_append_stores_31_deep_and_cancels_at_32(self, dynamodb_client, table, value, stored):
+        key = {"pk": {"S": "list-append-" + uuid.uuid4().hex[:8]}, "sk": {"S": "s"}}
         update = {
             "Update": {
                 "TableName": table,
