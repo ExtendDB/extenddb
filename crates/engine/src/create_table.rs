@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use extenddb_core::error::{DynamoDbError, ErrorMessageKey, error_message};
-use extenddb_core::types::{CreateTableInput, CreateTableOutput};
+use extenddb_core::types::{CreateTableInput, CreateTableOutput, TableDescription, TableStatus};
 use extenddb_core::validation::{
     validate_create_table_constraints, validate_create_table_definition,
     validate_folded_tag_prefix, validate_key_attribute_name_lengths, validate_table_name,
@@ -124,17 +124,20 @@ pub async fn handle_create_table(
 
     // After the definition checks, as the service orders it: the table quota
     // and the provisioned-capacity maxima.
-    crate::table_limits::enforce_create_table(ctx, &input).await?;
+    crate::table_limits::enforce_create_table(ctx, &input, false).await?;
 
     let table_name = input.table_name.clone();
     // Kept for the post-condition check below, since `input` is moved into the
     // backend call.
     let requested_vector_indexes = input.vector_indexes.clone();
-    let mut table_desc = ctx
-        .storage
-        .create_table(&ctx.account_id, input)
-        .await
-        .map_err(storage_err_to_dynamo)?;
+    let mut table_desc = match ctx.storage.create_table(&ctx.account_id, input).await {
+        Ok(desc) => desc,
+        // A name taken after the limits read gets the answer of one taken before it.
+        Err(extenddb_storage::error::StorageError::TableAlreadyExists(name)) => {
+            return Err(crate::table_limits::taken_name(ctx, &name).await);
+        }
+        Err(e) => return Err(storage_err_to_dynamo(e)),
+    };
 
     // A declared-capable backend must not silently drop the indexes it was asked
     // to create. The capability gate above proves only that it *can*.
@@ -194,6 +197,7 @@ pub fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> Dynamo
             &[&name],
         )),
         StorageError::TableBeingDeleted(name) => table_being_deleted(&name),
+        StorageError::TableBeingCreated(name) => table_being_created(&name),
         // Only RestoreTableFromBackup raises this; its own mapping makes it
         // TableInUseException. Elsewhere (a plain CreateTable into a name
         // that is a CREATING restore target) the service's text is the one
@@ -328,6 +332,23 @@ pub(crate) fn table_being_deleted(name: &str) -> DynamoDbError {
         ErrorMessageKey::TableBeingDeleted,
         &[name],
     ))
+}
+
+/// The service's answer to a change of a table that `CreateTable` is still
+/// creating (`UpdateTable`, a second `CreateTable` of the name):
+/// `ResourceInUseException` with the `Table is being created` sentence.
+pub(crate) fn table_being_created(name: &str) -> DynamoDbError {
+    DynamoDbError::ResourceInUseException(error_message(
+        ErrorMessageKey::TableBeingCreated,
+        &[name],
+    ))
+}
+
+/// Whether `CreateTable` is still creating the table `desc` describes: it is
+/// `CREATING` and has no restore summary, which a restore target has. The
+/// stores make the same test on their row (`refuse_unless_active`).
+pub(crate) fn is_being_created(desc: &TableDescription) -> bool {
+    desc.table_status == TableStatus::Creating && desc.restore_summary.is_none()
 }
 
 /// Like [`storage_err_to_dynamo`], but includes the old item in
