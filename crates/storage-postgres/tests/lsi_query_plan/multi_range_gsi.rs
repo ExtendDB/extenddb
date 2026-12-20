@@ -113,7 +113,7 @@ async fn multi_range_table(s: &Scratch) -> (TableKeyInfo, String, String) {
         .expect("read the index info");
     let bare_table = format!("_ddb_{}", index.index_id);
     let sql_table = format!("\"{bare_table}\"");
-    sqlx::query(&format!("ANALYZE {sql_table}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {sql_table}")))
         .execute(&s.db)
         .await
         .expect("analyze the index table");
@@ -279,6 +279,7 @@ async fn multi_range_gsi_query_plans_as_an_index_walk_in_both_directions() {
                         Some(limit),
                         start_key,
                         Some("gsi3"),
+                        ReadOptions::default(),
                     )
                     .await
                     .expect("query a page of the GSI");

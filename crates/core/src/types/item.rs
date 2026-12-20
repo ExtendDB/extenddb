@@ -426,38 +426,28 @@ fn dynamodb_number_size(n: &str) -> usize {
     if !digits.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
         return 1;
     }
-    // Where the decimal point sits in `digits` once the exponent is applied.
+    // Where the decimal point sits in `digits` once the exponent is applied,
+    // held within the digits: a point past either end only adds zeros, which
+    // are never significant, so they are never written out.
     let point = i64::try_from(int_text.len())
         .unwrap_or(i64::MAX)
         .saturating_add(exponent);
-    let len = i64::try_from(digits.len()).unwrap_or(i64::MAX);
-    let (int_part, frac_part): (String, String) = if point <= 0 {
-        (
-            String::new(),
-            "0".repeat(usize::try_from(-point).unwrap_or(0)) + &digits,
-        )
-    } else if point >= len {
-        (
-            digits.clone() + &"0".repeat(usize::try_from(point - len).unwrap_or(0)),
-            String::new(),
-        )
-    } else {
-        let split = usize::try_from(point).unwrap_or(0);
-        (digits[..split].to_owned(), digits[split..].to_owned())
-    };
-    let int_part = int_part.trim_start_matches('0');
-    let frac_part = frac_part.trim_end_matches('0');
+    let point = usize::try_from(point.max(0)).map_or(digits.len(), |p| p.min(digits.len()));
+    // The first and last digits that are not `0` (the check above found one).
+    let first = digits.bytes().position(|b| b != b'0').unwrap_or(0);
+    let last = digits.bytes().rposition(|b| b != b'0').unwrap_or(0);
+    let span = last - first + 1;
     // Trailing zeros of the integer half fall away only when no fraction follows.
-    let int_significant = if frac_part.is_empty() {
-        int_part.trim_end_matches('0').len()
+    let int_significant = if last < point {
+        span
     } else {
-        int_part.len()
+        point.saturating_sub(first)
     };
     // Leading zeros of the fraction half fall away only when no integer precedes.
-    let frac_significant = if int_part.is_empty() {
-        frac_part.trim_start_matches('0').len()
+    let frac_significant = if first >= point {
+        span
     } else {
-        frac_part.len()
+        (last + 1).saturating_sub(point)
     };
     let size =
         1 + int_significant.div_ceil(2) + frac_significant.div_ceil(2) + usize::from(negative);
@@ -496,6 +486,14 @@ mod tests {
         ] {
             assert_eq!(dynamodb_number_size(literal), bytes, "literal {literal}");
         }
+    }
+
+    #[test]
+    fn a_large_exponent_is_sized_without_writing_its_zeros() {
+        // The service refuses both numbers, but a request's values are sized
+        // before their numbers are read.
+        assert_eq!(dynamodb_number_size("1e999999999999999"), 2);
+        assert_eq!(dynamodb_number_size("1e-999999999999999"), 2);
     }
 
     #[test]

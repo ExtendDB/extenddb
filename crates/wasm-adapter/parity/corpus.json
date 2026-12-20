@@ -1255,6 +1255,22 @@
       ]
     },
     {
+      "name": "Scan Page with Segment 0 of 3 counts k0 and k2, the keys whose CRC32 modulo 3 is 0",
+      "op": "Scan",
+      "body": {
+        "TableName": "Page",
+        "Segment": 0,
+        "TotalSegments": 3
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/Count",
+          "equals": 2
+        }
+      ]
+    },
+    {
       "name": "TransactWriteItems writes two items atomically",
       "op": "TransactWriteItems",
       "body": {
@@ -1622,7 +1638,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Start of structure or map found where not expected: missing field `IndexName`"
         }
       ]
@@ -2043,7 +2059,7 @@
       ]
     },
     {
-      "name": "Enabling point-in-time recovery on a missing table is refused before the lookup",
+      "name": "Enabling point-in-time recovery on a missing table is TableNotFoundException",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "Nope",
@@ -2051,11 +2067,119 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "TableNotFoundException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "Table not found: Nope"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups with RecoveryPeriodInDays 0.5 reads it as 0",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": 0.5
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '0' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value greater than or equal to 1"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups disabling with RecoveryPeriodInDays 36.5 reads it as 36",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": false,
+          "RecoveryPeriodInDays": 36.5
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '36' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value less than or equal to 35"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups with RecoveryPeriodInDays 1e20 saturates to the 32-bit maximum",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": 1e+20
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '2147483647' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value less than or equal to 35"
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups disabling with RecoveryPeriodInDays 7 is refused",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Products",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": false,
+          "RecoveryPeriodInDays": 7
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Invalid Request: Cannot specify RecoveryPeriodInDays when disabling point-in-time recovery."
+        }
+      ]
+    },
+    {
+      "name": "UpdateContinuousBackups with RecoveryPeriodInDays as a string is SerializationException",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "a",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": "7"
+        }
+      },
+      "error": "SerializationException",
+      "checks": [
+        {
+          "path": "/Message",
+          "equals": "STRING_VALUE cannot be converted to Integer"
+        }
+      ]
+    },
+    {
+      "name": "Enabling point-in-time recovery with RecoveryPeriodInDays 1 on a missing table is TableNotFoundException",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": "Nope",
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": true,
+          "RecoveryPeriodInDays": 1
+        }
+      },
+      "error": "TableNotFoundException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "Table not found: Nope"
         }
       ]
     },
@@ -2115,7 +2239,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid Request: BackupArn is not valid"
+          "equals": "Invalid Backup ARN"
         }
       ]
     },
@@ -2280,7 +2404,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2292,7 +2416,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2304,7 +2428,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2316,7 +2440,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2328,7 +2452,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2340,7 +2464,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2352,7 +2476,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "contains": "Start of structure or map found where not expected"
         }
       ]
@@ -2542,6 +2666,10 @@
       "error": "UnknownOperationException",
       "checks": [
         {
+          "path": "/Message",
+          "absent": true
+        },
+        {
           "path": "/message",
           "absent": true
         }
@@ -2554,8 +2682,39 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Start of structure or map found where not expected: key must be a string at line 1 column 3"
+        }
+      ]
+    },
+    {
+      "name": "member types: DescribeContinuousBackups with a TableName of another JSON type answers the missing-parameter refusal",
+      "op": "DescribeContinuousBackups",
+      "body": {
+        "TableName": 5
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "The parameter 'TableName' is required but was not present in the request"
+        }
+      ]
+    },
+    {
+      "name": "member types: UpdateContinuousBackups disabling recovery with a TableName of another JSON type answers the missing-parameter refusal",
+      "op": "UpdateContinuousBackups",
+      "body": {
+        "TableName": 5,
+        "PointInTimeRecoverySpecification": {
+          "PointInTimeRecoveryEnabled": false
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "The parameter 'TableName' is required but was not present in the request"
         }
       ]
     },
@@ -2576,7 +2735,7 @@
       ]
     },
     {
-      "name": "table names: GetItem with a TableName outside the pattern answers ResourceNotFoundException",
+      "name": "table names: GetItem with a TableName outside the pattern answers the pattern clause",
       "op": "GetItem",
       "body": {
         "TableName": "bad name!",
@@ -2586,16 +2745,16 @@
           }
         }
       },
-      "error": "ResourceNotFoundException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Requested resource not found"
+          "equals": "1 validation error detected: Value 'bad name!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
     {
-      "name": "StreamArn kind: DescribeStream with a table ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: DescribeStream with a table ARN as StreamArn answers Invalid StreamArn",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str"
@@ -2604,7 +2763,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
@@ -2758,7 +2917,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid Request: BackupArn is not valid"
+          "equals": "Invalid Backup ARN"
         }
       ],
       "onWasm": {
@@ -2780,7 +2939,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "1 validation error detected: Value null at 'backupArn' failed to satisfy constraint: Member must not be null"
+          "equals": "Invalid Backup ARN"
         }
       ],
       "onWasm": {
@@ -2858,25 +3017,17 @@
       }
     },
     {
-      "name": "DescribeStream with a Limit above 2^32 returns all four shards and no LastEvaluatedShardId",
+      "name": "DescribeStream with a Limit above 2^32 is refused as a Limit above 100, not read as a Limit of 1",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "${strmArn}",
         "Limit": 4294967297
       },
-      "error": null,
+      "error": "ValidationException",
       "checks": [
         {
-          "path": "/StreamDescription/Shards/3/ShardId",
-          "present": true
-        },
-        {
-          "path": "/StreamDescription/Shards/4",
-          "absent": true
-        },
-        {
-          "path": "/StreamDescription/LastEvaluatedShardId",
-          "absent": true
+          "path": "/message",
+          "equals": "One or more parameter values were invalid: Limit cannot be greater than the maximum: 100"
         }
       ]
     },
@@ -3283,7 +3434,7 @@
       ]
     },
     {
-      "name": "control plane: DeleteTable right after that UpdateTable reports DELETING with the new WarmThroughput ACTIVE",
+      "name": "control plane: DeleteTable right after that UpdateTable reports DELETING without WarmThroughput, as the service does",
       "op": "DeleteTable",
       "body": {
         "TableName": "CpWarm"
@@ -3296,11 +3447,7 @@
         },
         {
           "path": "/TableDescription/WarmThroughput",
-          "equals": {
-            "ReadUnitsPerSecond": 14000,
-            "Status": "ACTIVE",
-            "WriteUnitsPerSecond": 6000
-          }
+          "absent": true
         }
       ]
     },
@@ -3451,6 +3598,194 @@
       ]
     },
     {
+      "name": "search grammar: CreateTable with a HASH and a Number INLINE_FILTER search schema succeeds",
+      "op": "CreateTable",
+      "body": {
+        "TableName": "SvFilter",
+        "KeySchema": [
+          {
+            "AttributeName": "pk",
+            "KeyType": "HASH"
+          }
+        ],
+        "AttributeDefinitions": [
+          {
+            "AttributeName": "pk",
+            "AttributeType": "S"
+          },
+          {
+            "AttributeName": "Country",
+            "AttributeType": "S"
+          },
+          {
+            "AttributeName": "Price",
+            "AttributeType": "N"
+          }
+        ],
+        "BillingMode": "PAY_PER_REQUEST",
+        "VectorIndexes": [
+          {
+            "IndexName": "vidx",
+            "Dimensions": 3,
+            "DistanceFunction": "COSINE",
+            "VectorAttribute": {
+              "AttributeName": "emb"
+            },
+            "SearchSchema": [
+              {
+                "AttributeName": "Country",
+                "SearchSchemaElementType": "HASH"
+              },
+              {
+                "AttributeName": "Price",
+                "SearchSchemaElementType": "INLINE_FILTER"
+              }
+            ],
+            "Projection": {
+              "ProjectionType": "ALL"
+            }
+          }
+        ]
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/TableDescription/VectorIndexes/0/IndexStatus",
+          "equals": "ACTIVE"
+        }
+      ]
+    },
+    {
+      "name": "search grammar: PutItem cheap with Price 5 writes the item",
+      "op": "PutItem",
+      "body": {
+        "TableName": "SvFilter",
+        "Item": {
+          "pk": {
+            "S": "cheap"
+          },
+          "Country": {
+            "S": "US"
+          },
+          "Price": {
+            "N": "5"
+          },
+          "emb": {
+            "L": [
+              {
+                "N": "1"
+              },
+              {
+                "N": "0"
+              },
+              {
+                "N": "0"
+              }
+            ]
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "",
+          "equals": {}
+        }
+      ]
+    },
+    {
+      "name": "search grammar: PutItem dear with Price 20 writes the item",
+      "op": "PutItem",
+      "body": {
+        "TableName": "SvFilter",
+        "Item": {
+          "pk": {
+            "S": "dear"
+          },
+          "Country": {
+            "S": "US"
+          },
+          "Price": {
+            "N": "20"
+          },
+          "emb": {
+            "L": [
+              {
+                "N": "1"
+              },
+              {
+                "N": "1"
+              },
+              {
+                "N": "0"
+              }
+            ]
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "",
+          "equals": {}
+        }
+      ]
+    },
+    {
+      "name": "search grammar: SearchVectors with a range condition returns only the item it selects",
+      "op": "SearchVectors",
+      "body": {
+        "TableName": "SvFilter",
+        "IndexName": "vidx",
+        "SearchVector": [
+          {
+            "N": "1"
+          },
+          {
+            "N": "0"
+          },
+          {
+            "N": "0"
+          }
+        ],
+        "TopK": 2,
+        "SearchConditionExpression": "Country = :c AND Price > :p",
+        "ExpressionAttributeValues": {
+          ":c": {
+            "S": "US"
+          },
+          ":p": {
+            "N": "10"
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/SearchResults/0/Item/pk/S",
+          "equals": "dear"
+        },
+        {
+          "path": "/SearchResults/1",
+          "absent": true
+        }
+      ]
+    },
+    {
+      "name": "search grammar: DeleteTable deletes the search schema table",
+      "op": "DeleteTable",
+      "body": {
+        "TableName": "SvFilter"
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/TableDescription/TableName",
+          "equals": "SvFilter"
+        }
+      ]
+    },
+    {
       "name": "table names: Query with a TableName outside the pattern answers ResourceNotFoundException",
       "op": "Query",
       "body": {
@@ -3471,7 +3806,7 @@
       ]
     },
     {
-      "name": "table names: GetItem with a two-character TableName outside the pattern answers ResourceNotFoundException",
+      "name": "table names: GetItem with a two-character TableName outside the pattern answers the length clause alone",
       "op": "GetItem",
       "body": {
         "TableName": "a!",
@@ -3481,16 +3816,16 @@
           }
         }
       },
-      "error": "ResourceNotFoundException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Requested resource not found"
+          "equals": "1 validation error detected: Value 'a!' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3"
         }
       ]
     },
     {
-      "name": "table names: GetItem with a 301-character TableName outside the pattern answers ResourceNotFoundException",
+      "name": "table names: GetItem with a 301-character TableName outside the pattern answers the length clause alone",
       "op": "GetItem",
       "body": {
         "TableName": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy!",
@@ -3500,11 +3835,30 @@
           }
         }
       },
-      "error": "ResourceNotFoundException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Requested resource not found"
+          "equals": "1 validation error detected: Value 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy!' at 'tableName' failed to satisfy constraint: Member must have length less than or equal to 255"
+        }
+      ]
+    },
+    {
+      "name": "table names: GetItem with a 1025-character TableName outside the pattern answers the bound of the member",
+      "op": "GetItem",
+      "body": {
+        "TableName": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!",
+        "Key": {
+          "pk": {
+            "S": "x"
+          }
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value at 'TableName' failed to satisfy constraint: Member must have length less than or equal to 1024"
         }
       ]
     },
@@ -3535,6 +3889,82 @@
       ]
     },
     {
+      "name": "table names: BatchWriteItem with a two-character RequestItems key outside the pattern answers the map keys sentence",
+      "op": "BatchWriteItem",
+      "body": {
+        "RequestItems": {
+          "a!": [
+            {
+              "PutRequest": {
+                "Item": {
+                  "pk": {
+                    "S": "x"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'a!' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
+        }
+      ]
+    },
+    {
+      "name": "table names: BatchWriteItem with a 1025-character RequestItems key outside the pattern answers the map keys sentence of the member",
+      "op": "BatchWriteItem",
+      "body": {
+        "RequestItems": {
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!": [
+            {
+              "PutRequest": {
+                "Item": {
+                  "pk": {
+                    "S": "x"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 1024, Member must have length greater than or equal to 1]"
+        }
+      ]
+    },
+    {
+      "name": "table names: BatchGetItem with a 1025-character RequestItems key outside the pattern answers the bound of the member",
+      "op": "BatchGetItem",
+      "body": {
+        "RequestItems": {
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!": {
+            "Keys": [
+              {
+                "pk": {
+                  "S": "x"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value at 'RequestItems.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!' failed to satisfy constraint: Member must have length less than or equal to 1024"
+        }
+      ]
+    },
+    {
       "name": "table names: TransactWriteItems with a member TableName outside the pattern answers ResourceNotFoundException",
       "op": "TransactWriteItems",
       "body": {
@@ -3556,6 +3986,66 @@
         {
           "path": "/message",
           "equals": "Requested resource not found"
+        }
+      ]
+    },
+    {
+      "name": "table names: TransactWriteItems with a two-character member TableName outside the pattern answers the length clause alone",
+      "op": "TransactWriteItems",
+      "body": {
+        "TransactItems": [
+          {
+            "Put": {
+              "TableName": "a!",
+              "Item": {
+                "pk": {
+                  "S": "x"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'a!' at 'transactItems.1.member.put.tableName' failed to satisfy constraint: Member must have length greater than or equal to 3"
+        }
+      ]
+    },
+    {
+      "name": "table names: TransactWriteItems with a 1025-character member TableName outside the pattern answers the bound of the member",
+      "op": "TransactWriteItems",
+      "body": {
+        "TransactItems": [
+          {
+            "Put": {
+              "TableName": "a!",
+              "Item": {
+                "pk": {
+                  "S": "x"
+                }
+              }
+            }
+          },
+          {
+            "Put": {
+              "TableName": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!",
+              "Item": {
+                "pk": {
+                  "S": "x"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value at 'TransactItems.1.member.Put.TableName' failed to satisfy constraint: Member must have length less than or equal to 1024"
         }
       ]
     },
@@ -3673,7 +4163,7 @@
       ]
     },
     {
-      "name": "table names: UpdateContinuousBackups enabling recovery with a TableName outside the pattern answers the refusal",
+      "name": "table names: UpdateContinuousBackups enabling recovery with a TableName outside the pattern answers the pattern constraint",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "bad name!",
@@ -3681,11 +4171,11 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "1 validation error detected: Value 'bad name!' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -3800,7 +4290,7 @@
       ]
     },
     {
-      "name": "table names: GetItem with an empty TableName answers ResourceNotFoundException",
+      "name": "table names: GetItem with an empty TableName answers the length clause at TableName",
       "op": "GetItem",
       "body": {
         "TableName": "",
@@ -3810,11 +4300,25 @@
           }
         }
       },
-      "error": "ResourceNotFoundException",
+      "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Requested resource not found"
+          "equals": "1 validation error detected: Value at 'TableName' failed to satisfy constraint: Member must have length greater than or equal to 1"
+        }
+      ]
+    },
+    {
+      "name": "table names: DescribeTable with an empty TableName answers the length clause of an empty name",
+      "op": "DescribeTable",
+      "body": {
+        "TableName": ""
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 1"
         }
       ]
     },
@@ -4189,7 +4693,7 @@
       ]
     },
     {
-      "name": "table ARNs: UpdateContinuousBackups enabling recovery with a TableName that is not a table ARN answers the refusal",
+      "name": "table ARNs: UpdateContinuousBackups enabling recovery with a TableName that is not a table ARN answers TableNotFoundException",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "arn:bogus",
@@ -4197,11 +4701,11 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "TableNotFoundException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "Table not found: arn:bogus"
         }
       ]
     },
@@ -4220,7 +4724,7 @@
       ]
     },
     {
-      "name": "table ARNs: ListBackups with an empty table segment answers the length clause",
+      "name": "table ARNs: ListBackups with an empty table segment answers the length and pattern clauses",
       "op": "ListBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/"
@@ -4229,7 +4733,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "1 validation error detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3"
+          "equals": "2 validation errors detected: Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3; Value '' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
         }
       ]
     },
@@ -4307,6 +4811,115 @@
         {
           "path": "/message",
           "equals": "Requested resource not found"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: BatchGetItem with a RequestItems key ARN whose table name has two characters answers the map keys sentence of an ARN",
+      "op": "BatchGetItem",
+      "body": {
+        "RequestItems": {
+          "arn:aws:dynamodb:us-east-1:000000000000:table/ab": {
+            "Keys": [
+              {
+                "productId": {
+                  "S": "p1"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/ab' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Valid resource name or resource arn must be given. Valid resource arn format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', where Resource name must have length less than or equal to 255, Resource name must have length greater than or equal to 3, Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: BatchWriteItem with a RequestItems key ARN whose table name has 256 characters answers the map keys sentence of an ARN",
+      "op": "BatchWriteItem",
+      "body": {
+        "RequestItems": {
+          "arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx": [
+            {
+              "PutRequest": {
+                "Item": {
+                  "productId": {
+                    "S": "x"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Valid resource name or resource arn must be given. Valid resource arn format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', where Resource name must have length less than or equal to 255, Resource name must have length greater than or equal to 3, Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: TransactWriteItems with a member TableName ARN whose table name has two characters answers the length clause of an ARN",
+      "op": "TransactWriteItems",
+      "body": {
+        "TransactItems": [
+          {
+            "Put": {
+              "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/ab",
+              "Item": {
+                "productId": {
+                  "S": "x"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/ab' at 'transactItems.1.member.put.tableName' failed to satisfy constraint: Table name of ARN must have length greater than or equal to 3"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: Query with a TableName ARN whose table name has two characters answers the length clause of an ARN",
+      "op": "Query",
+      "body": {
+        "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/ab",
+        "KeyConditionExpression": "pk = :p",
+        "ExpressionAttributeValues": {
+          ":p": {
+            "S": "a"
+          }
+        }
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/ab' at 'tableName' failed to satisfy constraint: Table name of ARN must have length greater than or equal to 3"
+        }
+      ]
+    },
+    {
+      "name": "table ARNs: Scan with a TableName ARN whose table name has 256 characters answers the length clause of an ARN",
+      "op": "Scan",
+      "body": {
+        "TableName": "arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      },
+      "error": "ValidationException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "1 validation error detected: Value 'arn:aws:dynamodb:us-east-1:000000000000:table/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' at 'tableName' failed to satisfy constraint: Table name of ARN must have length less than or equal to 255"
         }
       ]
     },
@@ -4467,7 +5080,7 @@
       ]
     },
     {
-      "name": "StreamArn kind: GetShardIterator with a table ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: GetShardIterator with a table ARN as StreamArn answers Invalid StreamArn",
       "op": "GetShardIterator",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str",
@@ -4478,12 +5091,12 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
     {
-      "name": "StreamArn kind: DescribeStream with a backup ARN as StreamArn answers Invalid stream ARN format",
+      "name": "StreamArn kind: DescribeStream with a backup ARN as StreamArn answers Invalid StreamArn",
       "op": "DescribeStream",
       "body": {
         "StreamArn": "arn:aws:dynamodb:us-east-1:000000000000:table/Str/backup/01791976431438-73d8d5bc"
@@ -4492,7 +5105,7 @@
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Str/backup/01791976431438-73d8d5bc"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
@@ -4658,7 +5271,7 @@
       ]
     },
     {
-      "name": "accounts: UpdateContinuousBackups enabling recovery on a table in another account by ARN answers the refusal",
+      "name": "accounts: UpdateContinuousBackups enabling recovery on a table in another account by ARN answers TableNotFoundException",
       "op": "UpdateContinuousBackups",
       "body": {
         "TableName": "arn:aws:dynamodb:us-east-1:111111111111:table/Products",
@@ -4666,11 +5279,11 @@
           "PointInTimeRecoveryEnabled": true
         }
       },
-      "error": "ContinuousBackupsUnavailableException",
+      "error": "TableNotFoundException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Point-in-time recovery is not supported by this storage backend"
+          "equals": "Table not found: arn:aws:dynamodb:us-east-1:111111111111:table/Products"
         }
       ]
     },
@@ -4898,7 +5511,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "missing field `ShardIterator`"
         }
       ]
@@ -4912,7 +5525,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid type: integer `5`, expected a string"
         }
       ]
@@ -4926,7 +5539,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid type: null, expected a string"
         }
       ]
@@ -4938,7 +5551,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid length 0, expected struct GetRecordsInput with 2 elements"
         }
       ]
@@ -4953,7 +5566,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "invalid type: string \"5\", expected i64"
         }
       ]
@@ -4976,7 +5589,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator for a stream in another region that no table has answers ResourceNotFoundException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy13ZXN0LTI6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0vc3RyZWFtLzIwMjYtMDEtMDFUMDA6MDA6MDAuMDAw"
+        "ShardIterator": "arn:aws:dynamodb:us-west-2:000000000000:table/Strm/stream/2026-01-01T00:00:00.000|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYm0D9/"
       },
       "error": "ResourceNotFoundException",
       "checks": [
@@ -4995,7 +5608,7 @@
       "error": "SerializationException",
       "checks": [
         {
-          "path": "/message",
+          "path": "/Message",
           "equals": "Start of structure or map found where not expected: missing field `Key`"
         }
       ]
@@ -5803,30 +6416,30 @@
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid stream ARN format",
+      "name": "GetRecords iterator scope: GetRecords with an iterator that carries a table ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8YXJuOmF3czpkeW5hbW9kYjp1cy1lYXN0LTE6MDAwMDAwMDAwMDAwOnRhYmxlL1N0cm0="
+        "ShardIterator": "arn:aws:dynamodb:us-east-1:000000000000:table/Strm|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWb0n+75"
       },
       "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: arn:aws:dynamodb:us-east-1:000000000000:table/Strm"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
     {
-      "name": "GetRecords iterator scope: GetRecords with an iterator that carries no timestamp and a value that is not an ARN answers Invalid stream ARN format",
+      "name": "GetRecords iterator scope: GetRecords with an iterator whose stream ARN segment is not an ARN answers Invalid StreamArn",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8fG5vdC1hbi1hcm4="
+        "ShardIterator": "not-an-arn|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8OTk5OTk5OTk5OTl8MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWZUS1Oe"
       },
       "error": "ValidationException",
       "checks": [
         {
           "path": "/message",
-          "equals": "Invalid stream ARN format: not-an-arn"
+          "equals": "Invalid StreamArn"
         }
       ]
     },
@@ -5834,7 +6447,7 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator more than 15 minutes old that carries a table ARN answers ExpiredIteratorException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHxhcm46YXdzOmR5bmFtb2RiOnVzLWVhc3QtMTowMDAwMDAwMDAwMDA6dGFibGUvU3RybQ=="
+        "ShardIterator": "arn:aws:dynamodb:us-east-1:000000000000:table/Strm|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHwwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZvZq4xw="
       },
       "error": "ExpiredIteratorException",
       "checks": [
@@ -5848,13 +6461,98 @@
       "name": "GetRecords iterator scope: GetRecords with an iterator more than 15 minutes old for a stream in another region answers ExpiredIteratorException",
       "op": "GetRecords",
       "body": {
-        "ShardIterator": "c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHxhcm46YXdzOmR5bmFtb2RiOnVzLXdlc3QtMjowMDAwMDAwMDAwMDA6dGFibGUvU3RybS9zdHJlYW0vMjAyNi0wMS0wMVQwMDowMDowMC4wMDA="
+        "ShardIterator": "arn:aws:dynamodb:us-west-2:000000000000:table/Strm/stream/2026-01-01T00:00:00.000|1|c2hhcmRJZC14fFRSSU1fSE9SSVpPTnx8MTAwMHwwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZnuy3tw="
       },
       "error": "ExpiredIteratorException",
       "checks": [
         {
           "path": "/message",
           "equals": "Shard iterator has expired"
+        }
+      ]
+    },
+    {
+      "name": "PutItem an item whose number set is written out of numeric order",
+      "op": "PutItem",
+      "body": {
+        "TableName": "Products",
+        "Item": {
+          "productId": {
+            "S": "nsorder"
+          },
+          "ns": {
+            "NS": [
+              "10",
+              "9",
+              "-1"
+            ]
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "",
+          "equals": {}
+        }
+      ]
+    },
+    {
+      "name": "GetItem lists the members of a number set in numeric order",
+      "op": "GetItem",
+      "body": {
+        "TableName": "Products",
+        "Key": {
+          "productId": {
+            "S": "nsorder"
+          }
+        }
+      },
+      "error": null,
+      "checks": [
+        {
+          "path": "/Item/ns/NS",
+          "equals": [
+            "-1",
+            "9",
+            "10"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "The item of a failed PutItem condition lists the members of a number set in numeric order",
+      "op": "PutItem",
+      "body": {
+        "TableName": "Products",
+        "Item": {
+          "productId": {
+            "S": "nsorder"
+          },
+          "ns": {
+            "NS": [
+              "10",
+              "9",
+              "-1"
+            ]
+          }
+        },
+        "ConditionExpression": "attribute_not_exists(productId)",
+        "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+      },
+      "error": "ConditionalCheckFailedException",
+      "checks": [
+        {
+          "path": "/message",
+          "equals": "The conditional request failed"
+        },
+        {
+          "path": "/Item/ns/NS",
+          "equals": [
+            "-1",
+            "9",
+            "10"
+          ]
         }
       ]
     }

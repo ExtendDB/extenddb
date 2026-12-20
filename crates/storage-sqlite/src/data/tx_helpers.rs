@@ -47,11 +47,11 @@ pub(super) async fn fetch_item_in_tx(
         let sk_col = sk_column(sk_type);
         let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = ? AND {sk_col} = ?");
         let row: Option<(serde_json::Value,)> =
-            bind_sk_fetch_optional!(&sql, pk_text.as_ref(), &sk, &mut **tx)?;
+            bind_sk_fetch_optional!(sqlx::AssertSqlSafe(sql), pk_text.as_ref(), &sk, &mut **tx)?;
         row.map(|(v,)| v)
     } else {
         let sql = format!("SELECT item_data FROM {ddb_table} WHERE pk = ?");
-        let row: Option<(serde_json::Value,)> = sqlx::query_as(&sql)
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(pk_text.as_ref())
             .fetch_optional(&mut **tx)
             .await
@@ -98,13 +98,19 @@ pub(crate) async fn upsert_item_in_tx(
             "INSERT INTO {ddb_table} (pk, {sk_col}, item_data) VALUES (?, ?, ?) \
              ON CONFLICT (pk, {sk_col}) DO UPDATE SET item_data = excluded.item_data"
         );
-        bind_sk_execute!(&sql, pk_text.as_ref(), &sk, &item_json, &mut **tx)?;
+        bind_sk_execute!(
+            sqlx::AssertSqlSafe(sql),
+            pk_text.as_ref(),
+            &sk,
+            &item_json,
+            &mut **tx
+        )?;
     } else {
         let sql = format!(
             "INSERT INTO {ddb_table} (pk, item_data) VALUES (?, ?) \
              ON CONFLICT (pk) DO UPDATE SET item_data = excluded.item_data"
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(pk_text.as_ref())
             .bind(&item_json)
             .execute(&mut **tx)
@@ -135,10 +141,10 @@ pub(super) async fn delete_item_in_tx(
         let sk = extenddb_storage::util::parse_sk(sk_value, sk_type)?;
         let sk_col = sk_column(sk_type);
         let sql = format!("DELETE FROM {ddb_table} WHERE pk = ? AND {sk_col} = ?");
-        bind_sk_only_execute!(&sql, pk_text.as_ref(), &sk, &mut **tx)?;
+        bind_sk_only_execute!(sqlx::AssertSqlSafe(sql), pk_text.as_ref(), &sk, &mut **tx)?;
     } else {
         let sql = format!("DELETE FROM {ddb_table} WHERE pk = ?");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(pk_text.as_ref())
             .execute(&mut **tx)
             .await
@@ -292,8 +298,8 @@ pub(super) async fn check_idempotency_token_in_tx(
     fingerprint: &str,
 ) -> Result<(), StorageError> {
     let cutoff = format_timestamp(time::OffsetDateTime::now_utc() - time::Duration::minutes(10));
-    let existing: Option<(String,)> = sqlx::query_as(
-        "SELECT fingerprint FROM idempotency_tokens \
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT fingerprint, created_at FROM idempotency_tokens \
          WHERE account_id = ? AND token = ? AND created_at > ?",
     )
     .bind(account_id)
@@ -303,9 +309,13 @@ pub(super) async fn check_idempotency_token_in_tx(
     .await
     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-    if let Some((stored_fp,)) = existing {
+    if let Some((stored_fp, created_at)) = existing {
         return if stored_fp == fingerprint {
-            Err(StorageError::IdempotentReplay)
+            // Epoch seconds, as `TableKeyInfo::creation_date_time` holds them;
+            // `None` for text that does not parse (the helper answers 0).
+            let created_at = Some(crate::sqlite_util::timestamp_epoch_seconds(&created_at))
+                .filter(|secs| *secs > 0.0);
+            Err(StorageError::IdempotentReplay { created_at })
         } else {
             Err(StorageError::IdempotentMismatch)
         };
@@ -373,7 +383,9 @@ mod idempotency_tests {
         // Same account + token + fingerprint = idempotent replay.
         assert!(matches!(
             check(&pool, "acctA", "tok", "fpX").await,
-            Err(StorageError::IdempotentReplay)
+            Err(StorageError::IdempotentReplay {
+                created_at: Some(_)
+            })
         ));
 
         // Same account + token, different fingerprint = mismatch.
@@ -385,6 +397,78 @@ mod idempotency_tests {
         // Regression: a DIFFERENT account reusing the same token value must be
         // independent — not a replay and not a mismatch.
         check(&pool, "acctB", "tok", "fpX").await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod replay_time_tests {
+    use super::check_idempotency_token_in_tx;
+    use crate::sqlite_util::format_timestamp;
+    use extenddb_storage::error::StorageError;
+    use time::OffsetDateTime;
+
+    const ACCOUNT: &str = "000000000000";
+
+    /// An instant of the last second whose epoch seconds differ between the
+    /// two conversions this crate has used, `unix_timestamp_nanos() / 1e9`
+    /// and `timestamp_epoch_seconds`, so a read path that leaves the shared
+    /// function gives the token and the table two values.
+    #[allow(clippy::cast_precision_loss)]
+    fn discriminating_instant() -> String {
+        let now = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        (0..10_000)
+            .map(|n| OffsetDateTime::from_unix_timestamp_nanos(now - n).expect("instant"))
+            .find(|t| {
+                let nanos = t.unix_timestamp_nanos() as f64 / 1e9;
+                let parts = t.unix_timestamp() as f64 + f64::from(t.nanosecond()) / 1e9;
+                nanos.to_bits() != parts.to_bits()
+            })
+            .map(format_timestamp)
+            .expect("an instant where the two conversions differ")
+    }
+
+    /// The token and the table written at one instant read as one time, so
+    /// the engine keeps the table on a replay.
+    #[tokio::test]
+    async fn a_token_and_a_table_of_one_instant_read_as_one_time() {
+        let dir = tempfile::tempdir().expect("dir");
+        let engine =
+            crate::test_engine::file_engine(&dir.path().join("c.sqlite"), 1, 0, ACCOUNT).await;
+        let instant = discriminating_instant();
+        sqlx::query(
+            "INSERT INTO tables (account_id, table_name, key_schema, attribute_definitions, \
+             table_status, creation_date_time, table_arn, table_id) \
+             VALUES (?, 't', '[]', '[]', 'ACTIVE', ?, 'arn', 'tid')",
+        )
+        .bind(ACCOUNT)
+        .bind(&instant)
+        .execute(&engine.pool)
+        .await
+        .expect("table");
+        sqlx::query(
+            "INSERT INTO idempotency_tokens (account_id, token, fingerprint, created_at) \
+             VALUES (?, 'tok', 'fp', ?)",
+        )
+        .bind(ACCOUNT)
+        .bind(&instant)
+        .execute(&engine.pool)
+        .await
+        .expect("token");
+
+        let table = engine
+            .fetch_table_key_info(ACCOUNT, "t")
+            .await
+            .expect("key info")
+            .creation_date_time;
+        let mut tx = engine.pool.begin().await.expect("tx");
+        let replay = check_idempotency_token_in_tx(&mut tx, ACCOUNT, "tok", "fp").await;
+        let Err(StorageError::IdempotentReplay {
+            created_at: Some(token),
+        }) = replay
+        else {
+            panic!("expected a replay with a time, got {replay:?}");
+        };
+        assert_eq!(table.to_bits(), token.to_bits(), "{instant}");
     }
 }
 

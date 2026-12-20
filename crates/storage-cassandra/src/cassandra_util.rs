@@ -3,19 +3,102 @@
 
 //! Cassandra-specific utility functions.
 
-use cdrs_tokio::cluster::TcpConnectionManager;
 use cdrs_tokio::cluster::session::Session;
+use cdrs_tokio::cluster::{RustlsConnectionManager, TcpConnectionManager};
 use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use cdrs_tokio::query::QueryValues;
-use cdrs_tokio::transport::TransportTcp;
+use cdrs_tokio::transport::{TransportRustls, TransportTcp};
 use cdrs_tokio::types::rows::Row;
 use std::sync::Arc;
 
-pub type CassandraSession = Session<
+/// A driver session over plain TCP.
+pub type TcpSession = Session<
     TransportTcp,
     TcpConnectionManager,
     RoundRobinLoadBalancingStrategy<TransportTcp, TcpConnectionManager>,
 >;
+
+/// A driver session over TLS (`[storage.cassandra.tls]`).
+pub type TlsSession = Session<
+    TransportRustls,
+    RustlsConnectionManager,
+    RoundRobinLoadBalancingStrategy<TransportRustls, RustlsConnectionManager>,
+>;
+
+/// The session to the cluster. The driver's TCP and TLS sessions are two
+/// types; this is the one the rest of the crate holds, and [`on_session`]
+/// dispatches to the one inside.
+pub enum CassandraSession {
+    Tcp(TcpSession),
+    Tls(TlsSession),
+}
+
+/// `$body` with `$name` bound to the driver session inside a
+/// [`CassandraSession`], whichever transport it is on.
+macro_rules! on_session {
+    ($session:expr, $name:ident => $body:expr) => {
+        match $session {
+            $crate::cassandra_util::CassandraSession::Tcp($name) => $body,
+            $crate::cassandra_util::CassandraSession::Tls($name) => $body,
+        }
+    };
+}
+pub(crate) use on_session;
+
+impl CassandraSession {
+    /// The driver's `query`: `query` with its default parameters.
+    ///
+    /// # Errors
+    /// Returns the driver's error if the statement fails.
+    pub async fn query<Q: ToString>(
+        &self,
+        query: Q,
+    ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+        on_session!(self, session => session.query(query).await)
+    }
+
+    /// The driver's `query_with_values`: `query` with `values` and the
+    /// default parameters.
+    ///
+    /// # Errors
+    /// Returns the driver's error if the statement fails.
+    pub async fn query_with_values<Q: ToString, V: Into<QueryValues>>(
+        &self,
+        query: Q,
+        values: V,
+    ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+        on_session!(self, session => session.query_with_values(query, values).await)
+    }
+
+    /// The driver's `query_with_params`.
+    ///
+    /// # Errors
+    /// Returns the driver's error if the statement fails.
+    pub async fn query_with_params<Q: ToString>(
+        &self,
+        query: Q,
+        parameters: cdrs_tokio::statement::StatementParams,
+    ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+        on_session!(self, session => session.query_with_params(query, parameters).await)
+    }
+
+    /// The driver's `current_keyspace`: the keyspace the session has `USE`d.
+    #[must_use]
+    pub fn current_keyspace(&self) -> Option<Arc<String>> {
+        on_session!(self, session => session.current_keyspace())
+    }
+
+    /// The driver's `batch`.
+    ///
+    /// # Errors
+    /// Returns the driver's error if the batch fails.
+    pub async fn batch(
+        &self,
+        batch: cdrs_tokio::query::QueryBatch,
+    ) -> Result<cdrs_tokio::frame::Envelope, cdrs_tokio::error::Error> {
+        on_session!(self, session => session.batch(batch).await)
+    }
+}
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Consistency policy (#770)
@@ -216,7 +299,14 @@ impl PolicySession for CassandraSession {
             "{kind:?} statement: {}",
             shape_error(kind, &query).unwrap_or_default()
         );
-        async move { self.query_with_params(query, params(kind, values)).await }
+        async move {
+            if kind.is_read()
+                && let Some(error) = crate::test_hooks::read_timeout(&query)
+            {
+                return Err(error);
+            }
+            self.query_with_params(query, params(kind, values)).await
+        }
     }
 
     fn run_paged<Q: AsRef<str>>(
@@ -416,7 +506,7 @@ pub(crate) async fn rows_at<E: FromDbError>(
 ) -> Result<Vec<Row>, E> {
     let result = session.run(kind, query, values).await.map_err(|e| {
         tracing::error!("{context} query failed: {e}");
-        E::db_error(format!("{context}: {e}"))
+        E::from_driver(format!("{context}: {e}"), kind, &e)
     })?;
 
     let body = result.response_body().map_err(|e| {
@@ -443,12 +533,66 @@ pub async fn query_lwt(
         })
 }
 
+/// The driver's error text for a query plan that runs out with no error
+/// from a node, as an empty plan does. After an Unavailable error from the
+/// last node of a plan, cdrs-tokio 9.1.0 returns that error instead.
+const NO_NODES: &str = "No nodes available in query plan!";
+
 /// Trait for errors that can be constructed from database operation failures.
 /// Implemented by [`extenddb_storage::management_store::OpError`],
 /// [`extenddb_storage::error::StorageError`], and
 /// [`extenddb_core::error::DynamoDbError`].
 pub trait FromDbError: Sized {
     fn db_error(msg: String) -> Self;
+
+    /// The error for a failure that a retry is expected to clear.
+    fn unavailable(msg: String) -> Self {
+        Self::db_error(msg)
+    }
+
+    /// The error, with the text `msg`, of a statement of `kind` that failed
+    /// with `error`: [`FromDbError::unavailable`] for a read that the
+    /// coordinator refused (Unavailable, or IsBootstrapping), that no node
+    /// took ([`NO_NODES`]) or that timed out (ReadTimeout, #1624), and
+    /// [`FromDbError::db_error`] otherwise. ExtendDB marks no statement
+    /// idempotent, so the driver's default retry policy sends a statement to
+    /// the next node only after the two refusals. It resends a read that
+    /// timed out to the same node once, when enough replicas answered. A
+    /// replica can have run a read that timed out, but the read wrote
+    /// nothing, so the request can be sent again. A read that a replica
+    /// failed (ReadFailure, such as a read past too many deleted rows) fails
+    /// again when it is sent again, and keeps [`FromDbError::db_error`].
+    ///
+    /// Writes keep [`FromDbError::db_error`]: Cassandra 4.1 checks the live
+    /// replicas again for the commit of a lightweight transaction, after a
+    /// quorum accepted the proposal, and the next Paxos round on the
+    /// partition then commits that proposal. A read at `LOCAL_SERIAL` can
+    /// commit another client's proposal that way and then fail with
+    /// Unavailable or time out, but the request that sent the read has
+    /// written nothing. A caller that has already written in the same
+    /// request maps the error with `written`.
+    fn from_driver(msg: String, kind: Stmt, error: &cdrs_tokio::error::Error) -> Self {
+        use cdrs_tokio::error::Error;
+        use cdrs_tokio::frame::message_error::ErrorType;
+
+        let retryable = match error {
+            Error::Server { body, .. } => {
+                matches!(
+                    body.ty,
+                    ErrorType::Unavailable(_)
+                        | ErrorType::IsBootstrapping
+                        | ErrorType::ReadTimeout(_)
+                )
+            }
+            Error::General(text) => text == NO_NODES,
+            _ => false,
+        };
+        if kind.is_read() && retryable {
+            Self::unavailable(msg)
+        } else {
+            Self::db_error(msg)
+        }
+    }
 }
 
 impl FromDbError for extenddb_storage::management_store::OpError {
@@ -461,11 +605,25 @@ impl FromDbError for extenddb_storage::error::StorageError {
     fn db_error(msg: String) -> Self {
         extenddb_storage::error::StorageError::Internal(msg)
     }
+
+    fn unavailable(msg: String) -> Self {
+        extenddb_storage::error::StorageError::Transient(msg)
+    }
 }
+
+pub(crate) use extenddb_storage::error::written;
 
 impl FromDbError for extenddb_core::error::DynamoDbError {
     fn db_error(msg: String) -> Self {
         extenddb_core::error::DynamoDbError::InternalServerError(msg)
+    }
+
+    /// The answer the engine gives a `StorageError::Transient`. The text the
+    /// client receives does not carry `msg`: callers log the driver's error.
+    fn unavailable(_msg: String) -> Self {
+        extenddb_core::error::DynamoDbError::ServiceUnavailable(
+            "Service is temporarily unavailable".to_owned(),
+        )
     }
 }
 
@@ -597,7 +755,11 @@ where
 
 /// Convert a Cassandra timestamp (milliseconds since Unix epoch) to [`time::OffsetDateTime`].
 ///
-/// Cassandra stores timestamps as milliseconds; this divides by 1000 before converting.
+/// It keeps the milliseconds. A user's or role's creation time is an input to
+/// its `aws:userid`, and in whole seconds a principal deleted and created again
+/// in the same second kept its id (#1831). Earlier releases read whole
+/// seconds; migration 14 sets the creation times of the users and roles they
+/// stored to whole seconds, so that those principals keep their ids.
 ///
 /// # Errors
 /// Returns an error if the timestamp value is out of range.
@@ -605,7 +767,7 @@ pub fn timestamp_to_datetime<E: FromDbError>(
     millis: i64,
     context: &str,
 ) -> Result<time::OffsetDateTime, E> {
-    time::OffsetDateTime::from_unix_timestamp(millis / 1000).map_err(|e| {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).map_err(|e| {
         tracing::error!("{context} convert timestamp {millis}: {e}");
         E::db_error("Database error".to_owned())
     })
@@ -738,7 +900,10 @@ pub(crate) async fn apply_lwt_at<E: FromDbError>(
 }
 
 /// The `[applied]` flag of an LWT response, `false` when the response has no row.
-fn lwt_applied_flag<E: FromDbError>(
+///
+/// # Errors
+/// Returns an error if the response body cannot be parsed.
+pub fn lwt_applied_flag<E: FromDbError>(
     result: &cdrs_tokio::frame::Envelope,
     context: &str,
 ) -> Result<bool, E> {
@@ -1033,6 +1198,58 @@ mod tests {
         let values = QueryValues::SimpleValues(vec![1_i32.into()]);
         let built = params(Stmt::Write, values.clone());
         assert_eq!(built.query_params.values, Some(values));
+    }
+
+    /// A node that is bootstrapping refuses a read before it contacts a
+    /// replica. A one-node cluster cannot produce that error. On one node,
+    /// cdrs-tokio 9.1.0 returns the Unavailable error itself, where 9.0.2
+    /// returned [`super::NO_NODES`]. A read that timed out is transient too
+    /// (#1624). A read that a replica failed is not, and no write is.
+    #[test]
+    fn only_a_read_that_no_replica_ran_or_that_timed_out_is_transient() {
+        use super::FromDbError as _;
+        use crate::test_hooks::read_error;
+        use cdrs_tokio::consistency::Consistency;
+        use cdrs_tokio::error::Error;
+        use cdrs_tokio::frame::message_error::{ErrorBody, ErrorType, UnavailableError};
+        use extenddb_storage::error::StorageError;
+
+        let refused = |ty| Error::Server {
+            body: ErrorBody {
+                message: String::new(),
+                ty,
+            },
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9042)),
+        };
+        let unavailable = || {
+            refused(ErrorType::Unavailable(UnavailableError {
+                cl: Consistency::LocalQuorum,
+                required: 3,
+                alive: 2,
+            }))
+        };
+        let no_nodes = || Error::General(super::NO_NODES.to_owned());
+        for (kind, error, transient) in [
+            (Stmt::Read, unavailable(), true),
+            (Stmt::Write, unavailable(), false),
+            (Stmt::Read, refused(ErrorType::IsBootstrapping), true),
+            (Stmt::Write, refused(ErrorType::IsBootstrapping), false),
+            (Stmt::Read, no_nodes(), true),
+            (Stmt::Write, no_nodes(), false),
+            (Stmt::Read, read_error(0x1200), true),
+            (Stmt::SerialRead, read_error(0x1200), true),
+            (Stmt::Lwt, read_error(0x1200), false),
+            (Stmt::Read, read_error(0x1300), false),
+            (
+                Stmt::Read,
+                Error::General("No active connections".to_owned()),
+                false,
+            ),
+        ] {
+            let mapped = StorageError::from_driver(String::new(), kind, &error);
+            let found = matches!(mapped, StorageError::Transient(_));
+            assert_eq!(found, transient, "{kind:?}: {error}");
+        }
     }
 
     #[test]

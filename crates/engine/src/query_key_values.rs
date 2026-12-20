@@ -4,9 +4,10 @@
 //! any row is read.
 //!
 //! Measured on 2026-10-24 (tables with S/S, S/N and B/B keys, a GSI and an
-//! LSI) and on 2026-11-11:
+//! LSI), on 2026-11-11 and on 2026-11-22:
 //!
-//! 1. an `N` value in `ExpressionAttributeValues` that is not a number answers
+//! 1. an `N` value in `ExpressionAttributeValues`, or in the values of a
+//!    `QueryFilter` or `KeyConditions` condition, that is not a number answers
 //!    `The parameter cannot be converted to a numeric value: <value>` (or the
 //!    overflow, underflow and 38-digit messages). Every value in the map is
 //!    checked, whether the key condition, the filter or nothing reads it. The
@@ -32,14 +33,18 @@ use extenddb_core::expression::{
 };
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, EMPTY_ATTRIBUTE_VALUE, MULTI_ATTRIBUTE_VALUE, QueryInput,
+    read_request,
 };
 use extenddb_core::validation::number::{NOT_A_NUMBER, NUMBER_SET_DUPLICATES, has_equal_numbers};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-mod unreadable;
+mod condition_values;
+pub(crate) mod unreadable;
 
-use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
+use condition_values::validate_condition_value_numbers;
+use unreadable::has_null_name;
+pub(crate) use unreadable::{readable_for_shape_check, unreadable, unreadable_value_checks};
 
 /// The service's text for a key condition value of the wrong type.
 pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Condition parameter type does not match schema type";
@@ -61,8 +66,8 @@ const NULL_VALUE: &str = "The supplied Item contains a null AttributeValue";
 const TYPE_DESCRIPTORS: [&str; 10] = ["SS", "S", "N", "B", "NS", "BS", "M", "L", "NULL", "BOOL"];
 
 /// The members of the two enums the request-time checks read.
-const RETURN_CONSUMED_CAPACITY: &[&str] = &["INDEXES", "TOTAL", "NONE"];
-const SELECT: &[&str] = &[
+pub(crate) const RETURN_CONSUMED_CAPACITY: &[&str] = &["INDEXES", "TOTAL", "NONE"];
+pub(crate) const SELECT: &[&str] = &[
     "SPECIFIC_ATTRIBUTES",
     "COUNT",
     "ALL_ATTRIBUTES",
@@ -74,7 +79,12 @@ const SELECT: &[&str] = &[
 /// `Limit`, the `ReturnConsumedCapacity` enum, the expression and
 /// non-expression parameter mix, the `ExpressionAttributeNames` map (see
 /// `validate_names`), every number in `ExpressionAttributeValues`, then the
-/// `Select` enum (measured 2026-10-24 and 2026-11-11: a `Limit` of 0 is
+/// numbers of the `QueryFilter` and then the `KeyConditions` values, unless
+/// the request fails a check that the service makes ahead of them (see
+/// `validate_condition_value_numbers`). The `Select` enum comes after them
+/// and after the `FilterExpression` and `KeyConditionExpression` checks of
+/// `handle_query`; see [`validate_query_select`] (measured 2026-10-24 and
+/// 2026-11-11: a `Limit` of 0 is
 /// reported ahead of an invalid enum value of either field and of a parameter
 /// mix, an invalid `ReturnConsumedCapacity` ahead of a mix with
 /// `AttributesToGet`, `QueryFilter`, `ConditionalOperator` or `KeyConditions`
@@ -85,8 +95,8 @@ const SELECT: &[&str] = &[
 /// is not a number, a set with a duplicate member and an invalid `Select`).
 ///
 /// A request whose `ExpressionAttributeValues` holds a value the service
-/// cannot read as one type takes another order; see
-/// `unreadable_value_checks`.
+/// cannot read as one type, or whose `ExpressionAttributeNames` holds a null
+/// name, takes another order; see `unreadable_value_checks`.
 ///
 /// The checks read the raw body, so a field that does not deserialize (an
 /// invalid `Select`, for one) does not stop the ones before it. When a check
@@ -121,8 +131,43 @@ const SELECT: &[&str] = &[
 /// Returns `DynamoDbError::ValidationException` with the service's text, or
 /// `DynamoDbError::SerializationException` for a body of the wrong shape.
 pub fn validate_query_request_body(body: &Value) -> Result<(), DynamoDbError> {
-    query_request_checks(body)
-        .map_err(|check| shape_fault_first::<QueryInput>(&readable_for_shape_check(body), check))
+    shape_fault_ahead_of(body, query_request_checks(body))
+}
+
+/// The `Select` enum check, with the shape fault rule of
+/// [`validate_query_request_body`]. `handle_query` runs it after that
+/// function's checks and after the `FilterExpression` and
+/// `KeyConditionExpression` checks, ahead of the table (measured 2026-11-11:
+/// an undefined filter name and a second key condition on one key attribute
+/// are reported ahead of an invalid `Select`). A body the service cannot read
+/// as one type reports `Select` with `ReturnConsumedCapacity` and `Limit`
+/// instead; see `unreadable_value_checks`.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` with the service's text, or
+/// `DynamoDbError::SerializationException` for a body of the wrong shape.
+pub fn validate_query_select(body: &Value) -> Result<(), DynamoDbError> {
+    shape_fault_ahead_of(
+        body,
+        crate::validate_enum_fields(
+            body,
+            &[crate::EnumField {
+                json_name: "Select",
+                valid: SELECT,
+                clause: crate::EnumClause::Named("select"),
+            }],
+        ),
+    )
+}
+
+/// `checked`, with a failed check replaced by the shape fault `body` holds, if
+/// any; see [`shape_fault_first`].
+fn shape_fault_ahead_of(
+    body: &Value,
+    checked: Result<(), DynamoDbError>,
+) -> Result<(), DynamoDbError> {
+    checked.map_err(|check| shape_fault_first::<QueryInput>(&readable_for_shape_check(body), check))
 }
 
 /// When a request-time check has failed with `check`, the deserializer's
@@ -137,7 +182,9 @@ pub fn validate_query_request_body(body: &Value) -> Result<(), DynamoDbError> {
 /// member `T` must have), and each `ExpressionAttributeValues` entry on its
 /// own. The answer is the first shape fault in the map's iteration order (see
 /// [`first_fault`]). Inside one member or entry, the deserializer stops at the
-/// first fault.
+/// first fault. The members are read in one [`read_request`], as the handler
+/// reads the body (measured 2026-12-16: `Limit` 0 beside `:a` `{"B": "Y=Q="}`
+/// and `:b` `{"B": "AA"}` answers the length text of `AA`).
 ///
 /// These are not shape faults here:
 ///
@@ -150,10 +197,12 @@ pub fn validate_query_request_body(body: &Value) -> Result<(), DynamoDbError> {
 ///   `Limit` `ValidationException` (measured 2026-10-25 and 2026-11-23);
 /// - a member the service reads from a JSON type that `T` refuses: a string
 ///   in `ConsistentRead` or `ScanIndexForward` that the service reads as a
-///   boolean (see [`BOOLEAN_TEXTS`]), and any number in `Limit`. Measured
-///   2026-11-23: `ConsistentRead: "true"` or `"T"`, `ScanIndexForward:
-///   "true"` or `"0"`, and `Limit: 1.5` beside `Select: "NOPE"` answer the
-///   `Select` text on `Query`, as `ConsistentRead: "true"` does on `Scan`, and
+///   boolean (see [`BOOLEAN_TEXTS`]), and any number in `Limit`, `Segment` or
+///   `TotalSegments`. Measured 2026-11-23, beside `Select: "NOPE"`:
+///   `ConsistentRead: "true"` or `"T"`, `ScanIndexForward: "true"` or `"0"`,
+///   and `Limit: 1.5` answer the `Select` text on `Query`, and
+///   `ConsistentRead: "true"`, `Segment: 1.5` with `TotalSegments: 2`, and
+///   `TotalSegments: 2.5` with `Segment: 0` answer it on `Scan`.
 ///   `ConsistentRead: "yes"` with a table that does not exist answers
 ///   `ResourceNotFoundException`. `ConsistentRead: "on"` answers
 ///   `SerializationException: Unexpected token received from parser`, and
@@ -175,6 +224,11 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
     body: &Value,
     check: DynamoDbError,
 ) -> DynamoDbError {
+    read_request(|| first_shape_fault::<T>(body)).unwrap_or(check)
+}
+
+/// The first shape fault of `body`; see [`shape_fault_first`].
+fn first_shape_fault<T: DeserializeOwned>(body: &Value) -> Option<DynamoDbError> {
     let read = |name: &str, value: Value| {
         let mut one: Map<String, Value> = body
             .get("TableName")
@@ -190,13 +244,11 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
         .filter(|(name, _)| present(body, name))
         .find_map(|(name, value)| match (name.as_str(), value) {
             ("ConsistentRead" | "ScanIndexForward", Value::String(text))
-                if BOOLEAN_TEXTS
-                    .iter()
-                    .any(|word| word.eq_ignore_ascii_case(text)) =>
+                if reads_as_boolean(text) =>
             {
                 None
             }
-            ("Limit", Value::Number(_)) => None,
+            ("Limit" | "Segment" | "TotalSegments", Value::Number(_)) => None,
             ("ExpressionAttributeNames", Value::Object(names)) => read(
                 name,
                 Value::Object(
@@ -217,7 +269,20 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
             }
             _ => read(name, value.clone()),
         })
-        .unwrap_or(check)
+}
+
+/// The boolean the service reads `text` as (see [`BOOLEAN_TEXTS`]), or
+/// its refusal of a string it does not read as one.
+pub(crate) fn boolean_text(text: &str) -> Result<bool, DynamoDbError> {
+    let at = BOOLEAN_TEXTS
+        .iter()
+        .position(|word| word.eq_ignore_ascii_case(text))
+        .ok_or_else(|| {
+            DynamoDbError::SerializationException(
+                "Unexpected token received from parser".to_owned(),
+            )
+        })?;
+    Ok(at < 5)
 }
 
 /// The strings the service reads as a boolean, in any ASCII case: the first
@@ -228,6 +293,12 @@ pub(crate) fn shape_fault_first<T: DeserializeOwned>(
 /// `ScanIndexForward`, and 2026-11-23 on `Query` for `"T"`, `"0"` and the
 /// refused `"on"`.
 const BOOLEAN_TEXTS: [&str; 10] = ["true", "t", "yes", "y", "1", "false", "f", "no", "n", "0"];
+
+/// Whether the service reads the string `text` as a boolean (see
+/// [`boolean_text`]).
+pub(crate) fn reads_as_boolean(text: &str) -> bool {
+    boolean_text(text).is_ok()
+}
 
 /// The deserializer's `SerializationException` for `body` as a `T`, unless it
 /// is the one for an AttributeValue with an unknown type descriptor.
@@ -253,10 +324,12 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     let values = body
         .get("ExpressionAttributeValues")
         .and_then(Value::as_object);
-    if let Some(values) = values
-        && values.values().any(unreadable)
-    {
-        return unreadable_value_checks(body, values);
+    if has_null_name(body) || values.is_some_and(|values| values.values().any(unreadable)) {
+        return unreadable_value_checks(
+            body,
+            values.unwrap_or(&Map::new()),
+            validate_no_parameter_mix,
+        );
     }
 
     if let Some(limit) = body.get("Limit").and_then(Value::as_i64)
@@ -266,10 +339,13 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
             LIMIT_BELOW_ONE.to_owned(),
         ));
     }
+    if let Some(name) = body.get("TableName").and_then(Value::as_str) {
+        extenddb_core::validation::table_name_length::validate_table_arn_length(name)?;
+    }
 
     // Query stops at the first invalid enum: ReturnConsumedCapacity ahead of
-    // the parameter mix, Select after the numbers (measured 2026-08-24 and
-    // 2026-11-11).
+    // the parameter mix, Select after the numbers and the expression checks
+    // (measured 2026-08-24 and 2026-11-11; see `validate_query_select`).
     crate::validate_enum_fields(
         body,
         &[crate::EnumField {
@@ -285,15 +361,7 @@ fn query_request_checks(body: &Value) -> Result<(), DynamoDbError> {
     if let Some(values) = values {
         validate_expression_attribute_value_numbers(values)?;
     }
-
-    crate::validate_enum_fields(
-        body,
-        &[crate::EnumField {
-            json_name: "Select",
-            valid: SELECT,
-            clause: crate::EnumClause::Named("select"),
-        }],
-    )
+    crate::expression_helpers::empty::filter_ahead_of(body, validate_condition_value_numbers(body))
 }
 
 /// The expression and non-expression parameter mix check.
@@ -365,12 +433,12 @@ fn validate_name_keys(body: &Value) -> Result<(), DynamoDbError> {
 
 /// Whether `field` is in the body with a value other than `null`, as a typed
 /// `Option` field would deserialize to `Some`.
-fn present(body: &Value, field: &str) -> bool {
+pub(crate) fn present(body: &Value, field: &str) -> bool {
     body.get(field).is_some_and(|v| !v.is_null())
 }
 
 /// Whether `field` is a non-empty JSON object or array in the body.
-fn non_empty(body: &Value, field: &str) -> bool {
+pub(crate) fn non_empty(body: &Value, field: &str) -> bool {
     match body.get(field) {
         Some(Value::Object(map)) => !map.is_empty(),
         Some(Value::Array(items)) => !items.is_empty(),
@@ -380,7 +448,7 @@ fn non_empty(body: &Value, field: &str) -> bool {
 
 /// The entries of `values` by placeholder, so the reported value is
 /// deterministic when several are invalid.
-fn sorted_entries(values: &Map<String, Value>) -> Vec<(&String, &Value)> {
+pub(crate) fn sorted_entries(values: &Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut entries: Vec<(&String, &Value)> = values.iter().collect();
     entries.sort_by_key(|(key, _)| *key);
     entries
@@ -562,13 +630,18 @@ fn number_fault(text: &str) -> Option<Fault<'_>> {
 /// # Errors
 ///
 /// Returns `DynamoDbError::ValidationException` with the service's text.
-fn validate_expression_attribute_value_numbers(
+pub(crate) fn validate_expression_attribute_value_numbers(
     values: &Map<String, Value>,
 ) -> Result<(), DynamoDbError> {
-    match sorted_entries(values)
-        .into_iter()
-        .find_map(|(_, value)| first_fault(value, None, false))
-    {
+    refuse_first_fault(sorted_entries(values).into_iter().map(|(_, value)| value))
+}
+
+/// Refuse the first fault [`first_fault`] finds in `values`, with its
+/// request-time text.
+fn refuse_first_fault<'a>(
+    mut values: impl Iterator<Item = &'a Value>,
+) -> Result<(), DynamoDbError> {
+    match values.find_map(|value| first_fault(value, None, false)) {
         Some(fault) => Err(DynamoDbError::ValidationException(
             fault.request_time_text(),
         )),

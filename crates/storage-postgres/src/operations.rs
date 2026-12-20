@@ -25,16 +25,7 @@ impl OperationsEngine for PostgresOperationsEngine {
     }
 
     fn redact_connection_string(&self, s: &str) -> String {
-        // Redact password from postgresql://user:password@host:port/database
-        if let Some(at) = s.find('@')
-            && let Some(colon) = s[..at].rfind(':')
-        {
-            let scheme_end = s.find("://").map_or(0, |i| i + 3);
-            if colon >= scheme_end {
-                return format!("{}:***@{}", &s[..colon], &s[at + 1..]);
-            }
-        }
-        s.to_owned()
+        crate::redact::redact(s)
     }
 
     fn validate_identifier(&self, name: &str, label: &str) -> Result<(), StorageError> {

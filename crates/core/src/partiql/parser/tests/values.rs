@@ -15,6 +15,51 @@ fn duplicate_bag_members_are_named() {
     );
 }
 
+#[test]
+fn a_number_set_with_a_member_written_twice_is_refused_at_its_path() {
+    for (sql, list, path) in [
+        (
+            "UPDATE \"t\" SET v = <<1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "UPDATE \"t\" SET v = <<+1, 1>> WHERE pk = 'h'",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1, 1>>}",
+            "1, 1",
+            "root",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','m':{'v':<<1, 1>>}}",
+            "1, 1",
+            "root.v",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':[<<2, 1, 1>>]}",
+            "2, 1, 1",
+            "root[0]",
+        ),
+        (
+            "INSERT INTO \"t\" VALUE {'pk':'a','v':<<1e2, 1e2>>}",
+            "1E+2, 1E+2",
+            "root",
+        ),
+    ] {
+        assert_eq!(
+            err(sql),
+            format!(
+                "One or more parameter values were invalid: Input collection [{list}] \
+                 contains duplicates! under {path}"
+            ),
+            "{sql}"
+        );
+    }
+}
+
 /// The refusal of the first `?` inside a literal, at its column.
 fn parameter_in_literal(sql: &str, path: &str) -> String {
     let column = sql.find('?').unwrap() + 1;
@@ -420,6 +465,26 @@ fn other_contents_of_brackets_are_refused() {
         (
             "m[-1] = 1",
             "List index is not within the allowable range; index: [-1] at 1:41:1".to_owned(),
+        ),
+        (
+            "m[2147483648] = 1",
+            "List index is not within the allowable range; index: [2147483648] at 1:40:10"
+                .to_owned(),
+        ),
+        (
+            "m[99999999999999999999] = 1",
+            "List index is not within the allowable range; index: [99999999999999999999] at 1:40:20"
+                .to_owned(),
+        ),
+        (
+            "m[02147483648] = 1",
+            "List index is not within the allowable range; index: [2147483648] at 1:40:11"
+                .to_owned(),
+        ),
+        (
+            "m[099999999999999999999] = 1",
+            "List index is not within the allowable range; index: [99999999999999999999] at 1:40:21"
+                .to_owned(),
         ),
         (
             "m[-1.5] = 1",

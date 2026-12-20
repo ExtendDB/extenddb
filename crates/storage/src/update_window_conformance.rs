@@ -1,0 +1,195 @@
+// Copyright 2026 ExtendDB contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Backend-independent check of the `UPDATING` window that `UpdateTable`
+//! opens, run by each backend's own test suite against a real database.
+//!
+//! With `control_plane_delay_seconds` at 3600:
+//!
+//! - A `ProvisionedThroughput` equal to the stored units, a `TableClass` of
+//!   `STANDARD` on a `STANDARD` table and a `BillingMode` of
+//!   `PAY_PER_REQUEST` on an on-demand table each answer `ACTIVE` and open no
+//!   window, as before windows existed. A switch of that on-demand table to
+//!   `PROVISIONED` is then accepted.
+//! - Of [`CONCURRENT`] capacity changes sent at the same moment, one applies
+//!   and answers `UPDATING`. Each other one gets the service's
+//!   `ResourceInUseException` text, as
+//!   [`StorageError::IndexesInUse`](crate::error::StorageError::IndexesInUse).
+//!   The table then reports `UPDATING` and the units of the change that
+//!   applied.
+//! - A `DeletionProtectionEnabled` change inside that window answers `ACTIVE`.
+
+use futures::future::{BoxFuture, join_all};
+use serde_json::{Value, json};
+
+use extenddb_core::types::{
+    CreateTableInput, DescribeTableInput, TableDescription, TableStatus, UpdateTableInput,
+};
+
+use crate::TableEngine;
+use crate::error::StorageError;
+
+/// The capacity changes sent at the same moment.
+pub const CONCURRENT: i64 = 8;
+
+/// Writes `control_plane_delay_seconds` in the backend's settings.
+pub type SetDelay<'a> = &'a (dyn Fn(&'static str) -> BoxFuture<'static, ()> + Sync);
+
+/// Run the check on tables named `<prefix>p` and `<prefix>d` of `account_id`.
+pub async fn run(
+    engine: &dyn TableEngine,
+    account_id: &str,
+    prefix: &str,
+    set_delay: SetDelay<'_>,
+) {
+    let provisioned = format!("{prefix}p");
+    let on_demand = format!("{prefix}d");
+    set_delay("0").await;
+    create(
+        engine,
+        account_id,
+        &provisioned,
+        &json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}),
+    )
+    .await;
+    create(
+        engine,
+        account_id,
+        &on_demand,
+        &json!({"BillingMode": "PAY_PER_REQUEST"}),
+    )
+    .await;
+    set_delay("3600").await;
+
+    for (table, members) in [
+        (
+            &provisioned,
+            json!({"ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}}),
+        ),
+        (&provisioned, json!({"TableClass": "STANDARD"})),
+        (&on_demand, json!({"BillingMode": "PAY_PER_REQUEST"})),
+    ] {
+        let desc = update(engine, account_id, table, &members)
+            .await
+            .unwrap_or_else(|e| panic!("{members}: {e:?}"));
+        assert_eq!(
+            desc.table_status,
+            TableStatus::Active,
+            "{members}: the response"
+        );
+        assert_eq!(
+            status(engine, account_id, table).await,
+            TableStatus::Active,
+            "{members}: after"
+        );
+    }
+    let switch = json!({"BillingMode": "PROVISIONED",
+        "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}});
+    let desc = update(engine, account_id, &on_demand, &switch)
+        .await
+        .expect("a switch after the requests that change nothing");
+    assert_eq!(desc.table_status, TableStatus::Updating, "the switch");
+
+    let answers = join_all((0..CONCURRENT).map(|i| {
+        let members = json!({"ProvisionedThroughput":
+            {"ReadCapacityUnits": 6 + i, "WriteCapacityUnits": 6 + i}});
+        let table = &provisioned;
+        async move { update(engine, account_id, table, &members).await }
+    }))
+    .await;
+    let iops = format!(
+        "Attempt to change a resource which is still in use: Table IOPS are currently being \
+         updated. Table: {provisioned}"
+    );
+    let mut applied = Vec::new();
+    for (i, answer) in (0..).zip(&answers) {
+        match answer {
+            Ok(desc) => {
+                assert_eq!(desc.table_status, TableStatus::Updating, "change {i}");
+                applied.push(6 + i);
+            }
+            Err(StorageError::IndexesInUse(m)) if *m == iops => {}
+            Err(e) => panic!("change {i}: {e:?}"),
+        }
+    }
+    assert_eq!(
+        applied.len(),
+        1,
+        "changes applied: {applied:?} of {answers:?}"
+    );
+    let desc = describe(engine, account_id, &provisioned).await;
+    assert_eq!(desc.table_status, TableStatus::Updating);
+    let units = (
+        desc.provisioned_throughput.read_capacity_units,
+        desc.provisioned_throughput.write_capacity_units,
+    );
+    assert_eq!(units, (applied[0], applied[0]), "the stored units");
+
+    let desc = update(
+        engine,
+        account_id,
+        &provisioned,
+        &json!({"DeletionProtectionEnabled": false}),
+    )
+    .await
+    .expect("a DeletionProtectionEnabled change inside the window");
+    assert_eq!(
+        desc.table_status,
+        TableStatus::Active,
+        "DeletionProtectionEnabled"
+    );
+    set_delay("0").await;
+}
+
+/// `{"TableName": table}` with `members` added.
+fn request(table: &str, members: &Value) -> Value {
+    let mut body = json!({"TableName": table});
+    for (k, v) in members.as_object().expect("members") {
+        body[k] = v.clone();
+    }
+    body
+}
+
+async fn create(engine: &dyn TableEngine, account_id: &str, table: &str, members: &Value) {
+    let mut body = request(table, members);
+    body["KeySchema"] = json!([{"AttributeName": "pk", "KeyType": "HASH"}]);
+    body["AttributeDefinitions"] = json!([{"AttributeName": "pk", "AttributeType": "S"}]);
+    let input: CreateTableInput = serde_json::from_value(body).expect("CreateTable input");
+    engine
+        .create_table(account_id, input)
+        .await
+        .expect("CreateTable");
+    for _ in 0..100 {
+        if status(engine, account_id, table).await == TableStatus::Active {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{table} is not ACTIVE 10 s after CreateTable");
+}
+
+async fn update(
+    engine: &dyn TableEngine,
+    account_id: &str,
+    table: &str,
+    members: &Value,
+) -> Result<TableDescription, StorageError> {
+    let input: UpdateTableInput =
+        serde_json::from_value(request(table, members)).expect("UpdateTable input");
+    engine.update_table(account_id, input).await
+}
+
+async fn describe(engine: &dyn TableEngine, account_id: &str, table: &str) -> TableDescription {
+    let input = DescribeTableInput {
+        table_name: table.to_owned(),
+    };
+    engine
+        .describe_table(account_id, input)
+        .await
+        .expect("DescribeTable")
+}
+
+async fn status(engine: &dyn TableEngine, account_id: &str, table: &str) -> TableStatus {
+    describe(engine, account_id, table).await.table_status
+}

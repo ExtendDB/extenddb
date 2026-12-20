@@ -22,11 +22,14 @@ use extenddb_core::partiql::plan::{
     key_equality, path_tested_against_values, same_value,
 };
 use extenddb_core::types::{
-    AttributeValue, CancellationReason, KeySchemaElement, KeyType, ScalarAttributeType,
+    AttributeValue, CancellationReason, IndexInfo, KeySchemaElement, KeyType, ScalarAttributeType,
     TableKeyInfo, is_multipart_key_schema,
 };
+use extenddb_storage::error::StorageError;
 
 use super::write::{resolve_av, to_json_value};
+use crate::OperationContext;
+use crate::create_table::storage_err_to_dynamo;
 
 /// The service's refusal for any PartiQL statement whose target (table or
 /// index) has more than one HASH or more than one RANGE key attribute.
@@ -53,6 +56,27 @@ pub(super) fn ensure_single_attribute_keys(
         ));
     }
     Ok(())
+}
+
+/// The index `index` of the table `table_id`, or `None` when the table has no
+/// index of that name or the index is a GSI still backfilling. A statement
+/// that names a backfilling index gets the answers for a missing index. A
+/// reviewer measured other answers on the service on 2026-11-27. The project
+/// has not reproduced them (see `docs/differences-from-dynamodb.md`).
+///
+/// # Errors
+///
+/// A failed read of the catalog.
+pub(super) async fn statement_index(
+    ctx: &OperationContext,
+    table_id: &str,
+    index: &str,
+) -> Result<Option<IndexInfo>, DynamoDbError> {
+    match ctx.storage.index_info_by_table_id(table_id, index).await {
+        Ok(info) => Ok(Some(info)),
+        Err(StorageError::IndexNotFound(_) | StorageError::IndexBackfilling(_)) => Ok(None),
+        Err(e) => Err(storage_err_to_dynamo(e)),
+    }
 }
 
 /// The refusal of a key value whose type is not the one the table defines for
@@ -173,6 +197,15 @@ pub(super) fn key_names(schema: &[KeySchemaElement]) -> (Option<&str>, Option<&s
     (partition, sort)
 }
 
+/// The partition and sort key names of a table's key schema, for the
+/// `KeyNames::table` of a read of one of its indexes.
+pub(super) fn table_keys(schema: &[KeySchemaElement]) -> Option<(&str, Option<&str>)> {
+    match key_names(schema) {
+        (Some(partition), sort) => Some((partition, sort)),
+        (None, _) => None,
+    }
+}
+
 /// The target table name of any parsed statement.
 pub(super) fn statement_table(stmt: &Statement) -> &str {
     match stmt {
@@ -204,6 +237,8 @@ pub(super) fn point_read_key(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     let analysis = WhereAnalysis::new(where_clause, keys, &value_of);
     // A key condition compared with a boolean is not measured in these
@@ -270,6 +305,8 @@ pub(super) fn where_key<'a>(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     let value_of = |op: &Operand| bound_value(op, params).cloned();
     let mut terms = Vec::new();
@@ -415,6 +452,8 @@ pub(super) fn condition_key_refusal(
     let keys = KeyNames {
         partition: pk,
         sort: sk,
+        table: None,
+        global: false,
     };
     condition_key_path(&residual, keys).map(|key| format!("{CONDITION_KEY_REFUSAL}{key}"))
 }
@@ -423,10 +462,10 @@ pub(super) fn condition_key_refusal(
 /// statements share an identity when they address the same item.
 pub(super) fn canonical_identity(table: &str, key: &Map<String, Value>) -> String {
     // A JSON map holds its members in the order the build gives it: the order
-    // they were inserted in when the build includes the MongoDB storage crate
-    // (any build of the whole workspace), name order otherwise. The key is
-    // always built pk before sk, so in either order equal (table, key) pairs
-    // serialise identically.
+    // they were inserted in when the build includes the server, whose crate
+    // turns on serde_json's `preserve_order` feature, name order otherwise.
+    // The key is always built pk before sk, so in either order equal
+    // (table, key) pairs serialise identically.
     serde_json::json!({ "t": table, "k": key }).to_string()
 }
 
@@ -472,10 +511,13 @@ pub(super) fn flatten_and_lossy<'a>(expr: &'a WhereExpr, out: &mut Vec<&'a Where
 ///
 /// Per-statement failures inside a batch surface as short Codes without the
 /// `Exception` suffix, and the call itself stays HTTP 200. `TableName` is echoed
-/// only for an authorization refusal and the failures of the item operation a
-/// statement runs as (see [`StatementError::from_item_error`]); the errors of
-/// reading and translating a statement carry the `Error` object alone,
-/// matching the service. A conditional failure on a
+/// for an authorization refusal, for the failures of the item operation a
+/// statement runs as (see [`StatementError::from_item_error`]), and for every
+/// `TransactionConflict` entry, also one that [`StatementError::from_error`]
+/// makes from a `ServiceUnavailable` raised before the statement reaches its
+/// item. The service's answer for that last case is not measured. The other
+/// errors of reading and translating a statement carry the `Error` object
+/// alone, matching the service. A conditional failure on a
 /// statement that set `ReturnValuesOnConditionCheckFailure` to `ALL_OLD`
 /// carries the existing item on the `Error` itself, never on the entry
 /// (measured 2026-11-02).
@@ -516,10 +558,28 @@ impl StatementError {
                 include_table_name: true,
                 item: None,
             },
-            // Everything else a well-formed statement can raise per-statement is
-            // a validation error (partial key, bad value, key-type mismatch).
+            // A write the backend could not apply now. On MongoDB that is a
+            // write that reached its contention deadline or spent its attempt
+            // budget, which a single-item request answers 503. The engine
+            // answers a transient storage fault, a lost connection among them,
+            // with the same 503, so it takes this entry too. An item that a
+            // transaction holds arrives as `TransactionConflictException`. The
+            // service answers a statement whose item concurrent transactions
+            // hold with this code and message, and the statement's `TableName`
+            // (184 of 184 entries in us-east-1, measured by 2026-11-26).
+            DynamoDbError::ServiceUnavailable(_)
+            | DynamoDbError::TransactionConflictException(_) => Self {
+                code: "TransactionConflict",
+                message: CancellationReason::transaction_conflict()
+                    .message
+                    .unwrap_or_default(),
+                include_table_name: true,
+                item: None,
+            },
+            // Every other error keeps its class as the code the API Reference
+            // lists for a batch statement's error (see `batch_code`).
             other => Self {
-                code: "ValidationError",
+                code: batch_code(other),
                 message: other.message().to_owned(),
                 include_table_name: false,
                 item: None,
@@ -570,6 +630,27 @@ impl StatementError {
             entry.insert("TableName".to_owned(), Value::String(table.to_owned()));
         }
         Value::Object(entry)
+    }
+}
+
+/// The `Code` of a batch statement's error for an error that
+/// [`StatementError::from_error`] has no arm of its own for: the code the API
+/// Reference lists for its class (`BatchStatementError`), so a throttle or a
+/// fault that a backend reports for one statement keeps its class. Any other
+/// class is a validation error: the failures a well-formed statement raises
+/// on its own (partial key, bad value, key-type mismatch).
+fn batch_code(err: &DynamoDbError) -> &'static str {
+    match err {
+        DynamoDbError::ProvisionedThroughputExceededException { .. } => {
+            "ProvisionedThroughputExceeded"
+        }
+        DynamoDbError::ThrottlingException { .. } => "ThrottlingError",
+        DynamoDbError::RequestLimitExceeded { .. } => "RequestLimitExceeded",
+        DynamoDbError::ItemCollectionSizeLimitExceededException { .. } => {
+            "ItemCollectionSizeLimitExceeded"
+        }
+        DynamoDbError::InternalServerError { .. } => "InternalServerError",
+        _ => "ValidationError",
     }
 }
 

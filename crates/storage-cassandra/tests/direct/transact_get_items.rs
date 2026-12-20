@@ -252,7 +252,7 @@ async fn test_transact_get_items_cross_table() {
     let engine = setup_engine().await;
 
     // Create both tables in the same account
-    let account_id = crate::helpers::unique_test_account();
+    let (account_id, _dropped) = crate::helpers::unique_dropped_test_account();
     let table1 =
         TestTable::with_account(&engine, &account_id, "TransactGetCrossTable1", false).await;
     let table2 =

@@ -39,6 +39,9 @@ mod m0004_index_table_base_key;
 #[rustfmt::skip]
 #[allow(clippy::all, deprecated)]
 mod m0011_attribute_name_escape;
+#[rustfmt::skip]
+#[allow(clippy::all, deprecated)]
+mod m0013_escape_control_chars;
 mod postcheck;
 mod registrar;
 mod rows;
@@ -194,6 +197,15 @@ pub(crate) const RELEASED: &[Released] = &[
     },
     Released {
         id: MigrationId::AttributeNameEscape,
+        store: StoreKind::Catalog,
+        checksum: "6213bb92a491bac7ba8477364985340555195b891cd1267c8f4e239d4229f81a",
+        fingerprint: Some("0011_attribute_name_escape/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: Some("sqlx 0.9 takes dynamic SQL only through sqlx::AssertSqlSafe"),
+    },
+    Released {
+        id: MigrationId::AttributeNameEscape,
         store: StoreKind::Data,
         checksum: "284c9e0acc37bc8fe0390188b1fc4b0a74467854b7919c616b525aafff8bba05",
         fingerprint: Some("0011_attribute_name_escape/postgres/1"),
@@ -202,11 +214,56 @@ pub(crate) const RELEASED: &[Released] = &[
         rebless: None,
     },
     Released {
+        id: MigrationId::AttributeNameEscape,
+        store: StoreKind::Data,
+        checksum: "6213bb92a491bac7ba8477364985340555195b891cd1267c8f4e239d4229f81a",
+        fingerprint: Some("0011_attribute_name_escape/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: Some("sqlx 0.9 takes dynamic SQL only through sqlx::AssertSqlSafe"),
+    },
+    Released {
         id: MigrationId::UniqueAccessKeyIds,
         store: StoreKind::Catalog,
         checksum: "5003dffcdb2e46d560d794360fdb7a6a9d5eb000968082450b8bee9a0bc23d02",
         fingerprint: None,
         kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Catalog,
+        checksum: "7b608fee64fc6c8d065d418f858287ba45e1cbc42748238974592fcae215893d",
+        fingerprint: Some("0013_escape_control_chars/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::EscapeControlChars,
+        store: StoreKind::Data,
+        checksum: "7b608fee64fc6c8d065d418f858287ba45e1cbc42748238974592fcae215893d",
+        fingerprint: Some("0013_escape_control_chars/postgres/1"),
+        kind: Kind::Breaking,
+        convergent: false,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::PrincipalCreationSeconds,
+        store: StoreKind::Catalog,
+        checksum: "12965f0eee05fa5e0e4b86446425ad57c61265efc666a982ccae62d6ddd76a1c",
+        fingerprint: None,
+        kind: Kind::Additive,
+        convergent: true,
+        rebless: None,
+    },
+    Released {
+        id: MigrationId::TableClassUpdates,
+        store: StoreKind::Catalog,
+        checksum: "16dd4bfdc4fafae7b772f2b9d43048923af5de798d06c963f6477064db595029",
+        fingerprint: None,
+        kind: Kind::Breaking,
         convergent: true,
         rebless: None,
     },
@@ -338,6 +395,37 @@ pub fn migration(id: MigrationId) -> Migration<PostgresStores> {
         MigrationId::UniqueAccessKeyIds => Migration::NotApplicable(
             "access_key_id is the primary key of access_keys, so an ID can be stored once",
         ),
+        MigrationId::EscapeControlChars => Migration::Applies {
+            kind: Kind::Breaking,
+            // The escape is not idempotent: running the bodies again would
+            // escape the strings written through the API since they ran.
+            convergent: false,
+            bodies: vec![
+                StoreBody::code(
+                    StoreKind::Catalog,
+                    &m0013_escape_control_chars::EscapeBackupItems,
+                    m0013_escape_control_chars::SOURCE,
+                ),
+                StoreBody::code(
+                    StoreKind::Data,
+                    &m0013_escape_control_chars::EscapeDataRows,
+                    m0013_escape_control_chars::SOURCE,
+                ),
+            ],
+        },
+        MigrationId::PrincipalCreationSeconds => Migration::NotApplicable(
+            "the PostgreSQL store reads the creation time of a user or role to the microsecond, \
+             as it stores it, so no aws:userid changes",
+        ),
+        MigrationId::TableClassUpdates => Migration::Applies {
+            kind: Kind::Breaking,
+            convergent: true,
+            bodies: vec![file_body!(
+                StoreKind::Catalog,
+                "migrations",
+                "0015_table_class_updates.sql"
+            )],
+        },
     }
 }
 
@@ -366,7 +454,10 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
         | MigrationId::WarmThroughput
         | MigrationId::AccountMetrics
         | MigrationId::AttributeNameEscape
-        | MigrationId::UniqueAccessKeyIds => RunsIn::Transaction,
+        | MigrationId::UniqueAccessKeyIds
+        | MigrationId::EscapeControlChars
+        | MigrationId::PrincipalCreationSeconds
+        | MigrationId::TableClassUpdates => RunsIn::Transaction,
         MigrationId::IndexTableBaseKey => RunsIn::Autocommit,
     }
 }
@@ -380,7 +471,7 @@ pub(crate) const fn runs_in(id: MigrationId) -> RunsIn {
 /// uses the catalog's server and credentials with `data_database`. In a
 /// catalog with a key ring the row is encrypted under the ring's DEK, and
 /// `data_key` opens it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PostgresTarget {
     /// The catalog database, with the credentials the command was given.
     pub catalog: PgConnectOptions,
@@ -399,6 +490,31 @@ pub struct PostgresTarget {
     /// Whether a status read covers the catalog store alone, reaching no
     /// data database ([`PostgresMigrations::open_for_status`]).
     pub(crate) catalog_store_alone: bool,
+    /// Whether a run leaves out migration 13's check for other sessions
+    /// ([`PostgresTarget::with_other_sessions_allowed`]).
+    pub(crate) other_sessions_allowed: bool,
+}
+
+/// `PgConnectOptions` prints its password with `{:?}`, and the connection
+/// string row holds one, so `Debug` prints neither.
+impl std::fmt::Debug for PostgresTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresTarget")
+            .field("catalog", &"<connection options>")
+            .field("data_database", &self.data_database)
+            .field("data_database_given", &self.data_database_given)
+            .field(
+                "data_connection_row",
+                &self
+                    .data_connection_row
+                    .as_ref()
+                    .map(|_| "<connection string>"),
+            )
+            .field("connect_timeout", &self.connect_timeout)
+            .field("data_key", &self.data_key)
+            .field("catalog_store_alone", &self.catalog_store_alone)
+            .finish()
+    }
 }
 
 /// What opens the `data_database_connection_string` row of a catalog with a
@@ -455,7 +571,19 @@ impl PostgresTarget {
             connect_timeout: Duration::from_secs(10),
             data_key: DataKey::None,
             catalog_store_alone: false,
+            other_sessions_allowed: false,
         }
+    }
+
+    /// Leave out migration 13's check for other sessions on the databases it
+    /// rewrites, for a test harness whose own sessions hold its scratch
+    /// databases (lock holders, observers). Every path an operator runs keeps
+    /// the check, apart from `EXTENDDB_MIGRATE_IGNORE_CONNECTIONS`.
+    #[cfg(any(feature = "test-util", feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_other_sessions_allowed(mut self) -> Self {
+        self.other_sessions_allowed = true;
+        self
     }
 
     /// Open the connection string row of a catalog with a key ring with the
@@ -643,7 +771,7 @@ pub async fn apply_all_migrations(
         for id in MigrationId::ALL {
             for body in migration(id).bodies() {
                 if let extenddb_storage::migrations::Body::File { name, text } = &body.body {
-                    sqlx::raw_sql(text)
+                    sqlx::raw_sql(*text)
                         .execute(catalog)
                         .await
                         .map_err(|e| format!("{name}: {e:?}"))?;
@@ -653,8 +781,9 @@ pub async fn apply_all_migrations(
         return Ok(());
     }
     let data_database = data_options.get_database().unwrap_or("postgres").to_owned();
+    // The harness's own pools hold the scratch databases.
     migrate(
-        &PostgresTarget::new(catalog_options, data_database),
+        &PostgresTarget::new(catalog_options, data_database).with_other_sessions_allowed(),
         "test",
         Duration::ZERO,
     )
@@ -663,5 +792,9 @@ pub async fn apply_all_migrations(
     .map_err(|e| format!("{e:?}"))
 }
 
+#[cfg(test)]
+mod m0013_guard_tests;
+#[cfg(test)]
+mod m0013_tests;
 #[cfg(test)]
 mod tests;

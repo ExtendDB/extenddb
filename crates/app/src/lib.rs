@@ -21,6 +21,20 @@
 //!     })
 //! }
 //! ```
+//!
+//! A backend that adds HTTP routes or a per-request observer calls
+//! [`run_with`] with an [`Extensions`] value; [`run`] is the same call with the
+//! empty default:
+//!
+//! ```ignore
+//! extenddb_app::run_with(
+//!     build,
+//!     extenddb_app::Extensions::default()
+//!         .with_router("/_mybackend/status", status_router())
+//!         .with_request_observer(my_observer)
+//!         .with_console_tab("My backend", "mybackend", page_router()),
+//! )
+//! ```
 
 mod cmd_backup;
 mod cmd_catalog_check;
@@ -39,6 +53,7 @@ mod cmd_verify;
 mod init_helpers;
 mod manage_http;
 mod manage_types;
+mod serve_catalog;
 mod serve_helpers;
 mod util;
 
@@ -50,6 +65,25 @@ use clap::{Parser, Subcommand};
 /// console version string) and re-exported here so a thin `main` only needs the
 /// `extenddb-app` dependency.
 pub use extenddb_server::BuildInfo;
+
+/// A thin binary's extension points, re-exported from `extenddb-server` so a
+/// thin `main` needs only the `extenddb-app` dependency to use them. Pass an
+/// [`Extensions`] to [`run_with`]; [`run`] uses the empty default.
+pub use extenddb_server::{
+    ConsoleIdentity, ConsoleTab, Extensions, RequestObserver, RequestRecord,
+};
+
+/// The console's HTML helpers (`nav_bar`, `layout_with_version_csrf`, `escape`),
+/// so a console tab's page renders the console's layout from its
+/// [`ConsoleIdentity`] with the one `extenddb-app` dependency.
+pub mod console_html {
+    pub use extenddb_server::console::html::*;
+}
+
+/// The `axum` the server is built with, so a thin binary builds its
+/// [`Extensions::http`] routers against the same `Router` type without naming
+/// the version itself.
+pub use extenddb_server::axum;
 
 #[derive(Parser)]
 #[command(name = "extenddb", about = "ExtendDB — DynamoDB-compatible API server")]
@@ -102,12 +136,28 @@ enum Command {
 /// Parse the command line and dispatch the selected subcommand.
 ///
 /// The backend must already be installed via
-/// [`extenddb_storage::set_backend`] before this is called.
+/// [`extenddb_storage::set_backend`] before this is called. The same as
+/// [`run_with`] with the empty [`Extensions::default`].
 ///
 /// # Errors
 ///
 /// Returns any error produced by the selected subcommand.
 pub fn run(build: BuildInfo) -> anyhow::Result<()> {
+    run_with(build, Extensions::default())
+}
+
+/// Parse the command line and dispatch the selected subcommand, handing a thin
+/// binary's [`Extensions`] to the `serve` subcommand.
+///
+/// The backend must already be installed via
+/// [`extenddb_storage::set_backend`] before this is called. Every subcommand
+/// other than `serve` ignores the extensions, so a binary that passes routers
+/// or an observer keeps the full command line.
+///
+/// # Errors
+///
+/// Returns any error produced by the selected subcommand.
+pub fn run_with(build: BuildInfo, extensions: Extensions) -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     if cli.version {
@@ -116,7 +166,7 @@ pub fn run(build: BuildInfo) -> anyhow::Result<()> {
     }
 
     match cli.command.unwrap_or(Command::Version) {
-        Command::Serve(args) => cmd_serve::run(&args, build),
+        Command::Serve(args) => cmd_serve::run(&args, build, extensions),
         Command::Init(args) => {
             let code = run_interactive(cmd_init::run(args, build.version))?;
             if code != 0 {
@@ -164,7 +214,7 @@ pub fn run(build: BuildInfo) -> anyhow::Result<()> {
         }
         Command::Settings(args) => run_interactive(cmd_settings::run(args)),
         Command::Manage(args) => run_interactive(cmd_manage::run(args)),
-        Command::CatalogCheck(args) => run_interactive(cmd_catalog_check::run(args)),
+        Command::CatalogCheck(args) => run_interactive(cmd_catalog_check::run(args, build.version)),
         Command::EncryptionKey(args) => {
             let code = run_interactive(cmd_encryption_key::run(args))?;
             if code != 0 {
@@ -224,7 +274,19 @@ fn print_version(build: BuildInfo) {
 fn run_interactive<T>(
     future: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    // The warning about unread connection string parameters is logged when
+    // the configuration loads, so it goes to stderr: `manage` connects to no
+    // database and its stdout is JSON. Other events stay on stdout.
+    let writer = std::io::stderr
+        .with_filter(extenddb_server::log_filter::is_unread_parameter_warning)
+        .or_else(std::io::stdout);
     tracing_subscriber::fmt()
+        .with_writer(writer)
+        .finish()
+        .with(extenddb_server::log_filter::driver_parameter_filter())
         .try_init()
         .unwrap_or_else(|e| eprintln!("Warning: logging init failed: {e}"));
     let runtime = tokio::runtime::Builder::new_current_thread()

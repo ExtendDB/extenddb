@@ -22,7 +22,9 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::{Expr, ExpressionMaps, apply_update_validated, evaluate_condition};
+use extenddb_core::expression::{
+    Expr, ExpressionKind, ExpressionMaps, apply_update_validated, evaluate_condition,
+};
 use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{Operand, UpdateStatement};
 use extenddb_core::partiql::params::NESTING_MESSAGE;
@@ -34,6 +36,7 @@ use extenddb_core::validation::{
     validate_attribute_values_nesting_depth, validate_item_nesting_depth, validate_key_only,
     validate_key_sizes,
 };
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use super::SingleRequest;
@@ -41,7 +44,9 @@ use super::common;
 use super::write::{UpdateParts, build_update_parts};
 use crate::OperationContext;
 use crate::create_table::{storage_err_to_dynamo, storage_err_to_dynamo_with_ccf};
-use crate::expression_helpers::{build_expression_maps, parse_condition_expr, parse_update_expr};
+use crate::expression_helpers::{
+    build_expression_maps, parse_condition_checked, parse_update_expr_checked,
+};
 use crate::transact_write_helpers::validate_no_key_updates;
 
 /// The item check's message on a PartiQL write (measured 2026-11-02).
@@ -143,9 +148,17 @@ async fn evaluate_without_writing(
     let names: HashMap<String, String> = from_wire(&parts.names)?;
     let values: HashMap<String, AttributeValue> = from_wire(&parts.values)?;
     let maps = build_expression_maps(Some(&names), Some(&values));
-    let actions = parse_update_expr(&parts.update_expression, &ctx.limits)?;
+    // `update_item` checks the whole condition, syntax then semantics, before
+    // the update expression, and both before the key-update refusal.
+    let condition = parse_condition_checked(
+        &parts.condition,
+        &maps,
+        &ctx.limits,
+        true,
+        ExpressionKind::Condition,
+    )?;
+    let actions = parse_update_expr_checked(&parts.update_expression, &maps, &ctx.limits)?;
     validate_no_key_updates(&actions, &key_info, &maps)?;
-    let condition = parse_condition_expr(&parts.condition, &ctx.limits)?;
 
     // The condition is evaluated against the stored item, or an empty one, and
     // the update applied to the stored item, as `update_item` does.
@@ -179,9 +192,11 @@ async fn stored_item_if_condition_holds(
     maps: &ExpressionMaps,
     on_failure: ReturnValuesOnConditionCheckFailure,
 ) -> Result<Option<Item>, DynamoDbError> {
+    // A write condition is evaluated against the item every acknowledged write
+    // has reached, so the read is consistent.
     let stored = ctx
         .storage
-        .get_item(key_info, key)
+        .get_item(key_info, key, ReadOptions::new(true))
         .await
         .map_err(storage_err_to_dynamo)?;
     if evaluate_condition(condition, stored.as_ref().unwrap_or(&Item::new()), maps)? {
@@ -356,7 +371,8 @@ impl MemberTarget {
             return Ok(None);
         };
         let maps = build_expression_maps(Some(&self.names), Some(&self.values));
-        let condition = parse_condition_expr(text, &ctx.limits)?;
+        let condition =
+            parse_condition_checked(text, &maps, &ctx.limits, true, ExpressionKind::Condition)?;
         match stored_item_if_condition_holds(
             ctx,
             &self.key_info,

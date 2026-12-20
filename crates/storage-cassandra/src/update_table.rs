@@ -13,7 +13,10 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{
-    effective_attribute_definitions, warm_throughput_record_for_create, warm_throughput_record_json,
+    StoredCapacity, TableThroughputRecord, answer_status, capacity_change_in_window,
+    changes_capacity, class_change_in_window, effective_attribute_definitions, enters_updating,
+    refuse_unless_active, table_class_updates, warm_throughput_record_for_create,
+    warm_throughput_record_json,
 };
 
 use crate::CassandraEngine;
@@ -32,7 +35,9 @@ impl CassandraEngine {
             &self.session,
             &format!(
                 "SELECT table_id, table_status, key_schema, attribute_definitions, \
-                 billing_mode, provisioned_throughput, stream_specification, stream_label \
+                 billing_mode, provisioned_throughput, stream_specification, stream_label, \
+                 table_class, status_transition_at, table_class_updates, \
+                 restore_source_backup_arn \
                  FROM {catalog_ks}.tables WHERE account_id = ? AND table_name = ?"
             ),
             cdrs_tokio::query_values!(account_id, input.table_name.as_str()),
@@ -43,56 +48,56 @@ impl CassandraEngine {
 
         let status: String =
             crate::cassandra_util::get_column(&row, "table_status", "update_table")?;
-        if status != "ACTIVE" {
-            return Err(StorageError::TableNotActive(input.table_name.clone()));
-        }
+        let restore_source: Option<String> =
+            row.get_by_name("restore_source_backup_arn").ok().flatten();
+        refuse_unless_active(&status, restore_source.is_some(), &input.table_name)?;
         let table_id: String = crate::cassandra_util::get_column(&row, "table_id", "update_table")?;
         let ks_json: String =
             crate::cassandra_util::get_column(&row, "key_schema", "update_table")?;
         let ad_json: String =
             crate::cassandra_util::get_column(&row, "attribute_definitions", "update_table")?;
 
+        let stored_bm: Option<String> = row.get_by_name("billing_mode").ok().flatten();
+        let current_pt_str: Option<String> =
+            row.get_by_name("provisioned_throughput").ok().flatten();
+        let (cur_rcu, cur_wcu) = current_pt_str
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .map_or((0, 0), |v| {
+                let rcu = v
+                    .get("ReadCapacityUnits")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let wcu = v
+                    .get("WriteCapacityUnits")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                (rcu, wcu)
+            });
+
         // No-op rejection: PROVISIONED billing with identical throughput values.
         if matches!(input.billing_mode, Some(BillingMode::Provisioned))
             && let Some(ref pt) = input.provisioned_throughput
         {
-            let current_bm: Option<String> = row.get_by_name("billing_mode").ok().flatten();
-            let current_pt_str: Option<String> =
-                row.get_by_name("provisioned_throughput").ok().flatten();
-            let is_provisioned =
-                current_bm.as_deref() == Some("PROVISIONED") || current_bm.is_none();
-            if is_provisioned {
-                let (cur_rcu, cur_wcu) = current_pt_str
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .map_or((0, 0), |v| {
-                        let rcu = v
-                            .get("ReadCapacityUnits")
-                            .and_then(serde_json::Value::as_i64)
-                            .unwrap_or(0);
-                        let wcu = v
-                            .get("WriteCapacityUnits")
-                            .and_then(serde_json::Value::as_i64)
-                            .unwrap_or(0);
-                        (rcu, wcu)
-                    });
-                if cur_rcu == pt.read_capacity_units && cur_wcu == pt.write_capacity_units {
-                    return Err(StorageError::NoOpUpdate(format!(
-                        "The provisioned throughput for the table will not change. \
-                         The requested value equals the current value. \
-                         Current ReadCapacityUnits provisioned for the table: {}. \
-                         Requested ReadCapacityUnits: {}. \
-                         Current WriteCapacityUnits provisioned for the table: {}. \
-                         Requested WriteCapacityUnits: {}.",
-                        cur_rcu, pt.read_capacity_units, cur_wcu, pt.write_capacity_units
-                    )));
-                }
+            let is_provisioned = stored_bm.as_deref() == Some("PROVISIONED") || stored_bm.is_none();
+            if is_provisioned
+                && cur_rcu == pt.read_capacity_units
+                && cur_wcu == pt.write_capacity_units
+            {
+                return Err(StorageError::NoOpUpdate(format!(
+                    "The provisioned throughput for the table will not change. \
+                     The requested value equals the current value. \
+                     Current ReadCapacityUnits provisioned for the table: {}. \
+                     Requested ReadCapacityUnits: {}. \
+                     Current WriteCapacityUnits provisioned for the table: {}. \
+                     Requested WriteCapacityUnits: {}.",
+                    cur_rcu, pt.read_capacity_units, cur_wcu, pt.write_capacity_units
+                )));
             }
         }
 
         // Reject ProvisionedThroughput when the effective billing mode is PAY_PER_REQUEST.
         // Covers the case where BillingMode is omitted but the table is already PAY_PER_REQUEST.
         if input.provisioned_throughput.is_some() {
-            let stored_bm: Option<String> = row.get_by_name("billing_mode").ok().flatten();
             let effective_ppr = match input.billing_mode {
                 Some(BillingMode::PayPerRequest) => true,
                 Some(BillingMode::Provisioned) => false,
@@ -104,6 +109,65 @@ impl CassandraEngine {
                 ));
             }
         }
+
+        // A capacity change is refused inside a window it reads here, and its
+        // write of the `tables` row is conditional on the window it read, so
+        // of changes sent at the same moment one applies.
+        let transition_at: Option<i64> = row
+            .get_by_name("status_transition_at")
+            .map_err(|e| StorageError::Internal(format!("Parse status_transition_at: {e}")))?;
+        let stored_table_class: Option<String> = row.get_by_name("table_class").ok().flatten();
+        let stored = StoredCapacity {
+            pay_per_request: stored_bm.as_deref() == Some("PAY_PER_REQUEST"),
+            units: (cur_rcu, cur_wcu),
+            table_class: stored_table_class.as_deref(),
+        };
+        let capacity_change = changes_capacity(&input, &stored);
+        if capacity_change
+            && transition_at.is_some_and(|at| at > chrono::Utc::now().timestamp_millis())
+        {
+            return Err(capacity_change_in_window(&input.table_name));
+        }
+        let opens_window = enters_updating(&input, &stored);
+        // Counted on the value read here. The write of the `tables` row below
+        // of a request that names a TableClass is conditional on it, so of
+        // class changes sent at the same moment no more than the limit apply,
+        // and none is left uncounted.
+        let class_read: Option<String> = row.get_by_name("table_class_updates").ok().flatten();
+        let updating = if input.table_class.is_some()
+            && transition_at.is_some_and(|at| at > chrono::Utc::now().timestamp_millis())
+        {
+            Some(self.control_plane_delay_secs().await)
+        } else {
+            None
+        };
+        let class_updates = match table_class_updates(
+            &input,
+            stored.table_class,
+            class_read.as_deref(),
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+            updating,
+        ) {
+            Ok(updates) => updates,
+            Err((refusal, store)) => {
+                // Conditional on the value read, as the write of a counted
+                // change: a value that another request wrote since is kept.
+                if let Some(updates) = store {
+                    self.write_tables_row(
+                        account_id,
+                        &input.table_name,
+                        &[("table_class_updates", Value::from(updates.as_str()))],
+                        &table_id,
+                        None,
+                        None,
+                        None,
+                        Some(class_read.as_deref()),
+                    )
+                    .await?;
+                }
+                return Err(refusal);
+            }
+        };
 
         // Collect column updates for `tables`. These will be executed as a single
         // LWT UPDATE ... IF EXISTS to avoid mixing plain/LWT writes on a row
@@ -133,9 +197,30 @@ impl CassandraEngine {
             add_update!("billing_mode", bm_str);
         }
 
+        // The end of the UPDATING window this request opens, in epoch
+        // milliseconds, written to `status_transition_at` below.
+        let updating_until = if opens_window {
+            let delay_secs = self.control_plane_delay_secs().await;
+            (delay_secs > 0.0).then(|| {
+                #[allow(clippy::cast_possible_truncation)]
+                let delay_ms = (delay_secs * 1000.0) as i64;
+                (chrono::Utc::now() + chrono::Duration::milliseconds(delay_ms)).timestamp_millis()
+            })
+        } else {
+            None
+        };
+
         if let Some(pt) = &input.provisioned_throughput {
-            let pt_json =
-                serde_json::to_string(pt).map_err(|e| StorageError::Internal(e.to_string()))?;
+            let stored_pt: Option<String> =
+                row.get_by_name("provisioned_throughput").ok().flatten();
+            let record = TableThroughputRecord::for_update(
+                stored_pt.and_then(|s| serde_json::from_str(&s).ok()),
+                stored_bm.as_deref() != Some("PAY_PER_REQUEST"),
+                pt,
+                updating_until.map(crate::cassandra_util::millis_to_seconds_f64),
+            );
+            let pt_json = serde_json::to_string(&record)
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
             add_update!("provisioned_throughput", pt_json.as_str());
         }
 
@@ -146,11 +231,18 @@ impl CassandraEngine {
         if let Some(tc) = &input.table_class {
             add_update!("table_class", tc.as_str());
         }
+        if let Some(updates) = &class_updates {
+            add_update!("table_class_updates", updates.as_str());
+        }
 
         if let Some(odt) = &input.on_demand_throughput {
             let odt_json =
                 serde_json::to_string(odt).map_err(|e| StorageError::Internal(e.to_string()))?;
             add_update!("on_demand_throughput", odt_json.as_str());
+        }
+
+        if let Some(at) = updating_until {
+            add_update!("status_transition_at", at);
         }
 
         // WarmThroughput on the table and on updated indexes: stored as sent,
@@ -162,7 +254,13 @@ impl CassandraEngine {
         let mut warm_read: Option<String> = None;
         if let Some(spec) = &input.warm_throughput {
             let merge = self
-                .merged_table_warm_throughput(account_id, &input.table_name, spec)
+                .merged_table_warm_throughput(
+                    account_id,
+                    &input.table_name,
+                    &table_id,
+                    spec,
+                    input.provisioned_throughput.as_ref(),
+                )
                 .await?;
             add_update!("warm_throughput", merge.merged.as_str());
             warm_read = merge.read;
@@ -429,6 +527,8 @@ impl CassandraEngine {
                 indexes_batch,
                 indexes_batch_has_statements,
                 pending_stream,
+                capacity_change.then_some(transition_at),
+                input.table_class.is_some().then_some(class_read.as_deref()),
                 &table_id,
                 &gsi_creates,
                 &gsi_deletes,
@@ -447,7 +547,10 @@ impl CassandraEngine {
                  until it expires: {error}"
             );
         }
-        outcome
+        outcome.map(|mut desc| {
+            answer_status(&mut desc, opens_window);
+            desc
+        })
     }
 
     /// Apply the catalog batch and the post-batch DDL for `update_table`.
@@ -464,6 +567,8 @@ impl CassandraEngine {
         indexes_batch: BatchQueryBuilder,
         indexes_batch_has_statements: bool,
         pending_stream: Option<crate::stream_lifecycle::PendingStream>,
+        transition_read: Option<Option<i64>>,
+        class_read: Option<Option<&str>>,
         table_id: &str,
         gsi_creates: &[(String, String)],
         gsi_deletes: &[String],
@@ -526,6 +631,8 @@ impl CassandraEngine {
                         pending_stream
                             .as_ref()
                             .map(|p| (p.read_specification.as_deref(), p.read_label.as_deref())),
+                        transition_read,
+                        class_read,
                     )
                     .await
                     .inspect_err(|_e| {
@@ -548,6 +655,25 @@ impl CassandraEngine {
                 if written {
                     break Ok(true);
                 }
+                if let Some(read) = transition_read
+                    && let Err(e) = self
+                        .refuse_capacity_change_in_window(
+                            account_id,
+                            &input.table_name,
+                            table_id,
+                            read,
+                        )
+                        .await
+                {
+                    break Err(e);
+                }
+                if let Some(read) = class_read
+                    && let Err(e) = self
+                        .refuse_counted_class_change(account_id, &input.table_name, table_id, read)
+                        .await
+                {
+                    break Err(e);
+                }
                 // The write did not apply for one of these reasons:
                 // - The row is gone, or it holds a table created again under
                 //   the same name.
@@ -555,12 +681,11 @@ impl CassandraEngine {
                 // - Another UpdateTable wrote the warm throughput after this
                 //   request read it.
                 // The loop retries only the last case, merged again over what
-                // that request wrote. With a stream change pending, the other
-                // two end the loop, and the code below answers them. Without
-                // one, the merge reads the record by name, so the loop retries
-                // a table created again until MERGE_ATTEMPTS and then answers
-                // Internal. A stream change that finds its table and stream
-                // fields as it read them ran into a warm throughput write.
+                // that request wrote. The merge answers TableNotFound for the
+                // first case, and with a stream change pending the second ends
+                // the loop too; the code below answers both. A stream change
+                // that finds its table and stream fields as it read them ran
+                // into a warm throughput write.
                 let (Some(col), Some(spec)) = (warm_col, input.warm_throughput.as_ref()) else {
                     break Ok(false);
                 };
@@ -586,7 +711,13 @@ impl CassandraEngine {
                     ));
                 }
                 match self
-                    .merged_table_warm_throughput(account_id, &input.table_name, spec)
+                    .merged_table_warm_throughput(
+                        account_id,
+                        &input.table_name,
+                        table_id,
+                        spec,
+                        input.provisioned_throughput.as_ref(),
+                    )
                     .await
                 {
                     Ok(merge) => {
@@ -753,6 +884,25 @@ impl CassandraEngine {
                         return Err(e);
                     }
 
+                    // Answer once every live node has the table (#1610), so a
+                    // write sent after the answer finds it on whichever node
+                    // it reaches. Such a write can still fail while the
+                    // recovery pass that this answer wakes drops the table
+                    // and creates it again. A synchronous index writes into
+                    // the table from the CREATING row on, so a write sent
+                    // before the answer can still reach a node without it
+                    // (#1670). When the nodes do not agree in time, the
+                    // index stays CREATING: the backfill recovery waits
+                    // again before it drops the table.
+                    if let Err(e) = crate::migrations::wait_for_agreement(
+                        &self.session,
+                        crate::migrations::AGREEMENT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        tracing::warn!("UpdateTable {}: {e}", input.table_name);
+                    }
+
                     // The backfill recovery worker picks up any CREATING index
                     // with a null or stale heartbeat. Wake it immediately so
                     // the new index doesn't wait for the periodic scan interval.
@@ -775,6 +925,7 @@ impl CassandraEngine {
     /// `true` when the write applied. Public for the direct tests, which run
     /// it against a row that does not exist.
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn write_tables_row(
         &self,
         account_id: &str,
@@ -783,14 +934,21 @@ impl CassandraEngine {
         table_id: &str,
         warm_read: Option<Option<&str>>,
         stream_read: Option<(Option<&str>, Option<&str>)>,
+        transition_read: Option<Option<i64>>,
+        class_read: Option<Option<&str>>,
     ) -> Result<bool, StorageError> {
         let set_clause = set
             .iter()
             .map(|(col, _)| format!("{col} = ?"))
             .collect::<Vec<_>>()
             .join(", ");
-        let (condition, condition_values) =
-            tables_write_condition(table_id, warm_read, stream_read);
+        let (condition, condition_values) = tables_write_condition(
+            table_id,
+            warm_read,
+            stream_read,
+            transition_read,
+            class_read,
+        );
         let cql = format!(
             "UPDATE {}.tables SET {set_clause} \
              WHERE account_id = ? AND table_name = ? {condition}",
@@ -804,6 +962,79 @@ impl CassandraEngine {
             crate::cassandra_util::query_lwt(&self.session, &cql, QueryValues::SimpleValues(vals))
                 .await?;
         crate::cassandra_util::lwt_applied(&result)
+    }
+
+    /// The refusal of a capacity change whose conditional write of the
+    /// `tables` row did not apply because another change opened an UPDATING
+    /// window after this request read `read` from the row. `Ok` when the row
+    /// of table `table_id` still holds `read`.
+    async fn refuse_capacity_change_in_window(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        table_id: &str,
+        read: Option<i64>,
+    ) -> Result<(), StorageError> {
+        let catalog_ks = self.catalog_keyspace();
+        let row = crate::cassandra_util::query_rows_serial::<StorageError>(
+            &self.session_arc(),
+            &format!(
+                "SELECT table_id, status_transition_at FROM {catalog_ks}.tables \
+                 WHERE account_id = ? AND table_name = ?"
+            ),
+            cdrs_tokio::query_values!(account_id, table_name),
+            "update_table window re-read",
+        )
+        .await?
+        .into_iter()
+        .next();
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let id: Option<String> = row.get_by_name("table_id").ok().flatten();
+        let at: Option<i64> = row.get_by_name("status_transition_at").ok().flatten();
+        if id.as_deref() == Some(table_id) && at.is_some() && at != read {
+            return Err(capacity_change_in_window(table_name));
+        }
+        Ok(())
+    }
+
+    /// The refusal of a request naming a `TableClass` whose conditional write
+    /// of the `tables` row did not apply because another request counted a
+    /// class change after this request read `read` from the row: the
+    /// service's refusal of a `TableClass` while a class change applies, with
+    /// the class the row now holds. `Ok` when the row of table `table_id`
+    /// still holds `read`, holds another table, or is gone.
+    async fn refuse_counted_class_change(
+        &self,
+        account_id: &str,
+        table_name: &str,
+        table_id: &str,
+        read: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let catalog_ks = self.catalog_keyspace();
+        let row = crate::cassandra_util::query_rows_serial::<StorageError>(
+            &self.session_arc(),
+            &format!(
+                "SELECT table_id, table_class, table_class_updates FROM {catalog_ks}.tables \
+                 WHERE account_id = ? AND table_name = ?"
+            ),
+            cdrs_tokio::query_values!(account_id, table_name),
+            "update_table class updates re-read",
+        )
+        .await?
+        .into_iter()
+        .next();
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let id: Option<String> = row.get_by_name("table_id").ok().flatten();
+        let updates: Option<String> = row.get_by_name("table_class_updates").ok().flatten();
+        if id.as_deref() == Some(table_id) && updates.as_deref() != read {
+            let class: Option<String> = row.get_by_name("table_class").ok().flatten();
+            return Err(class_change_in_window(table_name, class.as_deref()));
+        }
+        Ok(())
     }
 }
 
@@ -821,15 +1052,25 @@ impl CassandraEngine {
 /// without a stream (both stream columns null) that runs after a DeleteTable
 /// would write a row holding only the columns it sets. A table created again
 /// under the same name has another `table_id` and fails the condition too.
-/// With neither, the write is conditional on the row existing.
+/// `transition_read` is the `status_transition_at` a capacity change read: a
+/// window that another change opened since fails the write. `class_read` is
+/// the `table_class_updates` a request that names a `TableClass` read: a
+/// class change that another request counted since fails the write. With none of
+/// the four, the write is conditional on the row existing.
 fn tables_write_condition(
     table_id: &str,
     warm_read: Option<Option<&str>>,
     stream_read: Option<(Option<&str>, Option<&str>)>,
+    transition_read: Option<Option<i64>>,
+    class_read: Option<Option<&str>>,
 ) -> (String, Vec<Value>) {
     let mut parts = Vec::new();
     let mut values = Vec::new();
-    if warm_read.is_some() || stream_read.is_some() {
+    if warm_read.is_some()
+        || stream_read.is_some()
+        || transition_read.is_some()
+        || class_read.is_some()
+    {
         parts.push("table_id = ?");
         values.push(Value::from(table_id));
     }
@@ -842,6 +1083,14 @@ fn tables_write_condition(
         values.push(Value::from(specification));
         parts.push("stream_label = ?");
         values.push(Value::from(label));
+    }
+    if let Some(read) = transition_read {
+        parts.push("status_transition_at = ?");
+        values.push(Value::from(read));
+    }
+    if let Some(read) = class_read {
+        parts.push("table_class_updates = ?");
+        values.push(Value::from(read));
     }
     if parts.is_empty() {
         return ("IF EXISTS".to_owned(), values);
@@ -862,7 +1111,16 @@ mod tests {
         warm_read: Option<Option<&str>>,
         stream_read: Option<(Option<&str>, Option<&str>)>,
     ) -> (String, Vec<Value>) {
-        let (text, values) = tables_write_condition(TID, warm_read, stream_read);
+        condition_with_window(warm_read, stream_read, None)
+    }
+
+    fn condition_with_window(
+        warm_read: Option<Option<&str>>,
+        stream_read: Option<(Option<&str>, Option<&str>)>,
+        transition_read: Option<Option<i64>>,
+    ) -> (String, Vec<Value>) {
+        let (text, values) =
+            tables_write_condition(TID, warm_read, stream_read, transition_read, None);
         assert_eq!(text.matches('?').count(), values.len(), "{text}");
         (text, values)
     }
@@ -919,5 +1177,30 @@ mod tests {
                 ]
             )
         );
+
+        // A capacity change binds the `status_transition_at` it read: null on
+        // a table that never opened a window.
+        let window = "IF table_id = ? AND status_transition_at = ?".to_owned();
+        assert_eq!(
+            condition_with_window(None, None, Some(None)),
+            (window.clone(), vec![Value::from(TID), Value::Null])
+        );
+        assert_eq!(
+            condition_with_window(None, None, Some(Some(1_764_000_000_000))),
+            (
+                window,
+                vec![Value::from(TID), Value::from(1_764_000_000_000_i64)]
+            )
+        );
+
+        // A counted TableClass change binds the `table_class_updates` it
+        // read: null on a table whose class never changed.
+        let class = "IF table_id = ? AND table_class_updates = ?".to_owned();
+        for read in [None, Some("[1797000000]")] {
+            assert_eq!(
+                tables_write_condition(TID, None, None, None, Some(read)),
+                (class.clone(), vec![Value::from(TID), Value::from(read)])
+            );
+        }
     }
 }
