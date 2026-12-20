@@ -35,20 +35,13 @@ const LIST_PAGE: i32 = 100;
 /// (#NNNN).
 const BEING_CREATED_SECONDS: f64 = 2.0;
 
-/// The request that [`enforce_create_table`] checks the table of.
-#[derive(Clone, Copy)]
-pub(crate) enum CreatedBy {
-    CreateTable,
-    ImportTable,
-}
-
 /// Refuse a `CreateTable`, or the table of an `ImportTable`, that the
 /// account's limits do not admit.
 ///
 /// The service reports a taken name ahead of any limit (measured), so a name
 /// the account already holds gets `ResourceInUseException` here: from
 /// `taken_name` for a `CreateTable`, and `Table already exists` for an
-/// `ImportTable`. The service gives an `ImportTable` of a `CREATING` table's
+/// `ImportTable` (`import`). The service gives an `ImportTable` of a `CREATING` table's
 /// name that text from 1.25 to 3.5 s after the `CreateTable` on, and accepted
 /// it before that (measured on 2026-12-19). A `DeleteTable` of that name
 /// between this read and the create then cannot let the create through
@@ -66,15 +59,14 @@ pub(crate) enum CreatedBy {
 pub(crate) async fn enforce_create_table(
     ctx: &OperationContext,
     input: &CreateTableInput,
-    created_by: CreatedBy,
+    import: bool,
 ) -> Result<(), DynamoDbError> {
     let names = table_names(ctx).await?;
     if names.contains(&input.table_name) {
-        return Err(match created_by {
-            CreatedBy::CreateTable => taken_name(ctx, &input.table_name).await,
-            CreatedBy::ImportTable => {
-                storage_err_to_dynamo(StorageError::TableAlreadyExists(input.table_name.clone()))
-            }
+        return Err(if import {
+            storage_err_to_dynamo(StorageError::TableAlreadyExists(input.table_name.clone()))
+        } else {
+            taken_name(ctx, &input.table_name).await
         });
     }
     if limits::create_table_capacity(input).is_some() {

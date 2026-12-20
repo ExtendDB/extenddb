@@ -66,13 +66,17 @@ fn create_with_index(name: &str, read: i64, index_read: i64) -> Op {
     Op::Create(request)
 }
 
-fn on_demand(name: &str) -> Op {
-    Op::Create(json!({
+fn on_demand_request(name: &str) -> Value {
+    json!({
         "TableName": name,
         "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],
         "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
         "BillingMode": "PAY_PER_REQUEST",
-    }))
+    })
+}
+
+fn on_demand(name: &str) -> Op {
+    Op::Create(on_demand_request(name))
 }
 
 fn update(name: &str, read: i64, write: i64) -> Op {
@@ -458,9 +462,7 @@ async fn create_table_and_update_table_apply_the_account_limits() {
     // create through unchecked.
     let taken: extenddb_core::types::CreateTableInput =
         serde_json::from_value(provisioned("lim-a", 1_000, 1)).expect("a request");
-    let answer = super::enforce_create_table(&ctx, &taken, super::CreatedBy::CreateTable)
-        .await
-        .err();
+    let answer = super::enforce_create_table(&ctx, &taken, false).await.err();
     assert_eq!(
         answer.as_ref().map(|e| (e.error_type(), e.message())),
         Some(("ResourceInUseException", "Table already exists: lim-a"))
@@ -536,10 +538,7 @@ async fn a_creating_restore_target_keeps_its_refusals() {
         spool_host: None,
         owner_generation: 0,
     };
-    let Op::Create(target) = on_demand("restored") else {
-        unreachable!()
-    };
-    let target = serde_json::from_value(target).expect("a request");
+    let target = serde_json::from_value(on_demand_request("restored")).expect("a request");
     let (_restored, _claim) = ctx
         .storage
         .claim_restore(&account, target, &registration)
@@ -563,10 +562,7 @@ async fn a_creating_restore_target_keeps_its_refusals() {
         let protection = json!({ "TableName": name, "DeletionProtectionEnabled": false });
         assert_eq!(send(&ctx, Op::Update(protection)).await, update, "{name}");
         assert_eq!(send(&ctx, on_demand(name)).await, create, "{name}");
-        let Op::Create(parameters) = on_demand(name) else {
-            unreachable!()
-        };
-        let imported = send(&ctx, Op::Import(import(&file, parameters))).await;
+        let imported = send(&ctx, Op::Import(import(&file, on_demand_request(name)))).await;
         assert_eq!(imported, exists(name), "{name}");
     }
 }

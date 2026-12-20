@@ -124,12 +124,7 @@ pub async fn handle_create_table(
 
     // After the definition checks, as the service orders it: the table quota
     // and the provisioned-capacity maxima.
-    crate::table_limits::enforce_create_table(
-        ctx,
-        &input,
-        crate::table_limits::CreatedBy::CreateTable,
-    )
-    .await?;
+    crate::table_limits::enforce_create_table(ctx, &input, false).await?;
 
     let table_name = input.table_name.clone();
     // Kept for the post-condition check below, since `input` is moved into the

@@ -77,12 +77,7 @@ pub(super) async fn import_table(
         )));
     }
 
-    crate::table_limits::enforce_create_table(
-        ctx,
-        &create_input,
-        crate::table_limits::CreatedBy::ImportTable,
-    )
-    .await?;
+    crate::table_limits::enforce_create_table(ctx, &create_input, true).await?;
 
     let table_desc = ctx
         .storage
