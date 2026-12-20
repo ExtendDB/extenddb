@@ -321,6 +321,19 @@ fn the_earlier_checks_answer_first() {
             ),
             "No defined key schema for index: ls1",
         ),
+        // Without a long name, the bound leaves the order alone: ExtendDB
+        // answers a name defined twice ahead of an empty GSI key schema. The
+        // service answers the empty key schema first (`Value '[]' at
+        // 'globalSecondaryIndexes.1.member.keySchema'`, measured 2026-12-20,
+        // four times). This row pins the current ExtendDB answer.
+        (
+            table(
+                json!([hash("pk")]),
+                &["pk", "pk"],
+                json!({ "GlobalSecondaryIndexes": [index("gs1", json!([]))] }),
+            ),
+            "Attribute Name is duplicated: pk",
+        ),
         // An empty GSI key schema, before the turn of a long LSI or GSI key.
         (
             table(

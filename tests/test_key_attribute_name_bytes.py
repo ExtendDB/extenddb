@@ -27,8 +27,9 @@ before the stream specification, a vector attribute that is also defined, a
 definition no key uses beside a vector index, and an existing table of the
 same name. Each row was sent to the service in us-east-1 twice, on
 2026-12-16, and on 2026-12-20 for a table key schema that names one long
-attribute as HASH and RANGE and for the empty index key schemas beside an
-LSI key or a second GSI.
+attribute as HASH and RANGE, for the empty index key schemas beside an LSI
+key or a second GSI, and for an empty GSI key schema beside a short name
+defined twice.
 
 Dual-target against Amazon DynamoDB and ExtendDB.
 """
@@ -39,7 +40,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 import raw_signed_request
-from conftest import wait_for_active
+from conftest import _is_real_dynamodb, wait_for_active
 from test_key_attribute_name_length import K256, LONG, ad, defs, gsi, index, key, ks, refusal
 from test_key_schema_repeated_attribute import refused_create
 
@@ -1108,6 +1109,16 @@ def test_a_search_schema_name_is_answered_before_an_existing_table(
     assert (status, answer.get("message", answer.get("Message"))) == (400, BYTES), answer
 
 
+# Without a long name, ExtendDB answers a name defined twice ahead of an
+# empty GSI key schema, which the service answers first. The mark expects an
+# AssertionError, so an answer of the byte sentence still fails.
+SHORT_NAME_DEFINED_TWICE = pytest.mark.xfail(
+    not _is_real_dynamodb(),
+    raises=AssertionError,
+    strict=True,
+    reason="without a long name, ExtendDB answers a name defined twice ahead of an empty GSI key schema",
+)
+
 # Faults the service answers before the bound and a repeated definition,
 # with a text ExtendDB words otherwise; the order alone is pinned here.
 EARLIER = [
@@ -1149,6 +1160,11 @@ EARLIER = [
     pytest.param(
         table(key("pk"), rng(E), names=["pk", E, E], LocalSecondaryIndexes=[index("ls1")]),
         id="an_empty_lsi_key_schema_and_a_repeated_definition",
+    ),
+    pytest.param(
+        table(key("pk"), names=["pk", "pk"], GlobalSecondaryIndexes=[index("gs1")]),
+        id="an_empty_gsi_key_schema_and_a_short_name_defined_twice",
+        marks=SHORT_NAME_DEFINED_TWICE,
     ),
     # An empty GSI key schema, before the turn of a long LSI or GSI key.
     pytest.param(
