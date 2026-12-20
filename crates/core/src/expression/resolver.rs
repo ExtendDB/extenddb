@@ -359,7 +359,9 @@ pub fn validate_unused_attributes(
 /// step until one ends (they overlap) or until a step where one names a map
 /// member and the other a list index (they conflict). The paths are taken in
 /// expression order across all clauses. Path one is the last path that meets
-/// a later one, and path two is the earliest later path it meets.
+/// a later one, and path two is the earliest later path it meets. Measured
+/// 2026-11-12: `SET a = :v, b = :v, b.y = :v, a.x = :v` names `[b]` and
+/// `[b, y]`.
 ///
 /// # Errors
 ///
@@ -590,15 +592,15 @@ pub fn validate_ordering_operand_types(
     match expr {
         Expr::Compare { left, op, right } => {
             if let Some(symbol) = ordering_op_symbol(*op) {
-                reject_non_orderable_literal(left, maps, symbol)?;
-                reject_non_orderable_literal(right, maps, symbol)?;
+                reject_non_orderable_operand(left, maps, symbol)?;
+                reject_non_orderable_operand(right, maps, symbol)?;
             }
             Ok(())
         }
         Expr::Between { operand, low, high } => {
-            reject_non_orderable_literal(operand, maps, "BETWEEN")?;
-            reject_non_orderable_literal(low, maps, "BETWEEN")?;
-            reject_non_orderable_literal(high, maps, "BETWEEN")
+            reject_non_orderable_operand(operand, maps, "BETWEEN")?;
+            reject_non_orderable_operand(low, maps, "BETWEEN")?;
+            reject_non_orderable_operand(high, maps, "BETWEEN")
         }
         Expr::And(left, right) | Expr::Or(left, right) => {
             validate_ordering_operand_types(left, maps)?;
@@ -606,6 +608,15 @@ pub fn validate_ordering_operand_types(
         }
         Expr::Not(inner) => validate_ordering_operand_types(inner, maps),
         _ => Ok(()),
+    }
+}
+
+/// The `DynamoDB` symbol for a comparison operator.
+pub(crate) fn compare_op_symbol(op: CompareOp) -> &'static str {
+    match op {
+        CompareOp::Eq => "=",
+        CompareOp::Ne => "<>",
+        other => ordering_op_symbol(other).unwrap_or_default(),
     }
 }
 
@@ -621,21 +632,32 @@ fn ordering_op_symbol(op: CompareOp) -> Option<&'static str> {
     }
 }
 
-/// Reject a literal (`:value`) operand whose resolved type is not orderable.
-/// Non-literal operands (document paths, function results) are left to runtime.
-fn reject_non_orderable_literal(
+/// Reject an operand whose type is not orderable: a literal (`:value`) whose
+/// resolved type is not S, N or B, and a condition function other than
+/// `size`, which is a BOOL where the semantic pass takes one as an operand
+/// (see `validate_condition_semantics`; measured 2026-12-12:
+/// `pk < attribute_exists(a)` names `<` and BOOL).
+/// Document paths and `size` are left to runtime.
+fn reject_non_orderable_operand(
     operand: &Expr,
     maps: &ExpressionMaps,
     op_label: &str,
 ) -> Result<(), DynamoDbError> {
-    if let Expr::Placeholder(placeholder) = operand
-        && let Some(val) = maps.values.get(placeholder)
-        && !matches!(
-            val,
-            AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_)
-        )
-    {
-        let type_code = attribute_type_code(val);
+    let type_code = match operand {
+        Expr::Placeholder(placeholder) => maps
+            .values
+            .get(placeholder)
+            .filter(|val| {
+                !matches!(
+                    val,
+                    AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_)
+                )
+            })
+            .map(attribute_type_code),
+        Expr::Function { name, .. } if name != "size" => Some("BOOL"),
+        _ => None,
+    };
+    if let Some(type_code) = type_code {
         return Err(DynamoDbError::ValidationException(format!(
             "Incorrect operand type for operator or function; operator or function: {op_label}, operand type: {type_code}"
         )));

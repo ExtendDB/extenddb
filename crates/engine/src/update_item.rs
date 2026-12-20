@@ -41,16 +41,19 @@ pub async fn handle_update_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    handle_update_item_with(body, ctx, false).await
+    handle_update_item_with(body, ctx, false, true).await
 }
 
 /// [`handle_update_item`], sizing the update by its finished item alone when
 /// `finished_item_sizing` is set, as the service sizes a PartiQL `UPDATE`
-/// (see `validate_update_item_size`).
+/// (see `validate_update_item_size`), and applying the exact vector decimal
+/// bound `[-3.4028235E38, 3.4028235E38]` when `strict_vector_bound` is set
+/// (classic `UpdateItem` whole-attribute `SET emb = ...`).
 pub(crate) async fn handle_update_item_with(
     body: Value,
     ctx: &OperationContext,
     finished_item_sizing: bool,
+    strict_vector_bound: bool,
 ) -> Result<DispatchResult, DynamoDbError> {
     // Sequential rather than aggregated, deliberately: UpdateItem stops at the
     // FIRST invalid enum and reports one error, where PutItem and DeleteItem
@@ -73,7 +76,7 @@ pub(crate) async fn handle_update_item_with(
             clause: crate::EnumClause::Named("returnConsumedCapacity"),
         }],
     )?;
-    let input: UpdateItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: UpdateItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
     // A number the service cannot read in the key comes next, ahead of the
@@ -117,9 +120,6 @@ pub(crate) async fn handle_update_item_with(
             ("ConditionExpression", has_condition),
         ],
     )?;
-    // A legacy Expected value's number is read ahead of the condition
-    // (measured 2026-11-11).
-    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
 
     // Desugar legacy AttributeUpdates into UpdateExpression if present.
     let (effective_update_expr, extra_expr_values, extra_expr_names) =
@@ -162,6 +162,14 @@ pub(crate) async fn handle_update_item_with(
     // table lookup (measured 2026-11-23 on a table that does not exist, and
     // 2026-12-14 for the nesting).
     extenddb_core::validation::number::operations::update_item_values(&input)?;
+
+    // Values over the size limit come next, ahead of an empty
+    // ConditionExpression (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
 
     // An empty ConditionExpression comes next, with the single-item prefix.
     // PutItem and DeleteItem leave it to `resolve_condition`.
@@ -246,19 +254,34 @@ pub(crate) async fn handle_update_item_with(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
-    // Vector and search-schema attributes are deliberately NOT validated here.
-    // Their validity is a property of the stored value, and the stored value
-    // does not exist until the actions have been evaluated against the
-    // pre-update image, which only the storage layer holds. Validating
-    // expression forms here instead would silently miss every RHS that is not
-    // a bare placeholder (`list_append`, `if_not_exists`, attribute copies, and
-    // anything added later). The authoritative check is
-    // `expression::apply_update_validated`, which every backend applies to the
-    // evaluated image and which no expression form can bypass.
+    // Most vector and search-schema validation happens in storage via
+    // `expression::apply_update_validated` once the actions are evaluated
+    // against the pre-update image, so expression forms like `list_append`,
+    // `if_not_exists`, and attribute copies cannot bypass it. Below, classic
+    // `UpdateItem` additionally enforces DynamoDB's exact decimal bound
+    // (`[-3.4028235E38, 3.4028235E38]`) ahead of storage for whole-attribute
+    // bare-placeholder `SET attr = :v` assignments (the only `UpdateItem`
+    // shape where the service applies the decimal bound rather than the
+    // lenient finite-`f32` rule).
 
     // Validate that no update action targets a key attribute (REQ-DATA-003)
     validate_no_key_updates(&actions, &key_info, &maps)?;
+
+    // For classic `UpdateItem`, validate whole-attribute bare-placeholder
+    // `SET <vector attr> = :v` assignments strictly (including DynamoDB's
+    // `[-3.4028235E38, 3.4028235E38]` decimal bound) ahead of index-key,
+    // key-path, 32-level nesting, and condition checks, matching DynamoDB.
+    if strict_vector_bound && !key_info.vector_indexes.is_empty() {
+        let assigned = crate::transact_write_items::assigned_vector_attributes(&actions, &maps);
+        extenddb_core::validation::validate_vector_write_strict(
+            &assigned,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    }
 
     // A literal operand assigned to a secondary-index key must carry the key's
     // declared type, and so must a list_append or arithmetic value, whose type
@@ -289,11 +312,13 @@ pub(crate) async fn handle_update_item_with(
             refuse_operand_path_into_index_key(update_operand_paths(&actions), &maps, &key_info)
         });
     if let Err(refusal) = path_refusal {
-        extenddb_core::validation::validate_vector_write(
-            &crate::transact_write_items::assigned_vector_attributes(&actions, &maps),
-            &key_info.vector_indexes,
-            &key_info.attribute_definitions,
-        )?;
+        if !strict_vector_bound && !key_info.vector_indexes.is_empty() {
+            extenddb_core::validation::validate_vector_write(
+                &crate::transact_write_items::assigned_vector_attributes(&actions, &maps),
+                &key_info.vector_indexes,
+                &key_info.attribute_definitions,
+            )?;
+        }
         return Err(refusal);
     }
 
@@ -355,7 +380,13 @@ pub(crate) async fn handle_update_item_with(
     // Index capacity follows the old-to-new transition, so removing a sparse
     // index key charges the deleted projection and changing an index key charges
     // both the old deletion and new insertion. Metadata comes from cached
-    // `TableKeyInfo`; no describe-table round-trip is needed.
+    // `TableKeyInfo`; the catalog is read only for the phase of a vector index.
+    let allocating = crate::index_helpers::allocating_vector_indexes(
+        ctx,
+        &key_info,
+        input.return_consumed_capacity,
+    )
+    .await;
     let consumed_capacity = capacity_helpers::write_capacity_indexed(
         input.return_consumed_capacity,
         &input.table_name,
@@ -364,6 +395,7 @@ pub(crate) async fn handle_update_item_with(
         new_item.as_ref(),
         false,
         &key_info,
+        &allocating,
     );
 
     // Select the appropriate return value.
@@ -441,9 +473,11 @@ fn validate_no_key_updates(
 ///
 /// `UPDATED_OLD` and `UPDATED_NEW` return only the attributes that were
 /// modified by the update expression. The top-level attribute name is
-/// extracted from each action's path (resolving `#name` references).
+/// extracted from each action's path (resolving `#name` references). The
+/// elements of one list that several clauses touch come back as one list in
+/// index order, as `DynamoDB` answers.
 fn filter_to_updated_attrs(item: &Item, actions: &[UpdateAction], maps: &ExpressionMaps) -> Item {
-    let mut result = Item::new();
+    let mut result = std::collections::BTreeMap::new();
     for action in actions {
         let path = match action {
             UpdateAction::Set { path, .. }
@@ -469,7 +503,7 @@ fn filter_to_updated_attrs(item: &Item, actions: &[UpdateAction], maps: &Express
         // Top-level path (len == 1): return the whole attribute
         if path.len() == 1 {
             if let Some(val) = item.get(&top_name) {
-                result.insert(top_name, val.clone());
+                result.insert(top_name, Touched::Value(val.clone()));
             }
             continue;
         }
@@ -479,22 +513,21 @@ fn filter_to_updated_attrs(item: &Item, actions: &[UpdateAction], maps: &Express
             continue;
         };
         if let Some(leaf) = resolve_path_value(top_val, &path[1..], maps) {
-            let wrapped = wrap_leaf_in_path(&path[1..], &leaf, maps);
-            // Merge into existing top-level entry if multiple subpaths target
-            // the same attribute (e.g., SET a.b = :x, a.c = :y).
-            if let Some(existing) = result.get(&top_name) {
-                if let Some(merged) = merge_maps(existing, &wrapped) {
-                    result.insert(top_name, merged);
-                } else {
-                    result.insert(top_name, wrapped);
-                }
-            } else {
-                result.insert(top_name, wrapped);
-            }
+            result
+                .entry(top_name)
+                .or_insert_with(Touched::empty)
+                .insert(&path[1..], leaf, maps);
         }
     }
     result
+        .into_iter()
+        .map(|(k, v)| (k, v.into_value()))
+        .collect()
 }
+
+#[path = "update_item_touched.rs"]
+mod touched;
+use touched::Touched;
 
 /// Resolve a value at a nested path within an `AttributeValue`.
 fn resolve_path_value(
@@ -517,52 +550,6 @@ fn resolve_path_value(
         (PathElement::Index(idx), AttributeValue::L(list)) => list
             .get(*idx)
             .and_then(|v| resolve_path_value(v, &path[1..], maps)),
-        _ => None,
-    }
-}
-
-/// Wrap a leaf value in the path structure (building from inside out).
-fn wrap_leaf_in_path(
-    path: &[PathElement],
-    leaf: &AttributeValue,
-    maps: &ExpressionMaps,
-) -> AttributeValue {
-    if path.is_empty() {
-        return leaf.clone();
-    }
-    let inner = wrap_leaf_in_path(&path[1..], leaf, maps);
-    match &path[0] {
-        PathElement::Attribute(name) => {
-            let resolved = name
-                .strip_prefix('#')
-                .and_then(|r| maps.names.get(r).map(String::as_str))
-                .unwrap_or(name.as_str());
-            let mut map = std::collections::BTreeMap::new();
-            map.insert(resolved.to_owned(), inner);
-            AttributeValue::M(map)
-        }
-        PathElement::Index(_) => AttributeValue::L(vec![inner]),
-    }
-}
-
-/// Recursively merge two Map `AttributeValues`. Returns None if either isn't a Map.
-fn merge_maps(a: &AttributeValue, b: &AttributeValue) -> Option<AttributeValue> {
-    match (a, b) {
-        (AttributeValue::M(ma), AttributeValue::M(mb)) => {
-            let mut merged = ma.clone();
-            for (k, v) in mb {
-                if let Some(existing) = merged.get(k) {
-                    if let Some(deep) = merge_maps(existing, v) {
-                        merged.insert(k.clone(), deep);
-                    } else {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                } else {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-            Some(AttributeValue::M(merged))
-        }
         _ => None,
     }
 }
@@ -636,7 +623,8 @@ fn desugar_attribute_updates(
             other => {
                 return Err(DynamoDbError::ValidationException(format!(
                     "1 validation error detected: Value '{other}' at 'attributeUpdates.{attr_name}.member.action' \
-                     failed to satisfy constraint: Member must satisfy enum value set: [ADD, PUT, DELETE]"
+                     failed to satisfy constraint: {}",
+                    crate::enum_constraint(crate::older_form::UPDATE_ACTIONS)
                 )));
             }
         }

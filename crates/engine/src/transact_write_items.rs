@@ -45,25 +45,29 @@ pub async fn handle_transact_write_items(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
-    let input: TransactWriteItemsInput =
-        serde_json::from_value(body.clone()).map_err(crate::deserialize_error)?;
+    handle_compared_transact_write_items(body, None, ctx, true).await
+}
 
-    // Compute fingerprint keyed by the client request token for collision
-    // resistance. Must happen after parsing so the token is available. The
-    // two Return fields are part of the fingerprint: the service refuses a
-    // replay that changes either of them.
-    let fingerprint = input
-        .client_request_token
-        .as_deref()
-        .map(|t| {
-            compute_fingerprint(
-                &body,
-                t,
-                input.return_consumed_capacity,
-                input.return_item_collection_metrics,
-            )
-        })
-        .unwrap_or_default();
+/// [`handle_transact_write_items`] with the `ClientRequestToken` compared by
+/// `compared` when it is given: a body whose `TransactItems` are the members
+/// in the form a token retry is compared in. An `ExecuteTransaction` write
+/// passes the members in the form the service compares its statements in
+/// (see `partiql::write::compared_member`).
+///
+/// Classic writes check the exact decimal vector bound. PartiQL checks for
+/// finite `f32` components, with or without a request token.
+///
+/// # Errors
+///
+/// The errors of [`handle_transact_write_items`].
+pub(crate) async fn handle_compared_transact_write_items(
+    body: Value,
+    compared: Option<Value>,
+    ctx: &OperationContext,
+    strict_vector_bound: bool,
+) -> Result<DispatchResult, DynamoDbError> {
+    let input: TransactWriteItemsInput =
+        crate::read_body(body.clone()).map_err(crate::deserialize_error)?;
 
     // At least one and at most 100 items. The server runs the same check
     // before authorization.
@@ -117,11 +121,11 @@ pub async fn handle_transact_write_items(
     //   1. per item, in order, with no table needed: the attribute name sizes
     //      of the item's expression maps and, for a Put, of its item, the
     //      numbers of the item's ExpressionAttributeValues (for a Put or
-    //      Delete, only with a ConditionExpression) and of its key or item,
-    //      the nesting of the item's ExpressionAttributeValues (with the same
-    //      exception), expression grammar, the semantic walk, unused names
-    //      and values, then for a Put the item size and the item nesting
-    //      (top-level ValidationException),
+    //      Delete, only with a ConditionExpression) and of its key or item, a
+    //      Put's item nesting, the nesting of the item's
+    //      ExpressionAttributeValues (with the same exception), expression
+    //      grammar, the semantic walk, unused names and values, then for a
+    //      Put the item size (top-level ValidationException),
     //   2. table lookup (ResourceNotFoundException),
     //   3. the 4 MB request total (top-level ValidationException),
     //   4. the key pass, per item in order: a key that does not fit the
@@ -169,7 +173,7 @@ pub async fn handle_transact_write_items(
     // before duplicate detection and before any condition is evaluated
     // matches the service: the other items report None, not
     // ConditionalCheckFailed.
-    if let Some(reasons) = key_pass_failure(&prepared, &ctx.limits)? {
+    if let Some(reasons) = key_pass_failure(&prepared, &ctx.limits, strict_vector_bound)? {
         return Err(storage_err_to_dynamo(
             extenddb_storage::error::StorageError::TransactionCanceled(reasons),
         ));
@@ -195,7 +199,7 @@ pub async fn handle_transact_write_items(
     // Build storage operations
     // Vector-valued and search-schema validation failures surface as per-item
     // cancellation reasons rather than a top-level ValidationException.
-    if let Some(reasons) = collect_vector_cancellation_reasons(&prepared) {
+    if let Some(reasons) = collect_vector_cancellation_reasons(&prepared, strict_vector_bound) {
         let codes: Vec<String> = reasons.iter().map(|r| r.code.clone()).collect();
         return Err(DynamoDbError::TransactionCanceledException {
             message: format!(
@@ -208,6 +212,25 @@ pub async fn handle_transact_write_items(
 
     let ops: Vec<extenddb_storage::TransactWriteOp<'_>> =
         prepared.iter().map(|p| p.to_storage_op()).collect();
+
+    // The fingerprint keyed by the client request token, computed once the
+    // request passed every check, so a refused request does not compute it.
+    // Nothing before this point looks up or stores the token. The two Return
+    // fields are part of the fingerprint: the service refuses a replay that
+    // changes either of them.
+    let fingerprint = input
+        .client_request_token
+        .as_deref()
+        .map(|t| {
+            compute_fingerprint(
+                compared.as_ref().unwrap_or(&body),
+                t,
+                input.return_consumed_capacity,
+                input.return_item_collection_metrics,
+                &ctx.limits,
+            )
+        })
+        .unwrap_or_default();
 
     // Idempotency token validation (REQ-TRANSACT-003).
     // The token is passed to the storage layer and checked atomically within
@@ -223,9 +246,21 @@ pub async fn handle_transact_write_items(
         fingerprint: fingerprint.as_str(),
     });
 
+    // Built before the storage call, so that a replay answers this map too.
+    let mut all_icm: HashMap<String, Vec<extenddb_core::types::ItemCollectionMetrics>> =
+        HashMap::new();
+    for p in &prepared {
+        if let Some(m) = p.item_collection_metric(input.return_item_collection_metrics) {
+            all_icm
+                .entry(p.table_name().to_owned())
+                .or_default()
+                .push(m);
+        }
+    }
+
     let images = match ctx.storage.transact_write_items(&ops, idempotency).await {
         Ok(images) => images,
-        Err(extenddb_storage::error::StorageError::IdempotentReplay) => {
+        Err(extenddb_storage::error::StorageError::IdempotentReplay { created_at }) => {
             // A same-token replay re-reads the stored result rather than
             // writing, and its capacity says so: a transactional READ
             // recomputed against each item's size (2 x ceil(size/4KB)), not
@@ -255,9 +290,22 @@ pub async fn handle_transact_write_items(
                     )
                 }
             };
+            // The item collections of the replay's write members. A table whose
+            // catalog row is newer than the token was deleted and created again
+            // since the first send, and is left out: the first answer listed
+            // none of its collections. A table with the same time as the token
+            // is kept. The service answers the first send's collections, so a
+            // table that had a local secondary index then differs (#2405).
+            for p in &prepared {
+                if created_after_token(p.key_info().creation_date_time, created_at) {
+                    all_icm.remove(p.table_name());
+                }
+            }
+            // When none are left, the member is left out, where the first send
+            // answers `{}` (measured 2026-12-17).
             let output = TransactWriteItemsOutput {
                 consumed_capacity,
-                item_collection_metrics: None,
+                item_collection_metrics: (!all_icm.is_empty()).then_some(all_icm),
             };
             return Ok(DispatchResult::body_only(serialize_output(&output)?));
         }
@@ -286,7 +334,10 @@ pub async fn handle_transact_write_items(
         .sum();
 
     // Each member's index writes are rated as a single-item write rates them,
-    // from the member's old and new image, and added to the table's units.
+    // from the member's old and new image. The units of its global and local
+    // indexes are added to the table's units, and the bytes of its vector
+    // indexes to the table's `VectorIndexes` map (measured 2026-12-17: a Put
+    // and an Update of two items in one index report the sum of the two).
     //
     // The write has committed by now, so a backend that returns the wrong
     // number of images (a bug) cannot fail the request: the client would be
@@ -303,38 +354,46 @@ pub async fn handle_transact_write_items(
         );
     }
     debug_assert!(images_match, "one image pair per member");
-    let mut per_table_indexes =
-        if !images_match
-            || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
-        {
-            HashMap::new()
-        } else {
-            capacity_helpers::transact_index_units(prepared.iter().zip(&images).map(
-                |(op, (old, new))| (op.table_name(), op.key_info(), old.as_ref(), new.as_ref()),
-            ))
-        };
+    let mut per_table_indexes = if !images_match
+        || input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::None
+    {
+        HashMap::new()
+    } else {
+        // The vector indexes that allocate resources, read once for each
+        // table: a member's write charges them nothing.
+        let mut allocating = HashMap::new();
+        for op in &prepared {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                allocating.entry(op.table_name())
+            {
+                entry.insert(
+                    crate::index_helpers::allocating_vector_indexes(
+                        ctx,
+                        op.key_info(),
+                        input.return_consumed_capacity,
+                    )
+                    .await,
+                );
+            }
+        }
+        capacity_helpers::transact_index_units(
+            prepared.iter().zip(&images).map(|(op, (old, new))| {
+                (op.table_name(), op.key_info(), old.as_ref(), new.as_ref())
+            }),
+            &allocating,
+        )
+    };
     let consumed_capacity = capacity_helpers::transact_write_capacity(
         input.return_consumed_capacity,
         per_table_wcu.ordered().into_iter().map(|(t, cu)| {
-            let (g, l) = per_table_indexes.remove(t).unwrap_or_default();
-            (t, cu, g, l)
+            let (g, l, v) = per_table_indexes.remove(t).unwrap_or_default();
+            (t, cu, g, l, v)
         }),
     );
 
-    // Collect ItemCollectionMetrics per table for write operations. When SIZE
-    // was requested the member is present even with nothing to report (no
-    // table has a local secondary index): the service returns `{}` there
-    // (measured 2026-10-14), and omits the member only when it was not asked for.
-    let mut all_icm: HashMap<String, Vec<extenddb_core::types::ItemCollectionMetrics>> =
-        HashMap::new();
-    for p in &prepared {
-        if let Some(m) = p.item_collection_metric(input.return_item_collection_metrics) {
-            all_icm
-                .entry(p.table_name().to_owned())
-                .or_default()
-                .push(m);
-        }
-    }
+    // With SIZE, a request that is not a replay answers the map, and `{}` when no
+    // table has a local secondary index (measured 2026-10-14). The member is left
+    // out only when SIZE was not asked for.
     let item_collection_metrics = match input.return_item_collection_metrics {
         extenddb_core::types::ReturnItemCollectionMetrics::None => None,
         extenddb_core::types::ReturnItemCollectionMetrics::Size => Some(all_icm),
@@ -354,14 +413,25 @@ pub async fn handle_transact_write_items(
     })
 }
 
+/// Whether a replay leaves out a table: its catalog row is newer than the
+/// token, so it was deleted and created again since the first send. A table
+/// with the same time as the token is kept, and a token without a time
+/// leaves out no table.
+fn created_after_token(table_created: f64, token_created: Option<f64>) -> bool {
+    token_created.is_some_and(|token| table_created > token)
+}
+
 /// Validate the vector-valued and search-schema attributes of each prepared
 /// write operation. Returns per-item cancellation reasons when any operation
 /// fails, or `None` when all pass.
-fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<CancellationReason>> {
+fn collect_vector_cancellation_reasons(
+    prepared: &[PreparedOp],
+    strict_vector_bound: bool,
+) -> Option<Vec<CancellationReason>> {
     let mut reasons = Vec::with_capacity(prepared.len());
     let mut any_error = false;
     for op in prepared {
-        match vector_write_check(op) {
+        match vector_write_check(op, strict_vector_bound) {
             Ok(()) => reasons.push(CancellationReason::none()),
             Err(DynamoDbError::ValidationException(message)) => {
                 any_error = true;
@@ -378,9 +448,17 @@ fn collect_vector_cancellation_reasons(prepared: &[PreparedOp]) -> Option<Vec<Ca
 
 /// The vector-valued and search-schema check of one prepared write: a `Put`'s
 /// item, or the attributes an `Update` assigns from a bare placeholder.
-pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
+pub(crate) fn vector_write_check(
+    op: &PreparedOp,
+    strict_vector_bound: bool,
+) -> Result<(), DynamoDbError> {
+    let validate = if strict_vector_bound {
+        extenddb_core::validation::validate_vector_write_strict
+    } else {
+        extenddb_core::validation::validate_vector_write
+    };
     match op {
-        PreparedOp::Put { key_info, item, .. } => extenddb_core::validation::validate_vector_write(
+        PreparedOp::Put { key_info, item, .. } => validate(
             item,
             &key_info.vector_indexes,
             &key_info.attribute_definitions,
@@ -390,7 +468,7 @@ pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
             actions,
             maps,
             ..
-        } => extenddb_core::validation::validate_vector_write(
+        } => validate(
             &assigned_vector_attributes(actions, maps),
             &key_info.vector_indexes,
             &key_info.attribute_definitions,
@@ -402,15 +480,21 @@ pub(crate) fn vector_write_check(op: &PreparedOp) -> Result<(), DynamoDbError> {
 /// Collect direct `SET attr = :value` assignments into a partial item for
 /// vector validation.
 ///
-/// This covers the bare-placeholder form ONLY, and deliberately so: it exists
-/// to produce the correct per-item `CancellationReason` vector for the common
-/// case, which the storage layer cannot reproduce because it aborts at the
-/// first failing operation. It is NOT the authoritative vector check and must
-/// never be treated as one. Any RHS that is not a bare placeholder
-/// (`list_append`, `if_not_exists`, an attribute copy, or a form added later)
-/// is invisible here and is caught instead by
-/// `expression::apply_update_validated` on the evaluated image inside the
-/// transaction, which every backend applies.
+/// This covers the bare-placeholder form ONLY, and deliberately so:
+/// 1. For `TransactWriteItems`, it produces per-item `CancellationReason`
+///    entries before the storage layer runs (which aborts at the first failing
+///    operation).
+/// 2. For classic `UpdateItem` and `TransactWriteItems` `Update`, it is the
+///    sole place that enforces DynamoDB's exact decimal bound
+///    (`[-3.4028235E38, 3.4028235E38]`), matching the service's rule that only
+///    whole-attribute `SET attr = :v` assignments check the decimal bound while
+///    other RHS forms (`list_append`, `if_not_exists`, element paths,
+///    arithmetic, attribute copies) use the finite-`f32` rule.
+///
+/// For general vector and search-schema validity (dimensions, types, finite
+/// `f32`, and non-placeholder RHS forms), `expression::apply_update_validated`
+/// on the evaluated post-image inside storage remains authoritative across
+/// every backend.
 pub(crate) fn assigned_vector_attributes(actions: &[UpdateAction], maps: &ExpressionMaps) -> Item {
     let mut assigned = Item::new();
     for action in actions {
@@ -553,6 +637,17 @@ fn parse_write_expressions(
         ));
     };
 
+    // A Put's Item nesting comes before every check of the item's expressions
+    // and before the item's size (measured 2026-11-12). An Item attribute 33
+    // maps deep answers the nesting error beside a condition fault. The
+    // faults measured are a syntax error, an undefined name or value, an
+    // unused value and a reserved word. They also include a path of 33
+    // elements and BETWEEN bounds out of order. The Item also answers the
+    // nesting error beside an item over the size limit.
+    if let Some(put) = &twi.put {
+        validate_item_nesting_depth(&put.item)?;
+    }
+
     // The nesting of every ExpressionAttributeValues value, used or not, is
     // the first thing the service checks about an item's expressions
     // (measured: it beats the same item's syntax error, undefined reference
@@ -561,20 +656,25 @@ fn parse_write_expressions(
     // expression, and the service does not check the nesting of its values
     // (served at every depth sent, up to 1000 maps). An empty
     // ConditionExpression gets the check (measured 2026-12-12).
+    // The size of the values follows, with the same exception (measured
+    // 2026-12-13: a Put with no ConditionExpression and values past 2 MiB is
+    // served).
     if condition_expression.is_some() || update_expression.is_some() {
         validate_value_map_nesting(values)?;
+        extenddb_core::expression::check_expression_values_size(values, limits)?;
     }
 
     // The service answers a fault of an Update item's ConditionExpression (a
     // syntax error, a reserved word, an undefined name or value, an operand
     // type) ahead of any fault of its UpdateExpression, as on UpdateItem
-    // (measured 2026-12-09); then the unused names and values;
-    // then, for a Put, the item's size and the item's nesting (measured: an
-    // oversize Put with an unused value reports the value, an oversize item
-    // one reports its size ahead of the next item's defects, and one item with
-    // a long attribute name, an oversize item and a deep item reports the name
-    // first and the nesting last). An empty ConditionExpression is refused by
-    // the condition parse (see `expression_helpers::empty`).
+    // (measured 2026-12-09). An undefined name or BETWEEN bounds out of order
+    // in the condition also beat an UpdateExpression path of 33 elements and
+    // an overlap (measured 2026-11-12, each request twice). The unused names
+    // and values come next. Then, for a Put, comes the item's size. Measured:
+    // an oversize Put with an unused value reports the value. An oversize item
+    // reports its size ahead of the next item's defects. An empty
+    // ConditionExpression is refused by the condition parse (see
+    // `expression_helpers::empty`).
     let maps = build_expression_maps(names, values);
     let condition = match condition_expression {
         Some(expr) => Some(crate::expression_helpers::parse_condition_checked(
@@ -586,6 +686,18 @@ fn parse_write_expressions(
         )?),
         None => None,
     };
+    // Then the size of the condition with its names and values. A member's
+    // operator count is missing (#1045). The service counts the operators
+    // first, so until the count lands this check answers a member that the
+    // service refuses for its operator count (measured 2026-12-15).
+    if let Some(expr) = condition_expression {
+        extenddb_core::expression::check_resolved_expression_size(
+            expr,
+            &maps,
+            ExpressionKind::Condition,
+            limits,
+        )?;
+    }
     let actions = match update_expression {
         Some(expr) => Some(crate::expression_helpers::parse_update_expr_checked(
             expr, &maps, limits,
@@ -608,7 +720,6 @@ fn parse_write_expressions(
     }
     if let Some(put) = &twi.put {
         validate_item_size(&put.item, limits.max_item_size_bytes)?;
-        validate_item_nesting_depth(&put.item)?;
     }
     Ok(ParsedExpressions {
         maps,
@@ -720,4 +831,29 @@ async fn prepare_write_op(
     Err(DynamoDbError::ValidationException(
         "TransactWriteItem must contain exactly one operation".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::created_after_token;
+
+    #[test]
+    fn a_replay_leaves_out_only_a_table_created_after_the_token() {
+        let token = 1_794_436_420.760_211;
+        // (the table's time, the token's time, whether the replay leaves it out)
+        let rows = [
+            (token, Some(token), false),
+            (token + 0.001, Some(token), true),
+            (token - 0.001, Some(token), false),
+            (token, None, false),
+            (0.0, Some(token), false),
+        ];
+        for (table, token, left_out) in rows {
+            assert_eq!(
+                created_after_token(table, token),
+                left_out,
+                "table {table}, token {token:?}"
+            );
+        }
+    }
 }

@@ -159,6 +159,8 @@ macro_rules! sqlite_row_attr {
     ($($other:tt)*) => {};
 }
 
+#[cfg(feature = "test-hooks")]
+mod activation_pause;
 mod admin_store;
 mod authorization_store;
 mod backup;
@@ -174,6 +176,10 @@ mod data;
 mod delete_table;
 #[cfg(test)]
 mod deleting_window_data_tests;
+#[cfg(feature = "test-hooks")]
+mod describe_pause;
+#[cfg(test)]
+mod describe_status_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod dev_bootstrap_tests;
 // wasm32 calls only `prepare`, which sets no mode there; the module compiles
@@ -228,6 +234,8 @@ mod stream_shard_rows;
 mod stream_tests;
 mod table_engine;
 mod table_helpers;
+#[cfg(test)]
+mod test_engine;
 mod update_table;
 mod vector_bench;
 #[cfg(all(test, feature = "search-inequality-filters"))]

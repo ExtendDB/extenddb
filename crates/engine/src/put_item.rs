@@ -30,6 +30,17 @@ pub async fn handle_put_item(
     body: Value,
     ctx: &OperationContext,
 ) -> Result<DispatchResult, DynamoDbError> {
+    handle_put_item_with(body, ctx, true).await
+}
+
+/// [`handle_put_item`], applying the exact vector decimal bound
+/// `[-3.4028235E38, 3.4028235E38]` when `strict_vector_bound` is set (classic
+/// `PutItem`), or the finite `f32` rule when unset (PartiQL `INSERT`).
+pub(crate) async fn handle_put_item_with(
+    body: Value,
+    ctx: &OperationContext,
+    strict_vector_bound: bool,
+) -> Result<DispatchResult, DynamoDbError> {
     // Validate table name from raw body first (takes priority over enum errors)
     if let Some(table_name) = body.get("TableName").and_then(|v| v.as_str()) {
         extenddb_core::validation::table_name_length::validate_item_table_name(
@@ -66,7 +77,7 @@ pub async fn handle_put_item(
             },
             crate::EnumField {
                 json_name: "ReturnItemCollectionMetrics",
-                valid: &["SIZE", "NONE"],
+                valid: crate::COLLECTION_METRICS_VALUES,
                 clause: crate::EnumClause::Named("returnItemCollectionMetrics"),
             },
         ],
@@ -77,7 +88,7 @@ pub async fn handle_put_item(
     // (`contains invalid key`, `contains invalid value`): a too-long
     // ExpressionAttributeNames or ExpressionAttributeValues key is a
     // ValidationException, as on every other handler (measured 2026-10-25).
-    let input: PutItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
+    let input: PutItemInput = crate::read_body(body).map_err(crate::deserialize_error)?;
 
     // An attribute name over the size limit is input validation: the service
     // reports it ahead of the table lookup, so a request naming a missing
@@ -101,8 +112,12 @@ pub async fn handle_put_item(
     // Numbers come first, as before this check; the service's order follows
     // the request body, which `Item` does not keep. An attribute name over
     // the size limit comes before both: the service answered either fault for
-    // one item holding both (measured 2026-11-11).
-    // The later `validate_put_item` repeats both and cannot fail after this.
+    // one item holding both (measured 2026-11-11). Beside a condition fault
+    // the Item's error comes first, with or without ExpressionAttributeValues
+    // (measured 2026-11-12). The faults measured are a syntax error, an
+    // undefined name or value, an unused value and a reserved word. They also
+    // include a path of 33 elements and BETWEEN bounds out of order. This is
+    // the one run of the two checks: `validate_put_item` does not repeat them.
     extenddb_core::validation::number::operations::put_item_item(&input)?;
 
     // Reject mixing legacy and expression parameters, then EAN/EAV supplied
@@ -123,9 +138,13 @@ pub async fn handle_put_item(
     // and 2026-12-14). A value of 32 wrappers is checked after a condition
     // path into a key attribute, below.
     extenddb_core::validation::number::operations::put_item_values(&input)?;
-    // A legacy Expected value's number is read ahead of the condition
-    // (measured 2026-11-11).
-    extenddb_core::validation::number::operations::expected_values(input.expected.as_ref())?;
+    // Values over the size limit come next, with or without a condition
+    // (measured 2026-12-13).
+    extenddb_core::expression::check_expression_values_size(
+        input.expression_attribute_values.as_ref(),
+        &ctx.limits,
+    )
+    .map_err(single_item_write_prefix)?;
     // The single-item write APIs name no expression in the values message and
     // wrap every expression-stage error in `1 validation error detected: `.
     extenddb_core::expression::validate_expression_param_usage(
@@ -193,6 +212,8 @@ pub async fn handle_put_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    // An `Expected` map over the item size limit follows the key checks.
+    crate::expected::validate_expected_size(input.expected.as_ref(), &ctx.limits)?;
 
     // A condition path into a key attribute comes after the vector and
     // search schema checks and the item's index key checks, which the storage
@@ -230,11 +251,19 @@ pub async fn handle_put_item(
             .flat_map(std::collections::HashMap::values),
     )?;
 
-    extenddb_core::validation::validate_vector_write(
-        &input.item,
-        &key_info.vector_indexes,
-        &key_info.attribute_definitions,
-    )?;
+    if strict_vector_bound {
+        extenddb_core::validation::validate_vector_write_strict(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    } else {
+        extenddb_core::validation::validate_vector_write(
+            &input.item,
+            &key_info.vector_indexes,
+            &key_info.attribute_definitions,
+        )?;
+    }
 
     let return_old = input.return_values == ReturnValues::AllOld;
     let capacity_requested =
@@ -290,6 +319,12 @@ pub async fn handle_put_item(
 
     let old_item_bytes = old_item.as_ref().map_or(0, item_size_bytes);
     let wcu = capacity_helpers::write_capacity_units(new_item_bytes.max(old_item_bytes));
+    let allocating = crate::index_helpers::allocating_vector_indexes(
+        ctx,
+        &key_info,
+        input.return_consumed_capacity,
+    )
+    .await;
     let consumed_capacity = match new_item_for_capacity.as_ref() {
         Some(new_item) => capacity_helpers::write_capacity_indexed(
             input.return_consumed_capacity,
@@ -304,6 +339,7 @@ pub async fn handle_put_item(
             // regardless, which is no longer what the service does).
             false,
             &key_info,
+            &allocating,
         ),
         None => {
             capacity_helpers::write_capacity(input.return_consumed_capacity, &input.table_name, wcu)

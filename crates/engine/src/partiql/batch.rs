@@ -34,6 +34,7 @@ use extenddb_core::partiql::Statement;
 use extenddb_core::partiql::ast::{FromSource, Projection, SelectStatement};
 use extenddb_core::partiql::parser::parse_for_execute_statement;
 use extenddb_core::types::{Item, TableKeyInfo, item_size_bytes};
+use extenddb_storage::ReadOptions;
 use extenddb_storage::error::StorageError;
 
 use super::authorize::{Gate, Surface};
@@ -520,9 +521,11 @@ async fn failed_write_units(
         tracing::error!(internal_error = %e, "failed to read a translated PartiQL key");
         DynamoDbError::InternalServerError("Internal server error".to_owned())
     })?;
+    // The charge is sized from the item the failed write ran against, so the
+    // read reflects every acknowledged write.
     let stored = ctx
         .storage
-        .get_item(key_info, &key)
+        .get_item(key_info, &key, ReadOptions::new(true))
         .await
         .map_err(storage_err_to_dynamo)?;
     Ok(capacity_helpers::write_capacity_units(
@@ -755,37 +758,45 @@ mod tests {
         )));
     }
 
-    /// How far the write `sql` gets on the table "t" keyed on pk, translated
-    /// without the statement checks that `run` makes first.
-    fn translated(sql: &str) -> Result<Translation, DynamoDbError> {
+    /// A context that allows every access and whose catalog snapshot holds
+    /// the table "tbl" keyed on pk, and that table's key info.
+    async fn table_context() -> (OperationContext, TableKeyInfo) {
         use extenddb_core::types::{
             AttributeDefinition, KeySchemaElement, KeyType, ScalarAttributeType,
         };
 
         use crate::AuthorizedKeyInfo;
         use crate::partiql::snapshot::context_with_key_info;
-        use crate::partiql::test_context::{block_on, context};
+        use crate::partiql::test_context::{Fixed, context};
 
-        block_on(async {
-            let ctx = context(None).await;
-            let key_schema = vec![KeySchemaElement {
+        let ctx = context(Some(Fixed::allowing())).await;
+        let key_schema = vec![KeySchemaElement {
+            attribute_name: "pk".to_owned(),
+            key_type: KeyType::Hash,
+        }];
+        let key_info = TableKeyInfo {
+            table_name: "tbl".to_owned(),
+            account_id: ctx.account_id.to_string(),
+            base_key_schema: key_schema.clone(),
+            key_schema,
+            attribute_definitions: vec![AttributeDefinition {
                 attribute_name: "pk".to_owned(),
-                key_type: KeyType::Hash,
-            }];
-            let key_info = TableKeyInfo {
-                table_name: "t".to_owned(),
-                account_id: ctx.account_id.to_string(),
-                base_key_schema: key_schema.clone(),
-                key_schema,
-                attribute_definitions: vec![AttributeDefinition {
-                    attribute_name: "pk".to_owned(),
-                    attribute_type: ScalarAttributeType::S,
-                }],
-                ..TableKeyInfo::default()
-            };
-            let mut snapshot = AuthorizedKeyInfo::new();
-            snapshot.insert("t".to_owned(), Some(key_info.clone()));
-            let ctx = context_with_key_info(&ctx, snapshot);
+                attribute_type: ScalarAttributeType::S,
+            }],
+            ..TableKeyInfo::default()
+        };
+        let mut snapshot = AuthorizedKeyInfo::new();
+        snapshot.insert("tbl".to_owned(), Some(key_info.clone()));
+        (context_with_key_info(&ctx, snapshot), key_info)
+    }
+
+    /// How far the write `sql` gets on the table "tbl" keyed on pk, translated
+    /// with the limits of a batch (see `translation_context`) and without the
+    /// statement checks that `run` makes first.
+    fn translated(sql: &str) -> Result<Translation, DynamoDbError> {
+        crate::partiql::test_context::block_on(async {
+            let (ctx, key_info) = table_context().await;
+            let ctx = crate::partiql::translation_context(&ctx);
             let req = SingleRequest::from_body(&json!({ "Statement": sql })).unwrap();
             let stmt = extenddb_core::partiql::parse(sql).unwrap();
             translation::translate_write(&ctx, &stmt, &req, Some(&key_info)).await
@@ -794,29 +805,94 @@ mod tests {
 
     #[test]
     fn a_refusal_of_the_translated_request_is_the_statements_own() {
+        use crate::partiql::PartiqlExecutor;
+
         // The statement checks refuse an empty bag before the translation.
-        // Without them, `update_refusal` refuses the bag when it reads back
-        // the values of the request, and `insert_refusal` when it reads back
-        // the item.
+        // Without them, the check of the request's expressions refuses the
+        // bag when it reads back the values of the request, and
+        // `insert_refusal` when it reads back the item.
         for sql in [
-            "UPDATE \"t\" SET v = <<>> WHERE pk = 'k'",
-            "INSERT INTO \"t\" VALUE {'pk': 'k', 'v': <<>>}",
+            "UPDATE \"tbl\" SET v = <<>> WHERE pk = 'k'",
+            "INSERT INTO \"tbl\" VALUE {'pk': 'k', 'v': <<>>}",
         ] {
+            assert!(
+                matches!(
+                    translated(sql),
+                    Ok(Translation::Untranslated(
+                        DynamoDbError::ValidationException(_)
+                    ))
+                ),
+                "{sql}"
+            );
+        }
+        // The semantic pass refuses the update expression or the condition
+        // of each of these five statements, ahead of an update of a key
+        // attribute and of a path into one, with the text of the statement,
+        // which names no expression. In a batch, the entry of each one is
+        // that `Error` and no `TableName`.
+        let operand_type = |function: &str, code: &str| {
+            format!(
+                "Incorrect operand type for operator or function; operator or function: \
+                 {function}, operand type: {code}"
+            )
+        };
+        let refused = [
+            (
+                "UPDATE \"tbl\" SET a = list_append(l, 1) WHERE pk = 'k'",
+                operand_type("list_append", "N"),
+            ),
+            (
+                "UPDATE \"tbl\" SET a = 1 WHERE pk = 'k' AND b < attribute_exists(a)",
+                operand_type("<", "BOOL"),
+            ),
+            (
+                "UPDATE \"tbl\" SET pk = 'z' WHERE pk = 'k' AND begins_with(1, s)",
+                operand_type("begins_with", "N"),
+            ),
+            (
+                "DELETE FROM \"tbl\" WHERE pk = 'k' AND NOT pk.c = 1 AND begins_with(1, s)",
+                operand_type("begins_with", "N"),
+            ),
+            (
+                "UPDATE \"tbl\" SET a = 1 WHERE pk = 'k' AND begins_with(s, attribute_exists(a))",
+                operand_type("begins_with", "BOOL"),
+            ),
+        ];
+        for (sql, refusal) in &refused {
             match translated(sql) {
-                Ok(Translation::Untranslated(DynamoDbError::ValidationException(_))) => {}
+                Ok(Translation::Untranslated(DynamoDbError::ValidationException(message))) => {
+                    assert_eq!(&message, refusal, "{sql}");
+                }
                 Ok(Translation::Untranslated(error)) => panic!("{sql}: {error:?}"),
                 Ok(_) => panic!("{sql}: the statement translated"),
                 Err(error) => panic!("{sql}: the request failed with {error:?}"),
             }
         }
-        // An update expression the classic grammar accepts translates, also
-        // when the semantic pass refuses it: UpdateItem refuses it when the
-        // statement runs, after the condition (see `write::update_refusal`).
-        // The statement checks refuse a call such as `size(m)` in a SET value
-        // before the translation.
+        let statements: Vec<Value> = refused
+            .iter()
+            .map(|(sql, _)| json!({ "Statement": sql }))
+            .collect();
+        let entries: Vec<Value> = refused
+            .iter()
+            .map(|(_, refusal)| json!({ "Error": { "Code": "ValidationError", "Message": refusal } }))
+            .collect();
+        let answer = crate::partiql::test_context::block_on(async {
+            let (ctx, _) = table_context().await;
+            ctx.batch_execute_statement(json!({ "Statements": statements }))
+                .await
+                .map(|answer| answer.body)
+                .map_err(|error| format!("{error:?}"))
+        });
+        assert_eq!(answer, Ok(json!({ "Responses": entries })));
+        // A condition and an update expression that the semantic pass takes
+        // translate, also with a condition function as an argument of
+        // `contains` or `attribute_type` (#2131). The statement checks refuse
+        // a call such as `size(m)` in a SET value before the translation.
         for sql in [
-            "UPDATE \"t\" SET a = 1 WHERE pk = 'k'",
-            "UPDATE \"t\" SET a = list_append(l, 1) WHERE pk = 'k'",
+            "UPDATE \"tbl\" SET a = 1 WHERE pk = 'k'",
+            "DELETE FROM \"tbl\" WHERE pk = 'k' AND begins_with(s, 'x')",
+            "UPDATE \"tbl\" SET a = 1 WHERE pk = 'k' AND contains(attribute_exists(a), 1)",
+            "DELETE FROM \"tbl\" WHERE pk = 'k' AND attribute_type(attribute_exists(a), 'BOOL')",
         ] {
             assert!(
                 matches!(translated(sql), Ok(Translation::Runs { key: Some(_) })),

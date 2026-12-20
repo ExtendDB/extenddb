@@ -1,0 +1,11 @@
+### MongoDB reports a GSI created with its table CREATING until the table is ACTIVE
+
+**What changed** (fixes #2471). On MongoDB, a GSI that CreateTable creates with its table now has the status of the table. DynamoDB reports it so (measured 2026-12-18). The CreateTable answer reports each such GSI `CREATING` while the table is `CREATING`, and so does DescribeTable until the table and its GSIs turn `ACTIVE` together. Earlier versions reported the GSI `ACTIVE` while the table was `CREATING`. With a `control_plane_delay_seconds` of 0 the table is `ACTIVE` at once, and the answers report `ACTIVE` as before. The default is 0.25 seconds, so a deployment that does not set it sees the change. The GSIs of a restore target keep the status that earlier versions gave them.
+
+The table turns `ACTIVE` after the delay ends and after CreateTable writes all of its GSIs. A CreateTable can stop before that, for example when one of its steps fails or the server process ends. Its table then turns `ACTIVE` 60 seconds after the end of the delay. Earlier versions made such a table `ACTIVE` at the end of the delay.
+
+**Who is affected.** A client or tool that reads `IndexStatus` from these answers and expects `ACTIVE` while the table is `CREATING`. A client that waits for each GSI to report `ACTIVE` now waits until the table is `ACTIVE`, and its next request is then served. No catalog migration or configuration change is required.
+
+A deployment with several servers on one MongoDB replica set, during a rolling upgrade. A server of an earlier version activates a table without the GSIs that a server of this version created with it. Those GSIs stay `CREATING` until the GSI backfill worker of a server builds them, and the worker runs every 5 seconds. Until every server runs this version, a server of an earlier version reports the GSIs of each table it creates `ACTIVE` while the table is `CREATING`.
+
+A downgrade to an earlier version, for each table that is still `CREATING` when the earlier version starts. The GSI backfill worker of the earlier version builds the GSIs of such a table within about 5 seconds. If it builds them before the table is `ACTIVE`, the earlier version reports them `ACTIVE` while the table is `CREATING`. If the table turns `ACTIVE` first, its GSIs report `CREATING` until the worker builds them.

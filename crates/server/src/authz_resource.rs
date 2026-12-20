@@ -487,12 +487,12 @@ pub(crate) enum GetRecordsResource {
 /// region and the caller's account, or the token is refused as Invalid rather
 /// than canonicalized and served as the caller's own stream. GetShardIterator
 /// encodes the `StreamArn` it is sent and refuses one outside that scope, so
-/// every iterator issued from the canonical stream ARN passes. An iterator an
-/// earlier build issued from a respelled `StreamArn` (`aws-cn`, `US-EAST-1`,
-/// `DYNAMODB`), every iterator chained from it, and every iterator issued
-/// before a change of `server.region` are refused as Invalid. The service
-/// answers a token it did not issue with `Invalid ShardIterator` (measured
-/// 2026-10-22, `live-r2/iter-live.json`).
+/// every iterator issued from the canonical stream ARN passes. An iterator
+/// issued before a change of `server.region` is refused as Invalid. One that
+/// an earlier release issued is Expired when it carries no stream ARN or one
+/// that passes the same check, and Invalid otherwise, as before this release
+/// (#1936). The service answers a token it did not issue with
+/// `Invalid ShardIterator` (measured 2026-10-22, `live-r2/iter-live.json`).
 pub(crate) fn getrecords_resource(
     input: &Value,
     region: &str,
@@ -502,20 +502,28 @@ pub(crate) fn getrecords_resource(
         .get("ShardIterator")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let in_scope = |arn: &str| match parse_resource_identity(arn) {
+        Some(
+            rid @ ResourceId {
+                sub: Some(Sub::Stream(_)),
+                ..
+            },
+        ) if stream_arn_in_scope(arn, region, account_id) => {
+            Some(canonical(region, account_id, &rid))
+        }
+        _ => None,
+    };
     match extenddb_engine::classify_shard_iterator(token) {
-        extenddb_engine::ShardIteratorClass::Stream(arn) => match parse_resource_identity(&arn) {
-            Some(
-                rid @ ResourceId {
-                    sub: Some(Sub::Stream(_)),
-                    ..
-                },
-            ) if stream_arn_in_scope(&arn, region, account_id) => {
-                GetRecordsResource::Stream(canonical(region, account_id, &rid))
-            }
-            _ => GetRecordsResource::Invalid,
-        },
-        extenddb_engine::ShardIteratorClass::Expired => GetRecordsResource::Expired,
-        extenddb_engine::ShardIteratorClass::Invalid => GetRecordsResource::Invalid,
+        extenddb_engine::ShardIteratorClass::Stream(arn) => {
+            in_scope(&arn).map_or(GetRecordsResource::Invalid, GetRecordsResource::Stream)
+        }
+        extenddb_engine::ShardIteratorClass::Expired(arn)
+            if arn.as_deref().is_none_or(|arn| in_scope(arn).is_some()) =>
+        {
+            GetRecordsResource::Expired
+        }
+        extenddb_engine::ShardIteratorClass::Expired(_)
+        | extenddb_engine::ShardIteratorClass::Invalid => GetRecordsResource::Invalid,
     }
 }
 
@@ -826,7 +834,7 @@ fn restore_target_actions(input: &Value, region: &str, account_id: &str) -> Vec<
 }
 
 /// The bare table name from a value that may be a name or a table ARN.
-fn table_name_only(value: &str) -> String {
+pub(crate) fn table_name_only(value: &str) -> String {
     if value.starts_with("arn:")
         && let Some(rid) = parse_resource_identity(value)
     {
@@ -1520,14 +1528,11 @@ mod tests {
             GetRecordsResource::Stream(arn) => assert_eq!(arn, stream),
             _ => panic!("expected Stream"),
         }
-        // A token that carries no stream ARN but a parseable timestamp is the
-        // pre-upgrade shape; it is Expired.
-        let old = extenddb_engine::encode_shard_iterator(
-            "shardId-2",
-            "AFTER_SEQUENCE_NUMBER",
-            "7",
-            1000,
-            "",
+        // A token an earlier release issued, with a parseable timestamp, is
+        // the pre-upgrade shape; it is Expired.
+        let old = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "shardId-2|AFTER_SEQUENCE_NUMBER|7|1000",
         );
         assert!(matches!(
             getrecords_resource(&json!({ "ShardIterator": old }), R, A),

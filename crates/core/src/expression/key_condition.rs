@@ -17,11 +17,15 @@ use super::ast::{CompareOp, Expr, PathElement};
 use super::kind::ExpressionKind;
 use super::parser_common;
 use super::resolver::{ExpressionMaps, check_begins_with_operand};
+use super::semantics::validate_condition_semantics;
 use super::syntax_error::{is_operator_or_keyword, syntax_error};
 use super::tokenizer::Token;
 use crate::error::DynamoDbError;
 
+mod clause_count;
 mod no_hash_equality;
+
+pub use clause_count::key_condition_clause_count;
 
 /// Parsed key condition: partition key value expression(s) and optional sort key condition.
 ///
@@ -60,24 +64,36 @@ pub(super) fn undefined_name_err(reference: &str) -> DynamoDbError {
     ))
 }
 
-/// Refuse the first `#name` or `:value` reference that `maps` does not define,
-/// in the order the expression is written, names and values alike.
+/// Refuse the first `#name` or `:value` reference that `maps` does not define
+/// and the first document path of more than 32 elements, in the order the
+/// expression is written. One pass checks each path's names, then its
+/// length, with the semantic walk's checks, and each `:value`.
 ///
 /// Measured 2026-11-10 and 2026-11-11 (us-east-1): the service names the
 /// first undefined reference in text order (`pk = :q AND #u = :c` with no
 /// maps answers `:q`; `#u = :a AND #u = :b` answers `#u`), with or without a
 /// second condition on one key attribute, and ahead of an unused name or
-/// value.
+/// value. Measured 2026-11-12 (us-east-1): `pk = :nope AND <33 elements> =
+/// :s` answers the undefined `:nope`. `<33 elements> = :s AND pk = :nope` and
+/// `pk = :p AND <33 elements> = :nope` answer the length.
 fn check_references(tokens: &[Token], maps: &ExpressionMaps) -> Result<(), DynamoDbError> {
-    for token in tokens {
-        match token {
-            Token::NameRef(name) if !maps.names.contains_key(name) => {
-                return Err(undefined_name_err(name));
+    use super::semantics::{check_path_refs, check_value_defined};
+    let kind = ExpressionKind::KeyCondition;
+    let mut pos = 0;
+    while pos < tokens.len() {
+        match &tokens[pos] {
+            Token::Placeholder(value) => {
+                check_value_defined(value, maps, kind)?;
+                pos += 1;
             }
-            Token::Placeholder(placeholder) => {
-                maps.resolve_value_for(placeholder, "KeyConditionExpression")?;
+            // A function name such as `begins_with` is not a path.
+            Token::Ident(_) if tokens.get(pos + 1) == Some(&Token::LParen) => pos += 1,
+            // `parse_clauses` refuses a list index out of range before this.
+            Token::Ident(_) | Token::NameRef(_) => {
+                let path = parser_common::parse_path(tokens, &mut pos)?;
+                check_path_refs(&path, None, maps, kind)?;
             }
-            _ => {}
+            _ => pos += 1,
         }
     }
     Ok(())
@@ -87,14 +103,29 @@ fn check_references(tokens: &[Token], maps: &ExpressionMaps) -> Result<(), Dynam
 ///
 /// Measured 2026-11-11 (us-east-1): `pk = :a AND begins_with(sk, :n) AND
 /// sk = :b` with `:n` a number answers this ahead of the one-condition-per-key
-/// message.
+/// message. A call whose first operand is a `:value` or a `size` call of a
+/// path or a `:value` gets the operand checks of a condition (measured
+/// 2026-12-18: `begins_with(:n, sk)`, `begins_with(size(sk), :v)` and
+/// `begins_with(size(:v), :w)` answer the operand type `N`).
 fn check_begins_with_operands(
     clauses: &[Clause],
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
     for clause in clauses {
-        if let Clause::Supported(RawClause::BeginsWith(_, operand)) = clause {
-            check_begins_with_operand(operand, maps, "Invalid KeyConditionExpression: ")?;
+        match clause {
+            Clause::Supported(RawClause::BeginsWith(_, operand)) => {
+                check_begins_with_operand(operand, maps, "Invalid KeyConditionExpression: ")?;
+            }
+            Clause::ValueFirst(call) => {
+                validate_condition_semantics(
+                    call,
+                    None,
+                    maps,
+                    ExpressionKind::KeyCondition,
+                    false,
+                )?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -107,13 +138,20 @@ fn check_begins_with_operands(
 /// `#name` reference. DynamoDB allows one condition per key attribute, on the
 /// partition key and on the sort key alike, whatever the operators are
 /// (measured 2026-10-24, and 2026-11-11 for `<>` and `contains`).
+///
+/// A `begins_with` whose first operand is not a path is refused where it
+/// stands in this walk: after a second condition written before it, and
+/// ahead of one written after it (measured 2026-12-18).
 fn reject_duplicate_key_attrs(
     clauses: &[Clause],
     names: &std::collections::HashMap<String, String>,
 ) -> Result<(), DynamoDbError> {
     let mut seen: Vec<&str> = Vec::with_capacity(clauses.len());
     for clause in clauses {
-        let Some(PathElement::Attribute(name)) = raw_clause_path(clause).first() else {
+        let Some(path) = raw_clause_path(clause) else {
+            return Err(validation_err(VALUE_FIRST_BEGINS_WITH));
+        };
+        let Some(PathElement::Attribute(name)) = path.first() else {
             continue;
         };
         let attr = match name.strip_prefix('#') {
@@ -195,31 +233,47 @@ pub fn parse_key_condition_from(
     tokens: &[Token],
     source: &str,
 ) -> Result<KeyCondition, DynamoDbError> {
-    classify_clauses(refuse_unsupported_clauses(parse_clauses(tokens, source)?)?)
+    let clauses = parse_clauses(tokens, source, None)?;
+    classify_clauses(refuse_unsupported_clauses(clauses)?)
 }
 
 /// Whether the key condition in `tokens` names one attribute twice, reading
-/// `#name` references through `names`. `false` when the clauses do not parse.
+/// `#name` references through `names`: whether the clause walk of
+/// [`parse_key_condition_with_maps`] refuses a second condition on one key
+/// attribute. `false` when the clauses do not parse, and when a `begins_with`
+/// whose first operand is not a path is written before the second condition,
+/// which the walk refuses first.
 #[must_use]
 pub fn has_duplicate_key_condition(
     tokens: &[Token],
     names: &std::collections::HashMap<String, String>,
 ) -> bool {
-    parse_clauses(tokens, "")
-        .is_ok_and(|clauses| reject_duplicate_key_attrs(&clauses, names).is_err())
+    parse_clauses(tokens, "", None).is_ok_and(|clauses| {
+        matches!(
+            reject_duplicate_key_attrs(&clauses, names),
+            Err(DynamoDbError::ValidationException(msg)) if msg == ONE_CONDITION_PER_KEY_ERR
+        )
+    })
 }
 
 /// [`parse_key_condition_from`] with the request's `ExpressionAttributeNames`
 /// and `ExpressionAttributeValues`.
 ///
-/// After the parser's own checks, and before any clause is read as the
-/// partition or the sort key condition, this refuses, in this order: the first
-/// undefined `#name` or `:value` reference in the order the expression is
-/// written, a `begins_with` operand that is not a string or a binary value,
-/// and a key condition with more than one condition on one key attribute,
-/// written with plain names or through `#name` references. An operator a key
-/// condition does not support (`<>`, `contains`) is refused after these. The
-/// engine reads a `Query` key condition through this.
+/// After the syntax checks and the list index range, and before the parser
+/// refuses a nested path, one pass in text order refuses the first undefined
+/// `#name` or `:value` reference and the first document path of more than 32
+/// elements (see [`check_references`]). Measured 2026-11-12 (us-east-1):
+/// `#m.#k = :s AND #zz = :p` answers the undefined `#zz`, and `pk < :nope`
+/// the undefined `:nope`. The parser refuses a nested path only in a clause
+/// written before a `begins_with` whose first operand is not a path. Then,
+/// before any clause is read as the partition or the sort key condition, this
+/// refuses, in this order: a `begins_with` operand that is not a string or a
+/// binary value (a `size` call as the first operand is a number), and then
+/// the first of these in the order the clauses are written: a second
+/// condition on one key attribute, written with plain names or through
+/// `#name` references, and a `begins_with` whose first operand is not a path.
+/// An operator a key condition does not support (`<>`, `contains`) is refused
+/// after these. The engine reads a `Query` key condition through this.
 ///
 /// # Errors
 ///
@@ -233,8 +287,7 @@ pub fn parse_key_condition_with_maps(
     source: &str,
     maps: &ExpressionMaps,
 ) -> Result<Result<KeyCondition, DynamoDbError>, DynamoDbError> {
-    let clauses = parse_clauses(tokens, source)?;
-    check_references(tokens, maps)?;
+    let clauses = parse_clauses(tokens, source, Some(maps))?;
     check_begins_with_operands(&clauses, maps)?;
     reject_duplicate_key_attrs(&clauses, &maps.names)?;
     Ok(classify_clauses(refuse_unsupported_clauses(clauses)?))
@@ -257,6 +310,7 @@ fn refuse_unsupported_clauses(clauses: Vec<Clause>) -> Result<Vec<RawClause>, Dy
         .map(|clause| match clause {
             Clause::Supported(raw) => Ok(raw),
             Clause::Unsupported(_, refusal) => Err(refusal),
+            Clause::ValueFirst(_) => Err(validation_err(VALUE_FIRST_BEGINS_WITH)),
         })
         .collect()
 }
@@ -281,7 +335,8 @@ fn refuse_unsupported_clauses(clauses: Vec<Clause>) -> Result<Vec<RawClause>, Dy
 pub fn key_condition_clause_operands(
     tokens: &[Token],
 ) -> Result<Vec<KeyClauseOperand>, DynamoDbError> {
-    Ok(refuse_unsupported_clauses(parse_clauses(tokens, "")?)?
+    let clauses = parse_clauses(tokens, "", None)?;
+    Ok(refuse_unsupported_clauses(clauses)?
         .into_iter()
         .filter_map(|clause| match clause {
             RawClause::Eq(path, value) => Some(KeyClauseOperand {
@@ -316,8 +371,13 @@ pub struct KeyClauseOperand {
 /// Parse a `KeyConditionExpression` token stream into its AND-ed clauses,
 /// before any of them is read as the partition or the sort key condition.
 /// A syntax error quotes `source`, the text the tokens came from; an empty
-/// `source` joins the token texts instead.
-fn parse_clauses(tokens: &[Token], source: &str) -> Result<Vec<Clause>, DynamoDbError> {
+/// `source` joins the token texts instead. With `maps`, the references and
+/// path lengths are checked once the clauses parse (see [`check_references`]).
+fn parse_clauses(
+    tokens: &[Token],
+    source: &str,
+    maps: Option<&ExpressionMaps>,
+) -> Result<Vec<Clause>, DynamoDbError> {
     parser_common::check_redundant_parens(tokens)
         .map_err(|body| validation_err(&format!("Invalid KeyConditionExpression: {body}")))?;
 
@@ -367,11 +427,18 @@ fn parse_clauses(tokens: &[Token], source: &str) -> Result<Vec<Clause>, DynamoDb
     }
     parser_common::check_list_indexes(tokens)?;
 
+    if let Some(maps) = maps {
+        check_references(tokens, maps)?;
+    }
+
     // A key condition may only reference a top-level key attribute. Any document
     // path (`attr.sub` or `attr[i]`) on a key is rejected, matching Amazon
-    // DynamoDB. Runs after the reserved-word check and before key-schema checks.
-    for clause in &clauses {
-        reject_nested_key_path(raw_clause_path(clause))?;
+    // DynamoDB. Runs after the reserved-word check, the references and the
+    // path lengths, and before key-schema checks.
+    // A `begins_with` whose first operand is not a path is refused ahead of a
+    // nested path written after it, so the loop stops at that clause.
+    for path in clauses.iter().map_while(raw_clause_path) {
+        reject_nested_key_path(path)?;
     }
 
     Ok(clauses)
@@ -398,8 +465,9 @@ impl Source<'_> {
     }
 }
 
-/// The attribute-side path of a raw clause.
-fn raw_clause_path(clause: &Clause) -> &[PathElement] {
+/// The attribute-side path of a raw clause, `None` for a `begins_with` call
+/// whose first operand is not a path.
+fn raw_clause_path(clause: &Clause) -> Option<&[PathElement]> {
     match clause {
         Clause::Supported(
             RawClause::Eq(path, _)
@@ -407,7 +475,8 @@ fn raw_clause_path(clause: &Clause) -> &[PathElement] {
             | RawClause::Between(path, _, _)
             | RawClause::BeginsWith(path, _),
         )
-        | Clause::Unsupported(path, _) => path,
+        | Clause::Unsupported(path, _) => Some(path),
+        Clause::ValueFirst(_) => None,
     }
 }
 
@@ -436,15 +505,38 @@ enum RawClause {
 /// A parsed clause. A clause whose operator a key condition does not support
 /// keeps its path and the error it is refused with until a second
 /// condition on its attribute has been looked for, which the service reports
-/// first.
+/// first. A `begins_with` call whose first operand is a `:value` or a `size`
+/// call is kept whole for the operand type check, and is refused with
+/// [`VALUE_FIRST_BEGINS_WITH`] where it stands among the clauses (see
+/// [`reject_duplicate_key_attrs`]).
 enum Clause {
     Supported(RawClause),
     Unsupported(Vec<PathElement>, DynamoDbError),
+    ValueFirst(Expr),
 }
+
+/// The service's refusal of a `begins_with` whose first operand is a string
+/// or a binary `:value`, after every undefined reference of the expression,
+/// ahead of an unused value, and ahead of `<>` and `contains` wherever they
+/// are written (measured 2026-12-18, us-east-1, on a table that does not
+/// exist and on one that does).
+const VALUE_FIRST_BEGINS_WITH: &str = "Invalid condition in KeyConditionExpression: \
+                                       begins_with operator must have the key attribute \
+                                       as its first operand";
 
 enum KeyOperand {
     Path(Vec<PathElement>),
     Value(Expr),
+}
+
+impl KeyOperand {
+    /// The operand as an operand of a call: a path, or the `:value` as it is.
+    fn into_expr(self) -> Expr {
+        match self {
+            Self::Path(path) => Expr::Path(path),
+            Self::Value(value) => value,
+        }
+    }
 }
 
 fn classify_single(clause: RawClause) -> Result<KeyCondition, DynamoDbError> {
@@ -595,7 +687,8 @@ fn parse_key_clause_inner(
         return Err(src.syntax_error(*pos));
     }
 
-    // begins_with(path, :val). The name is matched as written. Any other
+    // begins_with(path, :val), or a `:value` or a `size` call first (see
+    // `Clause::ValueFirst`). The name is matched as written. Any other
     // identifier followed by `(` is refused with the text the service gives
     // it, which depends on the name (see `key_condition_function_refusal`).
     // `contains(name, :val)`, with one top-level attribute and one value, is
@@ -622,6 +715,9 @@ fn parse_key_clause_inner(
         }
         *pos += 1; // skip function name
         parser_common::expect_token(tokens, pos, &Token::LParen, "(", "KeyConditionExpression")?;
+        if let Some(call) = parse_value_first_call(tokens, src, pos)? {
+            return Ok(Clause::ValueFirst(call));
+        }
         let path = parse_key_operand_path(tokens, src, pos)?;
         parser_common::expect_token(tokens, pos, &Token::Comma, ",", "KeyConditionExpression")?;
         let prefix = parse_key_value(tokens, src, pos)?;
@@ -703,6 +799,59 @@ fn parse_key_clause_inner(
     } else {
         Ok(Clause::Supported(RawClause::Compare(path, op, value)))
     }
+}
+
+/// The operands after `begins_with(` when the first one is a `:value` or a
+/// `size` call of a path, a `:value` or another `size` call, as the call, or
+/// `None`, with `pos` unchanged, for any other first operand (measured
+/// 2026-12-18: `begins_with(size(size(sk)), :k)` answers the operand type of
+/// `size`). Of a run of `size` calls, at most the two innermost are built:
+/// they get the answer of any count, the fault of the inner call or N for
+/// the outer one. The parse is one pass over the tokens of the run, which
+/// `max_expression_tokens` bounds, and the checks of the call recurse at
+/// most three levels.
+fn parse_value_first_call(
+    tokens: &[Token],
+    src: &Source<'_>,
+    pos: &mut usize,
+) -> Result<Option<Expr>, DynamoDbError> {
+    let first = match &tokens[*pos..] {
+        [Token::Placeholder(_), ..] => parse_key_value(tokens, src, pos)?,
+        [Token::Ident(name), Token::LParen, ..] if name == "size" => {
+            let mut calls = 0;
+            while let [Token::Ident(name), Token::LParen, ..] = &tokens[*pos..]
+                && name == "size"
+            {
+                *pos += 2;
+                calls += 1;
+            }
+            let mut call = parse_key_operand(tokens, src, pos)?.into_expr();
+            for level in 0..calls {
+                parser_common::expect_token(
+                    tokens,
+                    pos,
+                    &Token::RParen,
+                    ")",
+                    "KeyConditionExpression",
+                )?;
+                if level < 2 {
+                    call = Expr::Function {
+                        name: "size".to_owned(),
+                        args: vec![call],
+                    };
+                }
+            }
+            call
+        }
+        _ => return Ok(None),
+    };
+    parser_common::expect_token(tokens, pos, &Token::Comma, ",", "KeyConditionExpression")?;
+    let second = parse_key_operand(tokens, src, pos)?.into_expr();
+    parser_common::expect_token(tokens, pos, &Token::RParen, ")", "KeyConditionExpression")?;
+    Ok(Some(Expr::Function {
+        name: "begins_with".to_owned(),
+        args: vec![first, second],
+    }))
 }
 
 /// The path of a `#name` or plain attribute token, or `None` for any other
