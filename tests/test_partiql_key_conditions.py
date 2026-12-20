@@ -112,6 +112,16 @@ OR_COMPARED_WITH_BOOL = pytest.mark.xfail(
     raises=(AssertionError, pytest.fail.Exception),
     strict=True,
 )
+# ExtendDB serves an OR that holds an OR or an AND compared with true, with
+# sk under a NOT or after another attribute in that inner condition. The
+# service names sk in the filter. ExtendDB takes the comparison with true as
+# one condition of the outer OR, and reads it as a predicate on the key.
+TRUE_COMPARISON_IN_AN_OR = pytest.mark.xfail(
+    bool(os.environ.get("EXTENDDB_TEST_ENDPOINT", "").strip()),
+    reason="an OR or AND compared with true in an OR: the items, not the filter refusal",
+    raises=pytest.fail.Exception,
+    strict=True,
+)
 KEY_SCHEMA_MISMATCH = {
     "Code": "ValidationError",
     "Message": "The provided key element does not match the schema",
@@ -811,6 +821,16 @@ def _pairs(n):
             FILTER_KEY.format("sk"),
         ),
         ("ixtable", "pk = 'p' AND (a = 'y' OR (NOT sk = 'r1') = true)", FILTER_KEY.format("sk")),
+        # The same key in an OR or an AND compared with true.
+        *[
+            pytest.param("ixtable", f"pk = 'p' AND (a = 'y' OR {inner} = true)",
+                         FILTER_KEY.format("sk"), marks=TRUE_COMPARISON_IN_AN_OR)
+            for inner in (
+                "(b = 'z' OR NOT sk = 'r1')",
+                "(b = 'z' AND NOT sk = 'r1')",
+                "(b = 'z' OR a = sk)",
+            )
+        ],
         (
             "ixtable",
             "pk = 'p' AND (NOT sk = 'r1' OR a = 'x') ORDER BY sk",
