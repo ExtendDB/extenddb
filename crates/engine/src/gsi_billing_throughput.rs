@@ -95,8 +95,9 @@ pub(crate) fn has_create_without_throughput(input: &UpdateTableInput) -> bool {
 /// table or index `WarmThroughput`, a bare index `Update` and an undefined key
 /// attribute, and after a missing `AttributeDefinitions`, the rule of one
 /// action per element, the rule of one update per index and the index name
-/// constraints. With two `Create` elements the first that breaks the rule is
-/// named.
+/// constraints. With two `Create` elements of which one breaks the rule,
+/// that one is named, the first or the second; a request with two that break
+/// it is not measured.
 ///
 /// # Errors
 ///
@@ -446,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn a_create_against_the_request_s_billing_mode_names_the_first_such_index() {
+    fn a_create_against_the_request_s_billing_mode_is_named() {
         let both = json!([create("gsia", "h", true), create("gsib", "i", false)]);
         let swapped = json!([create("gsia", "h", false), create("gsib", "i", true)]);
         assert_eq!(
